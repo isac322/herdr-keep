@@ -51,6 +51,7 @@ import {
   openFileInStage,
   pinFileTab,
   fileTabKey,
+  withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import { FILE_LINK_REQUEST_KEY, readFileLinkRequest, splitLinkParentAndName } from "../../src/keep_links.ts";
 import type { FileLinkRequest } from "../../src/keep_links.ts";
@@ -417,378 +418,382 @@ export default class KeepFiles extends View {
   }
 
   render(cx: Context): Element {
-    const lTree = layout() as { root?: unknown } | null;
-    const panelActive =
-      findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
-    const panelVisible = isPanelOpen("panel") && panelActive === "files";
+    return withFrameSnapshot(() => {
+      const lTree = layout() as { root?: unknown } | null;
+      const panelActive =
+        findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+      const panelVisible = isPanelOpen("panel") && panelActive === "files";
 
-    if (!panelVisible) {
-      if (this.wasVisible || this.watcher) {
-        this.wasVisible = false;
-        this.stopWatch();
-      }
-      return div();
-    }
-
-    const { cwd, on } = this.activeLoc();
-    const k = rootKeyFor(on, cwd);
-    const dragSafe = fileDragSafe();
-    const linkReq = checking() ? null : readFileLinkRequest(shared(FILE_LINK_REQUEST_KEY), Date.now());
-    if (linkReq && linkReq.id !== this._lastLinkId) {
-      this._lastLinkId = linkReq.id;
-      this.wasVisible = true;
-      this.rootKey = k;
-      this._scope?.spawn(async (c2, isClosed) => {
-        await this.openLinkTarget(linkReq, c2);
-        if (!isClosed()) c2.notify();
-      });
-    }
-    if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
-      this.wasVisible = true;
-      this.pendingReload = false;
-      this._pendingRootKey = k;
-      this._scope?.spawn(async (c2, isClosed) => {
-        try {
-          await this.loadFiles(null, c2);
-        } finally {
-          if (this._pendingRootKey === k) this._pendingRootKey = null;
+      if (!panelVisible) {
+        if (this.wasVisible || this.watcher) {
+          this.wasVisible = false;
+          this.stopWatch();
         }
-        if (!isClosed()) c2.notify();
-      });
-    } else if (!checking()) {
-      this.resumePendingReload();
-    }
+        return div();
+      }
 
-    const c = C();
-    const effectiveMachine = this.machine ?? on ?? null;
-    const mHealth = getMachineHealth(effectiveMachine);
-    const panelOut = getPanelAnim() !== "open";
+      const { cwd, on } = this.activeLoc();
+      const k = rootKeyFor(on, cwd);
+      const dragSafe = fileDragSafe();
+      const linkReq = checking() ? null : readFileLinkRequest(shared(FILE_LINK_REQUEST_KEY), Date.now());
+      if (linkReq && linkReq.id !== this._lastLinkId) {
+        this._lastLinkId = linkReq.id;
+        this.wasVisible = true;
+        this.rootKey = k;
+        this._scope?.spawn(async (c2, isClosed) => {
+          await this.openLinkTarget(linkReq, c2);
+          if (!isClosed()) c2.notify();
+        });
+      }
+      if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
+        this.wasVisible = true;
+        this.pendingReload = false;
+        this._pendingRootKey = k;
+        this._scope?.spawn(async (c2, isClosed) => {
+          try {
+            await this.loadFiles(null, c2);
+          } finally {
+            if (this._pendingRootKey === k) this._pendingRootKey = null;
+          }
+          if (!isClosed()) c2.notify();
+        });
+      } else if (!checking()) {
+        this.resumePendingReload();
+      }
 
-    const { tabId } = resolveFocusedTab(focused(), spaces());
-    const stage = tabId ? getThreadFileStage(tabId) : null;
-    const openKeys = new Set((stage?.files || []).map((ft) => fileTabKey(ft.path, ft.machine)));
-    const activeStageKey = stage?.activePath ? fileTabKey(stage.activePath, stage.activeMachine) : "";
+      const c = C();
+      const effectiveMachine = this.machine ?? on ?? null;
+      const mHealth = getMachineHealth(effectiveMachine);
+      const panelOut = getPanelAnim() !== "open";
 
-    const q = this.filterQuery.trim().toLowerCase();
-    const filteredEntries = q ? this.entries.filter((e) => e.toLowerCase().includes(q)) : this.entries;
-    const displayEntries = !q && this.hasMore ? [...filteredEntries, "__LOAD_MORE__"] : filteredEntries;
+      const { tabId } = resolveFocusedTab(focused(), spaces());
+      const stage = tabId ? getThreadFileStage(tabId) : null;
+      const openKeys = new Set((stage?.files || []).map((ft) => fileTabKey(ft.path, ft.machine)));
+      const activeStageKey = stage?.activePath ? fileTabKey(stage.activePath, stage.activeMachine) : "";
 
-    return div()
-      .size_full()
-      .bg(c.chrome)
-      .overflow_hidden()
-      .child(
-        v_flex()
-          .id("panel-files-anim")
-          .size_full()
-          .min_h(0)
-          .relative()
-          .left(panelOut ? 18 : 0)
-          .opacity(panelOut ? 0 : 1)
-          .spring("left", { response: 200, damping: 0.92 })
-          .transition("opacity", { duration: 140, easing: "ease-out" })
-          .bg(c.chrome)
-          .child(
-            h_flex()
-              .flex_none()
-              .h(40)
-              .px(14)
-              .bg(c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(6)
-                  .items_center()
-                  .when(Boolean(this.cwd || this.machine), (el) =>
-                    el.child(
-                      renderHostPill(c, {
-                        id: "files-host-pill",
-                        machine: this.machine,
-                        online: getMachineHealth(this.machine).online,
-                        showLocalIcon: true,
-                      })
+      const q = this.filterQuery.trim().toLowerCase();
+      const filteredEntries = q ? this.entries.filter((e) => e.toLowerCase().includes(q)) : this.entries;
+      const displayEntries = !q && this.hasMore ? [...filteredEntries, "__LOAD_MORE__"] : filteredEntries;
+
+      return div()
+        .size_full()
+        .bg(c.chrome)
+        .overflow_hidden()
+        .child(
+          v_flex()
+            .id("panel-files-anim")
+            .size_full()
+            .min_h(0)
+            .relative()
+            .left(panelOut ? 18 : 0)
+            .opacity(panelOut ? 0 : 1)
+            .spring("left", { response: 200, damping: 0.92 })
+            .transition("opacity", { duration: 140, easing: "ease-out" })
+            .bg(c.chrome)
+            .child(
+              h_flex()
+                .flex_none()
+                .h(40)
+                .px(14)
+                .bg(c.chrome)
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .when(Boolean(this.cwd || this.machine), (el) =>
+                      el.child(
+                        renderHostPill(c, {
+                          id: "files-host-pill",
+                          machine: this.machine,
+                          online: getMachineHealth(this.machine).online,
+                          showLocalIcon: true,
+                        })
+                      )
                     )
-                  )
-                  .child(flexTruncateText(this.cwd || t("files.noWorkspace"), { size: UI.fsSub, color: c.dim }))
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .gap(4)
-                  .when(Boolean(this.cwd && this.cwd !== "/" && !isWindowsDriveRoot(this.cwd)), (el) =>
-                    el.child(
+                    .child(flexTruncateText(this.cwd || t("files.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .gap(4)
+                    .when(Boolean(this.cwd && this.cwd !== "/" && !isWindowsDriveRoot(this.cwd)), (el) =>
+                      el.child(
+                        zedIconBtn(c, {
+                          id: "files-up",
+                          icon: "arrow-up",
+                          tip: t("files.parentFolder"),
+                          size: 30,
+                          iconSize: 15,
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.loadFiles(parentDir(this.cwd), c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                    )
+                    .child(
                       zedIconBtn(c, {
-                        id: "files-up",
-                        icon: "arrow-up",
-                        tip: t("files.parentFolder"),
+                        id: "files-refresh",
+                        icon: "refresh-cw",
+                        tip: t("common.refresh"),
                         size: 30,
                         iconSize: 15,
                         onClick: (_e, c2) => {
                           c2.spawn(async (c3) => {
-                            await this.loadFiles(parentDir(this.cwd), c3);
+                            await this.loadFiles(this.cwd, c3);
                             c3.notify();
                           });
                         },
                       })
                     )
+                )
+            )
+            .child(
+              div()
+                .flex_none()
+                .px(10)
+                .pb(6)
+                .child(
+                  zedInputBar(c, {
+                    id: "files-filter-bar",
+                    input: this.filterInput!,
+                    cx,
+                    h: 28,
+                    px: 8,
+                    textSize: UI.fsSub,
+                    quiet: true,
+                    hoverBg: c.hover,
+                    focused: isInputFocused(this.filterInput!, cx),
+                    leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
+                    trailing: this.filterQuery
+                      ? zedIconBtn(c, {
+                          id: "files-filter-clear",
+                          icon: "x",
+                          tip: t("browser.clearFilterTip"),
+                          size: 18,
+                          iconSize: 11,
+                          quiet: true,
+                          onClick: (_e, c2) => {
+                            this.filterInput?.set_value?.("");
+                            this.filterQuery = "";
+                            c2.notify();
+                          },
+                        })
+                      : null,
+                  })
+                )
+            )
+            .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
+              el.child(
+                h_flex()
+                  .id("files-offline-notice")
+                  .flex_none()
+                  .w_full()
+                  .px(14)
+                  .py(10)
+                  .gap(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .justify_between()
+                  .child(
+                    flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
+                      size: UI.fsControl,
+                      color: c.blocked,
+                    })
                   )
                   .child(
-                    zedIconBtn(c, {
-                      id: "files-refresh",
-                      icon: "refresh-cw",
-                      tip: t("common.refresh"),
-                      size: 30,
-                      iconSize: 15,
-                      onClick: (_e, c2) => {
-                        c2.spawn(async (c3) => {
-                          await this.loadFiles(this.cwd, c3);
-                          c3.notify();
-                        });
-                      },
+                    zedBtn(c, {
+                      id: "files-open-machines",
+                      label: t("projectHome.openMachines"),
+                      size: "xs",
+                      onClick: () => openSettingsDialog({ tab: "machines" }),
                     })
                   )
               )
-          )
-          .child(
-            div()
-              .flex_none()
-              .px(10)
-              .pb(6)
-              .child(
-                zedInputBar(c, {
-                  id: "files-filter-bar",
-                  input: this.filterInput!,
-                  cx,
-                  h: 28,
-                  px: 8,
-                  textSize: UI.fsSub,
-                  quiet: true,
-                  hoverBg: c.hover,
-                  focused: isInputFocused(this.filterInput!, cx),
-                  leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
-                  trailing: this.filterQuery
-                    ? zedIconBtn(c, {
-                        id: "files-filter-clear",
-                        icon: "x",
-                        tip: t("browser.clearFilterTip"),
-                        size: 18,
-                        iconSize: 11,
-                        quiet: true,
-                        onClick: (_e, c2) => {
-                          this.filterInput?.set_value?.("");
-                          this.filterQuery = "";
-                          c2.notify();
-                        },
-                      })
-                    : null,
-                })
-              )
-          )
-          .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
-            el.child(
-              h_flex()
-                .id("files-offline-notice")
-                .flex_none()
-                .w_full()
-                .px(14)
-                .py(10)
-                .gap(8)
-                .bg(c.blockedSurface)
-                .items_center()
-                .justify_between()
-                .child(
-                  flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
-                    size: UI.fsControl,
-                    color: c.blocked,
-                  })
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "files-open-machines",
-                    label: t("projectHome.openMachines"),
-                    size: "xs",
-                    onClick: () => openSettingsDialog({ tab: "machines" }),
-                  })
-                )
             )
-          )
-          .when(Boolean(this.loadError), (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .w_full()
-                .px(14)
-                .py(10)
-                .gap(8)
-                .bg(c.errorSurface)
-                .items_center()
-                .justify_between()
-                .child(flexTruncateText(this.loadError, { size: UI.fsControl, color: c.error }))
-                .child(
-                  zedBtn(c, {
-                    id: "files-retry",
-                    label: t("common.refresh"),
-                    size: "xs",
-                    onClick: (_e, _c2) =>
-                      this._scope?.spawn(async (c3) => {
-                        await (this.entries.length > 0 && this.hasMore
-                          ? this.loadMore(c3)
-                          : this.loadFiles(this.cwd, c3));
-                      }),
-                  })
-                )
-            )
-          )
-          .child(
-            div()
-              .relative()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .when(!this.loadError && displayEntries.length === 0, (el) =>
-                el.child(
-                  div()
-                    .p(16)
-                    .text_size(UI.fsControl)
-                    .text_color(c.dim)
-                    .child(
-                      this.loading
-                        ? t("files.loadingFiles")
-                        : this.cwd
-                          ? t("files.emptyFolder")
-                          : t("files.noWorkspace")
-                    )
-                )
-              )
-              .when(displayEntries.length > 0, (el) =>
-                el
+            .when(Boolean(this.loadError), (el) =>
+              el.child(
+                h_flex()
+                  .flex_none()
+                  .w_full()
+                  .px(14)
+                  .py(10)
+                  .gap(8)
+                  .bg(c.errorSurface)
+                  .items_center()
+                  .justify_between()
+                  .child(flexTruncateText(this.loadError, { size: UI.fsControl, color: c.error }))
                   .child(
-                    v_virtual_list(
-                      "keep-files-list",
-                      displayEntries.length,
-                      36,
-                      (i) => displayEntries[i] || String(i),
-                      (range) =>
-                        displayEntries.slice(range.start, range.end).map((entry, offset) => {
-                          const idx = range.start + offset;
-                          if (entry === "__LOAD_MORE__") {
+                    zedBtn(c, {
+                      id: "files-retry",
+                      label: t("common.refresh"),
+                      size: "xs",
+                      onClick: (_e, _c2) =>
+                        this._scope?.spawn(async (c3) => {
+                          await (this.entries.length > 0 && this.hasMore
+                            ? this.loadMore(c3)
+                            : this.loadFiles(this.cwd, c3));
+                        }),
+                    })
+                  )
+              )
+            )
+            .child(
+              div()
+                .relative()
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .when(!this.loadError && displayEntries.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .p(16)
+                      .text_size(UI.fsControl)
+                      .text_color(c.dim)
+                      .child(
+                        this.loading
+                          ? t("files.loadingFiles")
+                          : this.cwd
+                            ? t("files.emptyFolder")
+                            : t("files.noWorkspace")
+                      )
+                  )
+                )
+                .when(displayEntries.length > 0, (el) =>
+                  el
+                    .child(
+                      v_virtual_list(
+                        "keep-files-list",
+                        displayEntries.length,
+                        36,
+                        (i) => displayEntries[i] || String(i),
+                        (range) =>
+                          displayEntries.slice(range.start, range.end).map((entry, offset) => {
+                            const idx = range.start + offset;
+                            if (entry === "__LOAD_MORE__") {
+                              return h_flex()
+                                .w_full()
+                                .h(36)
+                                .px(14)
+                                .bg(c.raised)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover((sh) => sh.bg(c.hover))
+                                .child(
+                                  div()
+                                    .text_size(UI.fsSub)
+                                    .font_medium()
+                                    .text_color(c.accentText)
+                                    .child(
+                                      this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")
+                                    )
+                                );
+                            }
+                            const isDir = entry.endsWith("/");
+                            const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
+                            const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
+                            const isActiveInStage = Boolean(fk && fk === activeStageKey);
+                            const isOpenInStage = Boolean(fk && openKeys.has(fk));
                             return h_flex()
+                              .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
+                              .when(dragSafe, (el2) =>
+                                el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                              )
                               .w_full()
                               .h(36)
-                              .px(14)
-                              .bg(c.raised)
+                              .pr(12)
+                              .gap(9)
                               .items_center()
-                              .justify_center()
+                              .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                               .cursor_pointer()
-                              .hover((sh) => sh.bg(c.hover))
+                              .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
+                              .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
                               .child(
                                 div()
-                                  .text_size(UI.fsSub)
-                                  .font_medium()
-                                  .text_color(c.accentText)
-                                  .child(this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries"))
+                                  .w(3)
+                                  .h_full()
+                                  .flex_none()
+                                  .mr(2)
+                                  .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
+                              )
+                              .child(
+                                svg(I(isDir ? "folder" : "files"))
+                                  .w(15)
+                                  .h(15)
+                                  .flex_none()
+                                  .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
+                              )
+                              .child(
+                                flexTruncateText(entry, { size: UI.fsControl, color: isActiveInStage ? c.fg : c.muted })
+                              )
+                              .when(isOpenInStage && !isActiveInStage, (el2) =>
+                                el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
                               );
+                          })
+                      )
+                        .size_full()
+                        .on_item_click((entry, c2) => {
+                          if (!entry) return;
+                          if (entry === "__LOAD_MORE__") {
+                            c2.spawn(async (c3) => this.loadMore(c3));
+                          } else if (entry.endsWith("/")) {
+                            const sub = childPath(this.cwd || "/", entry);
+                            c2.spawn(async (c3) => {
+                              await this.loadFiles(sub, c3);
+                              c3.notify();
+                            });
+                          } else {
+                            const now = Date.now();
+                            const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
+                            this._lastClickEntry = entry;
+                            this._lastClickAt = now;
+                            this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
                           }
-                          const isDir = entry.endsWith("/");
-                          const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
-                          const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
-                          const isActiveInStage = Boolean(fk && fk === activeStageKey);
-                          const isOpenInStage = Boolean(fk && openKeys.has(fk));
-                          return h_flex()
-                            .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                            .when(dragSafe, (el2) =>
-                              el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
-                            )
-                            .w_full()
-                            .h(36)
-                            .pr(12)
-                            .gap(9)
-                            .items_center()
-                            .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
-                            .cursor_pointer()
-                            .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
-                            .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
-                            .child(
-                              div()
-                                .w(3)
-                                .h_full()
-                                .flex_none()
-                                .mr(2)
-                                .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
-                            )
-                            .child(
-                              svg(I(isDir ? "folder" : "files"))
-                                .w(15)
-                                .h(15)
-                                .flex_none()
-                                .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
-                            )
-                            .child(
-                              flexTruncateText(entry, { size: UI.fsControl, color: isActiveInStage ? c.fg : c.muted })
-                            )
-                            .when(isOpenInStage && !isActiveInStage, (el2) =>
-                              el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
-                            );
                         })
                     )
-                      .size_full()
-                      .on_item_click((entry, c2) => {
-                        if (!entry) return;
-                        if (entry === "__LOAD_MORE__") {
-                          c2.spawn(async (c3) => this.loadMore(c3));
-                        } else if (entry.endsWith("/")) {
-                          const sub = childPath(this.cwd || "/", entry);
-                          c2.spawn(async (c3) => {
-                            await this.loadFiles(sub, c3);
-                            c3.notify();
-                          });
-                        } else {
-                          const now = Date.now();
-                          const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
-                          this._lastClickEntry = entry;
-                          this._lastClickAt = now;
-                          this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
-                        }
-                      })
-                  )
-                  .child(Scrollbar.vertical("keep-files-list").viewport_from_layout().absolute().inset_0())
-              )
-          )
-          .when(this.hasMore && !q, (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .h(36)
-                .px(14)
-                .bg(c.raised)
-                .items_center()
-                .justify_between()
-                .child(
-                  div()
-                    .text_size(UI.fsSub)
-                    .text_color(c.dim)
-                    .child(
-                      t("files.showingOf", {
-                        shown: this.entries.length,
-                        total: this.partial ? `${this.total}+` : this.total,
-                      })
-                    )
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "files-load-more",
-                    label: this.loadingMore ? t("common.loading") : t("files.loadMore"),
-                    size: "xs",
-                    disabled: this.loadingMore,
-                    onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
-                  })
+                    .child(Scrollbar.vertical("keep-files-list").viewport_from_layout().absolute().inset_0())
                 )
             )
-          )
-      );
+            .when(this.hasMore && !q, (el) =>
+              el.child(
+                h_flex()
+                  .flex_none()
+                  .h(36)
+                  .px(14)
+                  .bg(c.raised)
+                  .items_center()
+                  .justify_between()
+                  .child(
+                    div()
+                      .text_size(UI.fsSub)
+                      .text_color(c.dim)
+                      .child(
+                        t("files.showingOf", {
+                          shown: this.entries.length,
+                          total: this.partial ? `${this.total}+` : this.total,
+                        })
+                      )
+                  )
+                  .child(
+                    zedBtn(c, {
+                      id: "files-load-more",
+                      label: this.loadingMore ? t("common.loading") : t("files.loadMore"),
+                      size: "xs",
+                      disabled: this.loadingMore,
+                      onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
+                    })
+                  )
+              )
+            )
+        );
+    });
   }
 }

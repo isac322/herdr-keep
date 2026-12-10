@@ -14,6 +14,7 @@ import {
   showSubAgent,
   closeProjectHome,
   zedBtn,
+  withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -225,88 +226,90 @@ export default class KeepToast extends View {
   }
 
   render(_cx: Context): Element {
-    if (this._suppressed || this._pendingCheck) return div();
-    const c = C();
-    const p = (props() ?? {}) as Record<string, any>;
-    const session = this.sessionToast(p);
-    if (session) return this.renderSession(c, p, session);
+    return withFrameSnapshot(() => {
+      if (this._suppressed || this._pendingCheck) return div();
+      const c = C();
+      const p = (props() ?? {}) as Record<string, any>;
+      const session = this.sessionToast(p);
+      if (session) return this.renderSession(c, p, session);
 
-    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
-    const command = login ? `hc machine login ${login[1]}` : null;
-    // A stale agent toast clicked after its terminal closed comes back as a host command error.
-    const ended = p.title === "agent.focus failed" && /^no running terminal /.test(String(p.body ?? ""));
-    const title = login
-      ? t("toast.needsLogin", { machine: login[1] })
-      : ended
-        ? t("toast.sessionEnded")
-        : (p.title ?? "");
-    const body = ended ? t("toast.sessionEndedBody") : p.body;
-    const level: ToastLevel = ended ? "info" : p.level;
-    const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
-    return this.frame(c, p)
-      .child(
-        p.icon
-          ? image(p.icon).w(18).h(18).flex_none()
-          : div()
-              .size(6)
-              .rounded_full()
-              .flex_none()
-              .bg(c[dotKey] ?? c.accent)
-      )
-      .child(
-        v_flex()
-          .flex_1()
-          .overflow_hidden()
-          .child(
-            (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
-              .font_semibold()
-              .text_size(UI.fsBody)
-              .text_color(c.fg)
-          )
-          .when(!login && Boolean(body), (el) =>
-            el.child(
-              (p.fitHeight
-                ? div().child(body)
-                : div()
-                    .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
-                    .overflow_hidden()
-                    .child(String(body).replace(/\s*\n\s*/g, " "))
+      const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
+      const command = login ? `hc machine login ${login[1]}` : null;
+      // A stale agent toast clicked after its terminal closed comes back as a host command error.
+      const ended = p.title === "agent.focus failed" && /^no running terminal /.test(String(p.body ?? ""));
+      const title = login
+        ? t("toast.needsLogin", { machine: login[1] })
+        : ended
+          ? t("toast.sessionEnded")
+          : (p.title ?? "");
+      const body = ended ? t("toast.sessionEndedBody") : p.body;
+      const level: ToastLevel = ended ? "info" : p.level;
+      const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
+      return this.frame(c, p)
+        .child(
+          p.icon
+            ? image(p.icon).w(18).h(18).flex_none()
+            : div()
+                .size(6)
+                .rounded_full()
+                .flex_none()
+                .bg(c[dotKey] ?? c.accent)
+        )
+        .child(
+          v_flex()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+              (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
+                .font_semibold()
+                .text_size(UI.fsBody)
+                .text_color(c.fg)
+            )
+            .when(!login && Boolean(body), (el) =>
+              el.child(
+                (p.fitHeight
+                  ? div().child(body)
+                  : div()
+                      .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
+                      .overflow_hidden()
+                      .child(String(body).replace(/\s*\n\s*/g, " "))
+                )
+                  .text_size(UI.fsSub)
+                  .text_color(c.muted)
               )
-                .text_size(UI.fsSub)
-                .text_color(c.muted)
             )
-          )
-          .when(Boolean(login), (el) =>
-            el.child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .tooltip(command!)
-                    .text_size(UI.fsSub)
-                    .text_color(c.muted)
-                    .child(command!)
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "toast-login-copy",
-                    label: this.copied ? "Copied" : "Copy",
-                    size: "xs",
-                    variant: "default",
-                    onClick: (_e, cx) => {
-                      cx.stop_propagation();
-                      cx.write_to_clipboard(command!);
-                      this.copied = true;
-                      cx.notify();
-                    },
-                  })
-                )
+            .when(Boolean(login), (el) =>
+              el.child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .tooltip(command!)
+                      .text_size(UI.fsSub)
+                      .text_color(c.muted)
+                      .child(command!)
+                  )
+                  .child(
+                    zedBtn(c, {
+                      id: "toast-login-copy",
+                      label: this.copied ? "Copied" : "Copy",
+                      size: "xs",
+                      variant: "default",
+                      onClick: (_e, cx) => {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(command!);
+                        this.copied = true;
+                        cx.notify();
+                      },
+                    })
+                  )
+              )
             )
-          )
-      );
+        );
+    });
   }
 }

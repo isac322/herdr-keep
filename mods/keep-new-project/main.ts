@@ -50,6 +50,7 @@ import {
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
   t,
+  withFrameSnapshot,
   type UnifiedProject,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
@@ -645,507 +646,516 @@ export default class KeepNewProject extends View {
   }
 
   render(cx: Context): Element {
-    const c = C();
-    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
-      return renderKeepLayoutRequiredDialog(c, {
-        id: "np-keep-required",
-        title: t("palette.newProject"),
-        focusHandle: this.handle,
-        onClose: () => closeOverlay(props()?.overlay),
-      });
-    }
-    const machineOpts = getMachineOptions();
+    return withFrameSnapshot(() => {
+      const c = C();
+      const showFavicons = getSettings().showRepoFavicons !== false;
+      if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+        return renderKeepLayoutRequiredDialog(c, {
+          id: "np-keep-required",
+          title: t("palette.newProject"),
+          focusHandle: this.handle,
+          onClose: () => closeOverlay(props()?.overlay),
+        });
+      }
+      const machineOpts = getMachineOptions();
 
-    if (this.browsing) {
+      if (this.browsing) {
+        return zedDialogFrame(c, {
+          id: "keep-new-project-card",
+          width: 600,
+          height: 440,
+          onClose: () => {
+            this.browsing = false;
+            this.queryInput.focus();
+            cx.notify();
+          },
+          focusHandle: this.handle,
+          onKeyDown: (ev, c2) => {
+            const nk = normalizeKey(ev);
+            if (nk.key === "escape" && nk.unmodified) {
+              c2?.stop_propagation?.();
+              this.browsing = false;
+              this.queryInput.focus();
+              (c2 || cx).notify();
+            }
+          },
+          child: this.browser.render(
+            c,
+            {
+              onCancel: (c2) => {
+                this.browsing = false;
+                this.queryInput.focus();
+                (c2 || cx).notify();
+              },
+              onSelect: (chosen, c2) => {
+                if (!isKeepLayoutActive()) {
+                  this._keepLayoutRequired = true;
+                  (c2 || cx).notify();
+                  return;
+                }
+                this.browsing = false;
+                this.finishAdd({ folder: chosen, machine: this.machine });
+              },
+            },
+            cx
+          ),
+        });
+      }
+
+      const items = this.getItems();
+      const safeIdx = items.length > 0 ? Math.max(0, Math.min(this.selectedIdx, items.length - 1)) : -1;
+      const noMatches = items.length === 0;
+      const existingUnified = getUnifiedProjects().filter((up) => !up.isScratch);
+      const activeItem = safeIdx >= 0 ? items[safeIdx] : null;
+      const activeMatch = activeItem
+        ? this.getMatchedItemInfo(activeItem, this.machine ?? null, existingUnified)
+        : null;
+      const selectedAlreadyBound = Boolean(activeMatch?.alreadyBound);
+      const selectedWillMerge = Boolean(activeMatch?.willMerge);
+      const curHealth = getMachineHealth(this.machine);
+      const machineNotice = !curHealth.online
+        ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
+        : this.fallbackNotice;
+      const pickLabel =
+        !this.machine && isMacPlatform()
+          ? t("newProject.finderBtn")
+          : this.machine
+            ? t("newProject.browseRemoteBtn")
+            : t("newProject.browse");
+
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 600,
-        height: 440,
-        onClose: () => {
-          this.browsing = false;
-          this.queryInput.focus();
-          cx.notify();
-        },
+        width: 520,
+        height: 400,
+        onClose: () => closeOverlay(props()?.overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
-            this.browsing = false;
-            this.queryInput.focus();
-            (c2 || cx).notify();
+            if (this.query.length > 0) {
+              this.query = "";
+              this.error = null;
+              this.selectedIdx = 0;
+              this.queryInput.set_value("");
+              this.queryInput.focus();
+              c2.notify();
+            } else {
+              closeOverlay(props()?.overlay);
+            }
+          } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && items.length > 0) {
+            c2?.stop_propagation?.();
+            this.selectedIdx = (safeIdx + 1) % items.length;
+            this.listScroll?.scroll_to_item?.(this.selectedIdx);
+            c2.notify();
+          } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && items.length > 0) {
+            c2?.stop_propagation?.();
+            this.selectedIdx = (safeIdx - 1 + items.length) % items.length;
+            this.listScroll?.scroll_to_item?.(this.selectedIdx);
+            c2.notify();
+          } else if (nk.key === "enter" && nk.unmodified) {
+            c2?.stop_propagation?.();
+            this.triggerSubmit(c2);
           }
         },
-        child: this.browser.render(
-          c,
-          {
-            onCancel: (c2) => {
-              this.browsing = false;
-              this.queryInput.focus();
-              (c2 || cx).notify();
-            },
-            onSelect: (chosen, c2) => {
-              if (!isKeepLayoutActive()) {
-                this._keepLayoutRequired = true;
-                (c2 || cx).notify();
-                return;
-              }
-              this.browsing = false;
-              this.finishAdd({ folder: chosen, machine: this.machine });
-            },
-          },
-          cx
-        ),
-      });
-    }
-
-    const items = this.getItems();
-    const safeIdx = items.length > 0 ? Math.max(0, Math.min(this.selectedIdx, items.length - 1)) : -1;
-    const noMatches = items.length === 0;
-    const existingUnified = getUnifiedProjects().filter((up) => !up.isScratch);
-    const activeItem = safeIdx >= 0 ? items[safeIdx] : null;
-    const activeMatch = activeItem ? this.getMatchedItemInfo(activeItem, this.machine ?? null, existingUnified) : null;
-    const selectedAlreadyBound = Boolean(activeMatch?.alreadyBound);
-    const selectedWillMerge = Boolean(activeMatch?.willMerge);
-    const curHealth = getMachineHealth(this.machine);
-    const machineNotice = !curHealth.online
-      ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
-      : this.fallbackNotice;
-    const pickLabel =
-      !this.machine && isMacPlatform()
-        ? t("newProject.finderBtn")
-        : this.machine
-          ? t("newProject.browseRemoteBtn")
-          : t("newProject.browse");
-
-    return zedDialogFrame(c, {
-      id: "keep-new-project-card",
-      width: 520,
-      height: 400,
-      onClose: () => closeOverlay(props()?.overlay),
-      focusHandle: this.handle,
-      onKeyDown: (ev, c2) => {
-        const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) {
-          c2?.stop_propagation?.();
-          if (this.query.length > 0) {
-            this.query = "";
-            this.error = null;
-            this.selectedIdx = 0;
-            this.queryInput.set_value("");
-            this.queryInput.focus();
-            c2.notify();
-          } else {
-            closeOverlay(props()?.overlay);
-          }
-        } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && items.length > 0) {
-          c2?.stop_propagation?.();
-          this.selectedIdx = (safeIdx + 1) % items.length;
-          this.listScroll?.scroll_to_item?.(this.selectedIdx);
-          c2.notify();
-        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && items.length > 0) {
-          c2?.stop_propagation?.();
-          this.selectedIdx = (safeIdx - 1 + items.length) % items.length;
-          this.listScroll?.scroll_to_item?.(this.selectedIdx);
-          c2.notify();
-        } else if (nk.key === "enter" && nk.unmodified) {
-          c2?.stop_propagation?.();
-          this.triggerSubmit(c2);
-        }
-      },
-      child: v_flex()
-        .size_full()
-        .bg(c.popover)
-        .overflow_hidden()
-        // 1. Flush Top Host Selector Bar + Full-Bleed Close Key
-        .child(
-          h_flex()
-            .flex_none()
-            .h(36)
-            .p(0)
-            .gap(0)
-            .bg(c.chrome)
-            .items_center()
-            .justify_between()
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .h_full()
-                .p(0)
-                .gap(0)
-                .items_center()
-                .children(
-                  machineOpts.map((m) => {
-                    const on = (this.machine ?? null) === m.name;
-                    const h = getMachineHealth(m.name);
-                    const dotColor = h.online
-                      ? c.done
-                      : h.state === "not_installed" || h.state === "mismatch"
-                        ? c.error
-                        : c.blocked;
-                    const icon = m.name ? "server" : "monitor";
-                    return h_flex()
-                      .id(`np-m-${m.name || "local"}`)
+        child: v_flex()
+          .size_full()
+          .bg(c.popover)
+          .overflow_hidden()
+          // 1. Flush Top Host Selector Bar + Full-Bleed Close Key
+          .child(
+            h_flex()
+              .flex_none()
+              .h(36)
+              .p(0)
+              .gap(0)
+              .bg(c.chrome)
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .h_full()
+                  .p(0)
+                  .gap(0)
+                  .items_center()
+                  .children(
+                    machineOpts.map((m) => {
+                      const on = (this.machine ?? null) === m.name;
+                      const h = getMachineHealth(m.name);
+                      const dotColor = h.online
+                        ? c.done
+                        : h.state === "not_installed" || h.state === "mismatch"
+                          ? c.error
+                          : c.blocked;
+                      const icon = m.name ? "server" : "monitor";
+                      return h_flex()
+                        .id(`np-m-${m.name || "local"}`)
+                        .h_full()
+                        .px(10)
+                        .gap(5)
+                        .items_center()
+                        .bg(on ? c.selected : c.chrome)
+                        .border_b(on ? 2 : 0)
+                        .border_color(c.accent)
+                        .cursor_pointer()
+                        .hover((sh) => {
+                          if (!on) sh.bg(c.hover);
+                        })
+                        .on_click((_e, c2) => this.selectMachine(m.name, c2))
+                        .child(
+                          svg(I(icon))
+                            .w(12)
+                            .h(12)
+                            .text_color(on ? c.accentText : c.muted)
+                        )
+                        .child(
+                          div()
+                            .text_size(UI.fsControl)
+                            .font_medium()
+                            .text_color(on ? c.fg : c.muted)
+                            .child(formatHostLabel(m.name))
+                        )
+                        .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(dotColor)));
+                    })
+                  )
+                  .child(
+                    h_flex()
+                      .id("np-m-add")
                       .h_full()
-                      .px(10)
-                      .gap(5)
+                      .px(8)
+                      .gap(4)
                       .items_center()
-                      .bg(on ? c.selected : c.chrome)
-                      .border_b(on ? 2 : 0)
+                      .cursor_pointer()
+                      .hover((sh) => sh.bg(c.hover))
+                      .on_click(() => {
+                        closeOverlay(props()?.overlay);
+                        run("mod.open", { name: "machine-add" });
+                      })
+                      .child(svg(I("plus")).w(12).h(12).text_color(c.muted))
+                      .child(
+                        div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(t("newProject.hostShort"))
+                      )
+                  )
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "np-close",
+                  icon: "x",
+                  tip: t("common.close"),
+                  flush: true,
+                  bg: c.raised,
+                  size: 36,
+                  iconSize: 14,
+                  onClick: () => closeOverlay(props()?.overlay),
+                })
+              )
+          )
+          // 2. Stepped Search / Path / Git URL Input + Flush Browse Button
+          .child(
+            zedInputBar(c, {
+              input: this.queryInput,
+              cx,
+              h: 36,
+              flush: true,
+              textSize: UI.fsBody,
+              leading: h_flex()
+                .flex_none()
+                .w(34)
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(svg(I("search")).w(14).h(14).text_color(c.muted)),
+              trailing: [
+                this.query.length > 0 &&
+                  zedIconBtn(c, {
+                    id: "np-query-clear",
+                    icon: "x",
+                    tip: t("browser.clearFilterTip"),
+                    flush: true,
+                    size: 32,
+                    iconSize: 12,
+                    onClick: (_e, c2) => {
+                      this.query = "";
+                      this.error = null;
+                      this.selectedIdx = 0;
+                      this.queryInput.set_value("");
+                      this.queryInput.focus();
+                      c2.notify();
+                    },
+                  }),
+                zedBtn(c, {
+                  id: "np-browse",
+                  label: pickLabel,
+                  icon: "folder",
+                  flush: true,
+                  minW: 88,
+                  onClick: (_e, c2) => {
+                    const runBrowse = (c3: AsyncContext) => this.browse(c3);
+                    if (this._scope?.spawn) this._scope.spawn(runBrowse);
+                    else c2.spawn(runBrowse);
+                  },
+                }),
+              ],
+            })
+          )
+          // 3. Borderless Zebra Repo / Action List
+          .when(Boolean(machineNotice), (el) =>
+            el.child(
+              h_flex()
+                .id("np-offline-fallback")
+                .flex_none()
+                .w_full()
+                .px(11)
+                .py(5)
+                .gap(6)
+                .bg(c.blockedSurface)
+                .items_center()
+                .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
+                .child(flexTruncateText(machineNotice!, { size: UI.fsMeta, color: c.blocked }))
+            )
+          )
+          .child(
+            v_flex()
+              .id("np-list")
+              .track_scroll(this.listScroll!)
+              .flex_1()
+              .min_h(0)
+              .overflow_y_scrollbar()
+              .p(0)
+              .gap(0)
+              .bg(c.popover)
+              .when(this.scanning && items.length === 0 && !this.query.trim(), (el) =>
+                el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning")))
+              )
+              .when(!this.scanning && items.length === 0, (el) =>
+                el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.noMatches")))
+              )
+              .children(
+                items.map((item, i) => {
+                  const on = i === safeIdx;
+                  const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
+                  const badgeTxt = match.branchBadge;
+                  const prov = match.provenance;
+                  const provColor =
+                    prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
+                  const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
+                  return (
+                    v_flex()
+                      .id(item.id)
+                      .w_full()
+                      .flex_none()
+                      .h(46)
+                      .px(11)
+                      .border_l(on ? 3 : 0)
                       .border_color(c.accent)
+                      .bg(on ? c.selected : i % 2 === 1 ? c.rowAlt : "#00000000")
+                      .justify_center()
+                      .gap(2)
                       .cursor_pointer()
                       .hover((sh) => {
                         if (!on) sh.bg(c.hover);
                       })
-                      .on_click((_e, c2) => this.selectMachine(m.name, c2))
+                      .on_click((ev, c2) => {
+                        this.selectedIdx = i;
+                        this.error = null;
+                        this.queryInput.focus();
+                        c2.notify();
+                        if (ev?.click_count >= 2) this.triggerSubmit(c2);
+                      })
+                      // Line 1: [16px icon] name ... [branch zedPill maxW:154] [↵]
                       .child(
-                        svg(I(icon))
-                          .w(12)
-                          .h(12)
-                          .text_color(on ? c.accentText : c.muted)
-                      )
-                      .child(
-                        div()
-                          .text_size(UI.fsControl)
-                          .font_medium()
-                          .text_color(on ? c.fg : c.muted)
-                          .child(formatHostLabel(m.name))
-                      )
-                      .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(dotColor)));
-                  })
-                )
-                .child(
-                  h_flex()
-                    .id("np-m-add")
-                    .h_full()
-                    .px(8)
-                    .gap(4)
-                    .items_center()
-                    .cursor_pointer()
-                    .hover((sh) => sh.bg(c.hover))
-                    .on_click(() => {
-                      closeOverlay(props()?.overlay);
-                      run("mod.open", { name: "machine-add" });
-                    })
-                    .child(svg(I("plus")).w(12).h(12).text_color(c.muted))
-                    .child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(t("newProject.hostShort")))
-                )
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "np-close",
-                icon: "x",
-                tip: t("common.close"),
-                flush: true,
-                bg: c.raised,
-                size: 36,
-                iconSize: 14,
-                onClick: () => closeOverlay(props()?.overlay),
-              })
-            )
-        )
-        // 2. Stepped Search / Path / Git URL Input + Flush Browse Button
-        .child(
-          zedInputBar(c, {
-            input: this.queryInput,
-            cx,
-            h: 36,
-            flush: true,
-            textSize: UI.fsBody,
-            leading: h_flex()
-              .flex_none()
-              .w(34)
-              .h_full()
-              .items_center()
-              .justify_center()
-              .child(svg(I("search")).w(14).h(14).text_color(c.muted)),
-            trailing: [
-              this.query.length > 0 &&
-                zedIconBtn(c, {
-                  id: "np-query-clear",
-                  icon: "x",
-                  tip: t("browser.clearFilterTip"),
-                  flush: true,
-                  size: 32,
-                  iconSize: 12,
-                  onClick: (_e, c2) => {
-                    this.query = "";
-                    this.error = null;
-                    this.selectedIdx = 0;
-                    this.queryInput.set_value("");
-                    this.queryInput.focus();
-                    c2.notify();
-                  },
-                }),
-              zedBtn(c, {
-                id: "np-browse",
-                label: pickLabel,
-                icon: "folder",
-                flush: true,
-                minW: 88,
-                onClick: (_e, c2) => {
-                  const runBrowse = (c3: AsyncContext) => this.browse(c3);
-                  if (this._scope?.spawn) this._scope.spawn(runBrowse);
-                  else c2.spawn(runBrowse);
-                },
-              }),
-            ],
-          })
-        )
-        // 3. Borderless Zebra Repo / Action List
-        .when(Boolean(machineNotice), (el) =>
-          el.child(
-            h_flex()
-              .id("np-offline-fallback")
-              .flex_none()
-              .w_full()
-              .px(11)
-              .py(5)
-              .gap(6)
-              .bg(c.blockedSurface)
-              .items_center()
-              .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-              .child(flexTruncateText(machineNotice!, { size: UI.fsMeta, color: c.blocked }))
-          )
-        )
-        .child(
-          v_flex()
-            .id("np-list")
-            .track_scroll(this.listScroll!)
-            .flex_1()
-            .min_h(0)
-            .overflow_y_scrollbar()
-            .p(0)
-            .gap(0)
-            .bg(c.popover)
-            .when(this.scanning && items.length === 0 && !this.query.trim(), (el) =>
-              el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning")))
-            )
-            .when(!this.scanning && items.length === 0, (el) =>
-              el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.noMatches")))
-            )
-            .children(
-              items.map((item, i) => {
-                const on = i === safeIdx;
-                const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
-                const badgeTxt = match.branchBadge;
-                const prov = match.provenance;
-                const provColor = prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
-                const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
-                return (
-                  v_flex()
-                    .id(item.id)
-                    .w_full()
-                    .flex_none()
-                    .h(46)
-                    .px(11)
-                    .border_l(on ? 3 : 0)
-                    .border_color(c.accent)
-                    .bg(on ? c.selected : i % 2 === 1 ? c.rowAlt : "#00000000")
-                    .justify_center()
-                    .gap(2)
-                    .cursor_pointer()
-                    .hover((sh) => {
-                      if (!on) sh.bg(c.hover);
-                    })
-                    .on_click((ev, c2) => {
-                      this.selectedIdx = i;
-                      this.error = null;
-                      this.queryInput.focus();
-                      c2.notify();
-                      if (ev?.click_count >= 2) this.triggerSubmit(c2);
-                    })
-                    // Line 1: [16px icon] name ... [branch zedPill maxW:154] [↵]
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(8)
-                            .items_center()
-                            .child(
-                              item.icon
-                                ? div()
-                                    .w(16)
-                                    .h(16)
-                                    .bg(c.raised)
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(svg(I(item.icon)).w(11).h(11).text_color(c.accentText))
-                                : renderProjectIcon(item.name, {
-                                    size: 16,
-                                    c,
-                                    color: (match.displayProj?.color as `#${string}` | null) || null,
-                                    faviconPath: match.displayProj?.faviconPath || null,
-                                    faviconMachine: match.displayProj?.faviconMachine ?? null,
-                                    icon: match.displayProj?.icon || null,
-                                    seed:
-                                      match.itemIdentity ||
-                                      match.displayProj?.repoIdentity ||
-                                      match.canonPath ||
-                                      item.name,
-                                  })
-                            )
-                            .child(
-                              flexTruncateText(item.name, {
-                                size: UI.fsBody,
-                                weight: "medium",
-                                color: on ? c.fg : c.muted,
-                                flex: false,
-                              })
-                            )
-                        )
-                        .child(
-                          h_flex()
-                            .flex_none()
-                            .gap(6)
-                            .items_center()
-                            .when(Boolean(badgeTxt), (e2) =>
-                              e2.child(
-                                zedPill(c, {
-                                  label: badgeTxt!,
-                                  tone: item.kind === "repo" || match.branchBadge !== item.badge ? "done" : "neutral",
-                                  surface: "raised",
-                                  size: "xs",
-                                  maxW: 154,
+                        h_flex()
+                          .w_full()
+                          .min_w(0)
+                          .items_center()
+                          .justify_between()
+                          .gap(8)
+                          .child(
+                            h_flex()
+                              .flex_1()
+                              .min_w(0)
+                              .gap(8)
+                              .items_center()
+                              .child(
+                                item.icon
+                                  ? div()
+                                      .w(16)
+                                      .h(16)
+                                      .bg(c.raised)
+                                      .flex_none()
+                                      .flex()
+                                      .items_center()
+                                      .justify_center()
+                                      .child(svg(I(item.icon)).w(11).h(11).text_color(c.accentText))
+                                  : renderProjectIcon(item.name, {
+                                      size: 16,
+                                      c,
+                                      showFavicons,
+                                      color: (match.displayProj?.color as `#${string}` | null) || null,
+                                      faviconPath: match.displayProj?.faviconPath || null,
+                                      faviconMachine: match.displayProj?.faviconMachine ?? null,
+                                      icon: match.displayProj?.icon || null,
+                                      seed:
+                                        match.itemIdentity ||
+                                        match.displayProj?.repoIdentity ||
+                                        match.canonPath ||
+                                        item.name,
+                                    })
+                              )
+                              .child(
+                                flexTruncateText(item.name, {
+                                  size: UI.fsBody,
+                                  weight: "medium",
+                                  color: on ? c.fg : c.muted,
+                                  flex: false,
                                 })
                               )
-                            )
-                            .child(
-                              h_flex()
-                                .w(18)
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .when(on, (e2) => e2.child(zedKbd(c, "↵")))
-                            )
-                        )
-                    )
-                    // Line 2 (pl 24): displayPath ... [icon + quiet provenance]
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .pl(24)
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .child(
-                          flexTruncateText(displayPath, {
-                            size: UI.fsMeta,
-                            color: c.dim,
-                          })
-                        )
-                        .when(Boolean(prov), (e2) =>
-                          e2.child(
+                          )
+                          .child(
                             h_flex()
-                              .max_w(260)
-                              .min_w(0)
-                              .overflow_hidden()
-                              .gap(4)
+                              .flex_none()
+                              .gap(6)
                               .items_center()
-                              .child(svg(I(prov!.icon)).w(11).h(11).flex_none().text_color(provColor))
+                              .when(Boolean(badgeTxt), (e2) =>
+                                e2.child(
+                                  zedPill(c, {
+                                    label: badgeTxt!,
+                                    tone: item.kind === "repo" || match.branchBadge !== item.badge ? "done" : "neutral",
+                                    surface: "raised",
+                                    size: "xs",
+                                    maxW: 154,
+                                  })
+                                )
+                              )
                               .child(
-                                div().min_w(0).truncate().text_size(UI.fsMeta).text_color(provColor).child(prov!.text)
+                                h_flex()
+                                  .w(18)
+                                  .flex_none()
+                                  .items_center()
+                                  .justify_center()
+                                  .when(on, (e2) => e2.child(zedKbd(c, "↵")))
                               )
                           )
-                        )
-                    )
-                );
-              })
+                      )
+                      // Line 2 (pl 24): displayPath ... [icon + quiet provenance]
+                      .child(
+                        h_flex()
+                          .w_full()
+                          .min_w(0)
+                          .pl(24)
+                          .items_center()
+                          .justify_between()
+                          .gap(8)
+                          .child(
+                            flexTruncateText(displayPath, {
+                              size: UI.fsMeta,
+                              color: c.dim,
+                            })
+                          )
+                          .when(Boolean(prov), (e2) =>
+                            e2.child(
+                              h_flex()
+                                .max_w(260)
+                                .min_w(0)
+                                .overflow_hidden()
+                                .gap(4)
+                                .items_center()
+                                .child(svg(I(prov!.icon)).w(11).h(11).flex_none().text_color(provColor))
+                                .child(
+                                  div().min_w(0).truncate().text_size(UI.fsMeta).text_color(provColor).child(prov!.text)
+                                )
+                            )
+                          )
+                      )
+                  );
+                })
+              )
+          )
+          // Inline validation / clone error banner
+          .when(Boolean(this.error), (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .w_full()
+                .px(11)
+                .py(6)
+                .gap(6)
+                .bg(c.errorSurface)
+                .items_center()
+                .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
+                .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
             )
-        )
-        // Inline validation / clone error banner
-        .when(Boolean(this.error), (el) =>
-          el.child(
+          )
+          // 4. Full-Bleed Footer Bar
+          .child(
             h_flex()
               .flex_none()
               .w_full()
-              .px(11)
-              .py(6)
-              .gap(6)
-              .bg(c.errorSurface)
+              .h(36)
+              .p(0)
+              .gap(0)
+              .bg(c.chrome)
               .items_center()
-              .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-              .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
-          )
-        )
-        // 4. Full-Bleed Footer Bar
-        .child(
-          h_flex()
-            .flex_none()
-            .w_full()
-            .h(36)
-            .p(0)
-            .gap(0)
-            .bg(c.chrome)
-            .items_center()
-            .justify_between()
-            .child(
-              h_flex()
-                .id("np-open-tab")
-                .h_full()
-                .px(11)
-                .gap(6)
-                .items_center()
-                .bg(this.openTabNow ? c.selected : c.chrome)
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .on_click((_e, c2) => {
-                  this.openTabNow = !this.openTabNow;
-                  updateSettings({ addProjectOpenHome: this.openTabNow });
-                  this.queryInput.focus();
-                  c2.notify();
+              .justify_between()
+              .child(
+                h_flex()
+                  .id("np-open-tab")
+                  .h_full()
+                  .px(11)
+                  .gap(6)
+                  .items_center()
+                  .bg(this.openTabNow ? c.selected : c.chrome)
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_click((_e, c2) => {
+                    this.openTabNow = !this.openTabNow;
+                    updateSettings({ addProjectOpenHome: this.openTabNow });
+                    this.queryInput.focus();
+                    c2.notify();
+                  })
+                  .child(
+                    div()
+                      .w(14)
+                      .h(14)
+                      .rounded(0)
+                      .border_1()
+                      .border_color(this.openTabNow ? c.accent : c.borderStrong)
+                      .bg(this.openTabNow ? c.accent : "#00000000")
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(10).h(10).text_color(c.accentFg)))
+                  )
+                  .child(
+                    div()
+                      .text_size(UI.fsControl)
+                      .font_medium()
+                      .text_color(this.openTabNow ? c.fg : c.muted)
+                      .child(t("newProject.openHomeAfterAdd"))
+                  )
+              )
+              .child(
+                zedBtn(c, {
+                  id: "np-submit",
+                  label: selectedAlreadyBound
+                    ? t("projectHome.openTip")
+                    : this._submitting
+                      ? t("newProject.cloning")
+                      : selectedWillMerge
+                        ? t("newProject.ctaLinkAdd")
+                        : `+ ${t("newProject.addBtn")}`,
+                  kbd: this._submitting ? null : "↵",
+                  variant: "primary",
+                  flush: true,
+                  minW: 108,
+                  disabled: noMatches || this._submitting,
+                  onClick: (_e, c2) => this.triggerSubmit(c2),
                 })
-                .child(
-                  div()
-                    .w(14)
-                    .h(14)
-                    .rounded(0)
-                    .border_1()
-                    .border_color(this.openTabNow ? c.accent : c.borderStrong)
-                    .bg(this.openTabNow ? c.accent : "#00000000")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(10).h(10).text_color(c.accentFg)))
-                )
-                .child(
-                  div()
-                    .text_size(UI.fsControl)
-                    .font_medium()
-                    .text_color(this.openTabNow ? c.fg : c.muted)
-                    .child(t("newProject.openHomeAfterAdd"))
-                )
-            )
-            .child(
-              zedBtn(c, {
-                id: "np-submit",
-                label: selectedAlreadyBound
-                  ? t("projectHome.openTip")
-                  : this._submitting
-                    ? t("newProject.cloning")
-                    : selectedWillMerge
-                      ? t("newProject.ctaLinkAdd")
-                      : `+ ${t("newProject.addBtn")}`,
-                kbd: this._submitting ? null : "↵",
-                variant: "primary",
-                flush: true,
-                minW: 108,
-                disabled: noMatches || this._submitting,
-                onClick: (_e, c2) => this.triggerSubmit(c2),
-              })
-            )
-        ),
+              )
+          ),
+      });
     });
   }
 }

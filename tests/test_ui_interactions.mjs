@@ -3318,7 +3318,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     // Escape returns focus to focused terminal
     const savedFocused = host.focused;
     host.focused = { space: "sp1", tab: "tb1", pane: "p4", terminal: "term4", shown: "term9" };
-    let runsAt = host.runs.length;
+    const runsAt = host.runs.length;
     pressEscapeViewer(fv, fvCx);
     assert.deepEqual(plain(host.runs.slice(runsAt)), [
       { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
@@ -10149,7 +10149,7 @@ console.log(
     // Option A animates width 0 <-> 44 on an always-mounted reveal wrapper only when hovered.
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
     let subTree = subView.render(subCx);
-    let subIds = collectIds(subTree);
+    const subIds = collectIds(subTree);
     assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
     assert.ok(subIds.includes("subtab-actions-reveal-sub-a"));
     const revClosed = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
@@ -10366,7 +10366,7 @@ console.log(
   const savedSettings = JSON.parse(JSON.stringify(core.getSettings()));
   const savedOverrides = JSON.parse(JSON.stringify(core.getMachineOverrides?.() || {}));
   try {
-    let settingsScheduled = [];
+    const settingsScheduled = [];
     let settingsCanceled = 0;
     const setCx = Object.assign(makeCx(), {
       timer: {
@@ -10568,14 +10568,14 @@ console.log(
     const revealWidths = (tree) =>
       wtNames.map((_, i) => findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node?._meta?.props?.w);
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
-    let tActiveB = subView.render(subCx);
+    const tActiveB = subView.render(subCx);
     assert.deepEqual(
       revealWidths(tActiveB),
       [0, 0, 0, 0, 0, 0],
       "active tab alone leaves every reveal wrapper at w(0)"
     );
     hoverElement(tActiveB, "subtab-child-1", true);
-    let tHoverB = subView.render(subCx);
+    const tHoverB = subView.render(subCx);
     assert.deepEqual(
       revealWidths(tHoverB),
       [0, 44, 0, 0, 0, 0],
@@ -10591,7 +10591,7 @@ console.log(
       "B inner slot has constant width 44px"
     );
     hoverElement(tHoverB, "subtab-child-2", true);
-    let tHoverC = subView.render(subCx);
+    const tHoverC = subView.render(subCx);
     assert.deepEqual(
       revealWidths(tHoverC),
       [0, 0, 44, 0, 0, 0],
@@ -13326,6 +13326,385 @@ assert.equal(
     core.updateSettings(savedSettings24);
     core.mutateState((d) => {
       Object.assign(d, savedState24);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 25. Frame Snapshot FFI Budget, 15s Cache Fix & Resize 16px Deadband Regression Gate
+// ---------------------------------------------------------------------------
+{
+  const savedSpaces25 = host.spaces;
+  const savedPanes25 = host.panes;
+  const savedTerms25 = host.terminals;
+  const savedAgents25 = host.agents;
+  const savedMachines25 = host.machines;
+  const savedFocused25 = host.focused;
+  const savedLayout25 = host.layout;
+  const savedProps25 = host.props;
+  const savedSettings25 = core.getSettings();
+  const savedState25 = core.getState();
+  const savedHdrW25 = host.shared.get("keep.hdrW");
+  const savedSideW25 = host.shared.get("keep.sideW");
+  const savedStateRev25 = host.shared.get("keep.stateRev");
+  const savedNotice25 = host.shared.get("keep.sessionNoticeSeen");
+  const savedFocusTrack25 = host.shared.get("keep.focusTrack");
+  const origDateNow25 = Date.now;
+  const origSharedGet25 = host.shared.get.bind(host.shared);
+  const origSharedSet25 = host.shared.set.bind(host.shared);
+  const origWinDesc25 = Object.getOwnPropertyDescriptor(host, "window");
+  const origSetDesc25 = Object.getOwnPropertyDescriptor(host, "settings");
+  const origHomeDesc25 = Object.getOwnPropertyDescriptor(host, "home");
+
+  const ffiCounts = { sharedGet: 0, sharedSet: 0, window: 0, settings: 0, home: 0 };
+  const resetCounts = () => {
+    ffiCounts.sharedGet = 0;
+    ffiCounts.sharedSet = 0;
+    ffiCounts.window = 0;
+    ffiCounts.settings = 0;
+    ffiCounts.home = 0;
+  };
+  const wrapProp = (prop, origDesc) => {
+    const val = origDesc && "value" in origDesc ? origDesc.value : host[prop];
+    Object.defineProperty(host, prop, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        ffiCounts[prop]++;
+        return val;
+      },
+    });
+  };
+
+  let sbPerf = null;
+  let hdPerf = null;
+  let pfPerf = null;
+  let sbSnooze = null;
+  let hdResize = null;
+  let sbResize = null;
+
+  try {
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+    ];
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "c-gpu", state: "connected", protocol_version: 2 },
+    ]);
+    host.shared.set("keep.machineHomes", { "gpu-box": "/home/tester" });
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.rpcActionFlight", {});
+
+    const spaces60 = [];
+    const panes100 = [];
+    const terms100 = [];
+    const agents100 = [];
+    const threads100 = {};
+    const projects60 = {};
+    const gitCache60 = {};
+    const prCache60 = {};
+    const liveViews100 = {};
+    const now25 = origDateNow25();
+
+    for (let p = 0; p < 60; p++) {
+      const machine = p < 20 ? null : "gpu-box";
+      const folder = machine ? `/data/repos/r-${p}` : `/Users/tester/dev/r-${p}`;
+      const pKey = `${machine || "local"}::${folder}`;
+      projects60[pKey] = { key: pKey, machine, name: `r-${p}`, folder };
+      gitCache60[pKey] = {
+        cwd: folder,
+        root: folder,
+        branch: `feat/work-${p}`,
+        isGit: true,
+        isWorktree: p % 3 === 0,
+        dirty: p % 2 === 0,
+        aheadCount: p % 4,
+        repoIdentity: `github.com/org/r-${p}`,
+      };
+      prCache60[`${machine || "local"}::${folder}:feat/work-${p}`] = {
+        number: 100 + p,
+        state: "OPEN",
+        title: `PR ${p}`,
+        url: `https://github.com/org/r-${p}/pull/${100 + p}`,
+        additions: 12,
+        deletions: 4,
+        root: folder,
+        machine,
+      };
+      const spId = `sp-25-${p}`;
+      const spTabs = [];
+      const tCount = p < 40 ? 2 : 1;
+      for (let ti = 0; ti < tCount; ti++) {
+        const idx = p * 2 + ti;
+        const tabId = `tab-25-${idx}`;
+        const termAddr = `${machine ? `${machine}/` : ""}t-25-${idx}`;
+        const status =
+          idx % 10 === 0 ? "pending_approval" : idx % 7 === 0 ? "working" : idx % 5 === 0 ? "completed" : "idle";
+        const settled = idx >= 70 && idx < 85;
+        const snoozedUntil = idx >= 85 ? now25 + 3600000 : null;
+        spTabs.push({ id: tabId, name: `Thread ${idx}`, named: true, active: idx === 0, status, settled });
+        panes100.push({
+          pane: `pane-25-${idx}`,
+          tab: tabId,
+          terminal: termAddr,
+          cwd: folder,
+          branch: `feat/work-${p}`,
+          status,
+        });
+        terms100.push({ address: termAddr, state: "running", status: { state: status }, turn: 2 });
+        agents100.push({ address: termAddr, status, title: `Agent ${idx}`, since: now25 - 5000 });
+        threads100[tabId] = {
+          id: tabId,
+          spaceId: spId,
+          title: `Task ${idx}`,
+          lastStatus: status,
+          settled,
+          settledAt: settled ? now25 - 60000 : null,
+          snoozedUntil,
+          wokeFromSnooze: idx === 1,
+          pinnedAt: idx < 3 ? now25 - 1000 : null,
+          unread: idx % 5 === 0,
+          lastTurn: 2,
+          seenTurn: idx % 5 === 0 ? 1 : 2,
+          lastActivityAt: now25 - idx * 5000,
+          updatedAt: now25 - idx * 5000,
+          createdAt: now25 - idx * 10000,
+          trackedPrs: idx % 3 === 0 ? [{ number: 100 + p, state: "OPEN", additions: 12, deletions: 4 }] : [],
+        };
+        liveViews100[tabId] = {
+          effectiveStatus: status,
+          effectiveShelf: settled ? "settled" : snoozedUntil ? "snoozed" : "active",
+          children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
+        };
+      }
+      spaces60.push({ id: spId, name: `r-${p}`, folder, machine, active: p === 0, tabs: spTabs });
+    }
+
+    host.spaces = spaces60;
+    host.panes = panes100;
+    host.terminals = terms100;
+    host.agents = agents100;
+    host.focused = { space: "sp-25-0", tab: "tab-25-0", pane: "pane-25-0" };
+    host.layout = {
+      id: "root",
+      children: [
+        { id: "sidebar", hidden: false, px: 312 },
+        { id: "panel", hidden: true, px: 436 },
+        { id: "banner", hidden: true },
+        { id: "sub-tabs", hidden: true },
+        {
+          id: "work-content",
+          active: "work-stage",
+          children: [
+            {
+              id: "work-stage",
+              children: [
+                { id: "terminal-col", hidden: false },
+                { id: "file-stage", hidden: true },
+                { id: "file-stage-bottom", hidden: true },
+              ],
+            },
+          ],
+        },
+        { id: "panel-body", active: "diff" },
+      ],
+    };
+    core.updateSettings({ sidebarWorkingShelfEnabled: true, uxGroupAttention: true, showRepoFavicons: true });
+    core.mutateState((d) => {
+      d.threads = threads100;
+      d.liveViews = liveViews100;
+      d.projects = projects60;
+      d.gitCache = gitCache60;
+      d.prCache = prCache60;
+      d.machines = host.machines;
+    });
+
+    const sbM = mountView("keep-sidebar");
+    sbPerf = sbM.view;
+    const hdM = mountView("keep-header");
+    hdPerf = hdM.view;
+
+    host.shared.get = (k) => {
+      ffiCounts.sharedGet++;
+      return origSharedGet25(k);
+    };
+    host.shared.set = (k, v) => {
+      ffiCounts.sharedSet++;
+      return origSharedSet25(k, v);
+    };
+    wrapProp("window", origWinDesc25);
+    wrapProp("settings", origSetDesc25);
+    wrapProp("home", origHomeDesc25);
+
+    resetCounts();
+    sbPerf.render(sbM.cx);
+    assert.ok(ffiCounts.sharedGet < 50, `25: KeepSidebar COLD sharedGet=${ffiCounts.sharedGet} < 50`);
+    assert.ok(ffiCounts.window <= 3, `25: KeepSidebar COLD window=${ffiCounts.window} <= 3`);
+    assert.ok(ffiCounts.settings <= 3, `25: KeepSidebar COLD settings=${ffiCounts.settings} <= 3`);
+    assert.ok(ffiCounts.home <= 2, `25: KeepSidebar COLD home=${ffiCounts.home} <= 2`);
+
+    resetCounts();
+    sbPerf.render(sbM.cx);
+    assert.ok(ffiCounts.sharedGet < 30, `25: KeepSidebar WARM sharedGet=${ffiCounts.sharedGet} < 30`);
+    assert.ok(ffiCounts.window <= 2, `25: KeepSidebar WARM window=${ffiCounts.window} <= 2`);
+    assert.ok(ffiCounts.settings <= 2, `25: KeepSidebar WARM settings=${ffiCounts.settings} <= 2`);
+    assert.equal(ffiCounts.sharedSet, 0, "25: KeepSidebar WARM render emits 0 setShared calls");
+
+    resetCounts();
+    hdPerf.render(hdM.cx);
+    assert.ok(ffiCounts.sharedGet < 50, `25: KeepHeader COLD sharedGet=${ffiCounts.sharedGet} < 50`);
+    assert.ok(ffiCounts.window <= 3, `25: KeepHeader COLD window=${ffiCounts.window} <= 3`);
+    assert.ok(ffiCounts.settings <= 3, `25: KeepHeader COLD settings=${ffiCounts.settings} <= 3`);
+    assert.ok(ffiCounts.home <= 2, `25: KeepHeader COLD home=${ffiCounts.home} <= 2`);
+
+    resetCounts();
+    hdPerf.render(hdM.cx);
+    assert.ok(ffiCounts.sharedGet < 50, `25: KeepHeader WARM sharedGet=${ffiCounts.sharedGet} < 50`);
+    assert.ok(ffiCounts.window <= 3, `25: KeepHeader WARM window=${ffiCounts.window} <= 3`);
+    assert.ok(ffiCounts.settings <= 3, `25: KeepHeader WARM settings=${ffiCounts.settings} <= 3`);
+    assert.ok(ffiCounts.home <= 2, `25: KeepHeader WARM home=${ffiCounts.home} <= 2`);
+    assert.equal(ffiCounts.sharedSet, 0, "25: KeepHeader WARM render emits 0 setShared calls");
+
+    const pfM = mountView("keep-project-filter", { projects: Object.values(projects60) });
+    pfPerf = pfM.view;
+    resetCounts();
+    pfPerf.render(pfM.cx);
+    assert.ok(ffiCounts.sharedGet < 40, `25: KeepProjectFilter (60 proj) sharedGet=${ffiCounts.sharedGet} < 40`);
+    assert.ok(ffiCounts.window <= 3, `25: KeepProjectFilter (60 proj) window=${ffiCounts.window} <= 3`);
+
+    // 15s wipe removal & exact snoozedUntil invalidation
+    let fakeNow = origDateNow25();
+    Date.now = () => fakeNow;
+    host.spaces = [
+      {
+        id: "sp-snz",
+        name: "snz-proj",
+        folder: "/Users/tester/dev/snz-proj",
+        machine: null,
+        active: true,
+        tabs: [{ id: "tab-snz", name: "Snoozed", named: true, active: true, status: "idle" }],
+      },
+    ];
+    host.panes = [{ pane: "pane-snz", tab: "tab-snz", terminal: "t-snz", cwd: "/Users/tester/dev/snz-proj" }];
+    host.terminals = [{ address: "t-snz", state: "running", status: { state: "idle" } }];
+    host.agents = [];
+    host.focused = { space: "sp-snz", tab: "tab-snz", pane: "pane-snz" };
+    core.mutateState((d) => {
+      d.projects = {
+        "local::/Users/tester/dev/snz-proj": {
+          key: "local::/Users/tester/dev/snz-proj",
+          machine: null,
+          name: "snz-proj",
+          folder: "/Users/tester/dev/snz-proj",
+        },
+      };
+      d.threads = {
+        "tab-snz": {
+          id: "tab-snz",
+          spaceId: "sp-snz",
+          title: "Snoozed Task",
+          snoozedUntil: fakeNow + 60000,
+          wokeFromSnooze: false,
+          lastActivityAt: fakeNow,
+        },
+      };
+      d.liveViews = {};
+      d.gitCache = {};
+      d.prCache = {};
+    });
+    const sbSnzM = mountView("keep-sidebar");
+    sbSnooze = sbSnzM.view;
+    sbSnooze.render(sbSnzM.cx);
+    const cacheT0 = sbSnooze._modelCache;
+    assert.equal(cacheT0.snoozedRows.length, 1, "25: active snoozed thread placed in snoozedRows at t0");
+    assert.equal(
+      cacheT0.nextTimeTransitionAt,
+      fakeNow + 60000,
+      "25: nextTimeTransitionAt pinned to exact snoozedUntil"
+    );
+
+    fakeNow += 30000;
+    sbSnooze.render(sbSnzM.cx);
+    assert.equal(sbSnooze._modelCache, cacheT0, "25: _modelCache preserved past 15s/30s before snoozedUntil");
+
+    fakeNow += 30000;
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(sbSnooze._modelCache, cacheT0, "25: _modelCache rebuilds once now reaches snoozedUntil");
+    assert.equal(
+      sbSnooze._modelCache.snoozedRows.length,
+      0,
+      "25: expired snoozed thread leaves snoozedRows immediately"
+    );
+    Date.now = origDateNow25;
+
+    // 16px resize setShared deadband for keep.hdrW & keep.sideW
+    host.shared.delete("keep.hdrW");
+    host.shared.delete("keep.sideW");
+    const hdrWrites = [];
+    const sideWrites = [];
+    host.shared.set = (k, v) => {
+      if (k === "keep.hdrW") hdrWrites.push(v);
+      if (k === "keep.sideW") sideWrites.push(v);
+      return origSharedSet25(k, v);
+    };
+    const hdRM = mountView("keep-header");
+    hdResize = hdRM.view;
+    const hdrNodeR = findById(hdResize.render(hdRM.cx), "keep-header-root").node;
+    hdrNodeR._meta.handlers.size_change({ width: 700, height: 42 }, hdRM.cx);
+    for (let w = 701; w <= 710; w++) {
+      hdrNodeR._meta.handlers.size_change({ width: w, height: 42 }, hdRM.cx);
+    }
+    assert.deepEqual(hdrWrites, [700], "25: keep.hdrW ignores 1px resize jitter inside 16px deadband");
+    hdrNodeR._meta.handlers.size_change({ width: 720, height: 42 }, hdRM.cx);
+    assert.deepEqual(hdrWrites, [700, 720], "25: keep.hdrW updates once resize delta >= 16px");
+
+    const sbRM = mountView("keep-sidebar");
+    sbResize = sbRM.view;
+    const sbNodeR = findById(sbResize.render(sbRM.cx), "keep-sidebar-root").node;
+    sbNodeR._meta.handlers.size_change({ width: 300, height: 700 }, sbRM.cx);
+    for (let w = 301; w <= 310; w++) {
+      sbNodeR._meta.handlers.size_change({ width: w, height: 700 }, sbRM.cx);
+    }
+    assert.deepEqual(sideWrites, [300], "25: keep.sideW ignores 1px resize jitter inside 16px deadband");
+    sbNodeR._meta.handlers.size_change({ width: 320, height: 700 }, sbRM.cx);
+    assert.deepEqual(sideWrites, [300, 320], "25: keep.sideW updates once resize delta >= 16px");
+
+    console.log("PASS (25): Frame snapshot FFI budget (<50), 15s cache fix & 16px resize deadband");
+  } finally {
+    Date.now = origDateNow25;
+    sbPerf?.close?.();
+    hdPerf?.close?.();
+    pfPerf?.close?.();
+    sbSnooze?.close?.();
+    hdResize?.close?.();
+    sbResize?.close?.();
+    host.shared.get = origSharedGet25;
+    host.shared.set = origSharedSet25;
+    if (origWinDesc25) Object.defineProperty(host, "window", origWinDesc25);
+    if (origSetDesc25) Object.defineProperty(host, "settings", origSetDesc25);
+    if (origHomeDesc25) Object.defineProperty(host, "home", origHomeDesc25);
+    host.spaces = savedSpaces25;
+    host.panes = savedPanes25;
+    host.terminals = savedTerms25;
+    host.agents = savedAgents25;
+    host.machines = savedMachines25;
+    host.focused = savedFocused25;
+    host.layout = savedLayout25;
+    host.props = savedProps25;
+    if (savedHdrW25 === undefined) host.shared.delete("keep.hdrW");
+    else host.shared.set("keep.hdrW", savedHdrW25);
+    if (savedSideW25 === undefined) host.shared.delete("keep.sideW");
+    else host.shared.set("keep.sideW", savedSideW25);
+    if (savedNotice25 === undefined) host.shared.delete("keep.sessionNoticeSeen");
+    else host.shared.set("keep.sessionNoticeSeen", savedNotice25);
+    if (savedFocusTrack25 === undefined) host.shared.delete("keep.focusTrack");
+    else host.shared.set("keep.focusTrack", savedFocusTrack25);
+    if (savedStateRev25 === undefined) host.shared.delete("keep.stateRev");
+    else host.shared.set("keep.stateRev", savedStateRev25);
+    core.updateSettings(savedSettings25);
+    core.mutateState((d) => {
+      Object.assign(d, savedState25);
     });
   }
 }

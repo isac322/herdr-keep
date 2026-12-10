@@ -9,18 +9,97 @@ import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
 import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
 import type { KeepCx, NormalizedKey, ThemePalette, TimerProvider, ViewScope } from "./keep_types.ts";
 
+export interface FrameSnapshot {
+  shared: Map<string, unknown>;
+  hasHostSettings: boolean;
+  hostSettings: Record<string, any> | null;
+  hasTheme: boolean;
+  theme: Record<string, any> | null;
+  palette: ThemePalette | null;
+  locale: Locale | null;
+  raw: Record<string, any>;
+  core: Record<string, any>;
+}
+
+let _frameSnap: FrameSnapshot | null = null;
+
+export function getActiveFrameSnapshot(): FrameSnapshot | null {
+  return _frameSnap;
+}
+
+/**
+ * Pins Host FFI reads (`shared`, `settings`, `theme`, `window`, etc.) for the duration
+ * of a single synchronous UI render pass. Re-entrant: nested calls share the outer snapshot.
+ */
+export function withFrameSnapshot<T>(fn: () => T): T {
+  if (_frameSnap !== null) return fn();
+  _frameSnap = {
+    shared: new Map<string, unknown>(),
+    hasHostSettings: false,
+    hostSettings: null,
+    hasTheme: false,
+    theme: null,
+    palette: null,
+    locale: null,
+    raw: {},
+    core: {},
+  };
+  try {
+    return fn();
+  } finally {
+    _frameSnap = null;
+  }
+}
+
+export function frameShared(key: string): unknown {
+  if (!_frameSnap) return shared(key);
+  if (_frameSnap.shared.has(key)) return _frameSnap.shared.get(key);
+  const val = shared(key);
+  _frameSnap.shared.set(key, val);
+  return val;
+}
+
+export function invalidateFrameShared(key: string, nextValue?: unknown, hasValue = false): void {
+  if (!_frameSnap) return;
+  if (hasValue) _frameSnap.shared.set(key, nextValue);
+  else _frameSnap.shared.delete(key);
+  _frameSnap.locale = null;
+  _frameSnap.palette = null;
+  _frameSnap.core = {};
+}
+
+export function frameHostSettings(): Record<string, any> | null {
+  if (typeof hostSettings !== "function") return null;
+  if (!_frameSnap) return (hostSettings() as Record<string, any> | null) || null;
+  if (!_frameSnap.hasHostSettings) {
+    _frameSnap.hasHostSettings = true;
+    _frameSnap.hostSettings = (hostSettings() as Record<string, any> | null) || null;
+  }
+  return _frameSnap.hostSettings;
+}
+
+export function frameTheme(): Record<string, any> | null {
+  if (typeof theme !== "function") return null;
+  if (!_frameSnap) return (theme() as Record<string, any> | null) || null;
+  if (!_frameSnap.hasTheme) {
+    _frameSnap.hasTheme = true;
+    _frameSnap.theme = (theme() as Record<string, any> | null) || null;
+  }
+  return _frameSnap.theme;
+}
+
 export function I(name: string): string {
   const s = String(name || "");
   return /\.[a-z0-9]+$/i.test(s) ? `mods/keep-sidebar/icons/${s}` : `mods/keep-sidebar/icons/${s}.svg`;
 }
 
 export function hostUiFontSize(): number {
-  const v = Number((hostSettings?.() as Record<string, any> | null)?.ui_font_size);
+  const v = Number(frameHostSettings()?.ui_font_size);
   return Number.isFinite(v) && v >= 9 && v <= 24 ? v : 13;
 }
 
 export function hostCodeFont(): { family: string | null; size: number } {
-  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
+  const hs = frameHostSettings();
   const v = Number(hs?.font_size);
   return {
     family: (hs?.font_family as string | null) || null,
@@ -64,14 +143,14 @@ export const UI = {
 };
 
 export function getHerdrHostLanguage(): Locale | null {
-  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
+  const hs = frameHostSettings();
   const fromHost = normalizeLocale(hs?.language || hs?.locale || hs?.ui_language);
   if (fromHost) return fromHost;
-  return normalizeLocale(shared("keep.herdrLanguage"));
+  return normalizeLocale(frameShared("keep.herdrLanguage"));
 }
 
 export function getLanguageSetting(): Locale | "system" {
-  const lang = (shared("keep.settings") as Record<string, any> | null)?.language;
+  const lang = (frameShared("keep.settings") as Record<string, any> | null)?.language;
   return lang === "en" || lang === "ko" ? lang : "system";
 }
 
@@ -89,9 +168,14 @@ export function withActiveLocale<T>(locale: Locale, fn: () => T): T {
 
 export function getActiveLocale(): Locale {
   if (_pinnedLocale) return _pinnedLocale;
+  if (_frameSnap?.locale) return _frameSnap.locale;
   const pref = getLanguageSetting();
-  if (pref === "en" || pref === "ko") return pref;
-  return getHerdrHostLanguage() || normalizeLocale(shared("keep.systemLocale")) || "en";
+  const resolved =
+    pref === "en" || pref === "ko"
+      ? pref
+      : getHerdrHostLanguage() || normalizeLocale(frameShared("keep.systemLocale")) || "en";
+  if (_frameSnap) _frameSnap.locale = resolved;
+  return resolved;
 }
 
 export function t(key: string, vars: Record<string, unknown> | null = null): string {
@@ -777,8 +861,9 @@ let _paletteCacheKey = "";
 let _paletteCacheObj: ThemePalette | null = null;
 
 export function C(): ThemePalette {
-  const tTok = (theme() || {}) as Record<string, Color | undefined>;
-  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
+  if (_frameSnap?.palette) return _frameSnap.palette;
+  const tTok = (frameTheme() || {}) as Record<string, Color | undefined>;
+  const hs = frameHostSettings();
   const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(tTok.background || "#09090b");
   const key = [
     isDark ? 1 : 0,
@@ -921,6 +1006,7 @@ export function C(): ThemePalette {
 
   _paletteCacheKey = key;
   _paletteCacheObj = out;
+  if (_frameSnap) _frameSnap.palette = out;
   return out;
 }
 
@@ -1472,7 +1558,7 @@ export function formatHostLabel(
   if (!raw || raw === "local") {
     const thisComp = t("common.thisComputer");
     if (namedLocal) {
-      const localHost = shared("keep.localHostLabel") as string | null;
+      const localHost = frameShared("keep.localHostLabel") as string | null;
       if (localHost && localHost !== thisComp) {
         return `${thisComp} (${localHost})`;
       }

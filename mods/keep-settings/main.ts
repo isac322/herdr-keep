@@ -99,6 +99,7 @@ import {
   zedSeg,
   zedStepper,
   t,
+  withFrameSnapshot,
   createViewScope,
   normalizeKey,
   trackInputFocus,
@@ -4736,266 +4737,268 @@ export default class KeepSettings extends View {
   }
 
   render(cx: Context): Element {
-    const c = C();
-    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
-      return renderKeepLayoutRequiredDialog(c, {
-        id: "settings-keep-required",
-        title: t("palette.settings"),
-        focusHandle: this.handle,
-        onClose: () => closeOverlay(props()?.overlay),
-      });
-    }
-    const activeLocale = getActiveLocale();
-    return withActiveLocale(activeLocale, () => {
-      const s = getSettings();
-      const cachedMachines = this.computeMachinesForScopeUi();
-      const cachedHasScopeUi = cachedMachines.length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
-      const fleet = getFleetSettings();
-      const keyOverrides = new Map<
-        string,
-        Array<{ scope: string; machineName: string | null; label: string; value: any }>
-      >();
-      if (!this._targetScope && cachedHasScopeUi) {
-        if (this._tab === "automation") {
-          const batch = getKeyScopeOverridesMap(AUTOMATION_OVERRIDE_KEYS);
-          for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
-        } else if (this._tab === "storage") {
-          const batch = getKeyScopeOverridesMap(STORAGE_OVERRIDE_KEYS);
-          for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
-        }
+    return withFrameSnapshot(() => {
+      const c = C();
+      if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+        return renderKeepLayoutRequiredDialog(c, {
+          id: "settings-keep-required",
+          title: t("palette.settings"),
+          focusHandle: this.handle,
+          onClose: () => closeOverlay(props()?.overlay),
+        });
       }
-      const rc: SettingsRenderCache = {
-        machines: cachedMachines,
-        hasScopeSwitchUi: cachedHasScopeUi,
-        settings: s,
-        fleet,
-        allProjs: null,
-        state: null,
-        scopeSettings: new Map<string, ResolvedSettingsData>([
-          ["__fleet__", fleet],
-          [LOCAL_SCOPE_ID, s],
-        ]),
-        scopeTotalCounts: new Map<string, number>(),
-        keyOverrides,
-      };
-      this._rc = rc;
-      try {
-        if (this._targetScope === LOCAL_SCOPE_ID && !cachedHasScopeUi) {
-          this._targetScope = null;
-          this.scopeOnlyOverrides = false;
+      const activeLocale = getActiveLocale();
+      return withActiveLocale(activeLocale, () => {
+        const s = getSettings();
+        const cachedMachines = this.computeMachinesForScopeUi();
+        const cachedHasScopeUi = cachedMachines.length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
+        const fleet = getFleetSettings();
+        const keyOverrides = new Map<
+          string,
+          Array<{ scope: string; machineName: string | null; label: string; value: any }>
+        >();
+        if (!this._targetScope && cachedHasScopeUi) {
+          if (this._tab === "automation") {
+            const batch = getKeyScopeOverridesMap(AUTOMATION_OVERRIDE_KEYS);
+            for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
+          } else if (this._tab === "storage") {
+            const batch = getKeyScopeOverridesMap(STORAGE_OVERRIDE_KEYS);
+            for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
+          }
         }
-        const shortcut = buildShortcutMap();
-        if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {
-          this._locSyncPending = true;
-          cx?.spawn?.(async (c2) => {
-            await c2.sleep?.(0);
-            this._locSyncPending = false;
-            if (this._closed) return;
-            this.syncLocationLocale();
-            c2?.notify?.();
-          });
-        }
+        const rc: SettingsRenderCache = {
+          machines: cachedMachines,
+          hasScopeSwitchUi: cachedHasScopeUi,
+          settings: s,
+          fleet,
+          allProjs: null,
+          state: null,
+          scopeSettings: new Map<string, ResolvedSettingsData>([
+            ["__fleet__", fleet],
+            [LOCAL_SCOPE_ID, s],
+          ]),
+          scopeTotalCounts: new Map<string, number>(),
+          keyOverrides,
+        };
+        this._rc = rc;
+        try {
+          if (this._targetScope === LOCAL_SCOPE_ID && !cachedHasScopeUi) {
+            this._targetScope = null;
+            this.scopeOnlyOverrides = false;
+          }
+          const shortcut = buildShortcutMap();
+          if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {
+            this._locSyncPending = true;
+            cx?.spawn?.(async (c2) => {
+              await c2.sleep?.(0);
+              this._locSyncPending = false;
+              if (this._closed) return;
+              this.syncLocationLocale();
+              c2?.notify?.();
+            });
+          }
 
-        if (this.browsingLoc) {
-          const locMeta = this.browsingLoc;
+          if (this.browsingLoc) {
+            const locMeta = this.browsingLoc;
+            return zedDialogFrame(c, {
+              id: "keep-settings-card",
+              width: 940,
+              height: 640,
+              onClose: () => {
+                this.browsingLoc = null;
+                this.handle.focus();
+                cx.notify();
+              },
+              focusHandle: this.handle,
+              onKeyDown: (ev, c2) => {
+                const nk = normalizeKey(ev);
+                if (nk.key === "escape" && nk.unmodified) {
+                  c2?.stop_propagation?.();
+                  this.browsingLoc = null;
+                  this.handle.focus();
+                  (c2 || cx).notify();
+                }
+              },
+              child: this.browser.render(
+                c,
+                {
+                  onCancel: (c2) => {
+                    this.browsingLoc = null;
+                    this.handle.focus();
+                    (c2 || cx).notify();
+                  },
+                  onSelect: (chosen, c2) => {
+                    this.browsingLoc = null;
+                    if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
+                    this.handle.focus();
+                    (c2 || cx).notify();
+                  },
+                },
+                cx
+              ),
+            });
+          }
+
+          let bodyEl: Element;
+          if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
+          else if (this._tab === "automation") bodyEl = this.renderAutomationTab(c, s);
+          else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
+          else bodyEl = this.renderSystemTab(c);
+
+          const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
+          const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
+          const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c) : null;
+          const ddMenu = showScopeSwitcher ? this.renderScopeDropdownMenu(c) : null;
+
           return zedDialogFrame(c, {
             id: "keep-settings-card",
             width: 940,
             height: 640,
-            onClose: () => {
-              this.browsingLoc = null;
-              this.handle.focus();
-              cx.notify();
-            },
+            onClose: () => closeOverlay(props()?.overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
               const nk = normalizeKey(ev);
               if (nk.key === "escape" && nk.unmodified) {
-                c2?.stop_propagation?.();
-                this.browsingLoc = null;
-                this.handle.focus();
-                (c2 || cx).notify();
+                if (this.machineMenuOpen) {
+                  this.machineMenuOpen = false;
+                  c2?.stop_propagation?.();
+                  (c2 || cx).notify();
+                  return;
+                }
+                closeOverlay(props()?.overlay);
               }
             },
-            child: this.browser.render(
-              c,
-              {
-                onCancel: (c2) => {
-                  this.browsingLoc = null;
-                  this.handle.focus();
-                  (c2 || cx).notify();
-                },
-                onSelect: (chosen, c2) => {
-                  this.browsingLoc = null;
-                  if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
-                  this.handle.focus();
-                  (c2 || cx).notify();
-                },
-              },
-              cx
-            ),
-          });
-        }
-
-        let bodyEl: Element;
-        if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
-        else if (this._tab === "automation") bodyEl = this.renderAutomationTab(c, s);
-        else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
-        else bodyEl = this.renderSystemTab(c);
-
-        const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
-        const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
-        const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c) : null;
-        const ddMenu = showScopeSwitcher ? this.renderScopeDropdownMenu(c) : null;
-
-        return zedDialogFrame(c, {
-          id: "keep-settings-card",
-          width: 940,
-          height: 640,
-          onClose: () => closeOverlay(props()?.overlay),
-          focusHandle: this.handle,
-          onKeyDown: (ev, c2) => {
-            const nk = normalizeKey(ev);
-            if (nk.key === "escape" && nk.unmodified) {
-              if (this.machineMenuOpen) {
-                this.machineMenuOpen = false;
-                c2?.stop_propagation?.();
-                (c2 || cx).notify();
-                return;
-              }
-              closeOverlay(props()?.overlay);
-            }
-          },
-          child: v_flex()
-            .relative()
-            .size_full()
-            .bg(c.chrome)
-            .overflow_hidden()
-            .child(
-              zedDlgHead(c, {
-                icon: "settings",
-                title: t(activeTabDef.labelKey),
-                rightEl: shortcut("mod.open:keep-settings")
-                  ? div()
-                      .px(12)
-                      .child(zedKbd(c, shortcut("mod.open:keep-settings")))
-                  : null,
-                onClose: () => closeOverlay(props()?.overlay),
-                closeId: "set-close-btn",
-              })
-            )
-            .child(
-              h_flex()
-                .w_full()
-                .px(16)
-                .py(8)
-                .bg(c.chrome)
-                .border_b(1)
-                .border_color(c.borderSubtle)
-                .items_center()
-                .justify_between()
-                .gap(10)
-                .child(
-                  h_flex()
-                    .gap(4)
-                    .items_center()
-                    .children(
-                      SETTINGS_TABS.map((item) => {
-                        const on = this._tab === item.id;
-                        return h_flex()
-                          .id(`set-nav-${item.id}`)
-                          .px(11)
-                          .py(6)
-                          .gap(6)
-                          .bg(on ? c.selected : "#00000000")
-                          .border_b(2)
-                          .border_color(on ? c.accent : "#00000000")
-                          .items_center()
-                          .cursor_pointer()
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
-                          })
-                          .on_click((_e, c2) => {
-                            if (!isKeepLayoutActive()) {
-                              this._keepLayoutRequired = true;
+            child: v_flex()
+              .relative()
+              .size_full()
+              .bg(c.chrome)
+              .overflow_hidden()
+              .child(
+                zedDlgHead(c, {
+                  icon: "settings",
+                  title: t(activeTabDef.labelKey),
+                  rightEl: shortcut("mod.open:keep-settings")
+                    ? div()
+                        .px(12)
+                        .child(zedKbd(c, shortcut("mod.open:keep-settings")))
+                    : null,
+                  onClose: () => closeOverlay(props()?.overlay),
+                  closeId: "set-close-btn",
+                })
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .px(16)
+                  .py(8)
+                  .bg(c.chrome)
+                  .border_b(1)
+                  .border_color(c.borderSubtle)
+                  .items_center()
+                  .justify_between()
+                  .gap(10)
+                  .child(
+                    h_flex()
+                      .gap(4)
+                      .items_center()
+                      .children(
+                        SETTINGS_TABS.map((item) => {
+                          const on = this._tab === item.id;
+                          return h_flex()
+                            .id(`set-nav-${item.id}`)
+                            .px(11)
+                            .py(6)
+                            .gap(6)
+                            .bg(on ? c.selected : "#00000000")
+                            .border_b(2)
+                            .border_color(on ? c.accent : "#00000000")
+                            .items_center()
+                            .cursor_pointer()
+                            .hover((sh) => {
+                              if (!on) sh.bg(c.hover);
+                            })
+                            .on_click((_e, c2) => {
+                              if (!isKeepLayoutActive()) {
+                                this._keepLayoutRequired = true;
+                                c2.notify();
+                                return;
+                              }
+                              this.machineMenuOpen = false;
+                              this._tab = item.id;
+                              if (item.id === "system") {
+                                this._scope?.spawn(async (c3, isClosed) => {
+                                  await refreshMachinesList();
+                                  if (!this.agentsLoaded) await this.refreshAgentsCheck();
+                                  if (!isClosed()) c3.notify();
+                                });
+                              }
                               c2.notify();
-                              return;
-                            }
-                            this.machineMenuOpen = false;
-                            this._tab = item.id;
-                            if (item.id === "system") {
-                              this._scope?.spawn(async (c3, isClosed) => {
-                                await refreshMachinesList();
-                                if (!this.agentsLoaded) await this.refreshAgentsCheck();
-                                if (!isClosed()) c3.notify();
-                              });
-                            }
-                            c2.notify();
-                          })
-                          .child(
-                            svg(I(item.icon))
-                              .w(14)
-                              .h(14)
-                              .flex_none()
-                              .text_color(on ? c.accentText : c.muted)
-                          )
-                          .child(
-                            div()
-                              .text_size(UI.fsControl)
-                              .font_weight(on ? 600 : 500)
-                              .text_color(on ? c.fg : c.muted)
-                              .child(t(item.labelKey))
-                          );
+                            })
+                            .child(
+                              svg(I(item.icon))
+                                .w(14)
+                                .h(14)
+                                .flex_none()
+                                .text_color(on ? c.accentText : c.muted)
+                            )
+                            .child(
+                              div()
+                                .text_size(UI.fsControl)
+                                .font_weight(on ? 600 : 500)
+                                .text_color(on ? c.fg : c.muted)
+                                .child(t(item.labelKey))
+                            );
+                        })
+                      )
+                  )
+                  .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
+              )
+              .child(
+                div()
+                  .id(`set-body-scroll-${this._tab}`)
+                  .flex_1()
+                  .min_h(0)
+                  .w_full()
+                  .bg(c.chrome)
+                  .overflow_y_scrollbar()
+                  .when(Boolean(this.tabScrolls[this._tab]), (el) => el.track_scroll(this.tabScrolls[this._tab]))
+                  .child(
+                    div()
+                      .id(`set-body-inner-${this._tab}`)
+                      .w_full()
+                      .p(16)
+                      .on_size_change((sz, c2) => {
+                        if (this._closed || !sz) return;
+                        const zoom = Number(hostSettings?.()?.zoom) || 1;
+                        const nextW = Math.ceil(sz.width / zoom);
+                        if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
+                          this._bodyWidth = nextW;
+                          c2?.notify?.();
+                        }
                       })
-                    )
-                )
-                .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
-            )
-            .child(
-              div()
-                .id(`set-body-scroll-${this._tab}`)
-                .flex_1()
-                .min_h(0)
-                .w_full()
-                .bg(c.chrome)
-                .overflow_y_scrollbar()
-                .when(Boolean(this.tabScrolls[this._tab]), (el) => el.track_scroll(this.tabScrolls[this._tab]))
-                .child(
-                  div()
-                    .id(`set-body-inner-${this._tab}`)
-                    .w_full()
-                    .p(16)
-                    .on_size_change((sz, c2) => {
-                      if (this._closed || !sz) return;
-                      const zoom = Number(hostSettings?.()?.zoom) || 1;
-                      const nextW = Math.ceil(sz.width / zoom);
-                      if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
-                        this._bodyWidth = nextW;
-                        c2?.notify?.();
-                      }
-                    })
-                    .child(bodyEl)
-                )
-            )
-            .when(Boolean(ddMenu), (el) =>
-              el
-                .child(
-                  div()
-                    .id("set-scope-dd-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down("left", (_e, c2) => {
-                      c2.stop_propagation();
-                      this.machineMenuOpen = false;
-                      c2.notify();
-                    })
-                )
-                .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
-            ),
-        });
-      } finally {
-        this._rc = null;
-      }
+                      .child(bodyEl)
+                  )
+              )
+              .when(Boolean(ddMenu), (el) =>
+                el
+                  .child(
+                    div()
+                      .id("set-scope-dd-backdrop")
+                      .absolute()
+                      .inset_0()
+                      .on_mouse_down("left", (_e, c2) => {
+                        c2.stop_propagation();
+                        this.machineMenuOpen = false;
+                        c2.notify();
+                      })
+                  )
+                  .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
+              ),
+          });
+        } finally {
+          this._rc = null;
+        }
+      });
     });
   }
 }

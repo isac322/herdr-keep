@@ -9,11 +9,9 @@ import {
   run,
   layout,
   terminals,
-  settings as hostSettings,
   nextCommand,
   window as hostWindow,
   checking,
-  shared,
   setShared,
 } from "herdr";
 import {
@@ -63,6 +61,9 @@ import {
   zedInputBar,
   zedPill,
   t,
+  withFrameSnapshot,
+  frameShared as shared,
+  frameHostSettings as hostSettings,
   createViewScope,
   flexTruncateText,
   normalizeKey,
@@ -331,781 +332,797 @@ export default class KeepHeader extends View {
   }
 
   render(cx: Context): Element {
-    const c = C();
-    const s = getSettings();
-    const st = getState();
-    const shortcut = buildShortcutMap();
-    const tipWithKey = (label: string, action: string) => {
-      const k = shortcut(action);
-      return k ? `${label} (${k})` : label;
-    };
-    const quiet = Boolean(s.uxQuietChrome);
-    const w = hostWindow();
-    const allSpaces = spaces();
-    const allPanes = panes();
-    const allTerms = terminals();
-    const allAgents = agents();
-    const termMap = new Map(allTerms.map((t) => [t.address, t]));
-    const agentMap = new Map(allAgents.map((a) => [a.address, a]));
-    const f = focused();
-    const lTree = layout() as Record<string, any> | null;
+    return withFrameSnapshot(() => {
+      const c = C();
+      const s = getSettings();
+      const st = getState();
+      const shortcut = buildShortcutMap();
+      const tipWithKey = (label: string, action: string) => {
+        const k = shortcut(action);
+        return k ? `${label} (${k})` : label;
+      };
+      const quiet = Boolean(s.uxQuietChrome);
+      const w = hostWindow();
+      const allSpaces = spaces();
+      const allPanes = panes();
+      const allTerms = terminals();
+      const allAgents = agents();
+      const termMap = new Map(allTerms.map((t) => [t.address, t]));
+      const agentMap = new Map(allAgents.map((a) => [a.address, a]));
+      const f = focused();
+      const lTree = layout() as Record<string, any> | null;
 
-    if (!checking()) {
-      checkPendingDaemonReconnect();
-      flushDaemonRpcOutbox(cx);
-      flushDaemonRpcActions(cx);
-      syncToastTimer(cx);
-      const dStatus = getDaemonStatus();
-      const dPeers = getDaemonPeers();
-      const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
-      const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
-      const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
-      const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
-      const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
-      const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
-      const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
-      const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
-      const activeFileStageSig = resolvedFocusTabId ? fileStageSignature(getThreadFileStage(resolvedFocusTabId)) : "";
-      const syncSig = [
-        f?.space || "",
-        f?.tab || "",
-        resolvedFocusTabId,
-        f?.shown || "",
-        w?.active !== false ? "active" : "inactive",
-        st.ui?.projectHomeKey || "",
-        st.ui?.projectHomeBindingKey || "",
-        subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
-        bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
-        termColNode ? (termColNode.hidden ? "1" : "0") : "none",
-        fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
-        fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
-        activeFileStageSig,
-        fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
-        fTrack
-          ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
-          : "",
-        dStatus.status || "",
-        dStatus.errorCode || "",
-        dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
-        JSON.stringify(shared("keep.machineHomes") || {}),
-        allSpaces
-          .map(
-            (x) =>
-              `${x.id}:${x.active ? 1 : 0}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`
-          )
-          .join(";"),
-        allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
-        allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}:${t.parent || ""}`).join(";"),
-        Object.entries(st.threads || {})
-          .map(
-            ([id, m]) =>
-              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}:${m.archivedAt ?? ""}`
-          )
-          .join(";"),
-        Object.entries(st.liveViews || {})
-          .map(
-            ([id, v]) =>
-              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
-          )
-          .join(";"),
-      ].join("||");
-      if (syncSig !== this._lastSyncSig) {
-        this._lastSyncSig = syncSig;
-        syncSessionNotices();
-        const chromeRes = syncHostChrome(st, f, allSpaces, allPanes, allTerms);
-        this._focusHoldActive = Boolean(chromeRes?.focusActive);
-        if (chromeRes?.focusActive) {
-          if (!this._cancelFocusRetainTimer && this._scope?.after) {
-            this._cancelFocusRetainTimer = this._scope.after(
-              100,
-              () => {
-                this._cancelFocusRetainTimer = null;
-                if (!this._closed) {
-                  this._lastSyncSig = "";
-                  this._scope?.notify?.(this._asyncCx);
-                }
-              },
-              this._asyncCx
-            );
+      if (!checking()) {
+        checkPendingDaemonReconnect();
+        flushDaemonRpcOutbox(cx);
+        flushDaemonRpcActions(cx);
+        syncToastTimer(cx);
+        const dStatus = getDaemonStatus();
+        const dPeers = getDaemonPeers();
+        const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
+        const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
+        const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
+        const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
+        const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
+        const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
+        const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
+        const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
+        const activeFileStageSig = resolvedFocusTabId ? fileStageSignature(getThreadFileStage(resolvedFocusTabId)) : "";
+        const stateRev = Number(shared("keep.stateRev")) || 0;
+        const outboxArr = shared("keep.rpcOutbox") as any[] | null;
+        const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
+        const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
+        const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
+        const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
+        const syncSig = [
+          f?.space || "",
+          f?.tab || "",
+          resolvedFocusTabId,
+          f?.shown || "",
+          w?.active !== false ? "active" : "inactive",
+          st.ui?.projectHomeKey || "",
+          st.ui?.projectHomeBindingKey || "",
+          subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
+          bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
+          termColNode ? (termColNode.hidden ? "1" : "0") : "none",
+          fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
+          fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
+          activeFileStageSig,
+          fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
+          fTrack
+            ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
+            : "",
+          dStatus.status || "",
+          dStatus.errorCode || "",
+          dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
+          JSON.stringify(shared("keep.machineHomes") || {}),
+          allSpaces
+            .map(
+              (x) =>
+                `${x.id}:${x.active ? 1 : 0}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`
+            )
+            .join(";"),
+          allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
+          allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}:${t.parent || ""}`).join(";"),
+          useDetailedDomainSig
+            ? Object.entries(st.threads || {})
+                .map(
+                  ([id, m]) =>
+                    `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}:${m.archivedAt ?? ""}`
+                )
+                .join(";")
+            : `rev:${stateRev}`,
+          useDetailedDomainSig
+            ? Object.entries(st.liveViews || {})
+                .map(
+                  ([id, v]) =>
+                    `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
+                )
+                .join(";")
+            : "",
+        ].join("||");
+        if (syncSig !== this._lastSyncSig) {
+          this._lastSyncSig = syncSig;
+          syncSessionNotices();
+          const chromeRes = syncHostChrome(st, f, allSpaces, allPanes, allTerms);
+          this._focusHoldActive = Boolean(chromeRes?.focusActive);
+          if (chromeRes?.focusActive) {
+            if (!this._cancelFocusRetainTimer && this._scope?.after) {
+              this._cancelFocusRetainTimer = this._scope.after(
+                100,
+                () => {
+                  this._cancelFocusRetainTimer = null;
+                  if (!this._closed) {
+                    this._lastSyncSig = "";
+                    this._scope?.notify?.(this._asyncCx);
+                  }
+                },
+                this._asyncCx
+              );
+            }
+          } else if (this._cancelFocusRetainTimer) {
+            this._cancelFocusRetainTimer();
+            this._cancelFocusRetainTimer = null;
           }
-        } else if (this._cancelFocusRetainTimer) {
+          this._scope?.spawn(async (c2, isClosed) => {
+            if (isClosed()) return;
+            const prevRev = Number(shared("keep.stateRev")) || 0;
+            const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
+            const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
+            sweepUiFlightHints();
+            const currentTab = focused()?.tab;
+            const homeOpenNow = isProjectHomeOpen(st);
+            if (
+              !homeOpenNow &&
+              !chromeRes?.suppressMarkSeen &&
+              currentTab &&
+              currentTab === f?.tab &&
+              hostWindow()?.active !== false
+            ) {
+              markTabSeen(currentTab);
+            }
+            // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
+            // workspace's selected tab is not being looked at. While focus is in transition,
+            // treat every tab as unfocused so baselines keep up.
+            dismissWokeOnNewTurn(homeOpenNow || chromeRes?.suppressMarkSeen ? null : f?.tab || null);
+            const nextRev = Number(shared("keep.stateRev")) || 0;
+            const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
+            const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
+            if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextFlight !== prevFlight) {
+              c2?.notify?.();
+            }
+          });
+        } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {
           this._cancelFocusRetainTimer();
           this._cancelFocusRetainTimer = null;
         }
-        this._scope?.spawn(async (c2, isClosed) => {
-          if (isClosed()) return;
-          const prevRev = Number(shared("keep.stateRev")) || 0;
-          const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
-          const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
-          sweepUiFlightHints();
-          const currentTab = focused()?.tab;
-          const homeOpenNow = isProjectHomeOpen(st);
-          if (
-            !homeOpenNow &&
-            !chromeRes?.suppressMarkSeen &&
-            currentTab &&
-            currentTab === f?.tab &&
-            hostWindow()?.active !== false
-          ) {
-            markTabSeen(currentTab);
-          }
-          // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
-          // workspace's selected tab is not being looked at. While focus is in transition,
-          // treat every tab as unfocused so baselines keep up.
-          dismissWokeOnNewTurn(homeOpenNow || chromeRes?.suppressMarkSeen ? null : f?.tab || null);
-          const nextRev = Number(shared("keep.stateRev")) || 0;
-          const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
-          const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
-          if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextFlight !== prevFlight) {
-            c2?.notify?.();
-          }
-        });
-      } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {
-        this._cancelFocusRetainTimer();
-        this._cancelFocusRetainTimer = null;
       }
-    }
 
-    const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
-    const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active) || null;
+      const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
+      const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active) || null;
 
-    if (this._renameTabId && (!tab || tab.id !== this._renameTabId)) {
-      this._renameTabId = null;
-      this._renameInput?.release?.();
-      this._renameInput = null;
-    }
-
-    const sideHidden = Boolean(findLayoutNode(lTree?.root || lTree, "sidebar")?.hidden);
-    const panelOpen = isPanelOpen("panel");
-    const panelTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || st.ui.rightPanelTab || "diff";
-    const padL = sideHidden ? titlebarLeftPadding() : 12;
-    const activePopup = shared("keep.activePopup") as ActivePopupState | null;
-    const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
-    const onHdrSize = (sz: { width: number; height: number }, c2: Context) => {
-      if (!sz || sz.width <= 0) return;
-      const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
-      const wLog = sz.width / zoom;
-      const roundedW = Math.round(wLog);
-      if (roundedW > 0 && roundedW !== Number(shared("keep.hdrW") || 0)) {
-        setShared("keep.hdrW", roundedW);
+      if (this._renameTabId && (!tab || tab.id !== this._renameTabId)) {
+        this._renameTabId = null;
+        this._renameInput?.release?.();
+        this._renameInput = null;
       }
-      const nextB: "xs" | "sm" | "md" = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
-      const changed = nextB !== this.headerBucket;
-      if (changed) this.headerBucket = nextB;
 
-      const curSideW = Number(shared("keep.sideW")) || 0;
-      const layoutSidePx = Number(findLayoutNode(lTree?.root || lTree, "sidebar")?.px) || 0;
-      const totalW = sideHidden ? wLog : wLog + (curSideW > 0 ? curSideW : layoutSidePx || 312);
-      const ready = wLog > 0 && (sideHidden || curSideW > 0);
-      const now = Date.now();
-      if (!checking() && ready && now - (this._lastCollapseAt || 0) >= 200) {
-        if (!sideHidden && panelOpen && totalW < 960) {
-          this._lastCollapseAt = now;
-          run("layout.hide", { id: "panel" });
-        } else if (panelOpen && wLog <= 560) {
-          this._lastCollapseAt = now;
-          run("layout.resize", { id: "panel", px: Math.max(200, Math.round(wLog * 0.4)) });
+      const sideHidden = Boolean(findLayoutNode(lTree?.root || lTree, "sidebar")?.hidden);
+      const panelOpen = isPanelOpen("panel");
+      const panelTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || st.ui.rightPanelTab || "diff";
+      const padL = sideHidden ? titlebarLeftPadding() : 12;
+      const activePopup = shared("keep.activePopup") as ActivePopupState | null;
+      const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
+      const onHdrSize = (sz: { width: number; height: number }, c2: Context) => {
+        if (!sz || sz.width <= 0) return;
+        const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
+        const wLog = sz.width / zoom;
+        const roundedW = Math.round(wLog);
+        const prevHdrW = Number(shared("keep.hdrW") || 0);
+        if (roundedW > 0 && (prevHdrW === 0 || Math.abs(roundedW - prevHdrW) >= 16)) {
+          setShared("keep.hdrW", roundedW);
         }
-      }
-      if (changed) {
-        c2?.notify?.();
-      }
-    };
-    const compactXs = this.headerBucket === "xs";
-    const compactSm = this.headerBucket === "sm" || compactXs;
+        const nextB: "xs" | "sm" | "md" = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
+        const changed = nextB !== this.headerBucket;
+        if (changed) this.headerBucket = nextB;
 
-    if (isProjectHomeOpen(st)) {
-      const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces, s);
-      const prevTabId = st.ui.projectHomePrevTabId || null;
-      const prevMeta = prevTabId ? st.threads?.[prevTabId] : null;
-      const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
-      const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
-      const hasBackTarget = Boolean(prevTabId && prevTabObj);
-      const seenPrUrls = new Set<string>();
-      const projPrCount = homeProj
-        ? Object.values(st.prCache || {}).filter((pr) => {
-            if (!pr || pr.none || String(pr.state || "").toUpperCase() !== "OPEN") return false;
-            const prM = pr.machine ?? null;
-            const prRoot = pr.root ? canonicalComparePath(pr.root, prM) : "";
-            const matchesBinding = homeProj.bindings.some(
-              (b) => (b.machine ?? null) === prM && b.root && prRoot === canonicalComparePath(b.root, prM)
-            );
-            if (!matchesBinding) return false;
-            const urlKey = String(pr.url || pr.number || "")
-              .trim()
-              .replace(/\/+$/, "")
-              .toLowerCase();
-            if (!urlKey || seenPrUrls.has(urlKey)) return false;
-            seenPrUrls.add(urlKey);
-            return true;
-          }).length
-        : 0;
-      return h_flex()
-        .id("keep-header-root")
-        .size_full()
-        .pl(padL)
-        .pr(12)
-        .items_center()
-        .justify_between()
-        .gap(10)
-        .overflow_hidden()
-        .on_size_change(onHdrSize)
-        .bg(c.canvas)
-        .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .flex_1()
-            .min_w(0)
-            .overflow_hidden()
-            .when(sideHidden, (el) =>
-              el.child(
-                zedIconBtn(c, {
-                  id: "hdr-show-sidebar",
-                  icon: "sidebar",
-                  tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
-                  quiet,
-                  onClick: (_e, cx) => toggleLeftSidebar(cx),
-                })
-              )
-            )
-            .when(hasBackTarget, (el) =>
-              el.child(
-                h_flex()
-                  .flex_initial()
-                  .min_w(0)
-                  .max_w(compactXs ? 140 : compactSm ? 200 : 280)
-                  .overflow_hidden()
-                  .child(
-                    zedBtn(c, {
-                      id: "ph-back-btn",
-                      label: backLabel,
-                      icon: "chevron-left",
-                      variant: "ghost",
-                      size: "xs",
-                      onClick: () => closeProjectHome(),
-                    })
-                  )
-              )
-            )
-        )
-        .child(
-          h_flex()
-            .flex_none()
-            .gap(6)
-            .items_center()
-            .when(!compactXs && Boolean(homeProj?.remote?.slug), (el) =>
-              el.child(
-                zedBtn(c, {
-                  id: "ph-remote-link",
-                  label: homeProj!.remote!.slug,
-                  icon: "external-link",
-                  variant: "ghost",
-                  size: "xs",
-                  onClick: (_e, c2) => {
-                    c2?.stop_propagation?.();
-                    if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url, c2);
-                  },
-                })
-              )
-            )
-            .when(!compactXs && projPrCount > 0, (el) =>
-              el.child(
-                zedBtn(c, {
-                  id: "ph-hdr-prs",
-                  label: t("projectHome.openPrsCount", { n: projPrCount }),
-                  icon: "git-pull-request",
-                  variant: "ghost",
-                  size: "xs",
-                  onClick: (_e, c2) => {
-                    c2?.stop_propagation?.();
-                    openPrsDialog({ projectId: homeProj?.projectId || null });
-                  },
-                })
-              )
-            )
-            .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
-        );
-    }
+        const curSideW = Number(shared("keep.sideW")) || 0;
+        const layoutSidePx = Number(findLayoutNode(lTree?.root || lTree, "sidebar")?.px) || 0;
+        const totalW = sideHidden ? wLog : wLog + (curSideW > 0 ? curSideW : layoutSidePx || 312);
+        const ready = wLog > 0 && (sideHidden || curSideW > 0);
+        const now = Date.now();
+        if (!checking() && ready && now - (this._lastCollapseAt || 0) >= 200) {
+          if (!sideHidden && panelOpen && totalW < 960) {
+            this._lastCollapseAt = now;
+            run("layout.hide", { id: "panel" });
+          } else if (panelOpen && wLog <= 560) {
+            this._lastCollapseAt = now;
+            run("layout.resize", { id: "panel", px: Math.max(200, Math.round(wLog * 0.4)) });
+          }
+        }
+        if (changed) {
+          c2?.notify?.();
+        }
+      };
+      const compactXs = this.headerBucket === "xs";
+      const compactSm = this.headerBucket === "sm" || compactXs;
 
-    if (!sp || !tab) {
-      return h_flex()
-        .id("keep-header-root")
-        .size_full()
-        .pl(padL)
-        .pr(12)
-        .items_center()
-        .justify_between()
-        .overflow_hidden()
-        .on_size_change(onHdrSize)
-        .bg(c.chrome)
-        .child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .when(sideHidden, (el) =>
-              el.child(
-                zedIconBtn(c, {
-                  id: "hdr-show-sidebar",
-                  icon: "sidebar",
-                  tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
-                  quiet,
-                  onClick: (_e, cx) => toggleLeftSidebar(cx),
-                })
-              )
-            )
-        )
-        .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
-    }
-
-    const tabPanes = allPanes.filter((p) => p.tab === tab.id);
-    const info = classifyThread(
-      tab,
-      sp,
-      lookupThreadMeta(st.threads, tab.id),
-      s,
-      st,
-      tabPanes,
-      termMap,
-      Date.now(),
-      agentMap,
-      c
-    );
-    const baseProj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
-    const proj =
-      getAllProjects(st, allSpaces).find((p) => p.key === baseProj.key || p.spaceIds?.includes(sp.id)) || baseProj;
-
-    let badgeTone = "neutral";
-    if (info.badge?.id === "pending_approval") badgeTone = "blocked";
-    else if (info.badge?.id === "awaiting_input") badgeTone = "indigo";
-    else if (info.badge?.id === "working") badgeTone = "working";
-    else if (info.badge?.id === "failed") badgeTone = "error";
-    else if (info.badge?.id === "plan_ready") badgeTone = "violet";
-    else if (info.badge?.id === "completed") badgeTone = "done";
-
-    let primaryBtn: Element | null = null;
-    if (s.uxGroupAttention && !compactXs) {
-      const btnMinW = compactSm ? null : 92;
-      if (info.snoozedActive) {
-        primaryBtn = zedBtn(c, {
-          id: "hdr-primary-act",
-          label: t("common.wakeNow"),
-          icon: "bell",
-          variant: "warn",
-          minW: btnMinW,
-          onClick: () => wakeThread(tab.id),
-        });
-      } else if (info.settled) {
-        primaryBtn = zedBtn(c, {
-          id: "hdr-primary-act",
-          label: t("common.unsettle"),
-          icon: "rotate-ccw",
-          variant: "primary",
-          minW: btnMinW,
-          onClick: () => requestSettleThread(tab.id, false, "manual"),
-        });
-      } else {
-        primaryBtn = zedBtn(c, {
-          id: "hdr-primary-act",
-          label: t("common.settle"),
-          icon: "circle-check",
-          variant: "default",
-          minW: btnMinW,
-          onClick: () => requestSettleThread(tab.id, true, "manual"),
-        });
-      }
-    }
-
-    const isRenamingCur = this._renameTabId === tab.id && Boolean(this._renameInput);
-
-    return (
-      h_flex()
-        .id("keep-header-root")
-        .size_full()
-        .pl(padL)
-        .pr(12)
-        .items_center()
-        .justify_between()
-        .gap(compactXs ? 6 : 10)
-        .overflow_hidden()
-        .on_size_change(onHdrSize)
-        .bg(c.chrome)
-        // Left: Breadcrumb + metadata pills
-        .child(
-          h_flex()
-            .gap(compactXs ? 4 : 7)
-            .items_center()
-            .flex_1()
-            .min_w(0)
-            .overflow_hidden()
-            .when(sideHidden, (el) =>
-              el.child(
-                zedIconBtn(c, {
-                  id: "hdr-show-sidebar",
-                  icon: "sidebar",
-                  tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
-                  quiet,
-                  onClick: (_e, cx) => toggleLeftSidebar(cx),
-                })
-              )
-            )
-            .when(Boolean(sp.machine), (el) =>
-              el.child(zedPill(c, { label: sp.machine!, icon: "server", tone: "accent" }))
-            )
-            .child(
-              (() => {
-                const crumbProj = !proj.isScratch
-                  ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces, s)
-                  : null;
-                const crumbName = proj.isScratch
-                  ? t("common.noProject")
-                  : crumbProj?.name || proj.name || sp.name || t("common.project");
-                return h_flex()
-                  .id("hdr-project-crumb")
-                  .when(!compactSm, (el) => el.flex_none())
-                  .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
-                  .overflow_hidden()
-                  .h(32)
-                  .gap(compactXs ? 4 : 7)
-                  .items_center()
-                  .px(compactXs ? 4 : 8)
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click(() => {
-                    if (proj.isScratch) {
-                      openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
-                    } else {
-                      openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
-                        bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
-                        prevTabId: tab.id,
-                      });
-                    }
-                  })
-                  .child(
-                    renderProjectIcon(crumbName, {
-                      isScratch: Boolean(proj.isScratch),
-                      size: 16,
-                      c,
-                      color: crumbProj?.color || proj.color,
-                      faviconPath: crumbProj?.faviconPath || proj.faviconPath,
-                      faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
-                      icon: crumbProj?.icon || proj.icon || null,
-                      seed:
-                        crumbProj?.repoIdentity || crumbProj?.projectId || proj.persistedKey || proj.key || crumbName,
-                    })
-                  )
-                  .child(
-                    flexTruncateText(crumbName, {
-                      size: UI.fsBody,
-                      color: c.muted,
-                      flex: false,
-                      maxW: compactXs ? 64 : compactSm ? 112 : 172,
-                    })
-                  );
-              })()
-            )
-            .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
-            .when(!compactXs, (el) =>
-              el.child(
-                div()
-                  .id("hdr-thread-agent")
-                  .flex_none()
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .tooltip(info.agent?.name || "Terminal")
-                  .child(renderAgentIcon(info.agent, 16, { c }))
-              )
-            )
-            .when(isRenamingCur, (el) =>
-              el.child(
-                zedInputBar(c, {
-                  id: "hdr-rename-wrap",
-                  input: this._renameInput!,
-                  cx,
-                  flex: true,
-                  minW: 80,
-                  maxW: 260,
-                  h: 28,
-                  px: 6,
-                  gap: 4,
-                  textSize: UI.fsBody,
-                  trailing: [
-                    zedIconBtn(c, {
-                      id: "hdr-rename-ok",
-                      icon: "check",
-                      tip: t("common.confirm"),
-                      size: 22,
-                      iconSize: 13,
-                      onClick: (_e, c2) => this.commitRename(c2),
-                    }),
-                    zedIconBtn(c, {
-                      id: "hdr-rename-cancel",
-                      icon: "x",
-                      tip: t("common.cancel"),
-                      size: 22,
-                      iconSize: 13,
-                      onClick: (_e, c2) => this.cancelRename(c2),
-                    }),
-                  ],
-                  onKeyDown: (ev, c2) => {
-                    const nk = normalizeKey(ev);
-                    if (nk.key === "escape" && nk.unmodified) {
-                      c2?.stop_propagation?.();
-                      this.cancelRename(c2);
-                    }
-                  },
-                })
-              )
-            )
-            .when(!isRenamingCur, (el) =>
-              el.child(
-                h_flex()
-                  .id("hdr-thread-title-btn")
-                  .flex_initial()
-                  .min_w(0)
-                  .overflow_hidden()
-                  .h(32)
-                  .px(6)
-                  .items_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
-                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                  .on_click((ev, c2) => {
-                    if (ev?.click_count >= 2) {
-                      this.startRename(tab.id, c2);
-                    }
-                  })
-                  .child(
-                    flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
-                  )
-              )
-            )
-            .when(Boolean(info.branch) && !compactSm, (el) =>
-              el.child(
-                zedPill(c, {
-                  label: info.branch!,
-                  icon: "git-branch",
-                  tone: "neutral",
-                  maxW: compactSm ? 96 : 156,
-                })
-              )
-            )
-            // This thread's own PRs, open ones first; extra ones fold into a `+N` pill.
-            .children(
-              sortTrackedPrs(info.trackedPrs)
-                .slice(0, compactSm ? 1 : 2)
-                .map((pr: TrackedPr, i: number) => {
-                  const vis = prVisual(c, pr);
-                  const url = pr.url;
-                  return zedPill(c, {
-                    id: `hdr-pr-${i}`,
-                    label: vis.label,
-                    icon: vis.icon,
-                    tone: vis.tone,
-                    tooltip: pr.number
-                      ? `${prRepoName(pr)} #${pr.number} · ${vis.state}\n${pr.title}`
-                      : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`,
-                    onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
-                  });
-                })
-            )
-            .when((info.trackedPrs?.length || 0) > (compactSm ? 1 : 2), (el) =>
-              el.child(
-                zedPill(c, {
-                  id: "hdr-pr-more",
-                  label: `+${info.trackedPrs.length - (compactSm ? 1 : 2)}`,
-                  tooltip: trackedPrTooltip(c, sortTrackedPrs(info.trackedPrs).slice(compactSm ? 1 : 2)),
-                })
-              )
-            )
-            .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) => {
-              // Without a tracked list (a daemon that predates it) ownership is unknown: keep the full badge.
-              const known = Array.isArray(info.trackedPrs);
-              const vis = prVisual(c, info.pr);
-              return el.child(
-                zedPill(c, {
-                  id: "hdr-pr-branch",
-                  label: `#${info.pr.number}`,
-                  icon: known ? null : vis.icon,
-                  tone: known ? "neutral" : vis.tone,
-                  tooltip: known ? t("pr.notOwnedTip") : `PR #${info.pr.number}: ${info.pr.title || ""}`,
-                  onClick: (_e, c2) => {
-                    if (info.pr.url) openExternalUrl(info.pr.url, c2);
-                  },
-                })
+      if (isProjectHomeOpen(st)) {
+        const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces);
+        const prevTabId = st.ui.projectHomePrevTabId || null;
+        const prevMeta = prevTabId ? st.threads?.[prevTabId] : null;
+        const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
+        const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
+        const hasBackTarget = Boolean(prevTabId && prevTabObj);
+        const seenPrUrls = new Set<string>();
+        const projPrCount = homeProj
+          ? Object.values(st.prCache || {}).filter((pr) => {
+              if (!pr || pr.none || String(pr.state || "").toUpperCase() !== "OPEN") return false;
+              const prM = pr.machine ?? null;
+              const prRoot = pr.root ? canonicalComparePath(pr.root, prM) : "";
+              const matchesBinding = homeProj.bindings.some(
+                (b) => (b.machine ?? null) === prM && b.root && prRoot === canonicalComparePath(b.root, prM)
               );
-            })
-            .when(Boolean(info.badge), (el) => {
-              const since = threadStateSince(info);
-              const pill = {
-                id: "hdr-status-pill",
-                label: info.badge.label,
-                tone: badgeTone,
-                tooltip: since ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) }) : null,
-              };
-              return el.child(
-                info.badge.id === "working"
-                  ? zedPill(c, { ...pill, icon: "spinner", spin: true })
-                  : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
-                    ? zedPill(c, { ...pill, dot: true, pulseDot: true })
-                    : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
-              );
-            })
-        )
-        // Right: Zero-shift 28x28 icon toolbar
-        .child(
-          h_flex()
-            .flex_none()
-            .gap(3)
-            .items_center()
-            .child(
-              h_flex()
-                .id("hdr-state-track")
-                .flex_none()
-                .items_center()
-                .gap(3)
-                .px(3)
-                .py(2)
-                .rounded(0)
-                .bg(c.raised)
-                .when(Boolean(primaryBtn), (el) => el.child(div().mr(2).child(primaryBtn!)))
-                .child(
+              if (!matchesBinding) return false;
+              const urlKey = String(pr.url || pr.number || "")
+                .trim()
+                .replace(/\/+$/, "")
+                .toLowerCase();
+              if (!urlKey || seenPrUrls.has(urlKey)) return false;
+              seenPrUrls.add(urlKey);
+              return true;
+            }).length
+          : 0;
+        return h_flex()
+          .id("keep-header-root")
+          .size_full()
+          .pl(padL)
+          .pr(12)
+          .items_center()
+          .justify_between()
+          .gap(10)
+          .overflow_hidden()
+          .on_size_change(onHdrSize)
+          .bg(c.canvas)
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_1()
+              .min_w(0)
+              .overflow_hidden()
+              .when(sideHidden, (el) =>
+                el.child(
                   zedIconBtn(c, {
-                    id: "hdr-pin",
-                    icon: info.pinned ? "pin-off" : "pin",
-                    tip: tipWithKey(
-                      info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-                      "keep-header.toggle_pin"
-                    ),
-                    active: info.pinned,
-                    activeColor: c.fg,
+                    id: "hdr-show-sidebar",
+                    icon: "sidebar",
+                    tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
                     quiet,
-                    onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
+                    onClick: (_e, cx) => toggleLeftSidebar(cx),
                   })
                 )
-                .child(
-                  zedIconBtn(c, {
-                    id: "hdr-snooze",
-                    icon: "alarm-clock",
-                    tip:
-                      activePopupTrigger === "hdr-snooze"
-                        ? ""
-                        : tipWithKey(
-                            info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
-                            "keep-header.open_snooze"
-                          ),
-                    active: info.snoozedActive,
-                    activeColor: c.blocked,
-                    quiet,
-                    onMouseDown: (ev) => {
-                      this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
+              )
+              .when(hasBackTarget, (el) =>
+                el.child(
+                  h_flex()
+                    .flex_initial()
+                    .min_w(0)
+                    .max_w(compactXs ? 140 : compactSm ? 200 : 280)
+                    .overflow_hidden()
+                    .child(
+                      zedBtn(c, {
+                        id: "ph-back-btn",
+                        label: backLabel,
+                        icon: "chevron-left",
+                        variant: "ghost",
+                        size: "xs",
+                        onClick: () => closeProjectHome(),
+                      })
+                    )
+                )
+              )
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(6)
+              .items_center()
+              .when(!compactXs && Boolean(homeProj?.remote?.slug), (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "ph-remote-link",
+                    label: homeProj!.remote!.slug,
+                    icon: "external-link",
+                    variant: "ghost",
+                    size: "xs",
+                    onClick: (_e, c2) => {
+                      c2?.stop_propagation?.();
+                      if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url, c2);
                     },
-                    onClick: () => {
-                      if (info.snoozedActive) {
-                        wakeThread(tab.id);
+                  })
+                )
+              )
+              .when(!compactXs && projPrCount > 0, (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "ph-hdr-prs",
+                    label: t("projectHome.openPrsCount", { n: projPrCount }),
+                    icon: "git-pull-request",
+                    variant: "ghost",
+                    size: "xs",
+                    onClick: (_e, c2) => {
+                      c2?.stop_propagation?.();
+                      openPrsDialog({ projectId: homeProj?.projectId || null });
+                    },
+                  })
+                )
+              )
+              .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
+          );
+      }
+
+      if (!sp || !tab) {
+        return h_flex()
+          .id("keep-header-root")
+          .size_full()
+          .pl(padL)
+          .pr(12)
+          .items_center()
+          .justify_between()
+          .overflow_hidden()
+          .on_size_change(onHdrSize)
+          .bg(c.chrome)
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .when(sideHidden, (el) =>
+                el.child(
+                  zedIconBtn(c, {
+                    id: "hdr-show-sidebar",
+                    icon: "sidebar",
+                    tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
+                    quiet,
+                    onClick: (_e, cx) => toggleLeftSidebar(cx),
+                  })
+                )
+              )
+          )
+          .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
+      }
+
+      const tabPanes = allPanes.filter((p) => p.tab === tab.id);
+      const info = classifyThread(
+        tab,
+        sp,
+        lookupThreadMeta(st.threads, tab.id),
+        s,
+        st,
+        tabPanes,
+        termMap,
+        Date.now(),
+        agentMap,
+        c
+      );
+      const baseProj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
+      const proj =
+        getAllProjects(st, allSpaces).find((p) => p.key === baseProj.key || p.spaceIds?.includes(sp.id)) || baseProj;
+
+      let badgeTone = "neutral";
+      if (info.badge?.id === "pending_approval") badgeTone = "blocked";
+      else if (info.badge?.id === "awaiting_input") badgeTone = "indigo";
+      else if (info.badge?.id === "working") badgeTone = "working";
+      else if (info.badge?.id === "failed") badgeTone = "error";
+      else if (info.badge?.id === "plan_ready") badgeTone = "violet";
+      else if (info.badge?.id === "completed") badgeTone = "done";
+
+      let primaryBtn: Element | null = null;
+      if (s.uxGroupAttention && !compactXs) {
+        const btnMinW = compactSm ? null : 92;
+        if (info.snoozedActive) {
+          primaryBtn = zedBtn(c, {
+            id: "hdr-primary-act",
+            label: t("common.wakeNow"),
+            icon: "bell",
+            variant: "warn",
+            minW: btnMinW,
+            onClick: () => wakeThread(tab.id),
+          });
+        } else if (info.settled) {
+          primaryBtn = zedBtn(c, {
+            id: "hdr-primary-act",
+            label: t("common.unsettle"),
+            icon: "rotate-ccw",
+            variant: "primary",
+            minW: btnMinW,
+            onClick: () => requestSettleThread(tab.id, false, "manual"),
+          });
+        } else {
+          primaryBtn = zedBtn(c, {
+            id: "hdr-primary-act",
+            label: t("common.settle"),
+            icon: "circle-check",
+            variant: "default",
+            minW: btnMinW,
+            onClick: () => requestSettleThread(tab.id, true, "manual"),
+          });
+        }
+      }
+
+      const isRenamingCur = this._renameTabId === tab.id && Boolean(this._renameInput);
+
+      return (
+        h_flex()
+          .id("keep-header-root")
+          .size_full()
+          .pl(padL)
+          .pr(12)
+          .items_center()
+          .justify_between()
+          .gap(compactXs ? 6 : 10)
+          .overflow_hidden()
+          .on_size_change(onHdrSize)
+          .bg(c.chrome)
+          // Left: Breadcrumb + metadata pills
+          .child(
+            h_flex()
+              .gap(compactXs ? 4 : 7)
+              .items_center()
+              .flex_1()
+              .min_w(0)
+              .overflow_hidden()
+              .when(sideHidden, (el) =>
+                el.child(
+                  zedIconBtn(c, {
+                    id: "hdr-show-sidebar",
+                    icon: "sidebar",
+                    tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
+                    quiet,
+                    onClick: (_e, cx) => toggleLeftSidebar(cx),
+                  })
+                )
+              )
+              .when(Boolean(sp.machine), (el) =>
+                el.child(zedPill(c, { label: sp.machine!, icon: "server", tone: "accent" }))
+              )
+              .child(
+                (() => {
+                  const crumbProj = !proj.isScratch
+                    ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces)
+                    : null;
+                  const crumbName = proj.isScratch
+                    ? t("common.noProject")
+                    : crumbProj?.name || proj.name || sp.name || t("common.project");
+                  return h_flex()
+                    .id("hdr-project-crumb")
+                    .when(!compactSm, (el) => el.flex_none())
+                    .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
+                    .overflow_hidden()
+                    .h(32)
+                    .gap(compactXs ? 4 : 7)
+                    .items_center()
+                    .px(compactXs ? 4 : 8)
+                    .cursor_pointer()
+                    .hover((sh) => sh.bg(c.hover))
+                    .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click(() => {
+                      if (proj.isScratch) {
+                        openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
                       } else {
-                        toggleAnchoredPopup({
-                          triggerId: "hdr-snooze",
-                          pressState: this._snoozePress,
-                          mod: "keep-snooze",
-                          width: UI.popupSnoozeW,
-                          align: "right",
-                          props: { tabId: tab.id, title: info.title },
+                        openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
+                          bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
+                          prevTabId: tab.id,
                         });
-                        this._snoozePress = null;
+                      }
+                    })
+                    .child(
+                      renderProjectIcon(crumbName, {
+                        isScratch: Boolean(proj.isScratch),
+                        size: 16,
+                        c,
+                        showFavicons: s.showRepoFavicons !== false,
+                        color: crumbProj?.color || proj.color,
+                        faviconPath: crumbProj?.faviconPath || proj.faviconPath,
+                        faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
+                        icon: crumbProj?.icon || proj.icon || null,
+                        seed:
+                          crumbProj?.repoIdentity || crumbProj?.projectId || proj.persistedKey || proj.key || crumbName,
+                      })
+                    )
+                    .child(
+                      flexTruncateText(crumbName, {
+                        size: UI.fsBody,
+                        color: c.muted,
+                        flex: false,
+                        maxW: compactXs ? 64 : compactSm ? 112 : 172,
+                      })
+                    );
+                })()
+              )
+              .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
+              .when(!compactXs, (el) =>
+                el.child(
+                  div()
+                    .id("hdr-thread-agent")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(info.agent?.name || "Terminal")
+                    .child(renderAgentIcon(info.agent, 16, { c }))
+                )
+              )
+              .when(isRenamingCur, (el) =>
+                el.child(
+                  zedInputBar(c, {
+                    id: "hdr-rename-wrap",
+                    input: this._renameInput!,
+                    cx,
+                    flex: true,
+                    minW: 80,
+                    maxW: 260,
+                    h: 28,
+                    px: 6,
+                    gap: 4,
+                    textSize: UI.fsBody,
+                    trailing: [
+                      zedIconBtn(c, {
+                        id: "hdr-rename-ok",
+                        icon: "check",
+                        tip: t("common.confirm"),
+                        size: 22,
+                        iconSize: 13,
+                        onClick: (_e, c2) => this.commitRename(c2),
+                      }),
+                      zedIconBtn(c, {
+                        id: "hdr-rename-cancel",
+                        icon: "x",
+                        tip: t("common.cancel"),
+                        size: 22,
+                        iconSize: 13,
+                        onClick: (_e, c2) => this.cancelRename(c2),
+                      }),
+                    ],
+                    onKeyDown: (ev, c2) => {
+                      const nk = normalizeKey(ev);
+                      if (nk.key === "escape" && nk.unmodified) {
+                        c2?.stop_propagation?.();
+                        this.cancelRename(c2);
                       }
                     },
                   })
                 )
-                .when(!primaryBtn || info.snoozedActive, (el) =>
-                  el.child(
+              )
+              .when(!isRenamingCur, (el) =>
+                el.child(
+                  h_flex()
+                    .id("hdr-thread-title-btn")
+                    .flex_initial()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .h(32)
+                    .px(6)
+                    .items_center()
+                    .cursor_pointer()
+                    .hover((sh) => sh.bg(c.hover))
+                    .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
+                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                    .on_click((ev, c2) => {
+                      if (ev?.click_count >= 2) {
+                        this.startRename(tab.id, c2);
+                      }
+                    })
+                    .child(
+                      flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
+                    )
+                )
+              )
+              .when(Boolean(info.branch) && !compactSm, (el) =>
+                el.child(
+                  zedPill(c, {
+                    label: info.branch!,
+                    icon: "git-branch",
+                    tone: "neutral",
+                    maxW: compactSm ? 96 : 156,
+                  })
+                )
+              )
+              // This thread's own PRs, open ones first; extra ones fold into a `+N` pill.
+              .children(
+                sortTrackedPrs(info.trackedPrs)
+                  .slice(0, compactSm ? 1 : 2)
+                  .map((pr: TrackedPr, i: number) => {
+                    const vis = prVisual(c, pr);
+                    const url = pr.url;
+                    return zedPill(c, {
+                      id: `hdr-pr-${i}`,
+                      label: vis.label,
+                      icon: vis.icon,
+                      tone: vis.tone,
+                      tooltip: pr.number
+                        ? `${prRepoName(pr)} #${pr.number} · ${vis.state}\n${pr.title}`
+                        : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`,
+                      onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
+                    });
+                  })
+              )
+              .when((info.trackedPrs?.length || 0) > (compactSm ? 1 : 2), (el) =>
+                el.child(
+                  zedPill(c, {
+                    id: "hdr-pr-more",
+                    label: `+${info.trackedPrs.length - (compactSm ? 1 : 2)}`,
+                    tooltip: trackedPrTooltip(c, sortTrackedPrs(info.trackedPrs).slice(compactSm ? 1 : 2)),
+                  })
+                )
+              )
+              .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) => {
+                // Without a tracked list (a daemon that predates it) ownership is unknown: keep the full badge.
+                const known = Array.isArray(info.trackedPrs);
+                const vis = prVisual(c, info.pr);
+                return el.child(
+                  zedPill(c, {
+                    id: "hdr-pr-branch",
+                    label: `#${info.pr.number}`,
+                    icon: known ? null : vis.icon,
+                    tone: known ? "neutral" : vis.tone,
+                    tooltip: known ? t("pr.notOwnedTip") : `PR #${info.pr.number}: ${info.pr.title || ""}`,
+                    onClick: (_e, c2) => {
+                      if (info.pr.url) openExternalUrl(info.pr.url, c2);
+                    },
+                  })
+                );
+              })
+              .when(Boolean(info.badge), (el) => {
+                const since = threadStateSince(info);
+                const pill = {
+                  id: "hdr-status-pill",
+                  label: info.badge.label,
+                  tone: badgeTone,
+                  tooltip: since
+                    ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) })
+                    : null,
+                };
+                return el.child(
+                  info.badge.id === "working"
+                    ? zedPill(c, { ...pill, icon: "spinner", spin: true })
+                    : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
+                      ? zedPill(c, { ...pill, dot: true, pulseDot: true })
+                      : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
+                );
+              })
+          )
+          // Right: Zero-shift 28x28 icon toolbar
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(3)
+              .items_center()
+              .child(
+                h_flex()
+                  .id("hdr-state-track")
+                  .flex_none()
+                  .items_center()
+                  .gap(3)
+                  .px(3)
+                  .py(2)
+                  .rounded(0)
+                  .bg(c.raised)
+                  .when(Boolean(primaryBtn), (el) => el.child(div().mr(2).child(primaryBtn!)))
+                  .child(
                     zedIconBtn(c, {
-                      id: "hdr-settle",
-                      icon: info.settled ? "rotate-ccw" : "circle-check",
+                      id: "hdr-pin",
+                      icon: info.pinned ? "pin-off" : "pin",
                       tip: tipWithKey(
-                        info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-                        "keep-header.toggle_settle"
+                        info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+                        "keep-header.toggle_pin"
                       ),
-                      active: info.settled,
-                      activeColor: c.done,
+                      active: info.pinned,
+                      activeColor: c.fg,
                       quiet,
-                      onClick: () => requestSettleThread(tab.id, !info.settled, "manual"),
+                      onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
                     })
                   )
-                )
-                .when(Boolean(info.detachedFromTab), (el) =>
-                  el.child(
+                  .child(
                     zedIconBtn(c, {
-                      id: "hdr-reattach",
-                      icon: "corner-down-left",
-                      tip: t("header.reattachChild"),
+                      id: "hdr-snooze",
+                      icon: "alarm-clock",
+                      tip:
+                        activePopupTrigger === "hdr-snooze"
+                          ? ""
+                          : tipWithKey(
+                              info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
+                              "keep-header.open_snooze"
+                            ),
+                      active: info.snoozedActive,
+                      activeColor: c.blocked,
                       quiet,
-                      onClick: () => reattachThread(tab.id),
+                      onMouseDown: (ev) => {
+                        this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
+                      },
+                      onClick: () => {
+                        if (info.snoozedActive) {
+                          wakeThread(tab.id);
+                        } else {
+                          toggleAnchoredPopup({
+                            triggerId: "hdr-snooze",
+                            pressState: this._snoozePress,
+                            mod: "keep-snooze",
+                            width: UI.popupSnoozeW,
+                            align: "right",
+                            props: { tabId: tab.id, title: info.title },
+                          });
+                          this._snoozePress = null;
+                        }
+                      },
                     })
                   )
+                  .when(!primaryBtn || info.snoozedActive, (el) =>
+                    el.child(
+                      zedIconBtn(c, {
+                        id: "hdr-settle",
+                        icon: info.settled ? "rotate-ccw" : "circle-check",
+                        tip: tipWithKey(
+                          info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+                          "keep-header.toggle_settle"
+                        ),
+                        active: info.settled,
+                        activeColor: c.done,
+                        quiet,
+                        onClick: () => requestSettleThread(tab.id, !info.settled, "manual"),
+                      })
+                    )
+                  )
+                  .when(Boolean(info.detachedFromTab), (el) =>
+                    el.child(
+                      zedIconBtn(c, {
+                        id: "hdr-reattach",
+                        icon: "corner-down-left",
+                        tip: t("header.reattachChild"),
+                        quiet,
+                        onClick: () => reattachThread(tab.id),
+                      })
+                    )
+                  )
+              )
+              .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
+              .when(!compactXs, (el) =>
+                el.child(
+                  zedIconBtn(c, {
+                    id: "hdr-split-term",
+                    icon: "terminal",
+                    tip: t("header.splitDown"),
+                    quiet,
+                    disabled: info.isUnloaded,
+                    onClick: () => {
+                      if (info.isUnloaded) return;
+                      const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
+                      if (lead) run("pane.split", { direction: "down", pane: lead });
+                      else run("pane.split", { direction: "down" });
+                    },
+                  })
                 )
-            )
-            .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
-            .when(!compactXs, (el) =>
-              el.child(
+              )
+              .child(
                 zedIconBtn(c, {
-                  id: "hdr-split-term",
-                  icon: "terminal",
-                  tip: t("header.splitDown"),
+                  id: "hdr-panel-toggle",
+                  icon: "panel-right",
+                  tip: tipWithKey(t("header.togglePanel"), "keep-header.toggle_panel"),
+                  active: panelOpen,
                   quiet,
-                  disabled: info.isUnloaded,
+                  onClick: (_e, cx) => toggleRightPanel(panelTab || "diff", cx),
+                })
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-more",
+                  icon: "more-horizontal",
+                  tip:
+                    activePopupTrigger === "hdr-more"
+                      ? ""
+                      : compactXs
+                        ? t("header.moreActionsTip")
+                        : t("header.threadActions"),
+                  quiet,
+                  onMouseDown: (ev) => {
+                    this._morePress = capturePopupTriggerPress("hdr-more", ev);
+                  },
                   onClick: () => {
-                    if (info.isUnloaded) return;
-                    const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
-                    if (lead) run("pane.split", { direction: "down", pane: lead });
-                    else run("pane.split", { direction: "down" });
+                    toggleAnchoredPopup({
+                      triggerId: "hdr-more",
+                      pressState: this._morePress,
+                      mod: "keep-context-menu",
+                      width: UI.popupMenuW,
+                      align: "right",
+                      props: { tabId: tab.id, spaceId: sp.id },
+                    });
+                    this._morePress = null;
                   },
                 })
               )
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "hdr-panel-toggle",
-                icon: "panel-right",
-                tip: tipWithKey(t("header.togglePanel"), "keep-header.toggle_panel"),
-                active: panelOpen,
-                quiet,
-                onClick: (_e, cx) => toggleRightPanel(panelTab || "diff", cx),
-              })
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "hdr-more",
-                icon: "more-horizontal",
-                tip:
-                  activePopupTrigger === "hdr-more"
-                    ? ""
-                    : compactXs
-                      ? t("header.moreActionsTip")
-                      : t("header.threadActions"),
-                quiet,
-                onMouseDown: (ev) => {
-                  this._morePress = capturePopupTriggerPress("hdr-more", ev);
-                },
-                onClick: () => {
-                  toggleAnchoredPopup({
-                    triggerId: "hdr-more",
-                    pressState: this._morePress,
-                    mod: "keep-context-menu",
-                    width: UI.popupMenuW,
-                    align: "right",
-                    props: { tabId: tab.id, spaceId: sp.id },
-                  });
-                  this._morePress = null;
-                },
-              })
-            )
-            .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
-        )
-    );
+              .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
+          )
+      );
+    });
   }
 }

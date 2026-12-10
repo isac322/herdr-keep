@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, checking, nextCommand, panes, shared, spaces, terminals } from "herdr";
+import { agents, checking, nextCommand, panes, spaces, terminals } from "herdr";
 import type { Color, KeepCx, KeepUiState, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -9,6 +9,8 @@ import {
   UI,
   hostCodeFont,
   t,
+  withFrameSnapshot,
+  frameShared as shared,
   AGENT_DEFS,
   agentMeta,
   renderAgentIcon,
@@ -1377,982 +1379,986 @@ export default class KeepProjectHome extends View {
   }
 
   render(cx: Context): Element {
-    const c = C();
-    const { proj, binding } = this.resolveContext();
+    return withFrameSnapshot(() => {
+      const c = C();
+      const showFavicons = getSettings().showRepoFavicons !== false;
+      const { proj, binding } = this.resolveContext();
 
-    if (!proj || !binding) {
-      return v_flex().size_full().bg(c.canvas).track_focus(this.handle);
-    }
+      if (!proj || !binding) {
+        return v_flex().size_full().bg(c.canvas).track_focus(this.handle);
+      }
 
-    const bindingTrack = `${proj.projectId}::${binding.bindingKey}`;
-    const stateTrack = `${bindingTrack}::${binding.online ? 1 : 0}`;
-    if (this._lastKey !== stateTrack) {
-      const switchedBinding = this._lastBindingTrack !== bindingTrack;
-      this._lastKey = stateTrack;
-      this._lastBindingTrack = bindingTrack;
-      if (switchedBinding) {
-        this.popover = null;
-        this.popIdx = 0;
-        this.threadHostFilter = "all";
-        this._fetchError = null;
-        this._launchError = null;
+      const bindingTrack = `${proj.projectId}::${binding.bindingKey}`;
+      const stateTrack = `${bindingTrack}::${binding.online ? 1 : 0}`;
+      if (this._lastKey !== stateTrack) {
+        const switchedBinding = this._lastBindingTrack !== bindingTrack;
+        this._lastKey = stateTrack;
+        this._lastBindingTrack = bindingTrack;
+        if (switchedBinding) {
+          this.popover = null;
+          this.popIdx = 0;
+          this.threadHostFilter = "all";
+          this._fetchError = null;
+          this._launchError = null;
+        }
+        this.ensureBranchesLoaded(binding, cx);
       }
-      this.ensureBranchesLoaded(binding, cx);
-    }
 
-    const health = getMachineHealth(binding.machine);
-    const isOnline = Boolean(binding.online && health.online);
-    const effIsGit = this.effectiveIsGit(binding);
-    const isMultiMachine = proj.bindings.length > 1;
-    const isSingleRemote = !isMultiMachine && Boolean(binding.machine);
-    const mode = effIsGit ? getRememberedWorktreeMode(binding.machine, binding.folder) : "local";
-    const isWt = Boolean(effIsGit && mode === "worktree");
-    const branchInputState = this.matchInputBranchState(binding, isWt);
-    const { existingWt, existingLocalRef, existingRemoteRef, matchedRemoteName } = branchInputState;
-    const resolvedBase =
-      !this.resolvedBaseValue(binding) && existingRemoteRef && matchedRemoteName
-        ? matchedRemoteName
-        : this.resolvedBase(binding);
-    const curAgent = AGENT_DEFS[this.agent] || {
-      id: this.agent,
-      name: t("newThread.shell"),
-      icon: I("terminal"),
-      tint: true,
-      color: c.muted,
-    };
-    const activeInput = isWt ? this.branchInput : this.titleInput;
-    const hasTyped = Boolean(activeInput.value().trim());
-    const onlineFallback = proj.bindings.find((bd) => bd.online) || null;
-    const buckets = this.projectThreadBuckets(proj);
-    const cachedInfo = this.branchCache[binding.bindingKey];
-    const worktreeList = cachedInfo?.worktrees || [];
-    const wEff = this._viewW > 0 ? this._viewW : Number(shared("keep.hdrW")) || 900;
-    const hEff = this._viewH > 0 ? this._viewH : 700;
-    const narrowHome = wEff < 700;
-    const flipHeroPopUp = hEff < 440;
-    const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
-    const machinePopOpen = isMultiMachine && this.popover === "machine";
-    const agentPopOpen = isOnline && this.popover === "agent";
-    const basePopOpen = isOnline && baseSelectable && this.popover === "base";
-    const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
-    const thPopOpen = buckets.all.length > 0 && this.popover === "threads";
+      const health = getMachineHealth(binding.machine);
+      const isOnline = Boolean(binding.online && health.online);
+      const effIsGit = this.effectiveIsGit(binding);
+      const isMultiMachine = proj.bindings.length > 1;
+      const isSingleRemote = !isMultiMachine && Boolean(binding.machine);
+      const mode = effIsGit ? getRememberedWorktreeMode(binding.machine, binding.folder) : "local";
+      const isWt = Boolean(effIsGit && mode === "worktree");
+      const branchInputState = this.matchInputBranchState(binding, isWt);
+      const { existingWt, existingLocalRef, existingRemoteRef, matchedRemoteName } = branchInputState;
+      const resolvedBase =
+        !this.resolvedBaseValue(binding) && existingRemoteRef && matchedRemoteName
+          ? matchedRemoteName
+          : this.resolvedBase(binding);
+      const curAgent = AGENT_DEFS[this.agent] || {
+        id: this.agent,
+        name: t("newThread.shell"),
+        icon: I("terminal"),
+        tint: true,
+        color: c.muted,
+      };
+      const activeInput = isWt ? this.branchInput : this.titleInput;
+      const hasTyped = Boolean(activeInput.value().trim());
+      const onlineFallback = proj.bindings.find((bd) => bd.online) || null;
+      const buckets = this.projectThreadBuckets(proj);
+      const cachedInfo = this.branchCache[binding.bindingKey];
+      const worktreeList = cachedInfo?.worktrees || [];
+      const wEff = this._viewW > 0 ? this._viewW : Number(shared("keep.hdrW")) || 900;
+      const hEff = this._viewH > 0 ? this._viewH : 700;
+      const narrowHome = wEff < 700;
+      const flipHeroPopUp = hEff < 440;
+      const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
+      const machinePopOpen = isMultiMachine && this.popover === "machine";
+      const agentPopOpen = isOnline && this.popover === "agent";
+      const basePopOpen = isOnline && baseSelectable && this.popover === "base";
+      const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
+      const thPopOpen = buckets.all.length > 0 && this.popover === "threads";
 
-    const slotBaseEl = (): Element => {
-      if (!effIsGit) {
-        return h_flex()
-          .flex_1()
-          .h(36)
-          .px(10)
-          .gap(7)
-          .items_center()
-          .bg(c.chrome)
-          .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
-          .child(
-            flexTruncateText(t("projectHome.localFolder"), { size: UI.fsControl, color: isOnline ? c.muted : c.dim })
-          );
-      }
-      if (!isWt) {
-        return h_flex()
-          .flex_1()
-          .h(36)
-          .px(10)
-          .gap(7)
-          .items_center()
-          .bg(c.chrome)
-          .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
-          .child(
-            flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
-              size: UI.fsControl,
-              color: isOnline ? c.muted : c.dim,
-              fontFamily: hostCodeFont().family,
-            })
-          )
-          .when(binding.dirty, (el) =>
-            el.child(
-              div().id("ph-dirty-dot").w(6).h(6).rounded_full().bg(c.blocked).tooltip(t("projectHome.dirtyFiles"))
-            )
-          );
-      }
-      if (existingWt || existingLocalRef) {
-        return h_flex()
-          .flex_1()
-          .h(36)
-          .px(10)
-          .gap(7)
-          .items_center()
-          .bg(c.chrome)
-          .child(
-            svg(I(existingWt ? "folder-git" : "git-branch"))
-              .w(13)
-              .h(13)
-              .flex_none()
-              .text_color(c.dim)
-          )
-          .child(
-            flexTruncateText(
-              t(existingWt ? "projectHome.existingWorktreeReadout" : "projectHome.existingBranchReadout"),
-              { size: UI.fsControl, color: isOnline ? c.muted : c.dim }
-            )
-          );
-      }
-      const baseOpen = isOnline && this.popover === "base";
-      return div()
-        .relative()
-        .flex_1()
-        .min_w(0)
-        .h(36)
-        .child(
-          h_flex()
-            .id("ph-trigger-base")
-            .size_full()
+      const slotBaseEl = (): Element => {
+        if (!effIsGit) {
+          return h_flex()
+            .flex_1()
+            .h(36)
             .px(10)
             .gap(7)
             .items_center()
-            .justify_between()
-            .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
-            .when(baseOpen, (el) => el.border_b(2).border_color(c.focusBorder))
-            .when(isOnline, (el) =>
-              el
-                .cursor_pointer()
-                .hover((sh) => {
-                  if (!baseOpen) sh.bg(c.hover);
-                })
-                .on_click((_e, c2) => {
-                  this.popover = this.popover === "base" ? null : "base";
-                  this.popIdx = 0;
-                  c2.notify();
-                })
+            .bg(c.chrome)
+            .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
+            .child(
+              flexTruncateText(t("projectHome.localFolder"), { size: UI.fsControl, color: isOnline ? c.muted : c.dim })
+            );
+        }
+        if (!isWt) {
+          return h_flex()
+            .flex_1()
+            .h(36)
+            .px(10)
+            .gap(7)
+            .items_center()
+            .bg(c.chrome)
+            .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+            .child(
+              flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
+                size: UI.fsControl,
+                color: isOnline ? c.muted : c.dim,
+                fontFamily: hostCodeFont().family,
+              })
             )
+            .when(binding.dirty, (el) =>
+              el.child(
+                div().id("ph-dirty-dot").w(6).h(6).rounded_full().bg(c.blocked).tooltip(t("projectHome.dirtyFiles"))
+              )
+            );
+        }
+        if (existingWt || existingLocalRef) {
+          return h_flex()
+            .flex_1()
+            .h(36)
+            .px(10)
+            .gap(7)
+            .items_center()
+            .bg(c.chrome)
+            .child(
+              svg(I(existingWt ? "folder-git" : "git-branch"))
+                .w(13)
+                .h(13)
+                .flex_none()
+                .text_color(c.dim)
+            )
+            .child(
+              flexTruncateText(
+                t(existingWt ? "projectHome.existingWorktreeReadout" : "projectHome.existingBranchReadout"),
+                { size: UI.fsControl, color: isOnline ? c.muted : c.dim }
+              )
+            );
+        }
+        const baseOpen = isOnline && this.popover === "base";
+        return div()
+          .relative()
+          .flex_1()
+          .min_w(0)
+          .h(36)
+          .child(
+            h_flex()
+              .id("ph-trigger-base")
+              .size_full()
+              .px(10)
+              .gap(7)
+              .items_center()
+              .justify_between()
+              .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
+              .when(baseOpen, (el) => el.border_b(2).border_color(c.focusBorder))
+              .when(isOnline, (el) =>
+                el
+                  .cursor_pointer()
+                  .hover((sh) => {
+                    if (!baseOpen) sh.bg(c.hover);
+                  })
+                  .on_click((_e, c2) => {
+                    this.popover = this.popover === "base" ? null : "base";
+                    this.popIdx = 0;
+                    c2.notify();
+                  })
+              )
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(7)
+                  .items_center()
+                  .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                  .child(
+                    flexTruncateText(resolvedBase, {
+                      size: UI.fsControl,
+                      weight: "medium",
+                      color: isOnline ? c.fg : c.dim,
+                      fontFamily: hostCodeFont().family,
+                    })
+                  )
+              )
+              .child(
+                svg(I(baseOpen ? "chevron-up" : "chevron-down"))
+                  .w(11)
+                  .h(11)
+                  .flex_none()
+                  .text_color(c.dim)
+              )
+          );
+      };
+
+      const offlineNoticeText = !isOnline
+        ? health.state === "needs_login"
+          ? t("projectHome.needsLoginNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
+          : health.state === "not_installed"
+            ? t("projectHome.notInstalledNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
+            : health.state === "mismatch"
+              ? t("projectHome.mismatchNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
+              : t("projectHome.offlineMachineNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
+        : null;
+
+      const feedbackSlot = (): Element | null => {
+        if (!isOnline && offlineNoticeText) {
+          const useSwitchCta = Boolean(
+            onlineFallback &&
+              health.state !== "needs_login" &&
+              health.state !== "not_installed" &&
+              health.state !== "mismatch"
+          );
+          return h_flex()
+            .id("ph-feedback-offline")
+            .w_full()
+            .h(32)
+            .px(10)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .bg(c.blockedSurface)
             .child(
               h_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(7)
+                .gap(6)
                 .items_center()
-                .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
-                .child(
-                  flexTruncateText(resolvedBase, {
-                    size: UI.fsControl,
-                    weight: "medium",
-                    color: isOnline ? c.fg : c.dim,
-                    fontFamily: hostCodeFont().family,
-                  })
-                )
+                .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.blocked))
+                .child(flexTruncateText(offlineNoticeText, { size: UI.fsSub, color: c.blocked }))
             )
             .child(
-              svg(I(baseOpen ? "chevron-up" : "chevron-down"))
-                .w(11)
-                .h(11)
-                .flex_none()
-                .text_color(c.dim)
-            )
-        );
-    };
-
-    const offlineNoticeText = !isOnline
-      ? health.state === "needs_login"
-        ? t("projectHome.needsLoginNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
-        : health.state === "not_installed"
-          ? t("projectHome.notInstalledNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
-          : health.state === "mismatch"
-            ? t("projectHome.mismatchNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
-            : t("projectHome.offlineMachineNotice", { host: this.machineLabel(binding.machine, proj.bindings) })
-      : null;
-
-    const feedbackSlot = (): Element | null => {
-      if (!isOnline && offlineNoticeText) {
-        const useSwitchCta = Boolean(
-          onlineFallback &&
-            health.state !== "needs_login" &&
-            health.state !== "not_installed" &&
-            health.state !== "mismatch"
-        );
-        return h_flex()
-          .id("ph-feedback-offline")
-          .w_full()
-          .h(32)
-          .px(10)
-          .gap(10)
-          .items_center()
-          .justify_between()
-          .bg(c.blockedSurface)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.blocked))
-              .child(flexTruncateText(offlineNoticeText, { size: UI.fsSub, color: c.blocked }))
-          )
-          .child(
-            zedBtn(c, {
-              id: useSwitchCta ? "ph-offline-switch" : "ph-offline-machines",
-              label: useSwitchCta
-                ? t("projectHome.switchToHost", { host: formatBindingLabel(onlineFallback!, proj.bindings) })
-                : t("projectHome.openMachines"),
-              variant: "ghost",
-              size: "xs",
-              onClick: (_e, c2) => {
-                if (useSwitchCta && onlineFallback) {
-                  setUi({ projectHomeBindingKey: onlineFallback.bindingKey });
-                  if (proj.bindings.length > 1) {
-                    setRememberedProjectMachine(proj.projectId, onlineFallback.bindingKey);
+              zedBtn(c, {
+                id: useSwitchCta ? "ph-offline-switch" : "ph-offline-machines",
+                label: useSwitchCta
+                  ? t("projectHome.switchToHost", { host: formatBindingLabel(onlineFallback!, proj.bindings) })
+                  : t("projectHome.openMachines"),
+                variant: "ghost",
+                size: "xs",
+                onClick: (_e, c2) => {
+                  if (useSwitchCta && onlineFallback) {
+                    setUi({ projectHomeBindingKey: onlineFallback.bindingKey });
+                    if (proj.bindings.length > 1) {
+                      setRememberedProjectMachine(proj.projectId, onlineFallback.bindingKey);
+                    }
+                    this.ensureBranchesLoaded(onlineFallback, c2);
+                    c2.notify();
+                  } else {
+                    openSettingsDialog({ tab: "machines" });
                   }
-                  this.ensureBranchesLoaded(onlineFallback, c2);
+                },
+              })
+            );
+        }
+        if (this._fetching) {
+          return h_flex()
+            .id("ph-feedback-fetching")
+            .w_full()
+            .h(32)
+            .px(10)
+            .gap(7)
+            .items_center()
+            .bg(c.chrome)
+            .child(svg(I("refresh-cw")).w(12).h(12).flex_none().text_color(c.muted).spin(900))
+            .child(flexTruncateText(t("projectHome.fetchingBranches"), { size: UI.fsSub, color: c.muted }));
+        }
+        if (this._fetchError || this._launchError) {
+          const msg = this._launchError || t("projectHome.fetchFailed", { err: this._fetchError! });
+          return h_flex()
+            .id("ph-feedback-error")
+            .w_full()
+            .h(32)
+            .px(10)
+            .gap(8)
+            .items_center()
+            .justify_between()
+            .bg(c.errorSurface)
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(6)
+                .items_center()
+                .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
+                .child(flexTruncateText(msg, { size: UI.fsSub, color: c.error }))
+            )
+            .child(
+              zedIconBtn(c, {
+                id: "ph-feedback-dismiss",
+                icon: "x",
+                tip: t("common.dismiss"),
+                size: 22,
+                iconSize: 12,
+                onClick: (_e, c2) => {
+                  this._fetchError = null;
+                  this._launchError = null;
                   c2.notify();
-                } else {
-                  openSettingsDialog({ tab: "machines" });
-                }
-              },
-            })
-          );
-      }
-      if (this._fetching) {
-        return h_flex()
-          .id("ph-feedback-fetching")
-          .w_full()
-          .h(32)
-          .px(10)
-          .gap(7)
-          .items_center()
-          .bg(c.chrome)
-          .child(svg(I("refresh-cw")).w(12).h(12).flex_none().text_color(c.muted).spin(900))
-          .child(flexTruncateText(t("projectHome.fetchingBranches"), { size: UI.fsSub, color: c.muted }));
-      }
-      if (this._fetchError || this._launchError) {
-        const msg = this._launchError || t("projectHome.fetchFailed", { err: this._fetchError! });
-        return h_flex()
-          .id("ph-feedback-error")
-          .w_full()
-          .h(32)
-          .px(10)
-          .gap(8)
-          .items_center()
-          .justify_between()
-          .bg(c.errorSurface)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-              .child(flexTruncateText(msg, { size: UI.fsSub, color: c.error }))
-          )
-          .child(
-            zedIconBtn(c, {
-              id: "ph-feedback-dismiss",
-              icon: "x",
-              tip: t("common.dismiss"),
-              size: 22,
-              iconSize: 12,
-              onClick: (_e, c2) => {
-                this._fetchError = null;
-                this._launchError = null;
-                c2.notify();
-              },
-            })
-          );
-      }
-      return null;
-    };
-
-    const overlayElements: Element[] = [];
-    if (machinePopOpen) {
-      overlayElements.push(
-        div()
-          .id("ph-layer-machine")
-          .absolute()
-          .when(!flipHeroPopUp, (el) => el.top(120))
-          .when(flipHeroPopUp, (el) => el.bottom(160))
-          .right(Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2)))
-          .child(this.renderMachinePopover(proj, binding))
-      );
-    }
-    if (agentPopOpen) {
-      overlayElements.push(
-        div()
-          .id("ph-layer-agent")
-          .absolute()
-          .when(!flipHeroPopUp, (el) => el.top(Math.max(76, Math.round(hEff / 2) - 4)))
-          .when(flipHeroPopUp, (el) => el.bottom(128))
-          .left(Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2)))
-          .child(this.renderAgentPopover())
-      );
-    }
-    if (basePopOpen) {
-      const heroLeft = Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2));
-      overlayElements.push(
-        div()
-          .id("ph-layer-base")
-          .absolute()
-          .when(!flipHeroPopUp, (el) => el.top(Math.max(76, Math.round(hEff / 2) - 4)))
-          .when(flipHeroPopUp, (el) => el.bottom(128))
-          .when(narrowHome, (el) => el.right(20))
-          .when(!narrowHome, (el) => el.left(heroLeft + 296))
-          .child(this.renderBasePopover(binding, resolvedBase))
-      );
-    }
-    if (wtPopOpen) {
-      overlayElements.push(
-        div()
-          .id("ph-layer-worktrees")
-          .absolute()
-          .bottom(48)
-          .left(20)
-          .child(this.renderWorktreesPopover(proj, binding, buckets))
-      );
-    }
-    if (thPopOpen) {
-      overlayElements.push(
-        div().id("ph-layer-threads").absolute().bottom(48).right(20).child(this.renderThreadsPopover(proj, buckets))
-      );
-    }
-
-    const canEscapeClose = Boolean(
-      getState().ui.projectHomePrevTabId || spaces().some((sp) => Array.isArray(sp?.tabs) && sp.tabs.length > 0)
-    );
-
-    return v_flex()
-      .id("keep-project-home-root")
-      .size_full()
-      .bg(c.canvas)
-      .relative()
-      .track_focus(this.handle)
-      .on_size_change((sz, c2) => {
-        const w = Math.round(Number(sz?.width) || 0);
-        const h = Math.round(Number(sz?.height) || 0);
-        if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
-          this._viewW = w;
-          this._viewH = h;
-          c2?.notify?.();
+                },
+              })
+            );
         }
-      })
-      .on_key_down((e, c2) => {
-        const nk = normalizeKey(e);
-        const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
+        return null;
+      };
 
-        if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
-          c2?.stop_propagation?.();
-          const nextMode = mode === "worktree" ? "local" : "worktree";
-          setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
-          this.popover = null;
-          this.popIdx = 0;
-          c2.notify();
-          return;
-        }
-        if (nk.key === "escape") {
-          c2?.stop_propagation?.();
-          if (this.popover) {
+      const overlayElements: Element[] = [];
+      if (machinePopOpen) {
+        overlayElements.push(
+          div()
+            .id("ph-layer-machine")
+            .absolute()
+            .when(!flipHeroPopUp, (el) => el.top(120))
+            .when(flipHeroPopUp, (el) => el.bottom(160))
+            .right(Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2)))
+            .child(this.renderMachinePopover(proj, binding))
+        );
+      }
+      if (agentPopOpen) {
+        overlayElements.push(
+          div()
+            .id("ph-layer-agent")
+            .absolute()
+            .when(!flipHeroPopUp, (el) => el.top(Math.max(76, Math.round(hEff / 2) - 4)))
+            .when(flipHeroPopUp, (el) => el.bottom(128))
+            .left(Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2)))
+            .child(this.renderAgentPopover())
+        );
+      }
+      if (basePopOpen) {
+        const heroLeft = Math.max(20, Math.round((wEff - Math.min(620, wEff - 40)) / 2));
+        overlayElements.push(
+          div()
+            .id("ph-layer-base")
+            .absolute()
+            .when(!flipHeroPopUp, (el) => el.top(Math.max(76, Math.round(hEff / 2) - 4)))
+            .when(flipHeroPopUp, (el) => el.bottom(128))
+            .when(narrowHome, (el) => el.right(20))
+            .when(!narrowHome, (el) => el.left(heroLeft + 296))
+            .child(this.renderBasePopover(binding, resolvedBase))
+        );
+      }
+      if (wtPopOpen) {
+        overlayElements.push(
+          div()
+            .id("ph-layer-worktrees")
+            .absolute()
+            .bottom(48)
+            .left(20)
+            .child(this.renderWorktreesPopover(proj, binding, buckets))
+        );
+      }
+      if (thPopOpen) {
+        overlayElements.push(
+          div().id("ph-layer-threads").absolute().bottom(48).right(20).child(this.renderThreadsPopover(proj, buckets))
+        );
+      }
+
+      const canEscapeClose = Boolean(
+        getState().ui.projectHomePrevTabId || spaces().some((sp) => Array.isArray(sp?.tabs) && sp.tabs.length > 0)
+      );
+
+      return v_flex()
+        .id("keep-project-home-root")
+        .size_full()
+        .bg(c.canvas)
+        .relative()
+        .track_focus(this.handle)
+        .on_size_change((sz, c2) => {
+          const w = Math.round(Number(sz?.width) || 0);
+          const h = Math.round(Number(sz?.height) || 0);
+          if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
+            this._viewW = w;
+            this._viewH = h;
+            c2?.notify?.();
+          }
+        })
+        .on_key_down((e, c2) => {
+          const nk = normalizeKey(e);
+          const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
+
+          if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
+            c2?.stop_propagation?.();
+            const nextMode = mode === "worktree" ? "local" : "worktree";
+            setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
             this.popover = null;
             this.popIdx = 0;
             c2.notify();
             return;
           }
-          if (activeInput.value()) {
-            activeInput.set_value("");
-            c2.notify();
-            return;
-          }
-          if (canEscapeClose) {
-            closeProjectHome();
-            c2.notify();
-          }
-          return;
-        }
-        if (this.popover) {
-          const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
-          if (nk.key === "down" || nk.key === "arrowdown") {
+          if (nk.key === "escape") {
             c2?.stop_propagation?.();
-            if (actions.length > 0) {
-              this.popIdx = (this.popIdx + 1) % actions.length;
-              this.popScroll?.scroll_to_item?.(this.popIdx);
+            if (this.popover) {
+              this.popover = null;
+              this.popIdx = 0;
+              c2.notify();
+              return;
+            }
+            if (activeInput.value()) {
+              activeInput.set_value("");
+              c2.notify();
+              return;
+            }
+            if (canEscapeClose) {
+              closeProjectHome();
               c2.notify();
             }
             return;
           }
-          if (nk.key === "up" || nk.key === "arrowup") {
-            c2?.stop_propagation?.();
-            if (actions.length > 0) {
-              this.popIdx = (this.popIdx - 1 + actions.length) % actions.length;
-              this.popScroll?.scroll_to_item?.(this.popIdx);
-              c2.notify();
-            }
-            return;
-          }
-          if (nk.key === "enter" && !typing) {
-            c2?.stop_propagation?.();
-            const act = actions[this.popIdx] || actions[0];
-            if (act) act(c2);
-            return;
-          }
-        }
-        if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
-          if (!this.popover && nk.key === "enter") {
-            c2?.stop_propagation?.();
-            this.launch(c2);
-            return;
-          }
-          if (nk.key >= "1" && nk.key <= "6" && isOnline) {
-            const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
-            if (nextAg) {
+          if (this.popover) {
+            const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
+            if (nk.key === "down" || nk.key === "arrowdown") {
               c2?.stop_propagation?.();
-              this.agent = nextAg;
-              if (this.popover === "agent") this.popover = null;
-              c2.notify();
+              if (actions.length > 0) {
+                this.popIdx = (this.popIdx + 1) % actions.length;
+                this.popScroll?.scroll_to_item?.(this.popIdx);
+                c2.notify();
+              }
+              return;
+            }
+            if (nk.key === "up" || nk.key === "arrowup") {
+              c2?.stop_propagation?.();
+              if (actions.length > 0) {
+                this.popIdx = (this.popIdx - 1 + actions.length) % actions.length;
+                this.popScroll?.scroll_to_item?.(this.popIdx);
+                c2.notify();
+              }
+              return;
+            }
+            if (nk.key === "enter" && !typing) {
+              c2?.stop_propagation?.();
+              const act = actions[this.popIdx] || actions[0];
+              if (act) act(c2);
+              return;
             }
           }
-        }
-      })
-      .child(
-        v_flex()
-          .size_full()
-          .px(20)
-          .pt(20)
-          .pb(14)
-          .justify_between()
-          .items_center()
-          // Top balancing spacer so the hero stage sits at true vertical center
-          .child(div().h(28).w_full())
-          // Vertically centered 620px Creation Hero Stage (CLS=0)
-          .child(
-            v_flex()
-              .flex_1()
-              .w_full()
-              .max_w(620)
-              .justify_center()
-              .items_center()
-              .child(
-                v_flex()
-                  .id("ph-hero-box")
-                  .relative()
-                  .w_full()
-                  .gap(12)
-                  // Masthead Row (32px fixed height)
-                  .child(
-                    h_flex()
-                      .w_full()
-                      .h(32)
-                      .items_center()
-                      .justify_between()
-                      .gap(12)
-                      .child(
-                        h_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(9)
-                          .items_center()
-                          .child(
-                            renderProjectIcon(proj.name, {
-                              size: 20,
-                              c,
-                              color: (proj.color as Color | null) || null,
-                              faviconPath: proj.faviconPath,
-                              faviconMachine: proj.faviconMachine ?? null,
-                              icon: proj.icon || null,
-                              seed: proj.repoIdentity || proj.projectId || proj.name,
-                              isScratch: false,
-                            })
-                          )
-                          .child(
-                            flexTruncateText(proj.name, {
-                              size: Math.round(UI.fsTitle * 1.3),
-                              weight: "semibold",
-                              color: c.fg,
-                            })
-                          )
-                          .when(isSingleRemote, (el) =>
-                            el.child(
-                              renderHostPill(c, {
-                                id: "ph-single-host-pill",
-                                machine: binding.machine,
-                                online: isOnline,
-                                size: "sm",
+          if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
+            if (!this.popover && nk.key === "enter") {
+              c2?.stop_propagation?.();
+              this.launch(c2);
+              return;
+            }
+            if (nk.key >= "1" && nk.key <= "6" && isOnline) {
+              const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
+              if (nextAg) {
+                c2?.stop_propagation?.();
+                this.agent = nextAg;
+                if (this.popover === "agent") this.popover = null;
+                c2.notify();
+              }
+            }
+          }
+        })
+        .child(
+          v_flex()
+            .size_full()
+            .px(20)
+            .pt(20)
+            .pb(14)
+            .justify_between()
+            .items_center()
+            // Top balancing spacer so the hero stage sits at true vertical center
+            .child(div().h(28).w_full())
+            // Vertically centered 620px Creation Hero Stage (CLS=0)
+            .child(
+              v_flex()
+                .flex_1()
+                .w_full()
+                .max_w(620)
+                .justify_center()
+                .items_center()
+                .child(
+                  v_flex()
+                    .id("ph-hero-box")
+                    .relative()
+                    .w_full()
+                    .gap(12)
+                    // Masthead Row (32px fixed height)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .h(32)
+                        .items_center()
+                        .justify_between()
+                        .gap(12)
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(9)
+                            .items_center()
+                            .child(
+                              renderProjectIcon(proj.name, {
+                                size: 20,
+                                c,
+                                showFavicons,
+                                color: (proj.color as Color | null) || null,
+                                faviconPath: proj.faviconPath,
+                                faviconMachine: proj.faviconMachine ?? null,
+                                icon: proj.icon || null,
+                                seed: proj.repoIdentity || proj.projectId || proj.name,
+                                isScratch: false,
                               })
                             )
-                          )
-                      )
-                      .when(!isMultiMachine, (el) =>
-                        el.child(
-                          zedIconBtn(c, {
-                            id: "ph-link-machine",
-                            icon: "plus",
-                            tip: t("projectHome.addAnotherMachine"),
-                            quiet: true,
-                            size: 26,
-                            iconSize: 13,
-                            onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
-                          })
-                        )
-                      )
-                      .when(isMultiMachine, (el) => {
-                        const mOpen = this.popover === "machine";
-                        return el.child(
-                          div()
-                            .relative()
-                            .w(narrowHome ? 140 : 172)
-                            .h(30)
                             .child(
-                              h_flex()
-                                .id("ph-trigger-machine")
-                                .size_full()
-                                .px(9)
-                                .gap(6)
-                                .items_center()
-                                .justify_between()
-                                .bg(mOpen ? c.selected : c.chrome)
-                                .when(mOpen, (e2) => e2.border_b(2).border_color(c.focusBorder))
-                                .cursor_pointer()
-                                .hover((sh) => {
-                                  if (!mOpen) sh.bg(c.hover);
-                                })
-                                .on_click((_e, c2) => {
-                                  this.popover = this.popover === "machine" ? null : "machine";
-                                  this.popIdx = 0;
-                                  c2.notify();
-                                })
-                                .child(
-                                  h_flex()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .gap(6)
-                                    .items_center()
-                                    .child(
-                                      svg(I(binding.machine ? "server" : "monitor"))
-                                        .w(13)
-                                        .h(13)
-                                        .flex_none()
-                                        .text_color(isOnline ? c.muted : c.blocked)
-                                    )
-                                    .child(
-                                      flexTruncateText(formatBindingLabel(binding, proj.bindings), {
-                                        size: UI.fsControl,
-                                        weight: "medium",
-                                        color: c.fg,
-                                      })
-                                    )
-                                    .child(
-                                      div()
-                                        .w(6)
-                                        .h(6)
-                                        .rounded_full()
-                                        .bg(isOnline ? c.done : c.blocked)
-                                    )
-                                )
-                                .child(
-                                  svg(I(mOpen ? "chevron-up" : "chevron-down"))
-                                    .w(11)
-                                    .h(11)
-                                    .flex_none()
-                                    .text_color(c.dim)
-                                )
+                              flexTruncateText(proj.name, {
+                                size: Math.round(UI.fsTitle * 1.3),
+                                weight: "semibold",
+                                color: c.fg,
+                              })
                             )
-                        );
-                      })
-                  )
-                  // Row 1: Fixed-Slot Carbon Action Bar (h=36)
-                  .child(
-                    h_flex()
-                      .w_full()
-                      .h(36)
-                      .gap(6)
-                      .items_stretch()
-                      // Slot 1: Agent Trigger
-                      .child(
-                        (() => {
-                          const agOpen = isOnline && this.popover === "agent";
-                          return div()
-                            .relative()
-                            .w(narrowHome ? 124 : 148)
-                            .h(36)
-                            .child(
-                              h_flex()
-                                .id("ph-trigger-agent")
-                                .size_full()
-                                .px(10)
-                                .gap(7)
-                                .items_center()
-                                .justify_between()
-                                .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
-                                .when(agOpen, (el) => el.border_b(2).border_color(c.focusBorder))
-                                .when(isOnline, (el) =>
-                                  el
-                                    .cursor_pointer()
-                                    .hover((sh) => {
-                                      if (!agOpen) sh.bg(c.hover);
-                                    })
-                                    .on_click((_e, c2) => {
-                                      this.popover = this.popover === "agent" ? null : "agent";
-                                      this.popIdx = Math.max(0, AGENT_CHOICES.indexOf(this.agent));
-                                      c2.notify();
-                                    })
-                                )
-                                .child(
-                                  h_flex()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .gap(7)
-                                    .items_center()
-                                    .child(renderAgentIcon(curAgent, 15, { c }))
-                                    .child(
-                                      flexTruncateText(curAgent.name, {
-                                        size: UI.fsControl,
-                                        weight: "medium",
-                                        color: isOnline ? c.fg : c.dim,
-                                      })
-                                    )
-                                )
-                                .child(
-                                  svg(I(agOpen ? "chevron-up" : "chevron-down"))
-                                    .w(11)
-                                    .h(11)
-                                    .flex_none()
-                                    .text_color(c.dim)
-                                )
-                            );
-                        })()
-                      )
-                      // Slot 2: Local | Worktree Segment
-                      .when(effIsGit, (el) =>
-                        el.child(
-                          h_flex()
-                            .id("ph-slot-mode")
-                            .w(narrowHome ? 128 : 156)
-                            .h(36)
-                            .bg(isOnline ? c.raised : c.chrome)
-                            .children(
-                              [
-                                { val: "local" as const, label: t("newThread.modeLocalShort") },
-                                { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
-                              ].map((opt) => {
-                                const on = mode === opt.val;
-                                return h_flex()
-                                  .id(`ph-mode-${opt.val}`)
-                                  .w(narrowHome ? 64 : 78)
-                                  .h_full()
+                            .when(isSingleRemote, (el) =>
+                              el.child(
+                                renderHostPill(c, {
+                                  id: "ph-single-host-pill",
+                                  machine: binding.machine,
+                                  online: isOnline,
+                                  size: "sm",
+                                })
+                              )
+                            )
+                        )
+                        .when(!isMultiMachine, (el) =>
+                          el.child(
+                            zedIconBtn(c, {
+                              id: "ph-link-machine",
+                              icon: "plus",
+                              tip: t("projectHome.addAnotherMachine"),
+                              quiet: true,
+                              size: 26,
+                              iconSize: 13,
+                              onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
+                            })
+                          )
+                        )
+                        .when(isMultiMachine, (el) => {
+                          const mOpen = this.popover === "machine";
+                          return el.child(
+                            div()
+                              .relative()
+                              .w(narrowHome ? 140 : 172)
+                              .h(30)
+                              .child(
+                                h_flex()
+                                  .id("ph-trigger-machine")
+                                  .size_full()
+                                  .px(9)
+                                  .gap(6)
                                   .items_center()
-                                  .justify_center()
-                                  .bg(isOnline && on ? c.selected : "#00000000")
-                                  .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
-                                  .when(isOnline, (e2) =>
-                                    e2
+                                  .justify_between()
+                                  .bg(mOpen ? c.selected : c.chrome)
+                                  .when(mOpen, (e2) => e2.border_b(2).border_color(c.focusBorder))
+                                  .cursor_pointer()
+                                  .hover((sh) => {
+                                    if (!mOpen) sh.bg(c.hover);
+                                  })
+                                  .on_click((_e, c2) => {
+                                    this.popover = this.popover === "machine" ? null : "machine";
+                                    this.popIdx = 0;
+                                    c2.notify();
+                                  })
+                                  .child(
+                                    h_flex()
+                                      .flex_1()
+                                      .min_w(0)
+                                      .gap(6)
+                                      .items_center()
+                                      .child(
+                                        svg(I(binding.machine ? "server" : "monitor"))
+                                          .w(13)
+                                          .h(13)
+                                          .flex_none()
+                                          .text_color(isOnline ? c.muted : c.blocked)
+                                      )
+                                      .child(
+                                        flexTruncateText(formatBindingLabel(binding, proj.bindings), {
+                                          size: UI.fsControl,
+                                          weight: "medium",
+                                          color: c.fg,
+                                        })
+                                      )
+                                      .child(
+                                        div()
+                                          .w(6)
+                                          .h(6)
+                                          .rounded_full()
+                                          .bg(isOnline ? c.done : c.blocked)
+                                      )
+                                  )
+                                  .child(
+                                    svg(I(mOpen ? "chevron-up" : "chevron-down"))
+                                      .w(11)
+                                      .h(11)
+                                      .flex_none()
+                                      .text_color(c.dim)
+                                  )
+                              )
+                          );
+                        })
+                    )
+                    // Row 1: Fixed-Slot Carbon Action Bar (h=36)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .h(36)
+                        .gap(6)
+                        .items_stretch()
+                        // Slot 1: Agent Trigger
+                        .child(
+                          (() => {
+                            const agOpen = isOnline && this.popover === "agent";
+                            return div()
+                              .relative()
+                              .w(narrowHome ? 124 : 148)
+                              .h(36)
+                              .child(
+                                h_flex()
+                                  .id("ph-trigger-agent")
+                                  .size_full()
+                                  .px(10)
+                                  .gap(7)
+                                  .items_center()
+                                  .justify_between()
+                                  .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
+                                  .when(agOpen, (el) => el.border_b(2).border_color(c.focusBorder))
+                                  .when(isOnline, (el) =>
+                                    el
                                       .cursor_pointer()
                                       .hover((sh) => {
-                                        if (!on) sh.bg(c.hover);
+                                        if (!agOpen) sh.bg(c.hover);
                                       })
                                       .on_click((_e, c2) => {
-                                        setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
-                                        this.popover = null;
-                                        this.popIdx = 0;
+                                        this.popover = this.popover === "agent" ? null : "agent";
+                                        this.popIdx = Math.max(0, AGENT_CHOICES.indexOf(this.agent));
                                         c2.notify();
                                       })
                                   )
                                   .child(
-                                    div()
-                                      .text_size(UI.fsControl)
-                                      .font_medium()
-                                      .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
-                                      .child(opt.label)
-                                  );
-                              })
-                            )
+                                    h_flex()
+                                      .flex_1()
+                                      .min_w(0)
+                                      .gap(7)
+                                      .items_center()
+                                      .child(renderAgentIcon(curAgent, 15, { c }))
+                                      .child(
+                                        flexTruncateText(curAgent.name, {
+                                          size: UI.fsControl,
+                                          weight: "medium",
+                                          color: isOnline ? c.fg : c.dim,
+                                        })
+                                      )
+                                  )
+                                  .child(
+                                    svg(I(agOpen ? "chevron-up" : "chevron-down"))
+                                      .w(11)
+                                      .h(11)
+                                      .flex_none()
+                                      .text_color(c.dim)
+                                  )
+                              );
+                          })()
                         )
-                      )
-                      // Slot 3: Constant flex-1 Base/Checkout Slot
-                      .child(slotBaseEl())
-                      // Slot 4: Start CTA
-                      .child(
-                        zedBtn(c, {
-                          id: "ph-cta-start",
-                          label: t("newThread.start"),
-                          icon: "play",
-                          kbd: "↵",
-                          variant: "primary",
-                          flush: true,
-                          minW: narrowHome ? 88 : 104,
-                          disabled: !isOnline || this._submitting,
-                          onClick: (_e, c2) => this.launch(c2),
-                        })
-                      )
-                  )
-                  // Row 2: Carbon Left-Aligned Input Row (h=34) with permanently mounted 30px clear slot
-                  .child(
-                    h_flex()
-                      .id("ph-input-row")
-                      .w_full()
-                      .h(34)
-                      .items_center()
-                      .bg(isOnline ? c.inputBg : c.chrome)
-                      .when(isInputFocused(activeInput, cx) && isOnline, (el) =>
-                        el.border_b(2).border_color(c.focusBorder)
-                      )
-                      .child(
-                        div()
-                          .w(68)
-                          .pl(10)
-                          .flex_none()
-                          .text_size(UI.fsSub)
-                          .font_medium()
-                          .text_color(isOnline ? c.muted : c.dim)
-                          .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
-                      )
-                      .child(
-                        Input.new(activeInput)
-                          .flex_1()
-                          .min_w(0)
-                          .h_full()
-                          .text_size(UI.fsControl)
-                          .text_color(isOnline ? c.fg : c.dim)
-                          .when(isWt && hasTyped && Boolean(hostCodeFont().family), (el) =>
-                            el.font_family(hostCodeFont().family as string)
+                        // Slot 2: Local | Worktree Segment
+                        .when(effIsGit, (el) =>
+                          el.child(
+                            h_flex()
+                              .id("ph-slot-mode")
+                              .w(narrowHome ? 128 : 156)
+                              .h(36)
+                              .bg(isOnline ? c.raised : c.chrome)
+                              .children(
+                                [
+                                  { val: "local" as const, label: t("newThread.modeLocalShort") },
+                                  { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
+                                ].map((opt) => {
+                                  const on = mode === opt.val;
+                                  return h_flex()
+                                    .id(`ph-mode-${opt.val}`)
+                                    .w(narrowHome ? 64 : 78)
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(isOnline && on ? c.selected : "#00000000")
+                                    .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
+                                    .when(isOnline, (e2) =>
+                                      e2
+                                        .cursor_pointer()
+                                        .hover((sh) => {
+                                          if (!on) sh.bg(c.hover);
+                                        })
+                                        .on_click((_e, c2) => {
+                                          setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
+                                          this.popover = null;
+                                          this.popIdx = 0;
+                                          c2.notify();
+                                        })
+                                    )
+                                    .child(
+                                      div()
+                                        .text_size(UI.fsControl)
+                                        .font_medium()
+                                        .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
+                                        .child(opt.label)
+                                    );
+                                })
+                              )
                           )
-                      )
-                      .child(
-                        h_flex()
-                          .id("ph-input-clear")
-                          .w(30)
-                          .h_full()
-                          .flex_none()
-                          .items_center()
-                          .justify_center()
-                          .when(hasTyped && isOnline, (el) =>
-                            el
-                              .cursor_pointer()
-                              .tooltip(t("projectHome.clearInput"))
-                              .hover((sh) => sh.bg(c.hover))
-                              .on_click((_e, c2) => {
-                                activeInput.set_value("");
-                                activeInput.focus();
-                                c2.notify();
-                              })
-                              .child(svg(I("x")).w(12).h(12).text_color(c.dim))
-                          )
-                      )
-                  )
-                  // Permanently reserved 32px feedback slot (0.0px shift)
-                  .child(
-                    (() => {
-                      const slotEl = feedbackSlot();
-                      return h_flex()
-                        .w_full()
-                        .h(32)
-                        .items_center()
-                        .when(Boolean(slotEl), (el) => el.child(slotEl!));
-                    })()
-                  )
-              )
-          )
-          // Bottom Corners (28px single-line height)
-          .child(
-            h_flex()
-              .w_full()
-              .max_w(1120)
-              .h(28)
-              .items_center()
-              .justify_between()
-              .gap(12)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(4)
-                  .items_center()
-                  .child(
-                    h_flex()
-                      .id("ph-copy-path")
-                      .h(26)
-                      .px(6)
-                      .max_w(240)
-                      .items_center()
-                      .cursor_pointer()
-                      .hover((sh) => sh.bg(c.hover))
-                      .tooltip(binding.folder)
-                      .on_click((_e, c2) => {
-                        copyToClipboard(binding.folder, c2);
-                        showToast(t("projectHome.pathCopied"));
-                      })
-                      .child(
-                        flexTruncateText(
-                          binding.machine
-                            ? `${binding.machine}:${this.shortFolder(binding.folder)}`
-                            : this.shortFolder(binding.folder),
-                          { size: UI.fsMeta, color: c.dim, fontFamily: hostCodeFont().family }
                         )
-                      )
-                  )
-                  .when(effIsGit, (el) =>
-                    el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
-                      h_flex()
-                        .h(26)
-                        .px(4)
-                        .gap(5)
-                        .items_center()
-                        .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.dim))
+                        // Slot 3: Constant flex-1 Base/Checkout Slot
+                        .child(slotBaseEl())
+                        // Slot 4: Start CTA
                         .child(
-                          flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
-                            size: UI.fsMeta,
-                            color: c.dim,
-                            fontFamily: hostCodeFont().family,
+                          zedBtn(c, {
+                            id: "ph-cta-start",
+                            label: t("newThread.start"),
+                            icon: "play",
+                            kbd: "↵",
+                            variant: "primary",
+                            flush: true,
+                            minW: narrowHome ? 88 : 104,
+                            disabled: !isOnline || this._submitting,
+                            onClick: (_e, c2) => this.launch(c2),
                           })
                         )
-                        .when(binding.dirty, (e2) =>
-                          e2.child(
-                            div()
-                              .id("ph-footer-dirty-dot")
-                              .w(6)
-                              .h(6)
-                              .rounded_full()
-                              .bg(c.blocked)
-                              .tooltip(t("projectHome.dirtyFiles"))
-                          )
-                        )
-                        .when(Number(binding.aheadCount) > 0, (e2) =>
-                          e2.child(
-                            zedPill(c, {
-                              id: "ph-footer-ahead",
-                              label: t("projectHome.aheadCount", { n: binding.aheadCount }),
-                              tone: "done",
-                              size: "xs",
-                            })
-                          )
-                        )
                     )
-                  )
-                  .when(effIsGit && worktreeList.length > 0, (el) =>
-                    el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                    // Row 2: Carbon Left-Aligned Input Row (h=34) with permanently mounted 30px clear slot
+                    .child(
                       h_flex()
-                        .id("ph-trigger-worktrees")
-                        .h(26)
-                        .px(6)
-                        .gap(4)
+                        .id("ph-input-row")
+                        .w_full()
+                        .h(34)
                         .items_center()
-                        .bg(wtPopOpen ? c.hover : "#00000000")
-                        .cursor_pointer()
-                        .hover((sh) => sh.bg(c.hover))
-                        .on_click((_e, c2) => {
-                          this.popover = this.popover === "worktrees" ? null : "worktrees";
-                          this.popIdx = 0;
-                          c2.notify();
-                        })
+                        .bg(isOnline ? c.inputBg : c.chrome)
+                        .when(isInputFocused(activeInput, cx) && isOnline, (el) =>
+                          el.border_b(2).border_color(c.focusBorder)
+                        )
                         .child(
                           div()
-                            .text_size(UI.fsMeta)
-                            .text_color(wtPopOpen ? c.fg : c.dim)
-                            .child(t("projectHome.worktreesCount", { n: worktreeList.length }))
+                            .w(68)
+                            .pl(10)
+                            .flex_none()
+                            .text_size(UI.fsSub)
+                            .font_medium()
+                            .text_color(isOnline ? c.muted : c.dim)
+                            .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
                         )
-                        .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
-                    )
-                  )
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .when(buckets.all.length > 0, (el) => {
-                    const tokens: Element[] = [];
-                    if (narrowHome) {
-                      tokens.push(
-                        div()
-                          .text_size(UI.fsMeta)
-                          .text_color(buckets.attn > 0 ? c.fg : c.dim)
-                          .child(t("projectHome.threadsTotal", { n: buckets.all.length }))
-                      );
-                    } else {
-                      if (buckets.attn > 0) {
-                        tokens.push(
-                          h_flex()
-                            .gap(5)
-                            .items_center()
-                            .child(div().w(6).h(6).rounded_full().bg(c.blocked))
-                            .child(
-                              div()
-                                .text_size(UI.fsMeta)
-                                .font_medium()
-                                .text_color(c.fg)
-                                .child(`${t("projectHome.threadsAttn")} ${buckets.attn}`)
+                        .child(
+                          Input.new(activeInput)
+                            .flex_1()
+                            .min_w(0)
+                            .h_full()
+                            .text_size(UI.fsControl)
+                            .text_color(isOnline ? c.fg : c.dim)
+                            .when(isWt && hasTyped && Boolean(hostCodeFont().family), (el) =>
+                              el.font_family(hostCodeFont().family as string)
                             )
-                        );
-                      }
-                      if (buckets.working > 0) {
-                        if (tokens.length > 0) {
-                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                        }
-                        tokens.push(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(c.dim)
-                            .child(`${t("badge.working")} ${buckets.working}`)
-                        );
-                      }
-                      if (buckets.active > 0) {
-                        if (tokens.length > 0) {
-                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                        }
-                        tokens.push(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(c.dim)
-                            .child(`${t("projectHome.threadsActive")} ${buckets.active}`)
-                        );
-                      }
-                      if (buckets.dormant > 0) {
-                        if (tokens.length > 0) {
-                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                        }
-                        tokens.push(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(c.dim)
-                            .child(`${t("projectHome.threadsDormant")} ${buckets.dormant}`)
-                        );
-                      }
-                    }
-                    return el.child(
+                        )
+                        .child(
+                          h_flex()
+                            .id("ph-input-clear")
+                            .w(30)
+                            .h_full()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .when(hasTyped && isOnline, (el) =>
+                              el
+                                .cursor_pointer()
+                                .tooltip(t("projectHome.clearInput"))
+                                .hover((sh) => sh.bg(c.hover))
+                                .on_click((_e, c2) => {
+                                  activeInput.set_value("");
+                                  activeInput.focus();
+                                  c2.notify();
+                                })
+                                .child(svg(I("x")).w(12).h(12).text_color(c.dim))
+                            )
+                        )
+                    )
+                    // Permanently reserved 32px feedback slot (0.0px shift)
+                    .child(
+                      (() => {
+                        const slotEl = feedbackSlot();
+                        return h_flex()
+                          .w_full()
+                          .h(32)
+                          .items_center()
+                          .when(Boolean(slotEl), (el) => el.child(slotEl!));
+                      })()
+                    )
+                )
+            )
+            // Bottom Corners (28px single-line height)
+            .child(
+              h_flex()
+                .w_full()
+                .max_w(1120)
+                .h(28)
+                .items_center()
+                .justify_between()
+                .gap(12)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(4)
+                    .items_center()
+                    .child(
                       h_flex()
-                        .id("ph-trigger-threads")
+                        .id("ph-copy-path")
                         .h(26)
                         .px(6)
-                        .gap(5)
+                        .max_w(240)
                         .items_center()
-                        .bg(thPopOpen ? c.hover : "#00000000")
                         .cursor_pointer()
                         .hover((sh) => sh.bg(c.hover))
+                        .tooltip(binding.folder)
                         .on_click((_e, c2) => {
-                          this.popover = this.popover === "threads" ? null : "threads";
-                          this.popIdx = 0;
-                          c2.notify();
+                          copyToClipboard(binding.folder, c2);
+                          showToast(t("projectHome.pathCopied"));
                         })
-                        .children(tokens)
-                        .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
-                    );
-                  })
-                  .when(buckets.all.length === 0, (el) =>
-                    el.child(
-                      h_flex()
-                        .gap(4)
-                        .items_center()
-                        .child(zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter"))
+                        .child(
+                          flexTruncateText(
+                            binding.machine
+                              ? `${binding.machine}:${this.shortFolder(binding.folder)}`
+                              : this.shortFolder(binding.folder),
+                            { size: UI.fsMeta, color: c.dim, fontFamily: hostCodeFont().family }
+                          )
+                        )
                     )
-                  )
-              )
-          )
-      )
-      .when(this.popover !== null, (el) =>
-        el.child(
-          div()
-            .id("ph-popover-backdrop")
-            .absolute()
-            .top(0)
-            .left(0)
-            .size_full()
-            .on_click((_e, c2) => {
-              this.popover = null;
-              this.popIdx = 0;
-              c2.notify();
-            })
+                    .when(effIsGit, (el) =>
+                      el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                        h_flex()
+                          .h(26)
+                          .px(4)
+                          .gap(5)
+                          .items_center()
+                          .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.dim))
+                          .child(
+                            flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
+                              size: UI.fsMeta,
+                              color: c.dim,
+                              fontFamily: hostCodeFont().family,
+                            })
+                          )
+                          .when(binding.dirty, (e2) =>
+                            e2.child(
+                              div()
+                                .id("ph-footer-dirty-dot")
+                                .w(6)
+                                .h(6)
+                                .rounded_full()
+                                .bg(c.blocked)
+                                .tooltip(t("projectHome.dirtyFiles"))
+                            )
+                          )
+                          .when(Number(binding.aheadCount) > 0, (e2) =>
+                            e2.child(
+                              zedPill(c, {
+                                id: "ph-footer-ahead",
+                                label: t("projectHome.aheadCount", { n: binding.aheadCount }),
+                                tone: "done",
+                                size: "xs",
+                              })
+                            )
+                          )
+                      )
+                    )
+                    .when(effIsGit && worktreeList.length > 0, (el) =>
+                      el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                        h_flex()
+                          .id("ph-trigger-worktrees")
+                          .h(26)
+                          .px(6)
+                          .gap(4)
+                          .items_center()
+                          .bg(wtPopOpen ? c.hover : "#00000000")
+                          .cursor_pointer()
+                          .hover((sh) => sh.bg(c.hover))
+                          .on_click((_e, c2) => {
+                            this.popover = this.popover === "worktrees" ? null : "worktrees";
+                            this.popIdx = 0;
+                            c2.notify();
+                          })
+                          .child(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(wtPopOpen ? c.fg : c.dim)
+                              .child(t("projectHome.worktreesCount", { n: worktreeList.length }))
+                          )
+                          .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .items_center()
+                    .when(buckets.all.length > 0, (el) => {
+                      const tokens: Element[] = [];
+                      if (narrowHome) {
+                        tokens.push(
+                          div()
+                            .text_size(UI.fsMeta)
+                            .text_color(buckets.attn > 0 ? c.fg : c.dim)
+                            .child(t("projectHome.threadsTotal", { n: buckets.all.length }))
+                        );
+                      } else {
+                        if (buckets.attn > 0) {
+                          tokens.push(
+                            h_flex()
+                              .gap(5)
+                              .items_center()
+                              .child(div().w(6).h(6).rounded_full().bg(c.blocked))
+                              .child(
+                                div()
+                                  .text_size(UI.fsMeta)
+                                  .font_medium()
+                                  .text_color(c.fg)
+                                  .child(`${t("projectHome.threadsAttn")} ${buckets.attn}`)
+                              )
+                          );
+                        }
+                        if (buckets.working > 0) {
+                          if (tokens.length > 0) {
+                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                          }
+                          tokens.push(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(c.dim)
+                              .child(`${t("badge.working")} ${buckets.working}`)
+                          );
+                        }
+                        if (buckets.active > 0) {
+                          if (tokens.length > 0) {
+                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                          }
+                          tokens.push(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(c.dim)
+                              .child(`${t("projectHome.threadsActive")} ${buckets.active}`)
+                          );
+                        }
+                        if (buckets.dormant > 0) {
+                          if (tokens.length > 0) {
+                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                          }
+                          tokens.push(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(c.dim)
+                              .child(`${t("projectHome.threadsDormant")} ${buckets.dormant}`)
+                          );
+                        }
+                      }
+                      return el.child(
+                        h_flex()
+                          .id("ph-trigger-threads")
+                          .h(26)
+                          .px(6)
+                          .gap(5)
+                          .items_center()
+                          .bg(thPopOpen ? c.hover : "#00000000")
+                          .cursor_pointer()
+                          .hover((sh) => sh.bg(c.hover))
+                          .on_click((_e, c2) => {
+                            this.popover = this.popover === "threads" ? null : "threads";
+                            this.popIdx = 0;
+                            c2.notify();
+                          })
+                          .children(tokens)
+                          .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
+                      );
+                    })
+                    .when(buckets.all.length === 0, (el) =>
+                      el.child(
+                        h_flex()
+                          .gap(4)
+                          .items_center()
+                          .child(zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter"))
+                      )
+                    )
+                )
+            )
         )
-      )
-      .children(overlayElements);
+        .when(this.popover !== null, (el) =>
+          el.child(
+            div()
+              .id("ph-popover-backdrop")
+              .absolute()
+              .top(0)
+              .left(0)
+              .size_full()
+              .on_click((_e, c2) => {
+                this.popover = null;
+                this.popIdx = 0;
+                c2.notify();
+              })
+          )
+        )
+        .children(overlayElements);
+    });
   }
 }

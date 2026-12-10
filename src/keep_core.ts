@@ -79,6 +79,11 @@ import {
   getLanguageSetting,
   getActiveLocale,
   withActiveLocale,
+  withFrameSnapshot,
+  getActiveFrameSnapshot,
+  frameShared,
+  invalidateFrameShared,
+  frameHostSettings,
   t,
   registerTimerDisposeHook,
   registerTimerMountHook,
@@ -164,6 +169,9 @@ export {
   getLanguageSetting,
   getActiveLocale,
   withActiveLocale,
+  withFrameSnapshot,
+  frameShared,
+  frameHostSettings,
   t,
   bindModTimerContext,
   setSyncTimerProviderFromCx,
@@ -209,18 +217,17 @@ export {
 };
 
 import {
-  spaces,
-  panes,
-  agents,
-  terminals,
-  focused,
-  machines,
-  layout,
-  settings as hostSettings,
-  window as hostWindow,
-  keys as hostKeys,
+  spaces as _rawSpaces,
+  panes as _rawPanes,
+  agents as _rawAgents,
+  terminals as _rawTerminals,
+  focused as _rawFocused,
+  machines as _rawMachines,
+  layout as _rawLayout,
+  window as _rawHostWindow,
+  keys as _rawHostKeys,
   knownAgents,
-  run,
+  run as _rawRun,
   openOverlay,
   closeOverlay,
   notify,
@@ -228,16 +235,50 @@ import {
   hc,
   readTextFile,
   writeTextFile,
-  home,
-  appHome,
-  shared,
-  setShared,
+  home as _rawHome,
+  appHome as _rawAppHome,
+  setShared as _rawSetShared,
   setWindowTitle,
   setBadge,
   checking,
 } from "herdr";
 import type { SpaceInfo } from "herdr";
 import * as _herdrNs from "herdr";
+
+function frameRaw<T>(slot: string, fn: () => T): T {
+  const snap = getActiveFrameSnapshot();
+  if (!snap) return fn();
+  if (slot in snap.raw) return snap.raw[slot] as T;
+  const val = fn();
+  snap.raw[slot] = val;
+  return val;
+}
+
+const spaces = () => frameRaw("spaces", _rawSpaces);
+const panes = () => frameRaw("panes", _rawPanes);
+const terminals = () => frameRaw("terminals", _rawTerminals);
+const agents = () => frameRaw("agents", _rawAgents);
+const machines = () => frameRaw("machines", _rawMachines);
+const focused = () => frameRaw("focused", _rawFocused);
+const layout = () => frameRaw("layout", _rawLayout);
+const hostSettings = () => frameHostSettings();
+const hostWindow = () => frameRaw("window", _rawHostWindow);
+const hostKeys = () => frameRaw("keys", () => (typeof _rawHostKeys === "function" ? _rawHostKeys() || [] : []));
+const home = () => frameRaw("home", _rawHome);
+const appHome = () => frameRaw("appHome", _rawAppHome);
+const shared = (key: string): any => frameShared(key);
+function setShared(key: string, value: unknown): any {
+  const res = _rawSetShared(key, value);
+  invalidateFrameShared(key, value, true);
+  return res;
+}
+function run(cmd: string, args?: any): any {
+  const snap = getActiveFrameSnapshot();
+  if (snap && typeof cmd === "string" && cmd.startsWith("layout.")) {
+    delete snap.raw.layout;
+  }
+  return _rawRun(cmd, args);
+}
 
 export function getClaudePluginDir(): string {
   return `${appHome().replace(/[\\/]+$/, "")}/agent-hooks/claude-plugin`;
@@ -1452,27 +1493,35 @@ export function resolveVerifiedFaviconPath(
   return resolveVerifiedFaviconInfo(faviconPath, machine)?.path ?? null;
 }
 
+const _plateColorCache = new Map<string, { plateBg: Color; plateBorder: Color; ink: Color }>();
+
 export function deriveProjectPlateColors(
   colorOverride: Color | null | undefined,
   seedHash: number,
   isDark: boolean
 ): { plateBg: Color; plateBorder: Color; ink: Color } {
   const clean = colorOverride ? String(colorOverride).trim().toLowerCase() : "";
+  const curatedIdx = (seedHash >>> 0) % CURATED_PROJECT_HUES.length;
+  const cacheKey = `${isDark ? 1 : 0}|${clean}|${curatedIdx}`;
+  const hit = _plateColorCache.get(cacheKey);
+  if (hit) return hit;
   const knownHue = clean ? HEX_TO_HUE.get(clean) : undefined;
   const approxHue = !knownHue && clean ? hexApproxHue(clean) : null;
-  const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[(seedHash >>> 0) % CURATED_PROJECT_HUES.length];
-  if (isDark) {
-    return {
-      plateBg: oklchToHexSafe(0.27, 0.085, hue),
-      plateBorder: oklchToHexSafe(0.41, 0.115, hue),
-      ink: oklchToHexSafe(0.88, 0.11, hue),
-    };
-  }
-  return {
-    plateBg: oklchToHexSafe(0.935, 0.035, hue),
-    plateBorder: oklchToHexSafe(0.82, 0.075, hue),
-    ink: oklchToHexSafe(0.39, 0.14, hue),
-  };
+  const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[curatedIdx];
+  const res = isDark
+    ? {
+        plateBg: oklchToHexSafe(0.27, 0.085, hue),
+        plateBorder: oklchToHexSafe(0.41, 0.115, hue),
+        ink: oklchToHexSafe(0.88, 0.11, hue),
+      }
+    : {
+        plateBg: oklchToHexSafe(0.935, 0.035, hue),
+        plateBorder: oklchToHexSafe(0.82, 0.075, hue),
+        ink: oklchToHexSafe(0.39, 0.14, hue),
+      };
+  if (_plateColorCache.size >= 512) _plateColorCache.clear();
+  _plateColorCache.set(cacheKey, res);
+  return res;
 }
 
 export function renderProjectIcon(
@@ -1609,7 +1658,11 @@ export function middleTruncate(str: unknown, maxLen = 24): string {
 export { SUPPORTED_LOCALES as I18N_LOCALES, MESSAGES as I18N_MESSAGES, normalizeLocale };
 
 export function getLocalHostLabel(): string {
-  return (shared("keep.localHostLabel") as string | null) || t("common.thisComputer");
+  const snap = getActiveFrameSnapshot();
+  if (snap && "localHostLabel" in snap.core) return snap.core.localHostLabel;
+  const res = (shared("keep.localHostLabel") as string | null) || t("common.thisComputer");
+  if (snap) snap.core.localHostLabel = res;
+  return res;
 }
 
 export function formatLocalMachineScope(): string {
@@ -2124,68 +2177,90 @@ export function getMachineSettings(
   machine: string | null | undefined = null,
   rawSettings: KeepSettings | null = null
 ): ResolvedKeepSettings {
-  const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
   const mk = normalizeMachineKey(machine);
-  if (mk === "local") return s;
-  const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
-  const peerIsV2 = !rawSettings && Boolean((shared("keep.remoteV2Peers") as Record<string, boolean> | null)?.[mk]);
-  const ov = s.machineSettings?.[mk];
-  const explicitFleet = !rawSettings ? getExplicitFleetValues() : {};
-  const defaults = remoteMachineIsolatedDefaults();
-  const baseRemote: ResolvedKeepSettings = {
-    ...s,
-    ...defaults,
-    ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_OVERRIDE_KEYS) : {}),
-  };
-  if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
-    baseRemote.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...peerEff.worktreeCleanup };
+  const snap = !rawSettings ? getActiveFrameSnapshot() : null;
+  if (snap) {
+    const cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
+    const hit = cache?.get(mk);
+    if (hit) return hit;
   }
-  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
-    const map = peerEff?.[key];
-    if (map && typeof map === "object") baseRemote[key] = { ...map };
-  }
-  if (peerEff) {
-    const confirmed = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[mk];
-    for (const key of MACHINE_OVERRIDE_KEYS) {
-      if (confirmed?.[key] !== undefined && ov?.[key] === undefined) baseRemote[key] = defaults[key];
+  const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
+  let result: ResolvedKeepSettings;
+  if (mk === "local") {
+    result = s;
+  } else {
+    const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
+    const peerIsV2 = !rawSettings && Boolean((shared("keep.remoteV2Peers") as Record<string, boolean> | null)?.[mk]);
+    const ov = s.machineSettings?.[mk];
+    const explicitFleet = !rawSettings ? getExplicitFleetValues() : {};
+    const defaults = remoteMachineIsolatedDefaults();
+    const baseRemote: ResolvedKeepSettings = {
+      ...s,
+      ...defaults,
+      ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_OVERRIDE_KEYS) : {}),
+    };
+    if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
+      baseRemote.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...peerEff.worktreeCleanup };
     }
-  }
-  const optimisticFleetResetKeys = new Set<string>();
-  if (!rawSettings) {
-    for (const entry of readRpcOutbox()) {
-      if (
-        outboxMachine(entry) !== null ||
-        entry.params?.scope !== "fleet" ||
-        entry.method !== "settings.reset_machine"
-      ) {
-        continue;
-      }
-      const keys: string[] = entry.params.key ? [entry.params.key] : [...FLEET_SYNCED_KEYS];
-      for (const k of keys) optimisticFleetResetKeys.add(k);
+    for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+      const map = peerEff?.[key];
+      if (map && typeof map === "object") baseRemote[key] = { ...map };
     }
-  }
-  // Apply Fleet Common values for keys not overridden by this peer machine.
-  for (const key of FLEET_SYNCED_KEYS) {
-    if (!MACHINE_OVERRIDE_KEY_SET.has(key)) continue;
-    if (ov?.[key] === undefined) {
-      if (explicitFleet[key] !== undefined) {
-        baseRemote[key] =
-          key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...explicitFleet[key] } : explicitFleet[key];
-      } else if (peerIsV2 || optimisticFleetResetKeys.has(key)) {
-        baseRemote[key] = defaults[key];
+    if (peerEff) {
+      const confirmed = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[mk];
+      for (const key of MACHINE_OVERRIDE_KEYS) {
+        if (confirmed?.[key] !== undefined && ov?.[key] === undefined) baseRemote[key] = defaults[key];
       }
     }
+    const optimisticFleetResetKeys = new Set<string>();
+    if (!rawSettings) {
+      for (const entry of readRpcOutbox()) {
+        if (
+          outboxMachine(entry) !== null ||
+          entry.params?.scope !== "fleet" ||
+          entry.method !== "settings.reset_machine"
+        ) {
+          continue;
+        }
+        const keys: string[] = entry.params.key ? [entry.params.key] : [...FLEET_SYNCED_KEYS];
+        for (const k of keys) optimisticFleetResetKeys.add(k);
+      }
+    }
+    // Apply Fleet Common values for keys not overridden by this peer machine.
+    for (const key of FLEET_SYNCED_KEYS) {
+      if (!MACHINE_OVERRIDE_KEY_SET.has(key)) continue;
+      if (ov?.[key] === undefined) {
+        if (explicitFleet[key] !== undefined) {
+          baseRemote[key] =
+            key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...explicitFleet[key] } : explicitFleet[key];
+        } else if (peerIsV2 || optimisticFleetResetKeys.has(key)) {
+          baseRemote[key] = defaults[key];
+        }
+      }
+    }
+    if (!ov || typeof ov !== "object") {
+      result = baseRemote;
+    } else {
+      const merged: ResolvedKeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_OVERRIDE_KEYS) };
+      if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
+        merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
+      }
+      for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+        const map = ov[key];
+        if (map && typeof map === "object") merged[key] = { ...map };
+      }
+      result = merged;
+    }
   }
-  if (!ov || typeof ov !== "object") return baseRemote;
-  const merged: ResolvedKeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_OVERRIDE_KEYS) };
-  if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
-    merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
+  if (snap) {
+    let cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
+    if (!cache) {
+      cache = new Map();
+      snap.core.machineSettings = cache;
+    }
+    cache.set(mk, result);
   }
-  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
-    const map = ov[key];
-    if (map && typeof map === "object") merged[key] = { ...map };
-  }
-  return merged;
+  return result;
 }
 
 export function hasMachineOverride(
@@ -2205,6 +2280,8 @@ export function hasMachineOverride(
 }
 
 export function getSettings(): ResolvedKeepSettings {
+  const snap = getActiveFrameSnapshot();
+  if (snap && "settings" in snap.core) return snap.core.settings;
   const settings = mergeSettings(shared("keep.settings"));
   const fleet = getExplicitFleetValues();
   const localOv = getLocalMachineOverrides();
@@ -2276,6 +2353,7 @@ export function getSettings(): ResolvedKeepSettings {
       }
     }
   }
+  if (snap) snap.core.settings = settings;
   return settings;
 }
 
@@ -3494,8 +3572,12 @@ interface OutboxEntry {
 }
 
 function readRpcOutbox(): OutboxEntry[] {
+  const snap = getActiveFrameSnapshot();
+  if (snap && "outbox" in snap.core) return snap.core.outbox;
   const raw = shared(OUTBOX_SHARED_KEY);
-  return Array.isArray(raw) ? raw : [];
+  const res = Array.isArray(raw) ? raw : [];
+  if (snap) snap.core.outbox = res;
+  return res;
 }
 
 function enqueueDaemonMutation({
@@ -4419,7 +4501,9 @@ export function getDaemonClient(): KeepClient | null {
 }
 
 export function getDaemonStatus(): KeepClientStatusInfo {
-  return (
+  const snap = getActiveFrameSnapshot();
+  if (snap && "daemonStatus" in snap.core) return snap.core.daemonStatus;
+  const res =
     (shared("keep.daemonStatus") as KeepClientStatusInfo | null) ||
     ({
       status: "disconnected",
@@ -4432,8 +4516,9 @@ export function getDaemonStatus(): KeepClientStatusInfo {
       localCoreId: null,
       session: "default",
       managedByApp: false,
-    } as KeepClientStatusInfo)
-  );
+    } as KeepClientStatusInfo);
+  if (snap) snap.core.daemonStatus = res;
+  return res;
 }
 
 export function isDaemonConnected(): boolean {
@@ -4441,8 +4526,12 @@ export function isDaemonConnected(): boolean {
 }
 
 export function getDaemonPeers(): DaemonPeer[] {
+  const snap = getActiveFrameSnapshot();
+  if (snap && "daemonPeers" in snap.core) return snap.core.daemonPeers;
   const p = shared("keep.daemonPeers");
-  return Array.isArray(p) ? p : [];
+  const res = Array.isArray(p) ? p : [];
+  if (snap) snap.core.daemonPeers = res;
+  return res;
 }
 
 function mergeSyncedSettingsIntoShared(
@@ -4622,8 +4711,17 @@ function syncPendingDeletedTabsForHost(mAlias: string | null, deletedTabsArr: un
 }
 
 export function isTabPendingDeletion(tabId: string | null | undefined): boolean {
-  const rec = shared("keep.pendingDeletedTabs") as Record<string, boolean> | null | undefined;
-  return Boolean(tabId && (_pendingDeletedTabs.has(tabId) || rec?.[tabId]));
+  if (!tabId) return false;
+  if (_pendingDeletedTabs.has(tabId)) return true;
+  const snap = getActiveFrameSnapshot();
+  let rec: Record<string, boolean> | null | undefined;
+  if (snap && "pendingDeletedRec" in snap.core) {
+    rec = snap.core.pendingDeletedRec;
+  } else {
+    rec = shared("keep.pendingDeletedTabs") as Record<string, boolean> | null | undefined;
+    if (snap) snap.core.pendingDeletedRec = rec;
+  }
+  return Boolean(rec?.[tabId]);
 }
 
 export function sweepUiFlightHints(): void {
@@ -6088,7 +6186,7 @@ export function resetRememberedLocalPrefs(): KeepSettings {
 
 export function isShelfCollapsedLocal(shelfKey: string): boolean {
   const map = getSettings().collapsedShelves || { snoozed: true, settled: true };
-  if (Object.prototype.hasOwnProperty.call(map, shelfKey)) {
+  if (Object.hasOwn(map, shelfKey)) {
     return Boolean(map[shelfKey]);
   }
   return shelfKey === "snoozed" || shelfKey === "settled";
@@ -6115,10 +6213,15 @@ function normalizeUiState(rawUi: any): KeepUiState {
 }
 
 export function getUi(): KeepUiState {
+  const snap = getActiveFrameSnapshot();
+  if (snap && "ui" in snap.core) return snap.core.ui;
   const uiRaw = shared("keep.ui");
-  if (uiRaw && typeof uiRaw === "object") return normalizeUiState(uiRaw);
-  const legacyUi = (shared("keep.state") as Record<string, any> | null | undefined)?.ui;
-  return normalizeUiState(legacyUi);
+  const res =
+    uiRaw && typeof uiRaw === "object"
+      ? normalizeUiState(uiRaw)
+      : normalizeUiState((shared("keep.state") as Record<string, any> | null | undefined)?.ui);
+  if (snap) snap.core.ui = res;
+  return res;
 }
 
 export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUiState {
@@ -6227,12 +6330,14 @@ function withStateBatch(fn: () => void): void {
 }
 
 export function getState(): KeepState {
+  const snap = _stateBatchDepth === 0 ? getActiveFrameSnapshot() : null;
+  if (snap && "state" in snap.core) return snap.core.state;
   const raw = rawDomainState();
   const ui = getUi();
   const flightUi = derivedFlightMaps();
   const queue = readRpcOutbox();
   const { threads, projects } = projectWithOutbox(raw.threads, raw.projects, queue, flightUi);
-  return {
+  const res: KeepState = {
     threads,
     liveViews: raw.liveViews,
     projects,
@@ -6250,6 +6355,8 @@ export function getState(): KeepState {
     gitCache: raw.gitCache,
     machines: raw.machines,
   };
+  if (snap) snap.core.state = res;
+  return res;
 }
 
 function cloneThreadsMap(raw: Record<string, ThreadMeta> | null | undefined): Record<string, ThreadMeta> {
@@ -8315,9 +8422,7 @@ export async function listMachineBranches(
     if (res && typeof res === "object") {
       const defBr = res.upstreamDefault || res.defaultBranch || null;
       const supportsBaseRef =
-        res.supportsBaseRef === true ||
-        Object.prototype.hasOwnProperty.call(res, "upstreamDefault") ||
-        Object.prototype.hasOwnProperty.call(res, "repoIdentity");
+        res.supportsBaseRef === true || Object.hasOwn(res, "upstreamDefault") || Object.hasOwn(res, "repoIdentity");
       if (res.isGit) {
         _baseRefCapCache.set(normalizeMachineKey(machine), supportsBaseRef);
       }
@@ -8826,7 +8931,7 @@ export function cleanupRemovedProjectLocalPrefs(bindingKeys: string[] = [], proj
     const nextWt = { ...s.worktreeModeByBinding };
     let changed = false;
     for (const bk of bSet) {
-      if (Object.prototype.hasOwnProperty.call(nextWt, bk)) {
+      if (Object.hasOwn(nextWt, bk)) {
         delete nextWt[bk];
         changed = true;
       }
@@ -9145,6 +9250,18 @@ export function getAllProjects(
   const curSt = st || getState();
   const spaceList = allSpaces || spaces();
   const s = settings || getSettings();
+  const snap = getActiveFrameSnapshot();
+  const rawSettingsNull = settings == null;
+  if (
+    snap &&
+    snap.core.allProjects &&
+    snap.core.allProjectsSt === curSt &&
+    snap.core.allProjectsSpaces === spaceList &&
+    snap.core.allProjectsSettings === s &&
+    snap.core.allProjectsRawNull === rawSettingsNull
+  ) {
+    return snap.core.allProjects;
+  }
   const resolvedByMachine = new Map<string, Record<string, any>>();
   const resolveMsFor = (pm: string | null | undefined): Record<string, any> => {
     const mk = pm ? normalizeMachineKey(pm) : "local";
@@ -9158,22 +9275,47 @@ export function getAllProjects(
   };
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
   const map = new Map<string, ProjectMeta>();
-  const workspaceAliases = new Map<string, Set<string>>();
+  const byMachinePath = new Map<string | null, Map<string, Set<ProjectMeta>>>();
+  const byMachineCommonDir = new Map<string | null, Map<string, Set<ProjectMeta>>>();
+  const canonFolderByEntry = new Map<ProjectMeta, string>();
+  const addNested = (
+    rootMap: Map<string | null, Map<string, Set<ProjectMeta>>>,
+    machine: string | null,
+    key: string,
+    entry: ProjectMeta
+  ) => {
+    if (!key) return;
+    let byKey = rootMap.get(machine);
+    if (!byKey) {
+      byKey = new Map();
+      rootMap.set(machine, byKey);
+    }
+    let set = byKey.get(key);
+    if (!set) {
+      set = new Set();
+      byKey.set(key, set);
+    }
+    set.add(entry);
+  };
+  const registerEntryIndexes = (entry: ProjectMeta) => {
+    if (entry.isScratch) return;
+    const em = entry.machine ?? null;
+    const cf = canonicalComparePath(entry.folder, em);
+    const cr = canonicalComparePath(entry.root, em);
+    canonFolderByEntry.set(entry, cf);
+    addNested(byMachinePath, em, cf, entry);
+    addNested(byMachinePath, em, cr, entry);
+    if (groupingMode === "repository" && entry.commonDir) {
+      addNested(byMachineCommonDir, em, canonicalComparePath(entry.commonDir, em), entry);
+    }
+  };
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
     const proj = resolveEffectiveProject(sp, gi, groupingMode, resolveMsFor(sp.machine));
-    if (gi?.canonicalCwd) {
-      const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
-      let aliases = workspaceAliases.get(proj.key);
-      if (!aliases) {
-        aliases = new Set();
-        workspaceAliases.set(proj.key, aliases);
-      }
-      aliases.add(canonicalFolder);
-    }
-    if (!map.has(proj.key)) {
-      map.set(proj.key, {
+    let entry = map.get(proj.key);
+    if (!entry) {
+      entry = {
         ...proj,
         persisted: false,
         persistedKey: null,
@@ -9185,9 +9327,15 @@ export function getAllProjects(
         spaceIds: [sp.id],
         updatedAt: 0,
         createdAt: Infinity,
-      });
+      };
+      map.set(proj.key, entry);
+      registerEntryIndexes(entry);
     } else {
-      map.get(proj.key)!.spaceIds.push(sp.id);
+      entry.spaceIds.push(sp.id);
+    }
+    if (gi?.canonicalCwd && !entry.isScratch) {
+      const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
+      addNested(byMachinePath, entry.machine ?? null, canonicalFolder, entry);
     }
   }
 
@@ -9200,29 +9348,25 @@ export function getAllProjects(
     if (isManagedWorktreePath(pf, resolveMsFor(pm), pm) && !p.customName && !p.customColor) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
-    const matches: ProjectMeta[] = [];
-    for (const entry of map.values()) {
-      if ((entry.machine ?? null) !== pm || entry.isScratch) continue;
-      if (
-        entry.key === p.key ||
-        canonicalComparePath(entry.folder, pm) === pfCanon ||
-        canonicalComparePath(entry.root, pm) === pfCanon ||
-        workspaceAliases.get(entry.key)?.has(pfCanon)
-      ) {
-        matches.push(entry);
-      } else if (
-        groupingMode === "repository" &&
-        gi?.commonDir &&
-        entry.commonDir &&
-        canonicalComparePath(entry.commonDir, pm) === canonicalComparePath(gi.commonDir, pm)
-      ) {
-        matches.push(entry);
+    const matches = new Set<ProjectMeta>();
+    const byKeyHit = p.key ? map.get(p.key) : undefined;
+    if (byKeyHit && (byKeyHit.machine ?? null) === pm && !byKeyHit.isScratch) {
+      matches.add(byKeyHit);
+    }
+    const pathHits = byMachinePath.get(pm)?.get(pfCanon);
+    if (pathHits) {
+      for (const e of pathHits) matches.add(e);
+    }
+    if (groupingMode === "repository" && gi?.commonDir) {
+      const cdHits = byMachineCommonDir.get(pm)?.get(canonicalComparePath(gi.commonDir, pm));
+      if (cdHits) {
+        for (const e of cdHits) matches.add(e);
       }
     }
-    if (matches.length > 0) {
+    if (matches.size > 0) {
       for (const matched of matches) {
         matched.persisted = true;
-        const folderMatch = canonicalComparePath(matched.folder, pm) === pfCanon;
+        const folderMatch = canonFolderByEntry.get(matched) === pfCanon;
         const prevExact = Boolean(matched._persistedExact);
         if (!matched.persistedKey || (!pIsWt && (matched._persistedWt || (folderMatch && !prevExact)))) {
           matched.persistedKey = p.key;
@@ -9243,7 +9387,7 @@ export function getAllProjects(
     } else {
       const pKey = p.key || projectStorageKey(pm, pf);
       if (!map.has(pKey)) {
-        map.set(pKey, {
+        const created: ProjectMeta = {
           key: pKey,
           persistedKey: pKey,
           persisted: true,
@@ -9260,7 +9404,9 @@ export function getAllProjects(
           spaceIds: [],
           updatedAt: p.updatedAt || p.createdAt || 0,
           createdAt: p.createdAt || p.updatedAt || 0,
-        });
+        };
+        map.set(pKey, created);
+        registerEntryIndexes(created);
       }
     }
   }
@@ -9271,27 +9417,45 @@ export function getAllProjects(
         .split("/")
         .filter(Boolean)
         .pop() || "";
+    const candidatesByMachineLeaf = new Map<string | null, Map<string, ProjectMeta[]>>();
+    const addLeafCand = (m: string | null, leaf: string, cand: ProjectMeta) => {
+      if (!leaf) return;
+      let byLeaf = candidatesByMachineLeaf.get(m);
+      if (!byLeaf) {
+        byLeaf = new Map();
+        candidatesByMachineLeaf.set(m, byLeaf);
+      }
+      let list = byLeaf.get(leaf);
+      if (!list) {
+        list = [];
+        byLeaf.set(leaf, list);
+      }
+      list.push(cand);
+    };
+    for (const cand of map.values()) {
+      if (cand.isScratch || cand.isManagedWorktree) continue;
+      const cm = cand.machine ?? null;
+      const lf = leafOf(cand.folder);
+      const lr = leafOf(cand.root);
+      addLeafCand(cm, lf, cand);
+      if (lr !== lf) addLeafCand(cm, lr, cand);
+    }
     for (const [entryKey, entry] of Array.from(map.entries())) {
       if (!entry.isManagedWorktree || !entry.worktreeRepoName) continue;
       if (entry.persisted || entry.customName || entry.customColor) continue;
       const targetMachine = entry.machine ?? null;
       const targetRepo = entry.worktreeRepoName;
-      const candidates: ProjectMeta[] = [];
-      for (const cand of map.values()) {
-        if (cand === entry || cand.isScratch || cand.isManagedWorktree) continue;
-        if ((cand.machine ?? null) !== targetMachine) continue;
-        if (leafOf(cand.folder) === targetRepo || leafOf(cand.root) === targetRepo) {
-          candidates.push(cand);
-        }
-      }
+      const candidates = candidatesByMachineLeaf.get(targetMachine)?.get(targetRepo) || [];
       if (candidates.length === 1) {
         const parent = candidates[0];
-        for (const sid of entry.spaceIds || []) {
-          if (!parent.spaceIds.includes(sid)) parent.spaceIds.push(sid);
+        if (parent !== entry) {
+          for (const sid of entry.spaceIds || []) {
+            if (!parent.spaceIds.includes(sid)) parent.spaceIds.push(sid);
+          }
+          parent.aliasKeys = parent.aliasKeys || [];
+          if (!parent.aliasKeys.includes(entry.key)) parent.aliasKeys.push(entry.key);
+          map.delete(entryKey);
         }
-        parent.aliasKeys = parent.aliasKeys || [];
-        if (!parent.aliasKeys.includes(entry.key)) parent.aliasKeys.push(entry.key);
-        map.delete(entryKey);
       }
     }
   }
@@ -9304,7 +9468,15 @@ export function getAllProjects(
     if (entry.createdAt === Infinity) entry.createdAt = entry.updatedAt || 0;
   }
 
-  return Array.from(map.values());
+  const out = Array.from(map.values());
+  if (snap) {
+    snap.core.allProjects = out;
+    snap.core.allProjectsSt = curSt;
+    snap.core.allProjectsSpaces = spaceList;
+    snap.core.allProjectsSettings = s;
+    snap.core.allProjectsRawNull = rawSettingsNull;
+  }
+  return out;
 }
 
 export interface UnifiedBinding {
@@ -9363,9 +9535,22 @@ export function getUnifiedProjects(
   settings: KeepSettings | null = null
 ): UnifiedProject[] {
   const curSt = st || getState();
+  const spaceList = allSpaces || spaces();
   const s = settings || getSettings();
+  const snap = getActiveFrameSnapshot();
+  const rawSettingsNull = settings == null;
+  if (
+    snap &&
+    snap.core.unifiedProjects &&
+    snap.core.unifiedSt === curSt &&
+    snap.core.unifiedSpaces === spaceList &&
+    snap.core.unifiedSettings === s &&
+    snap.core.unifiedRawNull === rawSettingsNull
+  ) {
+    return snap.core.unifiedProjects;
+  }
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
-  const rawProjects = getAllProjects(curSt, allSpaces, settings);
+  const rawProjects = getAllProjects(curSt, spaceList, settings);
   const grouped = new Map<
     string,
     UnifiedProject & { _customName?: boolean; _nameLocal?: boolean; _faviconLocal?: boolean; _iconLocal?: boolean }
@@ -9412,7 +9597,6 @@ export function getUnifiedProjects(
     const pCustomColor = Boolean(p.customColor && p.color);
     const isLocalBinding = binding.machine == null;
     const aliasList = Array.isArray(p.aliasKeys) ? p.aliasKeys : [];
-    if ("aliasKeys" in p) delete p.aliasKeys;
     if (!existing) {
       grouped.set(projectId, {
         projectId,
@@ -9508,6 +9692,14 @@ export function getUnifiedProjects(
     out.push(up);
   }
 
+  if (snap) {
+    snap.core.unifiedProjects = out;
+    snap.core.unifiedSt = curSt;
+    snap.core.unifiedSpaces = spaceList;
+    snap.core.unifiedSettings = s;
+    snap.core.unifiedRawNull = rawSettingsNull;
+    snap.core.unifiedIndex = null;
+  }
   return out;
 }
 
@@ -9520,6 +9712,27 @@ export function findUnifiedProjectByKey(
   const q = String(keyOrId || "").trim();
   if (!q) return null;
   const all = getUnifiedProjects(st, allSpaces, settings);
+  const snap = getActiveFrameSnapshot();
+  if (snap && snap.core.unifiedProjects === all) {
+    let idx = snap.core.unifiedIndex as Map<string, UnifiedProject> | null;
+    if (!idx) {
+      idx = new Map();
+      const addKey = (k: string | null | undefined, up: UnifiedProject) => {
+        if (k && !idx!.has(k)) idx!.set(k, up);
+      };
+      for (const up of all) {
+        addKey(up.projectId, up);
+        for (const mk of up.memberKeys) addKey(mk, up);
+        for (const b of up.bindings) {
+          addKey(b.bindingKey, up);
+          addKey(b.projectKey, up);
+          addKey(b.persistedKey, up);
+        }
+      }
+      snap.core.unifiedIndex = idx;
+    }
+    return idx.get(q) || null;
+  }
   return (
     all.find(
       (up) =>
@@ -9551,7 +9764,7 @@ export function isProjectHomeOpen(st: KeepState | null = null): boolean {
 }
 
 let _projectHomeHidPanel = false;
-let _homeOpenedFocusTab: string | null | undefined = undefined;
+let _homeOpenedFocusTab: string | null | undefined;
 
 export function openProjectHome(
   keyOrId: string | null | undefined,
@@ -9754,8 +9967,8 @@ export function extractSessionTitleFromPane(
         !trimmed ||
         trimmed === p.terminal ||
         (Boolean(termLeaf) && trimmed === termLeaf) ||
-        Boolean(tm?.address && trimmed === tm.address) ||
-        Boolean(ag?.terminal && trimmed === ag.terminal)
+        (tm?.address && trimmed === tm.address) ||
+        (ag?.terminal && trimmed === ag.terminal)
       ) {
         return "";
       }
@@ -11925,10 +12138,9 @@ function resolveOptionVisibility(
       // unsupported option kinds remain preserved in layout() raw JSON without affecting node visibility.
       const kind = optDef.kind;
       if (kind !== "switch" && kind !== "choice") continue;
-      const unavailEntry =
-        unavailValues && Object.prototype.hasOwnProperty.call(unavailValues, optKey) ? unavailValues[optKey] : null;
+      const unavailEntry = unavailValues && Object.hasOwn(unavailValues, optKey) ? unavailValues[optKey] : null;
       const hasEffectiveOverride = Boolean(
-        unavailEntry && typeof unavailEntry === "object" && Object.prototype.hasOwnProperty.call(unavailEntry, "active")
+        unavailEntry && typeof unavailEntry === "object" && Object.hasOwn(unavailEntry, "active")
       );
       if (!hasEffectiveOverride) {
         for (const branchPatches of Object.values(optDef.set as Record<string, any>)) {
@@ -11940,8 +12152,7 @@ function resolveOptionVisibility(
           }
         }
       }
-      const rawOverride =
-        optValues && Object.prototype.hasOwnProperty.call(optValues, optKey) ? optValues[optKey] : undefined;
+      const rawOverride = optValues && Object.hasOwn(optValues, optKey) ? optValues[optKey] : undefined;
       if (hasEffectiveOverride && unavailEntry.active === null) {
         // Match herdr-app v0.1.20 (src/layout/option_sets.rs:513-578): an explicit null effective value means
         // all variants were blocked, so Herdr applies no patches rather than falling back to the option default.
@@ -12513,8 +12724,8 @@ export async function createNewThread({
       if (probeBr && typeof probeBr === "object" && probeBr.isGit) {
         capKnown =
           probeBr.supportsBaseRef === true ||
-          Object.prototype.hasOwnProperty.call(probeBr, "upstreamDefault") ||
-          Object.prototype.hasOwnProperty.call(probeBr, "repoIdentity");
+          Object.hasOwn(probeBr, "upstreamDefault") ||
+          Object.hasOwn(probeBr, "repoIdentity");
         _baseRefCapCache.set(mk, capKnown);
       }
     }
