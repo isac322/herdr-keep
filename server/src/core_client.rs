@@ -1941,6 +1941,7 @@ async fn run_terminal_subscription(
     };
 
     let mut machines_changed: Option<Vec<Value>> = None;
+    let mut need_initial_terminal_sync = false;
     {
         let mut guard = client.snapshot.write().await;
         let snap = Arc::make_mut(&mut *guard);
@@ -1966,6 +1967,8 @@ async fn run_terminal_subscription(
                     .values()
                     .map(|t| (t.address.as_str(), t.title.as_str())),
             );
+        } else {
+            need_initial_terminal_sync = true;
         }
         if let Some(machines) = machines_opt {
             if snap.machines != machines {
@@ -1981,6 +1984,9 @@ async fn run_terminal_subscription(
     client.send_update(CoreUpdate::Synced);
 
     let bg_queue = TermBgQueue::new();
+    if need_initial_terminal_sync {
+        bg_queue.enqueue_refresh_all();
+    }
     let _bg_close_guard = TermBgCloseGuard(Arc::clone(&bg_queue));
     let bg_worker_queue = Arc::clone(&bg_queue);
     let bg_client = Arc::clone(client);
@@ -5087,6 +5093,274 @@ mod tests {
                 snap.spaces.len()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = stop_tx.send(true);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_subscription_retries_initial_terminal_snapshot_until_loaded_and_ratchets_baseline(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path =
+            crate::platform::test_local_endpoint(dir.path(), "sub-retry-terminals.sock");
+        let allow_terminal_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_srv = Arc::clone(&allow_terminal_list);
+        let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_calls_srv = Arc::clone(&list_calls);
+        let (term_push_tx, _) = broadcast::channel::<String>(16);
+        let term_push_srv = term_push_tx.clone();
+        let doc_val = json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "Repo",
+                "folder": "/tmp/repo",
+                "tabs": [{
+                    "id": "tb1",
+                    "name": "Parent",
+                    "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                }]
+            }]
+        });
+        let doc_srv = doc_val.clone();
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let allow_c = Arc::clone(&allow_srv);
+                let calls_c = Arc::clone(&list_calls_srv);
+                let mut push_rx = term_push_srv.subscribe();
+                let d = doc_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    let mut is_term_sub = false;
+                    loop {
+                        tokio::select! {
+                            read_res = br.read_line(&mut line) => {
+                                if read_res.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    line.clear();
+                                    continue;
+                                };
+                                line.clear();
+                                if subscribed {
+                                    continue;
+                                }
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let frame = match method {
+                                    "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-sub-retry", "name": "retry" } } }),
+                                    "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
+                                    "doc.get" => json!({ "jsonrpc": "2.0", "id": id, "result": { "value": d, "version": 1 } }),
+                                    "events.subscribe" => {
+                                        subscribed = true;
+                                        is_term_sub = req.pointer("/params/docs").is_none();
+                                        // Simulate herdr-core setup without an inline `terminals` payload.
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0 } })
+                                    }
+                                    "terminal.list" => {
+                                        calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if !allow_c.load(std::sync::atomic::Ordering::Acquire) {
+                                            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "terminal list unavailable" } })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "terminals": [
+                                                        { "address": "t-lead", "status": "idle", "term_state": "live", "cwd": "/tmp/repo", "program": "claude" },
+                                                        { "address": "t-sub-1", "parent": "t-lead", "status": "awaiting_input", "term_state": "live", "cwd": "/tmp/repo", "program": "codex" }
+                                                    ]
+                                                }
+                                            })
+                                        }
+                                    }
+                                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                                };
+                                let s = format!("{frame}\n");
+                                if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ev_line) = push_rx.recv(), if is_term_sub => {
+                                if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        // Startup refresh loads doc, while terminal.list fails.
+        assert!(!client.refresh_all_checked().await.unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        client.spawn_listeners(stop_rx);
+
+        // Wait until startup + subscription fallback + background retry have all called terminal.list
+        // and doc subscription has loaded the app doc while terminals remain unloaded.
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let snap_before = loop {
+            let s = client.snapshot().await;
+            if list_calls.load(std::sync::atomic::Ordering::Relaxed) >= 3
+                && s.connected
+                && s.doc_loaded
+            {
+                break s;
+            }
+            assert!(
+                tokio::time::Instant::now() < retry_deadline,
+                "expected subscription retry + doc load before recovery (calls={}, connected={}, doc_loaded={})",
+                list_calls.load(std::sync::atomic::Ordering::Relaxed),
+                s.connected,
+                s.doc_loaded
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let mut forest = crate::domain::terminal_tree::LiveTerminalForest::default();
+        forest.import_settled_children(HashMap::from([(
+            "tb1".to_string(),
+            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
+        )]));
+        assert!(snap_before.connected);
+        assert!(snap_before.doc_loaded);
+        assert!(!snap_before.terminals_loaded);
+        forest.rebuild(
+            &snap_before,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            1_000,
+        );
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "imported baseline must be preserved while terminal subscription retries"
+        );
+
+        // Allow terminal.list recovery; the scheduled background refresh must populate terminals_loaded=true.
+        allow_terminal_list.store(true, std::sync::atomic::Ordering::Release);
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.terminals_loaded {
+                assert!(snap.terminals.contains_key("t-sub-1"));
+                forest.rebuild(
+                    &snap,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    2_000,
+                );
+                assert!(
+                    !forest.child_signals_for_tab("tb1").has_attention_children,
+                    "pre-existing blocked child stays suppressed after snapshot recovery"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "terminal subscription did not recover terminals_loaded=true within 3s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Child resolves to idle, ratcheting/clearing the baseline cleanly.
+        let _ = term_push_tx.send(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "terminal",
+                    "terminal": {
+                        "address": "t-sub-1",
+                        "parent": "t-lead",
+                        "status": "idle",
+                        "term_state": "live",
+                        "cwd": "/tmp/repo",
+                        "program": "codex"
+                    }
+                }
+            })
+        ));
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap
+                .terminals
+                .get("t-sub-1")
+                .is_some_and(|t| t.status == "idle")
+            {
+                forest.rebuild(
+                    &snap,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    3_000,
+                );
+                assert!(
+                    forest.settled_children_for_tab("tb1").is_none(),
+                    "baseline must ratchet/clear once resolved child becomes idle"
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < idle_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Re-escalating back to awaiting_input triggers a fresh attention signal.
+        let _ = term_push_tx.send(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "terminal",
+                    "terminal": {
+                        "address": "t-sub-1",
+                        "parent": "t-lead",
+                        "status": "awaiting_input",
+                        "term_state": "live",
+                        "cwd": "/tmp/repo",
+                        "program": "codex"
+                    }
+                }
+            })
+        ));
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap
+                .terminals
+                .get("t-sub-1")
+                .is_some_and(|t| t.status == "awaiting_input")
+            {
+                forest.rebuild(
+                    &snap,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    4_000,
+                );
+                assert!(
+                    forest.child_signals_for_tab("tb1").has_attention_children,
+                    "re-escalation after recovery and idle ratchet must trigger new attention"
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wake_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         let _ = stop_tx.send(true);
