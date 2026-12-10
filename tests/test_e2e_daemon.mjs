@@ -2063,6 +2063,30 @@ try {
       }
       assert.ok(wokeLiveEv, "QA-10: v2 subscriber receives live.updated with attentionReason=woke on snooze expiry");
 
+      // Under default snoozeWakePolicy="never", an awaiting_input child never wakes snooze early.
+      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      const cTermPre = {
+        address: "t-c0",
+        parent: "t-p1",
+        pid: 201,
+        cwd: qaProj,
+        status: "awaiting_input",
+        status_kind: "question",
+        state: "live",
+        agent: "codex",
+      };
+      qaCore.setTerminals([pTerm, cTermPre]);
+      qaCore.emit("event", { type: "created", terminal: "t-c0", data: { record: cTermPre } });
+      await sleep(300);
+      const snapNever = (await cV2.getSnapshot("local")).snapshot;
+      assert.ok(
+        snapNever.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapNever.threads["tb-qa10"]?.wokeFromSnooze,
+        "snoozeWakePolicy=never keeps parent snoozed despite child awaiting_input"
+      );
+
+      // Switch to snoozeWakePolicy="on_escalation"
+      await cV2.updateMachineSettings({ snoozeWakePolicy: "on_escalation" });
+
       // Open a v1 subscriber BEFORE triggering re-snooze + child wake so both live.updated transitions fire while connected
       const qaWsCfg = JSON.parse(fs.readFileSync(qaWsPath, "utf8"));
       const v1ProbePromise = rawWsProbe(
@@ -2077,8 +2101,16 @@ try {
       );
       await sleep(80);
 
-      // Re-snooze and trigger sub-agent awaiting_input -> live.updated reports attentionSource="child"
+      // Re-snooze while t-c0 is ALREADY awaiting_input -> stays snoozed (pre-existing escalation does not bounce)
       await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      await sleep(250);
+      const snapHold = (await cV2.getSnapshot("local")).snapshot;
+      assert.ok(
+        snapHold.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapHold.threads["tb-qa10"]?.wokeFromSnooze,
+        "snoozeWakePolicy=on_escalation keeps pre-existing awaiting_input child snoozed"
+      );
+
+      // New child t-c1 entering awaiting_input wakes snoozed parent early -> live.updated reports attentionSource="child"
       v2Events.length = 0;
       const cTerm = {
         address: "t-c1",
@@ -2090,7 +2122,7 @@ try {
         state: "live",
         agent: "codex",
       };
-      qaCore.setTerminals([pTerm, cTerm]);
+      qaCore.setTerminals([pTerm, cTermPre, cTerm]);
       qaCore.emit("event", { type: "created", terminal: "t-c1", data: { record: cTerm } });
       const childDl = Date.now() + 5000;
       let childLiveEv = null;

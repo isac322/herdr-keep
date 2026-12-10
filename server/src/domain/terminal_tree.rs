@@ -124,7 +124,7 @@ pub struct LiveTerminalForest {
     recent_failed_by_tab: HashMap<String, BTreeMap<String, ChildAgentView>>,
     // The bool distinguishes an ended failure from a live OSC error at the same address.
     acknowledged_failed_children: HashMap<String, HashMap<String, bool>>,
-    settled_child_snapshot: HashMap<String, HashSet<String>>,
+    settled_child_snapshot: HashMap<String, HashMap<String, String>>,
     detached_from_tab: HashMap<String, (String, String)>,
 }
 
@@ -704,6 +704,28 @@ impl LiveTerminalForest {
                     .then_with(|| a.address.cmp(&b.address))
             });
         }
+
+        // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
+        // while pre-existing blocked/working children remain suppressed.
+        self.settled_child_snapshot.retain(|tab_id, baseline| {
+            let Some(items) = self.children_by_tab.get(tab_id) else {
+                return false;
+            };
+            baseline.retain(|addr, prev_status| {
+                let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+                    return false;
+                };
+                match cur.status.as_str() {
+                    "working" => {
+                        *prev_status = "working".to_string();
+                        true
+                    }
+                    "pending_approval" | "awaiting_input" => true,
+                    _ => false,
+                }
+            });
+            !baseline.is_empty()
+        });
     }
 
     pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
@@ -739,7 +761,7 @@ impl LiveTerminalForest {
     }
 
     pub fn record_settled_children(&mut self, tab_id: &str) {
-        let active: HashSet<String> = self
+        let active: HashMap<String, String> = self
             .children_by_tab
             .get(tab_id)
             .map(|items| {
@@ -751,7 +773,7 @@ impl LiveTerminalForest {
                             "working" | "pending_approval" | "awaiting_input"
                         )
                     })
-                    .map(|c| c.address.clone())
+                    .map(|c| (c.address.clone(), c.status.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -816,14 +838,19 @@ impl LiveTerminalForest {
             if active {
                 sig.has_active_children = true;
                 sig.active_child_addrs.push(c.address.clone());
-                if let Some(snap_set) = baseline {
-                    if !snap_set.contains(&c.address) {
+                if let Some(snap_map) = baseline {
+                    if !snap_map.contains_key(&c.address) {
                         sig.has_new_unsettled_child = true;
                     }
                 }
             }
             if matches!(c.status.as_str(), "pending_approval" | "awaiting_input") {
-                sig.has_attention_children = true;
+                let is_new_or_escalated = baseline.is_none_or(|snap_map| {
+                    snap_map.get(&c.address).map(String::as_str) != Some(c.status.as_str())
+                });
+                if is_new_or_escalated {
+                    sig.has_attention_children = true;
+                }
             }
         }
         sig
@@ -1575,5 +1602,61 @@ mod tests {
         term.cwd = "/work/repo/.worktrees/issue-231".into();
         term.title = "issue-231".into();
         assert_eq!(child_display_name(&term, "agy"), "issue-231");
+    }
+
+    #[test]
+    fn shelved_child_snapshot_suppresses_preexisting_attention_until_resolved() {
+        let mut snap = mk_snap();
+        snap.terminals.remove("t-sub-2");
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        let threads = BTreeMap::new();
+        let projects = BTreeMap::new();
+        let git_cache = BTreeMap::new();
+
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 1_000);
+        forest.record_settled_children("tb1");
+
+        // Pre-existing awaiting_input child stays suppressed right after settle/snooze.
+        let sig1 = forest.child_signals_for_tab("tb1");
+        assert!(sig1.has_active_children);
+        assert!(!sig1.has_attention_children);
+        assert!(!sig1.has_new_unsettled_child);
+
+        // Once the child resumes working, rebuild ratchets the snapshot down to "working".
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
+        let sig2 = forest.child_signals_for_tab("tb1");
+        assert!(sig2.has_active_children);
+        assert!(!sig2.has_attention_children);
+        assert!(!sig2.has_new_unsettled_child);
+
+        // Escalating back to awaiting_input is a new alert and triggers has_attention_children.
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
+        let sig3 = forest.child_signals_for_tab("tb1");
+        assert!(sig3.has_attention_children);
+
+        // Re-recording suppresses the current awaiting_input child again, while a brand-new child triggers.
+        forest.record_settled_children("tb1");
+        assert!(!forest.child_signals_for_tab("tb1").has_attention_children);
+        snap.terminals.insert(
+            "t-sub-3".into(),
+            CoreTerminal {
+                address: "t-sub-3".into(),
+                parent: Some("t-lead".into()),
+                name: "Verifier".into(),
+                status: "pending_approval".into(),
+                term_state: "live".into(),
+                cwd: "/tmp/repo".into(),
+                program: "claude".into(),
+                created_ms: Some(400),
+                ..Default::default()
+            },
+        );
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
+        let sig4 = forest.child_signals_for_tab("tb1");
+        assert!(sig4.has_attention_children);
+        assert!(sig4.has_new_unsettled_child);
     }
 }

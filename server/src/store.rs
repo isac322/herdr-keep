@@ -200,6 +200,7 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
             "snoozePresets".into(),
             serde_json::from_str(DEFAULT_SNOOZE_PRESETS_JSON).unwrap_or(json!([])),
         );
+        m.insert("snoozeWakePolicy".into(), json!("never"));
         m.insert(
             "worktreeCleanup".into(),
             serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON).unwrap_or(json!({})),

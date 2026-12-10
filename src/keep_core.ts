@@ -31,6 +31,7 @@ import type {
   PopupPressState,
   ProjectMeta,
   SnoozePreset,
+  SnoozeWakePolicy,
   ThemePalette,
   ThreadMeta,
   WorktreeCleanupRule,
@@ -1731,6 +1732,7 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
@@ -1754,6 +1756,7 @@ export const FLEET_SYNCED_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "worktreeCleanup",
   "gitAutoFetchMinutes",
   "settledThreadCleanupAction",
@@ -1775,6 +1778,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -1822,6 +1826,7 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
+  "snoozeWakePolicy",
 ];
 
 export const MACHINE_OVERRIDE_KEYS = [...MACHINE_SCOPED_KEYS, "snoozePresets", "prPollSeconds", "workingHysteresisMs"];
@@ -1854,6 +1859,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   sidebarAutoSettleAfterDays: 7,
   sidebarAutoSettleKeepPullRequests: false,
   snoozePresets: DEFAULT_SNOOZE_PRESETS,
+  snoozeWakePolicy: "never" as SnoozeWakePolicy,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   projectCleanupOverrides: {},
   gitAutoFetchMinutes: 15,
@@ -1922,6 +1928,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   if (!Array.isArray(s.snoozePresets) || s.snoozePresets.length === 0) {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
   }
+  s.snoozeWakePolicy = r?.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
   if (!Array.isArray(s.projectOrder)) s.projectOrder = [];
   if (!Array.isArray(s.collapsedProjectKeys)) s.collapsedProjectKeys = [];
   const rawShelves = r?.collapsedShelves && typeof r.collapsedShelves === "object" ? r.collapsedShelves : {};
@@ -10311,16 +10318,11 @@ export function classifyThread(
   const isBlocked = liveStatus === "pending_approval" || liveStatus === "awaiting_input";
   const isWorkingNow = liveStatus === "working";
 
-  // Frame-0 instant transitions: working/blocked immediately unsettle or wake without waiting for background ticks
-  const settledSameRun =
-    Boolean(meta?.settledWhileWorking) &&
-    ((isWorkingNow && meta?.lastStatus === "working") || (isBlocked && meta?.lastStatus === liveStatus)) &&
-    !(tab?.working_since && meta?.settledAt && tab.working_since > meta.settledAt);
-  const autoUnsettleNow = settled && !settledSameRun && (isWorkingNow || isBlocked);
-  const effectiveSettled = settled && !autoUnsettleNow;
-  const autoWakeNow = snoozedActive && (isWorkingNow || isBlocked || liveStatus === "failed");
-  const effectiveSnoozed = snoozedActive && !autoWakeNow;
-  const effectiveWoke = wokeFromSnooze || autoWakeNow;
+  // Server shelf transitions (plus optimistic outbox patches) are authoritative; the client never
+  // overrides Settled or Snoozed using level-triggered live pane status guesses.
+  const effectiveSettled = settled;
+  const effectiveSnoozed = snoozedActive;
+  const effectiveWoke = wokeFromSnooze;
 
   // Asymmetric hysteresis: 0ms entering working, workingHysteresisMs when leaving working -> idle/completed
   const justLeftWorking = meta?.lastStatus === "working" && !isWorkingNow;

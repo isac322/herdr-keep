@@ -12816,6 +12816,27 @@ assert.equal(
     assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"), false);
     b1SnzView.close?.();
 
+    // 1e. snoozeWakePolicy control inside Snooze card (Fleet edit + machine override + Overrides only)
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+    const { view: snzPolView, cx: snzPolCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    const snzPolTree = snzPolView.render(snzPolCx);
+    const snzPolIds = collectIds(snzPolTree);
+    assert.ok(
+      snzPolIds.includes("set-snooze-wake-policy-never") && snzPolIds.includes("set-snooze-wake-policy-on_escalation"),
+      "snoozeWakePolicy segmented control renders inside set-card-snooze"
+    );
+    clickElement(snzPolTree, "set-snooze-wake-policy-on_escalation");
+    assert.equal(
+      core.getFleetSettings().snoozeWakePolicy,
+      "on_escalation",
+      "clicking On new alert updates Fleet Common snoozeWakePolicy"
+    );
+    assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet");
+    snzPolView.close?.();
+
     // 2. 2-3 hosts show inline chips + Fleet edit + Machine override + All jump badge + Overrides only + Clear all
     host.machines = [
       { name: null, status: "connected" },

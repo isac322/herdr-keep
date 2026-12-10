@@ -165,6 +165,7 @@ const AUTOMATION_OVERRIDE_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -2556,11 +2557,14 @@ export default class KeepSettings extends View {
       );
     }
 
+    const snzPresetsVisible = showKey("snoozePresets");
+    const snzWakeVisible = showKey("snoozeWakePolicy");
     const snzShowScopeUi = this.hasScopeSwitchUi();
     const snzTargetScope = inMachineScope ? this._targetScope : null;
     const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
     const snzOverrides = snzShowScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached("snoozePresets") : [];
     const presets = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
+    const wakePolicy = ms.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
     const removePreset = (idx: number) => {
       const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
       if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
@@ -2596,16 +2600,37 @@ export default class KeepSettings extends View {
         );
       });
 
-    const snoozeCard = this.bentoCard(c, {
-      id: "set-card-snooze",
-      icon: "alarm-clock",
-      tone: "indigo",
-      title: t("settings.cardSnoozeTitle"),
-      subtitle: t("settings.cardSnoozeSub"),
-      rightEl: snzRight,
-      bodyEl: v_flex()
-        .w_full()
-        .gap(0)
+    const snoozeBody = v_flex().w_full().gap(0);
+    if (snzWakeVisible) {
+      snoozeBody.child(
+        this.row(
+          c,
+          "set-snooze-wake-policy",
+          t("settings.snoozeWakeTitle"),
+          t("settings.snoozeWakeDesc"),
+          zedSeg(
+            c,
+            "set-snooze-wake-policy",
+            [
+              { value: "never", label: t("settings.snoozeWakeNever") },
+              { value: "on_escalation", label: t("settings.snoozeWakeOnEscalation") },
+            ],
+            wakePolicy,
+            (v) => updateScopeSettings(this._targetScope, { snoozeWakePolicy: v })
+          ),
+          {
+            scopeKey: "snoozeWakePolicy",
+            modified: isScopedMod("snoozeWakePolicy"),
+            highlightNeeds: hl,
+            resetAction: isScopedMod("snoozeWakePolicy")
+              ? () => resetScopeSettings(this._targetScope, "snoozeWakePolicy")
+              : null,
+          }
+        )
+      );
+    }
+    if (snzPresetsVisible) {
+      snoozeBody
         .children(
           presets.map((p: SnoozePreset, idx: number) => {
             const item = formatSnoozePresetItem(p);
@@ -2689,7 +2714,17 @@ export default class KeepSettings extends View {
               ),
             { duration: 180, opacityDuration: 150 }
           )
-        ),
+        );
+    }
+
+    const snoozeCard = this.bentoCard(c, {
+      id: "set-card-snooze",
+      icon: "alarm-clock",
+      tone: "indigo",
+      title: t("settings.cardSnoozeTitle"),
+      subtitle: t("settings.cardSnoozeSub"),
+      rightEl: snzRight,
+      bodyEl: snoozeBody,
     });
 
     const out = v_flex().w_full().gap(12);
@@ -2724,8 +2759,7 @@ export default class KeepSettings extends View {
     else if (autoCard) out.child(autoCard);
     else if (memCard) out.child(memCard);
 
-    const showSnoozeCard =
-      !this._targetScope || !this.scopeOnlyOverrides || hasScopeOverride(this._targetScope, "snoozePresets");
+    const showSnoozeCard = snzPresetsVisible || snzWakeVisible;
     if (showSnoozeCard) out.child(snoozeCard);
     return out;
   }

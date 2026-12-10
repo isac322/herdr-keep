@@ -630,7 +630,7 @@ const t0 = 1_700_000_000_000;
   assert.equal(core.threadStateSince(done), t0 - 120_000, "a live Completed state keeps its time");
 }
 
-// 2. settled -> working (frame-0 instant auto-unsettle)
+// 2. settled thread trusts server shelf state even when live pane status reports working
 {
   const res = core.classifyThread(
     mkTab({ settled: true, working_since: t0 }),
@@ -643,27 +643,35 @@ const t0 = 1_700_000_000_000;
     t0,
     mkAgentMap("t1", "working")
   );
-  assert.equal(res.settled, false);
+  assert.equal(res.settled, true);
   assert.equal(res.isWorkingNow, true);
-  assert.equal(res.shelf, "working");
+  assert.equal(res.shelf, "settled");
 }
 
-// 3. snoozed -> working (frame-0 instant auto-wake)
+// 3. snoozed thread trusts server shelf state across working / blocked / failed live statuses
 {
-  const res = core.classifyThread(
-    mkTab(),
-    mkSpace(),
-    { id: "tb1", lastStatus: "idle", snoozedUntil: t0 + 60_000, snoozedAt: t0 - 5000, wokeFromSnooze: false },
-    baseSettings,
-    baseSt,
-    [mkPane("t1", "working")],
-    mkTermMap("t1", "working"),
-    t0,
-    mkAgentMap("t1", "working")
-  );
-  assert.equal(res.snoozedActive, false);
-  assert.equal(res.wokeFromSnooze, true);
-  assert.equal(res.shelf, "working");
+  for (const liveSt of ["working", "blocked", "failed"]) {
+    const res = core.classifyThread(
+      mkTab(),
+      mkSpace(),
+      {
+        id: "tb1",
+        lastStatus: liveSt === "blocked" ? "awaiting_input" : liveSt,
+        snoozedUntil: t0 + 60_000,
+        snoozedAt: t0 - 5000,
+        wokeFromSnooze: false,
+      },
+      baseSettings,
+      baseSt,
+      [mkPane("t1", liveSt)],
+      mkTermMap("t1", liveSt),
+      t0,
+      mkAgentMap("t1", liveSt)
+    );
+    assert.equal(res.snoozedActive, true, `snoozedActive stays true for ${liveSt} until server wakes`);
+    assert.equal(res.wokeFromSnooze, false, `wokeFromSnooze stays false for ${liveSt} until server wakes`);
+    assert.equal(res.shelf, "snoozed", `shelf stays snoozed for ${liveSt} until server wakes`);
+  }
 }
 
 // 4. working -> idle within hysteresis (< 2000ms) stays in working shelf
@@ -737,7 +745,7 @@ const t0 = 1_700_000_000_000;
   assert.equal(res.shelf, "settled");
 }
 
-// 7b. settledWhileWorking new turn (working_since > settledAt) auto-unsettles immediately
+// 7b. settledWhileWorking trusts server settled flag even when working_since > settledAt (no client wall-clock override)
 {
   const res = core.classifyThread(
     mkTab({ settled: true, working_since: t0 }),
@@ -750,8 +758,8 @@ const t0 = 1_700_000_000_000;
     t0,
     mkAgentMap("t1", "working")
   );
-  assert.equal(res.settled, false);
-  assert.equal(res.shelf, "working");
+  assert.equal(res.settled, true);
+  assert.equal(res.shelf, "settled");
 }
 
 // 9. Tracked PRs come from the thread record, not the branch: open work first, a push with no PR names its branch.
@@ -4195,7 +4203,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   // 8. Settled while blocked, settled unread clearing, and silent settle/snooze/archive (no toast)
   {
     const nowJ8 = Date.now();
-    // classifyThread: settled while pending_approval stays settled, settled -> working auto-unsettles, settled while working -> blocked auto-unsettles
+    // classifyThread: server-authoritative settled/active shelf state (no client guess override)
     const blkSettled = core.classifyThread(
       mkTab({ settled: true }),
       mkSpace(),
@@ -4215,44 +4223,36 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       mkTermMap("t1", "blocked", 5),
       nowJ8
     );
-    assert.equal(
-      blkSettled.settled,
-      true,
-      "classifyThread keeps pending_approval thread settled when settledWhileWorking=true and lastStatus=pending_approval"
-    );
+    assert.equal(blkSettled.settled, true, "classifyThread keeps pending_approval thread settled");
     assert.equal(blkSettled.shelf, "settled");
     assert.equal(blkSettled.unread, false, "settled thread never reports unread=true");
 
-    const blkResumed = core.classifyThread(
-      mkTab({ settled: true, working_since: nowJ8 }),
+    const serverUnsettled = core.classifyThread(
+      mkTab({ settled: false, working_since: nowJ8 }),
       mkSpace(),
-      { id: "tb1", lastStatus: "awaiting_input", settled: true, settledAt: nowJ8 - 1000, settledWhileWorking: true },
+      { id: "tb1", lastStatus: "working", settled: false, settledAt: null, settledWhileWorking: false },
       baseSettings,
       baseSt,
       [mkPane("t1", "working")],
       mkTermMap("t1", "working"),
       nowJ8
     );
-    assert.equal(blkResumed.settled, false, "classifyThread auto-unsettles when awaiting_input transitions to working");
-    assert.equal(blkResumed.shelf, "working");
+    assert.equal(serverUnsettled.settled, false, "classifyThread reflects server unsettle on working");
+    assert.equal(serverUnsettled.shelf, "working");
 
-    const workToBlocked = core.classifyThread(
-      mkTab({ settled: true }),
+    const serverBlocked = core.classifyThread(
+      mkTab({ settled: false }),
       mkSpace(),
-      { id: "tb1", lastStatus: "working", settled: true, settledAt: nowJ8 - 1000, settledWhileWorking: true },
+      { id: "tb1", lastStatus: "pending_approval", settled: false, settledAt: null, settledWhileWorking: false },
       baseSettings,
       baseSt,
       [mkPane("t1", "blocked")],
       mkTermMap("t1", "blocked"),
       nowJ8
     );
-    assert.equal(
-      workToBlocked.settled,
-      false,
-      "classifyThread auto-unsettles when working transitions to pending_approval"
-    );
-    assert.equal(workToBlocked.isBlocked, true);
-    assert.equal(workToBlocked.shelf, "active");
+    assert.equal(serverBlocked.settled, false, "classifyThread reflects server unsettle on pending_approval");
+    assert.equal(serverBlocked.isBlocked, true);
+    assert.equal(serverBlocked.shelf, "active");
 
     // settleThread / snoozeThread / archiveThread emit no toast and clear unread
     resetHost({
@@ -9805,7 +9805,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
 
     // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
-    assert.equal(core.FLEET_SYNCED_KEYS.length, 16, "FLEET_SYNCED_KEYS has exact 16 daemon keys");
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 17, "FLEET_SYNCED_KEYS has exact 17 daemon keys");
+    assert.equal(core.DEFAULT_SETTINGS.snoozeWakePolicy, "never", "default snoozeWakePolicy is never");
+    assert.ok(
+      core.FLEET_SYNCED_KEYS.includes("snoozeWakePolicy") && core.MACHINE_OVERRIDE_KEYS.includes("snoozeWakePolicy"),
+      "snoozeWakePolicy belongs to FLEET_SYNCED_KEYS and MACHINE_OVERRIDE_KEYS"
+    );
     assert.ok(
       core.FLEET_SYNCED_KEYS.includes("projectsBaseDir") &&
         core.FLEET_SYNCED_KEYS.includes("worktreeBaseDir") &&

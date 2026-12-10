@@ -17,7 +17,8 @@ use crate::domain::terminal_tree::{
 use crate::domain::thread::{
     apply_event, merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
     validate_compound_resume_flags, ActivityState, BlockedKind, LiveSessionClaim, RuntimeTickInput,
-    ShelfState, ThreadEffect, ThreadEvent, ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    ShelfState, SnoozeWakePolicy, ThreadEffect, ThreadEvent, ThreadState, TransitionCtx,
+    DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -1699,9 +1700,13 @@ pub async fn reconcile_local_with_forest(
             .and_then(|v| v.as_i64())
             .unwrap_or(60)
             .clamp(5, 3600);
+        let snooze_wake_policy = SnoozeWakePolicy::from_wire(
+            settings.get("snoozeWakePolicy").and_then(|v| v.as_str()),
+        );
         let tctx = TransitionCtx {
             now_ms: now,
             working_hysteresis_ms: hysteresis_ms,
+            snooze_wake_policy,
         };
 
         // F-24: Backfill-prune stale non-custom managed-worktree / linked-worktree project rows.
@@ -3460,7 +3465,10 @@ pub async fn reconcile_local_with_forest(
         let next_live_views = {
             let mut f = forest.write().await;
             for (tid, rec) in &fresh_threads {
-                if !rec.settled || rec.settled_active_anchor.is_none() {
+                let keep_shelved_children = (rec.settled
+                    || (rec.snoozed_until.is_some() && !rec.woke_from_snooze))
+                    && rec.settled_active_anchor.is_some();
+                if !keep_shelved_children {
                     f.clear_settled_children(tid);
                 }
             }
@@ -3493,6 +3501,7 @@ pub async fn reconcile_local_with_forest(
                 snap: fresh_snap,
                 settings,
                 threads: fresh_threads,
+                evaluated_at_ms: now,
             })
         } else {
             None
@@ -5374,9 +5383,12 @@ pub async fn unload_local_thread_locked(
             now,
         );
         let init_space_id = space_obj.map(|s| s.id.clone()).unwrap_or_default();
+        let snooze_wake_policy =
+            SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
         let tctx = TransitionCtx {
             now_ms: now,
             working_hysteresis_ms: hysteresis_ms,
+            snooze_wake_policy,
         };
 
         let mut unloaded_changed = false;
@@ -5581,9 +5593,12 @@ pub async fn resume_local_thread_locked(
         .and_then(|v| v.as_i64())
         .unwrap_or(2000)
         .max(0);
+    let snooze_wake_policy =
+        SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
     let tctx = TransitionCtx {
         now_ms: now,
         working_hysteresis_ms: hysteresis_ms,
+        snooze_wake_policy,
     };
 
     // Idempotent / already-live path: skip spawn/swap, STILL commit shelf ops + stale unloaded heal + settled sync.
@@ -6447,9 +6462,12 @@ pub async fn restore_closed_tab_dormant_locked(
         .and_then(|v| v.as_i64())
         .unwrap_or(2000)
         .max(0);
+    let snooze_wake_policy =
+        SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
     let tctx = TransitionCtx {
         now_ms: now,
         working_hysteresis_ms: hysteresis_ms,
+        snooze_wake_policy,
     };
     let fsid_tx = final_space_id.clone();
     let ds_tx = dormant_snap.clone();

@@ -14,8 +14,8 @@ use crate::domain::terminal_tree::{
     LiveTerminalForest,
 };
 use crate::domain::thread::{
-    apply_event, sanitize_preview_lines, validate_compound_resume_flags, ThreadEffect, ThreadEvent,
-    ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    apply_event, sanitize_preview_lines, validate_compound_resume_flags, SnoozeWakePolicy,
+    ThreadEffect, ThreadEvent, ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -72,6 +72,7 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
+    "snoozeWakePolicy",
 ];
 
 /// Every resettable per-machine override key, including fleet-shadowing keys (`snoozePresets`,
@@ -93,6 +94,7 @@ const MACHINE_AND_FLEET_RESET_KEYS: &[&str] = &[
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
+    "snoozeWakePolicy",
     "prPollSeconds",
     "workingHysteresisMs",
 ];
@@ -1171,6 +1173,10 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 if pinned && resume_if_unloaded == Some(true) {
+                    self.live_forest
+                        .write()
+                        .await
+                        .clear_settled_children(&tab_id);
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -1237,6 +1243,12 @@ impl Hub {
                         },
                     )
                     .map_err(map_mutation_err)?;
+                if pinned {
+                    self.live_forest
+                        .write()
+                        .await
+                        .clear_settled_children(&tab_id);
+                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -1628,6 +1640,30 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 let (tctx, settings) = self.transition_ctx_and_settings();
+                let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
+                let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                let tables = self.store.cached_tables_for_snapshot().ok();
+                let children_active = {
+                    let mut f = self.live_forest.write().await;
+                    if let Some(ref tbl) = tables {
+                        f.rebuild(
+                            &cs,
+                            &tbl.threads,
+                            &tbl.projects,
+                            &tbl.git_cache,
+                            tctx.now_ms,
+                        );
+                    }
+                    f.clear_recent_failed(&tab_id);
+                    let active_addrs = f.active_child_addresses(&tab_id);
+                    let has_kids = !active_addrs.is_empty();
+                    if has_kids {
+                        f.record_settled_children(&tab_id);
+                    } else {
+                        f.clear_settled_children(&tab_id);
+                    }
+                    has_kids
+                };
                 let unload_snoozed = settings
                     .get("unloadSnoozedWhenIdle")
                     .and_then(|v| v.as_bool())
@@ -1655,6 +1691,9 @@ impl Hub {
                                 ThreadEvent::Snooze {
                                     until_ms,
                                     auto_unload_if_idle: unload_snoozed,
+                                    live_activity: Some(sum.activity.clone()),
+                                    live_turn: Some(sum.max_turn),
+                                    children_active,
                                 },
                                 &tctx,
                             )?;
@@ -1702,6 +1741,11 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 if resume_if_unloaded == Some(true) {
+                    {
+                        let mut f = self.live_forest.write().await;
+                        f.clear_settled_children(&tab_id);
+                        f.clear_recent_failed(&tab_id);
+                    }
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -1751,6 +1795,11 @@ impl Hub {
                     }));
                 }
 
+                {
+                    let mut f = self.live_forest.write().await;
+                    f.clear_settled_children(&tab_id);
+                    f.clear_recent_failed(&tab_id);
+                }
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (rec, ev_opt) = self
                     .store
@@ -2113,6 +2162,10 @@ impl Hub {
                             },
                         )
                         .map_err(map_mutation_err)?;
+                self.live_forest
+                    .write()
+                    .await
+                    .clear_settled_children(&tab_id);
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
@@ -3071,9 +3124,12 @@ impl Hub {
             .and_then(|v| v.as_i64())
             .unwrap_or(2000)
             .max(0);
+        let snooze_wake_policy =
+            SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
         TransitionCtx {
             now_ms: now_ms(),
             working_hysteresis_ms: hysteresis_ms,
+            snooze_wake_policy,
         }
     }
 
