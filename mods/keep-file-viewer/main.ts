@@ -7,6 +7,7 @@ import {
   nextCommand,
   props,
   readTextFile,
+  setShared,
   settings as hostSettings,
   shared,
   spaces,
@@ -64,7 +65,12 @@ import {
   fileExtensionColor,
   type OpenFileTab,
 } from "../../src/keep_core.ts";
-import { formatLinkPlace, lineRevealRanges, splitLinkParentAndName } from "../../src/keep_links.ts";
+import {
+  FILE_LINK_REQUEST_KEY,
+  formatLinkPlace,
+  lineRevealRanges,
+  splitLinkParentAndName,
+} from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
 const TRANSPARENT: Color = "#00000000";
@@ -485,7 +491,7 @@ export default class KeepFileViewer extends View {
           const w = watchFolder(parent);
           this.watcher = w;
           const paths = await w;
-          if (isClosed() || this.watchGen === gen || !paths?.length) break;
+          if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           if (this.watchedFilePath !== watchedPath) continue;
           const hits = paths.some((p) => p === watchedPath || p === parent || p.startsWith(`${parent}/`));
           if (!hits) continue;
@@ -547,6 +553,7 @@ export default class KeepFileViewer extends View {
   ): Promise<{
     raw: string | null;
     isBinary: boolean;
+    isDir?: boolean;
     truncated: boolean;
     error: string | null;
   }> {
@@ -585,7 +592,8 @@ export default class KeepFileViewer extends View {
       return { raw: null, isBinary: true, truncated: false, error: t("files.binaryError") };
     }
     if (raw === null) {
-      return { raw: null, isBinary: false, truncated: false, error: error || t("files.readError") };
+      const isDir = error === "Path is a directory" || /\bEISDIR\b|is a directory/i.test(error || "");
+      return { raw: null, isBinary: false, isDir, truncated: false, error: error || t("files.readError") };
     }
     if (raw.length > PREVIEW_CHAR_LIMIT) {
       truncated = true;
@@ -625,6 +633,27 @@ export default class KeepFileViewer extends View {
     if ((slot === "primary" ? this._primaryGen : this._secondaryGen) !== myGen) return;
 
     if (res.raw === null) {
+      if (slot === "primary" && res.isDir) {
+        const curTabId = this.activeTabId();
+        if (curTabId) {
+          closeFileTab(curTabId, tab.path, machine);
+        }
+        const openedPanel = !isPanelOpen("panel");
+        setShared(FILE_LINK_REQUEST_KEY, {
+          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+          at: Date.now(),
+          path: tab.path,
+          machine,
+          line: null,
+          column: null,
+          dir: true,
+          openedPanel,
+        });
+        openRightPanel("files");
+        this.primaryDoc = emptyDoc();
+        this._scope?.notify();
+        return;
+      }
       const errDoc: LoadedDoc = {
         ...nextLoading,
         loading: false,

@@ -3857,12 +3857,77 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "widening past hysteresis deadband restores unfolded file tabs automatically"
     );
 
-    // 6) Subtab order reorder + drag-reorder pointer handlers + watchFolder clean reset
+    // 6) Subtab order reorder + drag-reorder pointer handlers + watchFolder consecutive reload & dir redirect
     core.reorderSubtabs("tb1", ["s1", "s2"], "s2", "s1", false);
     assert.deepEqual(
       Array.from(core.applySubtabOrder("tb1", host.terminals), (x) => x.address),
       ["s2", "s1"]
     );
+
+    const savedRpc = host.rpcHandler;
+    const savedReadImpl = host.readTextFileImpl;
+    try {
+      const baseWatches = host.watches.length;
+      let reloads = 0;
+      const origQueueReload = fvRight.queueReload.bind(fvRight);
+      fvRight.queueReload = (tabArg) => {
+        reloads++;
+        return origQueueReload(tabArg);
+      };
+      const wTab = {
+        path: "/w/watch_test.ts",
+        name: "watch_test.ts",
+        machine: null,
+        line: null,
+        column: null,
+        revealNonce: 0,
+        preview: false,
+      };
+      fvRight.ensureWatch(wTab);
+      await flushAsync();
+      assert.equal(host.watches.length, baseWatches + 1);
+      host.watches.at(-1).fire(["/w/watch_test.ts"]);
+      await flushAsync();
+      assert.equal(reloads, 1, "first watchFolder resolution triggers reload instead of breaking on watchGen === gen");
+      assert.equal(host.watches.length, baseWatches + 2, "watch loop continues for second filesystem event");
+      host.watches.at(-1).fire([]);
+      await flushAsync();
+      assert.equal(fvRight.watcher, null, "empty watch resolution clears watcher handle");
+      fvRight.stopWatch();
+
+      // Directory target routed to loadDoc redirects to Files panel and drops stage tab
+      resetLayout({ panelHidden: true });
+      core.openFileInStage("tb1", { path: "/w/unsuffixed_dir", name: "unsuffixed_dir", preview: false });
+      host.readTextFileImpl = async () => {
+        throw new Error("EISDIR: illegal operation on a directory");
+      };
+      host.shared.delete("keep.fileLinkRequest");
+      await fvRight.loadDoc(
+        "primary",
+        {
+          path: "/w/unsuffixed_dir",
+          name: "unsuffixed_dir",
+          machine: null,
+          line: null,
+          column: null,
+          revealNonce: 0,
+          preview: false,
+        },
+        { force: true }
+      );
+      const reqDir = host.shared.get("keep.fileLinkRequest");
+      assert.equal(reqDir?.dir, true, "directory error redirects to keep-files link handler");
+      assert.equal(reqDir?.path, "/w/unsuffixed_dir");
+      assert.equal(
+        core.getThreadFileStage("tb1").files.some((f) => f.path === "/w/unsuffixed_dir"),
+        false,
+        "directory tab removed from stage after redirect"
+      );
+      host.shared.delete("keep.fileLinkRequest");
+    } finally {
+      host.rpcHandler = savedRpc;
+      host.readTextFileImpl = savedReadImpl;
+    }
 
     const pickerStageM = mountView("keep-file-picker", { tabId: "tb1", mode: "stage" });
     host.props = pickerStageM.props;
