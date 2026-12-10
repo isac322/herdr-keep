@@ -499,7 +499,7 @@ pub struct MachineStateSnapshot {
     pub settings: Value,
     #[serde(default)]
     pub settings_overrides: Map<String, Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub fleet_settings: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,

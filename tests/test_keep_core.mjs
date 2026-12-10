@@ -9893,8 +9893,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "gpu-box": { unloadGraceSeconds: 55 },
       "legacy-v1": { unloadGraceSeconds: 88 },
     });
-    host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
-    // Remote peer snapshot/event must never overwrite local hub keep.fleetSettings
+    // Remote peer snapshot/event must never overwrite local hub keep.fleetSettings,
+    // and legacy v1 peer snapshots (even if hub reserializes empty fleet_settings) keep v1 values.
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = true;
     host.rpcHandler = async (method) => {
@@ -9930,8 +9930,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machines: [],
               cleanup: {},
             },
+            "core-legacy": {
+              core_id: "core-legacy",
+              machine: "legacy-v1",
+              head_seq: 7,
+              settings: { unloadGraceSeconds: 88, projectsBaseDir: "/legacy/repos" },
+              settings_overrides: { unloadGraceSeconds: 88, projectsBaseDir: "/legacy/repos" },
+              fleet_settings: {},
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
           },
-          peers: [],
+          peers: [
+            { name: "gpu-box", core_id: "core-gpu", state: "connected", protocol_version: 2 },
+            { name: "legacy-v1", core_id: "core-legacy", state: "connected", protocol_version: 1 },
+          ],
         };
       }
       return { ok: true };
@@ -9943,11 +9960,29 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       0,
       "empty local fleet_settings clears stale cache and ignores lagging remote fleet_settings"
     );
+    const gpuAfterSnap = core.getMachineSettings("gpu-box");
     assert.equal(
-      core.getMachineSettings("gpu-box").unloadGraceSeconds,
+      gpuAfterSnap.unloadGraceSeconds,
       core.DEFAULT_SETTINGS.unloadGraceSeconds,
       "v2 peer clears stale peerEff when Fleet Common resets"
     );
+    assert.equal(
+      gpuAfterSnap.prPollSeconds,
+      core.DEFAULT_SETTINGS.prPollSeconds,
+      "v2 peer retains default prPollSeconds when absent from Fleet Common"
+    );
+    assert.equal(
+      gpuAfterSnap.workingHysteresisMs,
+      core.DEFAULT_SETTINGS.workingHysteresisMs,
+      "v2 peer retains default workingHysteresisMs when absent from Fleet Common"
+    );
+    const legacyV1Snap = core.getMachineSettings("legacy-v1");
+    assert.equal(
+      legacyV1Snap.unloadGraceSeconds,
+      88,
+      "legacy v1 peer retains its configured settings even when snapshot includes empty fleet_settings"
+    );
+    assert.equal(legacyV1Snap.projectsBaseDir, "/legacy/repos", "legacy v1 peer retains configured paths");
     core.stopDaemonSync({ disconnect: true });
 
     host.shared.set("keep.rpcOutbox", []);

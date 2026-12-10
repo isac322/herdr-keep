@@ -6951,10 +6951,25 @@ mod tests {
             .get("unloadGraceSeconds")
             .is_none());
 
-        // Empty fleet_settings must serialize as "{}" rather than being omitted
-        let empty_snap = store_a.snapshot("core-a", vec![], json!({})).unwrap();
-        let snap_val = serde_json::to_value(&empty_snap).unwrap();
-        assert_eq!(snap_val.get("fleet_settings"), Some(&json!({})));
+        // Local wire snapshot serializes empty fleet_settings as "{}" rather than omitting it
+        let local_wire_rpc = hub_a
+            .execute_local(
+                codec.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec::default(),
+                },
+            )
+            .await
+            .expect("local state.snapshot succeeds");
+        let local_wire_snap: Value = match local_wire_rpc {
+            RpcResult::Json(v) => v,
+            RpcResult::Raw(raw) => serde_json::from_str(raw.get()).unwrap(),
+        };
+        let local_cid = hub_a.local_core_id().await;
+        assert_eq!(
+            local_wire_snap["machines"][&local_cid].get("fleet_settings"),
+            Some(&json!({}))
+        );
     }
 
     #[tokio::test]
