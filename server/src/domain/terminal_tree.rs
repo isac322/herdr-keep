@@ -124,7 +124,7 @@ pub struct LiveTerminalForest {
     recent_failed_by_tab: HashMap<String, BTreeMap<String, ChildAgentView>>,
     // The bool distinguishes an ended failure from a live OSC error at the same address.
     acknowledged_failed_children: HashMap<String, HashMap<String, bool>>,
-    settled_child_snapshot: HashMap<String, HashSet<String>>,
+    settled_child_snapshot: HashMap<String, HashMap<String, String>>,
     detached_from_tab: HashMap<String, (String, String)>,
 }
 
@@ -704,6 +704,36 @@ impl LiveTerminalForest {
                     .then_with(|| a.address.cmp(&b.address))
             });
         }
+
+        // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
+        // while pre-existing blocked/working children remain suppressed.
+        // Wait until Core connection, app document, and terminal snapshot have all loaded so an
+        // early empty rebuild during startup or after terminal.list failure never discards imported baselines.
+        if snap.connected
+            && snap.doc_loaded
+            && snap.doc_version.unwrap_or(0) > 0
+            && snap.terminals_loaded
+        {
+            self.settled_child_snapshot.retain(|tab_id, baseline| {
+                let Some(items) = self.children_by_tab.get(tab_id) else {
+                    return false;
+                };
+                baseline.retain(|addr, prev_status| {
+                    let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+                        return false;
+                    };
+                    match cur.status.as_str() {
+                        "working" => {
+                            *prev_status = "working".to_string();
+                            true
+                        }
+                        "pending_approval" | "awaiting_input" => true,
+                        _ => false,
+                    }
+                });
+                !baseline.is_empty()
+            });
+        }
     }
 
     pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
@@ -739,7 +769,7 @@ impl LiveTerminalForest {
     }
 
     pub fn record_settled_children(&mut self, tab_id: &str) {
-        let active: HashSet<String> = self
+        let active: HashMap<String, String> = self
             .children_by_tab
             .get(tab_id)
             .map(|items| {
@@ -751,7 +781,7 @@ impl LiveTerminalForest {
                             "working" | "pending_approval" | "awaiting_input"
                         )
                     })
-                    .map(|c| c.address.clone())
+                    .map(|c| (c.address.clone(), c.status.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -765,6 +795,23 @@ impl LiveTerminalForest {
 
     pub fn clear_settled_children(&mut self, tab_id: &str) {
         self.settled_child_snapshot.remove(tab_id);
+    }
+
+    pub fn import_settled_children(&mut self, map: HashMap<String, HashMap<String, String>>) {
+        self.settled_child_snapshot = map;
+        self.settled_child_snapshot.retain(|_, m| !m.is_empty());
+    }
+
+    pub fn settled_children_for_tab(&self, tab_id: &str) -> Option<&HashMap<String, String>> {
+        self.settled_child_snapshot.get(tab_id)
+    }
+
+    pub fn settled_child_tab_ids(&self) -> Vec<String> {
+        self.settled_child_snapshot.keys().cloned().collect()
+    }
+
+    pub fn export_settled_children(&self) -> &HashMap<String, HashMap<String, String>> {
+        &self.settled_child_snapshot
     }
 
     pub fn remove_tab_state(&mut self, tab_id: &str) {
@@ -816,14 +863,19 @@ impl LiveTerminalForest {
             if active {
                 sig.has_active_children = true;
                 sig.active_child_addrs.push(c.address.clone());
-                if let Some(snap_set) = baseline {
-                    if !snap_set.contains(&c.address) {
+                if let Some(snap_map) = baseline {
+                    if !snap_map.contains_key(&c.address) {
                         sig.has_new_unsettled_child = true;
                     }
                 }
             }
             if matches!(c.status.as_str(), "pending_approval" | "awaiting_input") {
-                sig.has_attention_children = true;
+                let is_new_or_escalated = baseline.is_none_or(|snap_map| {
+                    snap_map.get(&c.address).map(String::as_str) != Some(c.status.as_str())
+                });
+                if is_new_or_escalated {
+                    sig.has_attention_children = true;
+                }
             }
         }
         sig
@@ -1101,6 +1153,9 @@ mod tests {
     fn mk_snap() -> CoreSnapshot {
         CoreSnapshot {
             connected: true,
+            doc_loaded: true,
+            doc_version: Some(1),
+            terminals_loaded: true,
             spaces: vec![crate::core_client::CoreSpace {
                 id: "sp1".into(),
                 name: "repo".into(),
@@ -1575,5 +1630,136 @@ mod tests {
         term.cwd = "/work/repo/.worktrees/issue-231".into();
         term.title = "issue-231".into();
         assert_eq!(child_display_name(&term, "agy"), "issue-231");
+    }
+
+    #[test]
+    fn shelved_child_snapshot_suppresses_preexisting_attention_until_resolved() {
+        let mut snap = mk_snap();
+        snap.terminals.remove("t-sub-2");
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        let threads = BTreeMap::new();
+        let projects = BTreeMap::new();
+        let git_cache = BTreeMap::new();
+
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 1_000);
+        forest.record_settled_children("tb1");
+
+        // Pre-existing awaiting_input child stays suppressed right after settle/snooze.
+        let sig1 = forest.child_signals_for_tab("tb1");
+        assert!(sig1.has_active_children);
+        assert!(!sig1.has_attention_children);
+        assert!(!sig1.has_new_unsettled_child);
+
+        // Once the child resumes working, rebuild ratchets the snapshot down to "working".
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
+        let sig2 = forest.child_signals_for_tab("tb1");
+        assert!(sig2.has_active_children);
+        assert!(!sig2.has_attention_children);
+        assert!(!sig2.has_new_unsettled_child);
+
+        // Escalating back to awaiting_input is a new alert and triggers has_attention_children.
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
+        let sig3 = forest.child_signals_for_tab("tb1");
+        assert!(sig3.has_attention_children);
+
+        // Re-recording suppresses the current awaiting_input child again, while a brand-new child triggers.
+        forest.record_settled_children("tb1");
+        assert!(!forest.child_signals_for_tab("tb1").has_attention_children);
+        snap.terminals.insert(
+            "t-sub-3".into(),
+            CoreTerminal {
+                address: "t-sub-3".into(),
+                parent: Some("t-lead".into()),
+                name: "Verifier".into(),
+                status: "pending_approval".into(),
+                term_state: "live".into(),
+                cwd: "/tmp/repo".into(),
+                program: "claude".into(),
+                created_ms: Some(400),
+                ..Default::default()
+            },
+        );
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
+        let sig4 = forest.child_signals_for_tab("tb1");
+        assert!(sig4.has_attention_children);
+        assert!(sig4.has_new_unsettled_child);
+    }
+
+    #[test]
+    fn rebuild_preserves_imported_shelved_baseline_until_doc_loads() {
+        let mut snap = mk_snap();
+        snap.terminals.remove("t-sub-2");
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        let threads = BTreeMap::new();
+        let projects = BTreeMap::new();
+        let git_cache = BTreeMap::new();
+
+        let mut forest = LiveTerminalForest::default();
+        let mut initial_baselines = HashMap::new();
+        initial_baselines.insert(
+            "tb1".to_string(),
+            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
+        );
+        forest.import_settled_children(initial_baselines);
+
+        // Startup window 1: terminal subscription is connected, but document is not loaded yet.
+        let mut unloaded_snap = CoreSnapshot {
+            connected: true,
+            doc_loaded: false,
+            doc_version: None,
+            terminals_loaded: false,
+            ..Default::default()
+        };
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_000);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive connected startup rebuilds before doc_loaded=true"
+        );
+
+        // Startup window 2: doc_loaded=true with doc_version=Some(0) still has no usable doc.
+        unloaded_snap.doc_loaded = true;
+        unloaded_snap.doc_version = Some(0);
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_500);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive doc_version=0 startup rebuilds"
+        );
+
+        // Startup window 3: doc_loaded=true & doc_version=1, but terminal.list failed so terminals_loaded=false.
+        unloaded_snap.spaces = snap.spaces.clone();
+        unloaded_snap.panes = snap.panes.clone();
+        unloaded_snap.doc_version = Some(1);
+        unloaded_snap.terminals_loaded = false;
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_800);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive doc_loaded=true rebuilds while terminals_loaded=false"
+        );
+
+        // Document arrives with version >= 1: existing awaiting_input child stays suppressed.
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
+        assert!(
+            !forest.child_signals_for_tab("tb1").has_attention_children,
+            "unchanged blocked child must stay suppressed once doc loads"
+        );
+
+        // Child resumes working -> awaiting_input again: triggers new escalation.
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
+        assert!(forest.child_signals_for_tab("tb1").has_attention_children);
     }
 }

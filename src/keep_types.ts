@@ -233,10 +233,12 @@ export type KeepState = {
 };
 
 export type GitAutoFetchOverride = { mode: "inherit" | "off" } | { mode: "custom"; minutes: number };
+export type SnoozeWakePolicy = "never" | "on_escalation";
 
 export type KeepSettings = Record<string, any> & {
   gitAutoFetchMinutes?: number;
   projectGitAutoFetchOverrides?: Record<string, GitAutoFetchOverride | null>;
+  snoozeWakePolicy?: SnoozeWakePolicy;
 };
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;
 export type DaemonPeer = Record<string, any>;

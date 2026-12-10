@@ -25,6 +25,7 @@ use uhlc::{HLCBuilder, HLC};
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
 const DEFERRED_ORPHAN_CLEANUPS_META_KEY: &str = "deferred_orphan_cleanups";
+const SHELVED_CHILD_SNAPSHOTS_META_KEY: &str = "shelved_child_snapshots";
 
 type FleetSettingsLoadResult = (Map<String, Value>, BTreeMap<String, FleetSettingEntry>);
 
@@ -200,6 +201,7 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
             "snoozePresets".into(),
             serde_json::from_str(DEFAULT_SNOOZE_PRESETS_JSON).unwrap_or(json!([])),
         );
+        m.insert("snoozeWakePolicy".into(), json!("never"));
         m.insert(
             "worktreeCleanup".into(),
             serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON).unwrap_or(json!({})),
@@ -256,6 +258,7 @@ struct StoreReadCache {
     git_checked_at: HashMap<String, i64>,
     pr_checked_at: HashMap<String, i64>,
     write_epoch: u64,
+    shelved_child_snapshots: Option<HashMap<String, HashMap<String, String>>>,
 }
 
 impl StoreReadCache {
@@ -1020,6 +1023,88 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn load_shelved_child_snapshots(&self) -> HashMap<String, HashMap<String, String>> {
+        if let Some(cached) = self.cache_read().shelved_child_snapshots.as_ref() {
+            return cached.clone();
+        }
+        let raw = self
+            .get_meta(SHELVED_CHILD_SNAPSHOTS_META_KEY)
+            .ok()
+            .flatten();
+        let mut parsed: HashMap<String, HashMap<String, String>> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        parsed.retain(|_, v| !v.is_empty());
+        self.cache_write().shelved_child_snapshots = Some(parsed.clone());
+        parsed
+    }
+
+    fn write_shelved_child_snapshots_conn(
+        &self,
+        conn: &Connection,
+        map: &HashMap<String, HashMap<String, String>>,
+    ) -> Result<(), StoreError> {
+        if map.is_empty() {
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![SHELVED_CHILD_SNAPSHOTS_META_KEY],
+            )?;
+        } else {
+            let serialized = serde_json::to_string(map)?;
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SHELVED_CHILD_SNAPSHOTS_META_KEY, serialized],
+            )?;
+        }
+        self.cache_write().shelved_child_snapshots = Some(map.clone());
+        Ok(())
+    }
+
+    pub fn save_shelved_child_snapshots(&self, map: &HashMap<String, HashMap<String, String>>) {
+        let cur = self.load_shelved_child_snapshots();
+        if &cur == map {
+            return;
+        }
+        let conn = self.conn_lock();
+        let _ = self.write_shelved_child_snapshots_conn(&conn, map);
+    }
+
+    pub fn sync_tab_shelved_children(
+        &self,
+        tab_id: &str,
+        baseline: Option<&HashMap<String, String>>,
+    ) {
+        let conn = self.conn_lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![SHELVED_CHILD_SNAPSHOTS_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let mut map: HashMap<String, HashMap<String, String>> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        map.retain(|_, v| !v.is_empty());
+        let next_entry = baseline.filter(|b| !b.is_empty()).cloned();
+        if map.get(tab_id) == next_entry.as_ref() {
+            self.cache_write().shelved_child_snapshots = Some(map);
+            return;
+        }
+        match next_entry {
+            Some(entry) => {
+                map.insert(tab_id.to_string(), entry);
+            }
+            None => {
+                map.remove(tab_id);
+            }
+        }
+        let _ = self.write_shelved_child_snapshots_conn(&conn, &map);
     }
 
     pub fn has_deferred_orphan_cleanups(&self) -> bool {

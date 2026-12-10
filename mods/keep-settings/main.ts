@@ -165,6 +165,7 @@ const AUTOMATION_OVERRIDE_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -360,6 +361,8 @@ export default class KeepSettings extends View {
   agentsInfo!: Array<{ installed?: boolean } & Record<string, any>>;
   agentsLoaded!: boolean;
   _agentProbeGen!: number;
+  _agentProbeInFlight!: boolean;
+  _agentProbeScope!: string | null;
   cliAgentSet!: Set<string>;
   agentMachine!: string | null;
   machineNotice!: string | null;
@@ -401,6 +404,8 @@ export default class KeepSettings extends View {
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
     this._rc = null;
+    this._agentProbeInFlight = false;
+    this._agentProbeScope = null;
     this._pendingLocEdits = new Map();
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
@@ -510,14 +515,24 @@ export default class KeepSettings extends View {
     });
     this.handle.focus();
     if (!checking()) {
+      const initInspectScope = this.agentInspectScope || LOCAL_SCOPE_ID;
+      this._agentProbeInFlight = true;
+      this._agentProbeScope = initInspectScope;
       this._scope.spawn(async (c2, isClosed) => {
-        await detectSystemLocale();
-        await readHerdrAppearance();
-        if (isClosed() || !isKeepLayoutActive()) return;
-        await refreshMachinesList();
-        if (isClosed() || !isKeepLayoutActive()) return;
-        await this.refreshAgentsCheck();
-        if (!isClosed()) c2.notify();
+        try {
+          await detectSystemLocale();
+          await readHerdrAppearance();
+          if (isClosed() || !isKeepLayoutActive()) return;
+          await refreshMachinesList();
+          if (isClosed() || !isKeepLayoutActive()) return;
+          await this.refreshAgentsCheck();
+          if (!isClosed()) c2.notify();
+        } finally {
+          if (this._agentProbeScope === initInspectScope) {
+            this._agentProbeInFlight = false;
+            this._agentProbeScope = null;
+          }
+        }
       });
     }
   }
@@ -609,6 +624,7 @@ export default class KeepSettings extends View {
       this.agentInspectScope = this._targetScope;
       this.agentsLoaded = false;
       this._agentProbeGen = (this._agentProbeGen || 0) + 1;
+      this._agentProbeScope = null;
     }
     this.syncLocationInputsForScope();
     cx?.notify?.();
@@ -643,33 +659,45 @@ export default class KeepSettings extends View {
       this.agentsInfo = [];
       this.cliAgentSet = new Set<string>();
       this.agentMachine = reqMachine;
-      this.agentsLoaded = true;
+      // Keep agentsLoaded=false so returning to System tab after the host reconnects triggers a fresh probe.
+      this.agentsLoaded = false;
+      this._agentProbeInFlight = false;
+      this._agentProbeScope = null;
       return;
     }
     this.agentsLoaded = false;
-    const [ka, probeRes] = await Promise.all([
-      knownAgents({ on: reqMachine }).catch(() => []),
-      probeMachineAgents(reqMachine).catch(() => null),
-    ]);
-    if (
-      this._closed ||
-      !isKeepLayoutActive() ||
-      probeGen !== this._agentProbeGen ||
-      inspectScope !== (this.agentInspectScope || LOCAL_SCOPE_ID)
-    ) {
-      return;
+    this._agentProbeInFlight = true;
+    this._agentProbeScope = inspectScope;
+    try {
+      const [ka, probeRes] = await Promise.all([
+        knownAgents({ on: reqMachine }).catch(() => []),
+        probeMachineAgents(reqMachine).catch(() => null),
+      ]);
+      if (
+        this._closed ||
+        !isKeepLayoutActive() ||
+        probeGen !== this._agentProbeGen ||
+        inspectScope !== (this.agentInspectScope || LOCAL_SCOPE_ID)
+      ) {
+        return;
+      }
+      this.agentsInfo = Array.isArray(ka) ? ka : [];
+      const nextCli = new Set<string>();
+      for (const k of probeRes?.agents || []) {
+        const clean = String(k || "")
+          .trim()
+          .toLowerCase();
+        if (clean) nextCli.add(clean);
+      }
+      this.cliAgentSet = nextCli;
+      this.agentMachine = reqMachine;
+      this.agentsLoaded = true;
+    } finally {
+      if (this._agentProbeGen === probeGen && this._agentProbeScope === inspectScope) {
+        this._agentProbeInFlight = false;
+        this._agentProbeScope = null;
+      }
     }
-    this.agentsInfo = Array.isArray(ka) ? ka : [];
-    const nextCli = new Set<string>();
-    for (const k of probeRes?.agents || []) {
-      const clean = String(k || "")
-        .trim()
-        .toLowerCase();
-      if (clean) nextCli.add(clean);
-    }
-    this.cliAgentSet = nextCli;
-    this.agentMachine = reqMachine;
-    this.agentsLoaded = true;
   }
 
   close(): void {
@@ -2556,11 +2584,14 @@ export default class KeepSettings extends View {
       );
     }
 
+    const snzPresetsVisible = showKey("snoozePresets");
+    const snzWakeVisible = showKey("snoozeWakePolicy");
     const snzShowScopeUi = this.hasScopeSwitchUi();
     const snzTargetScope = inMachineScope ? this._targetScope : null;
     const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
     const snzOverrides = snzShowScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached("snoozePresets") : [];
     const presets = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
+    const wakePolicy = ms.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
     const removePreset = (idx: number) => {
       const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
       if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
@@ -2577,7 +2608,9 @@ export default class KeepSettings extends View {
     const snzRight = h_flex()
       .gap(6)
       .items_center()
-      .child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
+      .when(snzPresetsVisible, (el) =>
+        el.child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
+      )
       .when(snzHasOverride, (el) =>
         el.child(zedPill(c, { label: t("settings.scopeBadgeOverride"), tone: "accent", size: "xs" }))
       )
@@ -2596,16 +2629,37 @@ export default class KeepSettings extends View {
         );
       });
 
-    const snoozeCard = this.bentoCard(c, {
-      id: "set-card-snooze",
-      icon: "alarm-clock",
-      tone: "indigo",
-      title: t("settings.cardSnoozeTitle"),
-      subtitle: t("settings.cardSnoozeSub"),
-      rightEl: snzRight,
-      bodyEl: v_flex()
-        .w_full()
-        .gap(0)
+    const snoozeBody = v_flex().w_full().gap(0);
+    if (snzWakeVisible) {
+      snoozeBody.child(
+        this.row(
+          c,
+          "set-snooze-wake-policy",
+          t("settings.snoozeWakeTitle"),
+          t("settings.snoozeWakeDesc"),
+          zedSeg(
+            c,
+            "set-snooze-wake-policy",
+            [
+              { value: "never", label: t("settings.snoozeWakeNever") },
+              { value: "on_escalation", label: t("settings.snoozeWakeOnEscalation") },
+            ],
+            wakePolicy,
+            (v) => updateScopeSettings(this._targetScope, { snoozeWakePolicy: v })
+          ),
+          {
+            scopeKey: "snoozeWakePolicy",
+            modified: isScopedMod("snoozeWakePolicy"),
+            highlightNeeds: hl,
+            resetAction: isScopedMod("snoozeWakePolicy")
+              ? () => resetScopeSettings(this._targetScope, "snoozeWakePolicy")
+              : null,
+          }
+        )
+      );
+    }
+    if (snzPresetsVisible) {
+      snoozeBody
         .children(
           presets.map((p: SnoozePreset, idx: number) => {
             const item = formatSnoozePresetItem(p);
@@ -2689,7 +2743,17 @@ export default class KeepSettings extends View {
               ),
             { duration: 180, opacityDuration: 150 }
           )
-        ),
+        );
+    }
+
+    const snoozeCard = this.bentoCard(c, {
+      id: "set-card-snooze",
+      icon: "alarm-clock",
+      tone: "indigo",
+      title: t("settings.cardSnoozeTitle"),
+      subtitle: t("settings.cardSnoozeSub"),
+      rightEl: snzRight,
+      bodyEl: snoozeBody,
     });
 
     const out = v_flex().w_full().gap(12);
@@ -2724,8 +2788,7 @@ export default class KeepSettings extends View {
     else if (autoCard) out.child(autoCard);
     else if (memCard) out.child(memCard);
 
-    const showSnoozeCard =
-      !this._targetScope || !this.scopeOnlyOverrides || hasScopeOverride(this._targetScope, "snoozePresets");
+    const showSnoozeCard = snzPresetsVisible || snzWakeVisible;
     if (showSnoozeCard) out.child(snoozeCard);
     return out;
   }
@@ -2750,7 +2813,7 @@ export default class KeepSettings extends View {
       lastRun = cleanSlice?.lastRun ?? null;
       running = Boolean(cleanSlice?.running);
     } else {
-      const entriesList: Array<{ finishedAt: number; entry: Record<string, any> }> = [];
+      const hostEntryGroups: Array<{ finishedAt: number; entries: Array<Record<string, any>> }> = [];
       let maxFinishedAt = 0;
       let totalRemoved = 0;
       let totalKept = 0;
@@ -2770,19 +2833,32 @@ export default class KeepSettings extends View {
         totalRemoved += Number(lr.counts?.removed || 0);
         totalKept += Number(lr.counts?.kept || 0);
         totalFailed += Number(lr.counts?.failed || 0);
-        for (const en of Array.isArray(lr.entries) ? lr.entries : []) {
-          const rawTitle = String(en.title || en.tabId || "");
+        if (Array.isArray(lr.entries) && lr.entries.length > 0) {
           const hostPrefix = m.machineName ? `@${m.machineName} · ` : "";
-          const title = hostPrefix && !rawTitle.startsWith(hostPrefix) ? `${hostPrefix}${rawTitle}` : rawTitle;
-          entriesList.push({ finishedAt: finAt, entry: { ...en, title } });
+          hostEntryGroups.push({
+            finishedAt: finAt,
+            entries: lr.entries.map((en: Record<string, any>) => {
+              const rawTitle = String(en.title || en.tabId || "");
+              const title = hostPrefix && !rawTitle.startsWith(hostPrefix) ? `${hostPrefix}${rawTitle}` : rawTitle;
+              return { ...en, title };
+            }),
+          });
         }
       }
       if (hasAnyRun) {
-        entriesList.sort((a, b) => b.finishedAt - a.finishedAt);
+        hostEntryGroups.sort((a, b) => b.finishedAt - a.finishedAt);
+        // Round-robin across hosts so an 8-entry UI slice cannot hide another host's recent run.
+        const mergedEntries: Array<Record<string, any>> = [];
+        const maxLen = hostEntryGroups.reduce((mx, g) => Math.max(mx, g.entries.length), 0);
+        for (let round = 0; round < maxLen; round++) {
+          for (const g of hostEntryGroups) {
+            if (round < g.entries.length) mergedEntries.push(g.entries[round]);
+          }
+        }
         lastRun = {
           finishedAt: maxFinishedAt,
           counts: { removed: totalRemoved, kept: totalKept, failed: totalFailed },
-          entries: entriesList.map((x) => x.entry),
+          entries: mergedEntries,
         };
       }
     }
@@ -4356,6 +4432,20 @@ export default class KeepSettings extends View {
       activeInspect === LOCAL_SCOPE_ID
         ? { known: true, online: dStatus.status === "connected" || checking() }
         : getMachineHealth(activeInspect);
+    const offline = activeInspect !== LOCAL_SCOPE_ID && !inspectHealth.online;
+    if (
+      !checking() &&
+      !offline &&
+      !this.agentsLoaded &&
+      !(this._agentProbeInFlight && this._agentProbeScope === activeInspect)
+    ) {
+      this._agentProbeInFlight = true;
+      this._agentProbeScope = activeInspect;
+      this._scope?.spawn(async (c3, isClosed) => {
+        await this.refreshAgentsCheck(activeInspect);
+        if (!isClosed()) c3.notify();
+      });
+    }
     const agentRows = [
       { key: "agy", name: "Antigravity" },
       { key: "claude", name: "Claude Code" },
@@ -4369,6 +4459,7 @@ export default class KeepSettings extends View {
       this.agentInspectScope = nextScope;
       this.agentsLoaded = false;
       this._agentProbeGen = (this._agentProbeGen || 0) + 1;
+      this._agentProbeScope = null;
       this._scope?.spawn(async (c3, isClosed) => {
         await this.refreshAgentsCheck(nextScope);
         if (!isClosed()) c3.notify();
@@ -4421,7 +4512,6 @@ export default class KeepSettings extends View {
             });
             const ok = Boolean((found && found.installed) || this.cliAgentSet?.has(ag.key));
             const def = AGENT_DEFS[ag.key];
-            const offline = activeInspect !== LOCAL_SCOPE_ID && !inspectHealth.online;
             const statusLabel = offline
               ? t("settings.machineStateOffline")
               : !this.agentsLoaded

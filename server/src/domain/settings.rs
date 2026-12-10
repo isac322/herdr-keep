@@ -6,12 +6,13 @@ use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-/// Authoritative list of the 19 settings keys synchronized through SQLite (`machine_settings`).
+/// Authoritative list of the 20 settings keys synchronized through SQLite (`machine_settings`).
 pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
+    "snoozeWakePolicy",
     "worktreeCleanup",
     "projectCleanupOverrides",
     "gitAutoFetchMinutes",
@@ -36,6 +37,7 @@ pub const FLEET_SYNCED_KEYS: &[&str] = &[
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
+    "snoozeWakePolicy",
     "worktreeCleanup",
     "gitAutoFetchMinutes",
     "settledThreadCleanupAction",
@@ -150,6 +152,8 @@ pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] =
 pub const VALID_SETTLED_CLEANUP_ACTIONS: &[&str] =
     &["delete_thread", "archive_thread", "worktree_only"];
 
+pub const VALID_SNOOZE_WAKE_POLICIES: &[&str] = &["never", "on_escalation"];
+
 pub const VALID_WORKTREE_KEEP_WHEN: &[&str] = &[
     "any-local-files",
     "uncommitted-changes",
@@ -213,6 +217,13 @@ pub fn normalize_settled_cleanup_action(raw: Option<&str>) -> &'static str {
     }
 }
 
+pub fn normalize_snooze_wake_policy(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("on_escalation") => "on_escalation",
+        _ => "never",
+    }
+}
+
 /// Validates and canonicalizes an incoming `settings.update` RPC patch.
 /// Rejects unknown top-level keys, unknown subkeys, invalid enums, or out-of-range numbers
 /// with `DomainError::InvalidInput` (`-32602 invalid_params`).
@@ -240,6 +251,7 @@ pub fn validate_settings_patch(
             "workingHysteresisMs" => expect_i64_range(key, val, 0, 120_000)?,
             "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => expect_string(key, val)?,
             "settledThreadCleanupAction" => expect_enum(key, val, VALID_SETTLED_CLEANUP_ACTIONS)?,
+            "snoozeWakePolicy" => expect_enum(key, val, VALID_SNOOZE_WAKE_POLICIES)?,
             "projectOrder" => expect_string_array(key, val)?,
             "snoozePresets" => validate_snooze_presets(val)?,
             "worktreeCleanup" => Value::Object(validate_worktree_cleanup_rule(val, false)?),
@@ -280,6 +292,9 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         }
         "settledThreadCleanupAction" => Some(Value::String(
             normalize_settled_cleanup_action(val.as_str()).to_string(),
+        )),
+        "snoozeWakePolicy" => Some(Value::String(
+            normalize_snooze_wake_policy(val.as_str()).to_string(),
         )),
         "projectOrder" => {
             let arr = val
@@ -1102,5 +1117,36 @@ mod tests {
         assert_eq!(eff["unloadGraceSeconds"], json!(90));
         assert_eq!(eff["worktreeBaseDir"], json!("~/wt"));
         assert_eq!(eff["unloadSettledWhenIdle"], json!(true));
+    }
+
+    #[test]
+    fn validates_and_normalizes_snooze_wake_policy() {
+        assert!(FLEET_SYNCED_KEYS.contains(&"snoozeWakePolicy"));
+        assert!(SYNCED_SETTINGS_KEYS.contains(&"snoozeWakePolicy"));
+
+        for val in ["never", "on_escalation"] {
+            let mut patch = Map::new();
+            patch.insert("snoozeWakePolicy".into(), json!(val));
+            let clean = validate_fleet_settings_patch(&patch).unwrap();
+            assert_eq!(clean["snoozeWakePolicy"], json!(val));
+        }
+
+        for invalid in [json!("always"), json!(true), Value::Null] {
+            let mut patch = Map::new();
+            patch.insert("snoozeWakePolicy".into(), invalid);
+            assert!(matches!(
+                validate_settings_patch(&patch),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+
+        assert_eq!(
+            normalize_stored_setting_entry("snoozeWakePolicy", json!("on_escalation")),
+            Some(json!("on_escalation"))
+        );
+        assert_eq!(
+            normalize_stored_setting_entry("snoozeWakePolicy", json!("bogus")),
+            Some(json!("never"))
+        );
     }
 }

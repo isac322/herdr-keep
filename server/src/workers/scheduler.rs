@@ -10,7 +10,9 @@ use crate::domain::terminal_tree::{
     descendant_tabs_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
     LiveTerminalForest,
 };
-use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
+use crate::domain::thread::{
+    apply_event, ShelfState, SnoozeWakePolicy, ThreadEvent, ThreadState, TransitionCtx,
+};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
@@ -40,6 +42,7 @@ pub struct DeadlineEvalCtx {
     pub snap: Arc<CoreSnapshot>,
     pub settings: Map<String, Value>,
     pub threads: BTreeMap<String, ThreadRecord>,
+    pub evaluated_at_ms: i64,
 }
 
 fn auto_settle_on_merge_setting(settings: &Map<String, Value>) -> bool {
@@ -736,6 +739,7 @@ pub async fn run_storage_cleanup(
                     let ctx = TransitionCtx {
                         now_ms: now,
                         working_hysteresis_ms: 2000,
+                        snooze_wake_policy: SnoozeWakePolicy::default(),
                     };
                     let mut archived_now = false;
                     let _ = store.transition_thread(
@@ -821,6 +825,7 @@ pub async fn evaluate_deadlines_with_ctx(
     forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
+    let evaluated_at_ms = shared_ctx.as_ref().map(|c| c.evaluated_at_ms);
     evaluate_deadlines_inner(
         store,
         core_client,
@@ -830,6 +835,7 @@ pub async fn evaluate_deadlines_with_ctx(
         tab_locks,
         forest,
         shared_ctx,
+        evaluated_at_ms,
         None,
     )
     .await
@@ -845,6 +851,7 @@ async fn evaluate_deadlines_inner(
     tab_locks: &TabLockRegistry,
     forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
+    reconcile_evaluated_at_ms: Option<i64>,
     mut last_live_views: Option<&mut BTreeMap<String, EffectiveThreadView>>,
 ) -> Option<i64> {
     let span = tracing::info_span!(
@@ -858,12 +865,18 @@ async fn evaluate_deadlines_inner(
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
-        let (settings, snap, threads) = match shared_ctx {
-            Some(ctx) => (ctx.settings, ctx.snap, ctx.threads),
+        let (settings, snap, threads, shared_evaluated_at) = match shared_ctx {
+            Some(ctx) => (
+                ctx.settings,
+                ctx.snap,
+                ctx.threads,
+                reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
+            ),
             None => (
                 store.get_settings_map().unwrap_or_default(),
                 core_client.snapshot().await,
                 store.list_threads().unwrap_or_default(),
+                reconcile_evaluated_at_ms,
             ),
         };
         let pending_prs = if pending_prs_needed(&settings) {
@@ -901,6 +914,8 @@ async fn evaluate_deadlines_inner(
             .and_then(|v| v.as_i64())
             .unwrap_or(2000)
             .clamp(0, 60_000);
+        let snooze_wake_policy =
+            SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
         let keep_prs = keep_open_prs_setting(&settings);
 
         let mut next_deadline: Option<i64> = None;
@@ -920,19 +935,26 @@ async fn evaluate_deadlines_inner(
                     continue;
                 };
                 let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
+                let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
                 let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
                 let has_live_children = descendant_tabs.live.contains(&tab.id);
                 let is_busy = has_busy_pane || descendant_tabs.active.contains(&tab.id);
                 let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
-                if m.last_status == "working" {
+                if m.last_status == "working" && m.archived_at.is_none() && has_term_pane {
                     if let Some(left_at) = m.working_left_at {
-                        push_dl(left_at + hysteresis_ms);
+                        let due = left_at + hysteresis_ms;
+                        if due > now {
+                            push_dl(due);
+                        } else if shared_evaluated_at.is_some_and(|r| due > r) && !is_busy {
+                            push_dl(now + 50);
+                        }
                     }
                 }
                 let pending = pending_prs.get(&tab.id);
                 let tctx = TransitionCtx {
                     now_ms: now,
                     working_hysteresis_ms: hysteresis_ms,
+                    snooze_wake_policy,
                 };
 
                 let wake_due = m
@@ -969,7 +991,6 @@ async fn evaluate_deadlines_inner(
                         }
                     }
                 }
-                let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
                 let can_unload = !has_busy_pane && !has_live_children && has_term_pane;
                 let unload_eligible_pre = !m.unloaded
                     && can_unload
@@ -1166,17 +1187,15 @@ async fn evaluate_deadlines_inner(
             if let Ok(tables) = store.cached_tables_for_snapshot() {
                 let next_live_views = {
                     let mut f = forest.write().await;
-                    for (tid, rec) in &tables.threads {
-                        if !rec.settled || rec.settled_active_anchor.is_none() {
-                            f.clear_settled_children(tid);
-                        }
-                    }
                     f.rebuild(
                         &fresh_snap,
                         &tables.threads,
                         &tables.projects,
                         &tables.git_cache,
                         fresh_now,
+                    );
+                    crate::workers::reconciler::sync_and_prune_shelved_child_baselines(
+                        &mut f, store, tab_locks,
                     );
                     f.build_all_views(&tables.threads, &tables.settings, fresh_now)
                 };
@@ -1579,6 +1598,7 @@ pub fn spawn_background_loop(
                     &tab_locks,
                     &forest,
                     outcome.shared_ctx,
+                    Some(outcome.evaluated_at_ms),
                     Some(&mut rec_state.last_live_views),
                 )
                 .await;
@@ -3268,6 +3288,7 @@ mod tests {
             &tab_locks,
             &forest,
             None,
+            None,
             Some(&mut last_views),
         )
         .await;
@@ -3299,6 +3320,7 @@ mod tests {
             dir.path(),
             &tab_locks,
             &forest,
+            None,
             None,
             Some(&mut last_views),
         )
@@ -4138,6 +4160,86 @@ mod tests {
         assert_eq!(
             rec_after.checked_at, initial_checked_at,
             "QA-C6-3 control: non-git workspace must not trigger forced git poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_deadlines_skips_past_due_and_archived_working_left_at() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let now = now_ms();
+
+        // Past-due working_left_at on an archived thread and a live non-busy thread whose
+        // reconcile already evaluated at `now`, plus a future working_left_at on tb-future.
+        for (tid, archived_at, left_at) in [
+            ("tb-arch", Some(now - 5_000), Some(now - 60_000)),
+            ("tb-stale", None, Some(now - 60_000)),
+            ("tb-future", None, Some(now + 3_000)),
+        ] {
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: tid.into(),
+                    space_id: "sp1".into(),
+                    title: tid.into(),
+                    last_status: "working".into(),
+                    working_since: Some(now - 70_000),
+                    working_left_at: left_at,
+                    archived_at,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": dir.path().to_string_lossy(),
+                    "tabs": [
+                        { "id": "tb-arch", "name": "A", "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } } },
+                        { "id": "tb-stale", "name": "S", "root": { "id": "p2", "type": "block", "content": { "terminal": "t2" } } },
+                        { "id": "tb-future", "name": "F", "root": { "id": "p3", "type": "block", "content": { "terminal": "t3" } } }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t1", "status": "idle", "state": "live", "cwd": dir.path().to_string_lossy() }),
+                json!({ "address": "t2", "status": "idle", "state": "live", "cwd": dir.path().to_string_lossy() }),
+                json!({ "address": "t3", "status": "idle", "state": "live", "cwd": dir.path().to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let snap = core_client.snapshot().await;
+        let threads = store.list_threads().unwrap();
+        let settings = store.get_settings_map().unwrap();
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+
+        let dl = evaluate_deadlines_with_ctx(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            dir.path(),
+            &tab_locks,
+            &forest,
+            Some(DeadlineEvalCtx {
+                snap,
+                settings,
+                threads,
+                evaluated_at_ms: now,
+            }),
+        )
+        .await;
+
+        let next_dl = dl.expect("future working_left_at still schedules wakeup");
+        assert!(
+            next_dl >= now + 4_500,
+            "stale/archived past-due working_left_at must not pin wake_at in the past: got {next_dl} vs now {now}"
         );
     }
 }

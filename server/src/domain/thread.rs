@@ -199,6 +199,7 @@ impl BlockedKind {
 pub enum SettledActiveAnchor {
     Working,
     Blocked(BlockedKind),
+    Failed,
     ChildWorking,
 }
 
@@ -210,6 +211,7 @@ impl SettledActiveAnchor {
             Self::Blocked(BlockedKind::Question) => "blocked:question",
             Self::Blocked(BlockedKind::Auth) => "blocked:auth",
             Self::Blocked(BlockedKind::Unknown) => "blocked:unknown",
+            Self::Failed => "failed",
             Self::ChildWorking => "child_working",
         }
     }
@@ -225,8 +227,25 @@ impl SettledActiveAnchor {
             }
             "blocked:auth" | "auth" => Some(Self::Blocked(BlockedKind::Auth)),
             "blocked:unknown" => Some(Self::Blocked(BlockedKind::Unknown)),
+            "failed" | "error" => Some(Self::Failed),
             "child_working" => Some(Self::ChildWorking),
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnoozeWakePolicy {
+    #[default]
+    Never,
+    OnEscalation,
+}
+
+impl SnoozeWakePolicy {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("on_escalation") => Self::OnEscalation,
+            _ => Self::Never,
         }
     }
 }
@@ -257,6 +276,15 @@ impl ActivityState {
         match self {
             Self::Working { .. } => Some(SettledActiveAnchor::Working),
             Self::Blocked { kind, .. } => Some(SettledActiveAnchor::Blocked(*kind)),
+            _ => None,
+        }
+    }
+
+    pub fn snooze_anchor(&self) -> Option<SettledActiveAnchor> {
+        match self {
+            Self::Working { .. } => Some(SettledActiveAnchor::Working),
+            Self::Blocked { kind, .. } => Some(SettledActiveAnchor::Blocked(*kind)),
+            Self::Failed { .. } => Some(SettledActiveAnchor::Failed),
             _ => None,
         }
     }
@@ -358,6 +386,7 @@ pub enum ShelfState {
     Snoozed {
         snoozed_at: i64,
         until_ms: i64,
+        while_active: Option<SettledActiveAnchor>,
     },
     Archived {
         archived_at: i64,
@@ -499,6 +528,7 @@ impl ThreadState {
                     .snoozed_at
                     .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
                 until_ms: rec.snoozed_until.unwrap(),
+                while_active: anchor,
             },
             Some("settled") if rec.settled => ShelfState::Settled {
                 settled_at: rec
@@ -536,6 +566,7 @@ impl ThreadState {
                             .snoozed_at
                             .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
                         until_ms,
+                        while_active: anchor,
                     }
                 } else if rec.settled {
                     ShelfState::Settled {
@@ -669,12 +700,13 @@ impl ThreadState {
             ShelfState::Snoozed {
                 snoozed_at,
                 until_ms,
+                while_active,
             } => (
                 false,
                 None,
                 None,
                 false,
-                None,
+                while_active.map(|a| a.as_wire().to_string()),
                 Some(*until_ms),
                 Some(*snoozed_at),
                 false,
@@ -769,6 +801,7 @@ pub enum ThreadEffect {
 pub struct TransitionCtx {
     pub now_ms: i64,
     pub working_hysteresis_ms: i64,
+    pub snooze_wake_policy: SnoozeWakePolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -828,6 +861,9 @@ pub enum ThreadEvent {
     Snooze {
         until_ms: i64,
         auto_unload_if_idle: bool,
+        live_activity: Option<ActivityState>,
+        live_turn: Option<i64>,
+        children_active: bool,
     },
     Wake,
     DismissWoke,
@@ -1076,10 +1112,29 @@ pub fn apply_event(
         ThreadEvent::Snooze {
             until_ms,
             auto_unload_if_idle,
+            live_activity,
+            live_turn,
+            children_active,
         } => {
+            if let Some(act) = live_activity {
+                if !matches!(act, ActivityState::Idle) {
+                    next.activity = act;
+                    next.working_left_at = None;
+                }
+            }
+            if let Some(turn) = live_turn {
+                if turn > next.last_turn {
+                    next.last_turn = turn;
+                }
+            }
+            let anchor = next
+                .activity
+                .snooze_anchor()
+                .or_else(|| children_active.then_some(SettledActiveAnchor::ChildWorking));
             next.shelf = ShelfState::Snoozed {
                 snoozed_at: now,
                 until_ms,
+                while_active: anchor,
             };
             if auto_unload_if_idle {
                 effects.push(ThreadEffect::AutoUnload { force: false });
@@ -1166,6 +1221,7 @@ pub fn apply_event(
                     archived_at: now,
                     settled_at: preserved_settled,
                 };
+                next.working_left_at = None;
                 next.unread = false;
                 next.seen_turn = next.seen_turn.max(next.last_turn);
                 if !state.dormant.is_unloaded() {
@@ -1275,6 +1331,7 @@ pub fn apply_event(
                     archived_at: now,
                     settled_at,
                 };
+                next.working_left_at = None;
                 next.unread = false;
                 next.seen_turn = next.seen_turn.max(next.last_turn);
             }
@@ -1416,15 +1473,49 @@ pub fn apply_event(
                                 };
                             }
                         }
-                        ShelfState::Snoozed { .. }
-                            if sig_anchor.is_some()
-                                || matches!(live_act, ActivityState::Failed { .. })
-                                || tick.has_attention_children
-                                || tick.child_failed =>
-                        {
-                            next.shelf = ShelfState::Active {
-                                woke_from_snooze: true,
-                            };
+                        ShelfState::Snoozed {
+                            snoozed_at,
+                            until_ms,
+                            while_active,
+                        } => {
+                            let live_snooze_anchor = live_act.snooze_anchor();
+                            let parent_new_escalation = matches!(
+                                live_act,
+                                ActivityState::Blocked { .. } | ActivityState::Failed { .. }
+                            ) && while_active != live_snooze_anchor;
+                            let child_new_escalation =
+                                tick.has_attention_children || tick.child_failed;
+                            if ctx.snooze_wake_policy == SnoozeWakePolicy::OnEscalation
+                                && (parent_new_escalation || child_new_escalation)
+                            {
+                                next.shelf = ShelfState::Active {
+                                    woke_from_snooze: true,
+                                };
+                            } else {
+                                let next_anchor =
+                                    if matches!(live_act, ActivityState::Working { .. }) {
+                                        Some(SettledActiveAnchor::Working)
+                                    } else if live_snooze_anchor.is_some()
+                                        && while_active == live_snooze_anchor
+                                    {
+                                        live_snooze_anchor
+                                    } else if tick.has_active_children && while_active.is_some() {
+                                        Some(SettledActiveAnchor::ChildWorking)
+                                    } else if matches!(next.activity, ActivityState::Working { .. })
+                                        && while_active == Some(SettledActiveAnchor::Working)
+                                    {
+                                        Some(SettledActiveAnchor::Working)
+                                    } else {
+                                        None
+                                    };
+                                if next_anchor != while_active {
+                                    next.shelf = ShelfState::Snoozed {
+                                        snoozed_at,
+                                        until_ms,
+                                        while_active: next_anchor,
+                                    };
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1472,16 +1563,10 @@ pub fn apply_event(
                                     next.activity = target_non_working;
                                     next.working_left_at = None;
                                     next.last_activity_at = now;
-                                    if let ShelfState::Settled {
-                                        settled_at, reason, ..
-                                    } = next.shelf.clone()
-                                    {
-                                        next.shelf = ShelfState::Settled {
-                                            settled_at,
-                                            reason,
-                                            while_active: None,
-                                        };
-                                    }
+                                    clear_shelved_anchor_after_working(
+                                        &mut next.shelf,
+                                        tick.has_active_children,
+                                    );
                                     effects.push(ThreadEffect::FinishedWorking);
                                     if !tick.tab_active
                                         && !matches!(
@@ -1497,16 +1582,10 @@ pub fn apply_event(
                                 next.activity = target_non_working;
                                 next.working_left_at = None;
                                 next.last_activity_at = now;
-                                if let ShelfState::Settled {
-                                    settled_at, reason, ..
-                                } = next.shelf.clone()
-                                {
-                                    next.shelf = ShelfState::Settled {
-                                        settled_at,
-                                        reason,
-                                        while_active: None,
-                                    };
-                                }
+                                clear_shelved_anchor_after_working(
+                                    &mut next.shelf,
+                                    tick.has_active_children,
+                                );
                             }
                         }
                     }
@@ -1671,6 +1750,25 @@ fn apply_compound_resume_into(
     }
 }
 
+fn clear_shelved_anchor_after_working(shelf: &mut ShelfState, has_active_children: bool) {
+    let fallback = has_active_children.then_some(SettledActiveAnchor::ChildWorking);
+    match shelf {
+        ShelfState::Settled { while_active, .. } => {
+            *while_active = if while_active.is_some() {
+                fallback
+            } else {
+                None
+            };
+        }
+        ShelfState::Snoozed { while_active, .. }
+            if *while_active == Some(SettledActiveAnchor::Working) =>
+        {
+            *while_active = fallback;
+        }
+        _ => {}
+    }
+}
+
 pub fn pick_lead_pane_index<T>(
     panes: &[T],
     get_agent: impl Fn(&T) -> Option<&str>,
@@ -1700,6 +1798,15 @@ mod tests {
         TransitionCtx {
             now_ms,
             working_hysteresis_ms: 2000,
+            snooze_wake_policy: SnoozeWakePolicy::Never,
+        }
+    }
+
+    fn ctx_on_escalation(now_ms: i64) -> TransitionCtx {
+        TransitionCtx {
+            now_ms,
+            working_hysteresis_ms: 2000,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
         }
     }
 
@@ -2562,5 +2669,324 @@ mod tests {
         .unwrap()
         .next;
         assert!(matches!(later_new_child.shelf, ShelfState::Active { .. }));
+    }
+
+    #[test]
+    fn snooze_never_policy_holds_across_blocked_working_failed_and_child_signals() {
+        let mut st = ThreadState::new_default("tb-snz-never", 100);
+        st.activity = ActivityState::Blocked {
+            kind: BlockedKind::Question,
+            progress: None,
+            msg: Some("Which branch?".into()),
+        };
+
+        // Snoozing while awaiting_input captures anchor and stays Snoozed under Never policy.
+        st = apply_event(
+            &st,
+            ThreadEvent::Snooze {
+                until_ms: 10_000,
+                auto_unload_if_idle: false,
+                live_activity: Some(st.activity.clone()),
+                live_turn: Some(2),
+                children_active: false,
+            },
+            &ctx(200),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            st.shelf,
+            ShelfState::Snoozed {
+                while_active: Some(SettledActiveAnchor::Blocked(BlockedKind::Question)),
+                ..
+            }
+        ));
+
+        // Same question, working, failed, and child escalations must NEVER wake under Never policy.
+        for act in [
+            ActivityState::Blocked {
+                kind: BlockedKind::Question,
+                progress: None,
+                msg: Some("Which branch?".into()),
+            },
+            ActivityState::Working {
+                since_ms: 300,
+                progress: None,
+                msg: None,
+            },
+            ActivityState::Blocked {
+                kind: BlockedKind::Permission,
+                progress: None,
+                msg: None,
+            },
+            ActivityState::Failed {
+                exit_code: Some(1),
+                msg: Some("boom".into()),
+            },
+        ] {
+            let out = apply_event(
+                &st,
+                ThreadEvent::RuntimeTick(RuntimeTickInput {
+                    live_activity: Some(act),
+                    has_active_children: true,
+                    has_attention_children: true,
+                    child_failed: true,
+                    max_turn: 3,
+                    ..Default::default()
+                }),
+                &ctx(500),
+            )
+            .unwrap();
+            assert!(
+                matches!(out.next.shelf, ShelfState::Snoozed { .. }),
+                "Never policy must keep thread snoozed across activity & child transitions"
+            );
+            st = out.next;
+        }
+
+        // Only SnoozeExpired wakes it once until_ms is reached.
+        let expired = apply_event(&st, ThreadEvent::SnoozeExpired, &ctx(10_000)).unwrap();
+        assert!(matches!(
+            expired.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: true
+            }
+        ));
+    }
+
+    #[test]
+    fn snooze_on_escalation_holds_preexisting_state_and_wakes_on_new_escalation() {
+        let mut st = ThreadState::new_default("tb-snz-esc", 100);
+        let q = ActivityState::Blocked {
+            kind: BlockedKind::Question,
+            progress: None,
+            msg: Some("Need input".into()),
+        };
+        st.activity = q.clone();
+
+        st = apply_event(
+            &st,
+            ThreadEvent::Snooze {
+                until_ms: 20_000,
+                auto_unload_if_idle: false,
+                live_activity: Some(q.clone()),
+                live_turn: Some(1),
+                children_active: false,
+            },
+            &ctx_on_escalation(200),
+        )
+        .unwrap()
+        .next;
+
+        // Continuing pre-existing Blocked(Question) keeps Snoozed (no 18ms bounce).
+        let still_same = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(q),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(300),
+        )
+        .unwrap();
+        assert!(matches!(still_same.next.shelf, ShelfState::Snoozed { .. }));
+
+        // Moving to Working clears the old Blocked anchor without waking early.
+        let resumed_work = apply_event(
+            &still_same.next,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 400,
+                    progress: None,
+                    msg: None,
+                }),
+                max_turn: 2,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(400),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            resumed_work.shelf,
+            ShelfState::Snoozed {
+                while_active: Some(SettledActiveAnchor::Working),
+                ..
+            }
+        ));
+
+        // A genuinely NEW escalation (Working -> Blocked(Permission)) wakes early.
+        let new_esc = apply_event(
+            &resumed_work,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Blocked {
+                    kind: BlockedKind::Permission,
+                    progress: None,
+                    msg: None,
+                }),
+                max_turn: 2,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(500),
+        )
+        .unwrap();
+        assert!(matches!(
+            new_esc.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: true
+            }
+        ));
+
+        // Snoozing an already Failed thread preserves Failed anchor and stays Snoozed until cleared.
+        let mut failed = ThreadState::new_default("tb-snz-fail", 100);
+        let fail_act = ActivityState::Failed {
+            exit_code: Some(1),
+            msg: Some("err".into()),
+        };
+        failed = apply_event(
+            &failed,
+            ThreadEvent::Snooze {
+                until_ms: 20_000,
+                auto_unload_if_idle: false,
+                live_activity: Some(fail_act.clone()),
+                live_turn: None,
+                children_active: false,
+            },
+            &ctx_on_escalation(200),
+        )
+        .unwrap()
+        .next;
+        let same_fail = apply_event(
+            &failed,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(fail_act),
+                ..Default::default()
+            }),
+            &ctx_on_escalation(300),
+        )
+        .unwrap();
+        assert!(matches!(same_fail.next.shelf, ShelfState::Snoozed { .. }));
+
+        // Pre-existing Failed anchor survives record serialization round-trip.
+        let round_trip = ThreadState::from_record(&same_fail.next.to_record());
+        assert!(matches!(
+            round_trip.shelf,
+            ShelfState::Snoozed {
+                while_active: Some(SettledActiveAnchor::Failed),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn archive_and_cleanup_archive_clear_working_left_at() {
+        let mut st = ThreadState::new_default("tb-arch-left", 100);
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: None,
+            msg: None,
+        };
+        st.working_left_at = Some(150);
+
+        let arch = apply_event(
+            &st,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: Some(ActivityState::Done),
+                has_live_children: false,
+            },
+            &ctx(200),
+        )
+        .unwrap();
+        assert_eq!(arch.next.working_left_at, None);
+
+        let mut settled = ThreadState::new_default("tb-ca-left", 100);
+        settled.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: None,
+            msg: None,
+        };
+        settled.working_left_at = Some(150);
+        settled.shelf = ShelfState::Settled {
+            settled_at: 160,
+            reason: "manual".into(),
+            while_active: None,
+        };
+        let ca = apply_event(&settled, ThreadEvent::CleanupArchive, &ctx(500)).unwrap();
+        assert_eq!(ca.next.working_left_at, None);
+    }
+
+    #[test]
+    fn snoozed_hysteresis_expiry_clears_or_demotes_working_anchor() {
+        let mut st = ThreadState::new_default("tb-snz-hyst", 100);
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: None,
+            msg: None,
+        };
+        st = apply_event(
+            &st,
+            ThreadEvent::Snooze {
+                until_ms: 20_000,
+                auto_unload_if_idle: false,
+                live_activity: Some(st.activity.clone()),
+                live_turn: Some(1),
+                children_active: false,
+            },
+            &ctx_on_escalation(200),
+        )
+        .unwrap()
+        .next;
+        st = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(300),
+        )
+        .unwrap()
+        .next;
+        // Hysteresis expiry with no active children clears while_active -> None.
+        let cleared = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(2_400),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            cleared.shelf,
+            ShelfState::Snoozed {
+                while_active: None,
+                ..
+            }
+        ));
+
+        // Hysteresis expiry while children remain active demotes Working -> ChildWorking.
+        let with_child = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                has_active_children: true,
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(2_400),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            with_child.shelf,
+            ShelfState::Snoozed {
+                while_active: Some(SettledActiveAnchor::ChildWorking),
+                ..
+            }
+        ));
     }
 }

@@ -31,6 +31,7 @@ import type {
   PopupPressState,
   ProjectMeta,
   SnoozePreset,
+  SnoozeWakePolicy,
   ThemePalette,
   ThreadMeta,
   WorktreeCleanupRule,
@@ -1731,6 +1732,7 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
@@ -1754,6 +1756,7 @@ export const FLEET_SYNCED_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "worktreeCleanup",
   "gitAutoFetchMinutes",
   "settledThreadCleanupAction",
@@ -1775,6 +1778,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
+  "snoozeWakePolicy",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -1822,6 +1826,7 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
+  "snoozeWakePolicy",
 ];
 
 export const MACHINE_OVERRIDE_KEYS = [...MACHINE_SCOPED_KEYS, "snoozePresets", "prPollSeconds", "workingHysteresisMs"];
@@ -1854,6 +1859,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   sidebarAutoSettleAfterDays: 7,
   sidebarAutoSettleKeepPullRequests: false,
   snoozePresets: DEFAULT_SNOOZE_PRESETS,
+  snoozeWakePolicy: "never" as SnoozeWakePolicy,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   projectCleanupOverrides: {},
   gitAutoFetchMinutes: 15,
@@ -1922,6 +1928,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   if (!Array.isArray(s.snoozePresets) || s.snoozePresets.length === 0) {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
   }
+  s.snoozeWakePolicy = r?.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
   if (!Array.isArray(s.projectOrder)) s.projectOrder = [];
   if (!Array.isArray(s.collapsedProjectKeys)) s.collapsedProjectKeys = [];
   const rawShelves = r?.collapsedShelves && typeof r.collapsedShelves === "object" ? r.collapsedShelves : {};
@@ -2754,7 +2761,7 @@ export function getKeyScopeOverridesMap(
       if (hasOverrideInMap(machineSettingsMap[r.mk], fleetWc, key)) {
         let rs = cachedRemoteSettings.get(r.scope);
         if (!rs) {
-          rs = getMachineSettings(r.scope, fullSettings);
+          rs = getMachineSettings(r.scope);
           cachedRemoteSettings.set(r.scope, rs);
         }
         out.push({
@@ -7746,7 +7753,7 @@ export function resolveWorktreeBaseDir(
   settings: KeepSettings | null = null
 ): string {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   return resolveConfiguredBaseDir(
     ms?.worktreeBaseDir,
     ".keep-worktrees",
@@ -7762,7 +7769,7 @@ export function resolveScratchBaseDir(
   settings: KeepSettings | null = null
 ): string {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   return resolveConfiguredBaseDir(
     ms?.scratchBaseDir,
     ".herdr/scratch",
@@ -7790,7 +7797,7 @@ export async function resolveProjectsBaseDir(
   settings: KeepSettings | null = null
 ): Promise<string> {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   const baseHome = normalizeFolderPath(
     machineHome ?? (await resolveMachineHome(machine)) ?? (machine ? "~" : home() || "/")
   );
@@ -7802,7 +7809,7 @@ export async function resolveProjectsBaseDir(
   }
   const counts = new Map<string, number>();
   const st = getState();
-  for (const p of getAllProjects(st, spaces(), s)) {
+  for (const p of getAllProjects(st, spaces(), settings)) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
     if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
@@ -7977,8 +7984,8 @@ export async function discoverMachineRepos(
   const st = getState();
   const machineHome = await resolveMachineHome(machine);
   const baseHome = normalizeFolderPath(machineHome || (machine ? "~" : home() || "/"));
-  const projects = getAllProjects(st, spaces(), s);
-  const ms = getMachineSettings(machine, s);
+  const projects = getAllProjects(st, spaces());
+  const ms = getMachineSettings(machine);
 
   const specMap = new Map<string, number>();
   const addSpec = (rawPath: string, depth: number) => {
@@ -8666,8 +8673,7 @@ function resolvePersistedProjectTarget(
   if (!projectKey) return null;
   const st = getState();
   const allSpaces = spaces();
-  const s = getSettings();
-  const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
+  const proj = getAllProjects(st, allSpaces).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   if (!proj || proj.isScratch || !proj.folder) return null;
   const pKey =
     proj.persistedKey ||
@@ -8890,10 +8896,9 @@ export async function removeProject(
 ): Promise<boolean> {
   if (!projectKey) return false;
   const st = getState();
-  const s = getSettings();
   const allSpaces = spaces();
-  const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
-  const unifiedBefore = findUnifiedProjectByKey(projectKey, st, allSpaces, s);
+  const proj = getAllProjects(st, allSpaces).find((p) => p.key === projectKey || p.persistedKey === projectKey);
+  const unifiedBefore = findUnifiedProjectByKey(projectKey, st, allSpaces);
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
   if (closeSpaces && !proj) return false;
@@ -10311,16 +10316,11 @@ export function classifyThread(
   const isBlocked = liveStatus === "pending_approval" || liveStatus === "awaiting_input";
   const isWorkingNow = liveStatus === "working";
 
-  // Frame-0 instant transitions: working/blocked immediately unsettle or wake without waiting for background ticks
-  const settledSameRun =
-    Boolean(meta?.settledWhileWorking) &&
-    ((isWorkingNow && meta?.lastStatus === "working") || (isBlocked && meta?.lastStatus === liveStatus)) &&
-    !(tab?.working_since && meta?.settledAt && tab.working_since > meta.settledAt);
-  const autoUnsettleNow = settled && !settledSameRun && (isWorkingNow || isBlocked);
-  const effectiveSettled = settled && !autoUnsettleNow;
-  const autoWakeNow = snoozedActive && (isWorkingNow || isBlocked || liveStatus === "failed");
-  const effectiveSnoozed = snoozedActive && !autoWakeNow;
-  const effectiveWoke = wokeFromSnooze || autoWakeNow;
+  // Server shelf transitions (plus optimistic outbox patches) are authoritative; the client never
+  // overrides Settled or Snoozed using level-triggered live pane status guesses.
+  const effectiveSettled = settled;
+  const effectiveSnoozed = snoozedActive;
+  const effectiveWoke = wokeFromSnooze;
 
   // Asymmetric hysteresis: 0ms entering working, workingHysteresisMs when leaving working -> idle/completed
   const justLeftWorking = meta?.lastStatus === "working" && !isWorkingNow;
