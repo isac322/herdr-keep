@@ -43,12 +43,15 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
 
 ## 4. Evolving the Protocol (v1 -> v2)
 
-`v2` adds server-derived `LiveTerminalForest` projections (`liveViews` on `MachineStateSnapshot`, `live.updated` push events), cascade `thread.settle` (`keep_children` / `kill_children`), and child lifecycle RPCs (`thread.kill_child`, `thread.detach_child`, `thread.reattach_child`) while preserving `v1.rs` compatibility (`live.updated` is filtered from `v1` event streams):
+`v2` adds server-derived `LiveTerminalForest` projections (`liveViews` on `MachineStateSnapshot`, `live.updated` push events), cascade `thread.settle` (`keep_children` / `kill_children`), child lifecycle RPCs (`thread.kill_child`, `thread.detach_child`, `thread.reattach_child`), and `uhlc`-backed Fleet Common settings sync while preserving `v1.rs` compatibility (`live.updated` is filtered from `v1` event streams and `settings.sync_fleet` returns `unknown_method` on v1 peers):
 
-1. `server/src/protocol/v2.rs` implements `WireCodec` for schema `2` while `v1.rs` stays intact.
-2. `protocol/schema_version.json` sets `server.min_schema_version = 1`, `server.max_schema_version = 2`, and `client.schema_version = 2`.
-3. Rebuild `herdr-keepd` and sync `src/keep_schema_version.ts` (`CLIENT_SCHEMA_VERSION = 2`) via `scripts/install.py`.
-4. To retire v1 later, bump `server.min_schema_version = 2` and drop `v1.rs`.
+1. **Fleet Common Settings (`uhlc` LWW + Per-Machine Layering)**:
+   - `settings.update` and `settings.reset_machine` accept an optional `scope` (`"fleet"` or `"machine"`). Fleet-scoped writes/tombstones replicate `FLEET_SYNCED_KEYS` (16 automation, storage, base path, and snooze keys) via `settings.sync_fleet { entries }` using `uhlc` HLC timestamps (`(NTP64, ID)`) and reject peer drift exceeding 1 hour.
+   - `MachineStateSnapshot` includes optional `fleet_settings` and sparse `settings_overrides` maps; effective per-machine settings layer `defaults -> fleet_settings -> machine_settings`.
+2. `server/src/protocol/v2.rs` implements `WireCodec` for schema `2` while `v1.rs` stays intact.
+3. `protocol/schema_version.json` sets `server.min_schema_version = 1`, `server.max_schema_version = 2`, and `client.schema_version = 2`.
+4. Rebuild `herdr-keepd` and sync `src/keep_schema_version.ts` (`CLIENT_SCHEMA_VERSION = 2`) via `scripts/install.py`.
+5. To retire v1 later, bump `server.min_schema_version = 2` and drop `v1.rs`.
 
 ## 5. Layout-Agnostic SDK (`src/keep_client.ts`)
 

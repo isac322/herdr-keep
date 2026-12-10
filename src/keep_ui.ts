@@ -75,7 +75,20 @@ export function getLanguageSetting(): Locale | "system" {
   return lang === "en" || lang === "ko" ? lang : "system";
 }
 
+let _pinnedLocale: Locale | null = null;
+
+export function withActiveLocale<T>(locale: Locale, fn: () => T): T {
+  const prev = _pinnedLocale;
+  _pinnedLocale = locale;
+  try {
+    return fn();
+  } finally {
+    _pinnedLocale = prev;
+  }
+}
+
 export function getActiveLocale(): Locale {
+  if (_pinnedLocale) return _pinnedLocale;
   const pref = getLanguageSetting();
   if (pref === "en" || pref === "ko") return pref;
   return getHerdrHostLanguage() || normalizeLocale(shared("keep.systemLocale")) || "en";

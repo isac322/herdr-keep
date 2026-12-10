@@ -13,6 +13,7 @@ import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import {
   props,
   closeOverlay,
+  home,
   knownAgents,
   pickFolder,
   run,
@@ -25,6 +26,7 @@ import type { Locale } from "../../src/keep_i18n.ts";
 import type {
   KeepCx,
   KeepSettings as KeepSettingsData,
+  KeepState,
   SnoozePreset,
   ThemePalette,
   ViewScope,
@@ -58,6 +60,7 @@ import {
   hasScopeOverride,
   countScopeOverrides,
   getKeyScopeOverrides,
+  getKeyScopeOverridesMap,
   updateSettings as _updateSettings,
   updateScopeSettings as _updateScopeSettings,
   resetSettingKey as _resetSettingKey,
@@ -77,6 +80,7 @@ import {
   probeMachineAgents,
   getDaemonStatus,
   getDaemonPeers,
+  reconnectDaemon,
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
   buildShortcutMap,
@@ -101,6 +105,7 @@ import {
   isInputFocused,
   flexTruncateText,
   getActiveLocale,
+  withActiveLocale,
   getLanguageSetting,
   detectSystemLocale,
   isKeepLayoutActive,
@@ -131,8 +136,8 @@ interface TabDef {
 }
 
 const SETTINGS_TABS: readonly TabDef[] = [
-  { id: "display", labelKey: "settings.tabDisplay", icon: "workspace" },
-  { id: "automation", labelKey: "settings.tabAutomation", icon: "flash" },
+  { id: "display", labelKey: "settings.tabDisplay", icon: "sidebar" },
+  { id: "automation", labelKey: "settings.tabAutomation", icon: "sparkles" },
   { id: "storage", labelKey: "settings.tabStorage", icon: "hard-drive" },
   { id: "system", labelKey: "settings.tabSystem", icon: "server" },
 ];
@@ -320,6 +325,26 @@ interface MachineListEntry {
   online: boolean;
 }
 
+type ResolvedSettingsData = ReturnType<typeof getScopeSettings>;
+
+interface SettingsRenderCache {
+  machines: MachineListEntry[];
+  hasScopeSwitchUi: boolean;
+  settings: ResolvedSettingsData;
+  fleet: ResolvedSettingsData;
+  allProjs: Array<Record<string, any>> | null;
+  state: KeepState | null;
+  scopeSettings: Map<string, ResolvedSettingsData>;
+  scopeTotalCounts: Map<string, number>;
+  keyOverrides: Map<string, Array<{ scope: string; machineName: string | null; label: string; value: any }>>;
+}
+
+function sameSnoozePreset(a: SnoozePreset, b: SnoozePreset): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "after") return Number(a.minutes) === Number(b.minutes);
+  return String(a.day ?? "") === String(b.day ?? "") && String(a.time ?? "") === String(b.time ?? "");
+}
+
 export default class KeepSettings extends View {
   _closed!: boolean;
   _keepLayoutRequired!: boolean;
@@ -331,8 +356,10 @@ export default class KeepSettings extends View {
   scopeOnlyOverrides!: boolean;
   machineMenuOpen!: boolean;
   _bodyWidth!: number;
+  _rc!: SettingsRenderCache | null;
   agentsInfo!: Array<{ installed?: boolean } & Record<string, any>>;
   agentsLoaded!: boolean;
+  _agentProbeGen!: number;
   cliAgentSet!: Set<string>;
   agentMachine!: string | null;
   machineNotice!: string | null;
@@ -373,6 +400,7 @@ export default class KeepSettings extends View {
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    this._rc = null;
     this._pendingLocEdits = new Map();
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
@@ -396,6 +424,7 @@ export default class KeepSettings extends View {
     this._bodyWidth = 900;
     this.agentsInfo = [];
     this.agentsLoaded = false;
+    this._agentProbeGen = 0;
     this.cliAgentSet = new Set<string>();
     this.agentMachine = this._targetScope && this._targetScope !== LOCAL_SCOPE_ID ? this._targetScope : null;
     this.machineNotice = null;
@@ -576,8 +605,10 @@ export default class KeepSettings extends View {
     this.machineMenuOpen = false;
     this.browsingLoc = null;
     if (!this._targetScope) this.scopeOnlyOverrides = false;
-    if (this._targetScope && this._targetScope !== LOCAL_SCOPE_ID) {
+    if (this._targetScope && this.agentInspectScope !== this._targetScope) {
       this.agentInspectScope = this._targetScope;
+      this.agentsLoaded = false;
+      this._agentProbeGen = (this._agentProbeGen || 0) + 1;
     }
     this.syncLocationInputsForScope();
     cx?.notify?.();
@@ -604,7 +635,9 @@ export default class KeepSettings extends View {
 
   async refreshAgentsCheck(targetScopeOverride: string | null = null): Promise<void> {
     if (!isKeepLayoutActive()) return;
-    const inspectScope = targetScopeOverride || (this._targetScope ?? this.agentInspectScope ?? LOCAL_SCOPE_ID);
+    const inspectScope = targetScopeOverride || this.agentInspectScope || LOCAL_SCOPE_ID;
+    this._agentProbeGen = (this._agentProbeGen || 0) + 1;
+    const probeGen = this._agentProbeGen;
     const reqMachine = inspectScope === LOCAL_SCOPE_ID ? null : inspectScope;
     if (reqMachine && !getMachineHealth(reqMachine).online) {
       this.agentsInfo = [];
@@ -618,7 +651,14 @@ export default class KeepSettings extends View {
       knownAgents({ on: reqMachine }).catch(() => []),
       probeMachineAgents(reqMachine).catch(() => null),
     ]);
-    if (this._closed || !isKeepLayoutActive()) return;
+    if (
+      this._closed ||
+      !isKeepLayoutActive() ||
+      probeGen !== this._agentProbeGen ||
+      inspectScope !== (this.agentInspectScope || LOCAL_SCOPE_ID)
+    ) {
+      return;
+    }
     this.agentsInfo = Array.isArray(ka) ? ka : [];
     const nextCli = new Set<string>();
     for (const k of probeRes?.agents || []) {
@@ -696,7 +736,7 @@ export default class KeepSettings extends View {
     return outer;
   }
 
-  getMachinesForScopeUi(): MachineListEntry[] {
+  computeMachinesForScopeUi(): MachineListEntry[] {
     const dStatus = getDaemonStatus();
     const localOnline = dStatus.status === "connected" || checking();
     const list: MachineListEntry[] = [
@@ -720,6 +760,53 @@ export default class KeepSettings extends View {
       });
     }
     return list;
+  }
+
+  getMachinesForScopeUi(): MachineListEntry[] {
+    return this._rc ? this._rc.machines : this.computeMachinesForScopeUi();
+  }
+
+  getScopeSettingsCached(scope: string | null | undefined): ResolvedSettingsData {
+    if (!this._rc) return getScopeSettings(scope);
+    const cacheKey = scope || "__fleet__";
+    let hit = this._rc.scopeSettings.get(cacheKey);
+    if (!hit) {
+      hit = getScopeSettings(scope);
+      this._rc.scopeSettings.set(cacheKey, hit);
+    }
+    return hit;
+  }
+
+  countTotalOverridesCached(scope: string | null | undefined): number {
+    if (!scope) return 0;
+    if (!this._rc) return countScopeOverrides(scope);
+    let hit = this._rc.scopeTotalCounts.get(scope);
+    if (hit === undefined) {
+      hit = countScopeOverrides(scope);
+      this._rc.scopeTotalCounts.set(scope, hit);
+    }
+    return hit;
+  }
+
+  getKeyScopeOverridesCached(
+    key: string
+  ): Array<{ scope: string; machineName: string | null; label: string; value: any }> {
+    if (!this._rc) return getKeyScopeOverrides(key);
+    let hit = this._rc.keyOverrides.get(key);
+    if (!hit) {
+      hit = getKeyScopeOverrides(key);
+      this._rc.keyOverrides.set(key, hit);
+    }
+    return hit;
+  }
+
+  getAllProjectsCached(st: KeepState): Array<Record<string, any>> {
+    if (!this._rc) return getAllProjects(st);
+    if (!this._rc.allProjs) {
+      // Pass null settings so remote machines inherit peer-effective and fleet layers in getMachineSettings().
+      this._rc.allProjs = getAllProjects(st);
+    }
+    return this._rc.allProjs;
   }
 
   scopeLabel(scope: string | null): string {
@@ -878,7 +965,7 @@ export default class KeepSettings extends View {
     const scopeHasOv = Boolean(
       scopeKey && showScopeUi && inMachineScope && hasScopeOverride(this._targetScope, scopeKey)
     );
-    const keyOverrides = scopeKey && showScopeUi && !inMachineScope ? getKeyScopeOverrides(scopeKey) : [];
+    const keyOverrides = scopeKey && showScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached(scopeKey) : [];
 
     const showReset = Boolean(resetAction);
     const railColor: Color = warn ? c.blocked : scopeHasOv ? c.accent : modified || showReset ? c.selRail : "#00000000";
@@ -995,6 +1082,7 @@ export default class KeepSettings extends View {
   }
 
   hasScopeSwitchUi(): boolean {
+    if (this._rc) return this._rc.hasScopeSwitchUi;
     return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
@@ -1034,7 +1122,7 @@ export default class KeepSettings extends View {
         .children(
           machines.map((m) => {
             const on = this._targetScope === m.scope;
-            const ovCnt = countScopeOverrides(m.scope);
+            const ovCnt = this.countTotalOverridesCached(m.scope);
             return h_flex()
               .id(`set-scope-${m.machineName || "local"}`)
               .h_full()
@@ -1159,7 +1247,7 @@ export default class KeepSettings extends View {
           .children(
             machines.map((m) => {
               const on = this._targetScope === m.scope;
-              const ovCnt = countScopeOverrides(m.scope);
+              const ovCnt = this.countTotalOverridesCached(m.scope);
               return h_flex()
                 .id(`set-scope-dd-${m.machineName || "local"}`)
                 .w_full()
@@ -1221,7 +1309,7 @@ export default class KeepSettings extends View {
   renderScopeBanner(c: ThemePalette, tabKeys: readonly string[]): Element | null {
     if (!this._targetScope) return null;
     const tabCnt = countScopeOverrides(this._targetScope, tabKeys);
-    const totalCnt = countScopeOverrides(this._targetScope);
+    const totalCnt = this.countTotalOverridesCached(this._targetScope);
     return h_flex()
       .id("set-scope-banner")
       .w_full()
@@ -1323,26 +1411,46 @@ export default class KeepSettings extends View {
 
   renderExternalNeverAlerts(c: ThemePalette): Element[] {
     const alerts: Array<
+      | { type: "fleet"; scope: null; label: string }
       | { type: "machine"; scope: string; label: string }
       | { type: "project"; scope: string; ovKey: string; name: string }
     > = [];
+    const fleetWc = (this._rc?.fleet || getFleetSettings()).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    const fleetNever = fleetWc.worktreeKeepWhen === "never";
+    let fleetAlertAdded = false;
+    if (!this._targetScope && fleetNever) {
+      alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
+      fleetAlertAdded = true;
+    }
     const scopesToCheck = this._targetScope ? [this._targetScope] : this.getMachinesForScopeUi().map((m) => m.scope);
     for (const sc of scopesToCheck) {
-      const ms = getScopeSettings(sc);
+      const ms = this.getScopeSettingsCached(sc);
       const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
       if (wc.worktreeKeepWhen === "never") {
-        alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
+        const explicitKeep = getScopeOverrides(sc)?.worktreeCleanup?.worktreeKeepWhen === "never";
+        if (this._targetScope) {
+          if (fleetNever && !fleetAlertAdded) {
+            alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
+            fleetAlertAdded = true;
+          }
+          if (explicitKeep || !fleetNever) {
+            alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
+          }
+        } else if (!fleetNever || explicitKeep) {
+          alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
+        }
       }
     }
-    const st = getState();
-    const allProjs = getAllProjects(st);
+    const st = this._rc?.state || getState();
+    if (this._rc) this._rc.state = st;
+    const allProjs = this.getAllProjectsCached(st);
     for (const pr of allProjs) {
       if (pr.isScratch || !pr.folder) continue;
       const prScope = pr.machine ? pr.machine : LOCAL_SCOPE_ID;
       if (this._targetScope && prScope !== this._targetScope) continue;
       const ovKey = projectOverrideKeyForProject(pr);
       if (!ovKey) continue;
-      const ms = getScopeSettings(prScope);
+      const ms = this.getScopeSettingsCached(prScope);
       const rawRule = ms.projectCleanupOverrides?.[ovKey];
       if (rawRule && rawRule.mode === "custom" && rawRule.worktreeKeepWhen === "never") {
         alerts.push({ type: "project", scope: prScope, ovKey, name: pr.name || ovKey });
@@ -1369,9 +1477,9 @@ export default class KeepSettings extends View {
             .child(svg(I("alert-triangle")).w(14).h(14).flex_none().text_color(c.error))
             .child(
               flexTruncateText(
-                al.type === "machine"
-                  ? t("settings.externalNeverAlert", { host: al.label })
-                  : t("settings.externalNeverProjAlert", { name: al.name }),
+                al.type === "project"
+                  ? t("settings.externalNeverProjAlert", { name: al.name })
+                  : t("settings.externalNeverAlert", { host: al.label }),
                 { size: UI.fsMeta, color: c.error, flex: false }
               )
             )
@@ -1382,7 +1490,11 @@ export default class KeepSettings extends View {
             label: t("settings.restoreSafeProtection"),
             size: "xs",
             onClick: (_e, c2) => {
-              if (al.type === "machine") {
+              if (al.type === "fleet") {
+                updateScopeSettings(null, {
+                  worktreeCleanup: { ...fleetWc, worktreeKeepWhen: "uncommitted-changes" },
+                });
+              } else if (al.type === "machine") {
                 const ms = getScopeSettings(al.scope);
                 updateScopeSettings(al.scope, {
                   worktreeCleanup: { ...ms.worktreeCleanup, worktreeKeepWhen: "uncommitted-changes" },
@@ -1605,7 +1717,7 @@ export default class KeepSettings extends View {
 
     const sidebarModeCard = this.bentoCard(c, {
       id: "set-card-sidebar-mode",
-      icon: "side-panel-open",
+      icon: "sidebar",
       tone: "blue",
       title: t("settings.cardSidebarModeTitle"),
       subtitle: t("settings.cardSidebarModeSub"),
@@ -1665,7 +1777,7 @@ export default class KeepSettings extends View {
 
     const sidebarOrgCard = this.bentoCard(c, {
       id: "set-card-sidebar-org",
-      icon: "tree-view",
+      icon: "list-filter",
       tone: "blue",
       title: t("settings.cardSidebarOrgTitle"),
       subtitle: t("settings.cardSidebarOrgSub"),
@@ -2032,7 +2144,7 @@ export default class KeepSettings extends View {
 
     const safetyCard = this.bentoCard(c, {
       id: "set-card-terminal-safety",
-      icon: "security",
+      icon: "terminal",
       tone: "blue",
       title: t("settings.cardTerminalSafetyTitle"),
       subtitle: t("settings.cardTerminalSafetySub"),
@@ -2149,8 +2261,8 @@ export default class KeepSettings extends View {
 
   renderAutomationTab(c: ThemePalette, s: KeepSettingsData): Element {
     const hl = s.uxHighlightNeedsYou !== false;
-    const ms = getScopeSettings(this._targetScope);
-    const fleet = getFleetSettings();
+    const ms = this.getScopeSettingsCached(this._targetScope);
+    const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);
     const baseRef = inMachineScope ? fleet : DEFAULT_SETTINGS;
     const isScopedMod = (k: string): boolean =>
@@ -2447,7 +2559,7 @@ export default class KeepSettings extends View {
     const snzShowScopeUi = this.hasScopeSwitchUi();
     const snzTargetScope = inMachineScope ? this._targetScope : null;
     const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
-    const snzOverrides = snzShowScopeUi && !inMachineScope ? getKeyScopeOverrides("snoozePresets") : [];
+    const snzOverrides = snzShowScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached("snoozePresets") : [];
     const presets = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
     const removePreset = (idx: number) => {
       const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
@@ -2455,8 +2567,11 @@ export default class KeepSettings extends View {
     };
     const addQuickPreset = (p: SnoozePreset) => {
       if (presets.length >= 8) return;
-      if (presets.some((x: SnoozePreset) => JSON.stringify(x) === JSON.stringify(p))) return;
-      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, p] });
+      if (presets.some((x: SnoozePreset) => sameSnoozePreset(x, p))) return;
+      const withId: SnoozePreset = p.id
+        ? p
+        : { ...p, id: p.kind === "after" ? `q-${p.minutes}m` : `q-${p.day}-${p.time}` };
+      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, withId] });
     };
 
     const snzRight = h_flex()
@@ -2549,11 +2664,11 @@ export default class KeepSettings extends View {
                     el.children(
                       (
                         [
-                          [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
-                          [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
-                          [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
-                          [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
-                          [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
+                          [t("snooze.quick15m"), { id: "q-15m", kind: "after", minutes: 15 }],
+                          [t("snooze.quick30m"), { id: "q-30m", kind: "after", minutes: 30 }],
+                          [t("snooze.quick2h"), { id: "q-2h", kind: "after", minutes: 120 }],
+                          [t("snooze.quickToday21"), { id: "q-today-21", kind: "at", day: "today", time: "21:00" }],
+                          [t("snooze.quickTomorrow09"), { id: "q-tom-09", kind: "at", day: "tomorrow", time: "09:00" }],
                         ] as Array<[string, SnoozePreset]>
                       ).map(([lbl, preset], i) =>
                         zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
@@ -2586,7 +2701,7 @@ export default class KeepSettings extends View {
       autoSettleRows.length > 0
         ? this.bentoCard(c, {
             id: "set-card-auto-settle",
-            icon: "task-complete",
+            icon: "circle-check",
             tone: "indigo",
             title: t("settings.cardAutoSettleTitle"),
             subtitle: t("settings.cardAutoSettleSub"),
@@ -2617,19 +2732,64 @@ export default class KeepSettings extends View {
 
   renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
     const hl = s.uxHighlightNeedsYou !== false;
-    const ms = getScopeSettings(this._targetScope);
-    const fleet = getFleetSettings();
+    const ms = this.getScopeSettingsCached(this._targetScope);
+    const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);
     const isRemote = Boolean(this.targetMachine);
+    const machinesUi = this.getMachinesForScopeUi();
     const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
     const baseWc = inMachineScope ? fleet.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : DEFAULT_WORKTREE_CLEANUP;
     const baseAction = inMachineScope ? fleet.settledThreadCleanupAction : DEFAULT_SETTINGS.settledThreadCleanupAction;
     const baseFetchMin = inMachineScope ? fleet.gitAutoFetchMinutes : DEFAULT_SETTINGS.gitAutoFetchMinutes;
-    const st = getState();
-    const cleanSlice = isRemote ? st.cleanupByMachine?.[normalizeMachineKey(this.targetMachine)] : st.cleanup;
-    const lastRun = cleanSlice?.lastRun ?? null;
-    const running = Boolean(cleanSlice?.running);
-    const canCleanupNow = anyCleanupRuleActive(ms);
+    const st = this._rc?.state || getState();
+    if (this._rc) this._rc.state = st;
+    let lastRun: Record<string, any> | null = null;
+    let running = false;
+    if (inMachineScope) {
+      const cleanSlice = isRemote ? st.cleanupByMachine?.[normalizeMachineKey(this.targetMachine)] : st.cleanup;
+      lastRun = cleanSlice?.lastRun ?? null;
+      running = Boolean(cleanSlice?.running);
+    } else {
+      const entriesList: Array<{ finishedAt: number; entry: Record<string, any> }> = [];
+      let maxFinishedAt = 0;
+      let totalRemoved = 0;
+      let totalKept = 0;
+      let totalFailed = 0;
+      let hasAnyRun = false;
+      const seenSlices = new Set<any>();
+      for (const m of machinesUi) {
+        const sl = m.machineName ? st.cleanupByMachine?.[normalizeMachineKey(m.machineName)] : st.cleanup;
+        if (!sl || seenSlices.has(sl)) continue;
+        seenSlices.add(sl);
+        if (sl.running) running = true;
+        const lr = sl.lastRun;
+        if (!lr) continue;
+        hasAnyRun = true;
+        const finAt = Number(lr.finishedAt || 0);
+        if (finAt > maxFinishedAt) maxFinishedAt = finAt;
+        totalRemoved += Number(lr.counts?.removed || 0);
+        totalKept += Number(lr.counts?.kept || 0);
+        totalFailed += Number(lr.counts?.failed || 0);
+        for (const en of Array.isArray(lr.entries) ? lr.entries : []) {
+          const rawTitle = String(en.title || en.tabId || "");
+          const hostPrefix = m.machineName ? `@${m.machineName} · ` : "";
+          const title = hostPrefix && !rawTitle.startsWith(hostPrefix) ? `${hostPrefix}${rawTitle}` : rawTitle;
+          entriesList.push({ finishedAt: finAt, entry: { ...en, title } });
+        }
+      }
+      if (hasAnyRun) {
+        entriesList.sort((a, b) => b.finishedAt - a.finishedAt);
+        lastRun = {
+          finishedAt: maxFinishedAt,
+          counts: { removed: totalRemoved, kept: totalKept, failed: totalFailed },
+          entries: entriesList.map((x) => x.entry),
+        };
+      }
+    }
+    const canCleanupNow =
+      anyCleanupRuleActive(ms) ||
+      (!inMachineScope &&
+        machinesUi.some((m) => m.online && anyCleanupRuleActive(this.getScopeSettingsCached(m.scope))));
     const updateWc = (patch: Record<string, any>) =>
       updateScopeSettings(this._targetScope, { worktreeCleanup: { ...wc, ...patch } });
 
@@ -3032,7 +3192,7 @@ export default class KeepSettings extends View {
     const cleanupCard = showCleanupCard
       ? this.bentoCard(c, {
           id: "set-card-cleanup",
-          icon: "clean",
+          icon: "trash",
           tone: "amber",
           title: t("settings.cardCleanupTitle"),
           subtitle: t("settings.cardCleanupSub"),
@@ -3151,12 +3311,24 @@ export default class KeepSettings extends View {
                   return;
                 }
                 const targetMachine = this.targetMachine;
+                const clickedScope = this._targetScope;
                 if (!targetMachine) {
                   this._scope?.spawn?.(async (c3) => {
                     const picked = await pickFolder({ prompt: t("settings.locPickPrompt") }).catch(() => null);
                     if (this._closed || !picked || !isKeepLayoutActive()) return;
-                    if (this.targetMachine !== targetMachine) return;
-                    this.setLocationSetting(key, inputRef, picked, c3);
+                    if (this._targetScope !== clickedScope) return;
+                    let resolved = picked;
+                    if (!clickedScope) {
+                      const rawHome = String((typeof home === "function" ? home() : "") || "").replace(/[\\/]+$/, "");
+                      const normPicked = picked.replace(/[\\/]+$/, "");
+                      if (rawHome) {
+                        if (normPicked === rawHome) resolved = "~";
+                        else if (normPicked.startsWith(`${rawHome}/`) || normPicked.startsWith(`${rawHome}\\`)) {
+                          resolved = `~/${normPicked.slice(rawHome.length + 1).replace(/\\/g, "/")}`;
+                        }
+                      }
+                    }
+                    this.setLocationSetting(key, inputRef, resolved, c3);
                   });
                 } else {
                   const targetCx = c2 || cx;
@@ -3249,7 +3421,7 @@ export default class KeepSettings extends View {
     // Unified Project Exceptions Card (Cleanup + Fetch)
     const projScope =
       this._targetScope === null ? null : this._targetScope === LOCAL_SCOPE_ID ? null : this._targetScope;
-    const allProjs = getAllProjects(st);
+    const allProjs = this.getAllProjectsCached(st);
     const projList: Array<{
       scope: string;
       machineLabel: string;
@@ -3282,9 +3454,9 @@ export default class KeepSettings extends View {
       });
     }
     // Include persisted override entries when viewing matching host scope even before workspace opens.
-    const scopesForOrphans = this._targetScope ? [this._targetScope] : this.getMachinesForScopeUi().map((m) => m.scope);
+    const scopesForOrphans = this._targetScope ? [this._targetScope] : machinesUi.map((m) => m.scope);
     for (const sc of scopesForOrphans) {
-      const pMs = getScopeSettings(sc);
+      const pMs = this.getScopeSettingsCached(sc);
       const mkPrefix = sc === LOCAL_SCOPE_ID ? "local::" : `${sc}::`;
       for (const mapObj of [pMs.projectCleanupOverrides || {}, pMs.projectGitAutoFetchOverrides || {}]) {
         for (const [k, rule] of Object.entries(mapObj)) {
@@ -3304,13 +3476,31 @@ export default class KeepSettings extends View {
     }
 
     const customProjCount = projList.filter((p) => {
-      const pMs = getScopeSettings(p.scope);
+      const pMs = this.getScopeSettingsCached(p.scope);
       return Boolean(pMs.projectCleanupOverrides?.[p.ovKey] || pMs.projectGitAutoFetchOverrides?.[p.ovKey]);
     }).length;
 
+    const pcInheritLabel = t("settings.pcInherit");
+    const pcCleanOffLabel = t("settings.pcCleanOff");
+    const pcCustomLabel = t("settings.pcCustom");
+    const pcFetchInheritLabel = t("settings.pcFetchInherit");
+    const pcFetchOffLabel = t("settings.pcFetchOff");
+    const projWarnNeverLabel = t("settings.projWarnNever");
+    const projResetTip = t("settings.projReset");
+    const cleanupModeOpts = [
+      { value: "inherit", label: pcInheritLabel },
+      { value: "off", label: pcCleanOffLabel },
+      { value: "custom", label: pcCustomLabel },
+    ];
+    const fetchModeOpts = [
+      { value: "inherit", label: pcFetchInheritLabel },
+      { value: "off", label: pcFetchOffLabel },
+      { value: "custom", label: pcCustomLabel },
+    ];
+
     const projCard = this.bentoCard(c, {
       id: "set-card-project-rules",
-      icon: "folder-details",
+      icon: "folder-git",
       tone: "violet",
       title: t("settings.cardProjectRulesTitle"),
       subtitle: t("settings.cardProjectRulesSub"),
@@ -3330,7 +3520,7 @@ export default class KeepSettings extends View {
               .gap(0)
               .children(
                 projList.map((proj, idx) => {
-                  const pMs = getScopeSettings(proj.scope);
+                  const pMs = this.getScopeSettingsCached(proj.scope);
                   const pWc = pMs.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
                   const pFetchDefault = pMs.gitAutoFetchMinutes ?? DEFAULT_SETTINGS.gitAutoFetchMinutes;
                   const rawC = pMs.projectCleanupOverrides?.[proj.ovKey];
@@ -3379,6 +3569,7 @@ export default class KeepSettings extends View {
                                 faviconMachine: proj.faviconMachine || null,
                                 icon: proj.icon || null,
                                 seed: proj.folder,
+                                showFavicons: s.showRepoFavicons !== false,
                               })
                             )
                             .child(
@@ -3398,9 +3589,7 @@ export default class KeepSettings extends View {
                                       el.child(zedPill(c, { label: proj.machineLabel, tone: "neutral", size: "xs" }))
                                     )
                                     .when(isNever, (el) =>
-                                      el.child(
-                                        zedPill(c, { label: t("settings.projWarnNever"), tone: "error", size: "xs" })
-                                      )
+                                      el.child(zedPill(c, { label: projWarnNeverLabel, tone: "error", size: "xs" }))
                                     )
                                 )
                                 .child(flexTruncateText(proj.folder, { size: UI.fsMeta, color: c.dim, flex: false }))
@@ -3416,11 +3605,7 @@ export default class KeepSettings extends View {
                               zedSeg(
                                 c,
                                 `pcmode-${idx}`,
-                                [
-                                  { value: "inherit", label: t("settings.pcInherit") },
-                                  { value: "off", label: t("settings.pcCleanOff") },
-                                  { value: "custom", label: t("settings.pcCustom") },
-                                ],
+                                cleanupModeOpts,
                                 cMode,
                                 (v) => {
                                   if (v === "inherit") setPcRule(null);
@@ -3443,11 +3628,7 @@ export default class KeepSettings extends View {
                               zedSeg(
                                 c,
                                 `pc-fetch-mode-${idx}`,
-                                [
-                                  { value: "inherit", label: t("settings.pcFetchInherit") },
-                                  { value: "off", label: t("settings.pcFetchOff") },
-                                  { value: "custom", label: t("settings.pcCustom") },
-                                ],
+                                fetchModeOpts,
                                 fMode,
                                 (v) => {
                                   if (v === "inherit") setPfRule(null);
@@ -3462,7 +3643,7 @@ export default class KeepSettings extends View {
                                 zedIconBtn(c, {
                                   id: `pc-reset-${idx}`,
                                   icon: "rotate-ccw",
-                                  tip: t("settings.projReset"),
+                                  tip: projResetTip,
                                   size: 26,
                                   iconSize: 12,
                                   onClick: () => {
@@ -3478,103 +3659,128 @@ export default class KeepSettings extends View {
                       this.animatedReveal(
                         `set-pc-reveal-${proj.ovKey}`,
                         cMode === "custom",
-                        v_flex()
-                          .w_full()
-                          .bg(c.chrome)
-                          .pl(12)
-                          .child(
-                            this.row(
-                              c,
-                              `pc-keep-${idx}`,
-                              t("settings.wcKeepTitle"),
-                              null,
-                              isNever
-                                ? zedBtn(c, {
-                                    id: `pc-keep-restore-${idx}`,
-                                    label: t("settings.restoreSafeProtection"),
-                                    size: "xs",
-                                    onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
-                                  })
-                                : zedSeg(
+                        cMode === "custom"
+                          ? v_flex()
+                              .w_full()
+                              .bg(c.chrome)
+                              .pl(12)
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-keep-${idx}`,
+                                  t("settings.wcKeepTitle"),
+                                  null,
+                                  isNever
+                                    ? zedBtn(c, {
+                                        id: `pc-keep-restore-${idx}`,
+                                        label: t("settings.restoreSafeProtection"),
+                                        size: "xs",
+                                        onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                                      })
+                                    : zedSeg(
+                                        c,
+                                        `pc-keep-${idx}`,
+                                        [
+                                          { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                          { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                          { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                                        ],
+                                        effC.worktreeKeepWhen || "uncommitted-changes",
+                                        (v) => patchPc({ worktreeKeepWhen: v })
+                                      ),
+                                  { warn: isNever }
+                                )
+                              )
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-stld-${idx}`,
+                                  t("settings.wcStldTitle"),
+                                  null,
+                                  zedStepper(
                                     c,
-                                    `pc-keep-${idx}`,
-                                    [
-                                      { value: "any-local-files", label: t("settings.wcKeepAny") },
-                                      { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                                      { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                                    ],
-                                    effC.worktreeKeepWhen || "uncommitted-changes",
-                                    (v) => patchPc({ worktreeKeepWhen: v })
-                                  ),
-                              { warn: isNever }
-                            )
-                          )
-                          .child(
-                            this.row(
-                              c,
-                              `pc-stld-${idx}`,
-                              t("settings.wcStldTitle"),
-                              null,
-                              zedStepper(
-                                c,
-                                `pc-stld-${idx}`,
-                                effC.worktreeSettledAfterDays == null
-                                  ? t("common.off")
-                                  : effC.worktreeSettledAfterDays === 0
-                                    ? t("time.zeroDaysNow")
-                                    : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
-                                () =>
-                                  patchPc({
-                                    worktreeSettledAfterDays: stepList(
-                                      settledDayOpts,
-                                      effC.worktreeSettledAfterDays,
-                                      -1
-                                    ),
-                                  }),
-                                () =>
-                                  patchPc({
-                                    worktreeSettledAfterDays: stepList(
-                                      settledDayOpts,
-                                      effC.worktreeSettledAfterDays,
-                                      1
-                                    ),
-                                  })
+                                    `pc-stld-${idx}`,
+                                    effC.worktreeSettledAfterDays == null
+                                      ? t("common.off")
+                                      : effC.worktreeSettledAfterDays === 0
+                                        ? t("time.zeroDaysNow")
+                                        : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
+                                    () =>
+                                      patchPc({
+                                        worktreeSettledAfterDays: stepList(
+                                          settledDayOpts,
+                                          effC.worktreeSettledAfterDays,
+                                          -1
+                                        ),
+                                      }),
+                                    () =>
+                                      patchPc({
+                                        worktreeSettledAfterDays: stepList(
+                                          settledDayOpts,
+                                          effC.worktreeSettledAfterDays,
+                                          1
+                                        ),
+                                      })
+                                  )
+                                )
                               )
-                            )
-                          )
-                          .child(
-                            this.row(
-                              c,
-                              `pc-del-${idx}`,
-                              t("settings.wcDelTitle"),
-                              null,
-                              zedSwitch(c, `pc-del-${idx}`, Boolean(effC.worktreeOnDelete), () =>
-                                patchPc({ worktreeOnDelete: !effC.worktreeOnDelete })
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-inact-${idx}`,
+                                  t("settings.wcInactTitle"),
+                                  null,
+                                  zedStepper(
+                                    c,
+                                    `pc-inact-${idx}`,
+                                    effC.worktreeAfterDays == null
+                                      ? t("common.off")
+                                      : t("time.daysCount", { n: effC.worktreeAfterDays }),
+                                    () =>
+                                      patchPc({
+                                        worktreeAfterDays: stepList(afterDayOpts, effC.worktreeAfterDays, -1),
+                                      }),
+                                    () =>
+                                      patchPc({
+                                        worktreeAfterDays: stepList(afterDayOpts, effC.worktreeAfterDays, 1),
+                                      })
+                                  )
+                                )
                               )
-                            )
-                          )
-                          .child(
-                            this.row(
-                              c,
-                              `pc-mrg-${idx}`,
-                              t("settings.wcMrgTitle"),
-                              null,
-                              zedSwitch(c, `pc-mrg-${idx}`, Boolean(effC.worktreeOnMerge), () =>
-                                patchPc({ worktreeOnMerge: !effC.worktreeOnMerge })
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-del-${idx}`,
+                                  t("settings.wcDelTitle"),
+                                  null,
+                                  zedSwitch(c, `pc-del-${idx}`, Boolean(effC.worktreeOnDelete), () =>
+                                    patchPc({ worktreeOnDelete: !effC.worktreeOnDelete })
+                                  )
+                                )
                               )
-                            )
-                          )
-                          .child(
-                            this.row(
-                              c,
-                              `pc-unch-${idx}`,
-                              t("settings.wcUnchTitle"),
-                              null,
-                              zedSwitch(c, `pc-unch-${idx}`, Boolean(effC.worktreeUnchanged), () =>
-                                patchPc({ worktreeUnchanged: !effC.worktreeUnchanged })
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-mrg-${idx}`,
+                                  t("settings.wcMrgTitle"),
+                                  null,
+                                  zedSwitch(c, `pc-mrg-${idx}`, Boolean(effC.worktreeOnMerge), () =>
+                                    patchPc({ worktreeOnMerge: !effC.worktreeOnMerge })
+                                  )
+                                )
                               )
-                            )
-                          ),
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-unch-${idx}`,
+                                  t("settings.wcUnchTitle"),
+                                  null,
+                                  zedSwitch(c, `pc-unch-${idx}`, Boolean(effC.worktreeUnchanged), () =>
+                                    patchPc({ worktreeUnchanged: !effC.worktreeUnchanged })
+                                  )
+                                )
+                              )
+                          : div(),
                         { duration: 200, opacityDuration: 150 }
                       )
                     )
@@ -3582,16 +3788,22 @@ export default class KeepSettings extends View {
                       this.animatedReveal(
                         `set-pc-fetch-reveal-${proj.ovKey}`,
                         fMode === "custom",
-                        this.row(
-                          c,
-                          `pc-fetch-interval-${idx}`,
-                          t("settings.pcFetchInterval"),
-                          null,
-                          zedSeg(c, `pc-fetch-interval-${idx}`, fetchIntervalOptions(fMin, false), String(fMin), (v) =>
-                            setPfRule({ mode: "custom", minutes: Number(v) })
-                          ),
-                          { bg: c.chrome }
-                        ),
+                        fMode === "custom"
+                          ? this.row(
+                              c,
+                              `pc-fetch-interval-${idx}`,
+                              t("settings.pcFetchInterval"),
+                              null,
+                              zedSeg(
+                                c,
+                                `pc-fetch-interval-${idx}`,
+                                fetchIntervalOptions(fMin, false),
+                                String(fMin),
+                                (v) => setPfRule({ mode: "custom", minutes: Number(v) })
+                              ),
+                              { bg: c.chrome }
+                            )
+                          : div(),
                         { duration: 200, opacityDuration: 150 }
                       )
                     );
@@ -3684,7 +3896,7 @@ export default class KeepSettings extends View {
     const peerByName = new Map(dPeers.filter((p) => p?.name).map((p) => [p.name, p]));
     const machinesUi = this.getMachinesForScopeUi();
     const multiHost = this.hasScopeSwitchUi();
-    const localOvCount = countScopeOverrides(LOCAL_SCOPE_ID);
+    const localOvCount = this.countTotalOverridesCached(LOCAL_SCOPE_ID);
 
     const stateLabel = (st: string): string => {
       if (st === "connected") return t("settings.machineStateConnected");
@@ -3749,15 +3961,44 @@ export default class KeepSettings extends View {
                   )
               )
           )
-          .when(multiHost && localOvCount > 0, (el) =>
+          .when(dStatus.status !== "connected" || (multiHost && localOvCount > 0), (el) =>
             el.child(
-              zedBtn(c, {
-                id: "set-m-scope-reset-local",
-                label: t("settings.scopeClearAll"),
-                icon: "rotate-ccw",
-                size: "xs",
-                onClick: () => resetScopeSettings(LOCAL_SCOPE_ID, null),
-              })
+              h_flex()
+                .flex_none()
+                .gap(6)
+                .items_center()
+                .when(dStatus.status !== "connected", (sub) =>
+                  sub.child(
+                    zedBtn(c, {
+                      id: "set-daemon-reconnect",
+                      label: t("daemon.reconnect"),
+                      icon: "refresh-cw",
+                      size: "xs",
+                      onClick: (_e, c2) => {
+                        if (!isKeepLayoutActive()) {
+                          this._keepLayoutRequired = true;
+                          c2?.notify?.();
+                          return;
+                        }
+                        this._scope?.spawn(async (c3, isClosed) => {
+                          await reconnectDaemon();
+                          if (!isClosed()) c3.notify();
+                        });
+                      },
+                    })
+                  )
+                )
+                .when(multiHost && localOvCount > 0, (sub) =>
+                  sub.child(
+                    zedBtn(c, {
+                      id: "set-m-scope-reset-local",
+                      label: t("settings.scopeClearAll"),
+                      icon: "rotate-ccw",
+                      size: "xs",
+                      onClick: () => resetScopeSettings(LOCAL_SCOPE_ID, null),
+                    })
+                  )
+                )
             )
           )
       )
@@ -3804,7 +4045,7 @@ export default class KeepSettings extends View {
           const installPrompt = `Read https://raw.githubusercontent.com/isac322/herdr-keep/main/RECIPE.md and install herdr-keepd (--daemon-only) on remote machine ${m.name} (${m.target || m.name}), then verify with herdr-keepd status --json.`;
           const askRm = this.confirmRmMachine === m.name;
           const daemonSuffix = daemonVer ? ` · keepd ${daemonVer} (v${protoVer ?? "?"})` : "";
-          const ovCnt = countScopeOverrides(m.name);
+          const ovCnt = this.countTotalOverridesCached(m.name);
 
           return v_flex()
             .w_full()
@@ -4064,7 +4305,7 @@ export default class KeepSettings extends View {
 
     const machinesCard = this.bentoCard(c, {
       id: "set-card-machines",
-      icon: "server-dns",
+      icon: "server",
       tone: "emerald",
       title: t("settings.cardMachinesTitle"),
       subtitle: t("settings.cardMachinesSub"),
@@ -4123,30 +4364,51 @@ export default class KeepSettings extends View {
       { key: "omo", name: "OmO" },
     ];
 
+    const selectAgentHost = (nextScope: string, c2: KeepCx | null) => {
+      if (nextScope === activeInspect) return;
+      this.agentInspectScope = nextScope;
+      this.agentsLoaded = false;
+      this._agentProbeGen = (this._agentProbeGen || 0) + 1;
+      this._scope?.spawn(async (c3, isClosed) => {
+        await this.refreshAgentsCheck(nextScope);
+        if (!isClosed()) c3.notify();
+      });
+      c2?.notify?.();
+    };
+
     const agentsCard = this.bentoCard(c, {
       id: "set-card-agents",
-      icon: "bot",
+      icon: "cpu",
       tone: "emerald",
       title: t("settings.cardAgentsTitle"),
       subtitle: t("settings.cardAgentsSub"),
       rightEl:
         machinesUi.length > 1
-          ? zedSeg(
-              c,
-              "set-ag-host",
-              machinesUi.slice(0, 3).map((m) => ({ value: m.scope, label: m.label })),
-              activeInspect,
-              (nextScope, c2) => {
-                this.agentInspectScope = nextScope;
-                this.agentsLoaded = false;
-                this._scope?.spawn(async (c3, isClosed) => {
-                  await this.refreshAgentsCheck(nextScope);
-                  if (!isClosed()) c3.notify();
-                });
-                c2.notify();
-              },
-              { h: 24 }
-            )
+          ? machinesUi.length <= 3
+            ? zedSeg(
+                c,
+                "set-ag-host",
+                machinesUi.map((m) => ({ value: m.scope, label: m.label })),
+                activeInspect,
+                selectAgentHost,
+                { h: 24 }
+              )
+            : h_flex()
+                .id("set-ag-host-wrap")
+                .flex_wrap()
+                .gap(4)
+                .items_center()
+                .children(
+                  machinesUi.map((m, mIdx) =>
+                    zedBtn(c, {
+                      id: `set-ag-host-${mIdx}`,
+                      label: m.label,
+                      size: "xs",
+                      variant: m.scope === activeInspect ? "primary" : "default",
+                      onClick: (_e, c2) => selectAgentHost(m.scope, c2),
+                    })
+                  )
+                )
           : null,
       bodyEl: v_flex()
         .w_full()
@@ -4323,7 +4585,7 @@ export default class KeepSettings extends View {
         h_flex()
           .gap(10)
           .items_center()
-          .child(this.sectionIcon(c, "application", "blue"))
+          .child(this.sectionIcon(c, "monitor", "blue"))
           .child(
             v_flex()
               .gap(1)
@@ -4393,220 +4655,257 @@ export default class KeepSettings extends View {
         onClose: () => closeOverlay(props()?.overlay),
       });
     }
-    const s = getSettings();
-    if (this._targetScope === LOCAL_SCOPE_ID && !this.hasScopeSwitchUi()) {
-      this._targetScope = null;
-      this.scopeOnlyOverrides = false;
-    }
-    const shortcut = buildShortcutMap();
     const activeLocale = getActiveLocale();
-    if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {
-      this._locSyncPending = true;
-      cx?.spawn?.(async (c2) => {
-        await c2.sleep?.(0);
-        this._locSyncPending = false;
-        if (this._closed) return;
-        this.syncLocationLocale();
-        c2?.notify?.();
-      });
-    }
-
-    if (this.browsingLoc) {
-      const locMeta = this.browsingLoc;
-      return zedDialogFrame(c, {
-        id: "keep-settings-card",
-        width: 940,
-        height: 640,
-        onClose: () => {
-          this.browsingLoc = null;
-          this.handle.focus();
-          cx.notify();
-        },
-        focusHandle: this.handle,
-        onKeyDown: (ev, c2) => {
-          const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) {
-            c2?.stop_propagation?.();
-            this.browsingLoc = null;
-            this.handle.focus();
-            (c2 || cx).notify();
-          }
-        },
-        child: this.browser.render(
-          c,
-          {
-            onCancel: (c2) => {
-              this.browsingLoc = null;
-              this.handle.focus();
-              (c2 || cx).notify();
-            },
-            onSelect: (chosen, c2) => {
-              this.browsingLoc = null;
-              if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
-              this.handle.focus();
-              (c2 || cx).notify();
-            },
-          },
-          cx
-        ),
-      });
-    }
-
-    let bodyEl: Element;
-    if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
-    else if (this._tab === "automation") bodyEl = this.renderAutomationTab(c, s);
-    else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
-    else bodyEl = this.renderSystemTab(c);
-
-    const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
-    const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
-    const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c) : null;
-    const ddMenu = showScopeSwitcher ? this.renderScopeDropdownMenu(c) : null;
-
-    return zedDialogFrame(c, {
-      id: "keep-settings-card",
-      width: 940,
-      height: 640,
-      onClose: () => closeOverlay(props()?.overlay),
-      focusHandle: this.handle,
-      onKeyDown: (ev, c2) => {
-        const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) {
-          if (this.machineMenuOpen) {
-            this.machineMenuOpen = false;
-            c2?.stop_propagation?.();
-            (c2 || cx).notify();
-            return;
-          }
-          closeOverlay(props()?.overlay);
+    return withActiveLocale(activeLocale, () => {
+      const s = getSettings();
+      const cachedMachines = this.computeMachinesForScopeUi();
+      const cachedHasScopeUi = cachedMachines.length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
+      const fleet = getFleetSettings();
+      const keyOverrides = new Map<
+        string,
+        Array<{ scope: string; machineName: string | null; label: string; value: any }>
+      >();
+      if (!this._targetScope && cachedHasScopeUi) {
+        if (this._tab === "automation") {
+          const batch = getKeyScopeOverridesMap(AUTOMATION_OVERRIDE_KEYS);
+          for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
+        } else if (this._tab === "storage") {
+          const batch = getKeyScopeOverridesMap(STORAGE_OVERRIDE_KEYS);
+          for (const [k, v] of Object.entries(batch)) keyOverrides.set(k, v);
         }
-      },
-      child: v_flex()
-        .relative()
-        .size_full()
-        .bg(c.chrome)
-        .overflow_hidden()
-        .child(
-          zedDlgHead(c, {
-            icon: "settings",
-            title: t(activeTabDef.labelKey),
-            rightEl: shortcut("mod.open:keep-settings")
-              ? div()
-                  .px(12)
-                  .child(zedKbd(c, shortcut("mod.open:keep-settings")))
-              : null,
-            onClose: () => closeOverlay(props()?.overlay),
-            closeId: "set-close-btn",
-          })
-        )
-        .child(
-          h_flex()
-            .w_full()
-            .px(16)
-            .py(8)
+      }
+      const rc: SettingsRenderCache = {
+        machines: cachedMachines,
+        hasScopeSwitchUi: cachedHasScopeUi,
+        settings: s,
+        fleet,
+        allProjs: null,
+        state: null,
+        scopeSettings: new Map<string, ResolvedSettingsData>([
+          ["__fleet__", fleet],
+          [LOCAL_SCOPE_ID, s],
+        ]),
+        scopeTotalCounts: new Map<string, number>(),
+        keyOverrides,
+      };
+      this._rc = rc;
+      try {
+        if (this._targetScope === LOCAL_SCOPE_ID && !cachedHasScopeUi) {
+          this._targetScope = null;
+          this.scopeOnlyOverrides = false;
+        }
+        const shortcut = buildShortcutMap();
+        if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {
+          this._locSyncPending = true;
+          cx?.spawn?.(async (c2) => {
+            await c2.sleep?.(0);
+            this._locSyncPending = false;
+            if (this._closed) return;
+            this.syncLocationLocale();
+            c2?.notify?.();
+          });
+        }
+
+        if (this.browsingLoc) {
+          const locMeta = this.browsingLoc;
+          return zedDialogFrame(c, {
+            id: "keep-settings-card",
+            width: 940,
+            height: 640,
+            onClose: () => {
+              this.browsingLoc = null;
+              this.handle.focus();
+              cx.notify();
+            },
+            focusHandle: this.handle,
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified) {
+                c2?.stop_propagation?.();
+                this.browsingLoc = null;
+                this.handle.focus();
+                (c2 || cx).notify();
+              }
+            },
+            child: this.browser.render(
+              c,
+              {
+                onCancel: (c2) => {
+                  this.browsingLoc = null;
+                  this.handle.focus();
+                  (c2 || cx).notify();
+                },
+                onSelect: (chosen, c2) => {
+                  this.browsingLoc = null;
+                  if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
+                  this.handle.focus();
+                  (c2 || cx).notify();
+                },
+              },
+              cx
+            ),
+          });
+        }
+
+        let bodyEl: Element;
+        if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
+        else if (this._tab === "automation") bodyEl = this.renderAutomationTab(c, s);
+        else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
+        else bodyEl = this.renderSystemTab(c);
+
+        const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
+        const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
+        const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c) : null;
+        const ddMenu = showScopeSwitcher ? this.renderScopeDropdownMenu(c) : null;
+
+        return zedDialogFrame(c, {
+          id: "keep-settings-card",
+          width: 940,
+          height: 640,
+          onClose: () => closeOverlay(props()?.overlay),
+          focusHandle: this.handle,
+          onKeyDown: (ev, c2) => {
+            const nk = normalizeKey(ev);
+            if (nk.key === "escape" && nk.unmodified) {
+              if (this.machineMenuOpen) {
+                this.machineMenuOpen = false;
+                c2?.stop_propagation?.();
+                (c2 || cx).notify();
+                return;
+              }
+              closeOverlay(props()?.overlay);
+            }
+          },
+          child: v_flex()
+            .relative()
+            .size_full()
             .bg(c.chrome)
-            .border_b(1)
-            .border_color(c.borderSubtle)
-            .items_center()
-            .justify_between()
-            .gap(10)
+            .overflow_hidden()
+            .child(
+              zedDlgHead(c, {
+                icon: "settings",
+                title: t(activeTabDef.labelKey),
+                rightEl: shortcut("mod.open:keep-settings")
+                  ? div()
+                      .px(12)
+                      .child(zedKbd(c, shortcut("mod.open:keep-settings")))
+                  : null,
+                onClose: () => closeOverlay(props()?.overlay),
+                closeId: "set-close-btn",
+              })
+            )
             .child(
               h_flex()
-                .gap(4)
+                .w_full()
+                .px(16)
+                .py(8)
+                .bg(c.chrome)
+                .border_b(1)
+                .border_color(c.borderSubtle)
                 .items_center()
-                .children(
-                  SETTINGS_TABS.map((item) => {
-                    const on = this._tab === item.id;
-                    return h_flex()
-                      .id(`set-nav-${item.id}`)
-                      .px(11)
-                      .py(6)
-                      .gap(6)
-                      .bg(on ? c.selected : "#00000000")
-                      .border_b(2)
-                      .border_color(on ? c.accent : "#00000000")
-                      .items_center()
-                      .cursor_pointer()
-                      .hover((sh) => {
-                        if (!on) sh.bg(c.hover);
+                .justify_between()
+                .gap(10)
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .items_center()
+                    .children(
+                      SETTINGS_TABS.map((item) => {
+                        const on = this._tab === item.id;
+                        return h_flex()
+                          .id(`set-nav-${item.id}`)
+                          .px(11)
+                          .py(6)
+                          .gap(6)
+                          .bg(on ? c.selected : "#00000000")
+                          .border_b(2)
+                          .border_color(on ? c.accent : "#00000000")
+                          .items_center()
+                          .cursor_pointer()
+                          .hover((sh) => {
+                            if (!on) sh.bg(c.hover);
+                          })
+                          .on_click((_e, c2) => {
+                            if (!isKeepLayoutActive()) {
+                              this._keepLayoutRequired = true;
+                              c2.notify();
+                              return;
+                            }
+                            this.machineMenuOpen = false;
+                            this._tab = item.id;
+                            if (item.id === "system") {
+                              this._scope?.spawn(async (c3, isClosed) => {
+                                await refreshMachinesList();
+                                if (!this.agentsLoaded) await this.refreshAgentsCheck();
+                                if (!isClosed()) c3.notify();
+                              });
+                            }
+                            c2.notify();
+                          })
+                          .child(
+                            svg(I(item.icon))
+                              .w(14)
+                              .h(14)
+                              .flex_none()
+                              .text_color(on ? c.accentText : c.muted)
+                          )
+                          .child(
+                            div()
+                              .text_size(UI.fsControl)
+                              .font_weight(on ? 600 : 500)
+                              .text_color(on ? c.fg : c.muted)
+                              .child(t(item.labelKey))
+                          );
                       })
-                      .on_click((_e, c2) => {
-                        if (!isKeepLayoutActive()) {
-                          this._keepLayoutRequired = true;
-                          c2.notify();
-                          return;
-                        }
-                        this.machineMenuOpen = false;
-                        this._tab = item.id;
-                        if (item.id === "system") {
-                          this._scope?.spawn(async (c3, isClosed) => {
-                            await refreshMachinesList();
-                            if (!this.agentsLoaded) await this.refreshAgentsCheck();
-                            if (!isClosed()) c3.notify();
-                          });
-                        }
-                        c2.notify();
-                      })
-                      .child(
-                        svg(I(item.icon))
-                          .w(14)
-                          .h(14)
-                          .flex_none()
-                          .text_color(on ? c.accentText : c.muted)
-                      )
-                      .child(
-                        div()
-                          .text_size(UI.fsControl)
-                          .font_weight(on ? 600 : 500)
-                          .text_color(on ? c.fg : c.muted)
-                          .child(t(item.labelKey))
-                      );
-                  })
+                    )
+                )
+                .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
+            )
+            .child(
+              div()
+                .id(`set-body-scroll-${this._tab}`)
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .bg(c.chrome)
+                .overflow_y_scrollbar()
+                .when(Boolean(this.tabScrolls[this._tab]), (el) => el.track_scroll(this.tabScrolls[this._tab]))
+                .child(
+                  div()
+                    .id(`set-body-inner-${this._tab}`)
+                    .w_full()
+                    .p(16)
+                    .on_size_change((sz, c2) => {
+                      if (this._closed || !sz) return;
+                      const zoom = Number(hostSettings?.()?.zoom) || 1;
+                      const nextW = Math.ceil(sz.width / zoom);
+                      if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
+                        this._bodyWidth = nextW;
+                        c2?.notify?.();
+                      }
+                    })
+                    .child(bodyEl)
                 )
             )
-            .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
-        )
-        .child(
-          div()
-            .id(`set-body-scroll-${this._tab}`)
-            .flex_1()
-            .min_h(0)
-            .w_full()
-            .bg(c.chrome)
-            .overflow_y_scrollbar()
-            .when(Boolean(this.tabScrolls[this._tab]), (el) => el.track_scroll(this.tabScrolls[this._tab]))
-            .child(
-              div()
-                .id(`set-body-inner-${this._tab}`)
-                .w_full()
-                .p(16)
-                .on_size_change((sz, c2) => {
-                  if (this._closed || !sz) return;
-                  const zoom = Number(hostSettings?.()?.zoom) || 1;
-                  const nextW = Math.ceil(sz.width / zoom);
-                  if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
-                    this._bodyWidth = nextW;
-                    c2?.notify?.();
-                  }
-                })
-                .child(bodyEl)
-            )
-        )
-        .when(Boolean(ddMenu), (el) =>
-          el
-            .child(
-              div()
-                .id("set-scope-dd-backdrop")
-                .absolute()
-                .inset_0()
-                .on_mouse_down("left", (_e, c2) => {
-                  c2.stop_propagation();
-                  this.machineMenuOpen = false;
-                  c2.notify();
-                })
-            )
-            .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
-        ),
+            .when(Boolean(ddMenu), (el) =>
+              el
+                .child(
+                  div()
+                    .id("set-scope-dd-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down("left", (_e, c2) => {
+                      c2.stop_propagation();
+                      this.machineMenuOpen = false;
+                      c2.notify();
+                    })
+                )
+                .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
+            ),
+        });
+      } finally {
+        this._rc = null;
+      }
     });
   }
 }

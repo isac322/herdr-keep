@@ -3534,7 +3534,14 @@ impl Store {
                 let Some(in_ts) = parse_hlc_timestamp(&ent.hlc) else {
                     continue;
                 };
-                let _ = self.hlc.update_with_timestamp(&in_ts);
+                if let Err(err) = self.hlc.update_with_timestamp(&in_ts) {
+                    tracing::warn!(
+                        "ignoring fleet setting '{}' with excessive HLC clock drift: {}",
+                        k,
+                        err
+                    );
+                    continue;
+                }
                 let wins = match local_entries.get(k) {
                     None => true,
                     Some(cur) => compare_hlc(&ent.hlc, &cur.hlc) == std::cmp::Ordering::Greater,
@@ -4872,6 +4879,36 @@ mod tests {
         // Older stale HLC from e1 does NOT resurrect deleted/reset key on s2
         let (stale_changed, _) = s2.merge_fleet_settings_with_bus("c2", &e1, None).unwrap();
         assert!(!stale_changed);
+
+        // Excessive future HLC drift (>1h max_delta) is rejected so skewed peers cannot lock out local edits
+        let future_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 7_200_000;
+        let future_hlc = format!(
+            "{}/000000000000000000000000000000ff",
+            uhlc::NTP64::from(std::time::Duration::from_millis(future_ms))
+        );
+        let mut drifted = BTreeMap::new();
+        drifted.insert(
+            "unloadGraceSeconds".into(),
+            crate::domain::settings::FleetSettingEntry {
+                value: Some(json!(999)),
+                hlc: future_hlc,
+                tombstone: false,
+            },
+        );
+        let (drift_changed, _) = s1
+            .merge_fleet_settings_with_bus("c1", &drifted, None)
+            .unwrap();
+        assert!(!drift_changed);
+        let mut local_patch = Map::new();
+        local_patch.insert("unloadGraceSeconds".into(), json!(45));
+        let after_local = s1
+            .update_fleet_settings_patch_with_bus("c1", &local_patch, None)
+            .unwrap();
+        assert_eq!(after_local.payload["unloadGraceSeconds"], json!(45));
     }
 
     #[test]

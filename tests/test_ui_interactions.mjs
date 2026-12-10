@@ -12693,8 +12693,11 @@ assert.equal(
   const savedLayout24 = host.layout;
   const savedHeaderOwner24 = host.shared.get("keep.headerOwnerAlive");
   const savedPeers24 = host.shared.get("keep.daemonPeers");
+  const savedDaemonStatus24 = host.shared.get("keep.daemonStatus");
+  const savedReconnectReq24 = host.shared.get("keep.daemonReconnectReq");
   const savedState24 = JSON.parse(JSON.stringify(core.getState()));
   const savedSettings24 = core.getSettings();
+  const savedRawSettings24 = host.shared.get("keep.settings");
   try {
     host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.layout = {
@@ -12874,10 +12877,226 @@ assert.equal(
     clickElement(b4View.render(b4Cx), "set-scope-dd-btn");
     clickElement(b4View.render(b4Cx), "set-scope-dd-ml-box");
     assert.equal(b4View.targetMachine, "ml-box", "24: selecting host from dropdown switches active scope");
+
+    // E2: System tab CLI agents includes 4th host without slice(0, 3) truncation & resets agentsLoaded on scope change
+    b4View._tab = "system";
+    const sys4Ids = collectIds(b4View.render(b4Cx));
+    assert.ok(sys4Ids.includes("set-ag-host-3"), "24 (E2): 4+ hosts keep 4th host selectable in Agents card");
+    b4View.agentsLoaded = true;
+    b4View.selectTargetScope("arm-node", b4Cx);
+    assert.equal(b4View.agentsLoaded, false, "24 (E2): changing target scope invalidates stale agent probe cache");
     b4View.close?.();
 
+    // B1 / B2 / B3 / E1 / E3 / Performance regression test suite (v0.7.1)
+    // Performance: 60 projects x 2 hosts on All-scope Storage tab stays bounded in FFI shared reads
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+    ];
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "c-gpu", state: "connected", protocol_version: 2 },
+    ]);
+    host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+    host.shared.set("keep.remoteMachineEffective", {});
+    host.shared.set("keep.localSettingsOverrides", {});
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      worktreeCleanup: { ...core.OFF_WORKTREE_CLEANUP_DEFAULTS, mode: "off" },
+    });
+    host.shared.set("keep.settings", {
+      ...core.DEFAULT_SETTINGS,
+      worktreeCleanup: { ...core.OFF_WORKTREE_CLEANUP_DEFAULTS, mode: "off" },
+      projectCleanupOverrides: {},
+      machineSettings: {},
+    });
+    const perfProjs = {};
+    for (let i = 0; i < 5; i++) {
+      const k = `local::/Users/tester/perf-loc-${i}`;
+      perfProjs[k] = { key: k, machine: null, name: `perf-loc-${i}`, folder: `/Users/tester/perf-loc-${i}` };
+    }
+    for (let i = 0; i < 55; i++) {
+      const k = `gpu-box::/data/repos/perf-gpu-${i}`;
+      perfProjs[k] = { key: k, machine: "gpu-box", name: `perf-gpu-${i}`, folder: `/data/repos/perf-gpu-${i}` };
+    }
+    core.mutateState((d) => {
+      d.projects = perfProjs;
+    });
+    const { view: perfView, cx: perfCx } = mountView("keep-settings", { tab: "storage" });
+    await flushAsync();
+    const origSharedGet = host.shared.get.bind(host.shared);
+    let perfSharedReads = 0;
+    host.shared.get = (k) => {
+      perfSharedReads += 1;
+      return origSharedGet(k);
+    };
+    let allIds = [];
+    try {
+      allIds = collectIds(perfView.render(perfCx));
+    } finally {
+      host.shared.get = origSharedGet;
+    }
+    assert.ok(perfSharedReads < 150, `24 (Perf): 60-project All storage render sharedReads=${perfSharedReads} < 150`);
+    assert.ok(allIds.includes("pc-proj-59"), "24 (Perf): renders all 60 project exception headers cleanly");
+
+    // Verify getAllProjectsCached honors fleet & peer-effective scratchBaseDir exclusion for remote projects
+    const prevFleetPerf = host.shared.get("keep.fleetSettings");
+    host.shared.set("keep.fleetSettings", {
+      ...prevFleetPerf,
+      scratchBaseDir: "/data/repos/perf-gpu-0",
+    });
+    const filteredText = collectText(perfView.render(perfCx)).join(" ");
+    assert.equal(
+      filteredText.includes("perf-gpu-0"),
+      false,
+      "24 (Review): Storage project exceptions honor fleet scratchBaseDir on remote hosts"
+    );
+    host.shared.set("keep.fleetSettings", prevFleetPerf);
+
+    // E1: All-scope Run cleanup button enabled when project custom rule or machine cleanup is active while fleet=off
+    assert.equal(
+      findById(perfView.render(perfCx), "set-delete-now").node?._meta?.handlers?.click,
+      undefined,
+      "24 (E1): Run cleanup disabled when all rules are off"
+    );
+    clickElement(perfView.render(perfCx), "pcmode-0-custom");
+    clickElement(perfView.render(perfCx), "pc-mrg-0");
+    const afterCustomTree = perfView.render(perfCx);
+    assert.equal(
+      typeof findById(afterCustomTree, "set-delete-now").node?._meta?.handlers?.click,
+      "function",
+      "24 (E1): active project custom rule enables All-scope Run cleanup"
+    );
+    // B2: pc-inact-0 (worktreeAfterDays) restored in Custom project override
+    const afterCustomIds = collectIds(afterCustomTree);
+    assert.ok(
+      afterCustomIds.includes("pc-inact-0-row") && afterCustomIds.includes("pc-inact-0-plus"),
+      "24 (B2): Custom project override includes worktreeAfterDays"
+    );
+
+    // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope from both All scope & inheriting machine scope
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
+    });
+    const neverTree = perfView.render(perfCx);
+    assert.ok(collectIds(neverTree).includes("set-ext-never-restore-0"));
+    clickElement(neverTree, "set-ext-never-restore-0");
+    const lastFleetRestore = host.shared.get("keep.rpcOutbox").at(-1);
+    assert.equal(lastFleetRestore?.params?.scope, "fleet", "24 (E3): Fleet never restore targets fleet scope");
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
+    });
+    perfView.selectTargetScope("gpu-box", perfCx);
+    const machineNeverTree = perfView.render(perfCx);
+    assert.ok(collectIds(machineNeverTree).includes("set-ext-never-restore-0"));
+    clickElement(machineNeverTree, "set-ext-never-restore-0");
+    assert.equal(
+      host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope,
+      "fleet",
+      "24 (E3-inherited): Machine scope inheriting Fleet never restores fleet scope"
+    );
+    perfView.selectTargetScope(null, perfCx);
+
+    // E1-agg: All scope aggregates remote cleanupByMachine running & lastRun when local cleanup is idle
+    core.mutateState((d) => {
+      d.cleanup = {};
+      d.cleanupByMachine = {
+        "gpu-box": {
+          running: true,
+          lastRun: {
+            finishedAt: Date.now() - 5000,
+            counts: { removed: 2, kept: 1, failed: 0 },
+            entries: [{ tabId: "t-rem", title: "remote-task", outcome: "deleted", reason: "merged" }],
+          },
+        },
+      };
+    });
+    const aggTree = perfView.render(perfCx);
+    const aggText = collectText(aggTree).join(" ");
+    assert.ok(aggText.includes(core.t("settings.cleanupRunning")), "24 (E1-agg): All scope reflects remote running");
+    assert.ok(aggText.includes("@gpu-box · remote-task"), "24 (E1-agg): All scope includes remote lastRun entries");
+
+    // E2-local & E2-race: Switching back to local resets agentInspectScope & ignores stale in-flight remote probe
+    perfView.selectTargetScope("gpu-box", perfCx);
+    const inFlightRemote = perfView.refreshAgentsCheck("gpu-box");
+    perfView.selectTargetScope(core.LOCAL_SCOPE_ID, perfCx);
+    assert.equal(perfView.agentInspectScope, core.LOCAL_SCOPE_ID, "24 (E2-local): agentInspectScope resets to local");
+    assert.equal(perfView.agentsLoaded, false, "24 (E2-local): agentsLoaded invalidates on return to local");
+    await inFlightRemote;
+    assert.equal(
+      perfView.agentsLoaded,
+      false,
+      "24 (E2-race): stale in-flight remote probe does not overwrite newly selected local scope"
+    );
+    perfView.selectTargetScope(null, perfCx);
+
+    // 1A-browse: All-scope Browse contracts $HOME paths to ~/, while local scope preserves exact picked path
+    const prevPick24 = host.pickFolderResult;
+    try {
+      host.shared.set("keep.rpcOutbox", []);
+      host.pickFolderResult = `${host.home}/fleet-repos`;
+      clickElement(perfView.render(perfCx), "set-loc-projects-pick");
+      await flushAsync();
+      assert.equal(
+        host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.projectsBaseDir,
+        "~/fleet-repos",
+        "24 (1A-browse): All scope contracts $HOME subdir to ~/..."
+      );
+      host.shared.set("keep.rpcOutbox", []);
+      perfView.selectTargetScope(core.LOCAL_SCOPE_ID, perfCx);
+      host.pickFolderResult = `${host.home}/local-repos`;
+      clickElement(perfView.render(perfCx), "set-loc-projects-pick");
+      await flushAsync();
+      assert.equal(
+        host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.projectsBaseDir,
+        `${host.home}/local-repos`,
+        "24 (1A-browse): Local scope preserves absolute picked path"
+      );
+    } finally {
+      host.pickFolderResult = prevPick24;
+    }
+    perfView.close?.();
+
+    // B1: Snooze quick-add buttons emit id and semantically deduplicate against daemon p-tom preset
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { snoozePresets: [...core.DEFAULT_SNOOZE_PRESETS] });
+    const { view: snzView, cx: snzCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    const outBeforeDup = host.shared.get("keep.rpcOutbox").length;
+    clickElement(snzView.render(snzCx), "snz-add-4"); // +Tomorrow 09:00 matches p-tom
+    assert.equal(
+      host.shared.get("keep.rpcOutbox").length,
+      outBeforeDup,
+      "24 (B1): duplicate Tomorrow 09:00 does not emit redundant update"
+    );
+    clickElement(snzView.render(snzCx), "snz-add-0"); // +15m
+    const snzOut = host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.snoozePresets;
+    assert.equal(snzOut?.at(-1)?.id, "q-15m", "24 (B1): quick-add snooze preset includes non-empty id");
+    snzView.close?.();
+
+    // B3: Local daemon offline shows Reconnect button in System tab
+    const prevReqTs = host.shared.get("keep.daemonReconnectReq")?.ts || 0;
+    host.shared.set("keep.daemonStatus", { status: "disconnected" });
+    const { view: offView, cx: offCx } = mountView("keep-settings", { tab: "system" });
+    await flushAsync();
+    const offTree = offView.render(offCx);
+    assert.ok(
+      collectIds(offTree).includes("set-daemon-reconnect"),
+      "24 (B3): disconnected daemon exposes Reconnect btn"
+    );
+    clickElement(offTree, "set-daemon-reconnect");
+    await flushAsync();
+    assert.ok(
+      (host.shared.get("keep.daemonReconnectReq")?.ts || 0) > prevReqTs,
+      "24 (B3): clicking set-daemon-reconnect triggers reconnectDaemon"
+    );
+    offView.close?.();
+
     console.log(
-      "PASS (24): Bento Proposal 2 presets, Scope B switcher (1/2-3/4+ hosts), jump pill, overrides-only & reset"
+      "PASS (24): Bento Proposal 2 presets, Scope B switcher (1/2-3/4+ hosts), jump pill, overrides-only, reset & v0.7.1 fixes"
     );
   } finally {
     host.machines = savedMachines24;
@@ -12887,9 +13106,15 @@ assert.equal(
     else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner24);
     if (savedPeers24 === undefined) host.shared.delete("keep.daemonPeers");
     else host.shared.set("keep.daemonPeers", savedPeers24);
+    if (savedDaemonStatus24 === undefined) host.shared.delete("keep.daemonStatus");
+    else host.shared.set("keep.daemonStatus", savedDaemonStatus24);
+    if (savedReconnectReq24 === undefined) host.shared.delete("keep.daemonReconnectReq");
+    else host.shared.set("keep.daemonReconnectReq", savedReconnectReq24);
     host.shared.set("keep.rpcOutbox", []);
     host.shared.delete("keep.fleetSettings");
     host.shared.delete("keep.localSettingsOverrides");
+    if (savedRawSettings24 === undefined) host.shared.delete("keep.settings");
+    else host.shared.set("keep.settings", savedRawSettings24);
     core.updateSettings(savedSettings24);
     core.mutateState((d) => {
       Object.assign(d, savedState24);

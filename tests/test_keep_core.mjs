@@ -10025,6 +10025,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.delete("keep.localSettingsOverrides");
     host.shared.delete("keep.remoteV2Peers");
     host.shared.delete("keep.remoteMachineEffective");
+
+    // Original Lucide 24x24 icon parity & snooze preset ID verification
+    assert.ok(core.DEFAULT_SNOOZE_PRESETS.every((p) => typeof p.id === "string" && p.id.length > 0));
+    const triSvg = fs.readFileSync(path.join(REPO_ROOT, "src/icons/alert-triangle.svg"), "utf8");
+    const circSvg = fs.readFileSync(path.join(REPO_ROOT, "src/icons/alert-circle.svg"), "utf8");
+    const spinSvg = fs.readFileSync(path.join(REPO_ROOT, "src/icons/spinner.svg"), "utf8");
+    assert.ok(
+      triSvg.includes('viewBox="0 0 24 24"') && !triSvg.includes('viewBox="0 0 32 32"'),
+      "alert-triangle restored to original Lucide 24x24"
+    );
+    assert.ok(
+      circSvg.includes('viewBox="0 0 24 24"') && !circSvg.includes('viewBox="0 0 32 32"'),
+      "alert-circle restored to original Lucide 24x24"
+    );
+    assert.ok(
+      spinSvg.includes('viewBox="0 0 24 24"') && !spinSvg.includes('viewBox="0 0 32 32"'),
+      "spinner restored to original Lucide 24x24"
+    );
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });

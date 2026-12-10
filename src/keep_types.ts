@@ -209,6 +209,7 @@ export type KeepUiState = Record<string, any>;
 export type DormantSnapshot = Record<string, any>;
 
 export interface SnoozePreset {
+  id?: string;
   kind: "after" | "at" | string;
   minutes?: number;
   day?: number | string;
