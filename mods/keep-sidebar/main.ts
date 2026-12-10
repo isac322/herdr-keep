@@ -1765,6 +1765,12 @@ export default class KeepSidebar extends View {
           ? (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|")
           : "",
       ].join("||");
+      const sigProg = (raw: any) =>
+        !raw
+          ? ""
+          : typeof raw === "string"
+            ? raw
+            : `${raw.key || ""}:${raw.name || ""}:${raw.shell ? 1 : 0}:${raw.agent ? 1 : 0}`;
       const liveSig = [
         curFocused?.tab || "",
         daemonSig,
@@ -1777,16 +1783,21 @@ export default class KeepSidebar extends View {
         allPanes
           .map(
             (p) =>
-              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}`
+              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}:${p.branch || ""}:${sigProg(p.program)}`
           )
           .join(";"),
         allTerms
           .map(
             (t) =>
-              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.turn || 0}:${t.state}`
+              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${t.agent_title || ""}:${t.report?.title || ""}:${t.title || ""}`
           )
           .join(";"),
-        allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}:${a.since || 0}`).join(";"),
+        allAgents
+          .map(
+            (a: Record<string, any>) =>
+              `${a.address}:${a.status}:${a.status_kind || ""}:${a.title || ""}:${a.since || 0}:${a.terminal || ""}`
+          )
+          .join(";"),
         useDetailedDomainSig
           ? Object.entries(st.threads || {})
               .map(

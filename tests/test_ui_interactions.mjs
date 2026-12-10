@@ -13636,6 +13636,16 @@ assert.equal(
       0,
       "25: expired snoozed thread leaves snoozedRows immediately"
     );
+
+    // Host-field changes (pane.branch / pane.program) invalidate _modelCache without a stateRev bump
+    const cacheBeforeHostField = sbSnooze._modelCache;
+    host.panes[0].branch = "feat/host-branch";
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(sbSnooze._modelCache, cacheBeforeHostField, "25: pane.branch change invalidates _modelCache");
+    const cacheBeforeProg = sbSnooze._modelCache;
+    host.panes[0].program = { key: "claude", name: "claude", shell: false, agent: true };
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(sbSnooze._modelCache, cacheBeforeProg, "25: pane.program change invalidates _modelCache");
     Date.now = origDateNow25;
 
     // 16px resize setShared deadband for keep.hdrW & keep.sideW
