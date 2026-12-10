@@ -299,6 +299,7 @@ pub struct CoreSnapshot {
     pub connected: bool,
     pub doc_loaded: bool,
     pub doc_version: Option<u64>,
+    pub terminals_loaded: bool,
     pub terminals: BTreeMap<String, CoreTerminal>,
     pub spaces: Vec<CoreSpace>,
     pub panes: Vec<CorePane>,
@@ -955,6 +956,7 @@ impl CoreClient {
                     if core_changed {
                         snap.doc_loaded = false;
                         snap.doc_version = None;
+                        snap.terminals_loaded = false;
                     }
                     snap.core_id = core_id.clone().or_else(|| snap.core_id.take());
                     snap.core_name = core_name.clone().or_else(|| snap.core_name.take());
@@ -986,6 +988,7 @@ impl CoreClient {
                 if let Some(term_map) = term_map_opt.take() {
                     if self.terminal_mutation_seq() == seq_before {
                         snap.terminals = term_map;
+                        snap.terminals_loaded = true;
                         self.bump_terminal_epoch();
                         self.close_push_commands(
                             snap.terminals
@@ -1797,6 +1800,7 @@ impl CoreClient {
                             let mut guard = client1.snapshot.write().await;
                             let s = Arc::make_mut(&mut *guard);
                             s.connected = false;
+                            s.terminals_loaded = false;
                         }
                         client1.send_update(CoreUpdate::Disconnected { reason });
                         tokio::select! {
@@ -1944,6 +1948,7 @@ async fn run_terminal_subscription(
             if snap.core_id.as_deref() != Some(cid.as_str()) {
                 snap.doc_loaded = false;
                 snap.doc_version = None;
+                snap.terminals_loaded = false;
             }
             snap.core_id = Some(cid.clone());
         }
@@ -1953,6 +1958,7 @@ async fn run_terminal_subscription(
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
+            snap.terminals_loaded = true;
             client.bump_terminal_epoch();
             // A (re)connect may have missed events and replays the current titles: rebaseline.
             client.close_push_commands(
@@ -2077,6 +2083,7 @@ async fn run_terminal_subscription(
                             let mut guard = client.snapshot.write().await;
                             let snap = Arc::make_mut(&mut *guard);
                             snap.terminals = term_map;
+                            snap.terminals_loaded = true;
                             client.bump_terminal_epoch();
                             client.close_push_commands(
                                 snap.terminals
@@ -2840,6 +2847,7 @@ async fn run_doc_subscription(
                     if snap.core_id.as_deref() != Some(cid.as_str()) {
                         snap.doc_loaded = false;
                         snap.doc_version = None;
+                        snap.terminals_loaded = false;
                         snap.core_id = Some(cid.clone());
                     }
                 }
@@ -2856,6 +2864,7 @@ async fn run_doc_subscription(
                 if let Some(ref cid) = conn_core_id {
                     if snap.core_id.as_deref() != Some(cid.as_str()) {
                         snap.doc_version = None;
+                        snap.terminals_loaded = false;
                         snap.core_id = Some(cid.clone());
                     }
                 }
@@ -4935,10 +4944,24 @@ mod tests {
             !client.refresh_all_checked().await.unwrap(),
             "failed terminal.list must report Ok(false) so subscription worker retries"
         );
+        {
+            let snap = client.snapshot().await;
+            assert!(snap.connected);
+            assert!(snap.doc_loaded);
+            assert_eq!(snap.doc_version, Some(1));
+            assert!(
+                !snap.terminals_loaded,
+                "failed terminal.list must leave terminals_loaded=false even when connected and doc_loaded"
+            );
+        }
         fail_list.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(
             client.refresh_all_checked().await.unwrap(),
             "recovery terminal.list must report Ok(true)"
+        );
+        assert!(
+            client.snapshot().await.terminals_loaded,
+            "successful terminal.list must set terminals_loaded=true"
         );
         srv.abort();
     }

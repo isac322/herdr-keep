@@ -707,9 +707,13 @@ impl LiveTerminalForest {
 
         // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
         // while pre-existing blocked/working children remain suppressed.
-        // Wait until both Core connection and app document are loaded (F-09 parity) so an
-        // early empty-space rebuild during startup never discards imported baselines.
-        if snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0 {
+        // Wait until Core connection, app document, and terminal snapshot have all loaded so an
+        // early empty rebuild during startup or after terminal.list failure never discards imported baselines.
+        if snap.connected
+            && snap.doc_loaded
+            && snap.doc_version.unwrap_or(0) > 0
+            && snap.terminals_loaded
+        {
             self.settled_child_snapshot.retain(|tab_id, baseline| {
                 let Some(items) = self.children_by_tab.get(tab_id) else {
                     return false;
@@ -1151,6 +1155,7 @@ mod tests {
             connected: true,
             doc_loaded: true,
             doc_version: Some(1),
+            terminals_loaded: true,
             spaces: vec![crate::core_client::CoreSpace {
                 id: "sp1".into(),
                 name: "repo".into(),
@@ -1705,6 +1710,7 @@ mod tests {
             connected: true,
             doc_loaded: false,
             doc_version: None,
+            terminals_loaded: false,
             ..Default::default()
         };
         forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_000);
@@ -1726,6 +1732,20 @@ mod tests {
                 .and_then(|m| m.get("t-sub-1")),
             Some(&"awaiting_input".to_string()),
             "baseline must survive doc_version=0 startup rebuilds"
+        );
+
+        // Startup window 3: doc_loaded=true & doc_version=1, but terminal.list failed so terminals_loaded=false.
+        unloaded_snap.spaces = snap.spaces.clone();
+        unloaded_snap.panes = snap.panes.clone();
+        unloaded_snap.doc_version = Some(1);
+        unloaded_snap.terminals_loaded = false;
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_800);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive doc_loaded=true rebuilds while terminals_loaded=false"
         );
 
         // Document arrives with version >= 1: existing awaiting_input child stays suppressed.
