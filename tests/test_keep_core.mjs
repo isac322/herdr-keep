@@ -10128,6 +10128,200 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       spinSvg.includes('viewBox="0 0 24 24"') && !spinSvg.includes('viewBox="0 0 32 32"'),
       "spinner restored to original Lucide 24x24"
     );
+
+    // Part V: Frame snapshot FFI deduplication, read-after-write invalidation, plate color memoization & O(P+S) getAllProjects
+    {
+      const savedSpacesV = host.spaces;
+      const savedStateV = core.getState();
+      const origSharedGet = host.shared.get.bind(host.shared);
+      const origWinDesc = Object.getOwnPropertyDescriptor(host, "window");
+      const origSetDesc = Object.getOwnPropertyDescriptor(host, "settings");
+      const origSpacesDesc = Object.getOwnPropertyDescriptor(host, "spaces");
+      const origHomeDesc = Object.getOwnPropertyDescriptor(host, "home");
+
+      const wtRepo = "/Users/tester/dev/core-repo";
+      const wtDir = "/Users/tester/dev/core-repo-wt";
+      const wtAlias = "/Users/tester/dev/core-repo-alias";
+      const persistedOnlyA = "/Users/tester/dev/persisted-only";
+      const persistedOnlySub = "/Users/tester/dev/persisted-only-sub";
+      const managedWtDir = `${host.home}/.keep-worktrees/solo-repo/wt-1`;
+      const soloRepo = "/Users/tester/dev/solo-repo";
+      host.spaces = [
+        { id: "sp-core-wt", name: "core-repo-wt", folder: wtDir, machine: null, tabs: [] },
+        { id: "sp-solo", name: "solo-repo", folder: soloRepo, machine: null, tabs: [] },
+        { id: "sp-managed-wt", name: "wt-1", folder: managedWtDir, machine: null, tabs: [] },
+      ];
+      core.mutateState((d) => {
+        d.gitCache = {
+          ...(d.gitCache || {}),
+          [`local::${wtDir}`]: {
+            isGit: true,
+            isWorktree: true,
+            root: wtDir,
+            commonDir: `${wtRepo}/.git`,
+            canonicalCwd: wtAlias,
+            repoIdentity: "github.com/acme/core-repo",
+          },
+          [`local::${wtRepo}`]: {
+            isGit: true,
+            isWorktree: false,
+            root: wtRepo,
+            commonDir: `${wtRepo}/.git`,
+            repoIdentity: "github.com/acme/core-repo",
+          },
+          [`local::${persistedOnlySub}`]: {
+            isGit: true,
+            isWorktree: true,
+            root: persistedOnlySub,
+            commonDir: `${persistedOnlyA}/.git`,
+          },
+          [`local::${persistedOnlyA}`]: {
+            isGit: true,
+            isWorktree: false,
+            root: persistedOnlyA,
+            commonDir: `${persistedOnlyA}/.git`,
+          },
+          [`local::${soloRepo}`]: { isGit: true, isWorktree: false, root: soloRepo },
+        };
+        d.projects = {
+          ...(d.projects || {}),
+          [`local::${wtRepo}`]: {
+            key: `local::${wtRepo}`,
+            machine: null,
+            name: "Core Custom",
+            folder: wtRepo,
+            customName: true,
+          },
+          [`local::${persistedOnlyA}`]: {
+            key: `local::${persistedOnlyA}`,
+            machine: null,
+            name: "Persisted Main",
+            folder: persistedOnlyA,
+            customName: true,
+            color: "#3b82f6",
+          },
+          [`local::${persistedOnlySub}`]: {
+            key: `local::${persistedOnlySub}`,
+            machine: null,
+            name: "Sub",
+            folder: persistedOnlySub,
+          },
+        };
+      });
+
+      // O(P+S) getAllProjects & getUnifiedProjects correctness
+      const projsV = core.getAllProjects();
+      const coreProj = projsV.find((p) => p.spaceIds?.includes("sp-core-wt"));
+      assert.equal(coreProj?.name, "Core Custom", "getAllProjects matches persisted repo via commonDir index");
+      const persistedHit = projsV.find((p) => p.folder === persistedOnlyA);
+      assert.equal(
+        projsV.some((p) => p.folder === persistedOnlySub),
+        false,
+        "getAllProjects excludes worktree persisted entry already merged into persistedOnlyA"
+      );
+      assert.ok(persistedHit?.persisted, "persisted-to-persisted commonDir match retains primary entry");
+      const soloProj = projsV.find((p) => p.spaceIds?.includes("sp-solo") && p.spaceIds?.includes("sp-managed-wt"));
+      assert.ok(soloProj, "getAllProjects merges isManagedWorktree space into unique parent repo");
+      const unifiedSolo = core.getUnifiedProjects().find((u) => u.spaceIds.includes("sp-solo"));
+      assert.ok(
+        unifiedSolo?.memberKeys.includes("wt:local:solo-repo"),
+        "getUnifiedProjects preserves collapsed worktree aliasKeys across cached getAllProjects"
+      );
+
+      // Frame snapshot FFI deduplication + read-after-write + nested/exception cleanup
+      const counts = { shared: 0, window: 0, settings: 0, spaces: 0, home: 0 };
+      const wrapGetter = (prop, origDesc) => {
+        const val = origDesc && "value" in origDesc ? origDesc.value : host[prop];
+        Object.defineProperty(host, prop, {
+          configurable: true,
+          enumerable: true,
+          get() {
+            counts[prop]++;
+            return val;
+          },
+        });
+      };
+      host.shared.get = (k) => {
+        counts.shared++;
+        return origSharedGet(k);
+      };
+      wrapGetter("window", origWinDesc);
+      wrapGetter("settings", origSetDesc);
+      wrapGetter("spaces", origSpacesDesc);
+      wrapGetter("home", origHomeDesc);
+      try {
+        core.withFrameSnapshot(() => {
+          for (let i = 0; i < 10; i++) {
+            core.getSettings();
+            core.getState();
+            core.getAllProjects();
+            core.getUnifiedProjects();
+            core.findUnifiedProjectByKey(`local::${wtRepo}`);
+            core.getLocalHostLabel();
+            core.isTabPendingDeletion("tab-v-none");
+            core.C();
+            core.getActiveLocale();
+          }
+          assert.ok(counts.shared <= 14, `Part V: 10x core queries read shared() <= 14 times (got ${counts.shared})`);
+          assert.equal(counts.window, 1, "Part V: host.window() read once per frame");
+          assert.equal(counts.settings, 1, "Part V: host.settings() read once per frame");
+          assert.equal(counts.spaces, 1, "Part V: host.spaces() read once per frame");
+          assert.equal(counts.home, 1, "Part V: host.home() read once per frame");
+
+          // Nested re-entrant withFrameSnapshot keeps outer cache until outer exits, and setShared invalidates immediately
+          let thrown = false;
+          try {
+            core.withFrameSnapshot(() => {
+              core.mutateUi((u) => {
+                u.settledVisibleCount = 27;
+              });
+              assert.equal(core.getUi().settledVisibleCount, 27, "Part V: read-after-write sees mutateUi inside frame");
+              assert.equal(
+                core.getState().ui.settledVisibleCount,
+                27,
+                "Part V: getState() reflects mutateUi inside frame"
+              );
+              throw new Error("nested boom");
+            });
+          } catch (e) {
+            thrown = e?.message === "nested boom";
+          }
+          assert.ok(thrown, "Part V: rethrows exception from nested frame");
+          // Outer snapshot still intact until outer returns:
+          const beforeOutShared = counts.shared;
+          core.getSettings();
+          assert.equal(counts.shared, beforeOutShared, "Part V: outer snapshot survives inner unwind");
+        });
+
+        // After outer exit, next read hits host again (no leaked snapshot)
+        const afterExitShared = counts.shared;
+        core.getSettings();
+        assert.ok(counts.shared > afterExitShared, "Part V: frame snapshot cleared cleanly on exit");
+      } finally {
+        host.shared.get = origSharedGet;
+        if (origWinDesc) Object.defineProperty(host, "window", origWinDesc);
+        if (origSetDesc) Object.defineProperty(host, "settings", origSetDesc);
+        if (origSpacesDesc) Object.defineProperty(host, "spaces", origSpacesDesc);
+        if (origHomeDesc) Object.defineProperty(host, "home", origHomeDesc);
+      }
+
+      // deriveProjectPlateColors memoization equivalence
+      const pDarkA = core.deriveProjectPlateColors(null, 42, true);
+      const pDarkB = core.deriveProjectPlateColors(null, 42 + 16, true);
+      const pHex1 = core.deriveProjectPlateColors("#4C8BF5", 1, false);
+      const pHex2 = core.deriveProjectPlateColors("  #4c8bf5 ", 99, false);
+      assert.deepEqual(pDarkA, pDarkB, "Part V: deriveProjectPlateColors memoizes identically across curated index");
+      assert.deepEqual(pHex1, pHex2, "Part V: deriveProjectPlateColors memoizes normalized custom hex");
+      assert.ok(pDarkA.plateBg && pDarkA.plateBorder && pDarkA.ink, "Part V: plate colors populated");
+
+      host.spaces = savedSpacesV;
+      core.mutateState((d) => {
+        Object.assign(d, savedStateV);
+      });
+      console.log(
+        "PASS Part V: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo & O(P+S) getAllProjects"
+      );
+    }
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });

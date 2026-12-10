@@ -9,14 +9,11 @@ import {
   focused,
   machines,
   layout,
-  settings as hostSettings,
-  home,
   checking,
   run,
   openOverlay,
   closeOverlay,
   nextCommand,
-  shared,
   setShared,
 } from "herdr";
 import {
@@ -102,6 +99,9 @@ import {
   zedBtn,
   t,
   getActiveLocale,
+  withFrameSnapshot,
+  frameShared as shared,
+  frameHostSettings as hostSettings,
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
@@ -182,6 +182,7 @@ type SidebarProjectGroup = SidebarProjectEntry & {
 
 interface SidebarModelCache {
   sig: string;
+  nextTimeTransitionAt: number | null;
   projectsMap: Map<string, SidebarProjectEntry>;
   projectList: SidebarProjectEntry[];
   attnRows: ClassifiedThread[];
@@ -1266,6 +1267,7 @@ export default class KeepSidebar extends View {
                   isScratch: item.isScratch,
                   size: 16,
                   c,
+                  showFavicons: s.showRepoFavicons !== false,
                   color: item.projectColor,
                   faviconPath: item.projectFavicon,
                   faviconMachine: item.projectFaviconMachine,
@@ -1617,6 +1619,7 @@ export default class KeepSidebar extends View {
                           isScratch: item.isScratch,
                           size: 16,
                           c,
+                          showFavicons: s.showRepoFavicons !== false,
                           opacity: mode === "settled" && !isSel && !isHov ? 0.55 : 1,
                           color: item.projectColor,
                           faviconPath: item.projectFavicon,
@@ -1715,359 +1718,434 @@ export default class KeepSidebar extends View {
   }
 
   render(cx: Context): Element {
-    const now = Date.now();
-    if (isSidebarHidden()) {
-      this.syncWorkingTimer([], [], now, cx);
-      this._motionPrev = null;
-      this.clearMoves();
-      return div();
-    }
-
-    this._waitingRows = [];
-    const s = getSettings();
-    const st = getState();
-    const allSpaces = spaces();
-    const allPanes = panes();
-    const allTerms = terminals();
-    const allAgents = agents();
-    const allMachines = machines();
-    const curFocused = focused();
-
-    const panesByTab = new Map<string, ReturnType<typeof panes>>();
-    for (const p of allPanes) {
-      if (!p?.tab) continue;
-      let arr = panesByTab.get(p.tab);
-      if (!arr) {
-        arr = [];
-        panesByTab.set(p.tab, arr);
+    return withFrameSnapshot(() => {
+      const now = Date.now();
+      if (isSidebarHidden()) {
+        this.syncWorkingTimer([], [], now, cx);
+        this._motionPrev = null;
+        this.clearMoves();
+        return div();
       }
-      arr.push(p);
-    }
 
-    const dStatus = getDaemonStatus();
-    const dPeers = getDaemonPeers();
-    const activePopup = shared("keep.activePopup") as ActivePopupState | null;
-    const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
-    const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
-    const machinesSig = [
-      allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
-      (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|"),
-    ].join("||");
-    const liveSig = [
-      curFocused?.tab || "",
-      daemonSig,
-      allSpaces
-        .map(
-          (sp) =>
-            `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`
-        )
-        .join(";"),
-      allPanes
-        .map(
-          (p) =>
-            `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}`
-        )
-        .join(";"),
-      allTerms
-        .map(
-          (t) =>
-            `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.turn || 0}:${t.state}`
-        )
-        .join(";"),
-      allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}:${a.since || 0}`).join(";"),
-      Object.entries(st.threads || {})
-        .map(
-          ([id, m]) =>
-            `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.jsonlTitle || ""}:${m.snapshot?.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
-        )
-        .join(";"),
-      Object.entries(st.projects || {})
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}:${v?.icon || ""}`)
-        .join(","),
-      st.ui?.toast?.id || "",
-      st.ui?.checkingResult ? "checking-result" : "",
-    ].join("||");
+      this._waitingRows = [];
+      const s = getSettings();
+      const st = getState();
+      const allSpaces = spaces();
+      const allPanes = panes();
+      const allTerms = terminals();
+      const allAgents = agents();
+      const allMachines = machines();
+      const curFocused = focused();
 
-    const activeLocale = getActiveLocale();
-    if (!checking() && activeLocale !== this._searchLocale && !this._localeSyncPending) {
-      this._localeSyncPending = true;
-      this._scope?.spawn(async (c2, isClosed) => {
-        await c2.sleep(0);
-        this._localeSyncPending = false;
-        if (isClosed()) return;
-        this.syncSearchLocale();
-        c2.notify();
-      });
-    }
-
-    const c = C();
-    const quiet = Boolean(s.uxQuietChrome);
-    const activeTabId = st.ui?.projectHomeKey
-      ? null
-      : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
-    const rawQuery = this.searchQuery || st.ui.searchQuery || "";
-    const q = rawQuery.trim().toLowerCase();
-    const projFilter = st.ui.projectFilter || null;
-    const settledLimit = st.ui.settledVisibleCount || 10;
-    const expandedSettled = Boolean(st.ui.expandedOlderSettled);
-    const localHostLabel = getLocalHostLabel();
-
-    const cacheSig = [
-      liveSig,
-      machinesSig,
-      JSON.stringify(shared("keep.machineHomes") || {}),
-      JSON.stringify(shared("keep.remoteMachineEffective") || {}),
-      localHostLabel,
-      activeLocale,
-      q,
-      projFilter || "",
-      c.isDark ? 1 : 0,
-      s.sidebarWorkingShelfEnabled ? 1 : 0,
-      s.uxGroupAttention ? 1 : 0,
-      s.sidebarProjectGroupingMode || "",
-      s.sidebarThreadSortOrder || "",
-      s.sidebarProjectSortOrder || "",
-      s.boringSidebarEnabled ? 1 : 0,
-      s.showRepoFavicons !== false ? 1 : 0,
-      s.boringSidebarMultilineRows ? 1 : 0,
-      s.workingHysteresisMs || 0,
-      (s.collapsedProjectKeys || []).join(","),
-      JSON.stringify(s.collapsedShelves || {}),
-      st.ui?.projectHomeKey || "",
-      settledLimit,
-      expandedSettled ? 1 : 0,
-      Object.entries(st.gitCache || {})
-        .map(
-          ([k, g]) =>
-            `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}:${g?.repoIdentity || ""}`
-        )
-        .join(";"),
-      Object.entries(st.prCache || {})
-        .map(
-          ([k, p]) =>
-            `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`
-        )
-        .join(";"),
-      Object.entries(st.liveViews || {})
-        .map(
-          ([k, v]) =>
-            `${k}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}`
-        )
-        .join(";"),
-      Math.floor(now / 15000),
-    ].join("#");
-
-    let model = this._modelCache?.sig === cacheSig ? this._modelCache : null;
-    if (!model) {
-      const termMap = new Map(allTerms.map((t) => [t.address, t]));
-      const agentMap = new Map(allAgents.map((a) => [a.address, a]));
-      const items: ClassifiedThread[] = [];
-      const projectsMap = new Map<string, SidebarProjectEntry>();
-      const memberToUnified = new Map<string, string>();
-      const spaceToUnified = new Map<string, string>();
-      const unifiedList = getUnifiedProjects(st, allSpaces);
-      for (const up of unifiedList) {
-        const primaryB = up.bindings[0] || null;
-        for (const mk of up.memberKeys || [up.projectId]) {
-          memberToUnified.set(mk, up.projectId);
+      const panesByTab = new Map<string, ReturnType<typeof panes>>();
+      for (const p of allPanes) {
+        if (!p?.tab) continue;
+        let arr = panesByTab.get(p.tab);
+        if (!arr) {
+          arr = [];
+          panesByTab.set(p.tab, arr);
         }
-        for (const sid of up.spaceIds || []) {
-          spaceToUnified.set(sid, up.projectId);
-        }
-        projectsMap.set(up.projectId, {
-          key: up.projectId,
-          persistedKey: primaryB?.persistedKey || null,
-          persisted: up.bindings.some((b) => b.persisted),
-          machine: up.bindings.length === 1 ? (primaryB?.machine ?? null) : null,
-          name: up.name,
-          folder: primaryB?.folder || "",
-          root: primaryB?.root || "",
-          commonDir: primaryB?.commonDir || null,
-          color: up.color,
-          customColor: up.customColor,
-          faviconPath: up.faviconPath,
-          faviconMachine: up.faviconMachine ?? null,
-          icon: up.icon || null,
-          repoIdentity: up.repoIdentity || null,
-          isScratch: up.isScratch,
-          spaceIds: [...(up.spaceIds || [])],
-          memberKeys: [...(up.memberKeys || [up.projectId])],
-          hostCount: up.hostCount || 1,
-          bindingCount: up.bindingCount || up.bindings.length,
-          bindings: up.bindings,
-          isMultiMachine: up.bindings.length > 1,
-          isMultiHost: Boolean(up.isMultiHost),
-          isMultiBinding: Boolean(up.isMultiBinding),
-          remote: up.remote || null,
-          updatedAt: up.updatedAt,
-          createdAt: up.createdAt,
-          rows: [],
-          totalThreads: 0,
+        arr.push(p);
+      }
+
+      const dStatus = getDaemonStatus();
+      const dPeers = getDaemonPeers();
+      const activePopup = shared("keep.activePopup") as ActivePopupState | null;
+      const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
+      const stateRev = Number(shared("keep.stateRev")) || 0;
+      const outboxArr = shared("keep.rpcOutbox") as any[] | null;
+      const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
+      const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
+      const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
+      const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
+      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
+      const machinesSig = [
+        allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
+        useDetailedDomainSig
+          ? (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|")
+          : "",
+      ].join("||");
+      const sigProg = (raw: any) =>
+        !raw
+          ? ""
+          : typeof raw === "string"
+            ? raw
+            : `${raw.key || ""}:${raw.name || ""}:${raw.shell ? 1 : 0}:${raw.agent ? 1 : 0}`;
+      const liveSig = [
+        curFocused?.tab || "",
+        daemonSig,
+        allSpaces
+          .map(
+            (sp) =>
+              `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`
+          )
+          .join(";"),
+        allPanes
+          .map(
+            (p: Record<string, any>) =>
+              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`
+          )
+          .join(";"),
+        allTerms
+          .map(
+            (t: Record<string, any>) =>
+              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${t.agent_title || ""}:${t.report?.title || ""}:${t.title || ""}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`
+          )
+          .join(";"),
+        allAgents
+          .map(
+            (a: Record<string, any>) =>
+              `${a.address}:${a.status}:${a.status_kind || ""}:${a.title || ""}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`
+          )
+          .join(";"),
+        useDetailedDomainSig
+          ? Object.entries(st.threads || {})
+              .map(
+                ([id, m]) =>
+                  `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.jsonlTitle || ""}:${m.snapshot?.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+              )
+              .join(";")
+          : `rev:${stateRev}`,
+        useDetailedDomainSig
+          ? Object.entries(st.projects || {})
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}:${v?.icon || ""}`)
+              .join(",")
+          : "",
+        st.ui?.toast?.id || "",
+        st.ui?.checkingResult ? "checking-result" : "",
+      ].join("||");
+
+      const activeLocale = getActiveLocale();
+      if (!checking() && activeLocale !== this._searchLocale && !this._localeSyncPending) {
+        this._localeSyncPending = true;
+        this._scope?.spawn(async (c2, isClosed) => {
+          await c2.sleep(0);
+          this._localeSyncPending = false;
+          if (isClosed()) return;
+          this.syncSearchLocale();
+          c2.notify();
         });
       }
-      for (const sp of allSpaces) {
-        const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
-        const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
-        const mappedKey =
-          memberToUnified.get(proj.key) ||
-          spaceToUnified.get(sp.id) ||
-          findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
-          proj.key;
-        if (proj.isScratch && !projectsMap.has(mappedKey)) {
-          projectsMap.set(mappedKey, {
-            ...proj,
-            key: mappedKey,
-            persisted: false,
-            persistedKey: null,
-            spaceIds: [sp.id],
-            updatedAt: 0,
-            createdAt: Infinity,
+
+      const c = C();
+      const quiet = Boolean(s.uxQuietChrome);
+      const activeTabId = st.ui?.projectHomeKey
+        ? null
+        : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+      const rawQuery = this.searchQuery || st.ui.searchQuery || "";
+      const q = rawQuery.trim().toLowerCase();
+      const projFilter = st.ui.projectFilter || null;
+      const settledLimit = st.ui.settledVisibleCount || 10;
+      const expandedSettled = Boolean(st.ui.expandedOlderSettled);
+      const localHostLabel = getLocalHostLabel();
+
+      const cacheSig = [
+        liveSig,
+        machinesSig,
+        JSON.stringify(shared("keep.machineHomes") || {}),
+        JSON.stringify(shared("keep.remoteMachineEffective") || {}),
+        localHostLabel,
+        activeLocale,
+        q,
+        projFilter || "",
+        c.isDark ? 1 : 0,
+        s.sidebarWorkingShelfEnabled ? 1 : 0,
+        s.uxGroupAttention ? 1 : 0,
+        s.sidebarProjectGroupingMode || "",
+        s.sidebarThreadSortOrder || "",
+        s.sidebarProjectSortOrder || "",
+        s.boringSidebarEnabled ? 1 : 0,
+        s.showRepoFavicons !== false ? 1 : 0,
+        s.boringSidebarMultilineRows ? 1 : 0,
+        s.workingHysteresisMs || 0,
+        (s.collapsedProjectKeys || []).join(","),
+        JSON.stringify(s.collapsedShelves || {}),
+        st.ui?.projectHomeKey || "",
+        settledLimit,
+        expandedSettled ? 1 : 0,
+        useDetailedDomainSig
+          ? Object.entries(st.gitCache || {})
+              .map(
+                ([k, g]) =>
+                  `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}:${g?.repoIdentity || ""}`
+              )
+              .join(";")
+          : "",
+        useDetailedDomainSig
+          ? Object.entries(st.prCache || {})
+              .map(
+                ([k, p]) =>
+                  `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`
+              )
+              .join(";")
+          : "",
+        useDetailedDomainSig
+          ? Object.entries(st.liveViews || {})
+              .map(
+                ([k, v]) =>
+                  `${k}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}`
+              )
+              .join(";")
+          : "",
+      ].join("#");
+
+      let model =
+        this._modelCache?.sig === cacheSig &&
+        (this._modelCache.nextTimeTransitionAt == null || now < this._modelCache.nextTimeTransitionAt)
+          ? this._modelCache
+          : null;
+      if (!model) {
+        let nextTimeTransitionAt = Infinity;
+        const termMap = new Map(allTerms.map((t) => [t.address, t]));
+        const agentMap = new Map(allAgents.map((a) => [a.address, a]));
+        const items: ClassifiedThread[] = [];
+        const projectsMap = new Map<string, SidebarProjectEntry>();
+        const memberToUnified = new Map<string, string>();
+        const spaceToUnified = new Map<string, string>();
+        const unifiedList = getUnifiedProjects(st, allSpaces);
+        for (const up of unifiedList) {
+          const primaryB = up.bindings[0] || null;
+          for (const mk of up.memberKeys || [up.projectId]) {
+            memberToUnified.set(mk, up.projectId);
+          }
+          for (const sid of up.spaceIds || []) {
+            spaceToUnified.set(sid, up.projectId);
+          }
+          projectsMap.set(up.projectId, {
+            key: up.projectId,
+            persistedKey: primaryB?.persistedKey || null,
+            persisted: up.bindings.some((b) => b.persisted),
+            machine: up.bindings.length === 1 ? (primaryB?.machine ?? null) : null,
+            name: up.name,
+            folder: primaryB?.folder || "",
+            root: primaryB?.root || "",
+            commonDir: primaryB?.commonDir || null,
+            color: up.color,
+            customColor: up.customColor,
+            faviconPath: up.faviconPath,
+            faviconMachine: up.faviconMachine ?? null,
+            icon: up.icon || null,
+            repoIdentity: up.repoIdentity || null,
+            isScratch: up.isScratch,
+            spaceIds: [...(up.spaceIds || [])],
+            memberKeys: [...(up.memberKeys || [up.projectId])],
+            hostCount: up.hostCount || 1,
+            bindingCount: up.bindingCount || up.bindings.length,
+            bindings: up.bindings,
+            isMultiMachine: up.bindings.length > 1,
+            isMultiHost: Boolean(up.isMultiHost),
+            isMultiBinding: Boolean(up.isMultiBinding),
+            remote: up.remote || null,
+            updatedAt: up.updatedAt,
+            createdAt: up.createdAt,
             rows: [],
             totalThreads: 0,
           });
         }
-        const pEntry = projectsMap.get(mappedKey);
-        for (const tab of sp.tabs || []) {
-          if (isTabPendingDeletion(tab.id)) continue;
-          const tabPanes = panesByTab.get(tab.id) || [];
-          const item = classifyThread(
-            tab,
-            sp,
-            lookupThreadMeta(st.threads, tab.id),
-            s,
-            st,
-            tabPanes,
-            termMap,
-            now,
-            agentMap,
-            c
-          );
-          item.projectKey = mappedKey;
-          item.projectName = pEntry?.name || proj.name;
-          item.projectColor = pEntry?.color || null;
-          item.projectFavicon = pEntry?.faviconPath || "";
-          item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
-          item.projectIcon = pEntry?.icon || null;
-          item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
-          items.push(item);
-          if (!item.archived && pEntry) {
-            pEntry.totalThreads += 1;
-            pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.lastActivityAt || item.updatedAt);
-            pEntry.createdAt = Math.min(pEntry.createdAt || Infinity, item.createdAt);
+        for (const sp of allSpaces) {
+          const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
+          const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
+          const mappedKey =
+            memberToUnified.get(proj.key) ||
+            spaceToUnified.get(sp.id) ||
+            findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
+            proj.key;
+          if (proj.isScratch && !projectsMap.has(mappedKey)) {
+            projectsMap.set(mappedKey, {
+              ...proj,
+              key: mappedKey,
+              persisted: false,
+              persistedKey: null,
+              spaceIds: [sp.id],
+              updatedAt: 0,
+              createdAt: Infinity,
+              rows: [],
+              totalThreads: 0,
+            });
+          }
+          const pEntry = projectsMap.get(mappedKey);
+          for (const tab of sp.tabs || []) {
+            if (isTabPendingDeletion(tab.id)) continue;
+            const tabPanes = panesByTab.get(tab.id) || [];
+            const item = classifyThread(
+              tab,
+              sp,
+              lookupThreadMeta(st.threads, tab.id),
+              s,
+              st,
+              tabPanes,
+              termMap,
+              now,
+              agentMap,
+              c
+            );
+            item.projectKey = mappedKey;
+            item.projectName = pEntry?.name || proj.name;
+            item.projectColor = pEntry?.color || null;
+            item.projectFavicon = pEntry?.faviconPath || "";
+            item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
+            item.projectIcon = pEntry?.icon || null;
+            item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
+            const m = item.meta;
+            if (
+              m?.snoozedUntil != null &&
+              !m?.wokeFromSnooze &&
+              m.snoozedUntil > now &&
+              m.snoozedUntil < nextTimeTransitionAt
+            ) {
+              nextTimeTransitionAt = m.snoozedUntil;
+            }
+            if (!item.isWorkingNow && m?.workingLeftAt != null && (s.workingHysteresisMs || 0) > 0) {
+              const hystEnd = m.workingLeftAt + (s.workingHysteresisMs || 0);
+              if (hystEnd > now && hystEnd < nextTimeTransitionAt) {
+                nextTimeTransitionAt = hystEnd;
+              }
+            }
+            items.push(item);
+            if (!item.archived && pEntry) {
+              pEntry.totalThreads += 1;
+              pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.lastActivityAt || item.updatedAt);
+              pEntry.createdAt = Math.min(pEntry.createdAt || Infinity, item.createdAt);
+            }
           }
         }
+
+        const archivedIds = new Set<string>(
+          items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
+        );
+        for (const m of Object.values(st.threads || {})) {
+          if (m?.archivedAt != null && m.id && !isTabPendingDeletion(m.id)) archivedIds.add(m.id);
+        }
+        const archivedCount = archivedIds.size;
+        const openPrUrls = new Set<string>();
+        for (const p of Object.values(st.prCache || {}) as any[]) {
+          if (!p || p.none || p.state !== "OPEN") continue;
+          const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
+            .trim()
+            .replace(/\/+$/, "")
+            .toLowerCase();
+          if (k) openPrUrls.add(k);
+        }
+        const openPrCount = openPrUrls.size;
+
+        const resolvedFilterKey =
+          projFilter && projFilter !== SCRATCH_PROJECT_KEY
+            ? memberToUnified.get(projFilter) ||
+              findUnifiedProjectByKey(projFilter, st, allSpaces)?.projectId ||
+              projFilter
+            : projFilter;
+
+        const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
+        const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
+
+        const attnSet = new Set<string>();
+        const attnRows = s.uxGroupAttention
+          ? visible
+              .filter(
+                (i) =>
+                  !i.settled &&
+                  !i.snoozedActive &&
+                  (i.isBlocked || this.isWokeAttention(i) || i.unread || i.liveStatus === "completed")
+              )
+              .sort((a, b) => b[sortBy] - a[sortBy])
+          : [];
+        for (const a of attnRows) attnSet.add(a.tabId);
+
+        const activeUrgency = (item: ClassifiedThread): number => {
+          const eff = item.liveView?.effectiveStatus || item.liveStatus;
+          if (eff === "pending_approval") return 6;
+          if (eff === "awaiting_input") return 5;
+          if (eff === "failed") return 4;
+          if (this.isWokeAttention(item)) return 3;
+          if (eff === "plan_ready") return 2;
+          return 0;
+        };
+        const workingRows = visible
+          .filter((i) => i.shelf === "working" && !attnSet.has(i.tabId))
+          .sort((a, b) => b[sortBy] - a[sortBy]);
+        const pinnedRows = visible
+          .filter((i) => i.shelf === "pinned" && !attnSet.has(i.tabId))
+          .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
+        const activeRows = visible
+          .filter((i) => i.shelf === "active" && !attnSet.has(i.tabId))
+          .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
+        const snoozedRows = visible
+          .filter((i) => i.shelf === "snoozed" && !attnSet.has(i.tabId))
+          .sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
+        const settledRows = visible
+          .filter((i) => i.shelf === "settled" && !attnSet.has(i.tabId))
+          .sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
+
+        const searchMatches = q
+          ? visible
+              .filter((i) => {
+                const hostStr = formatHostLabel(i.machine ?? null).toLowerCase();
+                return (
+                  i.title.toLowerCase().includes(q) ||
+                  (i.projectName || "").toLowerCase().includes(q) ||
+                  (i.branch || "").toLowerCase().includes(q) ||
+                  (i.agent.name || "").toLowerCase().includes(q) ||
+                  hostStr.includes(q)
+                );
+              })
+              .sort((a, b) => b[sortBy] - a[sortBy])
+          : [];
+
+        const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
+        const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
+
+        const filteredProjects = Array.from(projectsMap.values()).filter(
+          (p) => !resolvedFilterKey || p.key === resolvedFilterKey
+        );
+        const projectGroups: SidebarProjectGroup[] = filteredProjects.map(
+          (p): SidebarProjectGroup => ({
+            ...p,
+            rows: [...pinnedRows, ...activeRows, ...workingRows]
+              .filter((r) => r.projectKey === p.key)
+              .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
+            attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
+          })
+        );
+        projectGroups.sort((a, b) =>
+          s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
+        );
+
+        const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
+        const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
+        const filterName =
+          resolvedFilterKey === SCRATCH_PROJECT_KEY
+            ? t("common.noProject")
+            : filterProject?.name || t("common.project");
+
+        model = {
+          sig: cacheSig,
+          nextTimeTransitionAt: Number.isFinite(nextTimeTransitionAt) ? nextTimeTransitionAt : null,
+          projectsMap,
+          projectList: Array.from(projectsMap.values()),
+          attnRows,
+          workingRows,
+          pinnedRows,
+          activeRows,
+          snoozedRows,
+          settledRows,
+          searchMatches,
+          shownSettled,
+          hasMoreSettled,
+          projectGroups,
+          archivedCount,
+          openPrCount,
+          hasBottomShelves,
+          filterProject,
+          filterName,
+          resolvedFilterKey,
+        };
+        this._modelCache = model;
       }
 
-      const archivedIds = new Set<string>(
-        items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
-      );
-      for (const m of Object.values(st.threads || {})) {
-        if (m?.archivedAt != null && m.id && !isTabPendingDeletion(m.id)) archivedIds.add(m.id);
-      }
-      const archivedCount = archivedIds.size;
-      const openPrUrls = new Set<string>();
-      for (const p of Object.values(st.prCache || {}) as any[]) {
-        if (!p || p.none || p.state !== "OPEN") continue;
-        const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
-          .trim()
-          .replace(/\/+$/, "")
-          .toLowerCase();
-        if (k) openPrUrls.add(k);
-      }
-      const openPrCount = openPrUrls.size;
-
-      const resolvedFilterKey =
-        projFilter && projFilter !== SCRATCH_PROJECT_KEY
-          ? memberToUnified.get(projFilter) ||
-            findUnifiedProjectByKey(projFilter, st, allSpaces, s)?.projectId ||
-            projFilter
-          : projFilter;
-
-      const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
-      const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
-
-      const attnSet = new Set<string>();
-      const attnRows = s.uxGroupAttention
-        ? visible
-            .filter(
-              (i) =>
-                !i.settled &&
-                !i.snoozedActive &&
-                (i.isBlocked || this.isWokeAttention(i) || i.unread || i.liveStatus === "completed")
-            )
-            .sort((a, b) => b[sortBy] - a[sortBy])
-        : [];
-      for (const a of attnRows) attnSet.add(a.tabId);
-
-      const activeUrgency = (item: ClassifiedThread): number => {
-        const eff = item.liveView?.effectiveStatus || item.liveStatus;
-        if (eff === "pending_approval") return 6;
-        if (eff === "awaiting_input") return 5;
-        if (eff === "failed") return 4;
-        if (this.isWokeAttention(item)) return 3;
-        if (eff === "plan_ready") return 2;
-        return 0;
-      };
-      const workingRows = visible
-        .filter((i) => i.shelf === "working" && !attnSet.has(i.tabId))
-        .sort((a, b) => b[sortBy] - a[sortBy]);
-      const pinnedRows = visible
-        .filter((i) => i.shelf === "pinned" && !attnSet.has(i.tabId))
-        .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
-      const activeRows = visible
-        .filter((i) => i.shelf === "active" && !attnSet.has(i.tabId))
-        .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
-      const snoozedRows = visible
-        .filter((i) => i.shelf === "snoozed" && !attnSet.has(i.tabId))
-        .sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
-      const settledRows = visible
-        .filter((i) => i.shelf === "settled" && !attnSet.has(i.tabId))
-        .sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
-
-      const searchMatches = q
-        ? visible
-            .filter((i) => {
-              const hostStr = formatHostLabel(i.machine ?? null).toLowerCase();
-              return (
-                i.title.toLowerCase().includes(q) ||
-                (i.projectName || "").toLowerCase().includes(q) ||
-                (i.branch || "").toLowerCase().includes(q) ||
-                (i.agent.name || "").toLowerCase().includes(q) ||
-                hostStr.includes(q)
-              );
-            })
-            .sort((a, b) => b[sortBy] - a[sortBy])
-        : [];
-
-      const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
-      const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
-
-      const filteredProjects = Array.from(projectsMap.values()).filter(
-        (p) => !resolvedFilterKey || p.key === resolvedFilterKey
-      );
-      const projectGroups: SidebarProjectGroup[] = filteredProjects.map(
-        (p): SidebarProjectGroup => ({
-          ...p,
-          rows: [...pinnedRows, ...activeRows, ...workingRows]
-            .filter((r) => r.projectKey === p.key)
-            .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
-          attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
-        })
-      );
-      projectGroups.sort((a, b) =>
-        s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
-      );
-
-      const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
-      const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
-      const filterName =
-        resolvedFilterKey === SCRATCH_PROJECT_KEY ? t("common.noProject") : filterProject?.name || t("common.project");
-
-      model = {
-        sig: cacheSig,
+      const {
         projectsMap,
-        projectList: Array.from(projectsMap.values()),
+        projectList,
         attnRows,
         workingRows,
         pinnedRows,
@@ -2084,107 +2162,139 @@ export default class KeepSidebar extends View {
         filterProject,
         filterName,
         resolvedFilterKey,
+      } = model;
+      this._lastSearchFirstMatch = searchMatches[0] || null;
+      const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
+        (i) => i.isWorkingNow && i.workingSince
+      );
+
+      const shortcut = buildShortcutMap();
+      const secCollapsed = (k: string) => isSectionCollapsed(st, k);
+      const toast = st.ui.toast as Record<string, any> | null | undefined;
+      const resultMessage = toast?.message ?? (st.ui.checkingResult ? t("toast.checkingResult") : null);
+
+      const footerBadgeBtn = (
+        id: string,
+        icon: string,
+        tip: string,
+        countBadge: number,
+        onClick: (ev: ClickEvent, cx: Context) => void,
+        notifDot = false
+      ): Element =>
+        h_flex()
+          .id(id)
+          .relative()
+          .h(28)
+          .min_w(countBadge > 0 ? 40 : 28)
+          .px(countBadge > 0 ? 7 : 0)
+          .rounded(0)
+          .gap(5)
+          .items_center()
+          .justify_center()
+          .opacity(quiet ? 0.68 : 1)
+          .cursor_pointer()
+          .tooltip(tip)
+          .hover((sh) => sh.bg(c.hover).opacity(1))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(onClick)
+          .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
+          .when(countBadge > 0, (el) =>
+            el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
+          )
+          .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked)));
+
+      // Use normal-flow v_flex for Search & By-Project modes (zero position collision),
+      // and deterministic .spring("top") canvas only for Inbox mode.
+      const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
+      const topFlowNodes: Element[] = [];
+      let topCursorY = 0;
+      const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
+      const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ClassifiedThread; sec: string }> = [];
+      const topHiddenRows: Array<{ item: ClassifiedThread; y: number; h: number }> = [];
+      const seenTopTabs = new Set<string>();
+      const pushTopHdr = (key: string, h: number, node: Element) => {
+        topHdrEntries.push({ key, y: topCursorY, h, node });
+        topCursorY += h;
       };
-      this._modelCache = model;
-    }
+      const pushTopRow = (item: ClassifiedThread, h: number, sec: string) => {
+        if (seenTopTabs.has(item.tabId)) return;
+        seenTopTabs.add(item.tabId);
+        topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, item, sec });
+        topCursorY += h;
+      };
 
-    const {
-      projectsMap,
-      projectList,
-      attnRows,
-      workingRows,
-      pinnedRows,
-      activeRows,
-      snoozedRows,
-      settledRows,
-      searchMatches,
-      shownSettled,
-      hasMoreSettled,
-      projectGroups,
-      archivedCount,
-      openPrCount,
-      hasBottomShelves,
-      filterProject,
-      filterName,
-      resolvedFilterKey,
-    } = model;
-    this._lastSearchFirstMatch = searchMatches[0] || null;
-    const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
-      (i) => i.isWorkingNow && i.workingSince
-    );
-
-    const shortcut = buildShortcutMap();
-    const secCollapsed = (k: string) => isSectionCollapsed(st, k);
-    const toast = st.ui.toast as Record<string, any> | null | undefined;
-    const resultMessage = toast?.message ?? (st.ui.checkingResult ? t("toast.checkingResult") : null);
-
-    const footerBadgeBtn = (
-      id: string,
-      icon: string,
-      tip: string,
-      countBadge: number,
-      onClick: (ev: ClickEvent, cx: Context) => void,
-      notifDot = false
-    ): Element =>
-      h_flex()
-        .id(id)
-        .relative()
-        .h(28)
-        .min_w(countBadge > 0 ? 40 : 28)
-        .px(countBadge > 0 ? 7 : 0)
-        .rounded(0)
-        .gap(5)
-        .items_center()
-        .justify_center()
-        .opacity(quiet ? 0.68 : 1)
-        .cursor_pointer()
-        .tooltip(tip)
-        .hover((sh) => sh.bg(c.hover).opacity(1))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(onClick)
-        .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
-        .when(countBadge > 0, (el) =>
-          el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
-        )
-        .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked)));
-
-    // Use normal-flow v_flex for Search & By-Project modes (zero position collision),
-    // and deterministic .spring("top") canvas only for Inbox mode.
-    const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
-    const topFlowNodes: Element[] = [];
-    let topCursorY = 0;
-    const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
-    const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ClassifiedThread; sec: string }> = [];
-    const topHiddenRows: Array<{ item: ClassifiedThread; y: number; h: number }> = [];
-    const seenTopTabs = new Set<string>();
-    const pushTopHdr = (key: string, h: number, node: Element) => {
-      topHdrEntries.push({ key, y: topCursorY, h, node });
-      topCursorY += h;
-    };
-    const pushTopRow = (item: ClassifiedThread, h: number, sec: string) => {
-      if (seenTopTabs.has(item.tabId)) return;
-      seenTopTabs.add(item.tabId);
-      topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, item, sec });
-      topCursorY += h;
-    };
-
-    if (q.length > 0) {
-      const matchingProjs = projectList.filter((p) => {
-        if (p.isScratch) return false;
-        const nameMatch = (p.name || "").toLowerCase().includes(q);
-        const remoteMatch = (p.remote?.slug || "").toLowerCase().includes(q);
-        const hostMatch = (p.bindings || []).some((b: any) =>
-          formatHostLabel(b?.machine ?? null)
-            .toLowerCase()
-            .includes(q)
-        );
-        return nameMatch || remoteMatch || hostMatch;
-      });
-      if (matchingProjs.length > 0) {
+      if (q.length > 0) {
+        const matchingProjs = projectList.filter((p) => {
+          if (p.isScratch) return false;
+          const nameMatch = (p.name || "").toLowerCase().includes(q);
+          const remoteMatch = (p.remote?.slug || "").toLowerCase().includes(q);
+          const hostMatch = (p.bindings || []).some((b: any) =>
+            formatHostLabel(b?.machine ?? null)
+              .toLowerCase()
+              .includes(q)
+          );
+          return nameMatch || remoteMatch || hostMatch;
+        });
+        if (matchingProjs.length > 0) {
+          topFlowNodes.push(
+            div()
+              .w_full()
+              .h(28)
+              .px(12)
+              .bg(c.raised)
+              .flex()
+              .items_center()
+              .text_size(UI.fsMeta)
+              .font_semibold()
+              .text_color(c.dim)
+              .child(t("sidebar.projectsSection"))
+          );
+          topCursorY += 28;
+          for (const mp of matchingProjs.slice(0, 6)) {
+            const countTxt = formatBindingCountLabel(mp.hostCount || 1, mp.bindingCount || 1);
+            topFlowNodes.push(
+              zedRailRow(c, {
+                id: `sb-search-proj-${mp.key}`,
+                h: 32,
+                px: 12,
+                gap: 8,
+                hoverBg: c.hover,
+                onClick: () => openProjectHome(mp.key),
+                child: h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(7)
+                      .items_center()
+                      .child(
+                        renderProjectIcon(mp.name, {
+                          size: 16,
+                          c,
+                          showFavicons: s.showRepoFavicons !== false,
+                          color: mp.color,
+                          faviconPath: mp.faviconPath,
+                          faviconMachine: mp.faviconMachine,
+                          icon: mp.icon,
+                          seed: mp.repoIdentity || mp.key || mp.name,
+                        })
+                      )
+                      .child(flexTruncateText(mp.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
+                  )
+                  .when(Boolean(countTxt), (el) => el.child(zedPill(c, { label: countTxt, size: "xs" }))),
+              })
+            );
+            topCursorY += 32;
+          }
+        }
         topFlowNodes.push(
           div()
             .w_full()
-            .h(28)
+            .h(32)
             .px(12)
             .bg(c.raised)
             .flex()
@@ -2192,1242 +2302,1201 @@ export default class KeepSidebar extends View {
             .text_size(UI.fsMeta)
             .font_semibold()
             .text_color(c.dim)
-            .child(t("sidebar.projectsSection"))
+            .child(t("sidebar.resultsCount", { n: searchMatches.length }))
         );
-        topCursorY += 28;
-        for (const mp of matchingProjs.slice(0, 6)) {
-          const countTxt = formatBindingCountLabel(mp.hostCount || 1, mp.bindingCount || 1);
+        topCursorY += 32;
+        for (const item of searchMatches) {
+          topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
+          topCursorY += this.cardRowHeight(item, s);
+        }
+        if (searchMatches.length === 0 && matchingProjs.length === 0) {
           topFlowNodes.push(
-            zedRailRow(c, {
-              id: `sb-search-proj-${mp.key}`,
-              h: 32,
-              px: 12,
-              gap: 8,
-              hoverBg: c.hover,
-              onClick: () => openProjectHome(mp.key),
-              child: h_flex()
+            div()
+              .px(14)
+              .py(16)
+              .text_size(UI.fsControl)
+              .text_color(c.dim)
+              .child(t("sidebar.noSearchMatches", { q: rawQuery }))
+          );
+          topCursorY += 48;
+        }
+      } else if (s.boringSidebarEnabled) {
+        if (s.uxGroupAttention && attnRows.length > 0) {
+          const colAttn = secCollapsed("attn");
+          topFlowNodes.push(this.attnShelfHeader(c, attnRows.length));
+          topCursorY += 32;
+          if (!colAttn) {
+            for (const item of attnRows) {
+              topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
+              topCursorY += this.cardRowHeight(item, s);
+            }
+          }
+        }
+
+        if (projectGroups.length > 0) {
+          const activeHomeKey = st.ui?.projectHomeKey || null;
+          for (const pg of projectGroups) {
+            const pSecKey = `proj:${pg.key}`;
+            const col = secCollapsed(pSecKey);
+            const isHomeActive = Boolean(
+              activeHomeKey &&
+                (activeHomeKey === pg.key ||
+                  pg.memberKeys?.includes(activeHomeKey) ||
+                  pg.bindings?.some((b: any) => b.bindingKey === activeHomeKey || b.projectKey === activeHomeKey))
+            );
+            const countTxt = !pg.isScratch ? formatBindingCountLabel(pg.hostCount || 1, pg.bindingCount || 1) : "";
+            const pgMenuId = `pg-menu-${pg.key}`;
+            const projMenuProps = {
+              mode: "project",
+              projectId: pg.key,
+              projectKey: pg.persistedKey || pg.key,
+              allowRename: Boolean(pg.persistedKey),
+              projectName: pg.name,
+              folder: pg.folder || "",
+              machine: pg.machine ?? null,
+              spaceId: pg.spaceIds?.[0] || null,
+              color: pg.color || null,
+              faviconPath: pg.faviconPath || "",
+              faviconMachine: pg.faviconMachine ?? null,
+              icon: pg.icon || null,
+              repoIdentity: pg.repoIdentity || null,
+            };
+            const openProjMenuFromHdr = (ev: MouseButtonEvent) => {
+              if (pg.isScratch) return;
+              const press = capturePopupTriggerPress(pgMenuId, ev);
+              toggleAnchoredPopup({
+                triggerId: pgMenuId,
+                pressState: press,
+                mod: "keep-context-menu",
+                width: UI.popupMenuW,
+                align: "right",
+                props: projMenuProps,
+              });
+            };
+            const groupChildren = [
+              h_flex()
                 .w_full()
+                .h(36)
+                .pr(12)
+                .pl(isHomeActive ? 3 : 6)
+                .border_l(isHomeActive ? 3 : 0)
+                .border_color(c.selRail)
+                .bg(isHomeActive ? c.selected : c.chrome)
                 .items_center()
                 .justify_between()
-                .gap(6)
+                .gap(4)
+                .when(!pg.isScratch, (el) =>
+                  el.on_mouse_down("right", (ev, c2) => {
+                    c2?.stop_propagation?.();
+                    openProjMenuFromHdr(ev);
+                  })
+                )
                 .child(
                   h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(7)
-                    .items_center()
-                    .child(
-                      renderProjectIcon(mp.name, {
-                        size: 16,
-                        c,
-                        color: mp.color,
-                        faviconPath: mp.faviconPath,
-                        faviconMachine: mp.faviconMachine,
-                        icon: mp.icon,
-                        seed: mp.repoIdentity || mp.key || mp.name,
-                      })
-                    )
-                    .child(flexTruncateText(mp.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
-                )
-                .when(Boolean(countTxt), (el) => el.child(zedPill(c, { label: countTxt, size: "xs" }))),
-            })
-          );
-          topCursorY += 32;
-        }
-      }
-      topFlowNodes.push(
-        div()
-          .w_full()
-          .h(32)
-          .px(12)
-          .bg(c.raised)
-          .flex()
-          .items_center()
-          .text_size(UI.fsMeta)
-          .font_semibold()
-          .text_color(c.dim)
-          .child(t("sidebar.resultsCount", { n: searchMatches.length }))
-      );
-      topCursorY += 32;
-      for (const item of searchMatches) {
-        topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
-        topCursorY += this.cardRowHeight(item, s);
-      }
-      if (searchMatches.length === 0 && matchingProjs.length === 0) {
-        topFlowNodes.push(
-          div()
-            .px(14)
-            .py(16)
-            .text_size(UI.fsControl)
-            .text_color(c.dim)
-            .child(t("sidebar.noSearchMatches", { q: rawQuery }))
-        );
-        topCursorY += 48;
-      }
-    } else if (s.boringSidebarEnabled) {
-      if (s.uxGroupAttention && attnRows.length > 0) {
-        const colAttn = secCollapsed("attn");
-        topFlowNodes.push(this.attnShelfHeader(c, attnRows.length));
-        topCursorY += 32;
-        if (!colAttn) {
-          for (const item of attnRows) {
-            topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
-            topCursorY += this.cardRowHeight(item, s);
-          }
-        }
-      }
-
-      if (projectGroups.length > 0) {
-        const activeHomeKey = st.ui?.projectHomeKey || null;
-        for (const pg of projectGroups) {
-          const pSecKey = `proj:${pg.key}`;
-          const col = secCollapsed(pSecKey);
-          const isHomeActive = Boolean(
-            activeHomeKey &&
-              (activeHomeKey === pg.key ||
-                pg.memberKeys?.includes(activeHomeKey) ||
-                pg.bindings?.some((b: any) => b.bindingKey === activeHomeKey || b.projectKey === activeHomeKey))
-          );
-          const countTxt = !pg.isScratch ? formatBindingCountLabel(pg.hostCount || 1, pg.bindingCount || 1) : "";
-          const pgMenuId = `pg-menu-${pg.key}`;
-          const projMenuProps = {
-            mode: "project",
-            projectId: pg.key,
-            projectKey: pg.persistedKey || pg.key,
-            allowRename: Boolean(pg.persistedKey),
-            projectName: pg.name,
-            folder: pg.folder || "",
-            machine: pg.machine ?? null,
-            spaceId: pg.spaceIds?.[0] || null,
-            color: pg.color || null,
-            faviconPath: pg.faviconPath || "",
-            faviconMachine: pg.faviconMachine ?? null,
-            icon: pg.icon || null,
-            repoIdentity: pg.repoIdentity || null,
-          };
-          const openProjMenuFromHdr = (ev: MouseButtonEvent) => {
-            if (pg.isScratch) return;
-            const press = capturePopupTriggerPress(pgMenuId, ev);
-            toggleAnchoredPopup({
-              triggerId: pgMenuId,
-              pressState: press,
-              mod: "keep-context-menu",
-              width: UI.popupMenuW,
-              align: "right",
-              props: projMenuProps,
-            });
-          };
-          const groupChildren = [
-            h_flex()
-              .w_full()
-              .h(36)
-              .pr(12)
-              .pl(isHomeActive ? 3 : 6)
-              .border_l(isHomeActive ? 3 : 0)
-              .border_color(c.selRail)
-              .bg(isHomeActive ? c.selected : c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(4)
-              .when(!pg.isScratch, (el) =>
-                el.on_mouse_down("right", (ev, c2) => {
-                  c2?.stop_propagation?.();
-                  openProjMenuFromHdr(ev);
-                })
-              )
-              .child(
-                h_flex()
-                  .id(`pg-chevron-${pg.key}`)
-                  .w(26)
-                  .h_full()
-                  .flex_none()
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
-                  .on_click(() => this.toggleSection(pSecKey))
-                  .child(
-                    svg(I(col ? "chevron-right" : "chevron-down"))
-                      .w(13)
-                      .h(13)
-                      .flex_none()
-                      .text_color(c.dim)
-                  )
-              )
-              .child(
-                h_flex()
-                  .id(`pg-hdr-${pg.key}`)
-                  .flex_1()
-                  .h_full()
-                  .px(4)
-                  .gap(7)
-                  .items_center()
-                  .min_w(0)
-                  .cursor_pointer()
-                  .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
-                  .hover((sh) => {
-                    if (!isHomeActive) sh.bg(c.hover);
-                  })
-                  .on_click(() => {
-                    if (pg.isScratch) this.toggleSection(pSecKey);
-                    else openProjectHome(pg.key);
-                  })
-                  .child(
-                    renderProjectIcon(pg.name, {
-                      isScratch: Boolean(pg.isScratch),
-                      size: 16,
-                      c,
-                      color: pg.color,
-                      faviconPath: pg.faviconPath,
-                      faviconMachine: pg.faviconMachine,
-                      icon: pg.icon,
-                      seed: pg.repoIdentity || pg.key || pg.name,
-                    })
-                  )
-                  .child(
-                    flexTruncateText(pg.name, {
-                      size: UI.fsControl,
-                      weight: isHomeActive ? "semibold" : "medium",
-                      color: c.fg,
-                    })
-                  )
-                  .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
-                  .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
-                    e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
-                  )
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .gap(2)
-                  .items_center()
-                  .when(!pg.isScratch, (el) =>
-                    el.child(
-                      zedIconBtn(c, {
-                        id: pgMenuId,
-                        icon: "more-vertical",
-                        tip: activePopupTrigger === pgMenuId ? "" : t("sidebar.projectMenuTip"),
-                        size: 26,
-                        iconSize: 14,
-                        quiet: true,
-                        onMouseDown: (ev) => {
-                          this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
-                        },
-                        onClick: () => {
-                          toggleAnchoredPopup({
-                            triggerId: pgMenuId,
-                            pressState: this._projMenuPress,
-                            mod: "keep-context-menu",
-                            width: UI.popupMenuW,
-                            align: "right",
-                            props: projMenuProps,
-                          });
-                          this._projMenuPress = null;
-                        },
-                      })
-                    )
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: `pg-new-${pg.key}`,
-                      icon: "plus",
-                      tip: t("sidebar.newThreadIn", { name: pg.isScratch ? t("common.noProject") : pg.name }),
-                      size: 26,
-                      iconSize: 14,
-                      onClick: () =>
-                        openNewThreadDialog(
-                          pg.isScratch
-                            ? { isScratch: true, machine: pg.machine ?? null }
-                            : pg.isMultiBinding
-                              ? { projectKey: pg.key }
-                              : {
-                                  projectKey: pg.key,
-                                  projectSpaceId: pg.spaceIds?.[0] || null,
-                                  folder: pg.folder,
-                                  machine: pg.machine ?? null,
-                                }
-                        ),
-                    })
-                  )
-              ),
-          ];
-          topCursorY += 36;
-          if (!col) {
-            for (const item of pg.rows) {
-              groupChildren.push(this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiHost)));
-              topCursorY += this.slimRowHeight(item, s, "folder");
-            }
-            if (pg.rows.length === 0) {
-              groupChildren.push(
-                div()
-                  .px(16)
-                  .h(32)
-                  .flex()
-                  .items_center()
-                  .text_size(UI.fsSub)
-                  .text_color(pg.attnCount > 0 ? c.indigo : c.dim)
-                  .child(pg.attnCount > 0 ? t("sidebar.inAttentionCount", { n: pg.attnCount }) : t("sidebar.emptyProj"))
-              );
-              topCursorY += 32;
-            }
-          }
-          topFlowNodes.push(v_flex().id(`pg-grp-${pg.key}`).w_full().flex_none().gap(0).children(groupChildren));
-        }
-      }
-    } else {
-      if (s.uxGroupAttention && attnRows.length > 0) {
-        const colAttn = secCollapsed("attn");
-        const attnHdrY = topCursorY;
-        pushTopHdr("attn", 32, this.attnShelfHeader(c, attnRows.length));
-        for (const item of attnRows) {
-          if (colAttn) {
-            topHiddenRows.push({ item, y: attnHdrY, h: this.cardRowHeight(item, s) });
-          } else {
-            pushTopRow(item, this.cardRowHeight(item, s), "attn");
-          }
-        }
-      }
-
-      // Canonical Inbox: Headerless Pinned -> Headerless Active
-      for (const item of pinnedRows) {
-        pushTopRow(item, this.cardRowHeight(item, s), "pinned");
-      }
-      for (const item of activeRows) {
-        pushTopRow(item, this.cardRowHeight(item, s), "active");
-      }
-      if (resolvedFilterKey && pinnedRows.length === 0 && activeRows.length === 0 && attnRows.length === 0) {
-        pushTopHdr(
-          "empty-filtered",
-          76,
-          v_flex()
-            .id("sb-empty-filtered")
-            .w_full()
-            .px(14)
-            .py(12)
-            .gap(8)
-            .child(div().text_size(UI.fsSub).text_color(c.dim).child(t("sidebar.emptyFilteredTitle")))
-            .child(
-              h_flex()
-                .gap(6)
-                .items_center()
-                .when(Boolean(filterProject && !filterProject.isScratch), (el) =>
-                  el.child(
-                    zedBtn(c, {
-                      id: "sb-empty-open-home",
-                      label: t("projectHome.openTip"),
-                      size: "xs",
-                      variant: "primary",
-                      onClick: () => openProjectHome(filterProject!.key),
-                    })
-                  )
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "sb-empty-clear-filter",
-                    label: t("sidebar.clearFilter"),
-                    size: "xs",
-                    variant: "ghost",
-                    onClick: () => setUi({ projectFilter: null }),
-                  })
-                )
-            )
-        );
-      }
-    }
-
-    const orderedAddrs: string[] = [];
-    for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
-      const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
-      if (mainAddr) orderedAddrs.push(mainAddr);
-      for (const ch of item.children?.items || []) {
-        if (ch?.address) orderedAddrs.push(ch.address);
-      }
-    }
-    syncAgentOrder(orderedAddrs);
-
-    interface ShelfRow {
-      item: ClassifiedThread;
-      y: number;
-      h: number;
-      /** False when the row is not drawn (collapsed shelf, past "show more"). */
-      drawn: boolean;
-    }
-    interface BottomShelf {
-      key: string;
-      hdrH: number;
-      headerNode: Element;
-      collapsed: boolean;
-      rows: ShelfRow[];
-      extras: Array<{ key: string; y: number; h: number; node: Element }>;
-      contentH: number;
-      allocH: number;
-      needsScroll: boolean;
-    }
-    const bottomShelves: BottomShelf[] = [];
-    if (q.length === 0) {
-      if (!s.boringSidebarEnabled && workingRows.length > 0) {
-        const colWork = secCollapsed("working");
-        const firstSince = workingRows.find((r) => r.workingSince)?.workingSince || null;
-        const workTelemetry = firstSince ? formatDurationCompact(Math.max(0, now - firstSince)) : "";
-        const rows: ShelfRow[] = [];
-        let contentH = 0;
-        for (const item of workingRows) {
-          const h = this.cardRowHeight(item, s);
-          if (colWork) {
-            rows.push({ item, y: 0, h, drawn: false });
-            continue;
-          }
-          rows.push({ item, y: contentH, h, drawn: true });
-          contentH += h;
-        }
-        bottomShelves.push({
-          key: "working",
-          hdrH: 32,
-          headerNode: this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry),
-          collapsed: colWork,
-          rows,
-          extras: [],
-          contentH,
-          allocH: 0,
-          needsScroll: false,
-        });
-      }
-
-      if (snoozedRows.length > 0) {
-        const colSnz = secCollapsed("snoozed");
-        const nextWake = snoozedRows[0]?.snoozedUntil ? formatTimeLeft(snoozedRows[0].snoozedUntil - now) : "";
-        const rows: ShelfRow[] = [];
-        let contentH = 0;
-        for (const item of snoozedRows) {
-          const h = this.slimRowHeight(item, s, "snoozed");
-          if (colSnz) {
-            rows.push({ item, y: 0, h, drawn: false });
-            continue;
-          }
-          rows.push({ item, y: contentH, h, drawn: true });
-          contentH += h;
-        }
-        bottomShelves.push({
-          key: "snoozed",
-          hdrH: 32,
-          headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake),
-          collapsed: colSnz,
-          rows,
-          extras: [],
-          contentH,
-          allocH: 0,
-          needsScroll: false,
-        });
-      }
-
-      if (settledRows.length > 0) {
-        const colSet = secCollapsed("settled");
-        const shownIds = new Set(colSet ? [] : shownSettled.map((i) => i.tabId));
-        const rows: ShelfRow[] = [];
-        const extras: BottomShelf["extras"] = [];
-        let contentH = 0;
-        for (const item of settledRows) {
-          const h = this.slimRowHeight(item, s, "settled");
-          if (!shownIds.has(item.tabId)) {
-            rows.push({ item, y: 0, h, drawn: false });
-            continue;
-          }
-          rows.push({ item, y: contentH, h, drawn: true });
-          contentH += h;
-        }
-        if (!colSet && hasMoreSettled) {
-          extras.push({
-            key: "more",
-            y: contentH,
-            h: 34,
-            node: h_flex()
-              .id("sb-show-more-settled")
-              .w_full()
-              .h(34)
-              .px(12)
-              .bg(c.rowAlt)
-              .gap(6)
-              .items_center()
-              .cursor_pointer()
-              .hover((sh) => sh.bg(c.hover))
-              .on_click(() => {
-                if (settledLimit + 5 >= settledRows.length) {
-                  setUi({ expandedOlderSettled: true });
-                } else {
-                  setUi({ settledVisibleCount: settledLimit + 5 });
-                }
-              })
-              .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
-              .child(
-                div()
-                  .text_size(UI.fsMeta)
-                  .text_color(c.muted)
-                  .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
-              ),
-          });
-          contentH += 34;
-        }
-        if (!colSet && expandedSettled && settledRows.length > 10) {
-          extras.push({
-            key: "less",
-            y: contentH,
-            h: 32,
-            node: h_flex()
-              .id("sb-collapse-settled")
-              .w_full()
-              .h(32)
-              .px(12)
-              .items_center()
-              .cursor_pointer()
-              .hover((sh) => sh.bg(c.hover))
-              .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
-              .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
-          });
-          contentH += 32;
-        }
-        bottomShelves.push({
-          key: "settled",
-          hdrH: 32,
-          headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length),
-          collapsed: colSet,
-          rows,
-          extras,
-          contentH,
-          allocH: 0,
-          needsScroll: false,
-        });
-      }
-    }
-
-    topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
-
-    const topContentH = topCursorY;
-    const sideOut = getSideAnim() !== "open";
-    const effViewH = this.viewH > 0 ? this.viewH : 720;
-    const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
-    const availH = Math.max(0, effViewH - chromeH);
-    const botPadTop = bottomShelves.length > 0 ? 2 : 0;
-    const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
-    const freeBodyBudget = Math.max(0, availH - topContentH - botPadTop - headersTotalH);
-    let pendingShelves = bottomShelves.filter((sh) => !sh.collapsed && sh.contentH > 0);
-    let remainingBudget = freeBodyBudget;
-    while (pendingShelves.length > 0 && remainingBudget > 0) {
-      const fair = Math.floor(remainingBudget / pendingShelves.length);
-      const fitting = pendingShelves.filter((sh) => sh.contentH <= fair);
-      if (fitting.length === 0) {
-        const base = Math.floor(remainingBudget / pendingShelves.length);
-        const extra = remainingBudget % pendingShelves.length;
-        pendingShelves.forEach((sh, idx) => {
-          sh.allocH = base + (idx < extra ? 1 : 0);
-          sh.needsScroll = sh.contentH > sh.allocH;
-        });
-        remainingBudget = 0;
-        break;
-      }
-      for (const sh of fitting) {
-        sh.allocH = sh.contentH;
-        sh.needsScroll = false;
-        remainingBudget -= sh.contentH;
-      }
-      pendingShelves = pendingShelves.filter((sh) => sh.contentH > fair);
-    }
-    const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
-
-    // Row motion (Inbox mode only): diff this frame's row slots against the last frame's.
-    const motionCtx = [
-      projFilter || "",
-      s.uxGroupAttention ? 1 : 0,
-      s.sidebarWorkingShelfEnabled ? 1 : 0,
-      s.uxCompactRows ? 1 : 0,
-      JSON.stringify(st.ui.collapsedSections || {}),
-      settledLimit,
-      expandedSettled ? 1 : 0,
-      activeLocale,
-    ].join("|");
-    if (useFlowTop || checking()) {
-      this._motionPrev = null;
-      this.clearMoves();
-    } else {
-      // Container geometry this frame, from the live scroll offsets.
-      const canMeasure = typeof this.topScroll?.offset === "function";
-      const liveScroll = (container: string): number => {
-        if (!canMeasure) return 0;
-        const handle = container === "top" ? this.topScroll : this.shelfScrolls[container.slice("shelf:".length)];
-        return Number(handle?.offset().y) || 0;
-      };
-      const topAreaTop = 46;
-      const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
-      const geom = new Map<string, MotionGeom>();
-      const topScrolls = topCursorY > topAreaBottom - topAreaTop;
-      const topScrollY = topScrolls ? liveScroll("top") : 0;
-      geom.set("top", {
-        origin: topAreaTop - topScrollY,
-        lo: topAreaTop,
-        hi: topAreaBottom,
-        hdr: topAreaTop,
-        measured: canMeasure || !topScrolls,
-        scrollY: topScrollY,
-        scrolls: topScrolls,
-      });
-      let shelfY = topAreaBottom + botPadTop;
-      for (const sh of bottomShelves) {
-        const bodyTop = shelfY + sh.hdrH;
-        const scrollY = sh.needsScroll ? liveScroll(`shelf:${sh.key}`) : 0;
-        geom.set(`shelf:${sh.key}`, {
-          origin: bodyTop - scrollY,
-          lo: bodyTop,
-          hi: bodyTop + sh.allocH,
-          hdr: shelfY,
-          measured: canMeasure || !sh.needsScroll,
-          scrollY,
-          scrolls: sh.needsScroll,
-        });
-        shelfY = bodyTop + sh.allocH;
-      }
-      const slots = new Map<string, SidebarRowSlot>();
-      const slotItems = new Map<string, ClassifiedThread>();
-      const addSlot = (
-        item: ClassifiedThread,
-        container: string,
-        sec: string,
-        y: number,
-        h: number,
-        hidden: boolean
-      ) => {
-        const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0, status: item.liveStatus };
-        slots.set(item.tabId, { ...slot, ...this.motionPlace(slot, geom.get(container)!) });
-        slotItems.set(item.tabId, item);
-      };
-      for (const r of topRowEntries) addSlot(r.item, "top", r.sec, r.y, r.h, false);
-      for (const r of topHiddenRows) {
-        if (!slots.has(r.item.tabId)) addSlot(r.item, "top", "attn", r.y, r.h, true);
-      }
-      for (const sh of bottomShelves) {
-        const bodyShown = !sh.collapsed && sh.allocH > 0;
-        for (const r of sh.rows) addSlot(r.item, `shelf:${sh.key}`, sh.key, r.y, r.h, !(bodyShown && r.drawn));
-      }
-
-      const ctxSame = motionCtx === this._motionCtx;
-      if (!ctxSame) this.clearMoves();
-      // Last frame's rows, placed where they were on screen just before this layout: in last
-      // frame's viewport, moved by any native scrolling since (scrolling repaints without a
-      // render). An empty last frame is a baseline only after rows were seen once (not at startup).
-      let prevSlots: Map<string, SidebarRowSlot> | null = null;
-      if (ctxSame && this._motionPrev && (this._motionPrev.size > 0 || this._motionSeeded)) {
-        prevSlots = new Map();
-        for (const [tabId, slot] of this._motionPrev) {
-          const old = this._motionGeom.get(slot.container) ?? geom.get(slot.container);
-          if (!old) {
-            prevSlots.set(tabId, { ...slot, offscreen: true });
-            continue;
-          }
-          const scrollY = old.scrolls && old.measured ? liveScroll(slot.container) : old.scrollY;
-          prevSlots.set(tabId, { ...slot, ...this.motionPlace(slot, { ...old, origin: old.lo - scrollY }) });
-        }
-      }
-      // A user mark explains the layout change rendered with it (the action's own optimistic
-      // update) and nothing later, even when that change moved nothing. Even then it only
-      // explains a move into a section its action leads to.
-      const userMoves: Record<string, SidebarUserMove> = {};
-      const marks = (shared("keep.userShelfMoves") as Record<string, SidebarUserMove> | null) || {};
-      for (const [tabId, mark] of Object.entries(marks)) {
-        const at = Number(mark?.at);
-        if (!(at > (this._userMovesSeen.get(tabId) || 0)) || !Array.isArray(mark?.secs)) continue;
-        userMoves[tabId] = mark;
-        this._userMovesSeen.set(tabId, at);
-      }
-      for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
-        this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
-      }
-      for (const [tabId, at] of this._userMovesSeen) {
-        if (now - at > SIDEBAR_MOTION.userMoveWindowMs) this._userMovesSeen.delete(tabId);
-      }
-      // Moves follow this frame's layout. A move whose row went somewhere else since it was
-      // planned (or an exit whose row came back) is dropped rather than finished in the wrong
-      // place, and so is a flight whose destination can no longer be measured.
-      for (const [tabId, move] of [...this._moves]) {
-        const latest = slots.get(tabId);
-        if (move.kind === "exit") {
-          if (latest) this.cancelMove(tabId);
-        } else if (!latest || latest.container !== move.to?.container || latest.hidden !== move.to?.hidden) {
-          this.cancelMove(tabId);
-        } else if (move.kind === "glide" && move.step < 3 && latest.unmeasured) {
-          this.cancelMove(tabId);
-        } else {
-          move.to = latest;
-          move.toItem = slotItems.get(tabId) ?? move.toItem;
-        }
-      }
-      if (slots.size > 0) this._motionSeeded = true;
-      this._motionPrev = slots;
-      this._motionItems = slotItems;
-      this._motionGeom = geom;
-    }
-    this._motionCtx = motionCtx;
-    const moveIn = (tabId: string, container: string): SidebarMove | null => {
-      const move = this._moves.get(tabId);
-      return move?.to?.container === container ? move : null;
-    };
-    // Shelf heights follow row moves but snap on window resize. The transition is always
-    // declared so its state exists before a move changes the height (duration 0 = snap).
-    const shelfResize = {
-      duration: this._moves.size > 0 ? SIDEBAR_MOTION.shelfResizeMs : 0,
-      easing: "ease-out" as const,
-    };
-
-    const buildHdrNodes = (entries: typeof topHdrEntries) =>
-      entries.map((hItem) =>
-        div()
-          .id(`sb-hdr-${hItem.key}`)
-          .absolute()
-          .left(0)
-          .right(0)
-          .top(hItem.y)
-          .h(hItem.h)
-          .overflow_hidden()
-          .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
-          .child(hItem.node)
-      );
-    const rowView = { c, s, activeTabId, now, spring: !useFlowTop };
-    const buildRowNodes = (entries: typeof topRowEntries) =>
-      entries.map((r) =>
-        this.motionRowWrap(`sb-pos-${r.tabId}`, r.y, r.h, r.item, r.sec, moveIn(r.tabId, "top"), rowView)
-      );
-    // In By Project mode the shelves keep the static layout: no springs, no motion.
-    const buildShelfBody = (sh: BottomShelf) =>
-      div()
-        .relative()
-        .w_full()
-        .flex_none()
-        .h(Math.max(sh.contentH, 1))
-        .children(
-          sh.rows
-            .filter((r) => r.drawn)
-            .map((r) =>
-              this.motionRowWrap(
-                `sb-spos-${sh.key}-${r.item.tabId}`,
-                r.y,
-                r.h,
-                r.item,
-                sh.key,
-                moveIn(r.item.tabId, `shelf:${sh.key}`),
-                rowView
-              )
-            )
-        )
-        .children(
-          sh.extras.map((x) => {
-            const extra = div().id(`sb-sx-${sh.key}-${x.key}`).absolute().left(0).right(0).top(x.y).h(x.h);
-            return (
-              useFlowTop
-                ? extra
-                : extra.spring("top", {
-                    response: SIDEBAR_MOTION.springResponse,
-                    damping: SIDEBAR_MOTION.springDamping,
-                  })
-            ).child(x.node);
-          })
-        );
-
-    const topListNode = useFlowTop
-      ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
-      : div()
-          .relative()
-          .w_full()
-          .flex_none()
-          .h(Math.max(topCursorY, 1))
-          .overflow_hidden()
-          .children(buildHdrNodes(topHdrEntries))
-          .children(buildRowNodes(topRowEntries));
-
-    const focusActiveTerminal = () => {
-      const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
-      const tp = curTabId
-        ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane || allPanes.find((p) => p.tab === curTabId)?.pane
-        : null;
-      if (tp) run("pane.focus", { pane: tp });
-    };
-
-    const tree = div()
-      .id("keep-sidebar-root")
-      .size_full()
-      .track_focus(this.handle!)
-      .bg(c.chrome)
-      .overflow_hidden()
-      .on_key_down((ev, c2) => {
-        const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) {
-          c2?.stop_propagation?.();
-          if (closeActivePopup("escape")) {
-            if (q.length > 0) this.search?.focus?.();
-            c2?.notify?.();
-            return;
-          }
-          if (q.length > 0) {
-            this.searchQuery = "";
-            this.search.set_value("");
-            if (st.ui.searchQuery) setUi({ searchQuery: "" });
-            c2?.notify?.();
-            return;
-          }
-          focusActiveTerminal();
-        }
-      })
-      .on_size_change((sz, c2) => {
-        if (!sz || sz.height <= 0) return;
-        const zoom = Number(hostSettings?.()?.zoom) || 1;
-        const nextH = Math.round(sz.height / zoom);
-        const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : this.viewW || 0;
-        if (nextW > 0 && nextW !== Number(shared("keep.sideW") || 0)) {
-          setShared("keep.sideW", nextW);
-        }
-        if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
-          this.viewH = nextH;
-          this.viewW = nextW;
-          c2?.notify?.();
-        }
-      })
-      .child(
-        v_flex()
-          .id("side-body-anim")
-          .size_full()
-          .min_h(0)
-          .overflow_hidden()
-          .relative()
-          .left(sideOut ? -18 : 0)
-          .opacity(sideOut ? 0 : 1)
-          .spring("left", { response: 200, damping: 0.92 })
-          .transition("opacity", { duration: 140, easing: "ease-out" })
-          .bg(c.chrome)
-          // Variation C Header: [flex-1 Search] + [list-filter] [folder-plus] [square-pen]
-          .child(
-            h_flex()
-              .flex_none()
-              .h(46)
-              .bg(c.chrome)
-              .px(10)
-              .gap(4)
-              .items_center()
-              .child(
-                zedInputBar(c, {
-                  id: "sb-search-wrap",
-                  input: this.search,
-                  cx,
-                  flex: true,
-                  h: 34,
-                  px: 10,
-                  gap: 7,
-                  textSize: UI.fsBody,
-                  quiet: true,
-                  hoverBg: c.hover,
-                  leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
-                  trailing:
-                    q.length > 0
-                      ? div()
-                          .id("sb-search-clear")
-                          .w(22)
-                          .h(22)
-                          .flex_none()
-                          .flex()
-                          .items_center()
-                          .justify_center()
-                          .cursor_pointer()
-                          .hover((sh) => sh.bg(c.selected))
-                          .on_click((_e, c2) => {
-                            this.searchQuery = "";
-                            this.search.set_value("");
-                            if (st.ui.searchQuery) setUi({ searchQuery: "" });
-                            focusActiveTerminal();
-                            c2?.notify();
-                          })
-                          .child(svg(I("x")).w(13).h(13).text_color(c.muted))
-                      : null,
-                  onKeyDown: (ev, c2) => {
-                    const nk = normalizeKey(ev);
-                    if (nk.key === "escape" && nk.unmodified) {
-                      c2.stop_propagation();
-                      if (closeActivePopup("escape")) {
-                        if (q.length > 0) this.search?.focus?.();
-                        c2.notify();
-                        return;
-                      }
-                      if (q.length > 0) {
-                        this.searchQuery = "";
-                        this.search.set_value("");
-                        if (st.ui.searchQuery) setUi({ searchQuery: "" });
-                        c2.notify();
-                      } else {
-                        focusActiveTerminal();
-                      }
-                    }
-                  },
-                })
-              )
-              .when(projectsMap.size > 0, (el) =>
-                el.child(
-                  div()
-                    .id("sb-filter-proj")
-                    .relative()
-                    .w(32)
-                    .h(32)
+                    .id(`pg-chevron-${pg.key}`)
+                    .w(26)
+                    .h_full()
                     .flex_none()
-                    .bg(projFilter ? c.hover : "#00000000")
-                    .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(activePopupTrigger !== "sb-filter-proj", (e2) =>
-                      e2.tooltip(
-                        projFilter
-                          ? t("sidebar.filterByProjectActive", { name: filterName })
-                          : t("sidebar.filterByProject")
-                      )
-                    )
                     .hover((sh) => sh.bg(c.hover))
-                    .on_mouse_down("left", (ev, cx) => {
-                      cx.stop_propagation();
-                      this._filterPress = capturePopupTriggerPress("sb-filter-proj", ev);
+                    .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
+                    .on_click(() => this.toggleSection(pSecKey))
+                    .child(
+                      svg(I(col ? "chevron-right" : "chevron-down"))
+                        .w(13)
+                        .h(13)
+                        .flex_none()
+                        .text_color(c.dim)
+                    )
+                )
+                .child(
+                  h_flex()
+                    .id(`pg-hdr-${pg.key}`)
+                    .flex_1()
+                    .h_full()
+                    .px(4)
+                    .gap(7)
+                    .items_center()
+                    .min_w(0)
+                    .cursor_pointer()
+                    .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
+                    .hover((sh) => {
+                      if (!isHomeActive) sh.bg(c.hover);
                     })
-                    .on_click((_ev, cx) => {
-                      cx?.stop_propagation?.();
-                      toggleAnchoredPopup({
-                        triggerId: "sb-filter-proj",
-                        pressState: this._filterPress,
-                        mod: "keep-project-filter",
-                        width: UI.popupFilterW,
-                        align: "left",
-                        props: { projects: projectList },
-                      });
-                      this._filterPress = null;
+                    .on_click(() => {
+                      if (pg.isScratch) this.toggleSection(pSecKey);
+                      else openProjectHome(pg.key);
                     })
                     .child(
-                      projFilter
-                        ? renderProjectIcon(filterName, {
-                            isScratch: projFilter === SCRATCH_PROJECT_KEY || Boolean(filterProject?.isScratch),
-                            size: 16,
-                            c,
-                            color: filterProject?.color,
-                            faviconPath: filterProject?.faviconPath,
-                            faviconMachine: filterProject?.faviconMachine,
-                            icon: filterProject?.icon,
-                            seed: filterProject?.repoIdentity || filterProject?.key || filterName,
-                          })
-                        : svg(I("list-filter")).w(16).h(16).text_color(c.muted)
+                      renderProjectIcon(pg.name, {
+                        isScratch: Boolean(pg.isScratch),
+                        size: 16,
+                        c,
+                        showFavicons: s.showRepoFavicons !== false,
+                        color: pg.color,
+                        faviconPath: pg.faviconPath,
+                        faviconMachine: pg.faviconMachine,
+                        icon: pg.icon,
+                        seed: pg.repoIdentity || pg.key || pg.name,
+                      })
                     )
-                    .when(Boolean(projFilter), (dotEl) =>
-                      dotEl.child(div().absolute().right(3).bottom(3).w(6).h(6).rounded_full().bg(c.accent))
+                    .child(
+                      flexTruncateText(pg.name, {
+                        size: UI.fsControl,
+                        weight: isHomeActive ? "semibold" : "medium",
+                        color: c.fg,
+                      })
+                    )
+                    .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
+                    .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
+                      e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
                     )
                 )
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "sb-add-proj",
-                  icon: "folder-plus",
-                  tip: shortcut("mod.open:keep-new-project")
-                    ? `${t("sidebar.addProject")} (${shortcut("mod.open:keep-new-project")})`
-                    : t("sidebar.addProject"),
-                  size: 32,
-                  iconSize: 16,
-                  quiet,
-                  onClick: () => openNewProjectDialog({}),
-                })
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "sb-new-thread",
-                  icon: "edit",
-                  tip: (() => {
-                    const ntKey = shortcut("mod.open:keep-new-thread");
-                    return ntKey ? `${t("sidebar.newThread")} (${ntKey})` : t("sidebar.newThread");
-                  })(),
-                  size: 32,
-                  iconSize: 16,
-                  quiet,
-                  onClick: () => openNewThreadDialog({}),
-                })
-              )
-          )
-          // Scrollable top thread list + bottom-docked Working/Snoozed/Settled shelves
-          .child(
-            v_flex()
-              .id("sb-top-scroll")
-              .w_full()
-              .flex_1()
-              .min_h(0)
-              .overflow_hidden()
-              .overflow_y_scrollbar()
-              .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
-              .p(0)
-              .gap(0)
-              .child(topListNode)
-          )
-          .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) =>
-            el.child(
-              v_flex()
-                .id("sb-bottom-shelves")
-                .flex_none()
-                .w_full()
-                .h(botBoxH)
-                .transition("height", shelfResize)
-                .overflow_hidden()
-                .bg(c.chrome)
-                .pt(2)
-                .gap(0)
-                .children(
-                  bottomShelves.map((sh) =>
-                    v_flex()
-                      .id(`sb-shelf-${sh.key}`)
-                      .flex_none()
-                      .w_full()
-                      .gap(0)
-                      .child(sh.headerNode)
-                      .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
-                        sEl.child(
-                          // The body scrolls; departing copies sit in a non-scrolling layer over it
-                          // that GPUI clips to the body as it resizes, below the shelf header.
-                          div()
-                            .relative()
-                            .flex_none()
-                            .w_full()
-                            .child(
-                              v_flex()
-                                .id(`sb-shelf-body-${sh.key}`)
-                                .flex_none()
-                                .w_full()
-                                .h(sh.allocH)
-                                .transition("height", shelfResize)
-                                .overflow_hidden()
-                                .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                                  scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
-                                )
-                                .gap(0)
-                                .child(buildShelfBody(sh))
-                            )
-                            .child(
-                              div()
-                                .id(`sb-shelf-ghosts-${sh.key}`)
-                                .absolute()
-                                .top(0)
-                                .bottom(0)
-                                .left(0)
-                                .right(0)
-                                .overflow_hidden()
-                                .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
-                            )
-                        )
-                      )
-                  )
-                )
-            )
-          )
-          // Animated Undo toast strip (always mounted for height+opacity glide)
-          .child(
-            h_flex()
-              .id("sb-toast-strip")
-              .flex_none()
-              .w_full()
-              .h(resultMessage ? 38 : 0)
-              .opacity(resultMessage ? 1 : 0)
-              .overflow_hidden()
-              .px(12)
-              .bg(c.selected)
-              .items_center()
-              .justify_between()
-              .gap(6)
-              .transition("height", { duration: 160, easing: "ease-out" })
-              .transition("opacity", { duration: 130, easing: "ease-out" })
-              .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
-              .when(Boolean(toast), (el) =>
-                el.child(
+                .child(
                   h_flex()
                     .flex_none()
-                    .gap(6)
+                    .gap(2)
                     .items_center()
-                    .when(Boolean(toast?.undoAction), (e2) =>
-                      e2.child(
-                        zedBtn(c, {
-                          id: "sb-toast-undo",
-                          label: t("common.undo"),
-                          size: "xs",
-                          variant: "primary",
-                          onClick: () => handleUndoToast(),
+                    .when(!pg.isScratch, (el) =>
+                      el.child(
+                        zedIconBtn(c, {
+                          id: pgMenuId,
+                          icon: "more-vertical",
+                          tip: activePopupTrigger === pgMenuId ? "" : t("sidebar.projectMenuTip"),
+                          size: 26,
+                          iconSize: 14,
+                          quiet: true,
+                          onMouseDown: (ev) => {
+                            this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
+                          },
+                          onClick: () => {
+                            toggleAnchoredPopup({
+                              triggerId: pgMenuId,
+                              pressState: this._projMenuPress,
+                              mod: "keep-context-menu",
+                              width: UI.popupMenuW,
+                              align: "right",
+                              props: projMenuProps,
+                            });
+                            this._projMenuPress = null;
+                          },
                         })
                       )
                     )
                     .child(
                       zedIconBtn(c, {
-                        id: "sb-toast-x",
-                        icon: "x",
-                        tip: t("common.dismiss"),
+                        id: `pg-new-${pg.key}`,
+                        icon: "plus",
+                        tip: t("sidebar.newThreadIn", { name: pg.isScratch ? t("common.noProject") : pg.name }),
                         size: 26,
-                        iconSize: 13,
-                        onClick: () => clearToast(),
+                        iconSize: 14,
+                        onClick: () =>
+                          openNewThreadDialog(
+                            pg.isScratch
+                              ? { isScratch: true, machine: pg.machine ?? null }
+                              : pg.isMultiBinding
+                                ? { projectKey: pg.key }
+                                : {
+                                    projectKey: pg.key,
+                                    projectSpaceId: pg.spaceIds?.[0] || null,
+                                    folder: pg.folder,
+                                    machine: pg.machine ?? null,
+                                  }
+                          ),
                       })
                     )
+                ),
+            ];
+            topCursorY += 36;
+            if (!col) {
+              for (const item of pg.rows) {
+                groupChildren.push(
+                  this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiHost))
+                );
+                topCursorY += this.slimRowHeight(item, s, "folder");
+              }
+              if (pg.rows.length === 0) {
+                groupChildren.push(
+                  div()
+                    .px(16)
+                    .h(32)
+                    .flex()
+                    .items_center()
+                    .text_size(UI.fsSub)
+                    .text_color(pg.attnCount > 0 ? c.indigo : c.dim)
+                    .child(
+                      pg.attnCount > 0 ? t("sidebar.inAttentionCount", { n: pg.attnCount }) : t("sidebar.emptyProj")
+                    )
+                );
+                topCursorY += 32;
+              }
+            }
+            topFlowNodes.push(v_flex().id(`pg-grp-${pg.key}`).w_full().flex_none().gap(0).children(groupChildren));
+          }
+        }
+      } else {
+        if (s.uxGroupAttention && attnRows.length > 0) {
+          const colAttn = secCollapsed("attn");
+          const attnHdrY = topCursorY;
+          pushTopHdr("attn", 32, this.attnShelfHeader(c, attnRows.length));
+          for (const item of attnRows) {
+            if (colAttn) {
+              topHiddenRows.push({ item, y: attnHdrY, h: this.cardRowHeight(item, s) });
+            } else {
+              pushTopRow(item, this.cardRowHeight(item, s), "attn");
+            }
+          }
+        }
+
+        // Canonical Inbox: Headerless Pinned -> Headerless Active
+        for (const item of pinnedRows) {
+          pushTopRow(item, this.cardRowHeight(item, s), "pinned");
+        }
+        for (const item of activeRows) {
+          pushTopRow(item, this.cardRowHeight(item, s), "active");
+        }
+        if (resolvedFilterKey && pinnedRows.length === 0 && activeRows.length === 0 && attnRows.length === 0) {
+          pushTopHdr(
+            "empty-filtered",
+            76,
+            v_flex()
+              .id("sb-empty-filtered")
+              .w_full()
+              .px(14)
+              .py(12)
+              .gap(8)
+              .child(div().text_size(UI.fsSub).text_color(c.dim).child(t("sidebar.emptyFilteredTitle")))
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .when(Boolean(filterProject && !filterProject.isScratch), (el) =>
+                    el.child(
+                      zedBtn(c, {
+                        id: "sb-empty-open-home",
+                        label: t("projectHome.openTip"),
+                        size: "xs",
+                        variant: "primary",
+                        onClick: () => openProjectHome(filterProject!.key),
+                      })
+                    )
+                  )
+                  .child(
+                    zedBtn(c, {
+                      id: "sb-empty-clear-filter",
+                      label: t("sidebar.clearFilter"),
+                      size: "xs",
+                      variant: "ghost",
+                      onClick: () => setUi({ projectFilter: null }),
+                    })
+                  )
+              )
+          );
+        }
+      }
+
+      const orderedAddrs: string[] = [];
+      for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
+        const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
+        if (mainAddr) orderedAddrs.push(mainAddr);
+        for (const ch of item.children?.items || []) {
+          if (ch?.address) orderedAddrs.push(ch.address);
+        }
+      }
+      syncAgentOrder(orderedAddrs);
+
+      interface ShelfRow {
+        item: ClassifiedThread;
+        y: number;
+        h: number;
+        /** False when the row is not drawn (collapsed shelf, past "show more"). */
+        drawn: boolean;
+      }
+      interface BottomShelf {
+        key: string;
+        hdrH: number;
+        headerNode: Element;
+        collapsed: boolean;
+        rows: ShelfRow[];
+        extras: Array<{ key: string; y: number; h: number; node: Element }>;
+        contentH: number;
+        allocH: number;
+        needsScroll: boolean;
+      }
+      const bottomShelves: BottomShelf[] = [];
+      if (q.length === 0) {
+        if (!s.boringSidebarEnabled && workingRows.length > 0) {
+          const colWork = secCollapsed("working");
+          const firstSince = workingRows.find((r) => r.workingSince)?.workingSince || null;
+          const workTelemetry = firstSince ? formatDurationCompact(Math.max(0, now - firstSince)) : "";
+          const rows: ShelfRow[] = [];
+          let contentH = 0;
+          for (const item of workingRows) {
+            const h = this.cardRowHeight(item, s);
+            if (colWork) {
+              rows.push({ item, y: 0, h, drawn: false });
+              continue;
+            }
+            rows.push({ item, y: contentH, h, drawn: true });
+            contentH += h;
+          }
+          bottomShelves.push({
+            key: "working",
+            hdrH: 32,
+            headerNode: this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry),
+            collapsed: colWork,
+            rows,
+            extras: [],
+            contentH,
+            allocH: 0,
+            needsScroll: false,
+          });
+        }
+
+        if (snoozedRows.length > 0) {
+          const colSnz = secCollapsed("snoozed");
+          const nextWake = snoozedRows[0]?.snoozedUntil ? formatTimeLeft(snoozedRows[0].snoozedUntil - now) : "";
+          const rows: ShelfRow[] = [];
+          let contentH = 0;
+          for (const item of snoozedRows) {
+            const h = this.slimRowHeight(item, s, "snoozed");
+            if (colSnz) {
+              rows.push({ item, y: 0, h, drawn: false });
+              continue;
+            }
+            rows.push({ item, y: contentH, h, drawn: true });
+            contentH += h;
+          }
+          bottomShelves.push({
+            key: "snoozed",
+            hdrH: 32,
+            headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake),
+            collapsed: colSnz,
+            rows,
+            extras: [],
+            contentH,
+            allocH: 0,
+            needsScroll: false,
+          });
+        }
+
+        if (settledRows.length > 0) {
+          const colSet = secCollapsed("settled");
+          const shownIds = new Set(colSet ? [] : shownSettled.map((i) => i.tabId));
+          const rows: ShelfRow[] = [];
+          const extras: BottomShelf["extras"] = [];
+          let contentH = 0;
+          for (const item of settledRows) {
+            const h = this.slimRowHeight(item, s, "settled");
+            if (!shownIds.has(item.tabId)) {
+              rows.push({ item, y: 0, h, drawn: false });
+              continue;
+            }
+            rows.push({ item, y: contentH, h, drawn: true });
+            contentH += h;
+          }
+          if (!colSet && hasMoreSettled) {
+            extras.push({
+              key: "more",
+              y: contentH,
+              h: 34,
+              node: h_flex()
+                .id("sb-show-more-settled")
+                .w_full()
+                .h(34)
+                .px(12)
+                .bg(c.rowAlt)
+                .gap(6)
+                .items_center()
+                .cursor_pointer()
+                .hover((sh) => sh.bg(c.hover))
+                .on_click(() => {
+                  if (settledLimit + 5 >= settledRows.length) {
+                    setUi({ expandedOlderSettled: true });
+                  } else {
+                    setUi({ settledVisibleCount: settledLimit + 5 });
+                  }
+                })
+                .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
+                .child(
+                  div()
+                    .text_size(UI.fsMeta)
+                    .text_color(c.muted)
+                    .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
+                ),
+            });
+            contentH += 34;
+          }
+          if (!colSet && expandedSettled && settledRows.length > 10) {
+            extras.push({
+              key: "less",
+              y: contentH,
+              h: 32,
+              node: h_flex()
+                .id("sb-collapse-settled")
+                .w_full()
+                .h(32)
+                .px(12)
+                .items_center()
+                .cursor_pointer()
+                .hover((sh) => sh.bg(c.hover))
+                .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
+                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
+            });
+            contentH += 32;
+          }
+          bottomShelves.push({
+            key: "settled",
+            hdrH: 32,
+            headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length),
+            collapsed: colSet,
+            rows,
+            extras,
+            contentH,
+            allocH: 0,
+            needsScroll: false,
+          });
+        }
+      }
+
+      topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
+
+      const topContentH = topCursorY;
+      const sideOut = getSideAnim() !== "open";
+      const effViewH = this.viewH > 0 ? this.viewH : 720;
+      const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
+      const availH = Math.max(0, effViewH - chromeH);
+      const botPadTop = bottomShelves.length > 0 ? 2 : 0;
+      const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
+      const freeBodyBudget = Math.max(0, availH - topContentH - botPadTop - headersTotalH);
+      let pendingShelves = bottomShelves.filter((sh) => !sh.collapsed && sh.contentH > 0);
+      let remainingBudget = freeBodyBudget;
+      while (pendingShelves.length > 0 && remainingBudget > 0) {
+        const fair = Math.floor(remainingBudget / pendingShelves.length);
+        const fitting = pendingShelves.filter((sh) => sh.contentH <= fair);
+        if (fitting.length === 0) {
+          const base = Math.floor(remainingBudget / pendingShelves.length);
+          const extra = remainingBudget % pendingShelves.length;
+          pendingShelves.forEach((sh, idx) => {
+            sh.allocH = base + (idx < extra ? 1 : 0);
+            sh.needsScroll = sh.contentH > sh.allocH;
+          });
+          remainingBudget = 0;
+          break;
+        }
+        for (const sh of fitting) {
+          sh.allocH = sh.contentH;
+          sh.needsScroll = false;
+          remainingBudget -= sh.contentH;
+        }
+        pendingShelves = pendingShelves.filter((sh) => sh.contentH > fair);
+      }
+      const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
+
+      // Row motion (Inbox mode only): diff this frame's row slots against the last frame's.
+      const motionCtx = [
+        projFilter || "",
+        s.uxGroupAttention ? 1 : 0,
+        s.sidebarWorkingShelfEnabled ? 1 : 0,
+        s.uxCompactRows ? 1 : 0,
+        JSON.stringify(st.ui.collapsedSections || {}),
+        settledLimit,
+        expandedSettled ? 1 : 0,
+        activeLocale,
+      ].join("|");
+      if (useFlowTop || checking()) {
+        this._motionPrev = null;
+        this.clearMoves();
+      } else {
+        // Container geometry this frame, from the live scroll offsets.
+        const canMeasure = typeof this.topScroll?.offset === "function";
+        const liveScroll = (container: string): number => {
+          if (!canMeasure) return 0;
+          const handle = container === "top" ? this.topScroll : this.shelfScrolls[container.slice("shelf:".length)];
+          return Number(handle?.offset().y) || 0;
+        };
+        const topAreaTop = 46;
+        const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
+        const geom = new Map<string, MotionGeom>();
+        const topScrolls = topCursorY > topAreaBottom - topAreaTop;
+        const topScrollY = topScrolls ? liveScroll("top") : 0;
+        geom.set("top", {
+          origin: topAreaTop - topScrollY,
+          lo: topAreaTop,
+          hi: topAreaBottom,
+          hdr: topAreaTop,
+          measured: canMeasure || !topScrolls,
+          scrollY: topScrollY,
+          scrolls: topScrolls,
+        });
+        let shelfY = topAreaBottom + botPadTop;
+        for (const sh of bottomShelves) {
+          const bodyTop = shelfY + sh.hdrH;
+          const scrollY = sh.needsScroll ? liveScroll(`shelf:${sh.key}`) : 0;
+          geom.set(`shelf:${sh.key}`, {
+            origin: bodyTop - scrollY,
+            lo: bodyTop,
+            hi: bodyTop + sh.allocH,
+            hdr: shelfY,
+            measured: canMeasure || !sh.needsScroll,
+            scrollY,
+            scrolls: sh.needsScroll,
+          });
+          shelfY = bodyTop + sh.allocH;
+        }
+        const slots = new Map<string, SidebarRowSlot>();
+        const slotItems = new Map<string, ClassifiedThread>();
+        const addSlot = (
+          item: ClassifiedThread,
+          container: string,
+          sec: string,
+          y: number,
+          h: number,
+          hidden: boolean
+        ) => {
+          const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0, status: item.liveStatus };
+          slots.set(item.tabId, { ...slot, ...this.motionPlace(slot, geom.get(container)!) });
+          slotItems.set(item.tabId, item);
+        };
+        for (const r of topRowEntries) addSlot(r.item, "top", r.sec, r.y, r.h, false);
+        for (const r of topHiddenRows) {
+          if (!slots.has(r.item.tabId)) addSlot(r.item, "top", "attn", r.y, r.h, true);
+        }
+        for (const sh of bottomShelves) {
+          const bodyShown = !sh.collapsed && sh.allocH > 0;
+          for (const r of sh.rows) addSlot(r.item, `shelf:${sh.key}`, sh.key, r.y, r.h, !(bodyShown && r.drawn));
+        }
+
+        const ctxSame = motionCtx === this._motionCtx;
+        if (!ctxSame) this.clearMoves();
+        // Last frame's rows, placed where they were on screen just before this layout: in last
+        // frame's viewport, moved by any native scrolling since (scrolling repaints without a
+        // render). An empty last frame is a baseline only after rows were seen once (not at startup).
+        let prevSlots: Map<string, SidebarRowSlot> | null = null;
+        if (ctxSame && this._motionPrev && (this._motionPrev.size > 0 || this._motionSeeded)) {
+          prevSlots = new Map();
+          for (const [tabId, slot] of this._motionPrev) {
+            const old = this._motionGeom.get(slot.container) ?? geom.get(slot.container);
+            if (!old) {
+              prevSlots.set(tabId, { ...slot, offscreen: true });
+              continue;
+            }
+            const scrollY = old.scrolls && old.measured ? liveScroll(slot.container) : old.scrollY;
+            prevSlots.set(tabId, { ...slot, ...this.motionPlace(slot, { ...old, origin: old.lo - scrollY }) });
+          }
+        }
+        // A user mark explains the layout change rendered with it (the action's own optimistic
+        // update) and nothing later, even when that change moved nothing. Even then it only
+        // explains a move into a section its action leads to.
+        const userMoves: Record<string, SidebarUserMove> = {};
+        const marks = (shared("keep.userShelfMoves") as Record<string, SidebarUserMove> | null) || {};
+        for (const [tabId, mark] of Object.entries(marks)) {
+          const at = Number(mark?.at);
+          if (!(at > (this._userMovesSeen.get(tabId) || 0)) || !Array.isArray(mark?.secs)) continue;
+          userMoves[tabId] = mark;
+          this._userMovesSeen.set(tabId, at);
+        }
+        for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+          this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
+        }
+        for (const [tabId, at] of this._userMovesSeen) {
+          if (now - at > SIDEBAR_MOTION.userMoveWindowMs) this._userMovesSeen.delete(tabId);
+        }
+        // Moves follow this frame's layout. A move whose row went somewhere else since it was
+        // planned (or an exit whose row came back) is dropped rather than finished in the wrong
+        // place, and so is a flight whose destination can no longer be measured.
+        for (const [tabId, move] of [...this._moves]) {
+          const latest = slots.get(tabId);
+          if (move.kind === "exit") {
+            if (latest) this.cancelMove(tabId);
+          } else if (!latest || latest.container !== move.to?.container || latest.hidden !== move.to?.hidden) {
+            this.cancelMove(tabId);
+          } else if (move.kind === "glide" && move.step < 3 && latest.unmeasured) {
+            this.cancelMove(tabId);
+          } else {
+            move.to = latest;
+            move.toItem = slotItems.get(tabId) ?? move.toItem;
+          }
+        }
+        if (slots.size > 0) this._motionSeeded = true;
+        this._motionPrev = slots;
+        this._motionItems = slotItems;
+        this._motionGeom = geom;
+      }
+      this._motionCtx = motionCtx;
+      const moveIn = (tabId: string, container: string): SidebarMove | null => {
+        const move = this._moves.get(tabId);
+        return move?.to?.container === container ? move : null;
+      };
+      // Shelf heights follow row moves but snap on window resize. The transition is always
+      // declared so its state exists before a move changes the height (duration 0 = snap).
+      const shelfResize = {
+        duration: this._moves.size > 0 ? SIDEBAR_MOTION.shelfResizeMs : 0,
+        easing: "ease-out" as const,
+      };
+
+      const buildHdrNodes = (entries: typeof topHdrEntries) =>
+        entries.map((hItem) =>
+          div()
+            .id(`sb-hdr-${hItem.key}`)
+            .absolute()
+            .left(0)
+            .right(0)
+            .top(hItem.y)
+            .h(hItem.h)
+            .overflow_hidden()
+            .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
+            .child(hItem.node)
+        );
+      const rowView = { c, s, activeTabId, now, spring: !useFlowTop };
+      const buildRowNodes = (entries: typeof topRowEntries) =>
+        entries.map((r) =>
+          this.motionRowWrap(`sb-pos-${r.tabId}`, r.y, r.h, r.item, r.sec, moveIn(r.tabId, "top"), rowView)
+        );
+      // In By Project mode the shelves keep the static layout: no springs, no motion.
+      const buildShelfBody = (sh: BottomShelf) =>
+        div()
+          .relative()
+          .w_full()
+          .flex_none()
+          .h(Math.max(sh.contentH, 1))
+          .children(
+            sh.rows
+              .filter((r) => r.drawn)
+              .map((r) =>
+                this.motionRowWrap(
+                  `sb-spos-${sh.key}-${r.item.tabId}`,
+                  r.y,
+                  r.h,
+                  r.item,
+                  sh.key,
+                  moveIn(r.item.tabId, `shelf:${sh.key}`),
+                  rowView
                 )
               )
           )
-          // Variation C Footer (38px) with Inbox / By Project mode toggle chip
-          .child(
-            (() => {
-              const narrowFooter = this.viewW > 0 && this.viewW < 280;
-              return h_flex()
+          .children(
+            sh.extras.map((x) => {
+              const extra = div().id(`sb-sx-${sh.key}-${x.key}`).absolute().left(0).right(0).top(x.y).h(x.h);
+              return (
+                useFlowTop
+                  ? extra
+                  : extra.spring("top", {
+                      response: SIDEBAR_MOTION.springResponse,
+                      damping: SIDEBAR_MOTION.springDamping,
+                    })
+              ).child(x.node);
+            })
+          );
+
+      const topListNode = useFlowTop
+        ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
+        : div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .h(Math.max(topCursorY, 1))
+            .overflow_hidden()
+            .children(buildHdrNodes(topHdrEntries))
+            .children(buildRowNodes(topRowEntries));
+
+      const focusActiveTerminal = () => {
+        const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
+        const tp = curTabId
+          ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane ||
+            allPanes.find((p) => p.tab === curTabId)?.pane
+          : null;
+        if (tp) run("pane.focus", { pane: tp });
+      };
+
+      const tree = div()
+        .id("keep-sidebar-root")
+        .size_full()
+        .track_focus(this.handle!)
+        .bg(c.chrome)
+        .overflow_hidden()
+        .on_key_down((ev, c2) => {
+          const nk = normalizeKey(ev);
+          if (nk.key === "escape" && nk.unmodified) {
+            c2?.stop_propagation?.();
+            if (closeActivePopup("escape")) {
+              if (q.length > 0) this.search?.focus?.();
+              c2?.notify?.();
+              return;
+            }
+            if (q.length > 0) {
+              this.searchQuery = "";
+              this.search.set_value("");
+              if (st.ui.searchQuery) setUi({ searchQuery: "" });
+              c2?.notify?.();
+              return;
+            }
+            focusActiveTerminal();
+          }
+        })
+        .on_size_change((sz, c2) => {
+          if (!sz || sz.height <= 0) return;
+          const zoom = Number(hostSettings?.()?.zoom) || 1;
+          const nextH = Math.round(sz.height / zoom);
+          const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : this.viewW || 0;
+          const prevSideW = Number(shared("keep.sideW") || 0);
+          if (nextW > 0 && (prevSideW === 0 || Math.abs(nextW - prevSideW) >= 16)) {
+            setShared("keep.sideW", nextW);
+          }
+          if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
+            this.viewH = nextH;
+            this.viewW = nextW;
+            c2?.notify?.();
+          }
+        })
+        .child(
+          v_flex()
+            .id("side-body-anim")
+            .size_full()
+            .min_h(0)
+            .overflow_hidden()
+            .relative()
+            .left(sideOut ? -18 : 0)
+            .opacity(sideOut ? 0 : 1)
+            .spring("left", { response: 200, damping: 0.92 })
+            .transition("opacity", { duration: 140, easing: "ease-out" })
+            .bg(c.chrome)
+            // Variation C Header: [flex-1 Search] + [list-filter] [folder-plus] [square-pen]
+            .child(
+              h_flex()
                 .flex_none()
-                .w_full()
-                .h(38)
-                .px(narrowFooter ? 6 : 10)
-                .gap(narrowFooter ? 2 : 4)
+                .h(46)
                 .bg(c.chrome)
+                .px(10)
+                .gap(4)
                 .items_center()
-                .justify_between()
-                .overflow_hidden()
                 .child(
-                  h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(narrowFooter ? 1 : 2)
-                    .items_center()
-                    .child(
-                      footerBadgeBtn(
-                        "sb-footer-settings",
-                        "settings",
-                        shortcut("mod.open:keep-settings")
-                          ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
-                          : t("sidebar.settings"),
-                        0,
-                        () => openSettingsDialog({})
-                      )
-                    )
-                    .child(
-                      footerBadgeBtn("sb-footer-prs", "git-pull-request", t("sidebar.pullRequests"), openPrCount, () =>
-                        openPrsDialog({})
-                      )
-                    )
-                    .child(
-                      (() => {
-                        const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
-                        const dStatus = getDaemonStatus();
-                        const dPeers = getDaemonPeers();
-                        const issues: string[] = [];
-                        if (dStatus.status === "incompatible") {
-                          issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
-                        } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
-                          issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
+                  zedInputBar(c, {
+                    id: "sb-search-wrap",
+                    input: this.search,
+                    cx,
+                    flex: true,
+                    h: 34,
+                    px: 10,
+                    gap: 7,
+                    textSize: UI.fsBody,
+                    quiet: true,
+                    hoverBg: c.hover,
+                    leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
+                    trailing:
+                      q.length > 0
+                        ? div()
+                            .id("sb-search-clear")
+                            .w(22)
+                            .h(22)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover((sh) => sh.bg(c.selected))
+                            .on_click((_e, c2) => {
+                              this.searchQuery = "";
+                              this.search.set_value("");
+                              if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                              focusActiveTerminal();
+                              c2?.notify();
+                            })
+                            .child(svg(I("x")).w(13).h(13).text_color(c.muted))
+                        : null,
+                    onKeyDown: (ev, c2) => {
+                      const nk = normalizeKey(ev);
+                      if (nk.key === "escape" && nk.unmodified) {
+                        c2.stop_propagation();
+                        if (closeActivePopup("escape")) {
+                          if (q.length > 0) this.search?.focus?.();
+                          c2.notify();
+                          return;
                         }
-                        const seenNames = new Set<string>();
-                        for (const p of dPeers) {
-                          const pName = p?.name || p?.target;
-                          if (!pName || seenNames.has(pName)) continue;
-                          seenNames.add(pName);
-                          if (p?.protocol_mismatch) {
-                            issues.push(`${pName}: ${p.error_code || "incompatible"}`);
-                          } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
-                            issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
-                          } else if (
-                            p?.state === "unreachable" ||
-                            p?.state === "reconnecting" ||
-                            p?.state === "offline"
-                          ) {
-                            issues.push(
-                              `${pName}: ${
-                                p.state === "reconnecting"
-                                  ? t("settings.machineStateConnecting")
-                                  : t("settings.machineStateUnreachable")
-                              }`
-                            );
-                          }
+                        if (q.length > 0) {
+                          this.searchQuery = "";
+                          this.search.set_value("");
+                          if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                          c2.notify();
+                        } else {
+                          focusActiveTerminal();
                         }
-                        for (const m of remoteMachines) {
-                          if (!m.name || seenNames.has(m.name)) continue;
-                          if (m.protocolMismatch) {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
-                          } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
-                          } else if (m.state === "needs_login") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
-                          } else if (m.state === "unreachable" || m.layout === "unavailable") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
-                          }
-                        }
-                        const needsAttn = issues.length > 0;
-                        const tipText = needsAttn
-                          ? `${t("sidebar.machines")} — ${issues.join(", ")}`
-                          : t("sidebar.machines");
-                        return footerBadgeBtn(
-                          "sb-footer-machines",
-                          "server",
-                          tipText,
-                          remoteMachines.length,
-                          () => openSettingsDialog({ tab: "machines" }),
-                          needsAttn
-                        );
-                      })()
-                    )
-                    .when(archivedCount > 0, (el) =>
-                      el.child(
-                        footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
-                          openSettingsDialog({ tab: "archived" })
+                      }
+                    },
+                  })
+                )
+                .when(projectsMap.size > 0, (el) =>
+                  el.child(
+                    div()
+                      .id("sb-filter-proj")
+                      .relative()
+                      .w(32)
+                      .h(32)
+                      .flex_none()
+                      .bg(projFilter ? c.hover : "#00000000")
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .cursor_pointer()
+                      .when(activePopupTrigger !== "sb-filter-proj", (e2) =>
+                        e2.tooltip(
+                          projFilter
+                            ? t("sidebar.filterByProjectActive", { name: filterName })
+                            : t("sidebar.filterByProject")
                         )
                       )
-                    )
-                    .when(!narrowFooter, (el) =>
-                      el.child(
-                        footerBadgeBtn(
-                          "sb-footer-keys",
-                          "keyboard",
-                          shortcut("app.help")
-                            ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
-                            : t("sidebar.keybinds"),
-                          0,
-                          () => run("app.help")
-                        )
+                      .hover((sh) => sh.bg(c.hover))
+                      .on_mouse_down("left", (ev, cx) => {
+                        cx.stop_propagation();
+                        this._filterPress = capturePopupTriggerPress("sb-filter-proj", ev);
+                      })
+                      .on_click((_ev, cx) => {
+                        cx?.stop_propagation?.();
+                        toggleAnchoredPopup({
+                          triggerId: "sb-filter-proj",
+                          pressState: this._filterPress,
+                          mod: "keep-project-filter",
+                          width: UI.popupFilterW,
+                          align: "left",
+                          props: { projects: projectList },
+                        });
+                        this._filterPress = null;
+                      })
+                      .child(
+                        projFilter
+                          ? renderProjectIcon(filterName, {
+                              isScratch: projFilter === SCRATCH_PROJECT_KEY || Boolean(filterProject?.isScratch),
+                              size: 16,
+                              c,
+                              showFavicons: s.showRepoFavicons !== false,
+                              color: filterProject?.color,
+                              faviconPath: filterProject?.faviconPath,
+                              faviconMachine: filterProject?.faviconMachine,
+                              icon: filterProject?.icon,
+                              seed: filterProject?.repoIdentity || filterProject?.key || filterName,
+                            })
+                          : svg(I("list-filter")).w(16).h(16).text_color(c.muted)
                       )
-                    )
+                      .when(Boolean(projFilter), (dotEl) =>
+                        dotEl.child(div().absolute().right(3).bottom(3).w(6).h(6).rounded_full().bg(c.accent))
+                      )
+                  )
                 )
                 .child(
-                  div()
-                    .id("sb-footer-mode")
-                    .flex_none()
-                    .h(24)
-                    .px(narrowFooter ? 6 : 8)
-                    .bg(c.raised)
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .tooltip(t("sidebar.toggleModeTip"))
-                    .text_size(UI.fsMeta)
-                    .font_medium()
-                    .text_color(c.muted)
-                    .hover((sh) => sh.text_color(c.fg).bg(c.hover))
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click(() => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }))
-                    .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"))
-                );
-            })()
-          )
-          // Ghosts and flights move between containers, so they draw in one layer over the
-          // list and shelves, clipped to that area (never over the search header or footer).
-          .when(this._moves.size > 0, (el) =>
-            el.child(
-              div()
-                .id("sb-motion-layer")
-                .absolute()
-                .left(0)
-                .right(0)
-                .top(46)
-                .h(availH)
-                .overflow_hidden()
-                .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
-                .children(this.motionFlights(c, s, activeTabId, now, 46))
+                  zedIconBtn(c, {
+                    id: "sb-add-proj",
+                    icon: "folder-plus",
+                    tip: shortcut("mod.open:keep-new-project")
+                      ? `${t("sidebar.addProject")} (${shortcut("mod.open:keep-new-project")})`
+                      : t("sidebar.addProject"),
+                    size: 32,
+                    iconSize: 16,
+                    quiet,
+                    onClick: () => openNewProjectDialog({}),
+                  })
+                )
+                .child(
+                  zedIconBtn(c, {
+                    id: "sb-new-thread",
+                    icon: "edit",
+                    tip: (() => {
+                      const ntKey = shortcut("mod.open:keep-new-thread");
+                      return ntKey ? `${t("sidebar.newThread")} (${ntKey})` : t("sidebar.newThread");
+                    })(),
+                    size: 32,
+                    iconSize: 16,
+                    quiet,
+                    onClick: () => openNewThreadDialog({}),
+                  })
+                )
             )
-          )
-      );
-    this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
-    return tree;
+            // Scrollable top thread list + bottom-docked Working/Snoozed/Settled shelves
+            .child(
+              v_flex()
+                .id("sb-top-scroll")
+                .w_full()
+                .flex_1()
+                .min_h(0)
+                .overflow_hidden()
+                .overflow_y_scrollbar()
+                .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
+                .p(0)
+                .gap(0)
+                .child(topListNode)
+            )
+            .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) =>
+              el.child(
+                v_flex()
+                  .id("sb-bottom-shelves")
+                  .flex_none()
+                  .w_full()
+                  .h(botBoxH)
+                  .transition("height", shelfResize)
+                  .overflow_hidden()
+                  .bg(c.chrome)
+                  .pt(2)
+                  .gap(0)
+                  .children(
+                    bottomShelves.map((sh) =>
+                      v_flex()
+                        .id(`sb-shelf-${sh.key}`)
+                        .flex_none()
+                        .w_full()
+                        .gap(0)
+                        .child(sh.headerNode)
+                        .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
+                          sEl.child(
+                            // The body scrolls; departing copies sit in a non-scrolling layer over it
+                            // that GPUI clips to the body as it resizes, below the shelf header.
+                            div()
+                              .relative()
+                              .flex_none()
+                              .w_full()
+                              .child(
+                                v_flex()
+                                  .id(`sb-shelf-body-${sh.key}`)
+                                  .flex_none()
+                                  .w_full()
+                                  .h(sh.allocH)
+                                  .transition("height", shelfResize)
+                                  .overflow_hidden()
+                                  .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
+                                    scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                                  )
+                                  .gap(0)
+                                  .child(buildShelfBody(sh))
+                              )
+                              .child(
+                                div()
+                                  .id(`sb-shelf-ghosts-${sh.key}`)
+                                  .absolute()
+                                  .top(0)
+                                  .bottom(0)
+                                  .left(0)
+                                  .right(0)
+                                  .overflow_hidden()
+                                  .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                              )
+                          )
+                        )
+                    )
+                  )
+              )
+            )
+            // Animated Undo toast strip (always mounted for height+opacity glide)
+            .child(
+              h_flex()
+                .id("sb-toast-strip")
+                .flex_none()
+                .w_full()
+                .h(resultMessage ? 38 : 0)
+                .opacity(resultMessage ? 1 : 0)
+                .overflow_hidden()
+                .px(12)
+                .bg(c.selected)
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .transition("height", { duration: 160, easing: "ease-out" })
+                .transition("opacity", { duration: 130, easing: "ease-out" })
+                .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+                .when(Boolean(toast), (el) =>
+                  el.child(
+                    h_flex()
+                      .flex_none()
+                      .gap(6)
+                      .items_center()
+                      .when(Boolean(toast?.undoAction), (e2) =>
+                        e2.child(
+                          zedBtn(c, {
+                            id: "sb-toast-undo",
+                            label: t("common.undo"),
+                            size: "xs",
+                            variant: "primary",
+                            onClick: () => handleUndoToast(),
+                          })
+                        )
+                      )
+                      .child(
+                        zedIconBtn(c, {
+                          id: "sb-toast-x",
+                          icon: "x",
+                          tip: t("common.dismiss"),
+                          size: 26,
+                          iconSize: 13,
+                          onClick: () => clearToast(),
+                        })
+                      )
+                  )
+                )
+            )
+            // Variation C Footer (38px) with Inbox / By Project mode toggle chip
+            .child(
+              (() => {
+                const narrowFooter = this.viewW > 0 && this.viewW < 280;
+                return h_flex()
+                  .flex_none()
+                  .w_full()
+                  .h(38)
+                  .px(narrowFooter ? 6 : 10)
+                  .gap(narrowFooter ? 2 : 4)
+                  .bg(c.chrome)
+                  .items_center()
+                  .justify_between()
+                  .overflow_hidden()
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(narrowFooter ? 1 : 2)
+                      .items_center()
+                      .child(
+                        footerBadgeBtn(
+                          "sb-footer-settings",
+                          "settings",
+                          shortcut("mod.open:keep-settings")
+                            ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
+                            : t("sidebar.settings"),
+                          0,
+                          () => openSettingsDialog({})
+                        )
+                      )
+                      .child(
+                        footerBadgeBtn(
+                          "sb-footer-prs",
+                          "git-pull-request",
+                          t("sidebar.pullRequests"),
+                          openPrCount,
+                          () => openPrsDialog({})
+                        )
+                      )
+                      .child(
+                        (() => {
+                          const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
+                          const dStatus = getDaemonStatus();
+                          const dPeers = getDaemonPeers();
+                          const issues: string[] = [];
+                          if (dStatus.status === "incompatible") {
+                            issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
+                          } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
+                            issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
+                          }
+                          const seenNames = new Set<string>();
+                          for (const p of dPeers) {
+                            const pName = p?.name || p?.target;
+                            if (!pName || seenNames.has(pName)) continue;
+                            seenNames.add(pName);
+                            if (p?.protocol_mismatch) {
+                              issues.push(`${pName}: ${p.error_code || "incompatible"}`);
+                            } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
+                              issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
+                            } else if (
+                              p?.state === "unreachable" ||
+                              p?.state === "reconnecting" ||
+                              p?.state === "offline"
+                            ) {
+                              issues.push(
+                                `${pName}: ${
+                                  p.state === "reconnecting"
+                                    ? t("settings.machineStateConnecting")
+                                    : t("settings.machineStateUnreachable")
+                                }`
+                              );
+                            }
+                          }
+                          for (const m of remoteMachines) {
+                            if (!m.name || seenNames.has(m.name)) continue;
+                            if (m.protocolMismatch) {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
+                            } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
+                            } else if (m.state === "needs_login") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
+                            } else if (m.state === "unreachable" || m.layout === "unavailable") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
+                            }
+                          }
+                          const needsAttn = issues.length > 0;
+                          const tipText = needsAttn
+                            ? `${t("sidebar.machines")} — ${issues.join(", ")}`
+                            : t("sidebar.machines");
+                          return footerBadgeBtn(
+                            "sb-footer-machines",
+                            "server",
+                            tipText,
+                            remoteMachines.length,
+                            () => openSettingsDialog({ tab: "machines" }),
+                            needsAttn
+                          );
+                        })()
+                      )
+                      .when(archivedCount > 0, (el) =>
+                        el.child(
+                          footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
+                            openSettingsDialog({ tab: "archived" })
+                          )
+                        )
+                      )
+                      .when(!narrowFooter, (el) =>
+                        el.child(
+                          footerBadgeBtn(
+                            "sb-footer-keys",
+                            "keyboard",
+                            shortcut("app.help")
+                              ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
+                              : t("sidebar.keybinds"),
+                            0,
+                            () => run("app.help")
+                          )
+                        )
+                      )
+                  )
+                  .child(
+                    div()
+                      .id("sb-footer-mode")
+                      .flex_none()
+                      .h(24)
+                      .px(narrowFooter ? 6 : 8)
+                      .bg(c.raised)
+                      .flex()
+                      .items_center()
+                      .cursor_pointer()
+                      .tooltip(t("sidebar.toggleModeTip"))
+                      .text_size(UI.fsMeta)
+                      .font_medium()
+                      .text_color(c.muted)
+                      .hover((sh) => sh.text_color(c.fg).bg(c.hover))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click(() => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }))
+                      .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"))
+                  );
+              })()
+            )
+            // Ghosts and flights move between containers, so they draw in one layer over the
+            // list and shelves, clipped to that area (never over the search header or footer).
+            .when(this._moves.size > 0, (el) =>
+              el.child(
+                div()
+                  .id("sb-motion-layer")
+                  .absolute()
+                  .left(0)
+                  .right(0)
+                  .top(46)
+                  .h(availH)
+                  .overflow_hidden()
+                  .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
+                  .children(this.motionFlights(c, s, activeTabId, now, 46))
+              )
+            )
+        );
+      this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
+      return tree;
+    });
   }
 }

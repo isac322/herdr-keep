@@ -4,7 +4,7 @@ import { h_flex } from "gpui-base";
 import { panes, props, run, home, layout } from "herdr";
 import type { Color } from "gpui-kit";
 import type { PaneInfo, Program } from "herdr";
-import { C, I, UI, flexTruncateText, zedPill } from "../../src/keep_core.ts";
+import { C, I, UI, flexTruncateText, zedPill, withFrameSnapshot } from "../../src/keep_core.ts";
 import type { ThemePalette } from "../../src/keep_types.ts";
 
 function paneFrame(node: Record<string, any> | null | undefined): Record<string, any> | null {
@@ -72,50 +72,54 @@ export default class KeepPane extends View {
   }
 
   render(_cx: Context): Element {
-    const c = C();
-    const p = this.me();
-    if (!p) return div();
-    const prog = p.program as (Program & { agent?: unknown; shell?: unknown }) | null | undefined;
-    const name = p.name || ((prog?.agent || prog?.shell) && prog?.name) || p.title || prog?.name || "shell";
-    const pic = programIcon(p.program, 14, c.dim);
-    const st = p.status;
-    const pane = p.pane;
-    const isBottom = paneFrame(layout() as Record<string, any> | null)?.header?.position === "bottom";
+    return withFrameSnapshot(() => {
+      const c = C();
+      const p = this.me();
+      if (!p) return div();
+      const prog = p.program as (Program & { agent?: unknown; shell?: unknown }) | null | undefined;
+      const name = p.name || ((prog?.agent || prog?.shell) && prog?.name) || p.title || prog?.name || "shell";
+      const pic = programIcon(p.program, 14, c.dim);
+      const st = p.status;
+      const pane = p.pane;
+      const isBottom = paneFrame(layout() as Record<string, any> | null)?.header?.position === "bottom";
 
-    return h_flex()
-      .id(`pane-head-${pane}`)
-      .size_full()
-      .px(10)
-      .gap(8)
-      .items_center()
-      .bg(c.chrome)
-      .when(isBottom, (el) => el.border_t(1).border_color(c.borderSubtle))
-      .text_size(UI.fsSub)
-      .on_hover((hovered, c2) => {
-        this.hovered = hovered;
-        c2.notify();
-      })
-      .on_click(() => run("pane.focus", { pane }))
-      .when(Boolean(pic), (el) => el.child(pic!))
-      .child(flexTruncateText(name, { size: UI.fsSub, weight: "medium", color: c.fg, flex: false, maxW: 260 }))
-      .child(flexTruncateText(formatFolder(p.cwd), { size: UI.fsSub, color: c.dim }))
-      .when(st === "working", (el) =>
-        el.child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-      )
-      .when(st === "blocked", (el) =>
-        el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: "Needs you", tone: "blocked" }))
-      )
-      .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
-      .when(this.hovered, (el) =>
-        el
-          .child(
-            this.paneBtn(c, `ph-r-${pane}`, "mods/pane/split-right.svg", "pane.split", { direction: "right", pane })
-          )
-          .child(this.paneBtn(c, `ph-d-${pane}`, "mods/pane/split-down.svg", "pane.split", { direction: "down", pane }))
-          .child(
-            this.paneBtn(c, `ph-z-${pane}`, `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`, "pane.zoom", { pane })
-          )
-          .child(this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }))
-      );
+      return h_flex()
+        .id(`pane-head-${pane}`)
+        .size_full()
+        .px(10)
+        .gap(8)
+        .items_center()
+        .bg(c.chrome)
+        .when(isBottom, (el) => el.border_t(1).border_color(c.borderSubtle))
+        .text_size(UI.fsSub)
+        .on_hover((hovered, c2) => {
+          this.hovered = hovered;
+          c2.notify();
+        })
+        .on_click(() => run("pane.focus", { pane }))
+        .when(Boolean(pic), (el) => el.child(pic!))
+        .child(flexTruncateText(name, { size: UI.fsSub, weight: "medium", color: c.fg, flex: false, maxW: 260 }))
+        .child(flexTruncateText(formatFolder(p.cwd), { size: UI.fsSub, color: c.dim }))
+        .when(st === "working", (el) =>
+          el.child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+        )
+        .when(st === "blocked", (el) =>
+          el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: "Needs you", tone: "blocked" }))
+        )
+        .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
+        .when(this.hovered, (el) =>
+          el
+            .child(
+              this.paneBtn(c, `ph-r-${pane}`, "mods/pane/split-right.svg", "pane.split", { direction: "right", pane })
+            )
+            .child(
+              this.paneBtn(c, `ph-d-${pane}`, "mods/pane/split-down.svg", "pane.split", { direction: "down", pane })
+            )
+            .child(
+              this.paneBtn(c, `ph-z-${pane}`, `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`, "pane.zoom", { pane })
+            )
+            .child(this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }))
+        );
+    });
   }
 }

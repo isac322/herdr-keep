@@ -61,6 +61,7 @@ import {
   zedPopupFrame,
   bindPopupEscapeKey,
   t,
+  withFrameSnapshot,
   createViewScope,
   normalizeKey,
   trackInputFocus,
@@ -620,6 +621,7 @@ export default class KeepContextMenu extends View {
                   renderProjectIcon(curName, {
                     size: 14,
                     c,
+                    showFavicons: getSettings().showRepoFavicons !== false,
                     color: curColor,
                     faviconPath: curFav,
                     faviconMachine: curFavMachine,
@@ -880,194 +882,196 @@ export default class KeepContextMenu extends View {
   }
 
   render(cx: Context): Element {
-    const p = props() || {};
-    const c = C();
-    if (p.mode === "project") {
-      return this.renderProjectMenu(c, p, cx);
-    }
-    const s = getSettings();
-    const shortcut = buildShortcutMap();
-    const { title, isPinned, items } = this.buildItems(shortcut);
-    const actionable = items.filter((x): x is MenuActionItem => !x.sep);
-    const triageItems = items.filter((x): x is MenuActionItem => !x.sep && TRIAGE_IDS.has(x.id));
-    const utilityItems = items.filter((x) => x.sep || !TRIAGE_IDS.has(x.id));
-    const showTriageGrid = Boolean(s.uxGroupAttention);
+    return withFrameSnapshot(() => {
+      const p = props() || {};
+      const c = C();
+      if (p.mode === "project") {
+        return this.renderProjectMenu(c, p, cx);
+      }
+      const s = getSettings();
+      const shortcut = buildShortcutMap();
+      const { title, isPinned, items } = this.buildItems(shortcut);
+      const actionable = items.filter((x): x is MenuActionItem => !x.sep);
+      const triageItems = items.filter((x): x is MenuActionItem => !x.sep && TRIAGE_IDS.has(x.id));
+      const utilityItems = items.filter((x) => x.sep || !TRIAGE_IDS.has(x.id));
+      const showTriageGrid = Boolean(s.uxGroupAttention);
 
-    return zedPopupFrame(c, {
-      id: "keep-context-menu-popup",
-      width: UI.popupMenuW,
-      focusHandle: this.handle,
-      onEscape: (c2) => {
-        if (this._threadRenameActive) {
-          this.cancelThreadRename(c2);
-          return;
-        }
-        closePopupAction(props(), "escape");
-      },
-      onKeyDown: (ev, c2) => {
-        const nk = normalizeKey(ev);
-        if (this._threadRenameActive) {
-          if (nk.key === "escape" && nk.unmodified) {
-            c2?.stop_propagation?.();
+      return zedPopupFrame(c, {
+        id: "keep-context-menu-popup",
+        width: UI.popupMenuW,
+        focusHandle: this.handle,
+        onEscape: (c2) => {
+          if (this._threadRenameActive) {
             this.cancelThreadRename(c2);
             return;
           }
-          if (anyInputFocused([this.renameInput], c2)) return;
-        }
-        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
-        const down = nk.key === "down" || nk.key === "arrowdown";
-        const up = nk.key === "up" || nk.key === "arrowup";
-        if ((down || up) && nk.unmodified) {
-          const n = actionable.length;
-          const step = down ? 1 : -1;
-          for (let i = 1; i <= n; i++) {
-            const idx = (this.at + i * step + n) % n;
-            if (!actionable[idx]?.disabled) {
-              this.at = idx;
-              break;
+          closePopupAction(props(), "escape");
+        },
+        onKeyDown: (ev, c2) => {
+          const nk = normalizeKey(ev);
+          if (this._threadRenameActive) {
+            if (nk.key === "escape" && nk.unmodified) {
+              c2?.stop_propagation?.();
+              this.cancelThreadRename(c2);
+              return;
             }
+            if (anyInputFocused([this.renameInput], c2)) return;
           }
-          c2.notify();
-        } else if (nk.key === "enter" && nk.unmodified) {
-          this.invokeItem(actionable[this.at], c2);
-        }
-      },
-      child: v_flex()
-        .w_full()
-        .bg(c.popover)
-        .when(this._threadRenameActive && Boolean(this.renameInput), (el) =>
-          el.child(
-            v_flex()
-              .px(9)
-              .py(7)
-              .gap(5)
-              .bg(c.raised)
-              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("header.renameThread")))
-              .child(
-                zedInputBar(c, {
-                  id: "cm-thread-rename-bar",
-                  input: this.renameInput!,
-                  cx,
-                  h: 28,
-                  flush: true,
-                  trailing: zedIconBtn(c, {
-                    id: "cm-thread-rename-ok",
-                    icon: "check",
-                    tip: t("common.confirm"),
-                    flush: true,
-                    bg: c.raised,
-                    size: 28,
-                    iconSize: 13,
-                    onClick: (_e, c2) => this.commitThreadRename(c2),
-                  }),
-                })
-              )
-          )
-        )
-        .when(showTriageGrid, (el) =>
-          el
-            .child(
+          if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
+          const down = nk.key === "down" || nk.key === "arrowdown";
+          const up = nk.key === "up" || nk.key === "arrowup";
+          if ((down || up) && nk.unmodified) {
+            const n = actionable.length;
+            const step = down ? 1 : -1;
+            for (let i = 1; i <= n; i++) {
+              const idx = (this.at + i * step + n) % n;
+              if (!actionable[idx]?.disabled) {
+                this.at = idx;
+                break;
+              }
+            }
+            c2.notify();
+          } else if (nk.key === "enter" && nk.unmodified) {
+            this.invokeItem(actionable[this.at], c2);
+          }
+        },
+        child: v_flex()
+          .w_full()
+          .bg(c.popover)
+          .when(this._threadRenameActive && Boolean(this.renameInput), (el) =>
+            el.child(
               v_flex()
-                .w_full()
-                .p(0)
-                .gap(0)
+                .px(9)
+                .py(7)
+                .gap(5)
                 .bg(c.raised)
-                .children(
-                  [0, 2].map((start) =>
-                    h_flex()
-                      .w_full()
-                      .p(0)
-                      .gap(0)
-                      .children(
-                        triageItems.slice(start, start + 2).map((it, colIdx) => {
-                          const actIdx = actionable.indexOf(it);
-                          const sel = !it.disabled && actIdx === this.at;
-                          const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
-                          return h_flex()
-                            .id(`cm-grid-${it.id}`)
-                            .flex_1()
-                            .h(30)
-                            .px(9)
-                            .gap(5)
-                            .items_center()
-                            .justify_between()
-                            .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
-                            .when(!it.disabled, (el) => el.cursor_pointer().hover((sh) => sh.bg(c.hover)))
-                            .on_hover((hov, cx2) => {
-                              if (it.disabled) return;
-                              if (hov && this.at !== actIdx) {
-                                this.at = actIdx;
-                                cx2.notify();
-                              }
-                            })
-                            .on_click((_e, c2) => {
-                              if (it.disabled) return;
-                              this.invokeItem(it, c2);
-                            })
-                            .child(
-                              h_flex()
-                                .flex_1()
-                                .gap(5)
-                                .items_center()
-                                .min_w(0)
-                                .child(
-                                  svg(I(it.icon))
-                                    .w(14)
-                                    .h(14)
-                                    .flex_none()
-                                    .text_color(sel ? c.fg : c.muted)
-                                )
-                                .child(
-                                  flexTruncateText(it.shortLabel, {
-                                    size: UI.fsControl,
-                                    weight: "medium",
-                                    color: sel ? c.fg : c.muted,
-                                  })
-                                )
-                            )
-                            .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!)));
-                        })
-                      )
-                  )
+                .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("header.renameThread")))
+                .child(
+                  zedInputBar(c, {
+                    id: "cm-thread-rename-bar",
+                    input: this.renameInput!,
+                    cx,
+                    h: 28,
+                    flush: true,
+                    trailing: zedIconBtn(c, {
+                      id: "cm-thread-rename-ok",
+                      icon: "check",
+                      tip: t("common.confirm"),
+                      flush: true,
+                      bg: c.raised,
+                      size: 28,
+                      iconSize: 13,
+                      onClick: (_e, c2) => this.commitThreadRename(c2),
+                    }),
+                  })
                 )
             )
-            .child(
+          )
+          .when(showTriageGrid, (el) =>
+            el
+              .child(
+                v_flex()
+                  .w_full()
+                  .p(0)
+                  .gap(0)
+                  .bg(c.raised)
+                  .children(
+                    [0, 2].map((start) =>
+                      h_flex()
+                        .w_full()
+                        .p(0)
+                        .gap(0)
+                        .children(
+                          triageItems.slice(start, start + 2).map((it, colIdx) => {
+                            const actIdx = actionable.indexOf(it);
+                            const sel = !it.disabled && actIdx === this.at;
+                            const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
+                            return h_flex()
+                              .id(`cm-grid-${it.id}`)
+                              .flex_1()
+                              .h(30)
+                              .px(9)
+                              .gap(5)
+                              .items_center()
+                              .justify_between()
+                              .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
+                              .when(!it.disabled, (el) => el.cursor_pointer().hover((sh) => sh.bg(c.hover)))
+                              .on_hover((hov, cx2) => {
+                                if (it.disabled) return;
+                                if (hov && this.at !== actIdx) {
+                                  this.at = actIdx;
+                                  cx2.notify();
+                                }
+                              })
+                              .on_click((_e, c2) => {
+                                if (it.disabled) return;
+                                this.invokeItem(it, c2);
+                              })
+                              .child(
+                                h_flex()
+                                  .flex_1()
+                                  .gap(5)
+                                  .items_center()
+                                  .min_w(0)
+                                  .child(
+                                    svg(I(it.icon))
+                                      .w(14)
+                                      .h(14)
+                                      .flex_none()
+                                      .text_color(sel ? c.fg : c.muted)
+                                  )
+                                  .child(
+                                    flexTruncateText(it.shortLabel, {
+                                      size: UI.fsControl,
+                                      weight: "medium",
+                                      color: sel ? c.fg : c.muted,
+                                    })
+                                  )
+                              )
+                              .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!)));
+                          })
+                        )
+                    )
+                  )
+              )
+              .child(
+                v_flex()
+                  .py(3)
+                  .gap(0)
+                  .children(
+                    utilityItems.map((item, idx) => {
+                      if (item.sep) return idx === 0 ? div() : div().my(2).h(1).bg(c.raised);
+                      return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
+                    })
+                  )
+              )
+          )
+          .when(!showTriageGrid, (el) =>
+            el.child(
               v_flex()
                 .py(3)
                 .gap(0)
                 .children(
-                  utilityItems.map((item, idx) => {
-                    if (item.sep) return idx === 0 ? div() : div().my(2).h(1).bg(c.raised);
+                  items.map((item, idx) => {
+                    if (item.sep) return div().my(2).h(1).bg(c.raised);
                     return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
                   })
                 )
             )
-        )
-        .when(!showTriageGrid, (el) =>
-          el.child(
-            v_flex()
-              .py(3)
-              .gap(0)
-              .children(
-                items.map((item, idx) => {
-                  if (item.sep) return div().my(2).h(1).bg(c.raised);
-                  return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
-                })
-              )
           )
-        )
-        // Stepped footer strip
-        .child(
-          h_flex()
-            .h(26)
-            .px(9)
-            .bg(c.chrome)
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .child(flexTruncateText(title, { size: UI.fsMeta, color: c.dim }))
-            .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
-        ),
+          // Stepped footer strip
+          .child(
+            h_flex()
+              .h(26)
+              .px(9)
+              .bg(c.chrome)
+              .items_center()
+              .justify_between()
+              .gap(6)
+              .child(flexTruncateText(title, { size: UI.fsMeta, color: c.dim }))
+              .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
+          ),
+      });
     });
   }
 }

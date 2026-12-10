@@ -37,6 +37,7 @@ import {
   flexTruncateText,
   createViewScope,
   t,
+  withFrameSnapshot,
   sortTrackedPrs,
   prVisual,
   prRepoName,
@@ -160,11 +161,13 @@ export default class KeepDetails extends View {
   }
 
   render(cx: Context): Element {
-    const now = Date.now();
-    this._shownSince = null;
-    const el = this.renderDetails(now);
-    this.syncSinceTick(now, cx);
-    return el;
+    return withFrameSnapshot(() => {
+      const now = Date.now();
+      this._shownSince = null;
+      const el = this.renderDetails(now);
+      this.syncSinceTick(now, cx);
+      return el;
+    });
   }
 
   renderDetails(now: number): Element {
@@ -353,7 +356,7 @@ export default class KeepDetails extends View {
         );
       wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions, alt }));
       const projKey = projectStorageKey(effMachine, effCwd);
-      const uProj = findUnifiedProjectByKey(projKey, st, spaces(), s);
+      const uProj = findUnifiedProjectByKey(projKey, st, spaces());
       if (uProj && !uProj.isScratch) {
         const activeBinding = uProj.bindings.find(
           (b) => (b.machine ?? null) === (effMachine ?? null) && b.folder === effCwd

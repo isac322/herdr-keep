@@ -26,6 +26,7 @@ import {
   zedBtn,
   zedIconBtn,
   t,
+  withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -297,275 +298,279 @@ export default class KeepDiff extends View {
   }
 
   render(cx: Context): Element {
-    const lTree = layout() as { root?: unknown } | null;
-    const panelActive =
-      findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
-    const panelVisible = isPanelOpen("panel") && panelActive === "diff";
+    return withFrameSnapshot(() => {
+      const lTree = layout() as { root?: unknown } | null;
+      const panelActive =
+        findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+      const panelVisible = isPanelOpen("panel") && panelActive === "diff";
 
-    if (!panelVisible) {
-      if (this.wasVisible || this.watcher || this._loader.loading) {
-        this.wasVisible = false;
-        this._loader.cancel();
-        this.stopWatch();
+      if (!panelVisible) {
+        if (this.wasVisible || this.watcher || this._loader.loading) {
+          this.wasVisible = false;
+          this._loader.cancel();
+          this.stopWatch();
+        }
+        return div();
       }
-      return div();
-    }
 
-    const { cwd, on, tabPanes } = this.activeLoc();
-    this.syncTargetLocation(cwd, on);
-    const targetLocKey = this.diffLocKey(cwd, on);
-    const termMap = new Map(terminals().map((t) => [t.address, t]));
-    const agentMap = new Map(agents().map((a) => [a.address, a]));
-    const tabState = tabPanes
-      .map((p) => {
-        const t = p.terminal ? termMap.get(p.terminal) : null;
-        const a = p.terminal ? agentMap.get(p.terminal) : null;
-        const stWord = a?.status ?? p.status ?? (typeof t?.status === "object" ? t.status?.state : t?.status) ?? "";
-        return `${p.pane}:${stWord}:${t?.turn || 0}`;
-      })
-      .join(",");
-    const triggerKey = `${targetLocKey || "none"}::${tabState}`;
-    if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
-      this.wasVisible = true;
-      this.pendingReload = false;
-      this.lastTriggerKey = triggerKey;
-      this._scope?.spawn(async (c2) => {
-        await this.refresh(c2);
-      });
-    } else if (!checking()) {
-      this.resumePendingReload();
-    }
+      const { cwd, on, tabPanes } = this.activeLoc();
+      this.syncTargetLocation(cwd, on);
+      const targetLocKey = this.diffLocKey(cwd, on);
+      const termMap = new Map(terminals().map((t) => [t.address, t]));
+      const agentMap = new Map(agents().map((a) => [a.address, a]));
+      const tabState = tabPanes
+        .map((p) => {
+          const t = p.terminal ? termMap.get(p.terminal) : null;
+          const a = p.terminal ? agentMap.get(p.terminal) : null;
+          const stWord = a?.status ?? p.status ?? (typeof t?.status === "object" ? t.status?.state : t?.status) ?? "";
+          return `${p.pane}:${stWord}:${t?.turn || 0}`;
+        })
+        .join(",");
+      const triggerKey = `${targetLocKey || "none"}::${tabState}`;
+      if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
+        this.wasVisible = true;
+        this.pendingReload = false;
+        this.lastTriggerKey = triggerKey;
+        this._scope?.spawn(async (c2) => {
+          await this.refresh(c2);
+        });
+      } else if (!checking()) {
+        this.resumePendingReload();
+      }
 
-    const c = C();
-    const cf = hostCodeFont();
-    const lineH = Math.max(22, Math.round(cf.size * 1.65));
-    const mHealth = getMachineHealth(this.machine);
-    const panelOut = getPanelAnim() !== "open";
-    const filesOpen = !this.collapsed.files;
-    const filesBodyH = Math.min(200, this.statusLines.length * 26 + 12);
-    const diffOpen = !this.collapsed.diff;
-    const hasTarget = Boolean(targetLocKey);
-    const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
-    const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
-    const showTruncated = hasDataForLoc && this.truncated;
-    const showLoading =
-      hasTarget &&
-      !checking() &&
-      !this.error &&
-      (!hasDataForLoc || (this.loading && this.statusLines.length === 0 && this.lines.length === 0));
-    const showClean =
-      !showLoading && !this.error && hasDataForLoc && this.statusLines.length === 0 && this.lines.length === 0;
+      const c = C();
+      const cf = hostCodeFont();
+      const lineH = Math.max(22, Math.round(cf.size * 1.65));
+      const mHealth = getMachineHealth(this.machine);
+      const panelOut = getPanelAnim() !== "open";
+      const filesOpen = !this.collapsed.files;
+      const filesBodyH = Math.min(200, this.statusLines.length * 26 + 12);
+      const diffOpen = !this.collapsed.diff;
+      const hasTarget = Boolean(targetLocKey);
+      const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
+      const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
+      const showTruncated = hasDataForLoc && this.truncated;
+      const showLoading =
+        hasTarget &&
+        !checking() &&
+        !this.error &&
+        (!hasDataForLoc || (this.loading && this.statusLines.length === 0 && this.lines.length === 0));
+      const showClean =
+        !showLoading && !this.error && hasDataForLoc && this.statusLines.length === 0 && this.lines.length === 0;
 
-    return div()
-      .size_full()
-      .min_w(0)
-      .bg(c.chrome)
-      .overflow_hidden()
-      .child(
-        v_flex()
-          .id("panel-diff-anim")
-          .size_full()
-          .min_w(0)
-          .min_h(0)
-          .relative()
-          .left(panelOut ? 18 : 0)
-          .opacity(panelOut ? 0 : 1)
-          .spring("left", { response: 200, damping: 0.92 })
-          .transition("opacity", { duration: 140, easing: "ease-out" })
-          .bg(c.chrome)
-          .child(
-            h_flex()
-              .flex_none()
-              .min_w(0)
-              .h(40)
-              .px(14)
-              .bg(c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(6)
-                  .items_center()
-                  .when(Boolean(this.cwd || this.machine), (el) =>
-                    el.child(
-                      renderHostPill(c, {
-                        id: "diff-host-pill",
-                        machine: this.machine,
-                        online: mHealth.online,
-                        showLocalIcon: true,
-                      })
-                    )
-                  )
-                  .child(flexTruncateText(this.cwd || t("diff.noWorkspace"), { size: UI.fsSub, color: c.dim }))
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "diff-refresh",
-                  icon: "refresh-cw",
-                  tip: this.machine
-                    ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
-                    : t("diff.refreshTip"),
-                  size: 30,
-                  iconSize: 15,
-                  onClick: () => {
-                    this._scope?.spawn((c3) => this.refresh(c3));
-                  },
-                })
-              )
-          )
-          .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
-            el.child(
+      return div()
+        .size_full()
+        .min_w(0)
+        .bg(c.chrome)
+        .overflow_hidden()
+        .child(
+          v_flex()
+            .id("panel-diff-anim")
+            .size_full()
+            .min_w(0)
+            .min_h(0)
+            .relative()
+            .left(panelOut ? 18 : 0)
+            .opacity(panelOut ? 0 : 1)
+            .spring("left", { response: 200, damping: 0.92 })
+            .transition("opacity", { duration: 140, easing: "ease-out" })
+            .bg(c.chrome)
+            .child(
               h_flex()
-                .id("diff-offline-notice")
-                .w_full()
-                .min_w(0)
-                .px(14)
-                .py(8)
-                .gap(8)
-                .bg(c.blockedSurface)
-                .items_center()
-                .justify_between()
-                .child(
-                  flexTruncateText(`${formatHostLabel(this.machine)} · ${t("details.offlineNote")}`, {
-                    size: UI.fsSub,
-                    color: c.blocked,
-                  })
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "diff-open-machines",
-                    label: t("projectHome.openMachines"),
-                    size: "xs",
-                    onClick: () => openSettingsDialog({ tab: "machines" }),
-                  })
-                )
-            )
-          )
-          .when(showError, (el) =>
-            el.child(
-              h_flex()
-                .w_full()
-                .min_w(0)
-                .px(14)
-                .py(8)
-                .gap(8)
-                .bg(c.errorSurface)
-                .items_center()
-                .justify_between()
-                .child(flexTruncateText(this.error || "", { size: UI.fsSub, color: c.error }))
-                .child(
-                  zedBtn(c, {
-                    id: "diff-retry",
-                    label: t("common.refresh"),
-                    size: "xs",
-                    onClick: () => this._scope?.spawn((c3) => this.refresh(c3)),
-                  })
-                )
-            )
-          )
-          .when(showTruncated, (el) =>
-            el.child(
-              div()
-                .w_full()
-                .min_w(0)
-                .px(14)
-                .py(6)
-                .bg(c.blockedSurface)
-                .text_size(UI.fsMeta)
-                .text_color(c.blocked)
-                .child(t("diff.truncatedNotice"))
-            )
-          )
-          .when(showLoading, (el) =>
-            el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.loading")))
-          )
-          .when(showClean, (el) =>
-            el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
-          )
-          .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
-            el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
-              v_flex()
-                .id("diff-sec-files")
-                .w_full()
                 .flex_none()
-                .h(filesOpen ? filesBodyH : 0)
-                .opacity(filesOpen ? 1 : 0)
-                .overflow_y_scrollbar()
-                .track_scroll(this.filesScroll!)
-                .px(0)
-                .py(filesOpen ? 4 : 0)
-                .gap(0)
-                .transition("height", { duration: 160, easing: "ease-out" })
-                .transition("opacity", { duration: 130, easing: "ease-out" })
-                .when(filesOpen, (e2) =>
-                  e2.children(
-                    this.statusLines.map((l, idx) =>
-                      h_flex()
-                        .w_full()
-                        .h(26)
-                        .px(14)
-                        .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                        .flex_none()
-                        .items_center()
-                        .min_w(0)
-                        .overflow_hidden()
-                        .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                .min_w(0)
+                .h(40)
+                .px(14)
+                .bg(c.chrome)
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .when(Boolean(this.cwd || this.machine), (el) =>
+                      el.child(
+                        renderHostPill(c, {
+                          id: "diff-host-pill",
+                          machine: this.machine,
+                          online: mHealth.online,
+                          showLocalIcon: true,
+                        })
+                      )
                     )
+                    .child(flexTruncateText(this.cwd || t("diff.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+                )
+                .child(
+                  zedIconBtn(c, {
+                    id: "diff-refresh",
+                    icon: "refresh-cw",
+                    tip: this.machine
+                      ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
+                      : t("diff.refreshTip"),
+                    size: 30,
+                    iconSize: 15,
+                    onClick: () => {
+                      this._scope?.spawn((c3) => this.refresh(c3));
+                    },
+                  })
+                )
+            )
+            .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
+              el.child(
+                h_flex()
+                  .id("diff-offline-notice")
+                  .w_full()
+                  .min_w(0)
+                  .px(14)
+                  .py(8)
+                  .gap(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .justify_between()
+                  .child(
+                    flexTruncateText(`${formatHostLabel(this.machine)} · ${t("details.offlineNote")}`, {
+                      size: UI.fsSub,
+                      color: c.blocked,
+                    })
+                  )
+                  .child(
+                    zedBtn(c, {
+                      id: "diff-open-machines",
+                      label: t("projectHome.openMachines"),
+                      size: "xs",
+                      onClick: () => openSettingsDialog({ tab: "machines" }),
+                    })
+                  )
+              )
+            )
+            .when(showError, (el) =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .px(14)
+                  .py(8)
+                  .gap(8)
+                  .bg(c.errorSurface)
+                  .items_center()
+                  .justify_between()
+                  .child(flexTruncateText(this.error || "", { size: UI.fsSub, color: c.error }))
+                  .child(
+                    zedBtn(c, {
+                      id: "diff-retry",
+                      label: t("common.refresh"),
+                      size: "xs",
+                      onClick: () => this._scope?.spawn((c3) => this.refresh(c3)),
+                    })
+                  )
+              )
+            )
+            .when(showTruncated, (el) =>
+              el.child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .px(14)
+                  .py(6)
+                  .bg(c.blockedSurface)
+                  .text_size(UI.fsMeta)
+                  .text_color(c.blocked)
+                  .child(t("diff.truncatedNotice"))
+              )
+            )
+            .when(showLoading, (el) =>
+              el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.loading")))
+            )
+            .when(showClean, (el) =>
+              el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
+            )
+            .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
+              el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
+                v_flex()
+                  .id("diff-sec-files")
+                  .w_full()
+                  .flex_none()
+                  .h(filesOpen ? filesBodyH : 0)
+                  .opacity(filesOpen ? 1 : 0)
+                  .overflow_y_scrollbar()
+                  .track_scroll(this.filesScroll!)
+                  .px(0)
+                  .py(filesOpen ? 4 : 0)
+                  .gap(0)
+                  .transition("height", { duration: 160, easing: "ease-out" })
+                  .transition("opacity", { duration: 130, easing: "ease-out" })
+                  .when(filesOpen, (e2) =>
+                    e2.children(
+                      this.statusLines.map((l, idx) =>
+                        h_flex()
+                          .w_full()
+                          .h(26)
+                          .px(14)
+                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                          .flex_none()
+                          .items_center()
+                          .min_w(0)
+                          .overflow_hidden()
+                          .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                      )
+                    )
+                  )
+              )
+            )
+            .when(hasDataForLoc && this.lines.length > 0, (el) =>
+              el
+                .child(
+                  this.sectionHead(c, "diff", t("diff.unifiedDiff"), t("diff.linesCount", { n: this.lines.length }))
+                )
+                .when(diffOpen, (e2) =>
+                  e2.child(
+                    div()
+                      .relative()
+                      .flex_1()
+                      .min_h(0)
+                      .w_full()
+                      .bg(c.codeBg)
+                      .child(
+                        v_virtual_list(
+                          "keep-diff-patch",
+                          this.lines.length,
+                          lineH,
+                          (i) => String(i),
+                          (range) =>
+                            this.lines.slice(range.start, range.end).map((item) => {
+                              let fg = c.muted;
+                              if (item.kind === "+") fg = c.done;
+                              else if (item.kind === "-") fg = c.error;
+                              else if (item.kind === "@") fg = c.working;
+                              else if (item.kind === "d") fg = c.fg;
+                              return h_flex()
+                                .w_full()
+                                .h(lineH)
+                                .px(14)
+                                .items_center()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .child(
+                                  flexTruncateText(item.text, {
+                                    childEl: div()
+                                      .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
+                                      .text_size(cf.size)
+                                      .text_color(fg)
+                                      .truncate()
+                                      .child(item.text),
+                                  })
+                                );
+                            })
+                        ).size_full()
+                      )
+                      .child(Scrollbar.vertical("keep-diff-patch").viewport_from_layout().absolute().inset_0())
                   )
                 )
             )
-          )
-          .when(hasDataForLoc && this.lines.length > 0, (el) =>
-            el
-              .child(this.sectionHead(c, "diff", t("diff.unifiedDiff"), t("diff.linesCount", { n: this.lines.length })))
-              .when(diffOpen, (e2) =>
-                e2.child(
-                  div()
-                    .relative()
-                    .flex_1()
-                    .min_h(0)
-                    .w_full()
-                    .bg(c.codeBg)
-                    .child(
-                      v_virtual_list(
-                        "keep-diff-patch",
-                        this.lines.length,
-                        lineH,
-                        (i) => String(i),
-                        (range) =>
-                          this.lines.slice(range.start, range.end).map((item) => {
-                            let fg = c.muted;
-                            if (item.kind === "+") fg = c.done;
-                            else if (item.kind === "-") fg = c.error;
-                            else if (item.kind === "@") fg = c.working;
-                            else if (item.kind === "d") fg = c.fg;
-                            return h_flex()
-                              .w_full()
-                              .h(lineH)
-                              .px(14)
-                              .items_center()
-                              .min_w(0)
-                              .overflow_hidden()
-                              .child(
-                                flexTruncateText(item.text, {
-                                  childEl: div()
-                                    .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
-                                    .text_size(cf.size)
-                                    .text_color(fg)
-                                    .truncate()
-                                    .child(item.text),
-                                })
-                              );
-                          })
-                      ).size_full()
-                    )
-                    .child(Scrollbar.vertical("keep-diff-patch").viewport_from_layout().absolute().inset_0())
-                )
-              )
-          )
-      );
+        );
+    });
   }
 }
