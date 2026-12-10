@@ -9518,9 +9518,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     projTextWrap && !("flex_1" in projTextWrap._meta.props),
     "hdr-project-crumb inner text wrap sets flex:false"
   );
+  const projCrumbJson = JSON.stringify(projCrumb);
+  assert.equal(
+    projCrumbJson.includes("harness-") ||
+      projCrumbJson.includes("omo-native.svg") ||
+      projCrumbJson.includes("terminal.svg"),
+    false,
+    "hdr-project-crumb must NOT render harness/agent icon inside project breadcrumb"
+  );
+  assert.ok(findById(hdrWTree, "hdr-thread-agent").node, "hdr-thread-agent renders after '/' in md width");
   assert.ok(collectText(hdrWTree).includes("feat/ui"), "Branch pill renders in md width");
 
-  // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial and branch pill is omitted so thread title stays readable
+  // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial, hdr-thread-agent stays visible, branch pill is omitted
   const hdrRootNode = findById(hdrWTree, "keep-header-root").node;
   hdrRootNode._meta.handlers.size_change({ width: 600, height: 42 }, hdrWCx);
   assert.equal(hdrWView.headerBucket, "sm", "width=600 switches headerBucket='sm'");
@@ -9528,12 +9537,25 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   const projCrumbSm = findById(hdrSmTree, "hdr-project-crumb").node;
   assert.equal("flex_initial" in projCrumbSm._meta.props, true, "hdr-project-crumb uses flex_initial in sm width");
   assert.equal("flex_none" in projCrumbSm._meta.props, false, "hdr-project-crumb omits flex_none in sm width");
+  assert.ok(findById(hdrSmTree, "hdr-thread-agent").node, "hdr-thread-agent remains visible in sm width");
   assert.equal(
     collectText(hdrSmTree).includes("feat/ui"),
     false,
     "Branch pill is omitted in sm width to preserve thread title"
   );
+  // Narrow xs width (< 540): hdr-thread-agent hides to protect thread title from collapsing
+  hdrRootNode._meta.handlers.size_change({ width: 480, height: 42 }, hdrWCx);
+  assert.equal(hdrWView.headerBucket, "xs", "width=480 switches headerBucket='xs'");
+  const hdrXsTree = hdrWView.render(hdrWCx);
+  assert.equal(Boolean(findById(hdrXsTree, "hdr-thread-agent").node), false, "hdr-thread-agent hides in xs width");
   hdrRootNode._meta.handlers.size_change({ width: 800, height: 42 }, hdrWCx);
+  hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
+  const hdrRenameTree = hdrWView.render(hdrWCx);
+  assert.ok(
+    findById(hdrRenameTree, "hdr-thread-agent").node,
+    "hdr-thread-agent stays anchored before rename input during inline rename"
+  );
+  hdrWView.cancelRename?.(hdrWCx);
   hdrWView.close?.();
   host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 
@@ -12683,11 +12705,37 @@ assert.equal(
       JSON.stringify(customSvgNode).includes("server.svg"),
       "renderProjectIcon renders custom Lucide plate and ignores missing favicon"
     );
-    const bau1 = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
-    const bau1Dup = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
-    const bau2 = core.renderProjectIcon("beta", { size: 16, seed: "github.com/acme/beta" });
-    assert.equal(JSON.stringify(bau1), JSON.stringify(bau1Dup), "2x2 Bauhaus sigil tree is deterministic per seed");
-    assert.notEqual(JSON.stringify(bau1), JSON.stringify(bau2), "2x2 Bauhaus sigil differs across seeds");
+    const sig1 = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
+    const sig1Dup = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
+    const sig2 = core.renderProjectIcon("beta", { size: 16, seed: "github.com/acme/beta" });
+    assert.ok(JSON.stringify(sig1).includes("sigil-"), "fallback renders bundled symmetric sigil SVG");
+    assert.equal(
+      JSON.stringify(sig1),
+      JSON.stringify(sig1Dup),
+      "Symmetric vector sigil tree is deterministic per seed"
+    );
+    assert.notEqual(JSON.stringify(sig1), JSON.stringify(sig2), "Symmetric vector sigil differs across seeds");
+
+    assert.equal(
+      core.classifySvgPlateMode(
+        '<svg viewBox="0 0 64 64"><rect width="64" height="64" fill="#ffffff"/><path d="M0 0"/></svg>'
+      ),
+      "self"
+    );
+    assert.equal(
+      core.classifySvgPlateMode(
+        '<svg viewBox="0 0 16 16"><style>@media (prefers-color-scheme: dark){.ink{fill:#fff}}</style><path class="ink" fill="#18191c"/></svg>'
+      ),
+      "light-plate"
+    );
+    assert.equal(
+      core.classifySvgPlateMode('<svg viewBox="0 0 16 16"><rect fill="#fafafa" width="10" height="4"/></svg>'),
+      "dark-plate"
+    );
+    assert.equal(
+      core.classifySvgPlateMode('<svg viewBox="0 0 16 16"><path fill="#E77B35" d="M0 0"/></svg>'),
+      "mid-plate"
+    );
 
     const tmpFavUiApp = fs.mkdtempSync(path.join(os.tmpdir(), "keep-fav-ui-"));
     const prevUiAppHome = host.appHome;

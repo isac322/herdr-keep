@@ -914,6 +914,26 @@ impl Store {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
             [],
         )?;
+        Self::migrate_legacy_project_colors(&conn)?;
+        Ok(())
+    }
+
+    fn migrate_legacy_project_colors(conn: &Connection) -> Result<(), StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT key, color FROM projects WHERE custom_color = 0 AND color IS NOT NULL",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (key, old_hex) in rows {
+            if let Some(new_hex) = crate::domain::project::remap_legacy_project_color(&old_hex) {
+                conn.execute(
+                    "UPDATE projects SET color = ?2 WHERE key = ?1 AND custom_color = 0",
+                    params![key, new_hex],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -5268,6 +5288,41 @@ mod tests {
                 .icon
                 .as_deref(),
             Some("cpu")
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_project_colors_updates_only_auto_assigned_muddy_colors() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_colors.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let conn = store.conn_lock();
+            conn.execute(
+                "INSERT INTO projects(key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at)
+                 VALUES ('local::/tmp/auto', '/tmp/auto', 'auto', 0, '#427300', 0, '', 0, 1, 10, 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects(key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at)
+                 VALUES ('local::/tmp/custom', '/tmp/custom', 'custom', 0, '#427300', 1, '', 0, 2, 10, 10)",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = Store::open(&db_path).unwrap();
+        let auto_proj = reopened.get_project("local::/tmp/auto").unwrap().unwrap();
+        let custom_proj = reopened.get_project("local::/tmp/custom").unwrap().unwrap();
+        assert_ne!(
+            auto_proj.color.as_deref(),
+            Some("#427300"),
+            "auto-assigned legacy muddy color must be migrated"
+        );
+        assert_eq!(
+            custom_proj.color.as_deref(),
+            Some("#427300"),
+            "user custom_color = 1 must be preserved"
         );
     }
 }

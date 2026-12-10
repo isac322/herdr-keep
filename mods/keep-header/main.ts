@@ -753,7 +753,7 @@ export default class KeepHeader extends View {
                 return h_flex()
                   .id("hdr-project-crumb")
                   .when(!compactSm, (el) => el.flex_none())
-                  .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 30 : 64))
+                  .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
                   .overflow_hidden()
                   .h(32)
                   .gap(compactXs ? 4 : 7)
@@ -786,7 +786,6 @@ export default class KeepHeader extends View {
                         crumbProj?.repoIdentity || crumbProj?.projectId || proj.persistedKey || proj.key || crumbName,
                     })
                   )
-                  .when(!compactXs, (el) => el.child(renderAgentIcon(info.agent, 17, { c })))
                   .child(
                     flexTruncateText(crumbName, {
                       size: UI.fsBody,
@@ -798,6 +797,18 @@ export default class KeepHeader extends View {
               })()
             )
             .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
+            .when(!compactXs, (el) =>
+              el.child(
+                div()
+                  .id("hdr-thread-agent")
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .tooltip(info.agent?.name || "Terminal")
+                  .child(renderAgentIcon(info.agent, 16, { c }))
+              )
+            )
             .when(isRenamingCur, (el) =>
               el.child(
                 zedInputBar(c, {
