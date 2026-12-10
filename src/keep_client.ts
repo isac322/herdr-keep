@@ -1871,20 +1871,34 @@ export class KeepClient {
     );
   }
 
-  updateMachineSettings(patch: Record<string, any>, target: KeepTarget = null): Promise<any> {
-    return this.request(
-      "settings.update",
-      { ...toTargetParams(target), patch },
-      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
-    );
+  updateMachineSettings(
+    patch: Record<string, any>,
+    target: KeepTarget = null,
+    scope: "fleet" | "machine" | null = null
+  ): Promise<any> {
+    const params: Record<string, any> = { ...toTargetParams(target), patch };
+    if (scope) params.scope = scope;
+    return this.request("settings.update", params, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  resetMachineSettings(key: string | null = null, target: KeepTarget = null): Promise<any> {
-    return this.request(
-      "settings.reset_machine",
-      { ...toTargetParams(target), key },
-      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
-    );
+  resetMachineSettings(
+    key: string | null = null,
+    target: KeepTarget = null,
+    scope: "fleet" | "machine" | null = null
+  ): Promise<any> {
+    const params: Record<string, any> = { ...toTargetParams(target), key };
+    if (scope) params.scope = scope;
+    return this.request("settings.reset_machine", params, {
+      timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS),
+    });
+  }
+
+  updateFleetSettings(patch: Record<string, any>): Promise<any> {
+    return this.updateMachineSettings(patch, null, "fleet");
+  }
+
+  resetFleetSettings(key: string | null = null): Promise<any> {
+    return this.resetMachineSettings(key, null, "fleet");
   }
 
   fsDirs({

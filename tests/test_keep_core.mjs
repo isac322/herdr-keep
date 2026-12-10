@@ -9803,6 +9803,79 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.setProjectIcon("local::/Users/tester/mono-a", null);
     // Unsupported custom icon slug falls back cleanly without crashing
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
+
+    // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 16, "FLEET_SYNCED_KEYS has exact 16 daemon keys");
+    assert.ok(
+      core.FLEET_SYNCED_KEYS.includes("projectsBaseDir") &&
+        core.FLEET_SYNCED_KEYS.includes("worktreeBaseDir") &&
+        core.FLEET_SYNCED_KEYS.includes("scratchBaseDir"),
+      "1A: path keys belong to FLEET_SYNCED_KEYS"
+    );
+    assert.ok(
+      !core.FLEET_SYNCED_KEYS.includes("language") && !core.FLEET_SYNCED_KEYS.includes("uxCompactRows"),
+      "2A: UI/local display preferences never belong to FLEET_SYNCED_KEYS"
+    );
+    assert.equal(
+      core.hasMachineOverride(null, "unloadGraceSeconds"),
+      false,
+      "Legacy hasMachineOverride(null) stays false"
+    );
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+
+    core.updateFleetSettings({
+      unloadGraceSeconds: 30,
+      projectsBaseDir: "/fleet/repos",
+      language: "ko",
+      worktreeCleanup: { worktreeAfterDays: 14 },
+    });
+    const fleetAfter = core.getFleetSettings();
+    assert.equal(fleetAfter.unloadGraceSeconds, 30, "updateFleetSettings updates fleet value");
+    assert.equal(fleetAfter.projectsBaseDir, "/fleet/repos", "1A: updateFleetSettings updates fleet path key");
+    assert.equal(fleetAfter.worktreeCleanup.worktreeAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
+    const lastFleetEntry = (host.shared.get("keep.rpcOutbox") || []).at(-1);
+    assert.equal(lastFleetEntry?.params?.scope, "fleet", "updateFleetSettings emits scope: 'fleet'");
+    assert.equal(Object.hasOwn(lastFleetEntry?.params?.patch || {}, "language"), false, "2A: ignores non-fleet keys");
+
+    // Local effective settings inherit Fleet Common when no local machine override exists
+    assert.equal(core.getSettings().unloadGraceSeconds, 30, "Local settings inherit fleet unloadGraceSeconds");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), false);
+
+    // Local machine override takes precedence cleanly and countScopeOverrides counts it + subkeys
+    core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
+      unloadGraceSeconds: 90,
+      worktreeCleanup: { worktreeOnMerge: true },
+    });
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).unloadGraceSeconds, 90);
+    assert.equal(core.getFleetSettings().unloadGraceSeconds, 30, "Local override does not mutate Fleet Common");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), true);
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge"), true);
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnDelete"), false);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 2);
+    assert.equal(
+      core.getKeyScopeOverrides("unloadGraceSeconds").some((x) => x.scope === core.LOCAL_SCOPE_ID && x.value === 90),
+      true
+    );
+
+    // Reverting local worktreeCleanup subkey back to fleet removes the worktreeCleanup override completely
+    core.resetScopeSettings(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge"), false);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 1);
+
+    // Reverting local scalar override falls back to Fleet Common (30), NOT factory default (10)
+    core.resetScopeSettings(core.LOCAL_SCOPE_ID, "unloadGraceSeconds");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), false);
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).unloadGraceSeconds, 30);
+
+    core.resetFleetSettingKey("unloadGraceSeconds");
+    assert.equal(core.getFleetSettings().unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds);
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });
