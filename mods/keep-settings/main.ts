@@ -790,7 +790,8 @@ export default class KeepSettings extends View {
   getAllProjectsCached(st: KeepState): Array<Record<string, any>> {
     if (!this._rc) return getAllProjects(st);
     if (!this._rc.allProjs) {
-      this._rc.allProjs = getAllProjects(st, null, this._rc.settings);
+      // Pass null settings so remote machines inherit peer-effective and fleet layers in getMachineSettings().
+      this._rc.allProjs = getAllProjects(st);
     }
     return this._rc.allProjs;
   }

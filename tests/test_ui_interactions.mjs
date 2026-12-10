@@ -12939,6 +12939,20 @@ assert.equal(
     assert.ok(perfSharedReads < 150, `24 (Perf): 60-project All storage render sharedReads=${perfSharedReads} < 150`);
     assert.ok(allIds.includes("pc-proj-59"), "24 (Perf): renders all 60 project exception headers cleanly");
 
+    // Verify getAllProjectsCached honors fleet & peer-effective scratchBaseDir exclusion for remote projects
+    const prevFleetPerf = host.shared.get("keep.fleetSettings");
+    host.shared.set("keep.fleetSettings", {
+      ...prevFleetPerf,
+      scratchBaseDir: "/data/repos/perf-gpu-0",
+    });
+    const filteredText = collectText(perfView.render(perfCx)).join(" ");
+    assert.equal(
+      filteredText.includes("perf-gpu-0"),
+      false,
+      "24 (Review): Storage project exceptions honor fleet scratchBaseDir on remote hosts"
+    );
+    host.shared.set("keep.fleetSettings", prevFleetPerf);
+
     // E1: All-scope Run cleanup button enabled when project custom rule or machine cleanup is active while fleet=off
     assert.equal(
       findById(perfView.render(perfCx), "set-delete-now").node?._meta?.handlers?.click,
