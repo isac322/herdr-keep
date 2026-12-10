@@ -996,6 +996,25 @@ function resetHost({
 
   host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
   assert.equal(core.computeBannerModel().kind, "disconnected", "system alert overrides dormant suppression cleanly");
+
+  // Working state suppresses woke banner even if wokeFromSnooze is still set on metadata
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { wokeFromSnooze: true, lastStatus: "working" },
+  });
+  assert.equal(core.computeBannerModel().visible, false, "woke banner hides when thread lastStatus is working");
+
+  resetHost({
+    agentStatus: "working",
+    metaOverride: { wokeFromSnooze: true, lastStatus: "idle" },
+  });
+  assert.equal(core.computeBannerModel().visible, false, "woke banner hides when live terminal is working");
+
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { wokeFromSnooze: true, lastStatus: "idle" },
+  });
+  assert.equal(core.computeBannerModel().kind, "woke", "woke banner remains visible when idle");
 }
 
 // B2b: dismissWokeOnNewTurn dismisses the woke alert only for a turn started while the tab is focused

@@ -2,6 +2,7 @@ use crate::domain::DomainError;
 use crate::protocol::domain::{SecondaryPaneSnapshot, ThreadRecord, ThreadSnapshot};
 
 pub const DORMANT_PREVIEW_LINE_CAP: usize = 14;
+const RESUME_RESTORE_WOKE_GRACE_MS: i64 = 15_000;
 
 /// Strips ANSI CSI/OSC/ESC sequences, applies carriage-return line overwrites and CSI K line
 /// erasures, expands tabs cleanly, and removes C0/C1 control characters so snapshots render as
@@ -899,6 +900,7 @@ pub enum ThreadEvent {
         unarchive: bool,
         wake: bool,
         pin: bool,
+        preserve_woke: bool,
         space_id: Option<String>,
         fallback_snapshot: Option<ThreadSnapshot>,
         home_cwd: String,
@@ -1103,7 +1105,13 @@ pub fn apply_event(
                 };
                 next.unread = false;
                 next.seen_turn = next.seen_turn.max(next.last_turn);
-            } else if matches!(state.shelf, ShelfState::Settled { .. }) {
+            } else if matches!(
+                state.shelf,
+                ShelfState::Settled { .. }
+                    | ShelfState::Active {
+                        woke_from_snooze: true
+                    }
+            ) {
                 next.shelf = ShelfState::Active {
                     woke_from_snooze: false,
                 };
@@ -1276,6 +1284,7 @@ pub fn apply_event(
                 true,
                 false,
                 false,
+                false,
                 None,
                 fallback_snapshot.as_ref(),
                 &home_cwd,
@@ -1287,6 +1296,7 @@ pub fn apply_event(
             unarchive,
             wake,
             pin,
+            preserve_woke,
             space_id,
             fallback_snapshot,
             home_cwd,
@@ -1299,6 +1309,7 @@ pub fn apply_event(
                 unarchive,
                 wake,
                 pin,
+                preserve_woke,
                 space_id,
                 fallback_snapshot.as_ref(),
                 &home_cwd,
@@ -1404,6 +1415,16 @@ pub fn apply_event(
             if !is_archived {
                 if tick.turn_started {
                     next.turn_starts = next.turn_starts.saturating_add(1);
+                    if matches!(
+                        next.shelf,
+                        ShelfState::Active {
+                            woke_from_snooze: true
+                        }
+                    ) {
+                        next.shelf = ShelfState::Active {
+                            woke_from_snooze: false,
+                        };
+                    }
                 }
                 if let Some(live_act) = tick.live_activity {
                     let sig_anchor = live_act.active_anchor();
@@ -1515,6 +1536,19 @@ pub fn apply_event(
                                         while_active: next_anchor,
                                     };
                                 }
+                            }
+                        }
+                        ShelfState::Active {
+                            woke_from_snooze: true,
+                        } if matches!(live_act, ActivityState::Working { .. }) => {
+                            let restoring_after_resume = tick.max_turn == 0
+                                && next.agent_started_at_ms.is_some_and(|s| {
+                                    now.saturating_sub(s) < RESUME_RESTORE_WOKE_GRACE_MS
+                                });
+                            if !restoring_after_resume {
+                                next.shelf = ShelfState::Active {
+                                    woke_from_snooze: false,
+                                };
                             }
                         }
                         _ => {}
@@ -1677,6 +1711,7 @@ fn apply_compound_resume_into(
     unarchive: bool,
     wake: bool,
     pin: bool,
+    preserve_woke: bool,
     space_id: Option<String>,
     fallback_snapshot: Option<&ThreadSnapshot>,
     home_cwd: &str,
@@ -1701,6 +1736,13 @@ fn apply_compound_resume_into(
                     | ShelfState::Active {
                         woke_from_snooze: true
                     }
+            ))
+        || (!preserve_woke
+            && matches!(
+                next.shelf,
+                ShelfState::Active {
+                    woke_from_snooze: true
+                }
             ))
         || matches!(next.shelf, ShelfState::Archived { .. })
     {
@@ -2273,44 +2315,204 @@ mod tests {
     }
 
     #[test]
-    fn runtime_tick_counts_reported_turn_starts_without_touching_the_woke_alert() {
+    fn runtime_tick_turn_started_and_working_dismiss_woke_alert_safely() {
         let mut woke = ThreadState::new_default("tb-woke", 100);
         woke.activity = ActivityState::Done;
         woke.shelf = ShelfState::Active {
             woke_from_snooze: true,
         };
-        let tick = |st: &ThreadState, turn_started| {
-            apply_event(
-                st,
-                ThreadEvent::RuntimeTick(RuntimeTickInput {
-                    live_activity: Some(ActivityState::Done),
-                    turn_started,
-                    ..Default::default()
-                }),
-                &ctx(300),
-            )
-            .unwrap()
-        };
+        let tick_at =
+            |st: &ThreadState, act: ActivityState, max_turn: i64, turn_started: bool, now: i64| {
+                apply_event(
+                    st,
+                    ThreadEvent::RuntimeTick(RuntimeTickInput {
+                        live_activity: Some(act),
+                        max_turn,
+                        turn_started,
+                        ..Default::default()
+                    }),
+                    &ctx(now),
+                )
+                .unwrap()
+            };
 
-        let quiet = tick(&woke, false);
+        // Idle/Done tick without turn_started keeps woke_from_snooze=true and turn_starts=0.
+        let quiet = tick_at(&woke, ActivityState::Done, 0, false, 300);
         assert!(!quiet.changed);
         assert_eq!(quiet.next.turn_starts, 0);
-        let started = tick(&woke, true);
-        assert!(started.changed);
-        assert_eq!(started.next.turn_starts, 1);
-        // Dismissal is the focused client's call; the daemon keeps the alert.
         assert!(matches!(
-            started.next.shelf,
+            quiet.next.shelf,
             ShelfState::Active {
                 woke_from_snooze: true
             }
         ));
-        assert_eq!(tick(&started.next, true).next.turn_starts, 2);
+
+        // turn_started=true increments turn_starts and clears woke_from_snooze directly on server.
+        let started = tick_at(&woke, ActivityState::Done, 1, true, 400);
+        assert!(started.changed);
+        assert_eq!(started.next.turn_starts, 1);
+        assert!(matches!(
+            started.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+        assert_eq!(
+            tick_at(&started.next, ActivityState::Done, 2, true, 500)
+                .next
+                .turn_starts,
+            2
+        );
         // The counter survives the record round trip the store and wire use.
         assert_eq!(
             ThreadState::from_record(&started.next.to_record()).turn_starts,
             1
         );
+
+        // Stuck working + woke_from_snooze=true (e.g. legacy row after daemon restart) heals when
+        // Working is observed outside the resume-restore grace window.
+        let mut stuck = ThreadState::new_default("tb-stuck", 100);
+        stuck.last_turn = 3;
+        stuck.shelf = ShelfState::Active {
+            woke_from_snooze: true,
+        };
+        let healed = tick_at(
+            &stuck,
+            ActivityState::Working {
+                since_ms: 200,
+                progress: None,
+                msg: None,
+            },
+            3,
+            false,
+            500,
+        );
+        assert!(healed.changed);
+        assert!(matches!(
+            healed.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+
+        // SnoozeExpired + CompoundResume(preserve_woke: true) preserves woke_from_snooze during
+        // the initial session-restore Working pulse (turn 0 within grace), then clears it once
+        // the grace expires or turn_started fires.
+        let mut dormant_snz = ThreadState::new_default("tb-snz-res", 100);
+        dormant_snz.dormant = DormantState::Dormant { unloaded_at: 200 };
+        dormant_snz.shelf = ShelfState::Snoozed {
+            snoozed_at: 200,
+            until_ms: 900,
+            while_active: None,
+        };
+        dormant_snz.snapshot = Some(ThreadSnapshot {
+            tab_id: "tb-snz-res".into(),
+            agent: "codex".into(),
+            cwd: "/repo/app".into(),
+            ..Default::default()
+        });
+        let expired = apply_event(&dormant_snz, ThreadEvent::SnoozeExpired, &ctx(1_000))
+            .unwrap()
+            .next;
+        let auto_resumed = apply_event(
+            &expired,
+            ThreadEvent::CompoundResume {
+                unsettle: false,
+                unarchive: false,
+                wake: false,
+                pin: false,
+                preserve_woke: true,
+                space_id: None,
+                fallback_snapshot: None,
+                home_cwd: "/home/qa".into(),
+                extra_panes: vec![],
+            },
+            &ctx(1_000),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            auto_resumed.shelf,
+            ShelfState::Active {
+                woke_from_snooze: true
+            }
+        ));
+        let restoring = tick_at(
+            &auto_resumed,
+            ActivityState::Working {
+                since_ms: 1_100,
+                progress: None,
+                msg: None,
+            },
+            0,
+            false,
+            1_500,
+        );
+        assert!(matches!(
+            restoring.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: true
+            }
+        ));
+        let past_grace = tick_at(
+            &restoring.next,
+            ActivityState::Working {
+                since_ms: 1_100,
+                progress: None,
+                msg: None,
+            },
+            0,
+            false,
+            1_000 + RESUME_RESTORE_WOKE_GRACE_MS + 1,
+        );
+        assert!(matches!(
+            past_grace.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+
+        // Manual CompoundResume(preserve_woke: false) and Settle{settled: false} clear woke_from_snooze.
+        let manual_res = apply_event(
+            &woke,
+            ThreadEvent::CompoundResume {
+                unsettle: false,
+                unarchive: false,
+                wake: false,
+                pin: false,
+                preserve_woke: false,
+                space_id: None,
+                fallback_snapshot: None,
+                home_cwd: "/home/qa".into(),
+                extra_panes: vec![],
+            },
+            &ctx(3_000),
+        )
+        .unwrap();
+        assert!(matches!(
+            manual_res.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+        let manual_unsettle = apply_event(
+            &woke,
+            ThreadEvent::Settle {
+                settled: false,
+                reason: None,
+                live_activity: None,
+                live_turn: None,
+                children_active: false,
+            },
+            &ctx(3_000),
+        )
+        .unwrap();
+        assert!(matches!(
+            manual_unsettle.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
     }
 
     #[test]
@@ -2358,6 +2560,7 @@ mod tests {
                 unarchive: false,
                 wake: false,
                 pin: false,
+                preserve_woke: false,
                 space_id: Some("sp-new".into()),
                 fallback_snapshot: Some(ThreadSnapshot {
                     tab_id: "tb-cr".into(),
@@ -2456,6 +2659,7 @@ mod tests {
                 unarchive: false,
                 wake: false,
                 pin: false,
+                preserve_woke: false,
                 space_id: Some("sp1".into()),
                 fallback_snapshot: None,
                 home_cwd: "/home/qa".into(),

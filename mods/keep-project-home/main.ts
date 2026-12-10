@@ -525,13 +525,14 @@ export default class KeepProjectHome extends View {
         const cls = classifyThread(tab, sp, meta, s, st, tabPanes, termMap, now, agentMap, pal);
         if (cls.archived) continue;
         hostSet.add(owningBKey);
+        const wokeUrgent = Boolean(cls.wokeFromSnooze && !cls.isWorkingNow && !cls.settled && !cls.snoozedActive);
         const urgent = Boolean(
           cls.isBlocked ||
             cls.liveStatus === "pending_approval" ||
             cls.liveStatus === "awaiting_input" ||
             cls.liveStatus === "failed" ||
             cls.liveStatus === "plan_ready" ||
-            cls.wokeFromSnooze
+            wokeUrgent
         );
         rows.push({
           tabId: tab.id,
@@ -548,7 +549,7 @@ export default class KeepProjectHome extends View {
           snoozed: Boolean(cls.snoozedActive),
           updatedAt: Number(cls.lastActivityAt || cls.updatedAt || meta?.lastActivityAt || meta?.updatedAt || 0),
           urgent,
-          attentionReason: cls.badge?.label || cls.statusMsg || null,
+          attentionReason: cls.badge?.label || cls.statusMsg || (wokeUrgent ? t("badge.shortWoke") : null),
           status: cls.isWorkingNow ? "working" : cls.liveStatus || "idle",
         });
       }

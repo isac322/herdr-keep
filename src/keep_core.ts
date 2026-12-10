@@ -6753,7 +6753,7 @@ export function diffSessionNotices(
       }
     } else if (view?.effectiveShelf === "snoozed") {
       sig = "snoozed";
-    } else if (!view && prevState.woke && meta?.wokeFromSnooze) {
+    } else if (prevState.woke && meta?.wokeFromSnooze) {
       sig = "woke";
     }
     next[tabId] = sig;
@@ -7038,11 +7038,22 @@ export function computeBannerModel(
     }) || null;
 
   const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
+  let tabLiveWorking = curMeta?.lastStatus === "working";
+  if (!tabLiveWorking && activeFocused?.tab) {
+    const curTabPanes = allPanes.filter((p) => p?.tab === activeFocused.tab);
+    if (curTabPanes.length > 0) {
+      const curTerms = typeof terminals === "function" ? terminals() : [];
+      const curAgents = typeof agents === "function" ? agents() : [];
+      const curTermMap = new Map(curTerms.map((tm: any) => [tm.address, tm]));
+      const curAgentMap = new Map(curAgents.map((a: any) => [a.address, a]));
+      tabLiveWorking = pickHighestStatus(curTabPanes, curTermMap, curAgentMap, null).status === "working";
+    }
+  }
   let threadBanner: BannerModel["threadBanner"] = null;
   if (!homeOpen && curMeta && activeFocused?.tab) {
-    if (curMeta.wokeFromSnooze) {
+    if (curMeta.wokeFromSnooze && !tabLiveWorking) {
       threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
-    } else if (!tabHasDormantPane && curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
+    } else if (!tabHasDormantPane && !curMeta.wokeFromSnooze && curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
       threadBanner = { kind: "snoozed", tabId: activeFocused.tab, meta: curMeta, until: curMeta.snoozedUntil };
     } else if (!tabHasDormantPane && curMeta.settled) {
       threadBanner = { kind: "settled", tabId: activeFocused.tab, meta: curMeta };
@@ -10874,7 +10885,13 @@ export function unsettleThread(
     outboxMethod: "thread.settle",
     outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, settled: false, reason: null },
     dedupeKey: `settle:${metaKey}`,
-    patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
+    patch: {
+      settled: false,
+      settledAt: null,
+      settledReason: null,
+      settledWhileWorking: false,
+      wokeFromSnooze: false,
+    },
   });
 }
 
@@ -11206,6 +11223,8 @@ export function dismissWoke(tabId: string): void {
   });
 }
 
+// Legacy fallback for older peer daemons (<= v0.7.0) where RuntimeTick did not clear
+// `woke_from_snooze` on a new turn or working transition. Current daemons dismiss server-side.
 // Per woken tab: the thread's `turnStarts` when the tab was last seen without focus (or when the
 // alert first appeared while focused). A higher count while focused means the user started a new
 // turn in front of the alert, so the alert has served its purpose.

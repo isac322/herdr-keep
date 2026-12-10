@@ -1086,7 +1086,7 @@ fn project_with_rollup(
             "pending_approval" | "awaiting_input" | "failed" | "plan_ready"
         ) {
             (1, Some(effective_status.clone()))
-        } else if rec.woke_from_snooze {
+        } else if rec.woke_from_snooze && effective_status != "working" {
             (1, Some("woke".to_string()))
         } else if ux_group_attention && (rec.unread || effective_status == "completed") {
             (
@@ -1315,6 +1315,47 @@ mod tests {
             forest.project_thread("tb1", &rec, &json!({ "uxGroupAttention": true }), 100);
         assert_eq!(v_opt_in.urgency, 1);
         assert_eq!(v_opt_in.attention_reason.as_deref(), Some("unread"));
+    }
+
+    #[test]
+    fn woke_attention_suppressed_while_working_and_outranked_by_blocked_or_failed() {
+        let forest = LiveTerminalForest::default();
+        let base = ThreadRecord {
+            id: "tb1".into(),
+            space_id: "sp1".into(),
+            woke_from_snooze: true,
+            ..Default::default()
+        };
+
+        let v_idle = forest.project_thread("tb1", &base, &json!({}), 100);
+        assert_eq!(v_idle.urgency, 1);
+        assert_eq!(v_idle.attention_reason.as_deref(), Some("woke"));
+
+        let v_working = forest.project_thread(
+            "tb1",
+            &ThreadRecord {
+                last_status: "working".into(),
+                ..base.clone()
+            },
+            &json!({}),
+            100,
+        );
+        assert_eq!(v_working.urgency, 0);
+        assert_eq!(v_working.attention_reason, None);
+
+        for status in ["pending_approval", "failed"] {
+            let v_urgent = forest.project_thread(
+                "tb1",
+                &ThreadRecord {
+                    last_status: status.into(),
+                    ..base.clone()
+                },
+                &json!({}),
+                100,
+            );
+            assert_eq!(v_urgent.urgency, 1);
+            assert_eq!(v_urgent.attention_reason.as_deref(), Some(status));
+        }
     }
 
     #[test]
