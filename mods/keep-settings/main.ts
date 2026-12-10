@@ -13,6 +13,7 @@ import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import {
   props,
   closeOverlay,
+  home,
   knownAgents,
   pickFolder,
   run,
@@ -602,7 +603,7 @@ export default class KeepSettings extends View {
     this.machineMenuOpen = false;
     this.browsingLoc = null;
     if (!this._targetScope) this.scopeOnlyOverrides = false;
-    if (this._targetScope && this._targetScope !== LOCAL_SCOPE_ID && this.agentInspectScope !== this._targetScope) {
+    if (this._targetScope && this.agentInspectScope !== this._targetScope) {
       this.agentInspectScope = this._targetScope;
       this.agentsLoaded = false;
     }
@@ -631,7 +632,7 @@ export default class KeepSettings extends View {
 
   async refreshAgentsCheck(targetScopeOverride: string | null = null): Promise<void> {
     if (!isKeepLayoutActive()) return;
-    const inspectScope = targetScopeOverride || (this._targetScope ?? this.agentInspectScope ?? LOCAL_SCOPE_ID);
+    const inspectScope = targetScopeOverride || this.agentInspectScope || LOCAL_SCOPE_ID;
     const reqMachine = inspectScope === LOCAL_SCOPE_ID ? null : inspectScope;
     if (reqMachine && !getMachineHealth(reqMachine).online) {
       this.agentsInfo = [];
@@ -1404,8 +1405,10 @@ export default class KeepSettings extends View {
     > = [];
     const fleetWc = (this._rc?.fleet || getFleetSettings()).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
     const fleetNever = fleetWc.worktreeKeepWhen === "never";
+    let fleetAlertAdded = false;
     if (!this._targetScope && fleetNever) {
       alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
+      fleetAlertAdded = true;
     }
     const scopesToCheck = this._targetScope ? [this._targetScope] : this.getMachinesForScopeUi().map((m) => m.scope);
     for (const sc of scopesToCheck) {
@@ -1413,7 +1416,15 @@ export default class KeepSettings extends View {
       const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
       if (wc.worktreeKeepWhen === "never") {
         const explicitKeep = getScopeOverrides(sc)?.worktreeCleanup?.worktreeKeepWhen === "never";
-        if (this._targetScope || !fleetNever || explicitKeep) {
+        if (this._targetScope) {
+          if (fleetNever && !fleetAlertAdded) {
+            alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
+            fleetAlertAdded = true;
+          }
+          if (explicitKeep || !fleetNever) {
+            alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
+          }
+        } else if (!fleetNever || explicitKeep) {
           alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
         }
       }
@@ -2720,9 +2731,49 @@ export default class KeepSettings extends View {
     const baseFetchMin = inMachineScope ? fleet.gitAutoFetchMinutes : DEFAULT_SETTINGS.gitAutoFetchMinutes;
     const st = this._rc?.state || getState();
     if (this._rc) this._rc.state = st;
-    const cleanSlice = isRemote ? st.cleanupByMachine?.[normalizeMachineKey(this.targetMachine)] : st.cleanup;
-    const lastRun = cleanSlice?.lastRun ?? null;
-    const running = Boolean(cleanSlice?.running);
+    let lastRun: Record<string, any> | null = null;
+    let running = false;
+    if (inMachineScope) {
+      const cleanSlice = isRemote ? st.cleanupByMachine?.[normalizeMachineKey(this.targetMachine)] : st.cleanup;
+      lastRun = cleanSlice?.lastRun ?? null;
+      running = Boolean(cleanSlice?.running);
+    } else {
+      const entriesList: Array<{ finishedAt: number; entry: Record<string, any> }> = [];
+      let maxFinishedAt = 0;
+      let totalRemoved = 0;
+      let totalKept = 0;
+      let totalFailed = 0;
+      let hasAnyRun = false;
+      const seenSlices = new Set<any>();
+      for (const m of machinesUi) {
+        const sl = m.machineName ? st.cleanupByMachine?.[normalizeMachineKey(m.machineName)] : st.cleanup;
+        if (!sl || seenSlices.has(sl)) continue;
+        seenSlices.add(sl);
+        if (sl.running) running = true;
+        const lr = sl.lastRun;
+        if (!lr) continue;
+        hasAnyRun = true;
+        const finAt = Number(lr.finishedAt || 0);
+        if (finAt > maxFinishedAt) maxFinishedAt = finAt;
+        totalRemoved += Number(lr.counts?.removed || 0);
+        totalKept += Number(lr.counts?.kept || 0);
+        totalFailed += Number(lr.counts?.failed || 0);
+        for (const en of Array.isArray(lr.entries) ? lr.entries : []) {
+          const rawTitle = String(en.title || en.tabId || "");
+          const hostPrefix = m.machineName ? `@${m.machineName} · ` : "";
+          const title = hostPrefix && !rawTitle.startsWith(hostPrefix) ? `${hostPrefix}${rawTitle}` : rawTitle;
+          entriesList.push({ finishedAt: finAt, entry: { ...en, title } });
+        }
+      }
+      if (hasAnyRun) {
+        entriesList.sort((a, b) => b.finishedAt - a.finishedAt);
+        lastRun = {
+          finishedAt: maxFinishedAt,
+          counts: { removed: totalRemoved, kept: totalKept, failed: totalFailed },
+          entries: entriesList.map((x) => x.entry),
+        };
+      }
+    }
     const canCleanupNow =
       anyCleanupRuleActive(ms) ||
       (!inMachineScope &&
@@ -3248,12 +3299,24 @@ export default class KeepSettings extends View {
                   return;
                 }
                 const targetMachine = this.targetMachine;
+                const clickedScope = this._targetScope;
                 if (!targetMachine) {
                   this._scope?.spawn?.(async (c3) => {
                     const picked = await pickFolder({ prompt: t("settings.locPickPrompt") }).catch(() => null);
                     if (this._closed || !picked || !isKeepLayoutActive()) return;
-                    if (this.targetMachine !== targetMachine) return;
-                    this.setLocationSetting(key, inputRef, picked, c3);
+                    if (this._targetScope !== clickedScope) return;
+                    let resolved = picked;
+                    if (!clickedScope) {
+                      const rawHome = String((typeof home === "function" ? home() : "") || "").replace(/[\\/]+$/, "");
+                      const normPicked = picked.replace(/[\\/]+$/, "");
+                      if (rawHome) {
+                        if (normPicked === rawHome) resolved = "~";
+                        else if (normPicked.startsWith(`${rawHome}/`) || normPicked.startsWith(`${rawHome}\\`)) {
+                          resolved = `~/${normPicked.slice(rawHome.length + 1).replace(/\\/g, "/")}`;
+                        }
+                      }
+                    }
+                    this.setLocationSetting(key, inputRef, resolved, c3);
                   });
                 } else {
                   const targetCx = c2 || cx;

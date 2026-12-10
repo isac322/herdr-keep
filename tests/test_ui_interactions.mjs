@@ -12974,7 +12974,7 @@ assert.equal(
       "24 (B2): Custom project override includes worktreeAfterDays"
     );
 
-    // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope
+    // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope from both All scope & inheriting machine scope
     host.shared.set("keep.rpcOutbox", []);
     host.shared.set("keep.fleetSettings", {
       worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
@@ -12984,6 +12984,74 @@ assert.equal(
     clickElement(neverTree, "set-ext-never-restore-0");
     const lastFleetRestore = host.shared.get("keep.rpcOutbox").at(-1);
     assert.equal(lastFleetRestore?.params?.scope, "fleet", "24 (E3): Fleet never restore targets fleet scope");
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
+    });
+    perfView.selectTargetScope("gpu-box", perfCx);
+    const machineNeverTree = perfView.render(perfCx);
+    assert.ok(collectIds(machineNeverTree).includes("set-ext-never-restore-0"));
+    clickElement(machineNeverTree, "set-ext-never-restore-0");
+    assert.equal(
+      host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope,
+      "fleet",
+      "24 (E3-inherited): Machine scope inheriting Fleet never restores fleet scope"
+    );
+    perfView.selectTargetScope(null, perfCx);
+
+    // E1-agg: All scope aggregates remote cleanupByMachine running & lastRun when local cleanup is idle
+    core.mutateState((d) => {
+      d.cleanup = {};
+      d.cleanupByMachine = {
+        "gpu-box": {
+          running: true,
+          lastRun: {
+            finishedAt: Date.now() - 5000,
+            counts: { removed: 2, kept: 1, failed: 0 },
+            entries: [{ tabId: "t-rem", title: "remote-task", outcome: "deleted", reason: "merged" }],
+          },
+        },
+      };
+    });
+    const aggTree = perfView.render(perfCx);
+    const aggText = collectText(aggTree).join(" ");
+    assert.ok(aggText.includes(core.t("settings.cleanupRunning")), "24 (E1-agg): All scope reflects remote running");
+    assert.ok(aggText.includes("@gpu-box · remote-task"), "24 (E1-agg): All scope includes remote lastRun entries");
+
+    // E2-local: Switching from remote host back to This computer updates agentInspectScope & invalidates agentsLoaded
+    perfView.selectTargetScope("gpu-box", perfCx);
+    perfView.agentsLoaded = true;
+    perfView.selectTargetScope(core.LOCAL_SCOPE_ID, perfCx);
+    assert.equal(perfView.agentInspectScope, core.LOCAL_SCOPE_ID, "24 (E2-local): agentInspectScope resets to local");
+    assert.equal(perfView.agentsLoaded, false, "24 (E2-local): agentsLoaded invalidates on return to local");
+    perfView.selectTargetScope(null, perfCx);
+
+    // 1A-browse: All-scope Browse contracts $HOME paths to ~/, while local scope preserves exact picked path
+    const prevPick24 = host.pickFolderResult;
+    try {
+      host.shared.set("keep.rpcOutbox", []);
+      host.pickFolderResult = `${host.home}/fleet-repos`;
+      clickElement(perfView.render(perfCx), "set-loc-projects-pick");
+      await flushAsync();
+      assert.equal(
+        host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.projectsBaseDir,
+        "~/fleet-repos",
+        "24 (1A-browse): All scope contracts $HOME subdir to ~/..."
+      );
+      host.shared.set("keep.rpcOutbox", []);
+      perfView.selectTargetScope(core.LOCAL_SCOPE_ID, perfCx);
+      host.pickFolderResult = `${host.home}/local-repos`;
+      clickElement(perfView.render(perfCx), "set-loc-projects-pick");
+      await flushAsync();
+      assert.equal(
+        host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.projectsBaseDir,
+        `${host.home}/local-repos`,
+        "24 (1A-browse): Local scope preserves absolute picked path"
+      );
+    } finally {
+      host.pickFolderResult = prevPick24;
+    }
     perfView.close?.();
 
     // B1: Snooze quick-add buttons emit id and semantically deduplicate against daemon p-tom preset

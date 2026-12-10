@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/isac322/herdr-keep/blob/main/protocol/v2.schema.json",
   "title": "herdr-keepd Wire Protocol v2",
-  "description": "Schema-versioned JSON envelope protocol v2 adding daemon-projected hierarchical sub-agent views (EffectiveThreadView / ChildrenRollup / ThreadGuards), cascade settle, child kill/detach/reattach RPCs, and live.updated events.",
+  "description": "Schema-versioned JSON envelope protocol v2 adding daemon-projected hierarchical sub-agent views (EffectiveThreadView / ChildrenRollup / ThreadGuards), cascade settle, child kill/detach/reattach RPCs, live.updated events, and uhlc-backed Fleet Common settings sync (settings.sync_fleet, fleet_settings, settings_overrides).",
   "schema_version": 2,
   "transport": [
     "Loopback TCP NDJSON multiplexed via first-byte '{' peek on 127.0.0.1:<port>",
