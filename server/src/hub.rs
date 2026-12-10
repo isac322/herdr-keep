@@ -346,7 +346,9 @@ impl Hub {
         let events = EventBus::new(2048);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tab_locks = Arc::new(TabLockRegistry::new());
-        let live_forest = Arc::new(RwLock::new(LiveTerminalForest::default()));
+        let mut forest = LiveTerminalForest::default();
+        forest.import_settled_children(store.load_shelved_child_snapshots());
+        let live_forest = Arc::new(RwLock::new(forest));
 
         let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
         let cid_holder_git = Arc::clone(&cid_holder);
@@ -1173,10 +1175,7 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 if pinned && resume_if_unloaded == Some(true) {
-                    self.live_forest
-                        .write()
-                        .await
-                        .clear_settled_children(&tab_id);
+                    self.clear_tab_shelved_children(&tab_id).await;
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -1244,10 +1243,7 @@ impl Hub {
                     )
                     .map_err(map_mutation_err)?;
                 if pinned {
-                    self.live_forest
-                        .write()
-                        .await
-                        .clear_settled_children(&tab_id);
+                    self.clear_tab_shelved_children(&tab_id).await;
                 }
                 let seq = ev_opt
                     .map(|e| e.seq)
@@ -1275,10 +1271,7 @@ impl Hub {
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
 
                 if !settled && resume_if_unloaded == Some(true) {
-                    self.live_forest
-                        .write()
-                        .await
-                        .clear_settled_children(&tab_id);
+                    self.clear_tab_shelved_children(&tab_id).await;
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -1371,30 +1364,29 @@ impl Hub {
                             let _ = self.core_client.kill_terminal(&addr).await;
                             let _ = self.core_client.rm_terminal(&addr).await;
                         }
-                        self.live_forest
-                            .write()
-                            .await
-                            .clear_settled_children(&tab_id);
+                        self.clear_tab_shelved_children(&tab_id).await;
                         (Some(sum.activity), Some(sum.max_turn), false)
                     } else {
                         let has_kids = !active_addrs.is_empty();
                         if has_kids {
-                            self.live_forest
-                                .write()
-                                .await
-                                .record_settled_children(&tab_id);
+                            let mut f = self.live_forest.write().await;
+                            f.record_settled_children(&tab_id);
+                            self.store.sync_tab_shelved_children(
+                                &tab_id,
+                                f.settled_children_for_tab(&tab_id),
+                            );
                         } else {
-                            self.live_forest
-                                .write()
-                                .await
-                                .clear_settled_children(&tab_id);
+                            self.clear_tab_shelved_children(&tab_id).await;
                         }
                         (Some(sum.activity), Some(sum.max_turn), has_kids)
                     }
                 } else {
-                    let mut f = self.live_forest.write().await;
-                    f.clear_settled_children(&tab_id);
-                    f.clear_recent_failed(&tab_id);
+                    {
+                        let mut f = self.live_forest.write().await;
+                        f.clear_settled_children(&tab_id);
+                        f.clear_recent_failed(&tab_id);
+                    }
+                    self.store.sync_tab_shelved_children(&tab_id, None);
                     (None, None, false)
                 };
                 let (rec, ev_opt) = self
@@ -1622,6 +1614,7 @@ impl Hub {
                     .await;
                 let _ = self.core_client.terminal_keep(&lead_term_id, false).await;
                 self.live_forest.write().await.remove_tab_state(&tab_id);
+                self.store.sync_tab_shelved_children(&tab_id, None);
                 self.store
                     .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
@@ -1659,8 +1652,13 @@ impl Hub {
                     let has_kids = !active_addrs.is_empty();
                     if has_kids {
                         f.record_settled_children(&tab_id);
+                        self.store.sync_tab_shelved_children(
+                            &tab_id,
+                            f.settled_children_for_tab(&tab_id),
+                        );
                     } else {
                         f.clear_settled_children(&tab_id);
+                        self.store.sync_tab_shelved_children(&tab_id, None);
                     }
                     has_kids
                 };
@@ -1746,6 +1744,7 @@ impl Hub {
                         f.clear_settled_children(&tab_id);
                         f.clear_recent_failed(&tab_id);
                     }
+                    self.store.sync_tab_shelved_children(&tab_id, None);
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -1800,6 +1799,7 @@ impl Hub {
                     f.clear_settled_children(&tab_id);
                     f.clear_recent_failed(&tab_id);
                 }
+                self.store.sync_tab_shelved_children(&tab_id, None);
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (rec, ev_opt) = self
                     .store
@@ -2162,10 +2162,7 @@ impl Hub {
                             },
                         )
                         .map_err(map_mutation_err)?;
-                self.live_forest
-                    .write()
-                    .await
-                    .clear_settled_children(&tab_id);
+                self.clear_tab_shelved_children(&tab_id).await;
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
@@ -2250,6 +2247,7 @@ impl Hub {
                 .await
                 .map_err(map_delete_err)?;
                 self.live_forest.write().await.remove_tab_state(&tab_id);
+                self.store.sync_tab_shelved_children(&tab_id, None);
 
                 let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
@@ -3103,6 +3101,14 @@ impl Hub {
             machine: None,
             threads,
         });
+    }
+
+    async fn clear_tab_shelved_children(&self, tab_id: &str) {
+        self.live_forest
+            .write()
+            .await
+            .clear_settled_children(tab_id);
+        self.store.sync_tab_shelved_children(tab_id, None);
     }
 
     fn transition_ctx_and_settings(&self) -> (TransitionCtx, Map<String, Value>) {

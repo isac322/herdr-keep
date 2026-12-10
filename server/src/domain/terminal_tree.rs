@@ -707,25 +707,27 @@ impl LiveTerminalForest {
 
         // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
         // while pre-existing blocked/working children remain suppressed.
-        self.settled_child_snapshot.retain(|tab_id, baseline| {
-            let Some(items) = self.children_by_tab.get(tab_id) else {
-                return false;
-            };
-            baseline.retain(|addr, prev_status| {
-                let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+        if snap.connected {
+            self.settled_child_snapshot.retain(|tab_id, baseline| {
+                let Some(items) = self.children_by_tab.get(tab_id) else {
                     return false;
                 };
-                match cur.status.as_str() {
-                    "working" => {
-                        *prev_status = "working".to_string();
-                        true
+                baseline.retain(|addr, prev_status| {
+                    let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+                        return false;
+                    };
+                    match cur.status.as_str() {
+                        "working" => {
+                            *prev_status = "working".to_string();
+                            true
+                        }
+                        "pending_approval" | "awaiting_input" => true,
+                        _ => false,
                     }
-                    "pending_approval" | "awaiting_input" => true,
-                    _ => false,
-                }
+                });
+                !baseline.is_empty()
             });
-            !baseline.is_empty()
-        });
+        }
     }
 
     pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
@@ -787,6 +789,23 @@ impl LiveTerminalForest {
 
     pub fn clear_settled_children(&mut self, tab_id: &str) {
         self.settled_child_snapshot.remove(tab_id);
+    }
+
+    pub fn import_settled_children(&mut self, map: HashMap<String, HashMap<String, String>>) {
+        self.settled_child_snapshot = map;
+        self.settled_child_snapshot.retain(|_, m| !m.is_empty());
+    }
+
+    pub fn settled_children_for_tab(&self, tab_id: &str) -> Option<&HashMap<String, String>> {
+        self.settled_child_snapshot.get(tab_id)
+    }
+
+    pub fn settled_child_tab_ids(&self) -> Vec<String> {
+        self.settled_child_snapshot.keys().cloned().collect()
+    }
+
+    pub fn export_settled_children(&self) -> &HashMap<String, HashMap<String, String>> {
+        &self.settled_child_snapshot
     }
 
     pub fn remove_tab_state(&mut self, tab_id: &str) {

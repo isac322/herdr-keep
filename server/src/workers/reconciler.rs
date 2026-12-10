@@ -100,6 +100,7 @@ impl Default for ReconcileState {
 
 pub struct ReconcileOutcome {
     pub shared_ctx: Option<DeadlineEvalCtx>,
+    pub evaluated_at_ms: i64,
     pub shell_cleanup_due_at: Option<i64>,
     pub missing_prune_due_at: Option<i64>,
     pub live_claim_due_at: Option<i64>,
@@ -2641,6 +2642,7 @@ pub async fn reconcile_local_with_forest(
                         did_local_mutate = true;
                         state.first_missing_at_by_tab.remove(&tid);
                         forest.write().await.remove_tab_state(&tid);
+                        store.sync_tab_shelved_children(&tid, None);
                     }
                 } else {
                     let due = first_at + 5_000;
@@ -3464,14 +3466,6 @@ pub async fn reconcile_local_with_forest(
         let settings_val = serde_json::Value::Object(settings.clone());
         let next_live_views = {
             let mut f = forest.write().await;
-            for (tid, rec) in &fresh_threads {
-                let keep_shelved_children = (rec.settled
-                    || (rec.snoozed_until.is_some() && !rec.woke_from_snooze))
-                    && rec.settled_active_anchor.is_some();
-                if !keep_shelved_children {
-                    f.clear_settled_children(tid);
-                }
-            }
             if need_rebuild {
                 f.rebuild(
                     &fresh_snap,
@@ -3481,6 +3475,7 @@ pub async fn reconcile_local_with_forest(
                     fresh_now,
                 );
             }
+            sync_and_prune_shelved_child_baselines(&mut f, store, tab_locks);
             f.build_all_views(&fresh_threads, &settings_val, fresh_now)
         };
         if next_live_views != state.last_live_views {
@@ -3508,6 +3503,7 @@ pub async fn reconcile_local_with_forest(
         };
         ReconcileOutcome {
             shared_ctx,
+            evaluated_at_ms: now,
             shell_cleanup_due_at,
             missing_prune_due_at,
             live_claim_due_at,
@@ -3516,6 +3512,29 @@ pub async fn reconcile_local_with_forest(
     }
     .instrument(span)
     .await
+}
+
+/// Validates and persists shelved child baselines while holding `forest.write()`.
+/// Using `tab_locks.try_lock` + live `store.get_thread` ensures a stale cycle snapshot
+/// never clears a baseline recorded by a concurrent `ThreadSnooze`/`ThreadSettle`.
+pub(crate) fn sync_and_prune_shelved_child_baselines(
+    f: &mut LiveTerminalForest,
+    store: &Store,
+    tab_locks: &TabLockRegistry,
+) {
+    for tid in f.settled_child_tab_ids() {
+        let Some(_tab_guard) = tab_locks.try_lock(&tid) else {
+            continue;
+        };
+        let keep = store.get_thread(&tid).ok().flatten().is_some_and(|rec| {
+            (rec.settled || (rec.snoozed_until.is_some() && !rec.woke_from_snooze))
+                && rec.settled_active_anchor.is_some()
+        });
+        if !keep {
+            f.clear_settled_children(&tid);
+        }
+    }
+    store.save_shelved_child_snapshots(f.export_settled_children());
 }
 
 #[cfg(any(windows, test))]
@@ -10196,6 +10215,94 @@ mod tests {
                 .await
                 .child_signals_for_tab("tb1")
                 .has_active_children
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_and_prune_shelved_child_baselines_survives_stale_snapshot_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": repo.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-interleave",
+                        "name": "Parent",
+                        "active": false,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-lead", "status": "idle", "state": "live", "cwd": repo.to_string_lossy() }),
+                json!({ "address": "t-child", "parent": "t-lead", "status": "awaiting_input", "status_kind": "question", "state": "live", "cwd": repo.to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let store = Store::open(&db_path).unwrap();
+        let tab_locks = TabLockRegistry::default();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-interleave".into(),
+                space_id: "sp1".into(),
+                title: "Parent".into(),
+                last_status: "idle".into(),
+                snoozed_at: Some(now_ms()),
+                snoozed_until: Some(now_ms() + 600_000),
+                settled_active_anchor: Some("child_working".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let snap = core_client.snapshot().await;
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(
+            &snap,
+            &store.list_threads().unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now_ms(),
+        );
+        forest.record_settled_children("tb-interleave");
+        store.sync_tab_shelved_children(
+            "tb-interleave",
+            forest.settled_children_for_tab("tb-interleave"),
+        );
+
+        // F2: Even without trusting any stale pre-collected thread list, pruning checks live store under tab_locks.
+        sync_and_prune_shelved_child_baselines(&mut forest, &store, &tab_locks);
+        assert!(
+            !forest
+                .child_signals_for_tab("tb-interleave")
+                .has_attention_children,
+            "baseline must remain intact after sync_and_prune"
+        );
+        drop(forest);
+        drop(store);
+
+        // F1: Reopening Store + empty LiveTerminalForest simulates daemon restart.
+        let store2 = Store::open(&db_path).unwrap();
+        let mut forest2 = LiveTerminalForest::default();
+        forest2.import_settled_children(store2.load_shelved_child_snapshots());
+        forest2.rebuild(
+            &snap,
+            &store2.list_threads().unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now_ms(),
+        );
+        assert!(
+            !forest2
+                .child_signals_for_tab("tb-interleave")
+                .has_attention_children,
+            "restarted daemon must preserve child alert baseline and suppress pre-existing awaiting_input"
         );
     }
 

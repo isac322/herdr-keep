@@ -825,6 +825,7 @@ pub async fn evaluate_deadlines_with_ctx(
     forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
+    let evaluated_at_ms = shared_ctx.as_ref().map(|c| c.evaluated_at_ms);
     evaluate_deadlines_inner(
         store,
         core_client,
@@ -834,6 +835,7 @@ pub async fn evaluate_deadlines_with_ctx(
         tab_locks,
         forest,
         shared_ctx,
+        evaluated_at_ms,
         None,
     )
     .await
@@ -849,6 +851,7 @@ async fn evaluate_deadlines_inner(
     tab_locks: &TabLockRegistry,
     forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
+    reconcile_evaluated_at_ms: Option<i64>,
     mut last_live_views: Option<&mut BTreeMap<String, EffectiveThreadView>>,
 ) -> Option<i64> {
     let span = tracing::info_span!(
@@ -867,13 +870,13 @@ async fn evaluate_deadlines_inner(
                 ctx.settings,
                 ctx.snap,
                 ctx.threads,
-                Some(ctx.evaluated_at_ms),
+                reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
             ),
             None => (
                 store.get_settings_map().unwrap_or_default(),
                 core_client.snapshot().await,
                 store.list_threads().unwrap_or_default(),
-                None,
+                reconcile_evaluated_at_ms,
             ),
         };
         let pending_prs = if pending_prs_needed(&settings) {
@@ -1184,20 +1187,15 @@ async fn evaluate_deadlines_inner(
             if let Ok(tables) = store.cached_tables_for_snapshot() {
                 let next_live_views = {
                     let mut f = forest.write().await;
-                    for (tid, rec) in &tables.threads {
-                        let keep_shelved_children = (rec.settled
-                            || (rec.snoozed_until.is_some() && !rec.woke_from_snooze))
-                            && rec.settled_active_anchor.is_some();
-                        if !keep_shelved_children {
-                            f.clear_settled_children(tid);
-                        }
-                    }
                     f.rebuild(
                         &fresh_snap,
                         &tables.threads,
                         &tables.projects,
                         &tables.git_cache,
                         fresh_now,
+                    );
+                    crate::workers::reconciler::sync_and_prune_shelved_child_baselines(
+                        &mut f, store, tab_locks,
                     );
                     f.build_all_views(&tables.threads, &tables.settings, fresh_now)
                 };
@@ -1600,6 +1598,7 @@ pub fn spawn_background_loop(
                     &tab_locks,
                     &forest,
                     outcome.shared_ctx,
+                    Some(outcome.evaluated_at_ms),
                     Some(&mut rec_state.last_live_views),
                 )
                 .await;
@@ -3289,6 +3288,7 @@ mod tests {
             &tab_locks,
             &forest,
             None,
+            None,
             Some(&mut last_views),
         )
         .await;
@@ -3320,6 +3320,7 @@ mod tests {
             dir.path(),
             &tab_locks,
             &forest,
+            None,
             None,
             Some(&mut last_views),
         )

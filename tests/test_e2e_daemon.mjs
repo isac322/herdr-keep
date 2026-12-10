@@ -2031,22 +2031,26 @@ try {
       await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qaEnv, timeout: 20000 });
       await waitForFile(qaWsPath);
       const sdkQa = loadSdkClient(qaHome, { noTimers: true });
-      cV2 = new sdkQa.KeepClient({
-        subscribeEvents: true,
-        autoReconnect: false,
-        clientKind: "herdr-app",
-        clientName: "qa10-v2",
-        readWsConfig: async () => JSON.parse(await fsp.readFile(qaWsPath, "utf8")),
-        timerProvider: {
-          sleep: (ms) =>
-            new Promise((resolve) => {
-              const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
-              t.unref?.();
-            }),
-        },
-      });
       const v2Events = [];
-      cV2.onEvent((ev) => v2Events.push(ev));
+      const makeQaV2Client = () => {
+        const cli = new sdkQa.KeepClient({
+          subscribeEvents: true,
+          autoReconnect: false,
+          clientKind: "herdr-app",
+          clientName: "qa10-v2",
+          readWsConfig: async () => JSON.parse(await fsp.readFile(qaWsPath, "utf8")),
+          timerProvider: {
+            sleep: (ms) =>
+              new Promise((resolve) => {
+                const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+                t.unref?.();
+              }),
+          },
+        });
+        cli.onEvent((ev) => v2Events.push(ev));
+        return cli;
+      };
+      cV2 = makeQaV2Client();
       await cV2.connect({ timeoutMs: 5000 });
       await cV2.getSnapshot(null);
 
@@ -2087,7 +2091,33 @@ try {
       // Switch to snoozeWakePolicy="on_escalation"
       await cV2.updateMachineSettings({ snoozeWakePolicy: "on_escalation" });
 
-      // Open a v1 subscriber BEFORE triggering re-snooze + child wake so both live.updated transitions fire while connected
+      // Re-snooze while t-c0 is ALREADY awaiting_input -> stays snoozed (pre-existing escalation does not bounce)
+      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      await sleep(250);
+      const snapHold = (await cV2.getSnapshot("local")).snapshot;
+      assert.ok(
+        snapHold.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapHold.threads["tb-qa10"]?.wokeFromSnooze,
+        "snoozeWakePolicy=on_escalation keeps pre-existing awaiting_input child snoozed"
+      );
+
+      // Restart daemon while t-c0 is STILL awaiting_input and verify baseline survives restart (haechibot F1)
+      await cV2.disconnect();
+      cV2 = null;
+      await execFileAsync(DAEMON_BIN, ["stop"], { env: qaEnv, timeout: 20000 });
+      await sleep(150);
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qaEnv, timeout: 20000 });
+      await waitForFile(qaWsPath);
+      cV2 = makeQaV2Client();
+      await cV2.connect({ timeoutMs: 5000 });
+      await sleep(300);
+      const snapRestartHold = (await cV2.getSnapshot("local")).snapshot;
+      assert.ok(
+        snapRestartHold.threads["tb-qa10"]?.snoozedUntil > Date.now() &&
+          !snapRestartHold.threads["tb-qa10"]?.wokeFromSnooze,
+        "F1: restarted daemon preserves snoozed baseline for pre-existing awaiting_input child"
+      );
+
+      // Open a v1 subscriber BEFORE triggering new child wake so live.updated transitions fire while connected
       const qaWsCfg = JSON.parse(fs.readFileSync(qaWsPath, "utf8"));
       const v1ProbePromise = rawWsProbe(
         qaWsCfg.url,
@@ -2100,15 +2130,6 @@ try {
         1200
       );
       await sleep(80);
-
-      // Re-snooze while t-c0 is ALREADY awaiting_input -> stays snoozed (pre-existing escalation does not bounce)
-      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
-      await sleep(250);
-      const snapHold = (await cV2.getSnapshot("local")).snapshot;
-      assert.ok(
-        snapHold.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapHold.threads["tb-qa10"]?.wokeFromSnooze,
-        "snoozeWakePolicy=on_escalation keeps pre-existing awaiting_input child snoozed"
-      );
 
       // New child t-c1 entering awaiting_input wakes snoozed parent early -> live.updated reports attentionSource="child"
       v2Events.length = 0;

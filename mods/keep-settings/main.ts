@@ -2581,7 +2581,9 @@ export default class KeepSettings extends View {
     const snzRight = h_flex()
       .gap(6)
       .items_center()
-      .child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
+      .when(snzPresetsVisible, (el) =>
+        el.child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
+      )
       .when(snzHasOverride, (el) =>
         el.child(zedPill(c, { label: t("settings.scopeBadgeOverride"), tone: "accent", size: "xs" }))
       )

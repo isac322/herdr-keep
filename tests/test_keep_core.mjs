@@ -649,29 +649,27 @@ const t0 = 1_700_000_000_000;
 }
 
 // 3. snoozed thread trusts server shelf state across working / blocked / failed live statuses
-{
-  for (const liveSt of ["working", "blocked", "failed"]) {
-    const res = core.classifyThread(
-      mkTab(),
-      mkSpace(),
-      {
-        id: "tb1",
-        lastStatus: liveSt === "blocked" ? "awaiting_input" : liveSt,
-        snoozedUntil: t0 + 60_000,
-        snoozedAt: t0 - 5000,
-        wokeFromSnooze: false,
-      },
-      baseSettings,
-      baseSt,
-      [mkPane("t1", liveSt)],
-      mkTermMap("t1", liveSt),
-      t0,
-      mkAgentMap("t1", liveSt)
-    );
-    assert.equal(res.snoozedActive, true, `snoozedActive stays true for ${liveSt} until server wakes`);
-    assert.equal(res.wokeFromSnooze, false, `wokeFromSnooze stays false for ${liveSt} until server wakes`);
-    assert.equal(res.shelf, "snoozed", `shelf stays snoozed for ${liveSt} until server wakes`);
-  }
+for (const liveSt of ["working", "blocked", "failed"]) {
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    {
+      id: "tb1",
+      lastStatus: liveSt === "blocked" ? "awaiting_input" : liveSt,
+      snoozedUntil: t0 + 60_000,
+      snoozedAt: t0 - 5000,
+      wokeFromSnooze: false,
+    },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", liveSt)],
+    mkTermMap("t1", liveSt),
+    t0,
+    mkAgentMap("t1", liveSt)
+  );
+  assert.equal(res.snoozedActive, true, `snoozedActive stays true for ${liveSt} until server wakes`);
+  assert.equal(res.wokeFromSnooze, false, `wokeFromSnooze stays false for ${liveSt} until server wakes`);
+  assert.equal(res.shelf, "snoozed", `shelf stays snoozed for ${liveSt} until server wakes`);
 }
 
 // 4. working -> idle within hysteresis (< 2000ms) stays in working shelf

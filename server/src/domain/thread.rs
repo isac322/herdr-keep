@@ -1563,16 +1563,10 @@ pub fn apply_event(
                                     next.activity = target_non_working;
                                     next.working_left_at = None;
                                     next.last_activity_at = now;
-                                    if let ShelfState::Settled {
-                                        settled_at, reason, ..
-                                    } = next.shelf.clone()
-                                    {
-                                        next.shelf = ShelfState::Settled {
-                                            settled_at,
-                                            reason,
-                                            while_active: None,
-                                        };
-                                    }
+                                    clear_shelved_anchor_after_working(
+                                        &mut next.shelf,
+                                        tick.has_active_children,
+                                    );
                                     effects.push(ThreadEffect::FinishedWorking);
                                     if !tick.tab_active
                                         && !matches!(
@@ -1588,16 +1582,10 @@ pub fn apply_event(
                                 next.activity = target_non_working;
                                 next.working_left_at = None;
                                 next.last_activity_at = now;
-                                if let ShelfState::Settled {
-                                    settled_at, reason, ..
-                                } = next.shelf.clone()
-                                {
-                                    next.shelf = ShelfState::Settled {
-                                        settled_at,
-                                        reason,
-                                        while_active: None,
-                                    };
-                                }
+                                clear_shelved_anchor_after_working(
+                                    &mut next.shelf,
+                                    tick.has_active_children,
+                                );
                             }
                         }
                     }
@@ -1759,6 +1747,25 @@ fn apply_compound_resume_into(
     if unsettle || unarchive {
         next.unread = false;
         next.seen_turn = next.seen_turn.max(next.last_turn);
+    }
+}
+
+fn clear_shelved_anchor_after_working(shelf: &mut ShelfState, has_active_children: bool) {
+    let fallback = has_active_children.then_some(SettledActiveAnchor::ChildWorking);
+    match shelf {
+        ShelfState::Settled { while_active, .. } => {
+            *while_active = if while_active.is_some() {
+                fallback
+            } else {
+                None
+            };
+        }
+        ShelfState::Snoozed { while_active, .. }
+            if *while_active == Some(SettledActiveAnchor::Working) =>
+        {
+            *while_active = fallback;
+        }
+        _ => {}
     }
 }
 
@@ -2907,5 +2914,79 @@ mod tests {
         };
         let ca = apply_event(&settled, ThreadEvent::CleanupArchive, &ctx(500)).unwrap();
         assert_eq!(ca.next.working_left_at, None);
+    }
+
+    #[test]
+    fn snoozed_hysteresis_expiry_clears_or_demotes_working_anchor() {
+        let mut st = ThreadState::new_default("tb-snz-hyst", 100);
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: None,
+            msg: None,
+        };
+        st = apply_event(
+            &st,
+            ThreadEvent::Snooze {
+                until_ms: 20_000,
+                auto_unload_if_idle: false,
+                live_activity: Some(st.activity.clone()),
+                live_turn: Some(1),
+                children_active: false,
+            },
+            &ctx_on_escalation(200),
+        )
+        .unwrap()
+        .next;
+        st = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(300),
+        )
+        .unwrap()
+        .next;
+        // Hysteresis expiry with no active children clears while_active -> None.
+        let cleared = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(2_400),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            cleared.shelf,
+            ShelfState::Snoozed {
+                while_active: None,
+                ..
+            }
+        ));
+
+        // Hysteresis expiry while children remain active demotes Working -> ChildWorking.
+        let with_child = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                has_active_children: true,
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx_on_escalation(2_400),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            with_child.shelf,
+            ShelfState::Snoozed {
+                while_active: Some(SettledActiveAnchor::ChildWorking),
+                ..
+            }
+        ));
     }
 }
