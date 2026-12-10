@@ -1782,20 +1782,20 @@ export default class KeepSidebar extends View {
           .join(";"),
         allPanes
           .map(
-            (p) =>
-              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}:${p.branch || ""}:${sigProg(p.program)}`
+            (p: Record<string, any>) =>
+              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`
           )
           .join(";"),
         allTerms
           .map(
-            (t) =>
-              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${t.agent_title || ""}:${t.report?.title || ""}:${t.title || ""}`
+            (t: Record<string, any>) =>
+              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${t.agent_title || ""}:${t.report?.title || ""}:${t.title || ""}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`
           )
           .join(";"),
         allAgents
           .map(
             (a: Record<string, any>) =>
-              `${a.address}:${a.status}:${a.status_kind || ""}:${a.title || ""}:${a.since || 0}:${a.terminal || ""}`
+              `${a.address}:${a.status}:${a.status_kind || ""}:${a.title || ""}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`
           )
           .join(";"),
         useDetailedDomainSig

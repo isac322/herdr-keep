@@ -13646,6 +13646,22 @@ assert.equal(
     host.panes[0].program = { key: "claude", name: "claude", shell: false, agent: true };
     sbSnooze.render(sbSnzM.cx);
     assert.notEqual(sbSnooze._modelCache, cacheBeforeProg, "25: pane.program change invalidates _modelCache");
+    const cacheBeforeAgentApp = sbSnooze._modelCache;
+    host.agents = [{ address: "t-snz", status: "working", app: "codex", program: { key: "codex" } }];
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(sbSnooze._modelCache, cacheBeforeAgentApp, "25: agent seeded in cache");
+    const cacheBeforeAppOnly = sbSnooze._modelCache;
+    host.agents[0].app = "claude";
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(sbSnooze._modelCache, cacheBeforeAppOnly, "25: agent.app change invalidates _modelCache");
+    const cacheBeforeAgentProgKey = sbSnooze._modelCache;
+    host.agents[0].program = { key: "omp" };
+    sbSnooze.render(sbSnzM.cx);
+    assert.notEqual(
+      sbSnooze._modelCache,
+      cacheBeforeAgentProgKey,
+      "25: agent.program.key change invalidates _modelCache"
+    );
     Date.now = origDateNow25;
 
     // 16px resize setShared deadband for keep.hdrW & keep.sideW
