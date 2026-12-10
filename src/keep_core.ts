@@ -77,6 +77,7 @@ import {
   getHerdrHostLanguage,
   getLanguageSetting,
   getActiveLocale,
+  withActiveLocale,
   t,
   registerTimerDisposeHook,
   registerTimerMountHook,
@@ -161,6 +162,7 @@ export {
   getHerdrHostLanguage,
   getLanguageSetting,
   getActiveLocale,
+  withActiveLocale,
   t,
   bindModTimerContext,
   setSyncTimerProviderFromCx,
@@ -1015,8 +1017,9 @@ export function isScratchFolder(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (/(^|\/)\.(herdr|keep)\/scratch(\/|$)/.test(norm)) return true;
-  const ms =
-    settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
+  const ms = (settings as any)?._resolvedMachineSettings
+    ? settings
+    : settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
       ? settings
       : getMachineSettings(machine, settings);
   return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir, machine, machineHome) !== null;
@@ -1032,7 +1035,7 @@ export function extractWorktreeRepoName(
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
   if (wtMatch) return wtMatch[1];
-  const ms = getMachineSettings(machine, settings);
+  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
   const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome);
   if (rel) {
     const first = rel.split("/").filter(Boolean)[0];
@@ -1050,7 +1053,7 @@ export function isManagedWorktreePath(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
-  const ms = getMachineSettings(machine, settings);
+  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
   return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
@@ -1483,6 +1486,7 @@ export function renderProjectIcon(
     faviconMachine = null,
     icon = null,
     seed = null,
+    showFavicons = null,
   }: {
     isScratch?: boolean;
     size?: number;
@@ -1493,6 +1497,7 @@ export function renderProjectIcon(
     faviconMachine?: string | null;
     icon?: string | null;
     seed?: string | null;
+    showFavicons?: boolean | null;
   } = {}
 ): Element {
   const pal = c || C();
@@ -1501,10 +1506,12 @@ export function renderProjectIcon(
   const cleanIcon = rawIcon && PROJECT_CUSTOM_ICON_SET.has(rawIcon) ? rawIcon : null;
   const seedStr = String(seed || projectName || "project").trim() || "project";
   const seedHash = hash32(seedStr);
+  const allowFavicons =
+    showFavicons !== null && showFavicons !== undefined
+      ? Boolean(showFavicons)
+      : getSettings().showRepoFavicons !== false;
   const verifiedFav =
-    !isScratch && !cleanIcon && getSettings().showRepoFavicons !== false
-      ? resolveVerifiedFaviconInfo(faviconPath, faviconMachine)
-      : null;
+    !isScratch && !cleanIcon && allowFavicons ? resolveVerifiedFaviconInfo(faviconPath, faviconMachine) : null;
 
   let el: Element;
   if (isScratch) {
@@ -1654,11 +1661,11 @@ export function syncAgentOrder(addresses: string[] | null | undefined): void {
 }
 
 export const DEFAULT_SNOOZE_PRESETS = [
-  { kind: "after", minutes: 60 },
-  { kind: "after", minutes: 180 },
-  { kind: "at", day: "today", time: "18:00" },
-  { kind: "at", day: "tomorrow", time: "09:00" },
-  { kind: "at", day: "monday", time: "09:00" },
+  { id: "p-1h", kind: "after", minutes: 60 },
+  { id: "p-4h", kind: "after", minutes: 180 },
+  { id: "p-18", kind: "at", day: "today", time: "18:00" },
+  { id: "p-tom", kind: "at", day: "tomorrow", time: "09:00" },
+  { id: "p-mon", kind: "at", day: "monday", time: "09:00" },
 ];
 
 export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
@@ -2631,13 +2638,15 @@ export function getScopeSettings(scope: string | null | undefined = null): Resol
   return getMachineSettings(scope);
 }
 
-export function hasScopeOverride(scope: string | null | undefined = null, key: string | null = null): boolean {
-  if (!scope) return false;
-  const ov = getScopeOverrides(scope);
+function hasOverrideInMap(
+  ov: Record<string, any> | null | undefined,
+  fleetWc: Record<string, any> | null,
+  key: string | null = null
+): boolean {
   if (!ov || typeof ov !== "object") return false;
   if (!key) {
     return (
-      SCOPE_OVERRIDE_COUNT_KEYS.some((k) => hasScopeOverride(scope, k)) ||
+      SCOPE_OVERRIDE_COUNT_KEYS.some((k) => hasOverrideInMap(ov, fleetWc, k)) ||
       (ov.worktreeCleanup !== undefined && typeof ov.worktreeCleanup === "object") ||
       PROJECT_OVERRIDE_MAP_KEYS.some((k) => ov[k] && typeof ov[k] === "object" && Object.keys(ov[k]).length > 0) ||
       Object.keys(ov).some((k) => MACHINE_OVERRIDE_KEY_SET.has(k) && ov[k] !== undefined)
@@ -2647,8 +2656,8 @@ export function hasScopeOverride(scope: string | null | undefined = null, key: s
     const sub = key.slice("worktreeCleanup.".length);
     const wcOv = ov.worktreeCleanup;
     if (!wcOv || typeof wcOv !== "object" || wcOv[sub] === undefined) return false;
-    const fleetWc = getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-    return !sameSettingValue(wcOv[sub], fleetWc[sub]);
+    const baseWc = fleetWc || getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    return !sameSettingValue(wcOv[sub], baseWc[sub]);
   }
   if (key === "worktreeCleanup") {
     return Boolean(ov.worktreeCleanup && typeof ov.worktreeCleanup === "object");
@@ -2656,29 +2665,41 @@ export function hasScopeOverride(scope: string | null | undefined = null, key: s
   return ov[key] !== undefined;
 }
 
+export function hasScopeOverride(scope: string | null | undefined = null, key: string | null = null): boolean {
+  if (!scope) return false;
+  const ov = getScopeOverrides(scope);
+  if (!ov || typeof ov !== "object") return false;
+  const needsFleet = !key || key.startsWith("worktreeCleanup.");
+  const fleetWc = needsFleet ? getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : null;
+  return hasOverrideInMap(ov, fleetWc, key);
+}
+
 export function countScopeOverrides(
   scope: string | null | undefined,
   keys: readonly string[] = SCOPE_OVERRIDE_COUNT_KEYS
 ): number {
   if (!scope) return 0;
+  const ov = getScopeOverrides(scope);
+  if (!ov || typeof ov !== "object") return 0;
+  const needsFleet = keys.some((k) => k.startsWith("worktreeCleanup."));
+  const fleetWc = needsFleet ? getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : null;
   let count = 0;
   let wcSubDiffs = 0;
   let hasWcKeyInSet = false;
   for (const key of keys) {
     if (key.startsWith("worktreeCleanup.")) hasWcKeyInSet = true;
-    if (hasScopeOverride(scope, key)) {
+    if (hasOverrideInMap(ov, fleetWc, key)) {
       count += 1;
       if (key.startsWith("worktreeCleanup.")) wcSubDiffs += 1;
     }
   }
-  if (hasWcKeyInSet && wcSubDiffs === 0 && hasScopeOverride(scope, "worktreeCleanup")) {
+  if (hasWcKeyInSet && wcSubDiffs === 0 && hasOverrideInMap(ov, fleetWc, "worktreeCleanup")) {
     // Count a persisted machine worktreeCleanup override even when all subfields match Fleet values.
     count += 1;
   }
   if (keys === SCOPE_OVERRIDE_COUNT_KEYS) {
-    const ov = getScopeOverrides(scope);
     for (const mapKey of PROJECT_OVERRIDE_MAP_KEYS) {
-      const mapVal = ov?.[mapKey];
+      const mapVal = ov[mapKey];
       if (mapVal && typeof mapVal === "object" && Object.keys(mapVal).length > 0) {
         count += 1;
       }
@@ -2687,52 +2708,71 @@ export function countScopeOverrides(
   return count;
 }
 
-export function getKeyScopeOverrides(
-  key: string
-): Array<{ scope: string; machineName: string | null; label: string; value: any }> {
-  const out: Array<{ scope: string; machineName: string | null; label: string; value: any }> = [];
-  const readVal = (s: ResolvedKeepSettings): any => {
+export function getKeyScopeOverridesMap(
+  keys: readonly string[]
+): Record<string, Array<{ scope: string; machineName: string | null; label: string; value: any }>> {
+  const result: Record<string, Array<{ scope: string; machineName: string | null; label: string; value: any }>> = {};
+  for (const k of keys) result[k] = [];
+  if (keys.length === 0) return result;
+  const needsFleet = keys.some((k) => k.startsWith("worktreeCleanup."));
+  const fleetWc = needsFleet ? getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : null;
+  const localOv = getLocalMachineOverrides();
+  const fullSettings = getSettings();
+  const machineSettingsMap = fullSettings.machineSettings || {};
+  const remoteScopes: Array<{ scope: string; mk: string; label: string }> = [];
+  const seen = new Set<string>([LOCAL_SCOPE_ID, "local"]);
+  for (const m of getMachineOptions()) {
+    const mName = String(m?.name || "").trim();
+    if (!mName || seen.has(mName)) continue;
+    seen.add(mName);
+    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
+  }
+  for (const mName of Object.keys(machineSettingsMap)) {
+    if (!mName || seen.has(mName)) continue;
+    seen.add(mName);
+    remoteScopes.push({ scope: mName, mk: normalizeMachineKey(mName), label: `@${mName}` });
+  }
+  const cachedRemoteSettings = new Map<string, ResolvedKeepSettings>();
+  const readVal = (s: ResolvedKeepSettings, key: string): any => {
     if (key.startsWith("worktreeCleanup.")) {
       const sub = key.slice("worktreeCleanup.".length);
       return (s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP)[sub];
     }
     return s[key];
   };
-  if (hasScopeOverride(LOCAL_SCOPE_ID, key)) {
-    out.push({
-      scope: LOCAL_SCOPE_ID,
-      machineName: null,
-      label: formatLocalMachineScope(),
-      value: readVal(getScopeSettings(LOCAL_SCOPE_ID)),
-    });
-  }
-  const seen = new Set<string>([LOCAL_SCOPE_ID, "local"]);
-  for (const m of getMachineOptions()) {
-    const mName = String(m?.name || "").trim();
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    if (hasScopeOverride(mName, key)) {
+  for (const key of keys) {
+    const out = result[key];
+    if (hasOverrideInMap(localOv, fleetWc, key)) {
       out.push({
-        scope: mName,
-        machineName: mName,
-        label: `@${mName}`,
-        value: readVal(getScopeSettings(mName)),
+        scope: LOCAL_SCOPE_ID,
+        machineName: null,
+        label: formatLocalMachineScope(),
+        value: readVal(fullSettings, key),
       });
     }
-  }
-  for (const mName of Object.keys(getSettings().machineSettings || {})) {
-    if (!mName || seen.has(mName)) continue;
-    seen.add(mName);
-    if (hasScopeOverride(mName, key)) {
-      out.push({
-        scope: mName,
-        machineName: mName,
-        label: `@${mName}`,
-        value: readVal(getScopeSettings(mName)),
-      });
+    for (const r of remoteScopes) {
+      if (hasOverrideInMap(machineSettingsMap[r.mk], fleetWc, key)) {
+        let rs = cachedRemoteSettings.get(r.scope);
+        if (!rs) {
+          rs = getMachineSettings(r.scope, fullSettings);
+          cachedRemoteSettings.set(r.scope, rs);
+        }
+        out.push({
+          scope: r.scope,
+          machineName: r.scope,
+          label: r.label,
+          value: readVal(rs, key),
+        });
+      }
     }
   }
-  return out;
+  return result;
+}
+
+export function getKeyScopeOverrides(
+  key: string
+): Array<{ scope: string; machineName: string | null; label: string; value: any }> {
+  return getKeyScopeOverridesMap([key])[key] || [];
 }
 
 export function updateScopeSettings(scope: string | null | undefined, patch: Partial<KeepSettings> = {}): KeepSettings {
@@ -9089,13 +9129,24 @@ export function getAllProjects(
   const curSt = st || getState();
   const spaceList = allSpaces || spaces();
   const s = settings || getSettings();
+  const resolvedByMachine = new Map<string, Record<string, any>>();
+  const resolveMsFor = (pm: string | null | undefined): Record<string, any> => {
+    const mk = pm ? normalizeMachineKey(pm) : "local";
+    let hit = resolvedByMachine.get(mk);
+    if (!hit) {
+      const base = mk === "local" ? (s as ResolvedKeepSettings) : getMachineSettings(pm, settings);
+      hit = { ...base, _resolvedMachineSettings: true };
+      resolvedByMachine.set(mk, hit);
+    }
+    return hit;
+  };
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
   const map = new Map<string, ProjectMeta>();
   const workspaceAliases = new Map<string, Set<string>>();
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
-    const proj = resolveEffectiveProject(sp, gi, groupingMode, settings);
+    const proj = resolveEffectiveProject(sp, gi, groupingMode, resolveMsFor(sp.machine));
     if (gi?.canonicalCwd) {
       const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
       let aliases = workspaceAliases.get(proj.key);
@@ -9129,8 +9180,8 @@ export function getAllProjects(
     const pm: string | null = p.machine ?? null;
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
-    if (isScratchFolder(pf, settings, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
-    if (isManagedWorktreePath(pf, settings, pm) && !p.customName && !p.customColor) continue;
+    if (isScratchFolder(pf, resolveMsFor(pm), pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
+    if (isManagedWorktreePath(pf, resolveMsFor(pm), pm) && !p.customName && !p.customColor) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
     const matches: ProjectMeta[] = [];

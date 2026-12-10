@@ -2637,6 +2637,28 @@ try {
       );
       assert.equal(aFromB?.settings?.unloadGraceSeconds, 77, "E2E-23 (R1-2): Hub A effective grace=77");
 
+      // Quick-add snooze preset with id succeeds daemon validation and replicates via uhlc fleet sync
+      const snzUp = await clientA.updateFleetSettings({
+        snoozePresets: [
+          { id: "p-1h", kind: "after", minutes: 60 },
+          { id: "q-15m", kind: "after", minutes: 15 },
+        ],
+      });
+      assert.equal(
+        snzUp.fleet_settings?.snoozePresets?.length,
+        2,
+        "E2E-23 (B1): snooze preset with id passes validation"
+      );
+      const snzDl = Date.now() + 5000;
+      let bSnz = [];
+      while (Date.now() < snzDl) {
+        const s = await clientB.getSnapshot(null);
+        bSnz = s.machines?.["core-fleet-b"]?.settings?.snoozePresets || [];
+        if (bSnz.length === 2) break;
+        await sleep(60);
+      }
+      assert.equal(bSnz[1]?.id, "q-15m", "E2E-23 (B1): Peer B receives quick-add snooze preset q-15m");
+
       console.log(
         "PASS E2E-23: real 2-daemon uhlc Fleet Sync, inbound peer sync (R1-2), path inheritance (1A), machine layering (3A) & tombstones"
       );
