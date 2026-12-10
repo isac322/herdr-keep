@@ -507,6 +507,9 @@ export default class KeepSettings extends View {
       return;
     }
     this.projectsDirInput = next;
+    if (this.browsingLoc?.key === "projectsBaseDir") {
+      this.browsingLoc.inputRef = next;
+    }
     this._locLocale = loc;
     if (wasFocused) next.focus();
     old?.release();
@@ -869,13 +872,12 @@ export default class KeepSettings extends View {
       warn?: boolean;
     } = {}
   ): Element {
-    const machines = this.getMachinesForScopeUi();
-    const multiHost = machines.length > 1;
+    const showScopeUi = this.hasScopeSwitchUi();
     const inMachineScope = Boolean(this._targetScope);
     const scopeHasOv = Boolean(
-      scopeKey && multiHost && inMachineScope && hasScopeOverride(this._targetScope, scopeKey)
+      scopeKey && showScopeUi && inMachineScope && hasScopeOverride(this._targetScope, scopeKey)
     );
-    const keyOverrides = scopeKey && multiHost && !inMachineScope ? getKeyScopeOverrides(scopeKey) : [];
+    const keyOverrides = scopeKey && showScopeUi && !inMachineScope ? getKeyScopeOverrides(scopeKey) : [];
 
     const showReset = Boolean(resetAction);
     const railColor: Color = warn ? c.blocked : scopeHasOv ? c.accent : modified || showReset ? c.selRail : "#00000000";
@@ -883,12 +885,12 @@ export default class KeepSettings extends View {
     const rowBg: Color = warn ? c.blockedSurface : scopeHasOv ? c.accentSurface : bg || c.popover;
 
     const effectiveOpacity =
-      inMachineScope && scopeKey && !scopeHasOv && multiHost ? 0.8 : highlightNeeds && dimOff ? 0.68 : 1;
+      inMachineScope && scopeKey && !scopeHasOv && showScopeUi ? 0.8 : highlightNeeds && dimOff ? 0.68 : 1;
 
     const badgeItems: Element[] = [];
     if (scopeHasOv) {
       badgeItems.push(zedPill(c, { label: t("settings.scopeBadgeOverride"), size: "xs", tone: "accent" }));
-    } else if (scopeKey && multiHost && !inMachineScope && keyOverrides.length > 0) {
+    } else if (scopeKey && showScopeUi && !inMachineScope && keyOverrides.length > 0) {
       const first = keyOverrides[0];
       const lbl = keyOverrides.length === 1 ? first.label : `${first.label} +${keyOverrides.length - 1}`;
       badgeItems.push(
@@ -991,9 +993,13 @@ export default class KeepSettings extends View {
       .child(innerBody);
   }
 
+  hasScopeSwitchUi(): boolean {
+    return this.getMachinesForScopeUi().length > 1 || countScopeOverrides(LOCAL_SCOPE_ID) > 0;
+  }
+
   renderScopeSwitcher(c: ThemePalette): Element | null {
     const machines = this.getMachinesForScopeUi();
-    if (machines.length <= 1) return null;
+    if (!this.hasScopeSwitchUi()) return null;
     const isAll = !this._targetScope;
 
     if (machines.length <= 3) {
@@ -3644,7 +3650,7 @@ export default class KeepSettings extends View {
             : t("settings.machineStateOffline");
     const peerByName = new Map(dPeers.filter((p) => p?.name).map((p) => [p.name, p]));
     const machinesUi = this.getMachinesForScopeUi();
-    const multiHost = machinesUi.length > 1;
+    const multiHost = this.hasScopeSwitchUi();
     const localOvCount = countScopeOverrides(LOCAL_SCOPE_ID);
 
     const stateLabel = (st: string): string => {
@@ -4355,6 +4361,10 @@ export default class KeepSettings extends View {
       });
     }
     const s = getSettings();
+    if (this._targetScope === LOCAL_SCOPE_ID && !this.hasScopeSwitchUi()) {
+      this._targetScope = null;
+      this.scopeOnlyOverrides = false;
+    }
     const shortcut = buildShortcutMap();
     const activeLocale = getActiveLocale();
     if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {

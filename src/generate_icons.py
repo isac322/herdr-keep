@@ -82,6 +82,7 @@ ICONS = {
     "server-dns": "<path fill=\"currentColor\" d=\"M16 2a8 8 0 1 0 8 8a8.01 8.01 0 0 0-8-8m5.91 7h-2.438a15.3 15.3 0 0 0-.791-4.36A6.01 6.01 0 0 1 21.91 9m-5.888 6.999h-.008c-.38-.12-1.309-1.821-1.479-4.999h2.93c-.17 3.176-1.094 4.877-1.443 4.999M14.535 9c.17-3.176 1.094-4.877 1.443-4.999h.008c.38.12 1.309 1.821 1.479 4.999ZM13.32 4.64A15.3 15.3 0 0 0 12.528 9H10.09a6.01 6.01 0 0 1 3.23-4.36M10.09 11h2.437a15.3 15.3 0 0 0 .792 4.36A6.01 6.01 0 0 1 10.09 11m8.59 4.36a15.3 15.3 0 0 0 .792-4.36h2.438a6.01 6.01 0 0 1-3.23 4.36M28 30H4a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2h24a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2M4 22v6h24v-6Z\"/><circle cx=\"7\" cy=\"25\" r=\"1\" fill=\"currentColor\"/>",
     "bot": "<path fill=\"currentColor\" d=\"M18 10h2v2h-2zm-6 0h2v2h-2z\"/><path fill=\"currentColor\" d=\"M26 20h-5v-2h1a2 2 0 0 0 2-2v-4h2v-2h-2V8a2 2 0 0 0-2-2h-2V2h-2v4h-4V2h-2v4h-2a2 2 0 0 0-2 2v2H6v2h2v4a2 2 0 0 0 2 2h1v2H6a2 2 0 0 0-2 2v8h2v-8h20v8h2v-8a2 2 0 0 0-2-2M10 8h12v8H10Zm3 10h6v2h-6Z\"/>",
     "application": "<path fill=\"currentColor\" d=\"M16 18H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2M6 6v10h10V6Zm20 6v4h-4v-4zm0-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2m0 12v4h-4v-4zm0-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2m-10 2v4h-4v-4zm0-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2\"/>",
+    "plug-zap": "<path fill=\"currentColor\" d=\"M22 8h-1V2h-2v6h-6V2h-2v6h-1a2 2 0 0 0-2 2v6a8.01 8.01 0 0 0 7 7.93V30h2v-6.07A8.01 8.01 0 0 0 24 16v-6a2 2 0 0 0-2-2m0 8a6 6 0 0 1-12 0v-6h12Z\"/>",
 }
 
 SIGIL_ICONS = {
@@ -112,7 +113,7 @@ def main():
     for name, body in SIGIL_ICONS.items():
         with open(os.path.join(OUT_DIR, f"{name}.svg"), "w") as f:
             f.write(WRAP_SIGIL.format(body=body))
-    print(f"Wrote {len(ICONS)} stroke SVG icons and {len(SIGIL_ICONS)} sigil SVG icons to {OUT_DIR}")
+    print(f"Wrote {len(ICONS)} Carbon SVG icons and {len(SIGIL_ICONS)} sigil SVG icons to {OUT_DIR}")
 
 
 if __name__ == "__main__":

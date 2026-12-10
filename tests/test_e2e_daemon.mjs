@@ -2619,8 +2619,26 @@ try {
         await sleep(60);
       }
       assert.equal(bTomb?.settings?.unloadGraceSeconds, 10, "E2E-23: Fleet tombstone reverts Peer B to default 10s");
+
+      // 5. Bidirectional replication (R1-2): fleet write made directly on inbound-only Peer B propagates live to Hub A
+      await clientB.updateFleetSettings({ unloadGraceSeconds: 77 });
+      const bToADl = Date.now() + 6000;
+      let aFromB = null;
+      while (Date.now() < bToADl) {
+        const s = await clientA.getSnapshot(null);
+        aFromB = s.machines?.["core-fleet-a"];
+        if (aFromB?.fleet_settings?.unloadGraceSeconds === 77 && aFromB?.settings?.unloadGraceSeconds === 77) break;
+        await sleep(60);
+      }
+      assert.equal(
+        aFromB?.fleet_settings?.unloadGraceSeconds,
+        77,
+        "E2E-23 (R1-2): Hub A converges on Peer B fleet write"
+      );
+      assert.equal(aFromB?.settings?.unloadGraceSeconds, 77, "E2E-23 (R1-2): Hub A effective grace=77");
+
       console.log(
-        "PASS E2E-23: real 2-daemon uhlc Fleet Sync, path inheritance (1A), machine layering (3A) & tombstones"
+        "PASS E2E-23: real 2-daemon uhlc Fleet Sync, inbound peer sync (R1-2), path inheritance (1A), machine layering (3A) & tombstones"
       );
     } finally {
       try {

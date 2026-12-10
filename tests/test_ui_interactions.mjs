@@ -12736,6 +12736,34 @@ assert.equal(
     );
     b1View.close?.();
 
+    // 1b. 1-host upgrade with pre-existing local machine override exposes scope switcher & Clear all, then hides once cleared
+    host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+    const { view: b1OvView, cx: b1OvCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    const t1Ov = b1OvView.render(b1OvCx);
+    assert.ok(
+      collectIds(t1Ov).includes("set-scope-bar"),
+      "24 (R1-1): 1-host with local override exposes scope switcher"
+    );
+    assert.ok(
+      collectIds(t1Ov).includes("set-jump-ov-unloadGraceSeconds"),
+      "24 (R1-1): 1-host with local override shows Custom · This computer jump pill"
+    );
+    clickElement(t1Ov, "set-jump-ov-unloadGraceSeconds");
+    assert.equal(b1OvView._targetScope, core.LOCAL_SCOPE_ID, "24 (R1-1): jump pill selects This computer");
+    const t1Local = b1OvView.render(b1OvCx);
+    assert.ok(collectIds(t1Local).includes("set-scope-reset"), "24 (R1-1): This computer banner offers Clear all");
+    clickElement(t1Local, "set-scope-reset");
+    const t1Cleared = b1OvView.render(b1OvCx);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 0, "24 (R1-1): Clear all removes local overrides");
+    assert.equal(b1OvView._targetScope, null, "24 (R1-1): clearing last 1-host override returns to unified scope");
+    assert.equal(
+      collectIds(t1Cleared).includes("set-scope-bar"),
+      false,
+      "24 (R1-1): scope switcher hides once overrides cleared"
+    );
+    b1OvView.close?.();
+
     // 2. 2-3 hosts show inline chips + Fleet edit + Machine override + All jump badge + Overrides only + Clear all
     host.machines = [
       { name: null, status: "connected" },

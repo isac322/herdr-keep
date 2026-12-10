@@ -84,7 +84,6 @@ struct LocalSnapshotBorrowed<'a> {
     threads: &'a BTreeMap<String, ThreadRecord>,
     settings: &'a Value,
     settings_overrides: &'a Map<String, Value>,
-    #[serde(skip_serializing_if = "Map::is_empty")]
     fleet_settings: &'a Map<String, Value>,
     git_cache: &'a BTreeMap<String, GitInfoRecord>,
     pr_cache: &'a BTreeMap<String, PrInfoRecord>,
@@ -753,51 +752,67 @@ impl Hub {
             let conns = self.peer_conns.lock().await;
             conns
                 .values()
-                .filter(|c| skip_core_id.is_none_or(|skip| c.core_id != skip))
                 .map(|c| (c.core_id.clone(), c.req_tx.clone()))
                 .collect()
         };
         if targets.is_empty() {
             return;
         }
-        let Ok(entries) = self.store.list_fleet_setting_entries() else {
-            return;
-        };
-        let mut merged_from_peers = false;
         let local_cid = self.local_core_id().await;
-        for (peer_cid, req_tx) in targets {
-            let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
-            let req_id = format!("fleet-bcast-{}", id_seq);
-            let req = DomainRequest::SettingsSyncFleet {
-                target: TargetSpec::default(),
-                entries: entries.clone(),
+        let mut any_merged = false;
+        let mut round_skip: Option<String> = skip_core_id.map(str::to_owned);
+        // Up to 3 passes so entries learned from one peer propagate transitively to earlier peers.
+        for _pass in 0..3 {
+            let Ok(entries) = self.store.list_fleet_setting_entries() else {
+                break;
             };
-            match exchange_peer_request(&req_tx, req_id, req, Duration::from_secs(15)).await {
-                Ok(val) => {
-                    if let Some(entries_val) = val.get("entries") {
-                        if let Ok(remote_entries) = serde_json::from_value::<
-                            BTreeMap<String, FleetSettingEntry>,
-                        >(entries_val.clone())
-                        {
-                            if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
-                                &local_cid,
-                                &remote_entries,
-                                Some(&self.events),
-                            ) {
-                                merged_from_peers = true;
+            let mut dirty_source: Option<String> = None;
+            let mut dirty_count = 0usize;
+            for (peer_cid, req_tx) in &targets {
+                if round_skip.as_deref().is_some_and(|s| s == peer_cid) {
+                    continue;
+                }
+                let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
+                let req_id = format!("fleet-bcast-{}", id_seq);
+                let req = DomainRequest::SettingsSyncFleet {
+                    target: TargetSpec::default(),
+                    entries: entries.clone(),
+                };
+                match exchange_peer_request(req_tx, req_id, req, Duration::from_secs(15)).await {
+                    Ok(val) => {
+                        if let Some(entries_val) = val.get("entries") {
+                            if let Ok(remote_entries) =
+                                serde_json::from_value::<BTreeMap<String, FleetSettingEntry>>(
+                                    entries_val.clone(),
+                                )
+                            {
+                                if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
+                                    &local_cid,
+                                    &remote_entries,
+                                    Some(&self.events),
+                                ) {
+                                    any_merged = true;
+                                    dirty_source = Some(peer_cid.clone());
+                                    dirty_count += 1;
+                                }
                             }
                         }
                     }
-                }
-                Err(err) if err.code == "unknown_method" => {
-                    tracing::debug!(peer = %peer_cid, "legacy peer ignores settings.sync_fleet");
-                }
-                Err(err) => {
-                    tracing::debug!(peer = %peer_cid, code = %err.code, "fleet broadcast to peer failed");
+                    Err(err) if err.code == "unknown_method" => {
+                        tracing::debug!(peer = %peer_cid, "legacy peer ignores settings.sync_fleet");
+                    }
+                    Err(err) => {
+                        tracing::debug!(peer = %peer_cid, code = %err.code, "fleet broadcast to peer failed");
+                    }
                 }
             }
+            if dirty_count == 0 {
+                break;
+            }
+            // If only a single peer supplied new entries, skip sending straight back to it next pass.
+            round_skip = if dirty_count == 1 { dirty_source } else { None };
         }
-        if merged_from_peers {
+        if any_merged {
             self.scheduler_notify.notify_one();
         }
     }
@@ -2798,6 +2813,7 @@ impl Hub {
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 if changed {
                     self.scheduler_notify.notify_one();
+                    self.spawn_fleet_sync_broadcast(None);
                 }
                 let current_entries = self
                     .store
@@ -4841,7 +4857,17 @@ async fn run_ssh_peer_loop(
                                     }
                                 } else {
                                     last_seq = seq;
+                                    let trigger_fleet_sync = negotiated >= 2
+                                        && kind == "update_settings"
+                                        && payload.get("__fleetSettings").is_some();
                                     emit_remote_patch(&hub, generation, &core_id, &local_alias, seq, kind, entity_id, payload).await;
+                                    if trigger_fleet_sync {
+                                        let h = Arc::clone(&hub);
+                                        let cid = core_id.clone();
+                                        tokio::spawn(async move {
+                                            h.sync_fleet_with_peer(&cid).await;
+                                        });
+                                    }
                                 }
                             }
                         } else if ev_name == "live.updated" {
@@ -6924,6 +6950,105 @@ mod tests {
         assert!(reset_res["fleet_settings"]
             .get("unloadGraceSeconds")
             .is_none());
+
+        // Empty fleet_settings must serialize as "{}" rather than being omitted
+        let empty_snap = store_a.snapshot("core-a", vec![], json!({})).unwrap();
+        let snap_val = serde_json::to_value(&empty_snap).unwrap();
+        assert_eq!(snap_val.get("fleet_settings"), Some(&json!({})));
+    }
+
+    #[tokio::test]
+    async fn test_hub_fleet_broadcast_transitive_three_daemons() {
+        let store_a = Arc::new(Store::open_in_memory().expect("store a"));
+        let store_b = Arc::new(Store::open_in_memory().expect("store b"));
+        let store_c = Arc::new(Store::open_in_memory().expect("store c"));
+        let tmp_a = tempfile::tempdir().expect("tmp a");
+        let tmp_b = tempfile::tempdir().expect("tmp b");
+        let tmp_c = tempfile::tempdir().expect("tmp c");
+        let hub_a = make_test_hub(
+            Arc::clone(&store_a),
+            CoreClient::new(tmp_a.path().join("no.sock")),
+            EventBus::new(32),
+            tmp_a.path(),
+        );
+        let hub_b = make_test_hub(
+            Arc::clone(&store_b),
+            CoreClient::new(tmp_b.path().join("no.sock")),
+            EventBus::new(32),
+            tmp_b.path(),
+        );
+        let hub_c = make_test_hub(
+            Arc::clone(&store_c),
+            CoreClient::new(tmp_c.path().join("no.sock")),
+            EventBus::new(32),
+            tmp_c.path(),
+        );
+
+        let spawn_mock_peer = |peer_hub: Arc<Hub>, cid: &'static str, alias: &'static str| {
+            let (tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let codec = codec_for(2).expect("codec v2");
+                while let Some(req) = rx.recv().await {
+                    let out = peer_hub
+                        .execute_local_json(codec.as_ref(), cid.into(), req.req)
+                        .await;
+                    let _ = req.reply.send(out);
+                }
+            });
+            PeerConnection {
+                core_id: cid.into(),
+                local_alias: alias.into(),
+                target: format!("qa@{alias}"),
+                via: false,
+                session: None,
+                generation: 1,
+                req_tx: tx,
+                stop_tx,
+                retry_notify: Arc::new(Notify::new()),
+            }
+        };
+
+        {
+            let mut conns = hub_a.peer_conns.lock().await;
+            conns.insert(
+                "core-b".into(),
+                spawn_mock_peer(Arc::clone(&hub_b), "core-b", "peer-b"),
+            );
+            conns.insert(
+                "core-c".into(),
+                spawn_mock_peer(Arc::clone(&hub_c), "core-c", "peer-c"),
+            );
+        }
+
+        // Hub A gets an older fleet value (33s); Peer C gets a newer fleet value (88s).
+        let mut old_patch = Map::new();
+        old_patch.insert("unloadGraceSeconds".into(), json!(33));
+        store_a
+            .update_fleet_settings_patch_with_bus("core-a", &old_patch, None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut new_patch = Map::new();
+        new_patch.insert("unloadGraceSeconds".into(), json!(88));
+        store_c
+            .update_fleet_settings_patch_with_bus("core-c", &new_patch, None)
+            .unwrap();
+
+        // Single broadcast call must converge Hub A, Peer B, AND Peer C transitively to 88s.
+        hub_a.broadcast_fleet_settings_to_peers(None).await;
+
+        assert_eq!(
+            store_a.get_fleet_settings_map().unwrap()["unloadGraceSeconds"],
+            json!(88)
+        );
+        assert_eq!(
+            store_b.get_fleet_settings_map().unwrap()["unloadGraceSeconds"],
+            json!(88)
+        );
+        assert_eq!(
+            store_c.get_fleet_settings_map().unwrap()["unloadGraceSeconds"],
+            json!(88)
+        );
     }
 
     #[tokio::test]

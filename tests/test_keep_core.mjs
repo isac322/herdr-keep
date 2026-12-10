@@ -9873,9 +9873,88 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.resetFleetSettingKey("unloadGraceSeconds");
     assert.equal(core.getFleetSettings().unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds);
 
+    // 10. Review regressions: remote fleet isolation, empty snapshot reset, v2 peerEff clearing & full optimistic fleet reset
+    core.updateFleetSettings({
+      unloadGraceSeconds: 42,
+      prPollSeconds: 180,
+      workingHysteresisMs: 2500,
+      snoozePresets: [10],
+    });
+    assert.equal(core.getSettings().prPollSeconds, 180);
+    core.resetFleetSettingKey(null);
+    const optAfterAllReset = core.getSettings();
+    assert.equal(optAfterAllReset.prPollSeconds, core.DEFAULT_SETTINGS.prPollSeconds);
+    assert.equal(optAfterAllReset.workingHysteresisMs, core.DEFAULT_SETTINGS.workingHysteresisMs);
+    assert.deepEqual(optAfterAllReset.snoozePresets, core.DEFAULT_SETTINGS.snoozePresets);
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { unloadGraceSeconds: 55 });
+    host.shared.set("keep.remoteMachineEffective", {
+      "gpu-box": { unloadGraceSeconds: 55 },
+      "legacy-v1": { unloadGraceSeconds: 88 },
+    });
+    host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+    // Remote peer snapshot/event must never overwrite local hub keep.fleetSettings
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "core-local",
+          machines: {
+            "core-local": {
+              core_id: "core-local",
+              machine: null,
+              head_seq: 10,
+              settings: { unloadGraceSeconds: 10 },
+              settings_overrides: {},
+              fleet_settings: {},
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
+            "core-gpu": {
+              core_id: "core-gpu",
+              machine: "gpu-box",
+              head_seq: 9,
+              settings: { unloadGraceSeconds: 99 },
+              settings_overrides: {},
+              fleet_settings: { unloadGraceSeconds: 99 },
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
+          },
+          peers: [],
+        };
+      }
+      return { ok: true };
+    };
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(
+      Object.keys(host.shared.get("keep.fleetSettings") || {}).length,
+      0,
+      "empty local fleet_settings clears stale cache and ignores lagging remote fleet_settings"
+    );
+    assert.equal(
+      core.getMachineSettings("gpu-box").unloadGraceSeconds,
+      core.DEFAULT_SETTINGS.unloadGraceSeconds,
+      "v2 peer clears stale peerEff when Fleet Common resets"
+    );
+    core.stopDaemonSync({ disconnect: true });
+
     host.shared.set("keep.rpcOutbox", []);
     host.shared.delete("keep.fleetSettings");
     host.shared.delete("keep.localSettingsOverrides");
+    host.shared.delete("keep.remoteV2Peers");
+    host.shared.delete("keep.remoteMachineEffective");
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });
