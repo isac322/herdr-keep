@@ -1,4 +1,4 @@
-use crate::domain::settings::PROJECT_OVERRIDE_MAP_KEYS;
+use crate::domain::settings::{FleetSettingEntry, PROJECT_OVERRIDE_MAP_KEYS};
 use crate::domain::terminal_tree::EffectiveThreadView;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -499,6 +499,8 @@ pub struct MachineStateSnapshot {
     pub settings: Value,
     #[serde(default)]
     pub settings_overrides: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fleet_settings: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
     pub machines: Vec<Value>,
@@ -692,10 +694,16 @@ pub enum DomainRequest {
     SettingsUpdate {
         target: TargetSpec,
         patch: Map<String, Value>,
+        scope: Option<String>,
     },
     SettingsResetMachine {
         target: TargetSpec,
         key: Option<String>,
+        scope: Option<String>,
+    },
+    SettingsSyncFleet {
+        target: TargetSpec,
+        entries: BTreeMap<String, FleetSettingEntry>,
     },
     FsDirs {
         target: TargetSpec,
@@ -804,6 +812,7 @@ impl DomainRequest {
             | Self::ProjectRemove { target, .. }
             | Self::SettingsUpdate { target, .. }
             | Self::SettingsResetMachine { target, .. }
+            | Self::SettingsSyncFleet { target, .. }
             | Self::FsDirs { target, .. }
             | Self::FsFiles { target, .. }
             | Self::FsRepos { target, .. }
@@ -852,6 +861,7 @@ impl DomainRequest {
             Self::ProjectRemove { .. } => "project.remove",
             Self::SettingsUpdate { .. } => "settings.update",
             Self::SettingsResetMachine { .. } => "settings.reset_machine",
+            Self::SettingsSyncFleet { .. } => "settings.sync_fleet",
             Self::FsDirs { .. } => "fs.dirs",
             Self::FsFiles { .. } => "fs.files",
             Self::FsRepos { .. } => "fs.repos",
@@ -933,6 +943,7 @@ impl DomainRequest {
             | Self::ProjectReorder { .. }
             | Self::SettingsUpdate { .. }
             | Self::SettingsResetMachine { key: None, .. }
+            | Self::SettingsSyncFleet { .. }
             | Self::CleanupRun { .. } => {
                 Some(format!("{}::machine_meta", target_scope.unwrap_or("local")))
             }
@@ -977,6 +988,7 @@ impl DomainRequest {
             Self::StateSnapshot { target }
             | Self::SyncSince { target, .. }
             | Self::SettingsResetMachine { target, .. }
+            | Self::SettingsSyncFleet { target, .. }
             | Self::FsDirs { target, .. }
             | Self::FsFiles { target, .. }
             | Self::FsRepos { target, .. }
@@ -1048,7 +1060,7 @@ impl DomainRequest {
                     rewrite_proj(entry);
                 }
             }
-            Self::SettingsUpdate { target, patch } => {
+            Self::SettingsUpdate { target, patch, .. } => {
                 *target = TargetSpec::default();
                 if let Some(Value::Array(ref mut arr)) = patch.get_mut("projectOrder") {
                     for item in arr.iter_mut() {
@@ -1090,7 +1102,7 @@ pub enum DomainEvent {
     #[serde(rename = "state.snapshot")]
     StateSnapshot {
         core_id: String,
-        snapshot: MachineStateSnapshot,
+        snapshot: Box<MachineStateSnapshot>,
     },
     #[serde(rename = "peer.status")]
     PeerStatusChanged(PeerStatusInfo),

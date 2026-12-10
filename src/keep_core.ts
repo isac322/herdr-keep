@@ -1740,6 +1740,54 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "scratchBaseDir",
 ]);
 
+export const LOCAL_SCOPE_ID = "__local__";
+
+export const FLEET_SYNCED_KEYS = [
+  "sidebarAutoSettleOnMerge",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleKeepPullRequests",
+  "snoozePresets",
+  "worktreeCleanup",
+  "gitAutoFetchMinutes",
+  "settledThreadCleanupAction",
+  "unloadSettledWhenIdle",
+  "unloadGraceSeconds",
+  "unloadSnoozedWhenIdle",
+  "autoResumeOnUnsettle",
+  "prPollSeconds",
+  "workingHysteresisMs",
+  "projectsBaseDir",
+  "worktreeBaseDir",
+  "scratchBaseDir",
+] as const;
+
+const FLEET_SYNCED_KEY_SET = new Set<string>(FLEET_SYNCED_KEYS);
+
+const SCOPE_OVERRIDE_COUNT_KEYS = [
+  "sidebarAutoSettleOnMerge",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleKeepPullRequests",
+  "snoozePresets",
+  "unloadSettledWhenIdle",
+  "unloadGraceSeconds",
+  "unloadSnoozedWhenIdle",
+  "autoResumeOnUnsettle",
+  "worktreeCleanup.mode",
+  "worktreeCleanup.worktreeOnDelete",
+  "worktreeCleanup.worktreeOnMerge",
+  "worktreeCleanup.worktreeSettledAfterDays",
+  "worktreeCleanup.worktreeAfterDays",
+  "worktreeCleanup.worktreeUnchanged",
+  "worktreeCleanup.worktreeKeepWhen",
+  "settledThreadCleanupAction",
+  "gitAutoFetchMinutes",
+  "prPollSeconds",
+  "workingHysteresisMs",
+  "projectsBaseDir",
+  "worktreeBaseDir",
+  "scratchBaseDir",
+];
+
 function pickKeys(src: Record<string, any> | null | undefined, keys: Iterable<string>): Record<string, any> {
   const out: Record<string, any> = {};
   if (!src || typeof src !== "object" || !keys) return out;
@@ -1768,6 +1816,10 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
 ];
+
+export const MACHINE_OVERRIDE_KEYS = [...MACHINE_SCOPED_KEYS, "snoozePresets", "prPollSeconds", "workingHysteresisMs"];
+
+const MACHINE_OVERRIDE_KEY_SET = new Set<string>(MACHINE_OVERRIDE_KEYS);
 
 type ResolvedKeepSettings = KeepSettings &
   Required<Pick<KeepSettings, "gitAutoFetchMinutes" | "projectGitAutoFetchOverrides">>;
@@ -1990,6 +2042,8 @@ function wireProjectOverrideMap(
 function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
   const defaults: Partial<KeepSettings> = {
     ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
+    prPollSeconds: DEFAULT_SETTINGS.prPollSeconds,
+    workingHysteresisMs: DEFAULT_SETTINGS.workingHysteresisMs,
     worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
     projectsBaseDir: "",
     worktreeBaseDir: "",
@@ -1997,6 +2051,59 @@ function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
   };
   for (const key of PROJECT_OVERRIDE_MAP_KEYS) defaults[key] = {};
   return defaults;
+}
+
+function getConfirmedFleetValues(): Record<string, any> {
+  return pickKeys(shared("keep.fleetSettings") as Record<string, any> | null, FLEET_SYNCED_KEY_SET);
+}
+
+function getExplicitFleetValues(): Record<string, any> {
+  const fleet = getConfirmedFleetValues();
+  for (const entry of readRpcOutbox()) {
+    if (outboxMachine(entry) !== null || entry.params?.scope !== "fleet") continue;
+    if (entry.method === "settings.update") {
+      for (const [key, value] of Object.entries(entry.params.patch || {})) {
+        if (value !== undefined && FLEET_SYNCED_KEY_SET.has(key)) fleet[key] = value;
+      }
+    } else if (entry.method === "settings.reset_machine") {
+      const keys: string[] = entry.params.key ? [entry.params.key] : [...FLEET_SYNCED_KEYS];
+      for (const key of keys) delete fleet[key];
+    }
+  }
+  return fleet;
+}
+
+function getLocalMachineOverrides(): Record<string, any> {
+  const ov = pickKeys(shared("keep.localSettingsOverrides") as Record<string, any> | null, SYNCED_SETTINGS_KEYS);
+  for (const entry of readRpcOutbox()) {
+    if (outboxMachine(entry) !== null || entry.params?.scope === "fleet") continue;
+    if (entry.method === "settings.update") {
+      for (const [key, value] of Object.entries(entry.params.patch || {})) {
+        if (value !== undefined && SYNCED_SETTINGS_KEYS.has(key)) ov[key] = value;
+      }
+    } else if (entry.method === "settings.reset_machine") {
+      const keys: string[] = entry.params.key
+        ? [entry.params.key]
+        : entry.params?.scope === "machine"
+          ? MACHINE_OVERRIDE_KEYS
+          : MACHINE_SCOPED_KEYS;
+      for (const key of keys) delete ov[key];
+    }
+  }
+  return ov;
+}
+
+export function getFleetSettings(): ResolvedKeepSettings {
+  const s = mergeSettings(shared("keep.settings"));
+  const fleet = getExplicitFleetValues();
+  const base: ResolvedKeepSettings = mergeSettings(null);
+  for (const key of LOCAL_ONLY_PREF_KEYS) base[key] = s[key];
+  for (const key of FLEET_SYNCED_KEYS) {
+    if (fleet[key] !== undefined) {
+      base[key] = key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...fleet[key] } : fleet[key];
+    }
+  }
+  return mergeSettings(base);
 }
 
 export function getMachineSettings(
@@ -2007,12 +2114,14 @@ export function getMachineSettings(
   const mk = normalizeMachineKey(machine);
   if (mk === "local") return s;
   const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
+  const peerIsV2 = !rawSettings && Boolean((shared("keep.remoteV2Peers") as Record<string, boolean> | null)?.[mk]);
   const ov = s.machineSettings?.[mk];
+  const explicitFleet = !rawSettings ? getExplicitFleetValues() : {};
   const defaults = remoteMachineIsolatedDefaults();
   const baseRemote: ResolvedKeepSettings = {
     ...s,
     ...defaults,
-    ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_SCOPED_KEYS) : {}),
+    ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_OVERRIDE_KEYS) : {}),
   };
   if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
     baseRemote.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...peerEff.worktreeCleanup };
@@ -2023,12 +2132,38 @@ export function getMachineSettings(
   }
   if (peerEff) {
     const confirmed = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[mk];
-    for (const key of MACHINE_SCOPED_KEYS) {
+    for (const key of MACHINE_OVERRIDE_KEYS) {
       if (confirmed?.[key] !== undefined && ov?.[key] === undefined) baseRemote[key] = defaults[key];
     }
   }
+  const optimisticFleetResetKeys = new Set<string>();
+  if (!rawSettings) {
+    for (const entry of readRpcOutbox()) {
+      if (
+        outboxMachine(entry) !== null ||
+        entry.params?.scope !== "fleet" ||
+        entry.method !== "settings.reset_machine"
+      ) {
+        continue;
+      }
+      const keys: string[] = entry.params.key ? [entry.params.key] : [...FLEET_SYNCED_KEYS];
+      for (const k of keys) optimisticFleetResetKeys.add(k);
+    }
+  }
+  // Apply Fleet Common values for keys not overridden by this peer machine.
+  for (const key of FLEET_SYNCED_KEYS) {
+    if (!MACHINE_OVERRIDE_KEY_SET.has(key)) continue;
+    if (ov?.[key] === undefined) {
+      if (explicitFleet[key] !== undefined) {
+        baseRemote[key] =
+          key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...explicitFleet[key] } : explicitFleet[key];
+      } else if (peerIsV2 || optimisticFleetResetKeys.has(key)) {
+        baseRemote[key] = defaults[key];
+      }
+    }
+  }
   if (!ov || typeof ov !== "object") return baseRemote;
-  const merged: ResolvedKeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
+  const merged: ResolvedKeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_OVERRIDE_KEYS) };
   if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
     merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
   }
@@ -2057,11 +2192,20 @@ export function hasMachineOverride(
 
 export function getSettings(): ResolvedKeepSettings {
   const settings = mergeSettings(shared("keep.settings"));
+  const fleet = getExplicitFleetValues();
+  const localOv = getLocalMachineOverrides();
+  // Confirmed local daemon fleet values only update un-overridden local keys when no local override exists.
+  for (const key of FLEET_SYNCED_KEYS) {
+    if (fleet[key] !== undefined && localOv[key] === undefined) {
+      settings[key] = key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...fleet[key] } : fleet[key];
+    }
+  }
   // The outbox is the optimistic layer; removing an intent reveals the confirmed settings below it.
   for (const entry of readRpcOutbox()) {
     if (entry.method !== "settings.update" && entry.method !== "settings.reset_machine") continue;
     const machine = outboxMachine(entry);
     if (machine === undefined) continue;
+    const isFleetScope = !machine && entry.params?.scope === "fleet";
     if (entry.method === "settings.update") {
       const mk = normalizeMachineKey(machine);
       const patch = entry.params.patch;
@@ -2083,22 +2227,37 @@ export function getSettings(): ResolvedKeepSettings {
         if (
           value !== undefined &&
           (!deltas || !Object.hasOwn(deltas, key)) &&
-          (machine ? MACHINE_SCOPED_KEYS.includes(key) : SYNCED_SETTINGS_KEYS.has(key))
+          (machine ? MACHINE_OVERRIDE_KEY_SET.has(key) : SYNCED_SETTINGS_KEYS.has(key))
         ) {
+          if (isFleetScope && localOv[key] !== undefined) continue;
           target[key] = value;
         }
       }
     } else {
-      const keys: string[] = entry.params.key ? [entry.params.key] : MACHINE_SCOPED_KEYS;
+      const keys: string[] = entry.params.key
+        ? [entry.params.key]
+        : !machine && isFleetScope
+          ? [...FLEET_SYNCED_KEYS]
+          : entry.params?.scope === "machine"
+            ? MACHINE_OVERRIDE_KEYS
+            : MACHINE_SCOPED_KEYS;
       if (machine) {
         const mk = normalizeMachineKey(machine);
         const overrides = settings.machineSettings[mk];
         if (!overrides) continue;
         for (const key of keys) delete overrides[key];
         if (!Object.keys(overrides).length) delete settings.machineSettings[mk];
+      } else if (isFleetScope) {
+        for (const key of keys) {
+          if (FLEET_SYNCED_KEY_SET.has(key) && localOv[key] === undefined) {
+            settings[key] = cloneMachineSettingDefault(key);
+          }
+        }
       } else {
         for (const key of keys) {
-          if (SYNCED_SETTINGS_KEYS.has(key)) settings[key] = cloneMachineSettingDefault(key);
+          if (SYNCED_SETTINGS_KEYS.has(key)) {
+            settings[key] = fleet[key] !== undefined ? fleet[key] : cloneMachineSettingDefault(key);
+          }
         }
       }
     }
@@ -2424,6 +2583,200 @@ export function resetMachineSettings(
     params: { ...toRpcTargetParams(mk), key },
   });
   return getSettings();
+}
+
+export function updateFleetSettings(patch: Partial<KeepSettings> = {}): KeepSettings {
+  const cur = getFleetSettings();
+  const fleetPatch: Record<string, any> = {};
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined || !FLEET_SYNCED_KEY_SET.has(k)) continue;
+    fleetPatch[k] = k === "worktreeCleanup" ? { ...cur.worktreeCleanup, ...(v as Record<string, any>) } : v;
+  }
+  if (Object.keys(fleetPatch).length > 0) {
+    enqueueDaemonMutation({
+      method: "settings.update",
+      params: { patch: fleetPatch, scope: "fleet" },
+    });
+  }
+  return getFleetSettings();
+}
+
+export function resetFleetSettingKey(key: string | null = null): KeepSettings {
+  if (key && key.startsWith("worktreeCleanup.")) {
+    const sub = key.slice("worktreeCleanup.".length);
+    return updateFleetSettings({
+      worktreeCleanup: {
+        ...getFleetSettings().worktreeCleanup,
+        [sub]: (DEFAULT_WORKTREE_CLEANUP as Record<string, any>)[sub],
+      },
+    });
+  }
+  enqueueDaemonMutation({
+    method: "settings.reset_machine",
+    params: { key, scope: "fleet" },
+  });
+  return getFleetSettings();
+}
+
+export function getScopeOverrides(scope: string | null | undefined = null): Record<string, any> {
+  if (!scope) return {};
+  if (scope === LOCAL_SCOPE_ID) return getLocalMachineOverrides();
+  const mk = normalizeMachineKey(scope);
+  return getSettings().machineSettings?.[mk] || {};
+}
+
+export function getScopeSettings(scope: string | null | undefined = null): ResolvedKeepSettings {
+  if (!scope) return getFleetSettings();
+  if (scope === LOCAL_SCOPE_ID) return getMachineSettings(null);
+  return getMachineSettings(scope);
+}
+
+export function hasScopeOverride(scope: string | null | undefined = null, key: string | null = null): boolean {
+  if (!scope) return false;
+  const ov = getScopeOverrides(scope);
+  if (!ov || typeof ov !== "object") return false;
+  if (!key) {
+    return (
+      SCOPE_OVERRIDE_COUNT_KEYS.some((k) => hasScopeOverride(scope, k)) ||
+      (ov.worktreeCleanup !== undefined && typeof ov.worktreeCleanup === "object") ||
+      PROJECT_OVERRIDE_MAP_KEYS.some((k) => ov[k] && typeof ov[k] === "object" && Object.keys(ov[k]).length > 0) ||
+      Object.keys(ov).some((k) => MACHINE_OVERRIDE_KEY_SET.has(k) && ov[k] !== undefined)
+    );
+  }
+  if (key.startsWith("worktreeCleanup.")) {
+    const sub = key.slice("worktreeCleanup.".length);
+    const wcOv = ov.worktreeCleanup;
+    if (!wcOv || typeof wcOv !== "object" || wcOv[sub] === undefined) return false;
+    const fleetWc = getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    return !sameSettingValue(wcOv[sub], fleetWc[sub]);
+  }
+  if (key === "worktreeCleanup") {
+    return Boolean(ov.worktreeCleanup && typeof ov.worktreeCleanup === "object");
+  }
+  return ov[key] !== undefined;
+}
+
+export function countScopeOverrides(
+  scope: string | null | undefined,
+  keys: readonly string[] = SCOPE_OVERRIDE_COUNT_KEYS
+): number {
+  if (!scope) return 0;
+  let count = 0;
+  let wcSubDiffs = 0;
+  let hasWcKeyInSet = false;
+  for (const key of keys) {
+    if (key.startsWith("worktreeCleanup.")) hasWcKeyInSet = true;
+    if (hasScopeOverride(scope, key)) {
+      count += 1;
+      if (key.startsWith("worktreeCleanup.")) wcSubDiffs += 1;
+    }
+  }
+  if (hasWcKeyInSet && wcSubDiffs === 0 && hasScopeOverride(scope, "worktreeCleanup")) {
+    // Count a persisted machine worktreeCleanup override even when all subfields match Fleet values.
+    count += 1;
+  }
+  if (keys === SCOPE_OVERRIDE_COUNT_KEYS) {
+    const ov = getScopeOverrides(scope);
+    for (const mapKey of PROJECT_OVERRIDE_MAP_KEYS) {
+      const mapVal = ov?.[mapKey];
+      if (mapVal && typeof mapVal === "object" && Object.keys(mapVal).length > 0) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+export function getKeyScopeOverrides(
+  key: string
+): Array<{ scope: string; machineName: string | null; label: string; value: any }> {
+  const out: Array<{ scope: string; machineName: string | null; label: string; value: any }> = [];
+  const readVal = (s: ResolvedKeepSettings): any => {
+    if (key.startsWith("worktreeCleanup.")) {
+      const sub = key.slice("worktreeCleanup.".length);
+      return (s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP)[sub];
+    }
+    return s[key];
+  };
+  if (hasScopeOverride(LOCAL_SCOPE_ID, key)) {
+    out.push({
+      scope: LOCAL_SCOPE_ID,
+      machineName: null,
+      label: formatLocalMachineScope(),
+      value: readVal(getScopeSettings(LOCAL_SCOPE_ID)),
+    });
+  }
+  const seen = new Set<string>([LOCAL_SCOPE_ID, "local"]);
+  for (const m of getMachineOptions()) {
+    const mName = String(m?.name || "").trim();
+    if (!mName || seen.has(mName)) continue;
+    seen.add(mName);
+    if (hasScopeOverride(mName, key)) {
+      out.push({
+        scope: mName,
+        machineName: mName,
+        label: `@${mName}`,
+        value: readVal(getScopeSettings(mName)),
+      });
+    }
+  }
+  for (const mName of Object.keys(getSettings().machineSettings || {})) {
+    if (!mName || seen.has(mName)) continue;
+    seen.add(mName);
+    if (hasScopeOverride(mName, key)) {
+      out.push({
+        scope: mName,
+        machineName: mName,
+        label: `@${mName}`,
+        value: readVal(getScopeSettings(mName)),
+      });
+    }
+  }
+  return out;
+}
+
+export function updateScopeSettings(scope: string | null | undefined, patch: Partial<KeepSettings> = {}): KeepSettings {
+  if (!scope) return updateFleetSettings(patch);
+  if (scope === LOCAL_SCOPE_ID) {
+    const cur = getMachineSettings(null);
+    const localPatch: Record<string, any> = { ...patch };
+    if (patch.worktreeCleanup) {
+      localPatch.worktreeCleanup = { ...cur.worktreeCleanup, ...patch.worktreeCleanup };
+    }
+    return updateSettings(localPatch);
+  }
+  return updateMachineSettings(scope, patch);
+}
+
+export function resetScopeSettings(scope: string | null | undefined, key: string | null = null): KeepSettings {
+  if (!scope) return resetFleetSettingKey(key);
+  if (key && key.startsWith("worktreeCleanup.")) {
+    const sub = key.slice("worktreeCleanup.".length);
+    const ov = getScopeOverrides(scope);
+    const curWc = ov.worktreeCleanup;
+    if (!curWc || typeof curWc !== "object") return getScopeSettings(scope);
+    const fleetWc = getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    const nextWc = { ...curWc, [sub]: fleetWc[sub] };
+    if (sameSettingValue(nextWc, fleetWc)) {
+      return resetScopeSettings(scope, "worktreeCleanup");
+    }
+    return updateScopeSettings(scope, { worktreeCleanup: nextWc });
+  }
+  if (scope === LOCAL_SCOPE_ID) {
+    enqueueDaemonMutation({
+      method: "settings.reset_machine",
+      params: { key, ...(key ? {} : { scope: "machine" }) },
+    });
+    return getSettings();
+  }
+  if (!key) {
+    enqueueDaemonMutation({
+      method: "settings.reset_machine",
+      params: { ...toRpcTargetParams(normalizeMachineKey(scope)), key: null, scope: "machine" },
+    });
+    return getSettings();
+  }
+  return resetMachineSettings(scope, key);
 }
 
 // =========================================================================
@@ -3283,7 +3636,7 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
           history: replyHistory ?? _settingsHistoryByMachine.get(machine) ?? null,
         });
       }
-      applySyncedMachineSettings(machine, rpcRes.settings, rpcRes.settings_overrides);
+      applySyncedMachineSettings(machine, rpcRes.settings, rpcRes.settings_overrides, rpcRes.fleet_settings);
     }
     return true;
   }
@@ -3333,6 +3686,13 @@ function outboxResultMatches(
   const project = entry.projectKey ? state.projects[entry.projectKey] : null;
   switch (entry.method) {
     case "settings.update": {
+      if (!machine && entry.params?.scope === "fleet") {
+        const fleet = shared("keep.fleetSettings") as KeepSettings | null;
+        const patch = entry.params.patch;
+        return Boolean(
+          fleet && patch && Object.entries(patch).every(([key, value]) => sameSettingValue(value, fleet[key]))
+        );
+      }
       const overrides = shared("keep.remoteMachineEffective") as Record<string, KeepSettings> | null;
       const synced = machine
         ? overrides?.[normalizeMachineKey(machine)]
@@ -3343,15 +3703,32 @@ function outboxResultMatches(
       );
     }
     case "settings.reset_machine": {
-      const keys = entry.params.key ? [entry.params.key] : MACHINE_SCOPED_KEYS;
+      if (!machine && entry.params?.scope === "fleet") {
+        const keys: string[] = entry.params.key ? [entry.params.key] : [...FLEET_SYNCED_KEYS];
+        const fleet = (shared("keep.fleetSettings") as Record<string, any> | null) || {};
+        return keys.every((key) => !Object.hasOwn(fleet, key));
+      }
+      const keys = entry.params.key
+        ? [entry.params.key]
+        : entry.params?.scope === "machine"
+          ? MACHINE_OVERRIDE_KEYS
+          : MACHINE_SCOPED_KEYS;
       if (machine) {
         const overrides = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[
           normalizeMachineKey(machine)
         ];
         return keys.every((key) => !overrides || !Object.hasOwn(overrides, key));
       }
+      const localOv = shared("keep.localSettingsOverrides") as Record<string, any> | null;
+      const fleet = (shared("keep.fleetSettings") as Record<string, any> | null) || {};
       const synced = shared("keep.syncedSettings") as KeepSettings | null;
-      return Boolean(synced && keys.every((key) => sameSettingValue(DEFAULT_SETTINGS[key], synced[key])));
+      return Boolean(
+        (!localOv || keys.every((key) => !Object.hasOwn(localOv, key))) &&
+          synced &&
+          keys.every((key) =>
+            sameSettingValue(fleet[key] !== undefined ? fleet[key] : DEFAULT_SETTINGS[key], synced[key])
+          )
+      );
     }
     case "thread.delete":
       return !thread;
@@ -4024,7 +4401,10 @@ export function getDaemonPeers(): DaemonPeer[] {
 function mergeSyncedSettingsIntoShared(
   localSynced: Record<string, any> | null,
   remoteMachineSettings: Record<string, any> | null = null,
-  remoteEffective: Record<string, any> | null = null
+  remoteEffective: Record<string, any> | null = null,
+  localOverrides: Record<string, any> | null = null,
+  fleetSettings: Record<string, any> | null = null,
+  remoteV2Peers: Record<string, boolean> | null = null
 ): void {
   const curSettings = mergeSettings(shared("keep.settings"));
   const localPrefs = pickKeys(curSettings, LOCAL_ONLY_PREF_KEYS);
@@ -4032,14 +4412,52 @@ function mergeSyncedSettingsIntoShared(
     localSynced ?? (shared("keep.syncedSettings") as KeepSettings | null),
     SYNCED_SETTINGS_KEYS
   );
-  if (remoteEffective && typeof remoteEffective === "object") {
-    const prevEff = (shared("keep.remoteMachineEffective") as Record<string, any> | null) || {};
-    setShared("keep.remoteMachineEffective", { ...prevEff, ...remoteEffective });
+  if (localOverrides && typeof localOverrides === "object") {
+    setShared("keep.localSettingsOverrides", pickKeys(localOverrides, SYNCED_SETTINGS_KEYS));
+  }
+  if (remoteV2Peers && typeof remoteV2Peers === "object") {
+    const prevV2 = (shared("keep.remoteV2Peers") as Record<string, boolean> | null) || {};
+    setShared("keep.remoteV2Peers", { ...prevV2, ...remoteV2Peers });
   }
   const nextMachineSettings = {
     ...(curSettings.machineSettings || {}),
     ...(remoteMachineSettings || {}),
   };
+  let nextEff = (shared("keep.remoteMachineEffective") as Record<string, any> | null) || {};
+  let effChanged = false;
+  if (remoteEffective && typeof remoteEffective === "object") {
+    nextEff = { ...nextEff, ...remoteEffective };
+    effChanged = true;
+  }
+  if (fleetSettings && typeof fleetSettings === "object") {
+    const prevFleet = (shared("keep.fleetSettings") as Record<string, any> | null) || {};
+    const nextFleet = pickKeys(fleetSettings, FLEET_SYNCED_KEY_SET);
+    setShared("keep.fleetSettings", nextFleet);
+    const clearedKeys = Object.keys(prevFleet).filter((k) => prevFleet[k] !== undefined && nextFleet[k] === undefined);
+    if (clearedKeys.length > 0 && Object.keys(nextEff).length > 0) {
+      const cleanedEff: Record<string, any> = { ...nextEff };
+      for (const [pmk, peerMap] of Object.entries(cleanedEff)) {
+        if (!peerMap || typeof peerMap !== "object") continue;
+        const peerOv = nextMachineSettings?.[pmk];
+        let copy: Record<string, any> | null = null;
+        for (const ck of clearedKeys) {
+          if (Object.hasOwn(peerMap, ck) && peerOv?.[ck] === undefined) {
+            const nextPeerMap: Record<string, any> = copy ?? { ...peerMap };
+            delete nextPeerMap[ck];
+            copy = nextPeerMap;
+          }
+        }
+        if (copy) {
+          cleanedEff[pmk] = copy;
+          effChanged = true;
+        }
+      }
+      nextEff = cleanedEff;
+    }
+  }
+  if (effChanged) {
+    setShared("keep.remoteMachineEffective", nextEff);
+  }
   setShared("keep.syncedSettings", baseSynced);
   const merged = mergeSettings({
     ...curSettings,
@@ -4060,6 +4478,29 @@ function snapshotHistory(mSnap: Record<string, any>): string | undefined {
   return typeof mSnap.history === "string" ? mSnap.history : undefined;
 }
 
+function peerWireProtocolVersion(peer: Record<string, any> | null | undefined): number | null {
+  const ver = peer?.protocol_version ?? peer?.protocolVersion;
+  return typeof ver === "number" ? ver : null;
+}
+
+function syncRemoteV2PeersFromList(peers: unknown): void {
+  if (!Array.isArray(peers)) return;
+  const prevV2 = (shared("keep.remoteV2Peers") as Record<string, boolean> | null) || {};
+  let nextV2: Record<string, boolean> | null = null;
+  for (const peer of peers) {
+    const pName = typeof peer?.name === "string" ? peer.name.trim() : "";
+    const ver = peerWireProtocolVersion(peer);
+    if (!pName || ver === null) continue;
+    const mk = normalizeMachineKey(pName);
+    const isV2 = ver >= 2;
+    if (prevV2[mk] !== isV2) {
+      if (!nextV2) nextV2 = { ...prevV2 };
+      nextV2[mk] = isV2;
+    }
+  }
+  if (nextV2) setShared("keep.remoteV2Peers", nextV2);
+}
+
 /** See `snapshotHistory`: `history` undefined means unknown. */
 function settingsPacketPredatesAck(machine: string | null, seq: number, history?: string | null): boolean {
   // An RPC ACK can arrive before an older settings event; don't move the general state cursor.
@@ -4075,19 +4516,41 @@ function settingsPacketPredatesAck(machine: string | null, seq: number, history?
 function applySyncedMachineSettings(
   machine: string | null,
   values: Record<string, unknown>,
-  overrides: Record<string, unknown> | null | undefined
+  overrides: Record<string, unknown> | null | undefined,
+  fleetSettings?: Record<string, unknown> | null,
+  peerSupportsFleet: boolean | null = null
 ): void {
   if (!machine) {
-    mergeSyncedSettingsIntoShared(values);
+    mergeSyncedSettingsIntoShared(
+      values,
+      null,
+      null,
+      overrides && typeof overrides === "object" ? (overrides as Record<string, any>) : null,
+      fleetSettings && typeof fleetSettings === "object" ? (fleetSettings as Record<string, any>) : null
+    );
     return;
   }
   const mk = normalizeMachineKey(machine);
   const effective = aliasProjectKeysInSettingsObj(values, mk);
   const sparse = aliasProjectKeysInSettingsObj(overrides, mk) ?? effective;
+  // Never overwrite local hub keep.fleetSettings from a remote peer's packet; track explicit v2 protocol support only.
+  let remoteV2: Record<string, boolean> | null = null;
+  if (peerSupportsFleet !== null) {
+    remoteV2 = { [mk]: peerSupportsFleet };
+  } else {
+    const peerInfo = getDaemonPeers().find((p) => p?.name && normalizeMachineKey(p.name) === mk);
+    const wireVer = peerWireProtocolVersion(peerInfo);
+    if (wireVer !== null) {
+      remoteV2 = { [mk]: wireVer >= 2 };
+    }
+  }
   mergeSyncedSettingsIntoShared(
     (shared("keep.syncedSettings") as KeepSettings | null) || {},
-    { [mk]: pickKeys(sparse, MACHINE_SCOPED_KEYS) },
-    { [mk]: effective }
+    { [mk]: pickKeys(sparse, MACHINE_OVERRIDE_KEYS) },
+    { [mk]: effective },
+    null,
+    null,
+    remoteV2
   );
 }
 
@@ -4332,8 +4795,11 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   let mergedCleanup: Record<string, any> | null = null;
   const mergedCleanupByMachine: Record<string, any> = {};
   let syncedLocal: Record<string, any> | null = null;
+  let localOverrides: Record<string, any> | null = null;
+  let localFleet: Record<string, any> | null = null;
   const remoteMachineSettings: Record<string, any> = {};
   const remoteMachineEffective: Record<string, any> = {};
+  const remoteV2Peers: Record<string, boolean> = {};
 
   const coveredRemoteAliases = new Set<string>();
 
@@ -4385,7 +4851,13 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     }
     const history = snapshotHistory(mSnap);
     if (isLocal) {
-      if (!settingsPacketPredatesAck(null, mSnap.head_seq, history)) syncedLocal = mSnap.settings || {};
+      if (!settingsPacketPredatesAck(null, mSnap.head_seq, history)) {
+        syncedLocal = mSnap.settings || {};
+        if (mSnap.settings_overrides && typeof mSnap.settings_overrides === "object") {
+          localOverrides = mSnap.settings_overrides;
+        }
+        localFleet = mSnap.fleet_settings && typeof mSnap.fleet_settings === "object" ? mSnap.fleet_settings : {};
+      }
       if (history !== undefined) _settingsHistoryByMachine.set(null, history);
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") {
@@ -4405,7 +4877,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
         mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
           ? aliasProjectKeysInSettingsObj(mSnap.settings_overrides, mk)
           : effAliased;
-      remoteMachineSettings[mk] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
+      remoteMachineSettings[mk] = pickKeys(ovSrc, MACHINE_OVERRIDE_KEYS);
     }
     if (!isLocal && mAlias && mSnap.cleanup && typeof mSnap.cleanup === "object") {
       mergedCleanupByMachine[normalizeMachineKey(mAlias)] = { ...mSnap.cleanup };
@@ -4417,7 +4889,12 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   if (Array.isArray(snapRes.peers)) {
     for (const peer of snapRes.peers) {
       const pName = typeof peer?.name === "string" ? peer.name.trim() : "";
-      if (!pName || coveredRemoteAliases.has(pName) || peer?.protocol_mismatch) continue;
+      if (!pName) continue;
+      const wireVer = peerWireProtocolVersion(peer);
+      if (wireVer !== null) {
+        remoteV2Peers[normalizeMachineKey(pName)] = wireVer >= 2;
+      }
+      if (coveredRemoteAliases.has(pName) || peer?.protocol_mismatch) continue;
       if (
         peer.state === "connecting" ||
         peer.state === "reconnecting" ||
@@ -4487,8 +4964,21 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   if (hasLocalEntry) _syncedMachines.add("local");
   for (const alias of coveredRemoteAliases) _syncedMachines.add(alias);
 
-  if (syncedLocal || Object.keys(remoteMachineSettings).length > 0 || Object.keys(remoteMachineEffective).length > 0) {
-    mergeSyncedSettingsIntoShared(syncedLocal, remoteMachineSettings, remoteMachineEffective);
+  if (
+    syncedLocal ||
+    localOverrides ||
+    localFleet ||
+    Object.keys(remoteMachineSettings).length > 0 ||
+    Object.keys(remoteMachineEffective).length > 0
+  ) {
+    mergeSyncedSettingsIntoShared(
+      syncedLocal,
+      remoteMachineSettings,
+      remoteMachineEffective,
+      localOverrides,
+      localFleet,
+      Object.keys(remoteV2Peers).length > 0 ? remoteV2Peers : null
+    );
   }
   if (hasLocalEntry) reconcileSentUnknown(null);
   // Peer entries in this composite can be cached, even when the peer is offline.
@@ -4583,7 +5073,12 @@ function applySingleMachineSnapshot(
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostThreads);
 
   if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)) {
-    applySyncedMachineSettings(mAlias, mSnap.settings, mSnap.settings_overrides);
+    const snapFleet = isLocal
+      ? mSnap.fleet_settings && typeof mSnap.fleet_settings === "object"
+        ? mSnap.fleet_settings
+        : {}
+      : mSnap.fleet_settings;
+    applySyncedMachineSettings(mAlias, mSnap.settings, mSnap.settings_overrides, snapFleet);
   }
   if (history !== undefined) _settingsHistoryByMachine.set(mAlias, history);
   reconcileSentUnknown(mAlias, undefined, awaiting);
@@ -4604,8 +5099,15 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
 
   if (kind === "update_settings") {
     if (payload && typeof payload === "object" && !settingsPacketPredatesAck(mAlias, seq)) {
-      const { __settingsOverrides, ...cleanPayload } = payload;
-      applySyncedMachineSettings(mAlias, cleanPayload, __settingsOverrides);
+      const { __settingsOverrides, __fleetSettings, ...cleanPayload } = payload;
+      const patchHasFleet = Boolean(mAlias && __fleetSettings && typeof __fleetSettings === "object");
+      applySyncedMachineSettings(
+        mAlias,
+        cleanPayload,
+        __settingsOverrides,
+        __fleetSettings,
+        patchHasFleet ? true : null
+      );
     }
     reconcileSentUnknown(mAlias, { kind: "meta", key: "" });
     return;
@@ -5153,6 +5655,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       if (idx >= 0) peers[idx] = ev.data;
       else peers.push(ev.data);
       setShared("keep.daemonPeers", peers);
+      syncRemoteV2PeersFromList(peers);
       if (ev.data.state !== "connected") _settingsAckSeqByMachine.delete(ev.data.name);
       if (ev.data.state === "connected") {
         warmConnectedPeerHomes(cx);
@@ -5297,6 +5800,7 @@ export async function refreshDaemonPeers(): Promise<DaemonPeer[]> {
   const res = (await sendDaemonRpc((c) => c.refreshPeers()).catch(() => null)) as Record<string, any> | null;
   if (Array.isArray(res?.peers)) {
     setShared("keep.daemonPeers", res.peers);
+    syncRemoteV2PeersFromList(res.peers);
     return res.peers;
   }
   return getDaemonPeers();

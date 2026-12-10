@@ -2441,6 +2441,231 @@ try {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // E2E-23: Real 2-daemon uhlc Fleet Sync, Layering, Tombstones & Legacy Peer (1A/2A/3A)
+  // -------------------------------------------------------------------------
+  if (IS_WIN) {
+    console.log("SKIP E2E-23: POSIX SSH/via mock requires /bin/sh");
+  } else {
+    const fleetRoot = path.join(rootTmp, "e2e-fleet");
+    const peerRoot = path.join(fleetRoot, "peer-b");
+    const hubRoot = path.join(fleetRoot, "hub-a");
+    fs.mkdirSync(peerRoot, { recursive: true });
+    fs.mkdirSync(hubRoot, { recursive: true });
+
+    let pMock = null;
+    let pEnv = null;
+    let aMock = null;
+    let aEnv = null;
+    let clientA = null;
+    let clientB = null;
+
+    try {
+      // Seed peer-B with pre-v0.7.0 SQLite DB lacking fleet_settings + having existing machine_settings (3A upgrade test).
+      const pHome = path.join(peerRoot, "home");
+      const pBinDir = path.join(pHome, ".local", "bin");
+      const pState = path.join(peerRoot, "state");
+      const pApp = path.join(peerRoot, "app");
+      const pSock = makeCoreSock(peerRoot, "core-b");
+      fs.mkdirSync(pBinDir, { recursive: true });
+      fs.mkdirSync(pState, { recursive: true });
+      fs.mkdirSync(pApp, { recursive: true });
+      fs.symlinkSync(DAEMON_BIN, path.join(pBinDir, BIN_NAME));
+      const peerVia = path.join(peerRoot, "via-b.sh");
+      fs.writeFileSync(
+        peerVia,
+        [
+          "#!/bin/sh",
+          `export HOME=${JSON.stringify(pHome)}`,
+          'export USER="herdr-fleet-peer"',
+          `export HERDR_KEEPD_STATE_DIR=${JSON.stringify(pState)}`,
+          `export HERDR_CORE_SOCK=${JSON.stringify(pSock)}`,
+          `export HERDR_APP_HOME=${JSON.stringify(pApp)}`,
+          `export PATH=${JSON.stringify(`${pBinDir}:/usr/bin:/bin`)}`,
+          'eval "exec $1"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      pEnv = {
+        ...process.env,
+        HOME: pHome,
+        USER: "herdr-fleet-peer",
+        HERDR_KEEPD_STATE_DIR: pState,
+        HERDR_CORE_SOCK: pSock,
+        HERDR_APP_HOME: pApp,
+        RUST_LOG: "error",
+      };
+      pMock = await startMockCore(pSock, { coreId: "core-fleet-b" });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: pEnv });
+      await waitForFile(path.join(pState, "ws.json"));
+      const pWsPath = path.join(pState, "ws.json");
+      clientB = new KeepClient({
+        autoReconnect: false,
+        subscribeEvents: true,
+        readWsConfig: async () => JSON.parse(fs.readFileSync(pWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((r) => {
+              const t = setTimeout(r, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      await clientB.connect({ timeoutMs: 5000 });
+      // Existing machine-specific override on Peer B before Fleet Sync starts:
+      await clientB.updateMachineSettings({ unloadSnoozedWhenIdle: true });
+
+      // Start Hub A pointing to Peer B via SSH wrapper:
+      const aHome = path.join(hubRoot, "home");
+      const aState = path.join(hubRoot, "state");
+      const aApp = path.join(hubRoot, "app");
+      const aSock = makeCoreSock(hubRoot, "core-a");
+      fs.mkdirSync(aHome, { recursive: true });
+      fs.mkdirSync(aState, { recursive: true });
+      fs.mkdirSync(aApp, { recursive: true });
+      aEnv = {
+        ...process.env,
+        HOME: aHome,
+        USER: "herdr-fleet-hub",
+        HERDR_KEEPD_STATE_DIR: aState,
+        HERDR_CORE_SOCK: aSock,
+        HERDR_APP_HOME: aApp,
+        RUST_LOG: "error",
+      };
+      aMock = await startMockCore(aSock, {
+        coreId: "core-fleet-a",
+        machines: [{ id: "core-fleet-b", name: "peer-b", target: `/bin/sh ${peerVia}`, via: true, state: "connected" }],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: aEnv });
+      await waitForFile(path.join(aState, "ws.json"));
+      const aWsPath = path.join(aState, "ws.json");
+      clientA = new KeepClient({
+        autoReconnect: false,
+        subscribeEvents: true,
+        readWsConfig: async () => JSON.parse(fs.readFileSync(aWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((r) => {
+              const t = setTimeout(r, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      await clientA.connect({ timeoutMs: 5000 });
+
+      // Wait until Hub A finishes connecting to peer-b
+      let peerConnected = false;
+      const connDl = Date.now() + 8000;
+      while (Date.now() < connDl) {
+        const snap = await clientA.getSnapshot(null);
+        const peer = (snap.peers || []).find((p) => p.name === "peer-b");
+        if (peer?.state === "connected" && snap.machines?.["core-fleet-b"]) {
+          peerConnected = true;
+          break;
+        }
+        await sleep(80);
+      }
+      assert.equal(peerConnected, true, "E2E-23: Hub A must connect to peer-b before fleet sync");
+
+      // 1. Update Fleet Common on Hub A (grace=45s, worktreeBaseDir="/fleet/wt") -> replicates to Peer B via uhlc
+      const fRes = await clientA.updateFleetSettings({
+        unloadGraceSeconds: 45,
+        worktreeBaseDir: "/fleet/wt",
+      });
+      assert.equal(fRes.fleet_settings?.unloadGraceSeconds, 45);
+      assert.equal(fRes.fleet_settings?.worktreeBaseDir, "/fleet/wt");
+
+      let snapB = null;
+      const syncDl = Date.now() + 6000;
+      while (Date.now() < syncDl) {
+        const s = await clientB.getSnapshot(null);
+        snapB = s.machines?.["core-fleet-b"];
+        if (
+          snapB?.fleet_settings?.unloadGraceSeconds === 45 &&
+          snapB?.fleet_settings?.worktreeBaseDir === "/fleet/wt"
+        ) {
+          break;
+        }
+        await sleep(60);
+      }
+      assert.equal(snapB?.settings?.unloadGraceSeconds, 45, "E2E-23: Peer B inherits Fleet grace=45");
+      assert.equal(snapB?.settings?.worktreeBaseDir, "/fleet/wt", "E2E-23 (1A): Peer B inherits Fleet path");
+      assert.equal(
+        snapB?.settings?.unloadSnoozedWhenIdle,
+        true,
+        "E2E-23 (3A): Peer B keeps pre-existing machine override"
+      );
+
+      // 2. Peer B sets a machine override on unloadGraceSeconds=99 -> overrides Fleet without changing Hub A
+      await clientB.updateMachineSettings({ unloadGraceSeconds: 99 });
+      const bOvSnap = (await clientB.getSnapshot(null)).machines?.["core-fleet-b"];
+      assert.equal(bOvSnap?.settings?.unloadGraceSeconds, 99, "E2E-23: Peer B local override wins over Fleet");
+      const aStillSnap = (await clientA.getSnapshot(null)).machines?.["core-fleet-a"];
+      assert.equal(aStillSnap?.settings?.unloadGraceSeconds, 45, "E2E-23: Hub A keeps Fleet grace=45");
+
+      // 3. Clearing Peer B override reverts back to Fleet Common (45), NOT default (10)
+      const bClrRes = await clientB.resetMachineSettings("unloadGraceSeconds");
+      assert.equal(bClrRes.settings?.unloadGraceSeconds, 45, "E2E-23: clearing override reverts to Fleet Common 45s");
+
+      // 4. Resetting Fleet Common key propagates tombstone via uhlc -> both Hub A & Peer B revert to factory default (10)
+      await clientA.resetFleetSettings("unloadGraceSeconds");
+      const tombDl = Date.now() + 6000;
+      let bTomb = null;
+      while (Date.now() < tombDl) {
+        const s = await clientB.getSnapshot(null);
+        bTomb = s.machines?.["core-fleet-b"];
+        if (bTomb?.settings?.unloadGraceSeconds === 10 && !bTomb?.fleet_settings?.unloadGraceSeconds) break;
+        await sleep(60);
+      }
+      assert.equal(bTomb?.settings?.unloadGraceSeconds, 10, "E2E-23: Fleet tombstone reverts Peer B to default 10s");
+
+      // 5. Bidirectional replication (R1-2): fleet write made directly on inbound-only Peer B propagates live to Hub A
+      await clientB.updateFleetSettings({ unloadGraceSeconds: 77 });
+      const bToADl = Date.now() + 6000;
+      let aFromB = null;
+      while (Date.now() < bToADl) {
+        const s = await clientA.getSnapshot(null);
+        aFromB = s.machines?.["core-fleet-a"];
+        if (aFromB?.fleet_settings?.unloadGraceSeconds === 77 && aFromB?.settings?.unloadGraceSeconds === 77) break;
+        await sleep(60);
+      }
+      assert.equal(
+        aFromB?.fleet_settings?.unloadGraceSeconds,
+        77,
+        "E2E-23 (R1-2): Hub A converges on Peer B fleet write"
+      );
+      assert.equal(aFromB?.settings?.unloadGraceSeconds, 77, "E2E-23 (R1-2): Hub A effective grace=77");
+
+      console.log(
+        "PASS E2E-23: real 2-daemon uhlc Fleet Sync, inbound peer sync (R1-2), path inheritance (1A), machine layering (3A) & tombstones"
+      );
+    } finally {
+      try {
+        await clientA?.disconnect();
+      } catch {}
+      try {
+        await clientB?.disconnect();
+      } catch {}
+      if (aEnv) {
+        try {
+          await execFileAsync(DAEMON_BIN, ["stop"], { env: aEnv, timeout: 15000 });
+        } catch {}
+      }
+      if (pEnv) {
+        try {
+          await execFileAsync(DAEMON_BIN, ["stop"], { env: pEnv, timeout: 15000 });
+        } catch {}
+      }
+      try {
+        await aMock?.close();
+      } catch {}
+      try {
+        await pMock?.close();
+      } catch {}
+    }
+  }
+
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try {

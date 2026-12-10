@@ -4840,7 +4840,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   };
   const { view: setView, cx: setCx } = mountView("keep-settings");
   await flushAsync();
-  for (const navId of ["general", "threads", "storage", "memory", "machines", "archived", "agents"]) {
+  for (const navId of ["display", "automation", "storage", "system"]) {
     clickElement(setView.render(setCx), `set-nav-${navId}`);
     await flushAsync();
   }
@@ -4866,25 +4866,28 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(core.getSettings().worktreeBaseDir, "", "Resetting worktree location clears back to default");
   assert.equal(setView.worktreeDirInput.value(), "");
 
-  clickElement(setView.render(setCx), "set-nav-agents");
+  clickElement(setView.render(setCx), "set-nav-system");
   await flushAsync();
   const agTabTree = setView.render(setCx);
   const agTexts = collectText(agTabTree);
   assert.ok(
     agTexts.some((t) => t.toLowerCase().includes("omo")),
-    "Agents tab lists OmO"
+    "System Agents card lists OmO"
   );
   assert.ok(
     !agTexts.some((t) => t.includes("~/.gemini") || t.includes("--plugin-dir") || t.includes("Strategy A")),
-    "Agents tab hides internal hook paths and jargon"
+    "System Agents card hides internal hook paths and jargon"
   );
   assert.equal(setView.agentsLoaded, true, "keep-settings marks agentsLoaded after async env.probe_agents RPC");
 
-  // 2-group left rail + machine scope bar & override/reset + showRepoFavicons toggle
-  const setTexts = collectText(agTabTree);
+  // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
+  const setIds = collectIds(agTabTree);
   assert.ok(
-    setTexts.includes("THIS APP (LOCAL)") && setTexts.includes("PER MACHINE (ENVIRONMENT)"),
-    "Settings left rail shows Local vs Per-Machine groups"
+    setIds.includes("set-nav-display") &&
+      setIds.includes("set-nav-automation") &&
+      setIds.includes("set-nav-storage") &&
+      setIds.includes("set-nav-system"),
+    "Settings top bar renders all 4 Bento tabs"
   );
   host.machines = [{ name: "devbox", layout: "ready" }];
   clickElement(setView.render(setCx), "set-nav-storage");
@@ -5163,7 +5166,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   clickElement(setView.render(setCx), "set-scope-local");
   host.machines = [{ name: null, status: "connected" }];
 
-  clickElement(setView.render(setCx), "set-nav-general");
+  clickElement(setView.render(setCx), "set-nav-display");
   clickElement(setView.render(setCx), "set-fav");
   assert.equal(core.getSettings().showRepoFavicons, false, "set-fav toggles showRepoFavicons");
   clickElement(setView.render(setCx), "set-fav-reset");
@@ -5423,12 +5426,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(prCard?.rounded, 0, "keep-prs card uses square corners (rounded 0)");
     prCompactView.close?.();
 
-    // 5. keep-settings compact card (800x560)
+    // 5. keep-settings Bento card (940x640)
     const { view: stCompactView, cx: stCompactCx } = mountView("keep-settings", {});
     await flushAsync();
     const stCard = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
-    assert.equal(stCard?.w, 800, "keep-settings compact width === 800");
-    assert.equal(stCard?.h, 560, "keep-settings compact height === 560");
+    assert.equal(stCard?.w, 940, "keep-settings Bento width === 940");
+    assert.equal(stCard?.h, 640, "keep-settings Bento height === 640");
     assert.equal(stCard?.rounded, 0, "keep-settings card uses square corners (rounded 0)");
     stCompactView.close?.();
 
@@ -5617,7 +5620,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(core.getLanguageSetting(), "ko");
   assert.equal(core.getActiveLocale(), "ko");
 
-  assert.ok(textStr(setM).includes("사이드바 및 일반"));
+  assert.ok(textStr(setM).includes("화면 · 사이드바"));
   assert.ok(textStr(setM).includes("언어"));
   assert.ok(collectIds(setM.view.render(setM.cx)).includes("set-language-reset"));
 
@@ -5730,7 +5733,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   host.props = setM.props;
   clickElement(setM.view.render(setM.cx), "lang-en");
   assert.equal(core.getActiveLocale(), "en");
-  assert.ok(textStr(setM).includes("Sidebar & General"));
+  assert.ok(textStr(setM).includes("Display"));
   assert.ok(textStr(sbM).includes("Inbox"));
   const ntEnM = mountView("keep-new-thread", {});
   const ntEn = textStr(ntEnM);
@@ -6652,7 +6655,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     projectGitAutoFetchOverrides: { [orphanKey]: { mode: "off" } },
   };
   core.updateSettings(fetchWithCleanupOff);
-  const { view, cx } = mountView("keep-settings", { tab: "storage" });
+  const { view, cx } = mountView("keep-settings", { tab: "storage", machine: "local" });
   try {
     const render = () => view.render(cx);
     const latestMutation = () => JSON.parse(JSON.stringify(host.shared.get("keep.rpcOutbox").at(-1)));
@@ -6675,16 +6678,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
 
     const tree = render();
-    assert.ok(collectText(tree).includes(core.t("settings.pcFetchSection")));
+    assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchInherit"))));
     assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
     selected(tree, "git-auto-fetch-7");
     const alphaRow = collectIds(tree).find((id) => {
-      if (!/^pc-fetch-mode-\d+-row$/.test(id)) return false;
+      if (!/^pc-proj-\d+$/.test(id)) return false;
       return collectText(findById(tree, id).node).includes("/tmp/alpha");
     });
     assert.ok(alphaRow, "The local project has an auto-fetch override row");
-    const modePrefix = alphaRow.slice(0, -"-row".length);
-    const intervalPrefix = modePrefix.replace("-mode-", "-interval-");
+    const alphaIdx = alphaRow.slice("pc-proj-".length);
+    const modePrefix = `pc-fetch-mode-${alphaIdx}`;
+    const intervalPrefix = `pc-fetch-interval-${alphaIdx}`;
     selected(tree, `${modePrefix}-inherit`);
     assert.equal(findById(tree, `set-pc-fetch-reveal-${alphaKey}`).node._meta.props.h, 0);
     clickProjectMode(`${modePrefix}-custom`, { mode: "custom", minutes: 7 });
@@ -6751,7 +6755,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   if (host.agents[0]) host.agents[0].status = "idle";
 
   // F-19 (#3A), F-21, F-22: per-project cleanup overrides, read-only "never", set-delete-now disabled, & @peer baseline isolation
-  const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "storage" });
+  const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "storage", machine: "local" });
   core.updateSettings({
     unloadGraceSeconds: 33,
     worktreeCleanup: {
@@ -6789,19 +6793,22 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
   );
   assert.ok(
-    setStTxt.includes(core.t("settings.pcSection")),
-    "#3A (F-19): Settings -> Storage renders per-project cleanup overrides section"
+    setStTxt.includes(core.t("settings.cardProjectRulesTitle")),
+    "#3A (F-19): Settings -> Storage renders per-project exceptions card"
   );
 
   // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
   setView.targetMachine = "gpu-box";
   setView.tab = "memory";
   const setRemMemTree = setView.render(setCx);
-  assert.ok(collectIds(setRemMemTree).includes("mem-unload"), "F-22: settings switched to memory tab for @peer");
+  assert.ok(
+    collectIds(setRemMemTree).includes("set-mem-unload"),
+    "F-22: settings switched to memory/automation tab for @peer"
+  );
   assert.equal(
-    findById(setRemMemTree, "reset-mem-grace")?.node ?? null,
+    findById(setRemMemTree, "set-mem-grace-reset")?.node ?? null,
     null,
-    "F-22: unmodified @peer does NOT mark mem-grace modified when only local changed"
+    "F-22: unmodified @peer does NOT mark set-mem-grace modified when only local changed"
   );
   setView.close?.();
   core.updateSettings({ ...core.DEFAULT_SETTINGS });
@@ -9454,22 +9461,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 
   // Settings: stable ScrollHandle & IDs across mutations + animatedReveal transitions + per-row reset slot opacity
-  const { view: stAView, cx: stACx } = mountView("keep-settings", { tab: "general" });
+  const { view: stAView, cx: stACx } = mountView("keep-settings", { tab: "display" });
   try {
     await flushAsync();
     const genTree1 = stAView.render(stACx);
-    const navScrollNode = findById(genTree1, "set-nav-scroll").node;
     assert.ok(
-      navScrollNode && navScrollNode._meta.props.track_scroll === stAView.navScroll,
-      "set-nav-scroll attaches ScrollHandle"
+      collectIds(genTree1).includes("set-nav-display") && collectIds(genTree1).includes("set-nav-system"),
+      "Bento settings top bar renders tabs"
     );
-    assert.ok(stAView.navScroll instanceof MockScrollHandle);
 
-    const genScrollNode1 = findById(genTree1, "set-body-scroll-general").node;
-    const genHandle = stAView.tabScrolls.general;
+    const genScrollNode1 = findById(genTree1, "set-body-scroll-display").node;
+    const genHandle = stAView.tabScrolls.display;
     assert.ok(
       genScrollNode1 && genScrollNode1._meta.props.track_scroll === genHandle,
-      "set-body-scroll-general attaches dedicated ScrollHandle"
+      "set-body-scroll-display attaches dedicated ScrollHandle"
     );
     assert.equal("overflow_y_scrollbar" in genScrollNode1._meta.props, true);
 
@@ -9486,29 +9491,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "Unmodified row mounts no clickable *-reset id"
     );
 
-    const sumRev1 = findById(genTree1, "set-summary-reveal").node;
-    assert.equal(sumRev1?._meta?.props?.h, 0, "Closed set-summary-reveal collapses to h=0");
-    assert.equal(sumRev1?._meta?.props?.opacity, 0, "Closed set-summary-reveal fades to opacity=0");
-    assert.equal(
-      sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "height"),
-      true
-    );
-    assert.equal(
-      sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
-      true
-    );
-
-    const sumInner = findById(genTree1, "set-summary-reveal-inner").node;
-    sumInner._meta.handlers.size_change({ width: 560, height: 38 }, stACx);
-    assert.equal(stAView._revealH["set-summary-reveal"], 38, "on_size_change caches measured reveal height");
-
     clickElement(genTree1, "set-ux-attn");
     clickElement(genTree1, "set-cunpin");
     const genTree2 = stAView.render(stACx);
     assert.equal(
-      findById(genTree2, "set-body-scroll-general").node?._meta?.props?.track_scroll,
+      findById(genTree2, "set-body-scroll-display").node?._meta?.props?.track_scroll,
       genHandle,
-      "Toggling General settings keeps same set-body-scroll-general ScrollHandle (no jump)"
+      "Toggling Display settings keeps same set-body-scroll-display ScrollHandle (no jump)"
     );
     const resetSlotOn = findById(genTree2, "set-ux-attn-reset-slot").node;
     assert.equal(resetSlotOn?._meta?.props?.opacity, 1, "Modified row reset-slot animates to opacity 1");
@@ -9517,9 +9506,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       true,
       "Modified row renders clickable set-ux-attn-reset"
     );
-    const sumRev2 = findById(genTree2, "set-summary-reveal").node;
-    assert.equal(sumRev2?._meta?.props?.h, 38, "Open set-summary-reveal animates to measured h=38");
-    assert.equal(sumRev2?._meta?.props?.opacity, 1, "Open set-summary-reveal animates to opacity=1");
 
     // Storage tab: per-tab ScrollHandle, wc.mode custom<->off animation, per-project custom<->inherit animation
     clickElement(genTree2, "set-nav-storage");
@@ -9570,12 +9556,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "Toggling wc.mode keeps Storage ScrollHandle"
     );
 
-    // Threads tab: set-snz-quick-reveal animation
-    clickElement(stTree5, "set-nav-threads");
+    // Automation tab: set-snz-quick-reveal animation
+    clickElement(stTree5, "set-nav-automation");
     const thTree1 = stAView.render(stACx);
     assert.equal(
-      findById(thTree1, "set-body-scroll-threads").node?._meta?.props?.track_scroll,
-      stAView.tabScrolls.threads
+      findById(thTree1, "set-body-scroll-automation").node?._meta?.props?.track_scroll,
+      stAView.tabScrolls.automation
     );
     const snzQuickInner = findById(thTree1, "set-snz-quick-reveal-inner").node;
     snzQuickInner._meta.handlers.size_change({ width: 560, height: 44 }, stACx);
@@ -10373,7 +10359,7 @@ console.log(
         },
       },
     });
-    const { view: setView } = mountView("keep-settings", {}, setCx);
+    const { view: setView } = mountView("keep-settings", { machine: "local" }, setCx);
 
     // 1. Typing on default machine and switching within 300ms flushes captured edit to default, not target machine.
     setView.projectsDirInput.set_value("/tmp/local-before-switch");
@@ -12696,6 +12682,217 @@ assert.equal(
     core.updateSettings(savedSettings);
     core.mutateState((d) => {
       Object.assign(d, savedState);
+    });
+  }
+}
+
+// --- (24) Bento Proposal 2 Settings (1-click presets, Scope B 1/2-3/4+ hosts, jump badge, overrides only, Clear all) ---
+{
+  const savedMachines24 = host.machines;
+  const savedSpaces24 = host.spaces;
+  const savedLayout24 = host.layout;
+  const savedHeaderOwner24 = host.shared.get("keep.headerOwnerAlive");
+  const savedPeers24 = host.shared.get("keep.daemonPeers");
+  const savedState24 = JSON.parse(JSON.stringify(core.getState()));
+  const savedSettings24 = core.getSettings();
+  try {
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.layout = {
+      id: "root",
+      children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }],
+    };
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+    host.shared.delete("keep.daemonPeers");
+    host.machines = [{ name: null, status: "connected" }];
+    host.spaces = host.spaces.map((sp) => ({ ...sp, machine: null }));
+    core.mutateState((d) => {
+      d.machines = [];
+    });
+
+    // 1. 1-host hides scope bar/dropdown & renders Display 1-click presets
+    const { view: b1View, cx: b1Cx } = mountView("keep-settings", { tab: "display" });
+    await flushAsync();
+    clickElement(b1View.render(b1Cx), "set-preset-sidebar-projects");
+    assert.equal(core.getSettings().boringSidebarEnabled, true, "24: sidebar preset 'projects' enables grouping");
+    assert.equal(
+      core.getSettings().boringSidebarMultilineRows,
+      true,
+      "24: sidebar preset 'projects' enables 2-line rows"
+    );
+    clickElement(b1View.render(b1Cx), "set-preset-sidebar-compact");
+    assert.equal(core.getSettings().uxCompactRows, true, "24: sidebar preset 'compact' enables compact rows");
+
+    clickElement(b1View.render(b1Cx), "set-nav-automation");
+    const auto1HostIds = collectIds(b1View.render(b1Cx));
+    assert.equal(auto1HostIds.includes("set-scope-bar"), false, "24: single host hides scope chip bar");
+    assert.equal(auto1HostIds.includes("set-scope-dd-btn"), false, "24: single host hides scope dropdown");
+    clickElement(b1View.render(b1Cx), "set-preset-policy-lean");
+    assert.equal(
+      core.getFleetSettings().unloadGraceSeconds,
+      3,
+      "24: policy preset 'lean' updates Fleet Common grace=3s"
+    );
+    b1View.close?.();
+
+    // 1b. 1-host upgrade with pre-existing local machine override exposes scope switcher & Clear all, then hides once cleared
+    host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+    const { view: b1OvView, cx: b1OvCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    const t1Ov = b1OvView.render(b1OvCx);
+    assert.ok(
+      collectIds(t1Ov).includes("set-scope-bar"),
+      "24 (R1-1): 1-host with local override exposes scope switcher"
+    );
+    assert.ok(
+      collectIds(t1Ov).includes("set-jump-ov-unloadGraceSeconds"),
+      "24 (R1-1): 1-host with local override shows Custom · This computer jump pill"
+    );
+    clickElement(t1Ov, "set-jump-ov-unloadGraceSeconds");
+    assert.equal(b1OvView._targetScope, core.LOCAL_SCOPE_ID, "24 (R1-1): jump pill selects This computer");
+    const t1Local = b1OvView.render(b1OvCx);
+    assert.ok(collectIds(t1Local).includes("set-scope-reset"), "24 (R1-1): This computer banner offers Clear all");
+    clickElement(t1Local, "set-scope-reset");
+    const t1Cleared = b1OvView.render(b1OvCx);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 0, "24 (R1-1): Clear all removes local overrides");
+    assert.equal(b1OvView._targetScope, null, "24 (R1-1): clearing last 1-host override returns to unified scope");
+    assert.equal(
+      collectIds(t1Cleared).includes("set-scope-bar"),
+      false,
+      "24 (R1-1): scope switcher hides once overrides cleared"
+    );
+    b1OvView.close?.();
+
+    // 1c. Persisted local worktreeCleanup equal to Fleet values still exposes switcher so it can be cleared
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
+    host.shared.set("keep.localSettingsOverrides", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
+    assert.ok(core.countScopeOverrides(core.LOCAL_SCOPE_ID) >= 1);
+    const { view: b1WcView, cx: b1WcCx } = mountView("keep-settings", { tab: "storage" });
+    await flushAsync();
+    assert.ok(
+      collectIds(b1WcView.render(b1WcCx)).includes("set-scope-bar"),
+      "24 (R1-1): persisted equal-valued worktreeCleanup override exposes switcher"
+    );
+    clickElement(b1WcView.render(b1WcCx), "set-scope-local");
+    clickElement(b1WcView.render(b1WcCx), "set-scope-reset");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
+    assert.equal(collectIds(b1WcView.render(b1WcCx)).includes("set-scope-bar"), false);
+    b1WcView.close?.();
+
+    // 1d. Persisted local snoozePresets override alone still exposes switcher, filters to snoozeCard, and clears via Clear all
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      snoozePresets: [{ id: "f1", kind: "after", minutes: 30 }],
+    });
+    host.shared.set("keep.localSettingsOverrides", {
+      snoozePresets: [{ id: "l1", kind: "after", minutes: 15 }],
+    });
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
+    const { view: b1SnzView, cx: b1SnzCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"),
+      "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
+    );
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-jump-ov-snoozePresets"),
+      "24 (R3-1): All scope shows jump pill on snoozeCard"
+    );
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-local");
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-card-snooze"),
+      "24 (R3-1): Overrides only keeps snoozeCard visible when snoozePresets is overridden"
+    );
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-reset");
+    assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "machine");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
+    assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"), false);
+    b1SnzView.close?.();
+
+    // 2. 2-3 hosts show inline chips + Fleet edit + Machine override + All jump badge + Overrides only + Clear all
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+    ];
+    const { view: b2View, cx: b2Cx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    const t2A = b2View.render(b2Cx);
+    const ids2A = collectIds(t2A);
+    assert.ok(
+      ids2A.includes("set-scope-all") && ids2A.includes("set-scope-local") && ids2A.includes("set-scope-gpu-box"),
+      "24: 2-host shows inline All | Local | @gpu-box scope chips"
+    );
+    clickElement(t2A, "set-mem-grace-plus");
+    assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet", "24: All scope edit uses fleet");
+
+    clickElement(b2View.render(b2Cx), "set-scope-gpu-box");
+    clickElement(b2View.render(b2Cx), "set-mem-grace-plus");
+    assert.equal(core.hasScopeOverride("gpu-box", "unloadGraceSeconds"), true);
+
+    clickElement(b2View.render(b2Cx), "set-scope-all");
+    const allJumpTree = b2View.render(b2Cx);
+    assert.ok(
+      collectIds(allJumpTree).includes("set-jump-ov-unloadGraceSeconds"),
+      "24: Fleet Common view shows clickable Custom · @gpu-box jump pill"
+    );
+    clickElement(allJumpTree, "set-jump-ov-unloadGraceSeconds");
+    assert.equal(b2View.targetMachine, "gpu-box", "24: clicking jump pill switches scope to @gpu-box");
+
+    clickElement(b2View.render(b2Cx), "set-scope-only-ov");
+    const ovOnlyIds = collectIds(b2View.render(b2Cx));
+    assert.ok(ovOnlyIds.includes("set-mem-grace-row"), "24: Overrides only keeps overridden grace row");
+    assert.equal(ovOnlyIds.includes("set-as-merge-row"), false, "24: Overrides only hides inherited settle row");
+
+    clickElement(b2View.render(b2Cx), "set-scope-reset");
+    const afterResetIds = collectIds(b2View.render(b2Cx));
+    assert.equal(core.hasScopeOverride("gpu-box"), false, "24: Clear all reverts @gpu-box overrides");
+    assert.ok(afterResetIds.includes("set-scope-empty-show-all"), "24: empty override view offers Show all");
+    clickElement(b2View.render(b2Cx), "set-scope-empty-show-all");
+    assert.equal(b2View.scopeOnlyOverrides, false);
+    b2View.close?.();
+
+    // 3. 4+ hosts render dropdown menu with Escape dismiss (keeping Settings open)
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+      { name: "arm-node", state: "connected", layout: "ready" },
+      { name: "ml-box", state: "connected", layout: "ready" },
+    ];
+    const { view: b4View, cx: b4Cx } = mountView("keep-settings", { tab: "storage" });
+    await flushAsync();
+    const t4A = b4View.render(b4Cx);
+    assert.ok(collectIds(t4A).includes("set-scope-dd-btn"), "24: 4+ hosts switch to dropdown selector");
+    clickElement(t4A, "set-scope-dd-btn");
+    const ddTree = b4View.render(b4Cx);
+    assert.ok(collectIds(ddTree).includes("set-scope-dd-menu"), "24: clicking dropdown button opens host menu");
+    pressKey(ddTree, "keep-settings-card-wrap", "escape");
+    assert.equal(b4View.machineMenuOpen, false, "24: Escape closes scope dropdown cleanly");
+    clickElement(b4View.render(b4Cx), "set-scope-dd-btn");
+    clickElement(b4View.render(b4Cx), "set-scope-dd-ml-box");
+    assert.equal(b4View.targetMachine, "ml-box", "24: selecting host from dropdown switches active scope");
+    b4View.close?.();
+
+    console.log(
+      "PASS (24): Bento Proposal 2 presets, Scope B switcher (1/2-3/4+ hosts), jump pill, overrides-only & reset"
+    );
+  } finally {
+    host.machines = savedMachines24;
+    host.spaces = savedSpaces24;
+    host.layout = savedLayout24;
+    if (savedHeaderOwner24 === undefined) host.shared.delete("keep.headerOwnerAlive");
+    else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner24);
+    if (savedPeers24 === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers24);
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+    core.updateSettings(savedSettings24);
+    core.mutateState((d) => {
+      Object.assign(d, savedState24);
     });
   }
 }

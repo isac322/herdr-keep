@@ -9803,6 +9803,228 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.setProjectIcon("local::/Users/tester/mono-a", null);
     // Unsupported custom icon slug falls back cleanly without crashing
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
+
+    // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 16, "FLEET_SYNCED_KEYS has exact 16 daemon keys");
+    assert.ok(
+      core.FLEET_SYNCED_KEYS.includes("projectsBaseDir") &&
+        core.FLEET_SYNCED_KEYS.includes("worktreeBaseDir") &&
+        core.FLEET_SYNCED_KEYS.includes("scratchBaseDir"),
+      "1A: path keys belong to FLEET_SYNCED_KEYS"
+    );
+    assert.ok(
+      !core.FLEET_SYNCED_KEYS.includes("language") && !core.FLEET_SYNCED_KEYS.includes("uxCompactRows"),
+      "2A: UI/local display preferences never belong to FLEET_SYNCED_KEYS"
+    );
+    assert.equal(
+      core.hasMachineOverride(null, "unloadGraceSeconds"),
+      false,
+      "Legacy hasMachineOverride(null) stays false"
+    );
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+
+    core.updateFleetSettings({
+      unloadGraceSeconds: 30,
+      projectsBaseDir: "/fleet/repos",
+      language: "ko",
+      worktreeCleanup: { worktreeAfterDays: 14 },
+    });
+    const fleetAfter = core.getFleetSettings();
+    assert.equal(fleetAfter.unloadGraceSeconds, 30, "updateFleetSettings updates fleet value");
+    assert.equal(fleetAfter.projectsBaseDir, "/fleet/repos", "1A: updateFleetSettings updates fleet path key");
+    assert.equal(fleetAfter.worktreeCleanup.worktreeAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
+    const lastFleetEntry = (host.shared.get("keep.rpcOutbox") || []).at(-1);
+    assert.equal(lastFleetEntry?.params?.scope, "fleet", "updateFleetSettings emits scope: 'fleet'");
+    assert.equal(Object.hasOwn(lastFleetEntry?.params?.patch || {}, "language"), false, "2A: ignores non-fleet keys");
+
+    // Local effective settings inherit Fleet Common when no local machine override exists
+    assert.equal(core.getSettings().unloadGraceSeconds, 30, "Local settings inherit fleet unloadGraceSeconds");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), false);
+
+    // Local machine override takes precedence cleanly and countScopeOverrides counts it + subkeys
+    core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
+      unloadGraceSeconds: 90,
+      worktreeCleanup: { worktreeOnMerge: true },
+    });
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).unloadGraceSeconds, 90);
+    assert.equal(core.getFleetSettings().unloadGraceSeconds, 30, "Local override does not mutate Fleet Common");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), true);
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge"), true);
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnDelete"), false);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 2);
+    assert.equal(
+      core.getKeyScopeOverrides("unloadGraceSeconds").some((x) => x.scope === core.LOCAL_SCOPE_ID && x.value === 90),
+      true
+    );
+
+    // Reverting local worktreeCleanup subkey back to fleet removes the worktreeCleanup override completely
+    core.resetScopeSettings(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge"), false);
+    assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 1);
+
+    // Reverting local scalar override falls back to Fleet Common (30), NOT factory default (10)
+    core.resetScopeSettings(core.LOCAL_SCOPE_ID, "unloadGraceSeconds");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), false);
+    assert.equal(core.getScopeSettings(core.LOCAL_SCOPE_ID).unloadGraceSeconds, 30);
+
+    core.resetFleetSettingKey("unloadGraceSeconds");
+    assert.equal(core.getFleetSettings().unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds);
+
+    // 10. Review regressions: remote fleet isolation, empty snapshot reset, v2 peerEff clearing & full optimistic fleet reset
+    core.updateFleetSettings({
+      unloadGraceSeconds: 42,
+      prPollSeconds: 180,
+      workingHysteresisMs: 2500,
+      snoozePresets: [10],
+    });
+    assert.equal(core.getSettings().prPollSeconds, 180);
+    core.resetFleetSettingKey(null);
+    const optAfterAllReset = core.getSettings();
+    assert.equal(optAfterAllReset.prPollSeconds, core.DEFAULT_SETTINGS.prPollSeconds);
+    assert.equal(optAfterAllReset.workingHysteresisMs, core.DEFAULT_SETTINGS.workingHysteresisMs);
+    assert.deepEqual(optAfterAllReset.snoozePresets, core.DEFAULT_SETTINGS.snoozePresets);
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { unloadGraceSeconds: 55 });
+    host.shared.set("keep.remoteMachineEffective", {
+      "gpu-box": { unloadGraceSeconds: 55 },
+      "legacy-v1": { unloadGraceSeconds: 88 },
+    });
+    // Remote peer snapshot/event must never overwrite local hub keep.fleetSettings,
+    // and legacy v1 peer snapshots (even if hub reserializes empty fleet_settings) keep v1 values.
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "core-local",
+          machines: {
+            "core-local": {
+              core_id: "core-local",
+              machine: null,
+              head_seq: 10,
+              settings: { unloadGraceSeconds: 10 },
+              settings_overrides: {},
+              fleet_settings: {},
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
+            "core-gpu": {
+              core_id: "core-gpu",
+              machine: "gpu-box",
+              head_seq: 9,
+              settings: { unloadGraceSeconds: 99 },
+              settings_overrides: {},
+              fleet_settings: { unloadGraceSeconds: 99 },
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
+            "core-legacy": {
+              core_id: "core-legacy",
+              machine: "legacy-v1",
+              head_seq: 7,
+              settings: { unloadGraceSeconds: 88, projectsBaseDir: "/legacy/repos" },
+              settings_overrides: { unloadGraceSeconds: 88, projectsBaseDir: "/legacy/repos" },
+              fleet_settings: {},
+              projects: {},
+              threads: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+              cleanup: {},
+            },
+          },
+          peers: [
+            { name: "gpu-box", core_id: "core-gpu", state: "connected", protocol_version: 2 },
+            { name: "legacy-v1", core_id: "core-legacy", state: "connected", protocol_version: 1 },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(
+      Object.keys(host.shared.get("keep.fleetSettings") || {}).length,
+      0,
+      "empty local fleet_settings clears stale cache and ignores lagging remote fleet_settings"
+    );
+    const gpuAfterSnap = core.getMachineSettings("gpu-box");
+    assert.equal(
+      gpuAfterSnap.unloadGraceSeconds,
+      core.DEFAULT_SETTINGS.unloadGraceSeconds,
+      "v2 peer clears stale peerEff when Fleet Common resets"
+    );
+    assert.equal(
+      gpuAfterSnap.prPollSeconds,
+      core.DEFAULT_SETTINGS.prPollSeconds,
+      "v2 peer retains default prPollSeconds when absent from Fleet Common"
+    );
+    assert.equal(
+      gpuAfterSnap.workingHysteresisMs,
+      core.DEFAULT_SETTINGS.workingHysteresisMs,
+      "v2 peer retains default workingHysteresisMs when absent from Fleet Common"
+    );
+    const legacyV1Snap = core.getMachineSettings("legacy-v1");
+    assert.equal(
+      legacyV1Snap.unloadGraceSeconds,
+      88,
+      "legacy v1 peer retains its configured settings even when snapshot includes empty fleet_settings"
+    );
+    assert.equal(legacyV1Snap.projectsBaseDir, "/legacy/repos", "legacy v1 peer retains configured paths");
+
+    // Reconnecting a peer from v2 down to v1 updates remoteV2Peers via peer.status and preserves v1 values on targeted snapshot
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-box", core_id: "core-gpu", state: "connected", protocol_version: 1 },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(host.shared.get("keep.remoteV2Peers")?.["gpu-box"], false, "peer.status clears stale v2 flag");
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "core-gpu",
+      data: {
+        snapshot: {
+          core_id: "core-gpu",
+          machine: "gpu-box",
+          head_seq: 15,
+          settings: { unloadGraceSeconds: 77, projectsBaseDir: "/gpu/v1-repos" },
+          settings_overrides: {},
+          projects: {},
+          threads: {},
+          git_cache: {},
+          pr_cache: {},
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const gpuDowngraded = core.getMachineSettings("gpu-box");
+    assert.equal(
+      gpuDowngraded.unloadGraceSeconds,
+      77,
+      "targeted snapshot after v2->v1 peer.status keeps downgraded v1 settings"
+    );
+    assert.equal(gpuDowngraded.projectsBaseDir, "/gpu/v1-repos");
+    core.stopDaemonSync({ disconnect: true });
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+    host.shared.delete("keep.remoteV2Peers");
+    host.shared.delete("keep.remoteMachineEffective");
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });
