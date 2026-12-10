@@ -13019,12 +13019,18 @@ assert.equal(
     assert.ok(aggText.includes(core.t("settings.cleanupRunning")), "24 (E1-agg): All scope reflects remote running");
     assert.ok(aggText.includes("@gpu-box · remote-task"), "24 (E1-agg): All scope includes remote lastRun entries");
 
-    // E2-local: Switching from remote host back to This computer updates agentInspectScope & invalidates agentsLoaded
+    // E2-local & E2-race: Switching back to local resets agentInspectScope & ignores stale in-flight remote probe
     perfView.selectTargetScope("gpu-box", perfCx);
-    perfView.agentsLoaded = true;
+    const inFlightRemote = perfView.refreshAgentsCheck("gpu-box");
     perfView.selectTargetScope(core.LOCAL_SCOPE_ID, perfCx);
     assert.equal(perfView.agentInspectScope, core.LOCAL_SCOPE_ID, "24 (E2-local): agentInspectScope resets to local");
     assert.equal(perfView.agentsLoaded, false, "24 (E2-local): agentsLoaded invalidates on return to local");
+    await inFlightRemote;
+    assert.equal(
+      perfView.agentsLoaded,
+      false,
+      "24 (E2-race): stale in-flight remote probe does not overwrite newly selected local scope"
+    );
     perfView.selectTargetScope(null, perfCx);
 
     // 1A-browse: All-scope Browse contracts $HOME paths to ~/, while local scope preserves exact picked path

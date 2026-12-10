@@ -359,6 +359,7 @@ export default class KeepSettings extends View {
   _rc!: SettingsRenderCache | null;
   agentsInfo!: Array<{ installed?: boolean } & Record<string, any>>;
   agentsLoaded!: boolean;
+  _agentProbeGen!: number;
   cliAgentSet!: Set<string>;
   agentMachine!: string | null;
   machineNotice!: string | null;
@@ -423,6 +424,7 @@ export default class KeepSettings extends View {
     this._bodyWidth = 900;
     this.agentsInfo = [];
     this.agentsLoaded = false;
+    this._agentProbeGen = 0;
     this.cliAgentSet = new Set<string>();
     this.agentMachine = this._targetScope && this._targetScope !== LOCAL_SCOPE_ID ? this._targetScope : null;
     this.machineNotice = null;
@@ -606,6 +608,7 @@ export default class KeepSettings extends View {
     if (this._targetScope && this.agentInspectScope !== this._targetScope) {
       this.agentInspectScope = this._targetScope;
       this.agentsLoaded = false;
+      this._agentProbeGen = (this._agentProbeGen || 0) + 1;
     }
     this.syncLocationInputsForScope();
     cx?.notify?.();
@@ -633,6 +636,8 @@ export default class KeepSettings extends View {
   async refreshAgentsCheck(targetScopeOverride: string | null = null): Promise<void> {
     if (!isKeepLayoutActive()) return;
     const inspectScope = targetScopeOverride || this.agentInspectScope || LOCAL_SCOPE_ID;
+    this._agentProbeGen = (this._agentProbeGen || 0) + 1;
+    const probeGen = this._agentProbeGen;
     const reqMachine = inspectScope === LOCAL_SCOPE_ID ? null : inspectScope;
     if (reqMachine && !getMachineHealth(reqMachine).online) {
       this.agentsInfo = [];
@@ -646,7 +651,14 @@ export default class KeepSettings extends View {
       knownAgents({ on: reqMachine }).catch(() => []),
       probeMachineAgents(reqMachine).catch(() => null),
     ]);
-    if (this._closed || !isKeepLayoutActive()) return;
+    if (
+      this._closed ||
+      !isKeepLayoutActive() ||
+      probeGen !== this._agentProbeGen ||
+      inspectScope !== (this.agentInspectScope || LOCAL_SCOPE_ID)
+    ) {
+      return;
+    }
     this.agentsInfo = Array.isArray(ka) ? ka : [];
     const nextCli = new Set<string>();
     for (const k of probeRes?.agents || []) {
@@ -4356,6 +4368,7 @@ export default class KeepSettings extends View {
       if (nextScope === activeInspect) return;
       this.agentInspectScope = nextScope;
       this.agentsLoaded = false;
+      this._agentProbeGen = (this._agentProbeGen || 0) + 1;
       this._scope?.spawn(async (c3, isClosed) => {
         await this.refreshAgentsCheck(nextScope);
         if (!isClosed()) c3.notify();
