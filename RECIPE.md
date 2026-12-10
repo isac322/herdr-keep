@@ -116,15 +116,15 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Built from
 
 - **Layout & Themes**: `layouts/keep.json`, `themes/keep.json`, `themes/keep-light.json`, `manifest.json`.
-- **Mods (21 total)**:
-  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-project-home` (`focusable: true`), `keep-dormant` (`focusable: true`), `keep-pane`, `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
-  - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
+- **Mods (23 total)**:
+  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-project-home` (`focusable: true`), `keep-dormant` (`focusable: true`), `keep-pane`, `keep-file-viewer` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
+  - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-file-picker`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
 - **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 2`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
 
 ## Watch out
 
-- Never copy `mods/keep-*` without building via `bun run build` and running `scripts/install.py` — mods depend on per-folder compiled copies of `keep_core.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`. Mods with `"linkHandler": true` in `manifest.json` (`keep-files`) also get `link.js` and `keep_links.js`.
+- Never copy `mods/keep-*` without building via `bun run build` and running `scripts/install.py` — mods depend on per-folder compiled copies of `keep_core.js`, `keep_file_stage.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`. Mods with `"linkHandler": true` in `manifest.json` (`keep-files`) also get `link.js` and `keep_links.js`.
 - Requires **Herdr `0.1.17+`** (`Settings → Look` layout options `pane_gaps`, `pane_header`, `inactive_pane_dim`, and `terminal_padding` apply on **Herdr App `0.1.19+`**; on `0.1.17`–`0.1.18`, the layout loads normally and ignores `options`).
 - On **Herdr `0.1.18+`**, while the window is hidden (`window().visible === false`), the sidebar's working-time tick and the Diff/Files folder-watch reloads pause and resume when the window shows; the daemon WebSocket, outbox, and notifications keep running. `0.1.17` keeps everything running.
 - Client requires `herdr-keepd` running locally (installed automatically by `scripts/install.py`); any remote `herdr-core` host that should sync projects/threads/diffs/PRs also needs `herdr-keepd` (`--daemon-only`). If a remote lacks it, the banner and **Settings → Machines** report `"keepd not installed"` with a one-click install prompt copy button.
@@ -132,7 +132,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 
 ## Done when
 
-1. `herdr-app check` passes cleanly across all 21 `keep-*` mods.
+1. `herdr-app check` passes cleanly across all 23 `keep-*` mods.
 2. `herdr-keepd status --json` prints `"running": true` with `"schema_range": {"min": 1, "max": 2}`.
 3. Switching layout with `herdr-app do layout.switch --name keep` (or `Ctrl+Shift+L` → `keep`) renders sidebar, header, and terminal panes without errors; `Ctrl+Shift+L` returns cleanly to any prior layout.
 4. Any connected remote hosts appear in **Settings → Machines** with `connected` status (or `keepd not installed` if `--daemon-only` has not been run on that remote yet).

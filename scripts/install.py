@@ -537,11 +537,30 @@ def validate_or_clean_layout_state(
             reason = "invalid layout state root"
         else:
             ids = collect_node_ids(root)
-            required_ids = {"sidebar", "work", "header", "sub-tabs", "work-content", "active-tab", "project-home"}
+            required_ids = {
+                "sidebar",
+                "work",
+                "header",
+                "work-content",
+                "work-stage",
+                "work-stage-row",
+                "terminal-col",
+                "sub-tabs",
+                "active-tab",
+                "file-stage",
+                "file-stage-bottom",
+                "project-home",
+            }
             if not required_ids.issubset(ids):
                 reason = f"missing required nodes {sorted(required_ids - ids)}"
             else:
-                dups = {m: c for m, c in collect_mod_counts(root).items() if m in expected_mods and c > 1}
+                exp_root = expected_layout.get("root", expected_layout) if isinstance(expected_layout, dict) else None
+                exp_counts = collect_mod_counts(exp_root) if isinstance(exp_root, dict) else {}
+                dups = {
+                    m: c
+                    for m, c in collect_mod_counts(root).items()
+                    if m in expected_mods and c > max(1, exp_counts.get(m, 1))
+                }
                 if dups:
                     reason = f"duplicated mod nodes detected ({dups})"
                 elif isinstance(expected_layout, dict):
@@ -934,6 +953,7 @@ def preflight_install(
                 js_root / "src" / "keep_schema_version.js",
                 js_root / "src" / "keep_client.js",
                 js_root / "src" / "keep_ui.js",
+                js_root / "src" / "keep_file_stage.js",
                 js_root / "src" / "keep_core.js",
                 js_root / "src" / "keep_i18n.js",
             ]
@@ -1460,6 +1480,7 @@ def main() -> int:
             schema_src = js_root / "src" / "keep_schema_version.js"
             client_src = js_root / "src" / "keep_client.js"
             ui_src = js_root / "src" / "keep_ui.js"
+            file_stage_src = js_root / "src" / "keep_file_stage.js"
             core_src = js_root / "src" / "keep_core.js"
             i18n_src = js_root / "src" / "keep_i18n.js"
             browser_src = js_root / "src" / "keep_folder_browser.js"
@@ -1474,26 +1495,41 @@ def main() -> int:
                 mod_dest.mkdir(parents=True, exist_ok=True)
                 rollback.snapshot_tree(mod_dest)
 
-                expected_js = {"main.js", "keep_schema_version.js", "keep_client.js", "keep_ui.js", "keep_core.js", "keep_i18n.js"}
+                expected_js = {
+                    "main.js",
+                    "keep_schema_version.js",
+                    "keep_client.js",
+                    "keep_ui.js",
+                    "keep_file_stage.js",
+                    "keep_links.js",
+                    "keep_core.js",
+                    "keep_i18n.js",
+                }
                 if entry.get("folderBrowser"):
                     expected_js.add("keep_folder_browser.js")
                 if entry.get("linkHandler"):
-                    expected_js.update({"keep_links.js", "link.js"})
+                    expected_js.add("link.js")
                 for existing_js in mod_dest.glob("*.js"):
                     if existing_js.name not in expected_js:
                         existing_js.unlink(missing_ok=True)
 
                 if entry.get("linkHandler"):
+                    if file_stage_src.is_file():
+                        copy_file_tracked(file_stage_src, mod_dest / "keep_file_stage.js", rollback)
                     copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
                     copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
                 else:
                     write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
+                    if links_src.is_file():
+                        copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
                 if schema_src.is_file():
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
                 if client_src.is_file():
                     copy_file_tracked(client_src, mod_dest / "keep_client.js", rollback)
                 if ui_src.is_file():
                     copy_file_tracked(ui_src, mod_dest / "keep_ui.js", rollback)
+                if file_stage_src.is_file():
+                    copy_file_tracked(file_stage_src, mod_dest / "keep_file_stage.js", rollback)
                 copy_file_tracked(core_src, mod_dest / "keep_core.js", rollback)
                 if i18n_src.is_file():
                     copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
