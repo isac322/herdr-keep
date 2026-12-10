@@ -926,14 +926,24 @@ impl Store {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        for (key, old_hex) in rows {
-            if let Some(new_hex) = crate::domain::project::remap_legacy_project_color(&old_hex) {
-                conn.execute(
-                    "UPDATE projects SET color = ?2 WHERE key = ?1 AND custom_color = 0",
-                    params![key, new_hex],
-                )?;
-            }
+        let updates: Vec<(String, String)> = rows
+            .into_iter()
+            .filter_map(|(key, old_hex)| {
+                crate::domain::project::remap_legacy_project_color(&old_hex)
+                    .map(|new_hex| (key, new_hex))
+            })
+            .collect();
+        if updates.is_empty() {
+            return Ok(());
         }
+        let tx = conn.unchecked_transaction()?;
+        for (key, new_hex) in updates {
+            tx.execute(
+                "UPDATE projects SET color = ?2 WHERE key = ?1 AND custom_color = 0",
+                params![key, new_hex],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

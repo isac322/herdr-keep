@@ -12729,6 +12729,16 @@ assert.equal(
       "light-plate"
     );
     assert.equal(
+      core.classifySvgPlateMode(
+        '<svg viewBox="0 0 16 16"><style>@media (prefers-color-scheme: dark){.a{fill:#fff}.b{stroke:#eee}}</style><path class="a" fill="#18191c"/></svg>'
+      ),
+      "light-plate"
+    );
+    assert.equal(
+      core.classifySvgPlateMode('<svg viewBox="0 0 16 16"><rect fill="#fafafa" width="16" height="2"/></svg>'),
+      "dark-plate"
+    );
+    assert.equal(
       core.classifySvgPlateMode('<svg viewBox="0 0 16 16"><rect fill="#fafafa" width="10" height="4"/></svg>'),
       "dark-plate"
     );
@@ -12736,6 +12746,8 @@ assert.equal(
       core.classifySvgPlateMode('<svg viewBox="0 0 16 16"><path fill="#E77B35" d="M0 0"/></svg>'),
       "mid-plate"
     );
+    const negPlate = core.deriveProjectPlateColors(null, -5, true);
+    assert.ok(negPlate.plateBg.startsWith("#") && negPlate.ink.startsWith("#"));
 
     const tmpFavUiApp = fs.mkdtempSync(path.join(os.tmpdir(), "keep-fav-ui-"));
     const prevUiAppHome = host.appHome;

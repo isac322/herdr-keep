@@ -1790,20 +1790,13 @@ pub async fn reconcile_local_with_forest(
             state.did_reconcile_legacy_favicons = true;
             let candidates: Vec<(String, String, String, String)> = cur_projects
                 .iter()
-                .filter_map(|(pkey, proj)| {
-                    let needs_refresh = proj.favicon_path.is_empty()
-                        || !proj.favicon_path.contains("-v2-")
-                        || !app_home.join(&proj.favicon_path).is_file();
-                    if needs_refresh && Path::new(&proj.folder).is_dir() {
-                        Some((
-                            pkey.clone(),
-                            proj.folder.clone(),
-                            proj.name.clone(),
-                            proj.favicon_path.clone(),
-                        ))
-                    } else {
-                        None
-                    }
+                .map(|(pkey, proj)| {
+                    (
+                        pkey.clone(),
+                        proj.folder.clone(),
+                        proj.name.clone(),
+                        proj.favicon_path.clone(),
+                    )
                 })
                 .collect();
             if !candidates.is_empty() {
@@ -1812,6 +1805,12 @@ pub async fn reconcile_local_with_forest(
                     candidates
                         .into_iter()
                         .filter_map(|(pkey, folder, name, prev_fav)| {
+                            let needs_refresh = prev_fav.is_empty()
+                                || !prev_fav.contains("-v2-")
+                                || !app_home_batch.join(&prev_fav).is_file();
+                            if !needs_refresh || !Path::new(&folder).is_dir() {
+                                return None;
+                            }
                             let next_fav = detect_project_favicon(&folder, &app_home_batch);
                             (next_fav != prev_fav).then_some((pkey, folder, name, next_fav))
                         })

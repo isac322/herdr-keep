@@ -1189,22 +1189,83 @@ function hexRelLuminance(hex: string): number | null {
   return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
 }
 
+function stripDarkMediaBlocks(src: string): string {
+  const re = /@media\s*\([^)]*prefers-color-scheme\s*:\s*dark[^)]*\)\s*\{/gi;
+  let out = "";
+  let cursor = 0;
+  let m: RegExpExecArray | null = re.exec(src);
+  while (m !== null) {
+    out += src.slice(cursor, m.index);
+    let i = m.index + m[0].length;
+    let depth = 1;
+    let quote = "";
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+      }
+      i++;
+    }
+    cursor = i;
+    re.lastIndex = i;
+    m = re.exec(src);
+  }
+  return out + src.slice(cursor);
+}
+
 export function classifySvgPlateMode(svgText: string): FaviconPlateMode {
   const sample = String(svgText || "").slice(0, 8192);
   const lower = sample.toLowerCase();
   if (!lower.includes("<svg")) return "raised";
   // Strip @media (prefers-color-scheme: dark) blocks because GPUI image() rasterizes default rules
-  const withoutDarkMedia = sample.replace(/@media\s*\([^)]*prefers-color-scheme\s*:\s*dark[^)]*\)\s*\{[^}]*\}/gi, "");
+  const withoutDarkMedia = stripDarkMediaBlocks(sample);
   // Self-contained tile if a leading <rect> paints a non-transparent full/near-full background
   const firstShape = withoutDarkMedia.match(/<(rect|path|circle|polygon|ellipse)\b([^>]*)>/i);
   if (firstShape && firstShape[1].toLowerCase() === "rect") {
     const attrs = firstShape[2];
     const fillMatch = attrs.match(/\bfill\s*=\s*["']([^"']+)["']/i);
     const wMatch = attrs.match(/\bwidth\s*=\s*["']([^"']+)["']/i);
+    const hMatch = attrs.match(/\bheight\s*=\s*["']([^"']+)["']/i);
     const fillVal = fillMatch ? fillMatch[1].trim().toLowerCase() : "";
     const wVal = wMatch ? wMatch[1].trim() : "";
+    const hVal = hMatch ? hMatch[1].trim() : "";
     const hasBgFill = fillVal && fillVal !== "none" && fillVal !== "transparent";
-    const isFullRect = wVal === "100%" || (!wVal.endsWith("%") && parseFloat(wVal) >= 14);
+    let isFullRect = false;
+    if (wVal === "100%" && hVal === "100%") {
+      isFullRect = true;
+    } else if (!wVal.endsWith("%") && !hVal.endsWith("%")) {
+      const rw = parseFloat(wVal);
+      const rh = parseFloat(hVal);
+      if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0) {
+        const svgOpen = withoutDarkMedia.match(/<svg\b([^>]*)>/i)?.[1] || "";
+        const vbMatch = svgOpen.match(
+          /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i
+        );
+        let refW = vbMatch ? parseFloat(vbMatch[1]) : NaN;
+        let refH = vbMatch ? parseFloat(vbMatch[2]) : NaN;
+        if (!(refW > 0 && refH > 0)) {
+          const swMatch = svgOpen.match(/\bwidth\s*=\s*["']([\d.]+)/i);
+          const shMatch = svgOpen.match(/\bheight\s*=\s*["']([\d.]+)/i);
+          refW = swMatch ? parseFloat(swMatch[1]) : NaN;
+          refH = shMatch ? parseFloat(shMatch[1]) : NaN;
+        }
+        if (refW > 0 && refH > 0) {
+          isFullRect = rw >= refW * 0.8 && rh >= refH * 0.8;
+        } else {
+          isFullRect = rw >= 14 && rh >= 14 && Math.min(rw, rh) / Math.max(rw, rh) >= 0.7;
+        }
+      }
+    }
     if (hasBgFill && isFullRect) {
       return "self";
     }
@@ -1220,9 +1281,7 @@ export function classifySvgPlateMode(svgText: string): FaviconPlateMode {
     else if (lum > 0.72) hasLight = true;
     else hasMid = true;
   }
-  if (hasDark && !hasLight && !hasMid) return "light-plate";
   if (hasDark && !hasLight) return "light-plate";
-  if (hasLight && !hasDark && !hasMid) return "dark-plate";
   if (hasLight && !hasDark) return "dark-plate";
   if (hasMid || (hasDark && hasLight)) return "mid-plate";
   return "raised";
@@ -1334,7 +1393,7 @@ export function deriveProjectPlateColors(
   const clean = colorOverride ? String(colorOverride).trim().toLowerCase() : "";
   const knownHue = clean ? HEX_TO_HUE.get(clean) : undefined;
   const approxHue = !knownHue && clean ? hexApproxHue(clean) : null;
-  const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[seedHash % CURATED_PROJECT_HUES.length];
+  const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[(seedHash >>> 0) % CURATED_PROJECT_HUES.length];
   if (isDark) {
     return {
       plateBg: oklchToHexSafe(0.27, 0.085, hue),

@@ -1972,8 +1972,47 @@ const FAVICON_LOGO_CANDIDATES: &[&str] = &[
 ];
 
 const MAX_FAVICON_BYTES: usize = 512 * 1024;
+const MAX_CONFIG_READ_BYTES: usize = 256 * 1024;
 const MAX_SUBAPP_ENTRIES: usize = 20;
 const MAX_HTML_SCAN_BYTES: usize = 32 * 1024;
+
+fn open_confined_file(canon_root: &Path, rel: &Path) -> Option<fs::File> {
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let canon_src = fs::canonicalize(canon_root.join(rel)).ok()?;
+    if !canon_src.starts_with(canon_root) || !canon_src.is_file() {
+        return None;
+    }
+    fs::File::open(&canon_src).ok()
+}
+
+fn read_confined_bytes_bounded(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel)?;
+    if file.metadata().ok()?.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(file, (max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_confined_prefix(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel)?;
+    let mut buf = Vec::new();
+    std::io::Read::take(file, max_bytes as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
 
 fn fnv1a_32_bytes(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -2205,12 +2244,17 @@ fn decode_percent_uri_bytes(raw: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &raw[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[i]);
@@ -2306,16 +2350,20 @@ fn subapp_prefixes(root: &Path) -> Vec<String> {
 
 fn tauri_icon_candidates(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return out;
+    };
     for rel_conf in [
         "tauri.conf.json",
         "src-tauri/tauri.conf.json",
         "desktop/src-tauri/tauri.conf.json",
     ] {
-        let p = root.join(rel_conf);
-        if !p.is_file() {
+        let Some(bytes) =
+            read_confined_bytes_bounded(&canon_root, Path::new(rel_conf), MAX_CONFIG_READ_BYTES)
+        else {
             continue;
-        }
-        let Ok(raw) = fs::read_to_string(&p) else {
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -2386,26 +2434,20 @@ enum HtmlIconCandidate {
 
 fn html_link_icon_candidates(root: &Path, prefixes: &[String]) -> Vec<HtmlIconCandidate> {
     let mut out = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return out;
+    };
     for prefix in prefixes {
         let rel_html = if prefix.is_empty() {
             "index.html".to_string()
         } else {
             format!("{}/index.html", prefix)
         };
-        let p = root.join(&rel_html);
-        if !p.is_file() {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&p) else {
+        let Some(buf) =
+            read_confined_prefix(&canon_root, Path::new(&rel_html), MAX_HTML_SCAN_BYTES)
+        else {
             continue;
         };
-        let mut buf = Vec::new();
-        if std::io::Read::take(file, MAX_HTML_SCAN_BYTES as u64)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            continue;
-        }
         let head = String::from_utf8_lossy(&buf);
         let head_limit = head
             .to_ascii_lowercase()
@@ -2598,12 +2640,18 @@ fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
     }
     let mut primary = Vec::new();
     let mut maskable = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
     for manifest_rel in manifests {
-        let mpath = root.join(&manifest_rel);
-        if !mpath.is_file() {
+        let Some(bytes) = read_confined_bytes_bounded(
+            &canon_root,
+            Path::new(&manifest_rel),
+            MAX_CONFIG_READ_BYTES,
+        ) else {
             continue;
-        }
-        let Ok(raw) = fs::read_to_string(&mpath) else {
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -2757,17 +2805,7 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         if is_excluded_icon_filename(&fname_low) {
             return None;
         }
-        if rel_path
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return None;
-        }
-        let canon_src = fs::canonicalize(canon_root.join(rel_path)).ok()?;
-        if !canon_src.starts_with(&canon_root) || !canon_src.is_file() {
-            return None;
-        }
-        let bytes = fs::read(&canon_src).ok()?;
+        let bytes = read_confined_bytes_bounded(&canon_root, rel_path, MAX_FAVICON_BYTES)?;
         let ext = if fname_low.ends_with(".svg") {
             "svg"
         } else if fname_low.ends_with(".png") {
@@ -3890,7 +3928,7 @@ mod tests {
         assert!(fav_inline.starts_with("keep-favicons/") && fav_inline.ends_with(".svg"));
 
         // 3. Diagram & services false-positive traps MUST return empty
-        let trap_diagram = tmp.path().join("homelab-trap");
+        let trap_diagram = tmp.path().join("infra-trap");
         fs::create_dir_all(trap_diagram.join("docs/diagram/assets")).unwrap();
         fs::write(
             trap_diagram.join("docs/diagram/assets/cloudflare-icon.png"),
@@ -3915,7 +3953,7 @@ mod tests {
         );
 
         // 4. Git LFS pointer stubs skipped in favor of real SVG in branding/
-        let lfs_repo = tmp.path().join("krema-like");
+        let lfs_repo = tmp.path().join("lfs-brand-repo");
         fs::create_dir_all(lfs_repo.join("website")).unwrap();
         fs::create_dir_all(lfs_repo.join("branding/logo")).unwrap();
         fs::write(
@@ -3924,14 +3962,49 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            lfs_repo.join("branding/logo/krema-like-icon.svg"),
+            lfs_repo.join("branding/logo/lfs-brand-repo-icon.svg"),
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#,
         )
         .unwrap();
         let fav_lfs = detect_project_favicon(&lfs_repo.to_string_lossy(), &app_home);
         assert!(fav_lfs.starts_with("keep-favicons/") && fav_lfs.ends_with(".svg"));
 
-        // 5. PNG-in-ICO extracted; BMP-in-ICO rejected cleanly
+        // 5. Multi-byte UTF-8 after '%' never panics in decode_percent_uri_bytes
+        assert_eq!(
+            decode_percent_uri_bytes("100%✓%aé%3C"),
+            b"100%\xe2\x9c\x93%a\xc3\xa9<".to_vec()
+        );
+
+        // 6. External symlink index.html inline data URI is blocked
+        #[cfg(unix)]
+        {
+            let ext_html = tmp.path().join("external-index.html");
+            fs::write(
+                &ext_html,
+                r#"<html><head><link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20viewBox%3D%270%200%2016%2016%27%3E%3Ccircle%20cx%3D%278%27%20cy%3D%278%27%20r%3D%276%27/%3E%3C/svg%3E"></head></html>"#,
+            )
+            .unwrap();
+            let sym_repo = tmp.path().join("sym-html-repo");
+            fs::create_dir_all(&sym_repo).unwrap();
+            std::os::unix::fs::symlink(&ext_html, sym_repo.join("index.html")).unwrap();
+            assert_eq!(
+                detect_project_favicon(&sym_repo.to_string_lossy(), &app_home),
+                ""
+            );
+        }
+
+        // 7. Oversized favicon > 512 KiB is rejected cleanly
+        let big_repo = tmp.path().join("oversized-repo");
+        fs::create_dir_all(&big_repo).unwrap();
+        let mut oversized_png = make_png(64, 64);
+        oversized_png.resize(MAX_FAVICON_BYTES + 128, 0);
+        fs::write(big_repo.join("favicon.png"), &oversized_png).unwrap();
+        assert_eq!(
+            detect_project_favicon(&big_repo.to_string_lossy(), &app_home),
+            ""
+        );
+
+        // 8. PNG-in-ICO extracted; BMP-in-ICO rejected cleanly
         let png_bytes = make_png(32, 32);
         let mut png_ico = vec![0, 0, 1, 0, 1, 0];
         let entry_offset = 22u32;
