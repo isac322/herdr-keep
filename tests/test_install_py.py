@@ -98,10 +98,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, mod.json, main.js
+        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, mod.json, main.js
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
+            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
 
         # Layout preview SVG is installed and recorded in the ledger
@@ -118,7 +118,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         # The terminal link handler ships with keep-files only, and its rules reach mod.json.
         files_dir = self.app_home / "mods" / "keep-files"
-        for req in ("link.js", "keep_links.js"):
+        for req in ("link.js", "keep_links.js", "keep_file_stage.js"):
             self.assertTrue((files_dir / req).is_file(), f"Missing {req} in keep-files")
         files_manifest = json.loads((files_dir / "mod.json").read_text(encoding="utf-8"))
         self.assertEqual(files_manifest["link_handlers"], [{"kind": "file", "pattern": "."}])
@@ -508,9 +508,11 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing_ph.returncode, 0, proc_missing_ph.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing_ph.stdout)
-        self.assertEqual(len(EXPECTED_MODS), 21)
+        self.assertEqual(len(EXPECTED_MODS), 23)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
         self.assertIn("keep-project-home", EXPECTED_MODS)
+        self.assertIn("keep-file-viewer", EXPECTED_MODS)
+        self.assertIn("keep-file-picker", EXPECTED_MODS)
 
     def test_legacy_existing_preview_is_backed_up_and_restored_on_uninstall(self):
         # Legacy install without layoutPreview ledger entry, but user-authored layouts/keep.svg

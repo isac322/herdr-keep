@@ -21,6 +21,7 @@ const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
+const FILE_STAGE_PATH = path.join(JS_ROOT, "src", "keep_file_stage.js");
 const CORE_PATH = path.join(JS_ROOT, "src", "keep_core.js");
 const I18N_PATH = path.join(JS_ROOT, "src", "keep_i18n.js");
 const rawSchemaSrc = fs.readFileSync(SCHEMA_PATH, "utf8");
@@ -371,6 +372,8 @@ const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaM
 mockModules["./keep_client.js"] = clientMod;
 const uiMod = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18nMod, "./keep_client.js": clientMod });
 mockModules["./keep_ui.js"] = uiMod;
+const fileStageMod = loadEsmInVm(FILE_STAGE_PATH);
+mockModules["./keep_file_stage.js"] = fileStageMod;
 
 function loadCore() {
   return loadEsmInVm(CORE_PATH);
@@ -4635,12 +4638,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     if (customWsMod) clientExtra.websocket = customWsMod;
     const client = loadEsmInVm(CLIENT_PATH, clientExtra, { omitGlobals: omit });
     const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client }, { omitGlobals: omit });
+    const fileStage = loadEsmInVm(FILE_STAGE_PATH, {}, { omitGlobals: omit });
     const coreQjs = loadEsmInVm(
       CORE_PATH,
       {
         "./keep_schema_version.js": schema,
         "./keep_client.js": client,
         "./keep_ui.js": ui,
+        "./keep_file_stage.js": fileStage,
         "./keep_i18n.js": i18n,
       },
       { omitGlobals: omit }
@@ -6273,10 +6278,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const i18n = loadEsmInVm(I18N_PATH);
     const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
     const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client });
+    const fileStage = loadEsmInVm(FILE_STAGE_PATH);
     const coreQjs = loadEsmInVm(CORE_PATH, {
       "./keep_schema_version.js": schema,
       "./keep_client.js": client,
       "./keep_ui.js": ui,
+      "./keep_file_stage.js": fileStage,
       "./keep_i18n.js": i18n,
     });
     return { client, coreQjs };
@@ -6500,11 +6507,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const i18n = loadEsmInVm(I18N_PATH);
     const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
     const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client });
+    const fileStage = loadEsmInVm(FILE_STAGE_PATH);
     return {
       core: loadEsmInVm(CORE_PATH, {
         "./keep_schema_version.js": schema,
         "./keep_client.js": client,
         "./keep_ui.js": ui,
+        "./keep_file_stage.js": fileStage,
         "./keep_i18n.js": i18n,
       }),
       ui,
