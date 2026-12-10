@@ -2246,6 +2246,7 @@ impl Hub {
                 let existing_favicon_fresh =
                     self.store.get_project(&key).ok().flatten().and_then(|p| {
                         let valid_file = !p.favicon_path.is_empty()
+                            && p.favicon_path.contains("-v2-")
                             && self.paths.app_home.join(&p.favicon_path).is_file();
                         let fresh = now.saturating_sub(p.favicon_checked_at) < 86_400_000;
                         (valid_file && fresh).then_some(p.favicon_path)

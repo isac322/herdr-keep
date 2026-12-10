@@ -4,6 +4,7 @@ import os
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 
 WRAP_STROKE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>\n'
+WRAP_SIGIL = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">{body}</svg>\n'
 
 ICONS = {
     "sidebar": '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/>',
@@ -69,13 +70,35 @@ ICONS = {
     "folder-git": '<path d="M18 19a5 5 0 0 1-5-5v8"/><path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v5"/><circle cx="13" cy="12" r="2"/><circle cx="20" cy="19" r="2"/>',
 }
 
+SIGIL_ICONS = {
+    "sigil-01": '<rect x="3" y="3" width="3" height="10" rx="0.6"/><rect x="10" y="3" width="3" height="10" rx="0.6"/><rect x="5" y="6.5" width="6" height="3"/>',
+    "sigil-02": '<path d="M8 2.5L13.5 8L8 13.5L2.5 8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><polygon points="8,5.4 10.6,8 8,10.6 5.4,8"/>',
+    "sigil-03": '<path d="M8 2.5L12.8 5.25V10.75L8 13.5L3.2 10.75V5.25Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><line x1="8" y1="2.8" x2="8" y2="13.2" stroke="currentColor" stroke-width="1.5"/>',
+    "sigil-04": '<circle cx="8" cy="8" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="10 4.5"/><circle cx="8" cy="8" r="2"/>',
+    "sigil-05": '<rect x="3" y="3" width="2.8" height="2.8" rx="0.5"/><rect x="10.2" y="3" width="2.8" height="2.8" rx="0.5"/><rect x="3" y="6.6" width="10" height="2.8" rx="0.5"/><rect x="6.6" y="10.2" width="2.8" height="2.8" rx="0.5"/>',
+    "sigil-06": '<path d="M3.5 6.8L8 3.2L12.5 6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.5 11.4L8 7.8L12.5 11.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    "sigil-07": '<rect x="6.7" y="3" width="2.6" height="10" rx="0.6"/><rect x="3" y="6.7" width="10" height="2.6" rx="0.6"/><circle cx="4" cy="4" r="1.1"/><circle cx="12" cy="12" r="1.1"/>',
+    "sigil-08": '<path d="M8 2.5L13 5.4V10.6L8 13.5L3 10.6V5.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M3.2 5.5L8 8.2L12.8 5.5M8 8.2V13.3" fill="none" stroke="currentColor" stroke-width="1.4"/>',
+    "sigil-09": '<rect x="3" y="7" width="2.2" height="6" rx="0.5"/><rect x="6.9" y="3.2" width="2.2" height="9.8" rx="0.5"/><rect x="10.8" y="5.5" width="2.2" height="7.5" rx="0.5"/>',
+    "sigil-10": '<path d="M4 13V7.5a4 4 0 0 1 8 0V13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="8.5" r="1.5"/>',
+    "sigil-11": '<rect x="3.2" y="3.2" width="4" height="4" rx="0.8"/><rect x="8.8" y="3.2" width="4" height="4" rx="0.8"/><rect x="3.2" y="8.8" width="4" height="4" rx="0.8"/><circle cx="10.8" cy="10.8" r="2"/>',
+    "sigil-12": '<path d="M8 2.4L9.6 6.4L13.6 8L9.6 9.6L8 13.6L6.4 9.6L2.4 8L6.4 6.4Z"/>',
+    "sigil-13": '<path d="M6 3.5H4V12.5H6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 3.5H12V12.5H10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><rect x="6.8" y="6.2" width="2.4" height="3.6" rx="0.5"/>',
+    "sigil-14": '<circle cx="8" cy="4" r="1.7"/><circle cx="4.3" cy="11.2" r="1.7"/><circle cx="11.7" cy="11.2" r="1.7"/><path d="M8 4L4.3 11.2H11.7Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>',
+    "sigil-15": '<path d="M3.5 3.5H12.5L8 8L12.5 12.5H3.5L8 8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>',
+    "sigil-16": '<rect x="3" y="3" width="10" height="10" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="6" y="6" width="4" height="4" rx="0.8"/>',
+}
+
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     for name, body in ICONS.items():
         with open(os.path.join(OUT_DIR, f"{name}.svg"), "w") as f:
             f.write(WRAP_STROKE.format(body=body))
-    print(f"Wrote {len(ICONS)} SVG icons to {OUT_DIR}")
+    for name, body in SIGIL_ICONS.items():
+        with open(os.path.join(OUT_DIR, f"{name}.svg"), "w") as f:
+            f.write(WRAP_SIGIL.format(body=body))
+    print(f"Wrote {len(ICONS)} stroke SVG icons and {len(SIGIL_ICONS)} sigil SVG icons to {OUT_DIR}")
 
 
 if __name__ == "__main__":

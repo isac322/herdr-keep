@@ -3094,9 +3094,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // #05: OKLCH 32-color palette non-collision, setProjectColor, & renameProject
   assert.match(core.oklchToHex(0.5, 0.14, 210), /^#[0-9a-f]{6}$/i);
+  assert.match(core.oklchToHexSafe(0.62, 0.16, 138), /^#[0-9a-f]{6}$/i);
   assert.equal(core.PROJECT_RING1_COLORS.length, 16);
   assert.equal(core.PROJECT_RING2_COLORS.length, 16);
   assert.equal(core.PROJECT_PALETTE.length, 32);
+  assert.equal(core.PROJECT_SIGIL_ICONS.length, 16);
   const pickedSet = [];
   for (let i = 0; i < 32; i++) {
     pickedSet.push(core.pickDistinctProjectColor(pickedSet, `proj-${i}`));
@@ -6863,6 +6865,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           `C(${themeLabel}): ${fgKey} (${pal[fgKey]}) on ${bgKey} (${pal[bgKey]}) contrast=${cr.toFixed(2)} < 4.5`
         );
       }
+    }
+  }
+
+  // Project icon OKLCH Tinted Plate contrast >= 4.5:1 across all 32 palette colors in dark & light themes
+  for (const isDark of [true, false]) {
+    for (let i = 0; i < core.PROJECT_PALETTE.length; i++) {
+      const plate = core.deriveProjectPlateColors(core.PROJECT_PALETTE[i], i, isDark);
+      const cr = contrastRatio(plate.ink, plate.plateBg);
+      assert.ok(
+        cr >= 4.5,
+        `Project plate (${isDark ? "dark" : "light"}) #${i} ink ${plate.ink} on ${plate.plateBg} contrast=${cr.toFixed(2)} < 4.5`
+      );
     }
   }
 

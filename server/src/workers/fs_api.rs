@@ -1932,13 +1932,17 @@ pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
 }
 
 const FAVICON_CANDIDATES_PRE_LOGO: &[&str] = &[
+    ".herdr/icon.svg",
+    ".herdr/icon.png",
+    ".idea/icon.svg",
+    ".idea/icon.png",
     "favicon.svg",
     "public/favicon.svg",
+    "static/favicon.svg",
     "assets/favicon.svg",
     "docs/favicon.svg",
     "app/favicon.svg",
     "src/assets/favicon.svg",
-    "static/favicon.svg",
     "web/favicon.svg",
     "public/icon.svg",
     "app/icon.svg",
@@ -1946,6 +1950,7 @@ const FAVICON_CANDIDATES_PRE_LOGO: &[&str] = &[
     "assets/icon.svg",
     "favicon.png",
     "public/favicon.png",
+    "static/favicon.png",
     "assets/favicon.png",
     "public/icon.png",
     "app/icon.png",
@@ -1954,19 +1959,72 @@ const FAVICON_CANDIDATES_PRE_LOGO: &[&str] = &[
     "icon.png",
     "public/apple-touch-icon.png",
     "apple-touch-icon.png",
+    "app/apple-icon.png",
+    "src/app/apple-icon.png",
+    "public/apple-icon.png",
 ];
 
-const FAVICON_LOGO_CANDIDATES: &[&str] = &["docs/public/logo.svg", "assets/logo.svg", "logo.svg"];
+const FAVICON_LOGO_CANDIDATES: &[&str] = &[
+    "docs/public/logo.svg",
+    "public/logo.svg",
+    "assets/logo.svg",
+    "logo.svg",
+];
 
 const MAX_FAVICON_BYTES: usize = 512 * 1024;
+const MAX_CONFIG_READ_BYTES: usize = 256 * 1024;
+const MAX_SUBAPP_ENTRIES: usize = 20;
+const MAX_HTML_SCAN_BYTES: usize = 32 * 1024;
 
-fn fnv1a_32(input: &str) -> u32 {
+fn open_confined_file(canon_root: &Path, rel: &Path) -> Option<fs::File> {
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let canon_src = fs::canonicalize(canon_root.join(rel)).ok()?;
+    if !canon_src.starts_with(canon_root) || !canon_src.is_file() {
+        return None;
+    }
+    fs::File::open(&canon_src).ok()
+}
+
+fn read_confined_bytes_bounded(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel)?;
+    if file.metadata().ok()?.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(file, (max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_confined_prefix(canon_root: &Path, rel: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = open_confined_file(canon_root, rel)?;
+    let mut buf = Vec::new();
+    std::io::Read::take(file, max_bytes as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+fn fnv1a_32_bytes(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
-    for b in input.as_bytes() {
+    for b in bytes {
         hash ^= *b as u32;
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+fn fnv1a_32(input: &str) -> u32 {
+    fnv1a_32_bytes(input.as_bytes())
 }
 
 fn is_square_like_ratio(w: f64, h: f64) -> bool {
@@ -2018,17 +2076,27 @@ pub fn is_square_like_favicon(bytes: &[u8], ext: &str) -> bool {
     if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
         return false;
     }
+    if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
+        return false;
+    }
     if ext == "png" {
         if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
             return false;
         }
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return is_square_like_ratio(w as f64, h as f64);
+        return w >= 16 && h >= 16 && is_square_like_ratio(w as f64, h as f64);
     }
     if ext == "svg" {
         let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
         let lower = head.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        if trimmed.starts_with("<!doctype") || trimmed.starts_with("<html") {
+            return false;
+        }
+        if lower.contains("href=\"http") || lower.contains("href='http") {
+            return false;
+        }
         let Some(svg_start) = lower.find("<svg") else {
             return false;
         };
@@ -2059,19 +2127,531 @@ pub fn is_square_like_favicon(bytes: &[u8], ext: &str) -> bool {
     false
 }
 
-fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for manifest_rel in [
-        "manifest.json",
-        "public/manifest.json",
-        "public/site.webmanifest",
-        "app/manifest.webmanifest",
-    ] {
-        let mpath = root.join(manifest_rel);
-        if !mpath.is_file() {
+fn is_excluded_icon_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".turbo"
+            | ".cache"
+            | "vendor"
+            | "fixtures"
+            | "testdata"
+            | "test"
+            | "tests"
+            | "__tests__"
+            | "e2e"
+            | "diagram"
+            | "diagrams"
+            | "d2"
+            | "screenshots"
+            | "services"
+            | ".keep-worktrees"
+    )
+}
+
+fn has_excluded_icon_segment(rel: &str) -> bool {
+    Path::new(rel).components().any(|c| match c {
+        std::path::Component::Normal(os) => os.to_str().is_some_and(is_excluded_icon_dir),
+        _ => true,
+    })
+}
+
+fn is_excluded_icon_filename(fname_lower: &str) -> bool {
+    const BANNED_SUBSTRS: &[&str] = &[
+        "wordmark",
+        "lockup",
+        "stacked",
+        "inline",
+        "horizontal",
+        "banner",
+        "social",
+        "wallpaper",
+        "screenshot",
+        "mono-black",
+        "mono-white",
+        "currentcolor",
+        "cloudflare-",
+        "aws-",
+        "gcp-",
+        "azure-",
+        "k8s-",
+        "kubernetes-",
+    ];
+    if BANNED_SUBSTRS.iter().any(|s| fname_lower.contains(s)) {
+        return true;
+    }
+    fname_lower.starts_with("og-") || fname_lower.starts_with("og.") || fname_lower.contains("-og.")
+}
+
+fn extract_largest_png_from_ico(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 6 || bytes.len() > MAX_FAVICON_BYTES {
+        return None;
+    }
+    if bytes[0..4] != [0, 0, 1, 0] {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let max_entries = count.min(16);
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..max_entries {
+        let off = 6 + i * 16;
+        if off + 16 > bytes.len() {
+            break;
+        }
+        let w = if bytes[off] == 0 {
+            256u32
+        } else {
+            bytes[off] as u32
+        };
+        let h = if bytes[off + 1] == 0 {
+            256u32
+        } else {
+            bytes[off + 1] as u32
+        };
+        let sz = u32::from_le_bytes([
+            bytes[off + 8],
+            bytes[off + 9],
+            bytes[off + 10],
+            bytes[off + 11],
+        ]) as usize;
+        let data_off = u32::from_le_bytes([
+            bytes[off + 12],
+            bytes[off + 13],
+            bytes[off + 14],
+            bytes[off + 15],
+        ]) as usize;
+        if sz < 24 || data_off.checked_add(sz).is_none_or(|end| end > bytes.len()) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&mpath) else {
+        let slice = &bytes[data_off..data_off + sz];
+        if slice.starts_with(b"\x89PNG\r\n\x1a\n") && is_square_like_favicon(slice, "png") {
+            let area = w.saturating_mul(h);
+            if best.is_none_or(|(b_area, _)| area > b_area) {
+                best = Some((area, slice));
+            }
+        }
+    }
+    best.map(|(_, s)| s.to_vec())
+}
+
+fn decode_percent_uri_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if (clean.len() & 3) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for idx in (0..clean.len()).step_by(4) {
+        let a = val(clean[idx])?;
+        let b = val(clean[idx + 1])?;
+        out.push((a << 2) | (b >> 4));
+        if clean[idx + 2] != b'=' {
+            let c = val(clean[idx + 2])?;
+            out.push((b << 4) | (c >> 2));
+            if clean[idx + 3] != b'=' {
+                let d = val(clean[idx + 3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_svg_data_uri(uri: &str) -> Option<Vec<u8>> {
+    let lower = uri.to_ascii_lowercase();
+    let rest = if lower.starts_with("data:image/svg+xml") {
+        let comma = uri.find(',')?;
+        let meta = &lower[..comma];
+        let payload = &uri[comma + 1..];
+        if meta.contains(";base64") {
+            decode_base64_std(payload)?
+        } else {
+            decode_percent_uri_bytes(payload)
+        }
+    } else {
+        return None;
+    };
+    is_square_like_favicon(&rest, "svg").then_some(rest)
+}
+
+fn subapp_prefixes(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "", "app", "src/app", "web", "desktop", "site", "website", "docs",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    for container in ["apps", "packages"] {
+        let dir = root.join(container);
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| !is_excluded_icon_dir(n) && !n.starts_with('.'))
+            .collect();
+        names.sort_by_key(|n| {
+            let low = n.to_ascii_lowercase();
+            let prio = if matches!(low.as_str(), "app" | "web" | "frontend" | "client") {
+                0
+            } else if matches!(low.as_str(), "docs" | "landing") {
+                2
+            } else {
+                1
+            };
+            (prio, low)
+        });
+        for name in names.into_iter().take(MAX_SUBAPP_ENTRIES) {
+            out.push(format!("{}/{}", container, name));
+        }
+    }
+    out
+}
+
+fn tauri_icon_candidates(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return out;
+    };
+    for rel_conf in [
+        "tauri.conf.json",
+        "src-tauri/tauri.conf.json",
+        "desktop/src-tauri/tauri.conf.json",
+    ] {
+        let Some(bytes) =
+            read_confined_bytes_bounded(&canon_root, Path::new(rel_conf), MAX_CONFIG_READ_BYTES)
+        else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let base_dir = Path::new(rel_conf).parent().unwrap_or(Path::new(""));
+        let mut icons: Vec<String> = Vec::new();
+        if let Some(arr) = parsed
+            .get("bundle")
+            .and_then(|b| b.get("icon"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    icons.push(s.to_string());
+                }
+            }
+        } else if let Some(s) = parsed
+            .get("bundle")
+            .and_then(|b| b.get("icon"))
+            .and_then(|v| v.as_str())
+        {
+            icons.push(s.to_string());
+        }
+        // Prefer .svg first, then generic icon.png, then other .png
+        icons.sort_by_key(|s| {
+            let low = s.to_ascii_lowercase();
+            if low.ends_with(".svg") {
+                0
+            } else if low.ends_with("/icon.png") || low == "icon.png" {
+                1
+            } else if low.ends_with(".png") {
+                2
+            } else {
+                3
+            }
+        });
+        for src in icons {
+            let clean = src.trim().trim_start_matches("./");
+            if clean.is_empty()
+                || clean.contains("..")
+                || clean.contains('\\')
+                || clean.starts_with('/')
+            {
+                continue;
+            }
+            let low = clean.to_ascii_lowercase();
+            if !(low.ends_with(".svg") || low.ends_with(".png")) {
+                continue;
+            }
+            let joined = if base_dir.as_os_str().is_empty() {
+                clean.to_string()
+            } else {
+                base_dir.join(clean).to_string_lossy().into_owned()
+            };
+            if !has_excluded_icon_segment(&joined) && !out.contains(&joined) {
+                out.push(joined);
+            }
+        }
+    }
+    out
+}
+
+enum HtmlIconCandidate {
+    RelPath(String),
+    InlineSvg(Vec<u8>),
+}
+
+fn html_link_icon_candidates(root: &Path, prefixes: &[String]) -> Vec<HtmlIconCandidate> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return out;
+    };
+    for prefix in prefixes {
+        let rel_html = if prefix.is_empty() {
+            "index.html".to_string()
+        } else {
+            format!("{}/index.html", prefix)
+        };
+        let Some(buf) =
+            read_confined_prefix(&canon_root, Path::new(&rel_html), MAX_HTML_SCAN_BYTES)
+        else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buf);
+        let head_limit = head
+            .to_ascii_lowercase()
+            .find("</head>")
+            .unwrap_or(head.len());
+        let scan = &head[..head_limit];
+        let lower = scan.to_ascii_lowercase();
+        let mut pos = 0usize;
+        while let Some(rel_start) = lower[pos..].find("<link") {
+            let tag_start = pos + rel_start;
+            let Some(rel_end) = lower[tag_start..].find('>') else {
+                break;
+            };
+            let tag = &scan[tag_start..=tag_start + rel_end];
+            pos = tag_start + rel_end + 1;
+            let Some(rel_attr) = extract_svg_attr(tag, "rel") else {
+                continue;
+            };
+            let rel_low = rel_attr.to_ascii_lowercase();
+            let is_icon = rel_low
+                .split_whitespace()
+                .any(|tok| tok == "icon" || tok == "apple-touch-icon");
+            if !is_icon {
+                continue;
+            }
+            let Some(href_raw) = extract_svg_attr(tag, "href") else {
+                continue;
+            };
+            let href = href_raw.trim();
+            if href.to_ascii_lowercase().starts_with("data:image/svg+xml") {
+                if let Some(svg_bytes) = decode_svg_data_uri(href) {
+                    out.push(HtmlIconCandidate::InlineSvg(svg_bytes));
+                }
+                continue;
+            }
+            let clean = href.split(['?', '#']).next().unwrap_or("").trim();
+            if clean.is_empty()
+                || clean.contains("://")
+                || clean.starts_with("//")
+                || clean.contains("..")
+                || clean.contains('\\')
+            {
+                continue;
+            }
+            let low = clean.to_ascii_lowercase();
+            if !(low.ends_with(".svg") || low.ends_with(".png") || low.ends_with(".ico")) {
+                continue;
+            }
+            let stripped = clean.trim_start_matches("./").trim_start_matches('/');
+            if stripped.is_empty() {
+                continue;
+            }
+            let base_dir = Path::new(&rel_html).parent().unwrap_or(Path::new(""));
+            if clean.starts_with('/') {
+                for sub_base in ["public", "static", ""] {
+                    let candidate = if base_dir.as_os_str().is_empty() {
+                        if sub_base.is_empty() {
+                            stripped.to_string()
+                        } else {
+                            format!("{}/{}", sub_base, stripped)
+                        }
+                    } else if sub_base.is_empty() {
+                        base_dir.join(stripped).to_string_lossy().into_owned()
+                    } else {
+                        base_dir
+                            .join(sub_base)
+                            .join(stripped)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    if !has_excluded_icon_segment(&candidate) {
+                        out.push(HtmlIconCandidate::RelPath(candidate));
+                    }
+                }
+            } else {
+                let candidate = if base_dir.as_os_str().is_empty() {
+                    stripped.to_string()
+                } else {
+                    base_dir.join(stripped).to_string_lossy().into_owned()
+                };
+                if !has_excluded_icon_segment(&candidate) {
+                    out.push(HtmlIconCandidate::RelPath(candidate));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn brand_dir_candidates(root: &Path) -> Vec<String> {
+    let repo_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut matches: Vec<(u8, String)> = Vec::new();
+    for bdir in ["branding", "brand", "design", "assets/brand"] {
+        let start = root.join(bdir);
+        if !start.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(start, 0usize)];
+        while let Some((cur, depth)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if ft.is_dir() {
+                    if depth < 2 && !is_excluded_icon_dir(&name) && !name.starts_with('.') {
+                        stack.push((entry.path(), depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let low = name.to_ascii_lowercase();
+                if !(low.ends_with(".svg") || low.ends_with(".png")) {
+                    continue;
+                }
+                if is_excluded_icon_filename(&low) {
+                    continue;
+                }
+                let stem = low
+                    .strip_suffix(".svg")
+                    .or_else(|| low.strip_suffix(".png"))
+                    .unwrap_or(&low);
+                let rank = if !repo_name.is_empty()
+                    && (stem == format!("{}-icon", repo_name)
+                        || stem == format!("{}-mark", repo_name)
+                        || stem == format!("{}-logo", repo_name))
+                {
+                    if low.ends_with(".svg") {
+                        0
+                    } else {
+                        1
+                    }
+                } else if matches!(
+                    stem,
+                    "icon-app" | "icon-small" | "mark-color" | "favicon" | "icon" | "logo"
+                ) {
+                    if low.ends_with(".svg") {
+                        2
+                    } else {
+                        3
+                    }
+                } else {
+                    continue;
+                };
+                if let Ok(rel) = entry.path().strip_prefix(root) {
+                    let rel_s = rel.to_string_lossy().into_owned();
+                    if !has_excluded_icon_segment(&rel_s) {
+                        matches.push((rank, rel_s));
+                    }
+                }
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().map(|(_, p)| p).collect()
+}
+
+fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
+    let mut manifests = vec![
+        "manifest.json".to_string(),
+        "manifest.webmanifest".to_string(),
+        "site.webmanifest".to_string(),
+        "public/manifest.json".to_string(),
+        "public/manifest.webmanifest".to_string(),
+        "public/site.webmanifest".to_string(),
+        "static/manifest.json".to_string(),
+        "app/manifest.webmanifest".to_string(),
+        "site/public/site.webmanifest".to_string(),
+        "site/public/manifest.webmanifest".to_string(),
+        "web/public/manifest.json".to_string(),
+        "website/site.webmanifest".to_string(),
+    ];
+    for prefix in subapp_prefixes(root) {
+        if prefix.starts_with("apps/") || prefix.starts_with("packages/") {
+            manifests.push(format!("{}/public/manifest.json", prefix));
+            manifests.push(format!("{}/public/site.webmanifest", prefix));
+            manifests.push(format!("{}/public/manifest.webmanifest", prefix));
+        }
+    }
+    let mut primary = Vec::new();
+    let mut maskable = Vec::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    for manifest_rel in manifests {
+        let Some(bytes) = read_confined_bytes_bounded(
+            &canon_root,
+            Path::new(&manifest_rel),
+            MAX_CONFIG_READ_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -2080,11 +2660,16 @@ fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
         let Some(icons) = parsed.get("icons").and_then(|v| v.as_array()) else {
             continue;
         };
-        let base_dir = Path::new(manifest_rel).parent().unwrap_or(Path::new(""));
+        let base_dir = Path::new(&manifest_rel).parent().unwrap_or(Path::new(""));
         for item in icons {
             let Some(src) = item.get("src").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let purpose = item
+                .get("purpose")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let clean = src.split(['?', '#']).next().unwrap_or("").trim();
             if clean.is_empty()
                 || clean.contains("://")
@@ -2104,28 +2689,34 @@ fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
                     && p.components()
                         .all(|c| matches!(c, std::path::Component::Normal(_)))
             };
+            let target = if purpose == "maskable" {
+                &mut maskable
+            } else {
+                &mut primary
+            };
             if stripped.starts_with('/') {
                 let abs_sub = stripped.trim_start_matches('/');
                 let abs_path = Path::new(abs_sub);
                 if is_safe_rel(abs_path) {
-                    out.push(abs_sub.to_string());
                     if !base_dir.as_os_str().is_empty() {
-                        out.push(base_dir.join(abs_sub).to_string_lossy().into_owned());
+                        target.push(base_dir.join(abs_sub).to_string_lossy().into_owned());
                     }
+                    target.push(abs_sub.to_string());
                 }
             } else {
                 let rel_path = Path::new(stripped);
                 if is_safe_rel(rel_path) {
                     if base_dir.as_os_str().is_empty() {
-                        out.push(stripped.to_string());
+                        target.push(stripped.to_string());
                     } else {
-                        out.push(base_dir.join(stripped).to_string_lossy().into_owned());
+                        target.push(base_dir.join(stripped).to_string_lossy().into_owned());
                     }
                 }
             }
         }
     }
-    out
+    primary.extend(maskable);
+    primary
 }
 
 pub fn validate_cached_favicon_rel_path(rel_path: &str) -> Result<String, String> {
@@ -2181,51 +2772,152 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         span.record("found", false);
         return String::new();
     };
-    let mut candidates: Vec<String> = FAVICON_CANDIDATES_PRE_LOGO
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+
+    let try_cache_bytes = |bytes: Vec<u8>, ext: &str| -> Option<String> {
+        let (final_bytes, final_ext) = if ext == "ico" {
+            let png = extract_largest_png_from_ico(&bytes)?;
+            (png, "png")
+        } else if is_square_like_favicon(&bytes, ext) {
+            (bytes, ext)
+        } else {
+            return None;
+        };
+        let content_hash = fnv1a_32_bytes(&final_bytes);
+        let fname = format!("{:x}-v2-{:08x}.{}", fnv1a_32(norm), content_hash, final_ext);
+        let dir = app_home.join("keep-favicons");
+        if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join(&fname), &final_bytes).is_ok() {
+            Some(format!("keep-favicons/{}", fname))
+        } else {
+            None
+        }
+    };
+
+    let try_rel_path = |rel: &str| -> Option<String> {
+        if has_excluded_icon_segment(rel) {
+            return None;
+        }
+        let rel_path = Path::new(rel);
+        let fname_low = rel_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if is_excluded_icon_filename(&fname_low) {
+            return None;
+        }
+        let bytes = read_confined_bytes_bounded(&canon_root, rel_path, MAX_FAVICON_BYTES)?;
+        let ext = if fname_low.ends_with(".svg") {
+            "svg"
+        } else if fname_low.ends_with(".png") {
+            "png"
+        } else if fname_low.ends_with(".ico") {
+            "ico"
+        } else {
+            return None;
+        };
+        try_cache_bytes(bytes, ext)
+    };
+
+    let prefixes = subapp_prefixes(root);
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_cand = |c: String| {
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    };
+
+    // Tier 0 + Root pre-logo candidates
+    for s in FAVICON_CANDIDATES_PRE_LOGO {
+        push_cand((*s).to_string());
+    }
+    // Tier 1A: Desktop app bundles (e.g. tauri.conf.json)
+    for t in tauri_icon_candidates(root) {
+        push_cand(t);
+    }
+    // Tier 1C: Web app manifests
     for m in manifest_favicon_candidates(root) {
-        if !candidates.contains(&m) {
-            candidates.push(m);
+        push_cand(m);
+    }
+    // Tier 1B: HTML <head> <link rel="icon"> declarations (including inline SVG data URIs)
+    let html_cands = html_link_icon_candidates(root, &prefixes);
+    for hc in &html_cands {
+        if let HtmlIconCandidate::RelPath(rel) = hc {
+            push_cand(rel.clone());
+        }
+    }
+    // Tier 2: Scoped sub-app paths (site/, web/, apps/*, packages/*, ...)
+    const SUBAPP_ICON_RELS: &[&str] = &[
+        "favicon.svg",
+        "public/favicon.svg",
+        "static/favicon.svg",
+        "assets/favicon.svg",
+        "app/favicon.svg",
+        "icon.svg",
+        "public/icon.svg",
+        "app/icon.svg",
+        "src/app/icon.svg",
+        "assets/icon.svg",
+        "favicon.png",
+        "public/favicon.png",
+        "static/favicon.png",
+        "app/favicon.png",
+        "icon.png",
+        "public/icon.png",
+        "app/icon.png",
+        "src/app/icon.png",
+        "apple-touch-icon.png",
+        "public/apple-touch-icon.png",
+        "app/apple-icon.png",
+        "public/apple-icon.png",
+        "public/logo.svg",
+        "assets/logo.svg",
+        "logo.svg",
+    ];
+    for prefix in &prefixes {
+        if prefix.is_empty() {
+            continue;
+        }
+        for sub in SUBAPP_ICON_RELS {
+            push_cand(format!("{}/{}", prefix, sub));
         }
     }
     for l in FAVICON_LOGO_CANDIDATES {
-        let s = (*l).to_string();
-        if !candidates.contains(&s) {
-            candidates.push(s);
+        push_cand((*l).to_string());
+    }
+    // Tier 2b: PNG-in-ICO fallback
+    for prefix in &prefixes {
+        for sub in [
+            "favicon.ico",
+            "public/favicon.ico",
+            "app/favicon.ico",
+            "images/favicon.ico",
+        ] {
+            if prefix.is_empty() {
+                push_cand(sub.to_string());
+            } else {
+                push_cand(format!("{}/{}", prefix, sub));
+            }
         }
     }
+    // Tier 3: Brand directories (branding/, brand/, design/, assets/brand/)
+    for b in brand_dir_candidates(root) {
+        push_cand(b);
+    }
+
+    // Evaluate Tier 0..1A..1C..HTML rel paths first (Wait: check Tier 0 -> Tauri -> Manifest -> HTML -> Tier 2 -> Tier 3)
+    // To preserve priority of manifest over wide logo.svg in root while still prioritizing explicit Tier 0/Tauri/Manifest:
     for rel in candidates {
-        let rel_path = Path::new(&rel);
-        if rel_path
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            continue;
-        }
-        let Ok(canon_src) = fs::canonicalize(canon_root.join(rel_path)) else {
-            continue;
-        };
-        if !canon_src.starts_with(&canon_root) || !canon_src.is_file() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&canon_src) else {
-            continue;
-        };
-        let ext = if rel.to_ascii_lowercase().ends_with(".svg") {
-            "svg"
-        } else {
-            "png"
-        };
-        if !is_square_like_favicon(&bytes, ext) {
-            continue;
-        }
-        let fname = format!("{:x}.{}", fnv1a_32(norm), ext);
-        let dir = app_home.join("keep-favicons");
-        if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join(&fname), &bytes).is_ok() {
+        if let Some(cached) = try_rel_path(&rel) {
             span.record("found", true);
-            return format!("keep-favicons/{}", fname);
+            return cached;
+        }
+    }
+    for hc in html_cands {
+        if let HtmlIconCandidate::InlineSvg(svg_bytes) = hc {
+            if let Some(cached) = try_cache_bytes(svg_bytes, "svg") {
+                span.record("found", true);
+                return cached;
+            }
         }
     }
     span.record("found", false);
@@ -3178,5 +3870,154 @@ mod tests {
         assert!(!manifest_favicon_candidates(&sym_repo)
             .iter()
             .any(|c| Path::new(c).is_absolute()));
+    }
+
+    #[test]
+    fn expanded_favicon_tiers_reject_traps_and_lfs_stubs() {
+        let tmp = TempDir::new().unwrap();
+        let app_home = tmp.path().join("app-home");
+
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+            buf.extend_from_slice(&w.to_be_bytes());
+            buf.extend_from_slice(&h.to_be_bytes());
+            buf.extend_from_slice(&[8, 6, 0, 0, 0]);
+            buf
+        };
+
+        // 1. Tauri config detection (Tier 1A)
+        let tauri_repo = tmp.path().join("tauri-app");
+        fs::create_dir_all(tauri_repo.join("desktop/src-tauri/icons")).unwrap();
+        fs::write(
+            tauri_repo.join("desktop/src-tauri/tauri.conf.json"),
+            r#"{"bundle":{"icon":["icons/icon.icns","icons/icon.png"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tauri_repo.join("desktop/src-tauri/icons/icon.png"),
+            make_png(128, 128),
+        )
+        .unwrap();
+        let fav = detect_project_favicon(&tauri_repo.to_string_lossy(), &app_home);
+        assert!(fav.starts_with("keep-favicons/") && fav.ends_with(".png"));
+
+        // 2. HTML <link rel="icon"> + inline data URI (Tier 1B) & monorepo site/public (Tier 2)
+        let html_repo = tmp.path().join("web-app");
+        fs::create_dir_all(html_repo.join("apps/app/public")).unwrap();
+        fs::write(
+            html_repo.join("apps/app/index.html"),
+            r#"<html><head><link rel="icon" href="/brand-mark.svg"/></head><body></body></html>"#,
+        )
+        .unwrap();
+        fs::write(
+            html_repo.join("apps/app/public/brand-mark.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+        )
+        .unwrap();
+        let fav_html = detect_project_favicon(&html_repo.to_string_lossy(), &app_home);
+        assert!(fav_html.starts_with("keep-favicons/") && fav_html.ends_with(".svg"));
+
+        let inline_repo = tmp.path().join("inline-svg-app");
+        fs::create_dir_all(&inline_repo).unwrap();
+        fs::write(
+            inline_repo.join("index.html"),
+            r#"<html><head><link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20viewBox%3D%270%200%2016%2016%27%3E%3Ccircle%20cx%3D%278%27%20cy%3D%278%27%20r%3D%276%27/%3E%3C/svg%3E"></head></html>"#,
+        )
+        .unwrap();
+        let fav_inline = detect_project_favicon(&inline_repo.to_string_lossy(), &app_home);
+        assert!(fav_inline.starts_with("keep-favicons/") && fav_inline.ends_with(".svg"));
+
+        // 3. Diagram & services false-positive traps MUST return empty
+        let trap_diagram = tmp.path().join("infra-trap");
+        fs::create_dir_all(trap_diagram.join("docs/diagram/assets")).unwrap();
+        fs::write(
+            trap_diagram.join("docs/diagram/assets/cloudflare-icon.png"),
+            make_png(256, 256),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_project_favicon(&trap_diagram.to_string_lossy(), &app_home),
+            ""
+        );
+
+        let trap_services = tmp.path().join("tf-trap");
+        fs::create_dir_all(trap_services.join("services/staging")).unwrap();
+        fs::write(
+            trap_services.join("services/staging/icon.png"),
+            make_png(192, 192),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_project_favicon(&trap_services.to_string_lossy(), &app_home),
+            ""
+        );
+
+        // 4. Git LFS pointer stubs skipped in favor of real SVG in branding/
+        let lfs_repo = tmp.path().join("lfs-brand-repo");
+        fs::create_dir_all(lfs_repo.join("website")).unwrap();
+        fs::create_dir_all(lfs_repo.join("branding/logo")).unwrap();
+        fs::write(
+            lfs_repo.join("website/favicon.png"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 100\n",
+        )
+        .unwrap();
+        fs::write(
+            lfs_repo.join("branding/logo/lfs-brand-repo-icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#,
+        )
+        .unwrap();
+        let fav_lfs = detect_project_favicon(&lfs_repo.to_string_lossy(), &app_home);
+        assert!(fav_lfs.starts_with("keep-favicons/") && fav_lfs.ends_with(".svg"));
+
+        // 5. Multi-byte UTF-8 after '%' never panics in decode_percent_uri_bytes
+        assert_eq!(
+            decode_percent_uri_bytes("100%✓%aé%3C"),
+            b"100%\xe2\x9c\x93%a\xc3\xa9<".to_vec()
+        );
+
+        // 6. External symlink index.html inline data URI is blocked
+        #[cfg(unix)]
+        {
+            let ext_html = tmp.path().join("external-index.html");
+            fs::write(
+                &ext_html,
+                r#"<html><head><link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20viewBox%3D%270%200%2016%2016%27%3E%3Ccircle%20cx%3D%278%27%20cy%3D%278%27%20r%3D%276%27/%3E%3C/svg%3E"></head></html>"#,
+            )
+            .unwrap();
+            let sym_repo = tmp.path().join("sym-html-repo");
+            fs::create_dir_all(&sym_repo).unwrap();
+            std::os::unix::fs::symlink(&ext_html, sym_repo.join("index.html")).unwrap();
+            assert_eq!(
+                detect_project_favicon(&sym_repo.to_string_lossy(), &app_home),
+                ""
+            );
+        }
+
+        // 7. Oversized favicon > 512 KiB is rejected cleanly
+        let big_repo = tmp.path().join("oversized-repo");
+        fs::create_dir_all(&big_repo).unwrap();
+        let mut oversized_png = make_png(64, 64);
+        oversized_png.resize(MAX_FAVICON_BYTES + 128, 0);
+        fs::write(big_repo.join("favicon.png"), &oversized_png).unwrap();
+        assert_eq!(
+            detect_project_favicon(&big_repo.to_string_lossy(), &app_home),
+            ""
+        );
+
+        // 8. PNG-in-ICO extracted; BMP-in-ICO rejected cleanly
+        let png_bytes = make_png(32, 32);
+        let mut png_ico = vec![0, 0, 1, 0, 1, 0];
+        let entry_offset = 22u32;
+        png_ico.extend_from_slice(&[32, 32, 0, 0, 1, 0, 32, 0]);
+        png_ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+        png_ico.extend_from_slice(&entry_offset.to_le_bytes());
+        png_ico.extend_from_slice(&png_bytes);
+        assert!(extract_largest_png_from_ico(&png_ico).is_some());
+
+        let mut bmp_ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        bmp_ico.extend_from_slice(&40u32.to_le_bytes());
+        bmp_ico.extend_from_slice(&22u32.to_le_bytes());
+        bmp_ico.extend_from_slice(&[0u8; 40]);
+        assert!(extract_largest_png_from_ico(&bmp_ico).is_none());
     }
 }

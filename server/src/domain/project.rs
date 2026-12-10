@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub fn oklch_to_hex(l_val: f64, c_val: f64, h_deg: f64) -> String {
+fn oklch_to_linear_rgb(l_val: f64, c_val: f64, h_deg: f64) -> (f64, f64, f64) {
     let rad = h_deg.to_radians();
     let a = c_val * rad.cos();
     let b = c_val * rad.sin();
@@ -17,19 +17,89 @@ pub fn oklch_to_hex(l_val: f64, c_val: f64, h_deg: f64) -> String {
     let l = l_ * l_ * l_;
     let m = m_ * m_ * m_;
     let s = s_ * s_ * s_;
-    let lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    let lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    let lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
-    let to_srgb = |x: f64| -> u8 {
-        let cl = x.clamp(0.0, 1.0);
-        let sr = if cl <= 0.0031308 {
-            12.92 * cl
-        } else {
-            1.055 * cl.powf(1.0 / 2.4) - 0.055
-        };
-        (sr * 255.0).round().clamp(0.0, 255.0) as u8
+    (
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+    )
+}
+
+fn linear_to_srgb_byte(x: f64) -> u8 {
+    let cl = x.clamp(0.0, 1.0);
+    let sr = if cl <= 0.0031308 {
+        12.92 * cl
+    } else {
+        1.055 * cl.powf(1.0 / 2.4) - 0.055
     };
-    format!("#{:02x}{:02x}{:02x}", to_srgb(lr), to_srgb(lg), to_srgb(lb))
+    (sr * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+pub fn oklch_to_hex(l_val: f64, c_val: f64, h_deg: f64) -> String {
+    let (lr, lg, lb) = oklch_to_linear_rgb(l_val, c_val, h_deg);
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        linear_to_srgb_byte(lr),
+        linear_to_srgb_byte(lg),
+        linear_to_srgb_byte(lb)
+    )
+}
+
+pub fn oklch_to_hex_safe(l_val: f64, max_c: f64, h_deg: f64) -> String {
+    let mut lo = 0.0_f64;
+    let mut hi = max_c.max(0.0);
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let (r, g, b) = oklch_to_linear_rgb(l_val, mid, h_deg);
+        if (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    oklch_to_hex(l_val, lo, h_deg)
+}
+
+/// Curated 16 perceptual hues skipping the 80°–125° olive/muddy brown band.
+pub const CURATED_PROJECT_HUES: [f64; 16] = [
+    18.0, 34.0, 50.0, 66.0, 138.0, 154.0, 174.0, 194.0, 214.0, 234.0, 252.0, 272.0, 294.0, 316.0,
+    338.0, 355.0,
+];
+
+type HueEntry = (String, f64);
+
+fn curated_ring_entries() -> (Vec<HueEntry>, Vec<HueEntry>) {
+    let ring1 = CURATED_PROJECT_HUES
+        .iter()
+        .map(|&hue| (oklch_to_hex_safe(0.62, 0.16, hue), hue))
+        .collect();
+    let ring2 = CURATED_PROJECT_HUES
+        .iter()
+        .map(|&h| {
+            let hue = (h + 6.0) % 360.0;
+            (oklch_to_hex_safe(0.54, 0.14, hue), hue)
+        })
+        .collect();
+    (ring1, ring2)
+}
+
+/// Maps auto-assigned legacy muddy OKLCH palette hexes to the curated gamut-safe palette.
+pub fn remap_legacy_project_color(hex: &str) -> Option<String> {
+    let clean = hex.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let (ring1, ring2) = curated_ring_entries();
+    for i in 0..16 {
+        let h1 = (20.0 + (i as f64) * 22.5) % 360.0;
+        if oklch_to_hex(0.5, 0.14, h1) == clean {
+            return Some(ring1[i].0.clone());
+        }
+        let h2 = (20.0 + (i as f64) * 22.5 + 11.25) % 360.0;
+        if oklch_to_hex(0.41, 0.13, h2) == clean {
+            return Some(ring2[i].0.clone());
+        }
+    }
+    None
 }
 
 fn fnv1a_hash_str(s: &str) -> usize {
@@ -72,18 +142,7 @@ fn hex_approx_hue(hex: &str) -> Option<f64> {
 
 /// Picks a visually distinct badge color away from existing project colors.
 pub fn pick_distinct_color(existing: &[String], seed: &str) -> String {
-    let ring1: Vec<(String, f64)> = (0..16)
-        .map(|i| {
-            let hue = (20.0 + (i as f64) * 22.5) % 360.0;
-            (oklch_to_hex(0.5, 0.14, hue), hue)
-        })
-        .collect();
-    let ring2: Vec<(String, f64)> = (0..16)
-        .map(|i| {
-            let hue = (20.0 + (i as f64) * 22.5 + 11.25) % 360.0;
-            (oklch_to_hex(0.41, 0.13, hue), hue)
-        })
-        .collect();
+    let (ring1, ring2) = curated_ring_entries();
     let mut all = Vec::with_capacity(32);
     all.extend(ring1.iter().cloned());
     all.extend(ring2.iter().cloned());
@@ -476,5 +535,25 @@ mod tests {
             apply_project_set_icon(&created.key, Some(&refreshed), Some("   ".into()), 5_000)
                 .unwrap();
         assert_eq!(reset.icon, None);
+    }
+
+    #[test]
+    fn curated_palette_has_32_unique_colors_and_remaps_legacy_muddy_hexes() {
+        let mut seen = HashSet::new();
+        for i in 0..32 {
+            let existing: Vec<String> = seen.iter().cloned().collect();
+            let picked = pick_distinct_color(&existing, &format!("proj-{i}"));
+            assert!(
+                seen.insert(picked.clone()),
+                "duplicate color {picked} at {i}"
+            );
+        }
+        assert_eq!(seen.len(), 32);
+        for legacy in ["#427300", "#855b00", "#974d00", "#696800"] {
+            let remapped = remap_legacy_project_color(legacy);
+            assert!(remapped.is_some(), "expected legacy {legacy} to remap");
+            assert_ne!(remapped.as_deref(), Some(legacy));
+        }
+        assert_eq!(remap_legacy_project_color("#10b981"), None);
     }
 }

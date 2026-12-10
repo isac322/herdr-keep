@@ -580,7 +580,7 @@ const EN = {
   "settings.machineCustom": "Custom override",
   "settings.machineReset": "Reset to defaults",
   "settings.favTitle": "Show repository icons when available",
-  "settings.favDesc": "Detect a local favicon or project mark before falling back to the colored monogram.",
+  "settings.favDesc": "Detect a local favicon or project mark before falling back to a symmetric geometric mark.",
   "settings.fileLinksTitle": "Open terminal file links in the Files panel",
   "settings.fileLinksDesc":
     "Ctrl/Cmd-click a path such as src/main.rs:12 to preview it at that line, including files on remote machines. Off hands local links to the system opener.",
@@ -1342,7 +1342,7 @@ const KO = {
   "settings.machineCustom": "머신 개별 설정",
   "settings.machineReset": "이 머신 기본값으로 초기화",
   "settings.favTitle": "프로젝트 아이콘 자동 표시",
-  "settings.favDesc": "저장소 안에 파비콘이나 브랜드 아이콘이 있으면 색상 이니셜 대신 표시합니다.",
+  "settings.favDesc": "저장소 안에 파비콘이나 브랜드 아이콘이 있으면 자동 생성 심볼 대신 표시합니다.",
   "settings.fileLinksTitle": "터미널 파일 링크를 파일 패널에서 열기",
   "settings.fileLinksDesc":
     "src/main.rs:12 같은 경로를 Ctrl/Cmd-클릭하면 해당 줄 위치로 미리보기를 엽니다. 원격 머신의 파일도 열립니다. 끄면 로컬 링크는 시스템 기본 앱으로 엽니다.",

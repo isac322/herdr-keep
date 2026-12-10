@@ -704,7 +704,7 @@ export function renderAgentIcon(
 
 export const SCRATCH_PROJECT_KEY = "__no_project__";
 
-export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
+function oklchToLinearRgb(L: number, CVal: number, hDeg: number): [number, number, number] {
   const rad = (Number(hDeg) * Math.PI) / 180;
   const a = Number(CVal) * Math.cos(rad);
   const b = Number(CVal) * Math.sin(rad);
@@ -714,9 +714,15 @@ export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
   const l = l_ * l_ * l_;
   const m = m_ * m_ * m_;
   const s = s_ * s_ * s_;
-  const lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-  const lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-  const lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  return [
+    +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+  ];
+}
+
+export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
+  const [lr, lg, lb] = oklchToLinearRgb(L, CVal, hDeg);
   const toSrgb = (x: number): number => {
     const cl = Math.max(0, Math.min(1, x));
     return cl <= 0.0031308 ? 12.92 * cl : 1.055 * cl ** (1 / 2.4) - 0.055;
@@ -728,20 +734,37 @@ export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
   return `#${byteHex(lr)}${byteHex(lg)}${byteHex(lb)}` as Color;
 }
 
+export function oklchToHexSafe(L: number, maxC: number, hDeg: number): Color {
+  let lo = 0;
+  let hi = Math.max(0, maxC);
+  for (let i = 0; i < 18; i++) {
+    const mid = 0.5 * (lo + hi);
+    const [r, g, b] = oklchToLinearRgb(L, mid, hDeg);
+    if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) lo = mid;
+    else hi = mid;
+  }
+  return oklchToHex(L, lo, hDeg);
+}
+
 interface PaletteEntry {
   hex: Color;
   hue: number;
   ring: number;
 }
 
-const PROJECT_RING1_ENTRIES: PaletteEntry[] = Array.from({ length: 16 }, (_, i) => {
-  const hue = (20 + i * 22.5) % 360;
-  return { hex: oklchToHex(0.5, 0.14, hue), hue, ring: 1 };
-});
+export const CURATED_PROJECT_HUES = [
+  18, 34, 50, 66, 138, 154, 174, 194, 214, 234, 252, 272, 294, 316, 338, 355,
+] as const;
 
-const PROJECT_RING2_ENTRIES: PaletteEntry[] = Array.from({ length: 16 }, (_, i) => {
-  const hue = (20 + i * 22.5 + 11.25) % 360;
-  return { hex: oklchToHex(0.41, 0.13, hue), hue, ring: 2 };
+const PROJECT_RING1_ENTRIES: PaletteEntry[] = CURATED_PROJECT_HUES.map((hue) => ({
+  hex: oklchToHexSafe(0.62, 0.16, hue),
+  hue,
+  ring: 1,
+}));
+
+const PROJECT_RING2_ENTRIES: PaletteEntry[] = CURATED_PROJECT_HUES.map((h) => {
+  const hue = (h + 6) % 360;
+  return { hex: oklchToHexSafe(0.54, 0.14, hue), hue, ring: 2 };
 });
 
 export const PROJECT_RING1_COLORS: Color[] = PROJECT_RING1_ENTRIES.map((e) => e.hex);
@@ -758,6 +781,21 @@ function fnv1aHash(str: unknown): number {
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h);
+}
+
+function hash32(str: unknown): number {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
 }
 
 function hexApproxHue(hex: unknown): number | null {
@@ -1093,9 +1131,31 @@ export const PROJECT_CUSTOM_ICONS = [
 ] as const;
 const PROJECT_CUSTOM_ICON_SET = new Set<string>(PROJECT_CUSTOM_ICONS);
 
+export const PROJECT_SIGIL_ICONS = [
+  "sigil-01",
+  "sigil-02",
+  "sigil-03",
+  "sigil-04",
+  "sigil-05",
+  "sigil-06",
+  "sigil-07",
+  "sigil-08",
+  "sigil-09",
+  "sigil-10",
+  "sigil-11",
+  "sigil-12",
+  "sigil-13",
+  "sigil-14",
+  "sigil-15",
+  "sigil-16",
+] as const;
+
+type FaviconPlateMode = "self" | "light-plate" | "dark-plate" | "mid-plate" | "raised";
+
 type FaviconCacheEntry = {
   status: "checking" | "ready" | "missing";
   localPath?: string;
+  plateMode?: FaviconPlateMode;
   checkedAt: number;
 };
 
@@ -1110,10 +1170,138 @@ function bumpFaviconRev(): void {
   setShared("keep.faviconRev", next);
 }
 
-export function resolveVerifiedFaviconPath(
+function hexRelLuminance(hex: string): number | null {
+  const clean = hex.replace("#", "").trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean.slice(0, 6);
+  if (full.length !== 6) return null;
+  const n = parseInt(full, 16);
+  if (Number.isNaN(n)) return null;
+  const lin = (ch: number) => {
+    const s = ch / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
+
+function stripDarkMediaBlocks(src: string): string {
+  const re = /@media\s*\([^)]*prefers-color-scheme\s*:\s*dark[^)]*\)\s*\{/gi;
+  let out = "";
+  let cursor = 0;
+  let m: RegExpExecArray | null = re.exec(src);
+  while (m !== null) {
+    out += src.slice(cursor, m.index);
+    let i = m.index + m[0].length;
+    let depth = 1;
+    let quote = "";
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+      }
+      i++;
+    }
+    cursor = i;
+    re.lastIndex = i;
+    m = re.exec(src);
+  }
+  return out + src.slice(cursor);
+}
+
+export function classifySvgPlateMode(svgText: string): FaviconPlateMode {
+  const sample = String(svgText || "").slice(0, 8192);
+  const lower = sample.toLowerCase();
+  if (!lower.includes("<svg")) return "raised";
+  // Strip @media (prefers-color-scheme: dark) blocks because GPUI image() rasterizes default rules
+  const withoutDarkMedia = stripDarkMediaBlocks(sample);
+  // Self-contained tile if a leading <rect> paints a non-transparent full/near-full background
+  const firstShape = withoutDarkMedia.match(/<(rect|path|circle|polygon|ellipse)\b([^>]*)>/i);
+  if (firstShape && firstShape[1].toLowerCase() === "rect") {
+    const attrs = firstShape[2];
+    const fillMatch = attrs.match(/\bfill\s*=\s*["']([^"']+)["']/i);
+    const wMatch = attrs.match(/\bwidth\s*=\s*["']([^"']+)["']/i);
+    const hMatch = attrs.match(/\bheight\s*=\s*["']([^"']+)["']/i);
+    const fillVal = fillMatch ? fillMatch[1].trim().toLowerCase() : "";
+    const wVal = wMatch ? wMatch[1].trim() : "";
+    const hVal = hMatch ? hMatch[1].trim() : "";
+    const hasBgFill = fillVal && fillVal !== "none" && fillVal !== "transparent";
+    let isFullRect = false;
+    if (wVal === "100%" && hVal === "100%") {
+      isFullRect = true;
+    } else if (!wVal.endsWith("%") && !hVal.endsWith("%")) {
+      const rw = parseFloat(wVal);
+      const rh = parseFloat(hVal);
+      if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0) {
+        const svgOpen = withoutDarkMedia.match(/<svg\b([^>]*)>/i)?.[1] || "";
+        const vbMatch = svgOpen.match(
+          /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i
+        );
+        let refW = vbMatch ? parseFloat(vbMatch[1]) : NaN;
+        let refH = vbMatch ? parseFloat(vbMatch[2]) : NaN;
+        if (!(refW > 0 && refH > 0)) {
+          const swMatch = svgOpen.match(/\bwidth\s*=\s*["']([\d.]+)/i);
+          const shMatch = svgOpen.match(/\bheight\s*=\s*["']([\d.]+)/i);
+          refW = swMatch ? parseFloat(swMatch[1]) : NaN;
+          refH = shMatch ? parseFloat(shMatch[1]) : NaN;
+        }
+        if (refW > 0 && refH > 0) {
+          isFullRect = rw >= refW * 0.8 && rh >= refH * 0.8;
+        } else {
+          isFullRect = rw >= 14 && rh >= 14 && Math.min(rw, rh) / Math.max(rw, rh) >= 0.7;
+        }
+      }
+    }
+    if (hasBgFill && isFullRect) {
+      return "self";
+    }
+  }
+  const hexes = withoutDarkMedia.match(/#(?:[0-9a-f]{3}|[0-9a-f]{6})\b/gi) || [];
+  let hasDark = /\bcurrentcolor\b/i.test(withoutDarkMedia);
+  let hasLight = false;
+  let hasMid = false;
+  for (const hx of hexes) {
+    const lum = hexRelLuminance(hx);
+    if (lum == null) continue;
+    if (lum < 0.16) hasDark = true;
+    else if (lum > 0.72) hasLight = true;
+    else hasMid = true;
+  }
+  if (hasDark && !hasLight) return "light-plate";
+  if (hasLight && !hasDark) return "dark-plate";
+  if (hasMid || (hasDark && hasLight)) return "mid-plate";
+  return "raised";
+}
+
+async function detectCachedAssetPlateMode(fullPath: string, relPath: string): Promise<FaviconPlateMode> {
+  if (!relPath.toLowerCase().endsWith(".svg")) return "self";
+  try {
+    if (typeof fs?.readFile === "function") {
+      const txt = await fs.readFile(fullPath, "utf8");
+      if (typeof txt === "string") return classifySvgPlateMode(txt);
+    }
+  } catch {}
+  return "raised";
+}
+
+function resolveVerifiedFaviconInfo(
   faviconPath: string | null | undefined,
   machine: string | null | undefined = null
-): string | null {
+): { path: string; plateMode: FaviconPlateMode } | null {
   const raw = String(faviconPath || "").trim();
   if (!raw || /^(?:https?:|data:)/i.test(raw)) return null;
   if (typeof checking === "function" && checking()) return null;
@@ -1124,7 +1312,9 @@ export function resolveVerifiedFaviconPath(
   const cacheKey = `${cleanMachine || "local"}::${baseApp}::${raw}`;
   const cached = _faviconCache.get(cacheKey);
   if (cached) {
-    if (cached.status === "ready") return cached.localPath || null;
+    if (cached.status === "ready" && cached.localPath) {
+      return { path: cached.localPath, plateMode: cached.plateMode || "raised" };
+    }
     if (cached.status === "checking") return null;
     const retryMs = cleanMachine ? 60_000 : 30_000;
     if (Date.now() - cached.checkedAt < retryMs) return null;
@@ -1134,19 +1324,20 @@ export function resolveVerifiedFaviconPath(
     const checkPath = raw.startsWith("/") ? raw : baseApp ? `${baseApp}/${raw}` : "";
     if (!checkPath || typeof fs?.exists !== "function") return null;
     _faviconCache.set(cacheKey, { status: "checking", checkedAt: Date.now() });
-    void fs
-      .exists(checkPath)
-      .then((ok) => {
+    void (async () => {
+      try {
+        const ok = await fs.exists(checkPath);
         if (ok) {
-          _faviconCache.set(cacheKey, { status: "ready", localPath: raw, checkedAt: Date.now() });
+          const plateMode = await detectCachedAssetPlateMode(checkPath, raw);
+          _faviconCache.set(cacheKey, { status: "ready", localPath: raw, plateMode, checkedAt: Date.now() });
         } else {
           _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
         }
         bumpFaviconRev();
-      })
-      .catch(() => {
+      } catch {
         _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
-      });
+      }
+    })();
     return null;
   }
 
@@ -1161,7 +1352,8 @@ export function resolveVerifiedFaviconPath(
   void (async () => {
     try {
       if (fullPeer && typeof fs?.exists === "function" && (await fs.exists(fullPeer))) {
-        _faviconCache.set(cacheKey, { status: "ready", localPath: peerRel, checkedAt: Date.now() });
+        const plateMode = await detectCachedAssetPlateMode(fullPeer, peerRel);
+        _faviconCache.set(cacheKey, { status: "ready", localPath: peerRel, plateMode, checkedAt: Date.now() });
         bumpFaviconRev();
         return;
       }
@@ -1171,7 +1363,10 @@ export function resolveVerifiedFaviconPath(
       }
       const res = (await sendDaemonRpc((c) => c.syncProjectFavicon(cleanMachine, raw))) as Record<string, any> | null;
       if (res?.ok && res.localPath) {
-        _faviconCache.set(cacheKey, { status: "ready", localPath: String(res.localPath), checkedAt: Date.now() });
+        const localRel = String(res.localPath);
+        const fullSynced = baseApp ? `${baseApp}/${localRel}` : "";
+        const plateMode = fullSynced ? await detectCachedAssetPlateMode(fullSynced, localRel) : "raised";
+        _faviconCache.set(cacheKey, { status: "ready", localPath: localRel, plateMode, checkedAt: Date.now() });
         bumpFaviconRev();
       } else {
         _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
@@ -1181,6 +1376,36 @@ export function resolveVerifiedFaviconPath(
     }
   })();
   return null;
+}
+
+export function resolveVerifiedFaviconPath(
+  faviconPath: string | null | undefined,
+  machine: string | null | undefined = null
+): string | null {
+  return resolveVerifiedFaviconInfo(faviconPath, machine)?.path ?? null;
+}
+
+export function deriveProjectPlateColors(
+  colorOverride: Color | null | undefined,
+  seedHash: number,
+  isDark: boolean
+): { plateBg: Color; plateBorder: Color; ink: Color } {
+  const clean = colorOverride ? String(colorOverride).trim().toLowerCase() : "";
+  const knownHue = clean ? HEX_TO_HUE.get(clean) : undefined;
+  const approxHue = !knownHue && clean ? hexApproxHue(clean) : null;
+  const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[(seedHash >>> 0) % CURATED_PROJECT_HUES.length];
+  if (isDark) {
+    return {
+      plateBg: oklchToHexSafe(0.27, 0.085, hue),
+      plateBorder: oklchToHexSafe(0.41, 0.115, hue),
+      ink: oklchToHexSafe(0.88, 0.11, hue),
+    };
+  }
+  return {
+    plateBg: oklchToHexSafe(0.935, 0.035, hue),
+    plateBorder: oklchToHexSafe(0.82, 0.075, hue),
+    ink: oklchToHexSafe(0.39, 0.14, hue),
+  };
 }
 
 export function renderProjectIcon(
@@ -1212,101 +1437,90 @@ export function renderProjectIcon(
   const rawIcon = typeof icon === "string" && icon.trim() ? icon.trim() : null;
   const cleanIcon = rawIcon && PROJECT_CUSTOM_ICON_SET.has(rawIcon) ? rawIcon : null;
   const seedStr = String(seed || projectName || "project").trim() || "project";
-  const seedHash = fnv1aHash(seedStr);
-  const baseColor = color || MONOGRAM_COLORS[seedHash % MONOGRAM_COLORS.length];
+  const seedHash = hash32(seedStr);
   const verifiedFav =
     !isScratch && !cleanIcon && getSettings().showRepoFavicons !== false
-      ? resolveVerifiedFaviconPath(faviconPath, faviconMachine)
+      ? resolveVerifiedFaviconInfo(faviconPath, faviconMachine)
       : null;
 
   let el: Element;
   if (isScratch) {
     el = svg(I("message-square-dashed")).w(size).h(size).flex_none().text_color(pal.dim);
   } else if (cleanIcon) {
-    const plateBg = mixHex(baseColor, pal.canvas, pal.isDark ? 0.78 : 0.84);
-    const plateBorder = mixHex(baseColor, pal.canvas, pal.isDark ? 0.5 : 0.62);
-    const iconTint = mixHex(baseColor, pal.fg, pal.isDark ? 0.48 : 0.14);
-    const icoSz = Math.max(9, Math.round(size * 0.62));
+    const plate = deriveProjectPlateColors(color, seedHash, pal.isDark);
+    const icoSz = Math.max(9, Math.round(size * 0.65));
     el = div()
       .w(size)
       .h(size)
       .flex_none()
       .rounded(r)
-      .bg(plateBg)
+      .bg(plate.plateBg)
       .border_1()
-      .border_color(plateBorder)
+      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
-      .child(svg(I(cleanIcon)).w(icoSz).h(icoSz).flex_none().text_color(iconTint));
+      .child(svg(I(cleanIcon)).w(icoSz).h(icoSz).flex_none().text_color(plate.ink));
   } else if (verifiedFav) {
-    el = div()
-      .w(size)
-      .h(size)
-      .flex_none()
-      .rounded(r)
-      .bg(pal.raised)
-      .overflow_hidden()
-      .flex()
-      .items_center()
-      .justify_center()
-      .child(image(verifiedFav).w(size).h(size).flex_none());
+    if (verifiedFav.plateMode === "self") {
+      el = div()
+        .w(size)
+        .h(size)
+        .flex_none()
+        .rounded(r)
+        .bg(pal.raised)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(image(verifiedFav.path).w(size).h(size).flex_none());
+    } else {
+      const plateBg: Color =
+        verifiedFav.plateMode === "light-plate"
+          ? pal.isDark
+            ? "#eef1f6"
+            : pal.raised
+          : verifiedFav.plateMode === "dark-plate" || verifiedFav.plateMode === "mid-plate"
+            ? pal.isDark
+              ? pal.raised
+              : "#181d27"
+            : pal.raised;
+      const plateBorder: Color =
+        !pal.isDark && (verifiedFav.plateMode === "dark-plate" || verifiedFav.plateMode === "mid-plate")
+          ? "#2a3244"
+          : pal.floatEdge;
+      const pad = size >= 20 ? 2 : 1;
+      const innerSz = Math.max(10, size - pad * 2);
+      el = div()
+        .w(size)
+        .h(size)
+        .flex_none()
+        .rounded(r)
+        .bg(plateBg)
+        .border_1()
+        .border_color(plateBorder)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(image(verifiedFav.path).w(innerSz).h(innerSz).flex_none());
+    }
   } else {
-    // 2x2 Carbon Bauhaus Geometric Sigil
-    const cellSz = Math.max(4, Math.floor(size / 2));
-    const outerSz = cellSz * 2;
-    const plateBg = mixHex(baseColor, pal.canvas, pal.isDark ? 0.62 : 0.72);
-    const hiTone = pal.isDark ? mixHex(baseColor, "#ffffff", 0.36) : mixHex(baseColor, pal.fg, 0.24);
-    const midTone = baseColor;
-    const loTone = mixHex(baseColor, pal.canvas, pal.isDark ? 0.34 : 0.42);
-    const tones = [hiTone, midTone, loTone] as const;
-    const quadrant = (qIdx: number): Element => {
-      const bits = (seedHash >>> (qIdx * 6)) & 0x3f;
-      const shape = bits % 5; // 0: square, 1: quarter-arc, 2: circle, 3: dot-inset, 4: recessed
-      const fill = tones[(bits >> 3) % tones.length];
-      let cell = div().w(cellSz).h(cellSz).flex_none();
-      if (shape === 0) {
-        cell = cell.bg(fill);
-      } else if (shape === 1) {
-        cell = cell.bg(fill);
-        if (qIdx === 0) cell = cell.rounded_tl(cellSz);
-        else if (qIdx === 1) cell = cell.rounded_tr(cellSz);
-        else if (qIdx === 2) cell = cell.rounded_bl(cellSz);
-        else cell = cell.rounded_br(cellSz);
-      } else if (shape === 2) {
-        cell = cell.rounded_full().bg(fill);
-      } else if (shape === 3) {
-        const dot = Math.max(2, Math.floor(cellSz * 0.5));
-        cell = cell
-          .bg(loTone)
-          .flex()
-          .items_center()
-          .justify_center()
-          .child(div().w(dot).h(dot).rounded_full().bg(hiTone));
-      } else {
-        cell = cell.bg(mixHex(plateBg, fill, 0.3));
-      }
-      return cell;
-    };
+    const plate = deriveProjectPlateColors(color, seedHash, pal.isDark);
+    const sigilSlug = PROJECT_SIGIL_ICONS[(seedHash >>> 16) % PROJECT_SIGIL_ICONS.length];
+    const icoSz = Math.max(10, Math.round(size * 0.72));
     el = div()
       .w(size)
       .h(size)
       .flex_none()
       .rounded(r)
-      .bg(plateBg)
-      .overflow_hidden()
+      .bg(plate.plateBg)
+      .border_1()
+      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
-      .child(
-        v_flex()
-          .w(outerSz)
-          .h(outerSz)
-          .p(0)
-          .gap(0)
-          .child(h_flex().w(outerSz).h(cellSz).p(0).gap(0).child(quadrant(0)).child(quadrant(1)))
-          .child(h_flex().w(outerSz).h(cellSz).p(0).gap(0).child(quadrant(2)).child(quadrant(3)))
-      );
+      .child(svg(I(sigilSlug)).w(icoSz).h(icoSz).flex_none().text_color(plate.ink));
   }
   return opacity < 1 ? el.opacity(opacity) : el;
 }
