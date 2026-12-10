@@ -74,6 +74,29 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "sidebarAutoSettleKeepPullRequests",
 ];
 
+/// Every resettable per-machine override key, including fleet-shadowing keys (`snoozePresets`,
+/// `prPollSeconds`, `workingHysteresisMs`), excluding sidebar `projectOrder`.
+const MACHINE_AND_FLEET_RESET_KEYS: &[&str] = &[
+    "projectsBaseDir",
+    "worktreeBaseDir",
+    "scratchBaseDir",
+    "worktreeCleanup",
+    "projectCleanupOverrides",
+    "gitAutoFetchMinutes",
+    "projectGitAutoFetchOverrides",
+    "settledThreadCleanupAction",
+    "unloadSettledWhenIdle",
+    "unloadGraceSeconds",
+    "unloadSnoozedWhenIdle",
+    "autoResumeOnUnsettle",
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "snoozePresets",
+    "prPollSeconds",
+    "workingHysteresisMs",
+];
+
 #[derive(Serialize)]
 struct LocalSnapshotBorrowed<'a> {
     core_id: &'a str,
@@ -2769,9 +2792,14 @@ impl Hub {
                         Some(&self.events),
                     )
                 } else {
+                    let reset_keys = if scope.as_deref() == Some("machine") {
+                        MACHINE_AND_FLEET_RESET_KEYS
+                    } else {
+                        MACHINE_SCOPED_KEYS
+                    };
                     self.store.reset_settings_keys_with_bus(
                         &core_id,
-                        MACHINE_SCOPED_KEYS,
+                        reset_keys,
                         Some(&self.events),
                     )
                 }
@@ -6970,6 +6998,48 @@ mod tests {
             local_wire_snap["machines"][&local_cid].get("fleet_settings"),
             Some(&json!({}))
         );
+
+        // Machine scope Clear all (`scope: "machine"`, `key: None`) clears fleet-shadowing overrides too
+        let mut shadow_patch = serde_json::Map::new();
+        shadow_patch.insert("prPollSeconds".into(), json!(180));
+        shadow_patch.insert("workingHysteresisMs".into(), json!(3500));
+        shadow_patch.insert(
+            "snoozePresets".into(),
+            json!([{ "id": "p1", "kind": "after", "minutes": 45 }]),
+        );
+        hub_a
+            .execute_local_json(
+                codec.as_ref(),
+                "core-a".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: shadow_patch,
+                    scope: Some("machine".into()),
+                },
+            )
+            .await
+            .expect("machine override update succeeds");
+        let after_shadow_reset = hub_a
+            .execute_local_json(
+                codec.as_ref(),
+                "core-a".into(),
+                DomainRequest::SettingsResetMachine {
+                    target: TargetSpec::default(),
+                    key: None,
+                    scope: Some("machine".into()),
+                },
+            )
+            .await
+            .expect("machine clear-all succeeds");
+        assert!(after_shadow_reset["settings_overrides"]
+            .get("prPollSeconds")
+            .is_none());
+        assert!(after_shadow_reset["settings_overrides"]
+            .get("workingHysteresisMs")
+            .is_none());
+        assert!(after_shadow_reset["settings_overrides"]
+            .get("snoozePresets")
+            .is_none());
     }
 
     #[tokio::test]

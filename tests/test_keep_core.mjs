@@ -9983,6 +9983,41 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "legacy v1 peer retains its configured settings even when snapshot includes empty fleet_settings"
     );
     assert.equal(legacyV1Snap.projectsBaseDir, "/legacy/repos", "legacy v1 peer retains configured paths");
+
+    // Reconnecting a peer from v2 down to v1 updates remoteV2Peers via peer.status and preserves v1 values on targeted snapshot
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-box", core_id: "core-gpu", state: "connected", protocol_version: 1 },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(host.shared.get("keep.remoteV2Peers")?.["gpu-box"], false, "peer.status clears stale v2 flag");
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "core-gpu",
+      data: {
+        snapshot: {
+          core_id: "core-gpu",
+          machine: "gpu-box",
+          head_seq: 15,
+          settings: { unloadGraceSeconds: 77, projectsBaseDir: "/gpu/v1-repos" },
+          settings_overrides: {},
+          projects: {},
+          threads: {},
+          git_cache: {},
+          pr_cache: {},
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const gpuDowngraded = core.getMachineSettings("gpu-box");
+    assert.equal(
+      gpuDowngraded.unloadGraceSeconds,
+      77,
+      "targeted snapshot after v2->v1 peer.status keeps downgraded v1 settings"
+    );
+    assert.equal(gpuDowngraded.projectsBaseDir, "/gpu/v1-repos");
     core.stopDaemonSync({ disconnect: true });
 
     host.shared.set("keep.rpcOutbox", []);

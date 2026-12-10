@@ -159,6 +159,7 @@ const AUTOMATION_OVERRIDE_KEYS = [
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
+  "snoozePresets",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -994,7 +995,7 @@ export default class KeepSettings extends View {
   }
 
   hasScopeSwitchUi(): boolean {
-    return this.getMachinesForScopeUi().length > 1 || countScopeOverrides(LOCAL_SCOPE_ID) > 0;
+    return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
   renderScopeSwitcher(c: ThemePalette): Element | null {
@@ -1259,7 +1260,7 @@ export default class KeepSettings extends View {
               },
             })
           )
-          .when(totalCnt > 0, (el) =>
+          .when(totalCnt > 0 || hasScopeOverride(this._targetScope), (el) =>
             el.child(
               zedBtn(c, {
                 id: "set-scope-reset",
@@ -2443,16 +2444,42 @@ export default class KeepSettings extends View {
       );
     }
 
-    const presets = fleet.snoozePresets || [];
+    const snzShowScopeUi = this.hasScopeSwitchUi();
+    const snzTargetScope = inMachineScope ? this._targetScope : null;
+    const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
+    const snzOverrides = snzShowScopeUi && !inMachineScope ? getKeyScopeOverrides("snoozePresets") : [];
+    const presets = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
     const removePreset = (idx: number) => {
       const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
-      if (next.length > 0) updateScopeSettings(null, { snoozePresets: next });
+      if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
     };
     const addQuickPreset = (p: SnoozePreset) => {
       if (presets.length >= 8) return;
       if (presets.some((x: SnoozePreset) => JSON.stringify(x) === JSON.stringify(p))) return;
-      updateScopeSettings(null, { snoozePresets: [...presets, p] });
+      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, p] });
     };
+
+    const snzRight = h_flex()
+      .gap(6)
+      .items_center()
+      .child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
+      .when(snzHasOverride, (el) =>
+        el.child(zedPill(c, { label: t("settings.scopeBadgeOverride"), tone: "accent", size: "xs" }))
+      )
+      .when(!snzHasOverride && snzShowScopeUi && !inMachineScope && snzOverrides.length > 0, (el) => {
+        const first = snzOverrides[0];
+        const lbl = snzOverrides.length === 1 ? first.label : `${first.label} +${snzOverrides.length - 1}`;
+        return el.child(
+          zedPill(c, {
+            id: "set-jump-ov-snoozePresets",
+            label: t("settings.scopeBadgeCustomOn", { host: lbl }),
+            size: "xs",
+            tone: "indigo",
+            tooltip: t("settings.scopeCustomJumpTip", { host: lbl }),
+            onClick: (_e, c2) => this.selectTargetScope(first.scope, c2),
+          })
+        );
+      });
 
     const snoozeCard = this.bentoCard(c, {
       id: "set-card-snooze",
@@ -2460,7 +2487,7 @@ export default class KeepSettings extends View {
       tone: "indigo",
       title: t("settings.cardSnoozeTitle"),
       subtitle: t("settings.cardSnoozeSub"),
-      rightEl: zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }),
+      rightEl: snzRight,
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -2504,7 +2531,7 @@ export default class KeepSettings extends View {
         .child(
           this.animatedReveal(
             "set-snz-quick-reveal",
-            presets.length < 8,
+            presets.length < 8 || snzHasOverride,
             h_flex()
               .w_full()
               .px(14)
@@ -2518,28 +2545,32 @@ export default class KeepSettings extends View {
                 h_flex()
                   .flex_wrap()
                   .gap(6)
-                  .children(
-                    (
-                      [
-                        [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
-                        [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
-                        [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
-                        [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
-                        [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
-                      ] as Array<[string, SnoozePreset]>
-                    ).map(([lbl, preset], i) =>
-                      zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
+                  .when(presets.length < 8, (el) =>
+                    el.children(
+                      (
+                        [
+                          [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
+                          [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
+                          [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
+                          [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
+                          [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
+                        ] as Array<[string, SnoozePreset]>
+                      ).map(([lbl, preset], i) =>
+                        zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
+                      )
                     )
                   )
               )
-              .child(
-                zedBtn(c, {
-                  id: "snz-reset",
-                  label: t("common.resetToDefault"),
-                  icon: "rotate-ccw",
-                  size: "xs",
-                  onClick: () => resetScopeSettings(null, "snoozePresets"),
-                })
+              .when(!inMachineScope || snzHasOverride, (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "snz-reset",
+                    label: t("common.resetToDefault"),
+                    icon: "rotate-ccw",
+                    size: "xs",
+                    onClick: () => resetScopeSettings(snzTargetScope, "snoozePresets"),
+                  })
+                )
               ),
             { duration: 180, opacityDuration: 150 }
           )
@@ -2578,7 +2609,9 @@ export default class KeepSettings extends View {
     else if (autoCard) out.child(autoCard);
     else if (memCard) out.child(memCard);
 
-    if (!this._targetScope || !this.scopeOnlyOverrides) out.child(snoozeCard);
+    const showSnoozeCard =
+      !this._targetScope || !this.scopeOnlyOverrides || hasScopeOverride(this._targetScope, "snoozePresets");
+    if (showSnoozeCard) out.child(snoozeCard);
     return out;
   }
 

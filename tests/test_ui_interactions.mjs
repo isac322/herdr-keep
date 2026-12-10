@@ -12782,6 +12782,37 @@ assert.equal(
     assert.equal(collectIds(b1WcView.render(b1WcCx)).includes("set-scope-bar"), false);
     b1WcView.close?.();
 
+    // 1d. Persisted local snoozePresets override alone still exposes switcher, filters to snoozeCard, and clears via Clear all
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", {
+      snoozePresets: [{ id: "f1", kind: "after", minutes: 30 }],
+    });
+    host.shared.set("keep.localSettingsOverrides", {
+      snoozePresets: [{ id: "l1", kind: "after", minutes: 15 }],
+    });
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
+    const { view: b1SnzView, cx: b1SnzCx } = mountView("keep-settings", { tab: "automation" });
+    await flushAsync();
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"),
+      "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
+    );
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-jump-ov-snoozePresets"),
+      "24 (R3-1): All scope shows jump pill on snoozeCard"
+    );
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-local");
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
+    assert.ok(
+      collectIds(b1SnzView.render(b1SnzCx)).includes("set-card-snooze"),
+      "24 (R3-1): Overrides only keeps snoozeCard visible when snoozePresets is overridden"
+    );
+    clickElement(b1SnzView.render(b1SnzCx), "set-scope-reset");
+    assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "machine");
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
+    assert.equal(collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"), false);
+    b1SnzView.close?.();
+
     // 2. 2-3 hosts show inline chips + Fleet edit + Machine override + All jump badge + Overrides only + Clear all
     host.machines = [
       { name: null, status: "connected" },
