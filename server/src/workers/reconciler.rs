@@ -5937,6 +5937,7 @@ pub async fn resume_local_thread_locked(
                 spec.wake
             },
             pin: spec.pin,
+            preserve_woke: spec.snooze_expired,
             space_id: Some(pre_space_id.clone()),
             fallback_snapshot: Some(merged.clone()),
             home_cwd: home_str.clone(),
@@ -6239,6 +6240,7 @@ pub async fn resume_local_thread_locked(
                         spec.wake
                     },
                     pin: spec.pin,
+                    preserve_woke: spec.snooze_expired,
                     space_id: Some(final_sid_for_tx),
                     fallback_snapshot: Some(merged_for_tx),
                     home_cwd: home_for_tx,

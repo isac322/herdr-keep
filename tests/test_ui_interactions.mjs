@@ -7557,6 +7557,31 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
           "QA-04: second snooze expiry after re-snooze emits woke again"
         );
+
+        // Brief working pulse during auto-resume restore while wokeFromSnooze stays true
+        // must not re-emit a duplicate woke toast upon returning to idle.
+        const restoringWorking = diffSessionNotices(
+          wake2.next,
+          {
+            tb2: {
+              ...quiet,
+              effectiveStatus: "working",
+              effectiveShelf: "active",
+              attentionReason: null,
+              attentionSource: "none",
+              urgency: 0,
+            },
+          },
+          { tb2: { wokeFromSnooze: true, lastStatus: "working", snoozedUntil: null } }
+        );
+        assert.deepEqual(restoringWorking.notices, []);
+        assert.equal(restoringWorking.next.tb2, "woke");
+        const backToIdle = diffSessionNotices(
+          restoringWorking.next,
+          { tb2: wokeAfterClearView },
+          { tb2: { wokeFromSnooze: true, lastStatus: "idle", snoozedUntil: null } }
+        );
+        assert.deepEqual(backToIdle.notices, [], "woke toast does not fire twice after brief working restore");
       }
 
       const savedFocused = host.focused;
@@ -11321,6 +11346,87 @@ console.log(
       "Option B: Needs Attention Settle action button stays 0px square"
     );
     sbOptBView.close?.();
+
+    // 5c. Working / urgent threads with stale wokeFromSnooze do not render woke pill or blocked highlight
+    const savedFocused5c = host.focused;
+    host.focused = { ...savedFocused5c, tab: "tb-other" };
+    host.panes = host.panes.map((p) => {
+      if (p.tab === "tb1") return { ...p, status: "working" };
+      if (p.tab === "tb2") return { ...p, status: "blocked" };
+      return p;
+    });
+    host.terminals = host.terminals.map((tm) => {
+      if (tm.address === "term1") return { ...tm, status: "working" };
+      if (tm.address === "term2") return { ...tm, status: "blocked", status_kind: "permission" };
+      return tm;
+    });
+    host.agents = host.agents.map((ag) => {
+      if (ag.address === "term1") return { ...ag, status: "working" };
+      if (ag.address === "term2") return { ...ag, status: "blocked" };
+      return ag;
+    });
+    core.mutateState((d) => {
+      d.threads.tb1 = {
+        ...d.threads.tb1,
+        lastStatus: "working",
+        workingSince: Date.now() - 5000,
+        wokeFromSnooze: true,
+      };
+      d.threads.tb2 = {
+        ...d.threads.tb2,
+        lastStatus: "pending_approval",
+        unread: false,
+        wokeFromSnooze: true,
+      };
+    });
+    const { view: sbPriorityView, cx: sbPriorityCx } = mountView("keep-sidebar");
+    sbPriorityView._modelCache = null;
+    const sbPriorityTree = sbPriorityView.render(sbPriorityCx);
+    assert.equal(
+      findById(sbPriorityTree, "ra-woke-tb1")?.node ?? null,
+      null,
+      "working thread with wokeFromSnooze does not show woke pill"
+    );
+    assert.equal(
+      findById(sbPriorityTree, "ra-woke-tb2")?.node ?? null,
+      null,
+      "pending_approval thread with wokeFromSnooze shows Approve instead of woke pill"
+    );
+    const tb1Row = findById(sbPriorityTree, "th-item-tb1")?.node;
+    assert.equal(
+      tb1Row?._meta?.props?.bg,
+      "#00000000",
+      "working thread with wokeFromSnooze does not paint blockedSurface highlight"
+    );
+    assert.ok(
+      collectText(findById(sbPriorityTree, "th-item-tb2")?.node).includes("Approve"),
+      "pending_approval thread with wokeFromSnooze renders Approve badge"
+    );
+    sbPriorityView.close?.();
+
+    // Also verify failed thread with stale wokeFromSnooze renders Fail instead of woke pill
+    host.panes = host.panes.map((p) => (p.tab === "tb2" ? { ...p, status: "error" } : p));
+    host.terminals = host.terminals.map((tm) =>
+      tm.address === "term2" ? { ...tm, status: "error", status_kind: null } : tm
+    );
+    host.agents = host.agents.map((ag) => (ag.address === "term2" ? { ...ag, status: "error" } : ag));
+    core.mutateState((d) => {
+      d.threads.tb2 = { ...d.threads.tb2, lastStatus: "failed", wokeFromSnooze: true };
+    });
+    const { view: sbFailView, cx: sbFailCx } = mountView("keep-sidebar");
+    sbFailView._modelCache = null;
+    const sbFailTree = sbFailView.render(sbFailCx);
+    assert.equal(
+      findById(sbFailTree, "ra-woke-tb2")?.node ?? null,
+      null,
+      "failed thread with wokeFromSnooze shows Fail instead of woke pill"
+    );
+    assert.ok(
+      collectText(findById(sbFailTree, "th-item-tb2")?.node).includes("Fail"),
+      "failed thread with wokeFromSnooze renders Fail badge"
+    );
+    sbFailView.close?.();
+    host.focused = savedFocused5c;
 
     // 6. keep-context-menu cleanup policy segments omit border_1 and thread rename uses border_b(2)
     const { view: cmProjView, cx: cmProjCx } = mountView("keep-context-menu", {

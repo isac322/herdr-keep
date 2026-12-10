@@ -555,6 +555,10 @@ export default class KeepSidebar extends View {
       );
   }
 
+  isWokeAttention(item: ClassifiedThread | null | undefined): boolean {
+    return Boolean(item?.wokeFromSnooze && !item.isWorkingNow && !item.settled && !item.snoozedActive);
+  }
+
   rowSelectionVisuals(
     c: ThemePalette,
     item: ClassifiedThread,
@@ -575,7 +579,7 @@ export default class KeepSidebar extends View {
       if (item.liveStatus === "awaiting_input") {
         attnRail = c.indigo;
         attnBg = c.indigoSoft;
-      } else if (item.isBlocked || item.wokeFromSnooze) {
+      } else if (item.isBlocked || this.isWokeAttention(item)) {
         attnRail = c.blocked;
         attnBg = c.blockedSurface;
       } else if (item.unread || item.liveStatus === "completed") {
@@ -664,8 +668,9 @@ export default class KeepSidebar extends View {
   motionTintColor(c: ThemePalette, item: ClassifiedThread | null, sec: string): Color {
     if (sec === "attn") {
       if (item?.liveStatus === "awaiting_input") return c.indigo;
-      if (item?.liveStatus === "pending_approval" || item?.wokeFromSnooze) return c.blocked;
+      if (item?.liveStatus === "pending_approval") return c.blocked;
       if (item?.liveStatus === "failed") return c.error;
+      if (this.isWokeAttention(item)) return c.blocked;
       if (item?.liveStatus === "plan_ready") return c.violet;
       return c.done;
     }
@@ -1007,6 +1012,20 @@ export default class KeepSidebar extends View {
     const snoozeTriggerId = `ra-snz-${item.tabId}`;
     const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
     const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
+    const needsYouSlot = (icon: string, color: Color, label: string) => {
+      const waitAge = formatStatusAge(item.statusSince, now);
+      // Only a wait age this render can show (not a motion ghost) keeps the minute tick alive.
+      if (!inert && item.statusSince) this._waitingRows.push(item);
+      return h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
+        .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
+        .when(Boolean(waitAge), (el) =>
+          el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
+        );
+    };
     let rightSlot: Element | null = null;
     if (isHov) {
       rightSlot = h_flex()
@@ -1061,36 +1080,14 @@ export default class KeepSidebar extends View {
             onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
           })
         );
-    } else if (item.wokeFromSnooze) {
-      rightSlot = zedPill(c, {
-        id: `ra-woke-${item.tabId}`,
-        label: t("badge.shortWoke"),
-        icon: "bell",
-        tone: "blocked",
-        size: "xs",
-        tooltip: inert ? null : t("sidebar.dismissWokeTip"),
-        onClick: inert ? null : () => dismissWoke(item.tabId),
-      });
-    } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
-      let settlePill = h_flex()
-        .id(`ra-attn-stl-${item.tabId}`)
-        .h(20)
-        .px(7)
-        .bg(c.doneSurface)
-        .items_center()
-        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
-      if (!inert) {
-        settlePill = settlePill
-          .cursor_pointer()
-          .hover((sh) => sh.opacity(0.85))
-          .tooltip(t("sidebar.settleUnreadTip"))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx?.stop_propagation?.();
-            requestSettleThread(item.tabId, true, "manual");
-          });
-      }
-      rightSlot = settlePill;
+    } else if (item.badge?.id === "pending_approval") {
+      rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
+    } else if (item.badge?.id === "awaiting_input") {
+      rightSlot = needsYouSlot("edit", c.indigo, t("badge.shortInput"));
+    } else if (item.badge?.id === "failed") {
+      rightSlot = needsYouSlot("x", c.error, t("badge.shortFail"));
+    } else if (item.badge?.id === "plan_ready") {
+      rightSlot = needsYouSlot("sparkles", c.violet, t("badge.shortPlan"));
     } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -1132,43 +1129,49 @@ export default class KeepSidebar extends View {
             .text_color(c.working)
             .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
         );
-    } else if (item.badge && item.badge.id !== "sleeping") {
-      const needsYouSlot = (icon: string, color: Color, label: string) => {
-        const waitAge = formatStatusAge(item.statusSince, now);
-        // Only a wait age this render can show (not a motion ghost) keeps the minute tick alive.
-        if (!inert && item.statusSince) this._waitingRows.push(item);
-        return h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
-          .when(Boolean(waitAge), (el) =>
-            el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
-          );
-      };
-      if (item.badge.id === "pending_approval") {
-        rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
-      } else if (item.badge.id === "awaiting_input") {
-        rightSlot = needsYouSlot("edit", c.indigo, t("badge.shortInput"));
-      } else if (item.badge.id === "plan_ready") {
-        rightSlot = needsYouSlot("sparkles", c.violet, t("badge.shortPlan"));
-      } else if (item.badge.id === "failed") {
-        rightSlot = needsYouSlot("x", c.error, t("badge.shortFail"));
-      } else {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I("check")).w(12).h(12).flex_none().text_color(c.done))
-          .child(
-            div()
-              .text_size(UI.fsSub)
-              .font_medium()
-              .text_color(c.done)
-              .child(age || t("badge.shortDone"))
-          );
+    } else if (this.isWokeAttention(item)) {
+      rightSlot = zedPill(c, {
+        id: `ra-woke-${item.tabId}`,
+        label: t("badge.shortWoke"),
+        icon: "bell",
+        tone: "blocked",
+        size: "xs",
+        tooltip: inert ? null : t("sidebar.dismissWokeTip"),
+        onClick: inert ? null : () => dismissWoke(item.tabId),
+      });
+    } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
+      let settlePill = h_flex()
+        .id(`ra-attn-stl-${item.tabId}`)
+        .h(20)
+        .px(7)
+        .bg(c.doneSurface)
+        .items_center()
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
+      if (!inert) {
+        settlePill = settlePill
+          .cursor_pointer()
+          .hover((sh) => sh.opacity(0.85))
+          .tooltip(t("sidebar.settleUnreadTip"))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx?.stop_propagation?.();
+            requestSettleThread(item.tabId, true, "manual");
+          });
       }
+      rightSlot = settlePill;
+    } else if (item.badge && item.badge.id !== "sleeping") {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("check")).w(12).h(12).flex_none().text_color(c.done))
+        .child(
+          div()
+            .text_size(UI.fsSub)
+            .font_medium()
+            .text_color(c.done)
+            .child(age || t("badge.shortDone"))
+        );
     } else if (item.isUnloaded) {
       rightSlot = h_flex()
         .h(20)
@@ -1649,7 +1652,7 @@ export default class KeepSidebar extends View {
                                 .loop("opacity", { from: 0.35, to: 1, period: 1100 })
                             )
                           )
-                          .when(!item.isWorkingNow && (item.isBlocked || item.wokeFromSnooze), (el) =>
+                          .when(!item.isWorkingNow && (item.isBlocked || this.isWokeAttention(item)), (el) =>
                             el.child(
                               div()
                                 .absolute()
@@ -1663,7 +1666,7 @@ export default class KeepSidebar extends View {
                             )
                           )
                           .when(
-                            !item.isWorkingNow && !item.isBlocked && !item.wokeFromSnooze && item.isUnloaded,
+                            !item.isWorkingNow && !item.isBlocked && !this.isWokeAttention(item) && item.isUnloaded,
                             (el) =>
                               el.child(
                                 div()
@@ -1991,7 +1994,7 @@ export default class KeepSidebar extends View {
               (i) =>
                 !i.settled &&
                 !i.snoozedActive &&
-                (i.isBlocked || i.wokeFromSnooze || i.unread || i.liveStatus === "completed")
+                (i.isBlocked || this.isWokeAttention(i) || i.unread || i.liveStatus === "completed")
             )
             .sort((a, b) => b[sortBy] - a[sortBy])
         : [];
@@ -2001,8 +2004,8 @@ export default class KeepSidebar extends View {
         const eff = item.liveView?.effectiveStatus || item.liveStatus;
         if (eff === "pending_approval") return 6;
         if (eff === "awaiting_input") return 5;
-        if (item.wokeFromSnooze) return 4;
-        if (eff === "failed") return 3;
+        if (eff === "failed") return 4;
+        if (this.isWokeAttention(item)) return 3;
         if (eff === "plan_ready") return 2;
         return 0;
       };
