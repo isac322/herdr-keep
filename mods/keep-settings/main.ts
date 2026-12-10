@@ -803,7 +803,7 @@ export default class KeepSettings extends View {
                   .gap(2)
                   .child(flexTruncateText(title, { size: UI.fsControl, weight: "semibold", color: c.fg, flex: false }))
                   .when(Boolean(subtitle), (el) =>
-                    el.child(flexTruncateText(subtitle!, { size: UI.fsMeta, color: c.dim, flex: false }))
+                    el.child(div().text_size(UI.fsMeta).text_color(c.dim).child(subtitle!))
                   )
               )
           )
@@ -897,7 +897,7 @@ export default class KeepSettings extends View {
           label: t("settings.scopeBadgeCustomOn", { host: lbl }),
           size: "xs",
           tone: "indigo",
-          tooltip: t("settings.scopeRevertToCommon"),
+          tooltip: t("settings.scopeCustomJumpTip", { host: lbl }),
           onClick: (_e, cx) => this.selectTargetScope(first.scope, cx),
         })
       );
@@ -3274,7 +3274,7 @@ export default class KeepSettings extends View {
       icon: "folder-details",
       tone: "violet",
       title: t("settings.cardProjectRulesTitle"),
-      subtitle: `${t("settings.cardProjectRulesSub")} · ${t("settings.pcSection")} / ${t("settings.pcFetchSection")}`,
+      subtitle: t("settings.cardProjectRulesSub"),
       rightEl:
         customProjCount > 0
           ? zedPill(c, {
@@ -3379,7 +3379,7 @@ export default class KeepSettings extends View {
                                 `pcmode-${idx}`,
                                 [
                                   { value: "inherit", label: t("settings.pcInherit") },
-                                  { value: "off", label: t("settings.pcOff") },
+                                  { value: "off", label: t("settings.pcCleanOff") },
                                   { value: "custom", label: t("settings.pcCustom") },
                                 ],
                                 cMode,
@@ -3405,8 +3405,8 @@ export default class KeepSettings extends View {
                                 c,
                                 `pc-fetch-mode-${idx}`,
                                 [
-                                  { value: "inherit", label: t("settings.pcInherit") },
-                                  { value: "off", label: t("settings.pcOff") },
+                                  { value: "inherit", label: t("settings.pcFetchInherit") },
+                                  { value: "off", label: t("settings.pcFetchOff") },
                                   { value: "custom", label: t("settings.pcCustom") },
                                 ],
                                 fMode,

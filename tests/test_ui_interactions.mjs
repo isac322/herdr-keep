@@ -6678,7 +6678,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
 
     const tree = render();
-    assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchSection"))));
+    assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchInherit"))));
     assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
     selected(tree, "git-auto-fetch-7");
     const alphaRow = collectIds(tree).find((id) => {
@@ -6793,8 +6793,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
   );
   assert.ok(
-    setStTxt.includes(core.t("settings.pcSection")),
-    "#3A (F-19): Settings -> Storage renders per-project cleanup overrides section"
+    setStTxt.includes(core.t("settings.cardProjectRulesTitle")),
+    "#3A (F-19): Settings -> Storage renders per-project exceptions card"
   );
 
   // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
