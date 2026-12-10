@@ -23,6 +23,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 tracing = "0.1"
+uhlc = "0.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }

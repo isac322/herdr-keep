@@ -1,6 +1,7 @@
 use crate::domain::path::verified_folder_key;
 use crate::domain::settings::{
-    normalize_stored_setting_entry, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
+    compare_hlc, compute_effective_settings, normalize_stored_setting_entry, parse_hlc_timestamp,
+    FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
 };
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
@@ -17,12 +18,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use uhlc::{HLCBuilder, HLC};
 
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
 const DEFERRED_ORPHAN_CLEANUPS_META_KEY: &str = "deferred_orphan_cleanups";
+
+type FleetSettingsLoadResult = (Map<String, Value>, BTreeMap<String, FleetSettingEntry>);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeferredOrphanCleanup {
@@ -33,6 +37,14 @@ pub struct DeferredOrphanCleanup {
 /// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
 const PENDING_PR_MAX_SHAS: usize = 50;
 const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at FROM thread_pending_prs";
+/// Additive table (no `user_version` bump): replicated Fleet Common settings with `uhlc` LWW + tombstones.
+const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT,
+    hlc        TEXT NOT NULL,
+    tombstone  INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+ );";
 /// Additive table (no `user_version` bump): branches each thread pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_prs (
     tab_id          TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
@@ -218,6 +230,7 @@ pub struct CachedTables {
     pub threads: BTreeMap<String, ThreadRecord>,
     pub settings: Value,
     pub settings_overrides: Map<String, Value>,
+    pub fleet_settings: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
     pub deleted_tabs: Vec<String>,
@@ -311,8 +324,15 @@ fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(s: &str) -> Vec<T> {
 pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
+    hlc: HLC,
     startup_reclaim_terminals: Mutex<Vec<String>>,
     has_deferred_orphan_cleanups: AtomicBool,
+}
+
+fn build_fleet_hlc() -> HLC {
+    HLCBuilder::new()
+        .with_max_delta(Duration::from_secs(3600))
+        .build()
 }
 
 impl Store {
@@ -377,10 +397,12 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            hlc: build_fleet_hlc(),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
         store.init_schema()?;
+        store.seed_hlc_from_fleet()?;
         {
             let c = store.conn_lock();
             c.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -398,10 +420,12 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            hlc: build_fleet_hlc(),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
         store.init_schema()?;
+        store.seed_hlc_from_fleet()?;
         {
             let c = store.conn_lock();
             c.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -668,6 +692,7 @@ impl Store {
                  );"
             ))?;
             conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
+            conn.execute_batch(FLEET_SETTINGS_DDL)?;
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
                 [],
@@ -889,6 +914,7 @@ impl Store {
                 .unwrap_or_else(|e| e.into_inner()) = reclaim_tids;
         }
         conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
+        conn.execute_batch(FLEET_SETTINGS_DDL)?;
         // Drop unused secondary indexes that duplicate event_log/threads write I/O without any query consumer.
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_event_log_created;
@@ -1494,12 +1520,87 @@ impl Store {
         Ok(map)
     }
 
+    #[allow(dead_code)]
     fn get_settings_map_conn(conn: &Connection) -> Result<Map<String, Value>, StoreError> {
-        let mut map = default_synced_settings_map();
-        for (k, v) in Self::get_explicit_settings_map_conn(conn)? {
-            map.insert(k, v);
+        let overrides = Self::get_explicit_settings_map_conn(conn)?;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(conn)?;
+        Ok(compute_effective_settings(
+            &default_synced_settings_map(),
+            &fleet_map,
+            &overrides,
+        ))
+    }
+
+    fn seed_hlc_from_fleet(&self) -> Result<(), StoreError> {
+        let conn = self.conn_lock();
+        let (_, entries) = Self::get_fleet_settings_conn(&conn)?;
+        for entry in entries.values() {
+            if let Some(ts) = parse_hlc_timestamp(&entry.hlc) {
+                let _ = self.hlc.update_with_timestamp(&ts);
+            }
         }
-        Ok(map)
+        Ok(())
+    }
+
+    pub fn get_fleet_settings_conn(
+        conn: &Connection,
+    ) -> Result<FleetSettingsLoadResult, StoreError> {
+        let mut fleet_map = Map::new();
+        let mut entries = BTreeMap::new();
+        let mut stmt =
+            conn.prepare_cached("SELECT key, value_json, hlc, tombstone FROM fleet_settings")?;
+        let rows = stmt.query_map([], |r| {
+            let k: String = r.get(0)?;
+            let vj: Option<String> = r.get(1)?;
+            let hlc: String = r.get(2)?;
+            let tomb: i64 = r.get(3)?;
+            Ok((k, vj, hlc, tomb != 0))
+        })?;
+        for row in rows {
+            let (k, vj, hlc, tomb) = row?;
+            if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if tomb {
+                entries.insert(
+                    k,
+                    FleetSettingEntry {
+                        value: None,
+                        hlc,
+                        tombstone: true,
+                    },
+                );
+            } else if let Some(raw_str) = vj {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw_str) {
+                    if let Some(norm) = normalize_stored_setting_entry(&k, parsed) {
+                        fleet_map.insert(k.clone(), norm.clone());
+                        entries.insert(
+                            k,
+                            FleetSettingEntry {
+                                value: Some(norm),
+                                hlc,
+                                tombstone: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok((fleet_map, entries))
+    }
+
+    pub fn list_fleet_setting_entries(
+        &self,
+    ) -> Result<BTreeMap<String, FleetSettingEntry>, StoreError> {
+        let (conn, _) = self.lock_timed();
+        let (_, entries) = Self::get_fleet_settings_conn(&conn)?;
+        Ok(entries)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_fleet_settings_map(&self) -> Result<Map<String, Value>, StoreError> {
+        let tables = self.cached_tables_for_snapshot()?;
+        Ok(tables.fleet_settings.clone())
     }
 
     fn row_to_git_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<GitInfoRecord> {
@@ -2183,11 +2284,12 @@ impl Store {
         let projects = Self::list_projects_conn(&conn)?;
         let threads = Self::list_threads_conn(&conn)?;
         let settings_overrides = Self::get_explicit_settings_map_conn(&conn)?;
-        let mut full_settings = default_synced_settings_map();
-        for (k, v) in &settings_overrides {
-            full_settings.insert(k.clone(), v.clone());
-        }
-        let settings = Value::Object(full_settings);
+        let (fleet_settings, _) = Self::get_fleet_settings_conn(&conn)?;
+        let settings = Value::Object(compute_effective_settings(
+            &default_synced_settings_map(),
+            &fleet_settings,
+            &settings_overrides,
+        ));
         let mut git_cache = Self::list_git_cache_conn(&conn)?;
         let mut pr_cache = Self::list_pr_cache_conn(&conn)?;
         let deleted_tabs = Self::list_deleted_tabs_conn(&conn)?;
@@ -2211,6 +2313,7 @@ impl Store {
             threads,
             settings,
             settings_overrides,
+            fleet_settings,
             git_cache,
             pr_cache,
             deleted_tabs,
@@ -2265,6 +2368,7 @@ impl Store {
             threads: tables.threads.clone(),
             settings: tables.settings.clone(),
             settings_overrides: tables.settings_overrides.clone(),
+            fleet_settings: tables.fleet_settings.clone(),
             git_cache: tables.git_cache.clone(),
             pr_cache: tables.pr_cache.clone(),
             machines,
@@ -2524,11 +2628,12 @@ impl Store {
             }
         }
         if changed {
-            let mut settings = Self::get_settings_map_conn(tx)?;
-            settings.insert(
-                "__settingsOverrides".into(),
-                Value::Object(Self::get_explicit_settings_map_conn(tx)?),
-            );
+            let explicit = Self::get_explicit_settings_map_conn(tx)?;
+            let (fleet_map, _) = Self::get_fleet_settings_conn(tx)?;
+            let mut settings =
+                compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
+            settings.insert("__settingsOverrides".into(), Value::Object(explicit));
+            settings.insert("__fleetSettings".into(), Value::Object(fleet_map));
             let payload = Value::Object(settings);
             let seq = Self::append_event_tx(tx, "update_settings", "settings", &payload, ts)?;
             events.push(EventLogEntry {
@@ -3204,12 +3309,11 @@ impl Store {
             }
         }
         let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let mut full = default_synced_settings_map();
-        for (k, v) in &explicit {
-            full.insert(k.clone(), v.clone());
-        }
-        let mut payload_map = full;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
         payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
         let payload = Value::Object(payload_map);
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
@@ -3256,12 +3360,11 @@ impl Store {
             }
         }
         let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let mut full = default_synced_settings_map();
-        for (k, v) in &explicit {
-            full.insert(k.clone(), v.clone());
-        }
-        let mut payload_map = full;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
         payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
         let payload = Value::Object(payload_map);
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
@@ -3276,6 +3379,205 @@ impl Store {
         Self::publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
+    }
+
+    pub fn update_fleet_settings_patch_with_bus(
+        &self,
+        core_id: &str,
+        patch: &Map<String, Value>,
+        events: Option<&EventBus>,
+    ) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.update_fleet_settings_patch",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO fleet_settings(key, value_json, hlc, tombstone, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   hlc = excluded.hlc,
+                   tombstone = 0,
+                   updated_at = excluded.updated_at",
+            )?;
+            for (k, v) in patch {
+                if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if let Some(norm) = normalize_stored_setting_entry(k, v.clone()) {
+                    let vj = serde_json::to_string(&norm)?;
+                    let hlc_str = self.hlc.new_timestamp().to_string();
+                    stmt.execute(params![k, vj, hlc_str, ts])?;
+                }
+            }
+        }
+        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
+        let payload = Value::Object(payload_map);
+        let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "update_settings".to_string(),
+            entity_id: "settings".to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache_write().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    pub fn reset_fleet_settings_keys_with_bus(
+        &self,
+        core_id: &str,
+        keys: &[&str],
+        events: Option<&EventBus>,
+    ) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.reset_fleet_settings_keys",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO fleet_settings(key, value_json, hlc, tombstone, updated_at)
+                 VALUES (?1, NULL, ?2, 1, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value_json = NULL,
+                   hlc = excluded.hlc,
+                   tombstone = 1,
+                   updated_at = excluded.updated_at",
+            )?;
+            for k in keys {
+                if !FLEET_SYNCED_KEYS.contains(k) {
+                    continue;
+                }
+                let hlc_str = self.hlc.new_timestamp().to_string();
+                stmt.execute(params![k, hlc_str, ts])?;
+            }
+        }
+        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
+        let payload = Value::Object(payload_map);
+        let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "update_settings".to_string(),
+            entity_id: "settings".to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache_write().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    pub fn merge_fleet_settings_with_bus(
+        &self,
+        core_id: &str,
+        incoming: &BTreeMap<String, FleetSettingEntry>,
+        events: Option<&EventBus>,
+    ) -> Result<(bool, Option<EventLogEntry>), StoreError> {
+        if incoming.is_empty() {
+            return Ok((false, None));
+        }
+        let span = tracing::info_span!(
+            "store.merge_fleet_settings",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let (_, local_entries) = Self::get_fleet_settings_conn(&tx)?;
+        let mut changed = false;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO fleet_settings(key, value_json, hlc, tombstone, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   hlc = excluded.hlc,
+                   tombstone = excluded.tombstone,
+                   updated_at = excluded.updated_at",
+            )?;
+            for (k, ent) in incoming {
+                if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                let Some(in_ts) = parse_hlc_timestamp(&ent.hlc) else {
+                    continue;
+                };
+                let _ = self.hlc.update_with_timestamp(&in_ts);
+                let wins = match local_entries.get(k) {
+                    None => true,
+                    Some(cur) => compare_hlc(&ent.hlc, &cur.hlc) == std::cmp::Ordering::Greater,
+                };
+                if !wins {
+                    continue;
+                }
+                if ent.tombstone {
+                    stmt.execute(params![k, Option::<String>::None, ent.hlc, 1_i64, ts])?;
+                    changed = true;
+                } else if let Some(ref val) = ent.value {
+                    if let Some(norm) = normalize_stored_setting_entry(k, val.clone()) {
+                        let vj = serde_json::to_string(&norm)?;
+                        stmt.execute(params![k, Some(vj), ent.hlc, 0_i64, ts])?;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            tx.commit()?;
+            return Ok((false, None));
+        }
+        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
+        let payload = Value::Object(payload_map);
+        let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "update_settings".to_string(),
+            entity_id: "settings".to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache_write().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        span.record("seq", seq);
+        Ok((true, Some(ev)))
     }
 
     #[cfg(test)]
@@ -3804,6 +4106,7 @@ impl Store {
                         threads: tables.threads.clone(),
                         settings: tables.settings.clone(),
                         settings_overrides: tables.settings_overrides.clone(),
+                        fleet_settings: tables.fleet_settings.clone(),
                         git_cache: tables.git_cache.clone(),
                         pr_cache: tables.pr_cache.clone(),
                         machines,
@@ -4512,6 +4815,88 @@ mod tests {
             .unwrap();
         assert!(ov2.contains_key("prPollSeconds"));
         assert!(!ov2.contains_key("unloadGraceSeconds"));
+    }
+
+    #[test]
+    fn fleet_settings_uhlc_lww_tombstones_and_machine_override_layering() {
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        let s1 = Store::open(&d1.path().join("s1.db")).unwrap();
+        let s2 = Store::open(&d2.path().join("s2.db")).unwrap();
+
+        // Store 1 sets fleet values; overrides remain empty
+        let mut f1 = Map::new();
+        f1.insert("unloadSettledWhenIdle".into(), json!(false));
+        f1.insert("unloadGraceSeconds".into(), json!(60));
+        s1.update_fleet_settings_patch_with_bus("c1", &f1, None)
+            .unwrap();
+        let snap1 = s1.snapshot("c1", vec![], json!({})).unwrap();
+        assert!(snap1.settings_overrides.is_empty());
+        assert_eq!(snap1.fleet_settings["unloadGraceSeconds"], json!(60));
+        assert_eq!(snap1.settings["unloadSettledWhenIdle"], json!(false));
+
+        // Store 2 sets a local machine override before merging fleet
+        let mut m2 = Map::new();
+        m2.insert("unloadGraceSeconds".into(), json!(300));
+        s2.update_settings_patch(&m2).unwrap();
+
+        let e1 = s1.list_fleet_setting_entries().unwrap();
+        let (changed, _) = s2.merge_fleet_settings_with_bus("c2", &e1, None).unwrap();
+        assert!(changed);
+        // Re-merging identical entries is idempotent (no oscillation loop)
+        let (changed_again, _) = s2.merge_fleet_settings_with_bus("c2", &e1, None).unwrap();
+        assert!(!changed_again);
+
+        let snap2 = s2.snapshot("c2", vec![], json!({})).unwrap();
+        // Machine override (300) beats fleet (60); non-overridden key inherits fleet (false)
+        assert_eq!(snap2.settings["unloadGraceSeconds"], json!(300));
+        assert_eq!(snap2.settings["unloadSettledWhenIdle"], json!(false));
+
+        // Resetting machine override reverts to fleet (60), not factory default (10)
+        s2.reset_settings_keys(&["unloadGraceSeconds"]).unwrap();
+        let snap2_after = s2.snapshot("c2", vec![], json!({})).unwrap();
+        assert_eq!(snap2_after.settings["unloadGraceSeconds"], json!(60));
+
+        // Store 2 resets fleet key -> tombstone wins over older s1 entry when merged back
+        s2.reset_fleet_settings_keys_with_bus("c2", &["unloadSettledWhenIdle"], None)
+            .unwrap();
+        let e2 = s2.list_fleet_setting_entries().unwrap();
+        let (c1_changed, _) = s1.merge_fleet_settings_with_bus("c1", &e2, None).unwrap();
+        assert!(c1_changed);
+        let snap1_final = s1.snapshot("c1", vec![], json!({})).unwrap();
+        assert_eq!(snap1_final.settings["unloadSettledWhenIdle"], json!(true));
+        assert!(!snap1_final
+            .fleet_settings
+            .contains_key("unloadSettledWhenIdle"));
+
+        // Older stale HLC from e1 does NOT resurrect deleted/reset key on s2
+        let (stale_changed, _) = s2.merge_fleet_settings_with_bus("c2", &e1, None).unwrap();
+        assert!(!stale_changed);
+    }
+
+    #[test]
+    fn upgrade_preserves_existing_machine_settings_and_adds_fleet_table() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v2.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let mut m = Map::new();
+            m.insert("unloadGraceSeconds".into(), json!(45));
+            store.update_settings_patch(&m).unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TABLE IF EXISTS fleet_settings;")
+                .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let snap = store.snapshot("c", vec![], json!({})).unwrap();
+        assert_eq!(
+            snap.settings_overrides.get("unloadGraceSeconds"),
+            Some(&json!(45))
+        );
+        assert_eq!(snap.settings["unloadGraceSeconds"], json!(45));
+        assert!(store.get_fleet_settings_map().unwrap().is_empty());
     }
 
     #[test]

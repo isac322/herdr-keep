@@ -1,7 +1,10 @@
 use crate::domain::path::{canonical_folder_key, clean_display_path, normalize_folder};
 use crate::domain::DomainError;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 
 /// Authoritative list of the 19 settings keys synchronized through SQLite (`machine_settings`).
 pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
@@ -25,6 +28,121 @@ pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "worktreeBaseDir",
     "scratchBaseDir",
 ];
+
+/// Keys eligible for cross-machine Fleet Common replication via `uhlc` (`machine` overrides layer on top).
+/// Includes host path strings (1A) and excludes per-machine project override/order maps and client-local UI prefs (2A).
+pub const FLEET_SYNCED_KEYS: &[&str] = &[
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "snoozePresets",
+    "worktreeCleanup",
+    "gitAutoFetchMinutes",
+    "settledThreadCleanupAction",
+    "unloadSettledWhenIdle",
+    "unloadGraceSeconds",
+    "unloadSnoozedWhenIdle",
+    "autoResumeOnUnsettle",
+    "prPollSeconds",
+    "workingHysteresisMs",
+    "projectsBaseDir",
+    "worktreeBaseDir",
+    "scratchBaseDir",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetSettingEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    pub hlc: String,
+    #[serde(default)]
+    pub tombstone: bool,
+}
+
+pub fn parse_hlc_timestamp(raw: &str) -> Option<uhlc::Timestamp> {
+    uhlc::Timestamp::from_str(raw.trim()).ok()
+}
+
+pub fn compare_hlc(a: &str, b: &str) -> Ordering {
+    match (parse_hlc_timestamp(a), parse_hlc_timestamp(b)) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+pub fn validate_fleet_setting_entry(
+    key: &str,
+    entry: &FleetSettingEntry,
+) -> Result<FleetSettingEntry, DomainError> {
+    if !FLEET_SYNCED_KEYS.contains(&key) {
+        return Err(DomainError::InvalidInput(format!(
+            "Setting key '{}' cannot sync as fleet common",
+            key
+        )));
+    }
+    if parse_hlc_timestamp(&entry.hlc).is_none() {
+        return Err(DomainError::InvalidInput(format!(
+            "Invalid uhlc timestamp for key '{}'",
+            key
+        )));
+    }
+    if entry.tombstone {
+        return Ok(FleetSettingEntry {
+            value: None,
+            hlc: entry.hlc.trim().to_string(),
+            tombstone: true,
+        });
+    }
+    let raw_val = entry.value.clone().ok_or_else(|| {
+        DomainError::InvalidInput(format!("Non-tombstone fleet entry '{}' missing value", key))
+    })?;
+    let mut patch = Map::new();
+    patch.insert(key.to_string(), raw_val);
+    let mut validated = validate_settings_patch(&patch)?;
+    let clean = validated.remove(key).ok_or_else(|| {
+        DomainError::InvalidInput(format!("Failed to validate fleet entry '{}'", key))
+    })?;
+    Ok(FleetSettingEntry {
+        value: Some(clean),
+        hlc: entry.hlc.trim().to_string(),
+        tombstone: false,
+    })
+}
+
+/// Validates a fleet-scoped settings patch (only `FLEET_SYNCED_KEYS` allowed).
+pub fn validate_fleet_settings_patch(
+    patch: &Map<String, Value>,
+) -> Result<Map<String, Value>, DomainError> {
+    for key in patch.keys() {
+        if !FLEET_SYNCED_KEYS.contains(&key.as_str()) {
+            return Err(DomainError::InvalidInput(format!(
+                "Setting key '{}' is machine/project-specific and cannot be set on fleet scope",
+                key
+            )));
+        }
+    }
+    validate_settings_patch(patch)
+}
+
+/// Two-tier resolution: factory defaults -> `fleet_settings` -> `machine_settings` overrides.
+pub fn compute_effective_settings(
+    defaults: &Map<String, Value>,
+    fleet: &Map<String, Value>,
+    overrides: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut out = defaults.clone();
+    for (k, v) in fleet {
+        if FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in overrides {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
 
 pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] =
     &["projectCleanupOverrides", "projectGitAutoFetchOverrides"];
@@ -951,5 +1069,38 @@ mod tests {
         let got = main_repo_root_from_common_dir(&root_str, Some(".git"));
         let expected = canonical_folder_key(&root_str);
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn fleet_settings_validation_and_two_tier_merge() {
+        let mut bad = Map::new();
+        bad.insert("projectCleanupOverrides".into(), json!({}));
+        assert!(validate_fleet_settings_patch(&bad).is_err());
+
+        let mut fleet_patch = Map::new();
+        fleet_patch.insert("unloadGraceSeconds".into(), json!(45));
+        fleet_patch.insert("worktreeBaseDir".into(), json!("~/wt"));
+        let clean_fleet = validate_fleet_settings_patch(&fleet_patch).unwrap();
+        assert_eq!(clean_fleet["unloadGraceSeconds"], json!(45));
+
+        let bad_entry = FleetSettingEntry {
+            value: Some(json!("ok")),
+            hlc: "not-a-timestamp".into(),
+            tombstone: false,
+        };
+        assert!(validate_fleet_setting_entry("worktreeBaseDir", &bad_entry).is_err());
+
+        let mut defaults = Map::new();
+        defaults.insert("unloadGraceSeconds".into(), json!(10));
+        defaults.insert("unloadSettledWhenIdle".into(), json!(true));
+        defaults.insert("worktreeBaseDir".into(), json!(""));
+
+        let mut overrides = Map::new();
+        overrides.insert("unloadGraceSeconds".into(), json!(90));
+
+        let eff = compute_effective_settings(&defaults, &clean_fleet, &overrides);
+        assert_eq!(eff["unloadGraceSeconds"], json!(90));
+        assert_eq!(eff["worktreeBaseDir"], json!("~/wt"));
+        assert_eq!(eff["unloadSettledWhenIdle"], json!(true));
     }
 }

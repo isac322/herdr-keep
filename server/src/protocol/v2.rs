@@ -1,8 +1,10 @@
 use super::domain::{DomainEvent, DomainRequest};
 use super::v1::{opt_str, req_str, target_from_val, V1Codec};
 use super::{ProtocolError, WireCodec};
+use crate::domain::settings::FleetSettingEntry;
 use serde::Serialize;
 use serde_json::{json, value::RawValue, Value};
+use std::collections::BTreeMap;
 
 pub struct V2Codec;
 
@@ -58,6 +60,21 @@ impl WireCodec for V2Codec {
                 machine: req_str(&params, &["machine"])?,
                 rel_path: req_str(&params, &["rel_path", "relPath", "path"])?,
             }),
+            "settings.sync_fleet" => {
+                let raw_entries = params
+                    .get("entries")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Default::default()));
+                let entries =
+                    serde_json::from_value::<BTreeMap<String, FleetSettingEntry>>(raw_entries)
+                        .map_err(|e| {
+                            ProtocolError::InvalidParams(format!(
+                                "invalid settings.sync_fleet entries: {}",
+                                e
+                            ))
+                        })?;
+                Ok(DomainRequest::SettingsSyncFleet { target, entries })
+            }
             _ => V1Codec.decode_request(method, params),
         }
     }
@@ -116,6 +133,9 @@ impl WireCodec for V2Codec {
                 "project.sync_favicon".into(),
                 json!({ "machine": machine, "rel_path": rel_path }),
             ),
+            DomainRequest::SettingsSyncFleet { entries, .. } => {
+                ("settings.sync_fleet".into(), json!({ "entries": entries }))
+            }
             other => V1Codec.encode_request(other),
         }
     }
@@ -167,6 +187,7 @@ impl WireCodec for V2Codec {
                     "project.set_icon",
                     "project.read_favicon",
                     "project.sync_favicon",
+                    "settings.sync_fleet",
                 ] {
                     if !methods.iter().any(|x| x.as_str() == Some(m)) {
                         methods.push(json!(m));

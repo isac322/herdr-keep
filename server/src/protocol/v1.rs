@@ -240,11 +240,21 @@ impl WireCodec for V1Codec {
                 let patch = patch_val.as_object().cloned().ok_or_else(|| {
                     ProtocolError::InvalidParams("patch must be an object".into())
                 })?;
-                Ok(DomainRequest::SettingsUpdate { target, patch })
+                let scope = opt_str(&params, &["scope"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s == "fleet" || s == "machine");
+                Ok(DomainRequest::SettingsUpdate {
+                    target,
+                    patch,
+                    scope,
+                })
             }
             "settings.reset_machine" => Ok(DomainRequest::SettingsResetMachine {
                 target,
                 key: opt_str(&params, &["key"]).filter(|s| !s.trim().is_empty()),
+                scope: opt_str(&params, &["scope"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s == "fleet" || s == "machine"),
             }),
             "fs.dirs" => Ok(DomainRequest::FsDirs {
                 target,
@@ -609,11 +619,22 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
         DomainRequest::ProjectRemove { key, .. } => {
             ("project.remove".into(), json!({ "key": key }))
         }
-        DomainRequest::SettingsUpdate { patch, .. } => {
-            ("settings.update".into(), json!({ "patch": patch }))
+        DomainRequest::SettingsUpdate { patch, scope, .. } => {
+            let mut p = json!({ "patch": patch });
+            if let Some(sc) = scope {
+                p["scope"] = json!(sc);
+            }
+            ("settings.update".into(), p)
         }
-        DomainRequest::SettingsResetMachine { key, .. } => {
-            ("settings.reset_machine".into(), json!({ "key": key }))
+        DomainRequest::SettingsResetMachine { key, scope, .. } => {
+            let mut p = json!({ "key": key });
+            if let Some(sc) = scope {
+                p["scope"] = json!(sc);
+            }
+            ("settings.reset_machine".into(), p)
+        }
+        DomainRequest::SettingsSyncFleet { entries, .. } => {
+            ("settings.sync_fleet".into(), json!({ "entries": entries }))
         }
         DomainRequest::FsDirs {
             path,

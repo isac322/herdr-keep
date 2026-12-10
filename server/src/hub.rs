@@ -6,7 +6,8 @@ use crate::domain::project::{
 };
 use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
-    validate_settings_patch, PROJECT_OVERRIDE_MAP_KEYS,
+    validate_fleet_setting_entry, validate_fleet_settings_patch, validate_settings_patch,
+    FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
 };
 use crate::domain::terminal_tree::{
     detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
@@ -83,6 +84,8 @@ struct LocalSnapshotBorrowed<'a> {
     threads: &'a BTreeMap<String, ThreadRecord>,
     settings: &'a Value,
     settings_overrides: &'a Map<String, Value>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    fleet_settings: &'a Map<String, Value>,
     git_cache: &'a BTreeMap<String, GitInfoRecord>,
     pr_cache: &'a BTreeMap<String, PrInfoRecord>,
     machines: &'a [Value],
@@ -696,6 +699,117 @@ impl Hub {
         .await
     }
 
+    async fn sync_fleet_with_peer(self: &Arc<Self>, peer_core_id: &str) {
+        let conn_info = {
+            let conns = self.peer_conns.lock().await;
+            conns
+                .values()
+                .find(|c| c.core_id == peer_core_id)
+                .map(|c| c.req_tx.clone())
+        };
+        let Some(req_tx) = conn_info else {
+            return;
+        };
+        let Ok(local_entries) = self.store.list_fleet_setting_entries() else {
+            return;
+        };
+        let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("fleet-sync-{}", id_seq);
+        let req = DomainRequest::SettingsSyncFleet {
+            target: TargetSpec::default(),
+            entries: local_entries,
+        };
+        match exchange_peer_request(&req_tx, req_id, req, Duration::from_secs(15)).await {
+            Ok(val) => {
+                if let Some(entries_val) = val.get("entries") {
+                    if let Ok(remote_entries) = serde_json::from_value::<
+                        BTreeMap<String, FleetSettingEntry>,
+                    >(entries_val.clone())
+                    {
+                        let local_cid = self.local_core_id().await;
+                        if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
+                            &local_cid,
+                            &remote_entries,
+                            Some(&self.events),
+                        ) {
+                            self.scheduler_notify.notify_one();
+                            self.broadcast_fleet_settings_to_peers(Some(peer_core_id))
+                                .await;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.code == "unknown_method" => {
+                tracing::debug!(peer = %peer_core_id, "peer does not support settings.sync_fleet (legacy daemon); keeping isolated");
+            }
+            Err(err) => {
+                tracing::debug!(peer = %peer_core_id, code = %err.code, msg = %err.message, "fleet settings sync skipped");
+            }
+        }
+    }
+
+    async fn broadcast_fleet_settings_to_peers(self: &Arc<Self>, skip_core_id: Option<&str>) {
+        let targets: Vec<(String, mpsc::Sender<PeerRpcRequest>)> = {
+            let conns = self.peer_conns.lock().await;
+            conns
+                .values()
+                .filter(|c| skip_core_id.is_none_or(|skip| c.core_id != skip))
+                .map(|c| (c.core_id.clone(), c.req_tx.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(entries) = self.store.list_fleet_setting_entries() else {
+            return;
+        };
+        let mut merged_from_peers = false;
+        let local_cid = self.local_core_id().await;
+        for (peer_cid, req_tx) in targets {
+            let id_seq = self.next_fwd_id.fetch_add(1, Ordering::Relaxed);
+            let req_id = format!("fleet-bcast-{}", id_seq);
+            let req = DomainRequest::SettingsSyncFleet {
+                target: TargetSpec::default(),
+                entries: entries.clone(),
+            };
+            match exchange_peer_request(&req_tx, req_id, req, Duration::from_secs(15)).await {
+                Ok(val) => {
+                    if let Some(entries_val) = val.get("entries") {
+                        if let Ok(remote_entries) = serde_json::from_value::<
+                            BTreeMap<String, FleetSettingEntry>,
+                        >(entries_val.clone())
+                        {
+                            if let Ok((true, _)) = self.store.merge_fleet_settings_with_bus(
+                                &local_cid,
+                                &remote_entries,
+                                Some(&self.events),
+                            ) {
+                                merged_from_peers = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.code == "unknown_method" => {
+                    tracing::debug!(peer = %peer_cid, "legacy peer ignores settings.sync_fleet");
+                }
+                Err(err) => {
+                    tracing::debug!(peer = %peer_cid, code = %err.code, "fleet broadcast to peer failed");
+                }
+            }
+        }
+        if merged_from_peers {
+            self.scheduler_notify.notify_one();
+        }
+    }
+
+    fn spawn_fleet_sync_broadcast(self: &Arc<Self>, skip_core_id: Option<String>) {
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            hub.broadcast_fleet_settings_to_peers(skip_core_id.as_deref())
+                .await;
+        });
+    }
+
     async fn execute_local(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
@@ -745,6 +859,7 @@ impl Hub {
                             threads: &tables.threads,
                             settings: &tables.settings,
                             settings_overrides: &tables.settings_overrides,
+                            fleet_settings: &tables.fleet_settings,
                             git_cache: &tables.git_cache,
                             pr_cache: &tables.pr_cache,
                             machines: &cs.machines,
@@ -892,6 +1007,7 @@ impl Hub {
                                 threads: &tables.threads,
                                 settings: &tables.settings,
                                 settings_overrides: &tables.settings_overrides,
+                                fleet_settings: &tables.fleet_settings,
                                 git_cache: &tables.git_cache,
                                 pr_cache: &tables.pr_cache,
                                 machines: &cs.machines,
@@ -2567,25 +2683,71 @@ impl Hub {
                     Ok(json!({ "removed": false }))
                 }
             }
-            DomainRequest::SettingsUpdate { patch, .. } => {
-                let validated = validate_settings_patch(&patch)
-                    .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
-                let ev = self
-                    .store
-                    .update_settings_patch_with_bus(&core_id, &validated, Some(&self.events))
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+            DomainRequest::SettingsUpdate { patch, scope, .. } => {
+                let is_fleet = scope.as_deref() == Some("fleet");
+                let validated = if is_fleet {
+                    validate_fleet_settings_patch(&patch)
+                } else {
+                    validate_settings_patch(&patch)
+                }
+                .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let ev = if is_fleet {
+                    self.store.update_fleet_settings_patch_with_bus(
+                        &core_id,
+                        &validated,
+                        Some(&self.events),
+                    )
+                } else {
+                    self.store.update_settings_patch_with_bus(
+                        &core_id,
+                        &validated,
+                        Some(&self.events),
+                    )
+                }
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 self.scheduler_notify.notify_one();
+                if is_fleet {
+                    self.spawn_fleet_sync_broadcast(None);
+                }
                 let mut clean_settings = ev.payload.clone();
                 let overrides = clean_settings
                     .as_object_mut()
                     .and_then(|m| m.remove("__settingsOverrides"))
                     .unwrap_or_else(|| json!({}));
-                Ok(
-                    json!({ "seq": ev.seq, "settings": clean_settings, "settings_overrides": overrides }),
-                )
+                let fleet = clean_settings
+                    .as_object_mut()
+                    .and_then(|m| m.remove("__fleetSettings"))
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "seq": ev.seq,
+                    "settings": clean_settings,
+                    "settings_overrides": overrides,
+                    "fleet_settings": fleet
+                }))
             }
-            DomainRequest::SettingsResetMachine { key, .. } => {
-                let ev = if let Some(ref k) = key {
+            DomainRequest::SettingsResetMachine { key, scope, .. } => {
+                let is_fleet = scope.as_deref() == Some("fleet");
+                let ev = if is_fleet {
+                    if let Some(ref k) = key {
+                        if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                            return Err(RpcErr::new(
+                                "invalid_params",
+                                format!("Setting key '{}' cannot reset on fleet scope", k),
+                            ));
+                        }
+                        self.store.reset_fleet_settings_keys_with_bus(
+                            &core_id,
+                            &[k.as_str()],
+                            Some(&self.events),
+                        )
+                    } else {
+                        self.store.reset_fleet_settings_keys_with_bus(
+                            &core_id,
+                            FLEET_SYNCED_KEYS,
+                            Some(&self.events),
+                        )
+                    }
+                } else if let Some(ref k) = key {
                     self.store.reset_settings_keys_with_bus(
                         &core_id,
                         &[k.as_str()],
@@ -2601,14 +2763,47 @@ impl Hub {
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
 
                 self.scheduler_notify.notify_one();
+                if is_fleet {
+                    self.spawn_fleet_sync_broadcast(None);
+                }
                 let mut clean_settings = ev.payload.clone();
                 let overrides = clean_settings
                     .as_object_mut()
                     .and_then(|m| m.remove("__settingsOverrides"))
                     .unwrap_or_else(|| json!({}));
-                Ok(
-                    json!({ "seq": ev.seq, "settings": clean_settings, "settings_overrides": overrides }),
-                )
+                let fleet = clean_settings
+                    .as_object_mut()
+                    .and_then(|m| m.remove("__fleetSettings"))
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "seq": ev.seq,
+                    "settings": clean_settings,
+                    "settings_overrides": overrides,
+                    "fleet_settings": fleet
+                }))
+            }
+            DomainRequest::SettingsSyncFleet { entries, .. } => {
+                let mut validated = BTreeMap::new();
+                for (k, v) in entries {
+                    if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
+                    let clean = validate_fleet_setting_entry(&k, &v)
+                        .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                    validated.insert(k, clean);
+                }
+                let (changed, _) = self
+                    .store
+                    .merge_fleet_settings_with_bus(&core_id, &validated, Some(&self.events))
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                if changed {
+                    self.scheduler_notify.notify_one();
+                }
+                let current_entries = self
+                    .store
+                    .list_fleet_setting_entries()
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(json!({ "changed": changed, "entries": current_entries }))
             }
             DomainRequest::FsDirs {
                 path,
@@ -3414,6 +3609,9 @@ fn apply_remote_patch_to_snapshot(
                 if let Some(Value::Object(mut ov)) = clean.remove("__settingsOverrides") {
                     alias_project_keys_in_settings_obj(&mut ov, alias);
                     snap.settings_overrides = ov;
+                }
+                if let Some(Value::Object(fs)) = clean.remove("__fleetSettings") {
+                    snap.fleet_settings = fs;
                 }
                 alias_project_keys_in_settings_obj(&mut clean, alias);
                 snap.settings = Value::Object(clean);
@@ -4474,7 +4672,7 @@ async fn run_ssh_peer_loop(
                                                 if let Some(ref mut st) = entry.status {
                                                     st.head_seq = last_seq;
                                                 }
-                                                let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
+                                                let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: Box::new(ms) });
                                             }
                                         }
                                         Err(e) => {
@@ -4571,6 +4769,13 @@ async fn run_ssh_peer_loop(
                                         head_seq: last_seq,
                                     },
                                 ).await;
+                                {
+                                    let h = Arc::clone(&hub);
+                                    let cid = core_id.clone();
+                                    tokio::spawn(async move {
+                                        h.sync_fleet_with_peer(&cid).await;
+                                    });
+                                }
                             } else {
                                 // sync-init rejected/errored: reset cursor and reconnect cleanly
                                 history.note_cursor(last_seq);
@@ -5132,6 +5337,7 @@ mod tests {
             threads: BTreeMap::new(),
             settings: json!({}),
             settings_overrides: Map::new(),
+            fleet_settings: Map::new(),
             git_cache: BTreeMap::new(),
             pr_cache: BTreeMap::new(),
             machines: Vec::new(),
@@ -6469,6 +6675,7 @@ mod tests {
                 DomainRequest::SettingsUpdate {
                     target: TargetSpec::default(),
                     patch: bad_unknown,
+                    scope: None,
                 },
             )
             .await
@@ -6487,6 +6694,7 @@ mod tests {
                 DomainRequest::SettingsUpdate {
                     target: TargetSpec::default(),
                     patch: bad_enum,
+                    scope: None,
                 },
             )
             .await
@@ -6502,6 +6710,7 @@ mod tests {
                 DomainRequest::SettingsUpdate {
                     target: TargetSpec::default(),
                     patch: bad_poll,
+                    scope: None,
                 },
             )
             .await
@@ -6521,6 +6730,7 @@ mod tests {
                 DomainRequest::SettingsUpdate {
                     target: TargetSpec::default(),
                     patch: ok_patch,
+                    scope: None,
                 },
             )
             .await
@@ -6627,13 +6837,93 @@ mod tests {
                 ..Default::default()
             },
             patch: snap.settings_overrides,
+            scope: None,
         };
         request.strip_peer_alias("mbp");
-        let DomainRequest::SettingsUpdate { target, patch } = request else {
+        let DomainRequest::SettingsUpdate { target, patch, .. } = request else {
             unreachable!();
         };
         assert!(target.machine.is_none());
         assert_eq!(patch, *json!({ (key): local }).as_object().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_hub_fleet_scope_update_reset_and_sync_fleet_convergence() {
+        let store_a = Arc::new(Store::open_in_memory().expect("store a"));
+        let store_b = Arc::new(Store::open_in_memory().expect("store b"));
+        let tmp_a = tempfile::tempdir().expect("tmp a");
+        let tmp_b = tempfile::tempdir().expect("tmp b");
+        let hub_a = make_test_hub(
+            Arc::clone(&store_a),
+            CoreClient::new(tmp_a.path().join("no.sock")),
+            EventBus::new(32),
+            tmp_a.path(),
+        );
+        let hub_b = make_test_hub(
+            Arc::clone(&store_b),
+            CoreClient::new(tmp_b.path().join("no.sock")),
+            EventBus::new(32),
+            tmp_b.path(),
+        );
+        let codec = codec_for(2).expect("codec v2");
+
+        // Fleet-scoped update on hub A keeps machine settings_overrides clean and updates fleet_settings
+        let mut fleet_patch = Map::new();
+        fleet_patch.insert("unloadGraceSeconds".into(), json!(75));
+        let res_a = hub_a
+            .execute_local_json(
+                codec.as_ref(),
+                "core-a".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: fleet_patch,
+                    scope: Some("fleet".into()),
+                },
+            )
+            .await
+            .expect("fleet update succeeds");
+        assert_eq!(res_a["settings"]["unloadGraceSeconds"], json!(75));
+        assert_eq!(res_a["fleet_settings"]["unloadGraceSeconds"], json!(75));
+        assert!(res_a["settings_overrides"].as_object().unwrap().is_empty());
+
+        // Hub B holds an older machine override on unloadGraceSeconds; sync_fleet updates B's fleet layer
+        let entries_a = store_a.list_fleet_setting_entries().unwrap();
+        let sync_res = hub_b
+            .execute_local_json(
+                codec.as_ref(),
+                "core-b".into(),
+                DomainRequest::SettingsSyncFleet {
+                    target: TargetSpec::default(),
+                    entries: entries_a,
+                },
+            )
+            .await
+            .expect("settings.sync_fleet succeeds");
+        assert_eq!(sync_res["changed"], json!(true));
+        let snap_b = store_b.snapshot("core-b", vec![], json!({})).unwrap();
+        assert_eq!(
+            snap_b.fleet_settings.get("unloadGraceSeconds"),
+            Some(&json!(75))
+        );
+        assert_eq!(snap_b.settings["unloadGraceSeconds"], json!(75));
+
+        // Resetting on fleet scope tombstones the key and removes it from fleet_settings
+        let reset_res = hub_a
+            .execute_local_json(
+                codec.as_ref(),
+                "core-a".into(),
+                DomainRequest::SettingsResetMachine {
+                    target: TargetSpec::default(),
+                    key: Some("unloadGraceSeconds".into()),
+                    scope: Some("fleet".into()),
+                },
+            )
+            .await
+            .expect("fleet reset succeeds");
+        assert_eq!(reset_res["settings"]["unloadGraceSeconds"], json!(10));
+        assert!(reset_res["fleet_settings"]
+            .get("unloadGraceSeconds")
+            .is_none());
     }
 
     #[tokio::test]
