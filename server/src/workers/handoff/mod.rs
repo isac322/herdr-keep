@@ -1008,7 +1008,7 @@ impl HandoffManager {
                 },
             )
             .await
-            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+            .map_err(crate::hub::map_mutation_err)?;
         Ok(json!({ "session": res.view, "changed": res.changed }))
     }
 
@@ -6499,5 +6499,152 @@ mod tests {
         );
         assert_eq!(ps[0], "powershell.exe");
         assert!(ps[4].contains("Set-Location -LiteralPath 'C:\\Users\\O''Brien\\My Repo'; & 'claude' '--resume' 'id with spaces; & $env:SECRET'"));
+    }
+
+    fn build_dismiss_test_hub(tmp: &Path) -> Arc<Hub> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let sock_path = crate::platform::test_local_endpoint(tmp, "dismiss-mock.sock");
+        let core_client = CoreClient::new(sock_path);
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("test-dismiss"), Some(0));
+        paths.state_dir = tmp.join("state");
+        paths.app_home = tmp.to_path_buf();
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
+    }
+
+    async fn seed_handoff_banner_state(
+        hub: &Arc<Hub>,
+        tab_id: &str,
+        banner: Option<HandoffBanner>,
+    ) {
+        let agg = SessionAggregate::new_default(tab_id, 1000);
+        hub.store.upsert_session(&agg).unwrap();
+        if let Some(ban) = banner {
+            let guard = hub.tab_locks.lock(tab_id).await;
+            let ctx = TransitionCtx {
+                now_ms: 1001,
+                working_hysteresis_ms: crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+                snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::Never,
+            };
+            hub.coordinator
+                .apply_locked(&guard, tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
+                    Ok((
+                        None,
+                        SessionEvent::SetHandoffMeta {
+                            handoff_lineage: None,
+                            handoff_banner: Some(Some(ban)),
+                        },
+                    ))
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dismiss_banner_nonexistent_tab_returns_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        let err = hub
+            .handoff
+            .dismiss_banner(&hub, "nonexistent-tab-id")
+            .await
+            .expect_err("nonexistent tab must return not_found");
+        assert_eq!(err.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn dismiss_banner_tombstoned_tab_returns_session_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        seed_handoff_banner_state(&hub, "tb-tomb", None).await;
+        let guard = hub.tab_locks.lock("tb-tomb").await;
+        hub.coordinator
+            .delete_session_locked(&guard, "tb-tomb", true)
+            .await
+            .unwrap();
+        drop(guard);
+
+        let err = hub
+            .handoff
+            .dismiss_banner(&hub, "tb-tomb")
+            .await
+            .expect_err("tombstoned tab must return session_deleted");
+        assert_eq!(err.code, "session_deleted");
+    }
+
+    #[tokio::test]
+    async fn dismiss_banner_without_banner_returns_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        seed_handoff_banner_state(&hub, "tb-no-banner", None).await;
+
+        let res = hub
+            .handoff
+            .dismiss_banner(&hub, "tb-no-banner")
+            .await
+            .unwrap();
+        assert_eq!(res["changed"], false);
+        assert!(res["session"]["handoffBanner"].is_null());
+    }
+
+    #[tokio::test]
+    async fn dismiss_banner_already_dismissed_returns_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        seed_handoff_banner_state(
+            &hub,
+            "tb-dismissed",
+            Some(HandoffBanner {
+                tone: "done".into(),
+                method: "native".into(),
+                from_machine: "mac-a".into(),
+                to_machine: "local".into(),
+                fallback_reason: None,
+                dismissed: true,
+            }),
+        )
+        .await;
+
+        let res = hub
+            .handoff
+            .dismiss_banner(&hub, "tb-dismissed")
+            .await
+            .unwrap();
+        assert_eq!(res["changed"], false);
+        assert_eq!(res["session"]["handoffBanner"]["dismissed"], true);
+    }
+
+    #[tokio::test]
+    async fn dismiss_banner_active_banner_marks_dismissed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = build_dismiss_test_hub(tmp.path());
+        seed_handoff_banner_state(
+            &hub,
+            "tb-active",
+            Some(HandoffBanner {
+                tone: "info".into(),
+                method: "handoff_md".into(),
+                from_machine: "mac-a".into(),
+                to_machine: "local".into(),
+                fallback_reason: Some("cross_agent:codex->claude".into()),
+                dismissed: false,
+            }),
+        )
+        .await;
+
+        let res = hub.handoff.dismiss_banner(&hub, "tb-active").await.unwrap();
+        assert_eq!(res["changed"], true);
+        assert_eq!(res["session"]["handoffBanner"]["dismissed"], true);
+
+        let res2 = hub.handoff.dismiss_banner(&hub, "tb-active").await.unwrap();
+        assert_eq!(res2["changed"], false);
+        assert_eq!(res2["session"]["handoffBanner"]["dismissed"], true);
     }
 }

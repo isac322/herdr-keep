@@ -173,11 +173,57 @@ def check_harness_markdown() -> None:
     print(f"Harness markdown budget OK: {total_lines}/270 lines across {len(md_files)} files")
 
 
+def check_flake_fileset() -> None:
+    flake_path = ROOT / "flake.nix"
+    if not flake_path.is_file():
+        return
+    flake_text = flake_path.read_text()
+    m_block = re.search(r"mkHerdrKeepd\s*=.*?(?=mkClientBundle\s*=|\Z)", flake_text, re.S)
+    assert m_block, "Could not locate mkHerdrKeepd block in flake.nix"
+    m_pkg = re.search(r"fileset\s*=\s*lib\.fileset\.unions\s*\[(.*?)\];", m_block.group(0), re.S)
+    assert m_pkg, "Could not locate mkHerdrKeepd fileset in flake.nix"
+    fileset_entries: list[str] = []
+    for raw_line in m_pkg.group(1).splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        assert line.startswith("./"), f"Unexpected non-relative fileset entry in mkHerdrKeepd: {line!r}"
+        fileset_entries.append(line[2:].rstrip("/"))
+    assert fileset_entries, "mkHerdrKeepd fileset is empty"
+
+    include_macro_re = re.compile(r"\b(?:include_str|include_bytes|include)!\s*\(([^)]+)\)")
+    single_str_re = re.compile(r'^\s*"([^"]+)"\s*$')
+    build_rel_re = re.compile(r'"(\.\./[^"]+)"')
+    required_paths: set[tuple[str, str]] = set()
+    for rs_path in sorted((ROOT / "server").rglob("*.rs")):
+        rs_text = rs_path.read_text()
+        for im in include_macro_re.finditer(rs_text):
+            arg = im.group(1)
+            if "OUT_DIR" in arg:
+                continue
+            sm = single_str_re.match(arg)
+            if sm:
+                resolved = (rs_path.parent / sm.group(1)).resolve()
+                assert resolved.is_relative_to(ROOT), f"{rs_path}: include escapes repo root: {sm.group(1)}"
+                assert resolved.exists(), f"{rs_path}: include target missing: {sm.group(1)}"
+                required_paths.add((rs_path.relative_to(ROOT).as_posix(), resolved.relative_to(ROOT).as_posix()))
+        if rs_path.relative_to(ROOT).as_posix() == "server/build.rs":
+            for bm in build_rel_re.finditer(rs_text):
+                resolved = (rs_path.parent / bm.group(1)).resolve()
+                assert resolved.is_relative_to(ROOT), f"{rs_path}: path escapes repo root: {bm.group(1)}"
+                assert resolved.exists(), f"{rs_path}: path target missing: {bm.group(1)}"
+                required_paths.add((rs_path.relative_to(ROOT).as_posix(), resolved.relative_to(ROOT).as_posix()))
+    for src_rs, req_rel in sorted(required_paths):
+        covered = any(req_rel == entry or req_rel.startswith(entry + "/") for entry in fileset_entries)
+        assert covered, f"{src_rs} references {req_rel!r}, missing from flake.nix mkHerdrKeepd fileset {fileset_entries}"
+
+
 def main() -> None:
     check_versions_and_mods()
     check_settings_parity()
     check_mod_hygiene()
     check_harness_markdown()
+    check_flake_fileset()
     print("All herdr-keep parity & hygiene checks PASSED.")
 
 

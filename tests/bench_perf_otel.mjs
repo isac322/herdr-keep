@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +12,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BIN_NAME = process.platform === "win32" ? "herdr-keepd.exe" : "herdr-keepd";
-const DAEMON_BIN = path.join(REPO_ROOT, "server", "target", "release", BIN_NAME);
+const DAEMON_BIN = process.env.HERDR_KEEPD_BIN || path.join(REPO_ROOT, "server", "target", "release", BIN_NAME);
 
 function parseArgs(argv) {
   const out = { label: "run", out: null, md: null, scenarios: null };
@@ -116,6 +115,7 @@ function startMockCore(sockPath, initState = {}) {
     terminals: new Map(), // address -> object
     spaces: initState.spaces || [],
     panes: initState.panes || [],
+    docVersion: 1,
   };
   for (const t of initState.terminals || []) {
     state.terminals.set(t.address, t);
@@ -157,7 +157,15 @@ function startMockCore(sockPath, initState = {}) {
         } else if (msg.method === "terminal.list") {
           result = { terminals: Array.from(state.terminals.values()) };
         } else if (msg.method === "doc.get") {
-          result = { version: 1, value: { spaces: state.spaces, panes: state.panes, layout: {} } };
+          result = { version: state.docVersion, value: { spaces: state.spaces, panes: state.panes, layout: {} } };
+        } else if (msg.method === "doc.set") {
+          const val = msg.params?.value;
+          if (val && typeof val === "object") {
+            if (Array.isArray(val.spaces)) state.spaces = val.spaces;
+            if (Array.isArray(val.panes)) state.panes = val.panes;
+          }
+          state.docVersion++;
+          result = { ok: true, version: state.docVersion };
         } else if (msg.method === "events.subscribe") {
           const docs = msg.params?.docs;
           if (Array.isArray(docs) && docs.includes("herdr-app")) {
@@ -192,6 +200,7 @@ function startMockCore(sockPath, initState = {}) {
   function pushDocValue(spaces, panes) {
     state.spaces = spaces;
     state.panes = panes;
+    state.docVersion++;
     seqCounter++;
     const frame = `${JSON.stringify({
       jsonrpc: "2.0",
@@ -242,7 +251,7 @@ class BenchWsClient {
             type: "hello",
             id: "hello-1",
             token: this.token,
-            client: { kind: "bench", name: this.name, version: "0.1.0", schema_version: 1 },
+            client: { kind: "bench", name: this.name, version: "0.1.0", schema_version: 3 },
           })
         );
       });
@@ -331,7 +340,7 @@ class BenchUnixPeer {
             id: "ph-1",
             peer_core_id: this.peerId,
             peer_version: "0.1.0",
-            schema_range: { min: 1, max: 1 },
+            schema_range: { min: 3, max: 3 },
           })}\n`
         );
       });
@@ -446,8 +455,8 @@ min_seq = cur.execute("SELECT COALESCE(MIN(seq), 0) FROM event_log").fetchone()[
 cnt_ev = cur.execute("SELECT COUNT(*) FROM event_log").fetchone()[0]
 by_kind = dict(cur.execute("SELECT kind, COUNT(*) FROM event_log GROUP BY kind").fetchall())
 counts = {
-  "threads": cur.execute("SELECT COUNT(*) FROM threads").fetchone()[0],
-  "snapshots": cur.execute("SELECT COUNT(*) FROM thread_snapshots").fetchone()[0],
+  "sessions": cur.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+  "snapshots": cur.execute("SELECT COUNT(*) FROM session_snapshots").fetchone()[0],
   "projects": cur.execute("SELECT COUNT(*) FROM projects").fetchone()[0],
   "git_cache": cur.execute("SELECT COUNT(*) FROM git_cache").fetchone()[0],
   "pr_cache": cur.execute("SELECT COUNT(*) FROM pr_cache").fetchone()[0],
@@ -579,16 +588,20 @@ preview = json.dumps([f"output line {j}: running task step {j}" for j in range(1
 for i in range(cfg["numThreads"]):
     tid = f"tab-seed-{i:03d}"
     sp = f"sp-{i % 10}"
+    folder = repos[i % len(repos)] if repos else f"/tmp/proj-{i % max(1, cfg['numProjects'])}"
     unloaded = 1 if (cfg["withSnapshots"] and i % 2 == 0) else 0
-    cur.execute("""INSERT OR REPLACE INTO threads(
-        tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-        session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-        settled, settled_while_working, woke_from_snooze, seen_turn, last_turn, unread, unloaded, dormant_pane_synced, pending_close_panes_json
-    ) VALUES (?, ?, ?, 'auto', '', '', ?, ?, ?, ?, ?, 'idle', 0, 0, 0, 1, 1, 0, ?, 1, '[]')""",
-        (tid, sp, f"Seeded Thread {i}", now, now, now, now, now, unloaded))
+    unloaded_at = now if unloaded else None
+    cur.execute("""INSERT OR REPLACE INTO sessions(
+        tab_id, space_id, workspace_folder, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+        session_discovery_checked_at, created_at, updated_at, last_activity_at,
+        shelf_state, pinned_at, settled_at, settled_reason, settled_active_anchor, snoozed_at, snoozed_until, archived_at, child_baseline_json,
+        dormant, unloaded_at, last_status, working_since, working_left_at, awaiting_children_since, status_kind, status_msg, status_progress,
+        wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
+        unread, seen_turn, last_turn, turn_starts, revision
+    ) VALUES (?, ?, ?, ?, 'auto', '', '', ?, ?, ?, ?, ?, 'active', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, 'idle', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1, 0, 1, 1, 0, 1)""",
+        (tid, sp, folder, f"Seeded Thread {i}", now, now, now, now, now, unloaded, unloaded_at))
     if cfg["withSnapshots"]:
-        folder = repos[i % len(repos)] if repos else f"/tmp/proj-{i % max(1, cfg['numProjects'])}"
-        cur.execute("""INSERT OR REPLACE INTO thread_snapshots(tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at)
+        cur.execute("""INSERT OR REPLACE INTO session_snapshots(tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at)
             VALUES (?, 'claude', ?, ?, 0, ?, 'feat/work', 0, ?, ?, ?)""",
             (tid, f"sess-{i}", f"/tmp/sess-{i}.jsonl", folder, f"Seeded Thread {i}", preview, now))
 
@@ -604,8 +617,57 @@ for i in range(cfg["numPr"]):
         (folder, now, 100 + i, f"PR {i}", f"https://github.com/example/r/pull/{100+i}"))
 
 for i in range(cfg["numEvents"]):
+    idx = i % max(1, cfg["numThreads"])
+    tid = f"tab-seed-{idx:03d}"
+    sp = f"sp-{idx % 10}"
+    folder = repos[idx % len(repos)] if repos else f"/tmp/proj-{idx % max(1, cfg['numProjects'])}"
+    row = {
+        "id": tid,
+        "spaceId": sp,
+        "workspaceFolder": folder,
+        "title": f"Seeded Thread {idx}",
+        "titleSource": "auto",
+        "lastSeenTabName": "",
+        "jsonlTitle": "",
+        "jsonlTitleCheckedAt": now,
+        "sessionDiscoveryCheckedAt": now,
+        "createdAt": now,
+        "updatedAt": now,
+        "lastActivityAt": now,
+        "shelfState": "active",
+        "pinnedAt": None,
+        "settledAt": None,
+        "settledReason": None,
+        "settledActiveAnchor": None,
+        "snoozedAt": None,
+        "snoozedUntil": None,
+        "archivedAt": None,
+        "childBaseline": None,
+        "dormant": False,
+        "unloadedAt": None,
+        "lastStatus": "idle",
+        "workingSince": None,
+        "workingLeftAt": None,
+        "awaitingChildrenSince": None,
+        "statusKind": None,
+        "statusMsg": None,
+        "statusProgress": None,
+        "wake": None,
+        "nextWakeSeq": 1,
+        "unread": False,
+        "seenTurn": 1,
+        "lastTurn": 1,
+        "turnStarts": 0,
+        "snapshot": None,
+        "lastKnownAgent": None,
+        "liveAgent": None,
+        "transcriptId": None,
+        "transcriptFile": None,
+        "agentStartedAtMs": None,
+        "revision": 1,
+    }
     cur.execute("INSERT INTO event_log(kind, entity_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
-        ("upsert_thread", f"tab-seed-{i % max(1, cfg['numThreads']):03d}", json.dumps({"id": f"tab-seed-{i}", "title": f"Seed {i}"}), now))
+        ("upsert_session", tid, json.dumps({"row": row, "trackedPrs": []}), now))
 
 con.commit()
 con.close()
@@ -698,7 +760,6 @@ async function scenarioS1() {
     await seedPreloadedState(boot1.dbPath, { numThreads: 40, numProjects: 12, numGit: 12, numPr: 12, repoDirs: repos });
 
     const { wsCfg, sockPath, dbPath } = await ctx.startDaemon({ enableOtel: true });
-    const mockCore = await (async () => null)(); // already in ctx
 
     const wsClients = [];
     for (let i = 0; i < 20; i++) {
@@ -715,7 +776,6 @@ async function scenarioS1() {
 
     const totalStart = performance.now();
     const mutLatencies = [];
-    const sentAtByTab = new Map();
 
     // 5 concurrent writer clients send 150 mutations (30 each), 6 in flight each
     const writerPromises = [];
@@ -728,15 +788,20 @@ async function scenarioS1() {
             for (let j = 0; j < 6; j++) {
               const idx = w * 30 + batch * 6 + j;
               const tabId = `tab-seed-${String(idx % 40).padStart(3, "0")}`;
-              const sentTs = performance.now();
-              sentAtByTab.set(`${tabId}:${idx}`, sentTs);
-              const p =
+              const method = idx % 3 === 0 ? "session.pin" : idx % 3 === 1 ? "session.mark_seen" : "session.rename";
+              const params =
                 idx % 3 === 0
-                  ? client.request("thread.pin", { tab_id: tabId, pinned: idx % 2 === 0 })
+                  ? { tab_id: tabId, pinned: idx % 2 === 0 }
                   : idx % 3 === 1
-                    ? client.request("thread.mark_seen", { tab_id: tabId, seen_turn: idx + 1 })
-                    : client.request("thread.rename", { tab_id: tabId, title: `Renamed-${idx}` });
-              batchReqs.push(p.then((r) => mutLatencies.push(r.dtMs)));
+                    ? { tab_id: tabId, seen_turn: idx + 1 }
+                    : { tab_id: tabId, title: `Renamed-${idx}` };
+              const p = client.request(method, params);
+              batchReqs.push(
+                p.then((r) => {
+                  assert.equal(r.ok, true, `RPC ${method} failed: ${JSON.stringify(r.error)}`);
+                  mutLatencies.push(r.dtMs);
+                })
+              );
             }
             await Promise.all(batchReqs);
           }
@@ -801,11 +866,11 @@ async function scenarioS2() {
     // Build 240 mixed realistic RPCs
     const jobs = [];
     for (let i = 0; i < 80; i++)
-      jobs.push(["thread.mark_seen", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, seen_turn: 2 + i }]);
+      jobs.push(["session.mark_seen", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, seen_turn: 2 + i }]);
     for (let i = 0; i < 60; i++)
-      jobs.push(["thread.pin", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, pinned: i % 2 === 0 }]);
+      jobs.push(["session.pin", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, pinned: i % 2 === 0 }]);
     for (let i = 0; i < 30; i++)
-      jobs.push(["thread.rename", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, title: `Burst-${i}` }]);
+      jobs.push(["session.rename", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, title: `Burst-${i}` }]);
     for (let i = 0; i < 20; i++) jobs.push(["state.snapshot", {}]);
     for (let i = 0; i < 20; i++) jobs.push(["sync.since", { after_seq: Math.max(0, i * 3) }]);
     for (let i = 0; i < 15; i++)
@@ -884,7 +949,14 @@ async function scenarioS3() {
         const tabId = `tab-s3-${r}-${t}`;
         const paneId = `pane-s3-${r}-${t}`;
         const termId = `term://s3-${r}-${t}`;
-        tabs.push({ id: tabId, name: "", named: false, active: r === 0 && t === 0, settled: false });
+        tabs.push({
+          id: tabId,
+          name: "",
+          named: false,
+          active: r === 0 && t === 0,
+          settled: false,
+          root: { id: paneId, type: "block", content: { terminal: termId } },
+        });
         panes.push({
           id: paneId,
           type: "pane",
@@ -920,8 +992,28 @@ async function scenarioS3() {
       clients.push(c);
     }
 
-    // Let initial background reconcile settle briefly
-    await sleep(300);
+    // Wait for initial reconciler to populate all 60 tab-s3-* sessions in snapshot
+    const readyDeadline = Date.now() + 10000;
+    let s3Ready = false;
+    while (Date.now() < readyDeadline) {
+      const snapRes = await clients[0].request("state.snapshot", {});
+      assert.equal(snapRes.ok, true, `state.snapshot failed: ${JSON.stringify(snapRes.error)}`);
+      const localCoreId = snapRes.result?.local_core_id;
+      const sessions =
+        (localCoreId ? snapRes.result?.machines?.[localCoreId]?.sessions : null) || snapRes.result?.sessions || {};
+      let loadedCount = 0;
+      for (let r = 0; r < 12; r++) {
+        for (let t = 0; t < 5; t++) {
+          if (sessions[`tab-s3-${r}-${t}`]) loadedCount++;
+        }
+      }
+      if (loadedCount === 60) {
+        s3Ready = true;
+        break;
+      }
+      await sleep(50);
+    }
+    assert.equal(s3Ready, true, "S3: timed out waiting for 60 seeded sessions in state.snapshot");
 
     const interactiveLat = [];
     const refreshLat = [];
@@ -935,14 +1027,15 @@ async function scenarioS3() {
         let step = 0;
         while (!stopLoad) {
           const tid = `tab-s3-${(step + ci) % 12}-${step % 5}`;
-          const method = step % 3 === 0 ? "thread.mark_seen" : step % 3 === 1 ? "thread.pin" : "sync.since";
+          const method = step % 3 === 0 ? "session.mark_seen" : step % 3 === 1 ? "session.pin" : "sync.since";
           const params =
             method === "sync.since"
               ? { after_seq: 0 }
-              : method === "thread.pin"
+              : method === "session.pin"
                 ? { tab_id: tid, pinned: step % 2 === 0 }
                 : { tab_id: tid, seen_turn: step + 2 };
           const res = await c.request(method, params);
+          assert.equal(res.ok, true, `S3 RPC ${method} failed: ${JSON.stringify(res.error)}`);
           interactiveLat.push(res.dtMs);
           step++;
           await sleep(25);
@@ -1105,7 +1198,7 @@ function renderMarkdownReport(report) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  assert.ok(fs.existsSync(DAEMON_BIN), `Missing release binary: ${DAEMON_BIN}`);
+  assert.ok(fs.existsSync(DAEMON_BIN), `Missing daemon binary: ${DAEMON_BIN}`);
 
   const runners = [
     ["s1", scenarioS1],

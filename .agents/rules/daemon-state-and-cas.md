@@ -17,7 +17,7 @@ paths:
 - **Unload**: `doc.get`/`doc.set(keep-dormant)` CAS -> synchronous `CoreSnapshot` update -> SQLite `SessionResidency::Unloaded` -> `terminal.kill`.
 - **Resume (`session.resume`)**: re-`stat` transcript on disk and validate `cwd`/`space_id` -> `terminal_run` -> `doc.set` CAS -> single SQLite transaction refreshing `last_activity_at` and clearing `working_left_at`; restore closed tabs with `autoResumeOnUnsettle = false` into `keep-dormant` (`Unloaded`).
 - **Delete**: prune `docs.json` + empty spaces -> SQLite `delete_session_with_bus` (tombstone) -> `terminal.kill`. Keep `PRAGMA user_version = 3`.
-- Keep pure `SessionAggregate` transitions (`reduce`) and settings validation in `server/src/domain/{session,project,settings,path}.rs` separated from `protocol/v3.rs`. Execute cross-cutting mutations atomically through `Coordinator` (`server/src/coordinator.rs`).
+- Keep pure `SessionAggregate` transitions (`reduce`) and all 22 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs` separated from `protocol/v3.rs`. Execute cross-cutting mutations atomically through `Coordinator` (`server/src/coordinator.rs`).
 - Enforce orthogonal `shelf` (`active`/`pinned`/`snoozed`/`settled`/`archived`), `residency` (`live`/`unloaded`), and `wake` (`TimerExpired` preserved across `blocked`/`failed`; never auto-unsettle `settled` without explicit user action or new turn). Clean missing-tab DB rows only when `connected && doc_loaded && doc_version > 0` for `>= 2` ticks and `>= 5s`.
 
 ## 3. Live Agent vs Shell Identity, Worktrees & Settings Parity

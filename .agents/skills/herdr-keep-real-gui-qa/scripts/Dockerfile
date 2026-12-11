@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 ARG HERDR_APP_VERSION=0.1.21
 ARG HERDR_CORE_VERSION=0.1.23
-ARG HERDR_KEEPD_VERSION=0.7.1
+ARG HERDR_KEEPD_VERSION=0.8.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
