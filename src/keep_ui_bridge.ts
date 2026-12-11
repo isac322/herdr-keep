@@ -206,7 +206,7 @@ export class KeepClientQaTransport implements QaBridgeTransport {
   connect(meta: QaBridgePeerMeta, onRequest: (req: QaBridgeIncomingRequest) => Promise<unknown>): void {
     this._meta = { ...meta };
     this._onRequest = onRequest;
-    this._client.connect();
+    this._client.connect().catch(() => {});
   }
 
   sendState(patch: Partial<QaBridgePeerMeta>): void {

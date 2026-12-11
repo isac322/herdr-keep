@@ -1792,6 +1792,57 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"Default install must keep keep_ui_sdk.js in {mod_name}")
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install after --qa-bridge must prune keep_ui_bridge.js in {mod_name}")
 
+    def test_atomic_mod_ordering_qa_shim_cleanup_and_layout_state_reset(self):
+        state_dir = self.app_home / "layouts" / ".state"
+        state_file = state_dir / "keep.json"
+        shim_dir = self.app_home / "mods" / "keep-sidebar"
+        stale_shim = shim_dir / "qa_shim.js"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps(
+                {
+                    "id": "root",
+                    "children": [
+                        {"id": "dup-1", "content": {"mod": "keep-sidebar"}},
+                        {"id": "dup-2", "content": {"mod": "keep-sidebar"}},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        stale_shim.write_text("// stale shim", encoding="utf-8")
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--no-keys", "--no-programs"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(state_file.exists(), "install.py removes corrupted layouts/.state/keep.json with duplicate mods")
+        self.assertFalse(stale_shim.exists(), "install.py removes leftover qa_shim.js")
+        for mod_name in EXPECTED_MODS:
+            mod_json = json.loads((self.app_home / "mods" / mod_name / "mod.json").read_text(encoding="utf-8"))
+            self.assertEqual(mod_json["place"], "none", f"{mod_name}/mod.json keeps place='none'")
+
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"id": "root", "children": []}), encoding="utf-8")
+        proc_reset = run_script(
+            INSTALL_PY,
+            [
+                "--app-home",
+                str(self.app_home),
+                "--no-native",
+                "--no-check",
+                "--no-keys",
+                "--no-programs",
+                "--reset-layout-state",
+            ],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_reset.returncode, 0, proc_reset.stderr)
+        self.assertFalse(state_file.exists(), "install.py --reset-layout-state removes existing layouts/.state/keep.json")
+
 
 def load_install_module():
     import importlib.util
@@ -2055,7 +2106,6 @@ class TestGitPushHook(unittest.TestCase):
         ):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
                 self.inst.resolve_layout_preview_rel({"preview": bad})
-
 
 
 if __name__ == "__main__":

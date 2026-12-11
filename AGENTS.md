@@ -49,7 +49,7 @@ for f in bin/*.sh; do sh -n "$f"; done
 cargo test --manifest-path server/Cargo.toml --locked
 cargo build --manifest-path server/Cargo.toml --locked
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+bun test tests/ui
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
 python3 -m unittest tests/test_install_py.py
