@@ -1,6 +1,7 @@
 use crate::config::DaemonPaths;
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
+use crate::domain::path::canonical_worktree_key;
 use crate::domain::project::{
     apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
@@ -45,12 +46,13 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
-    maybe_remove_worktree, run_storage_cleanup, spawn_background_loop,
+    remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
+    worktree_lock_key_for_folder,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2226,7 +2228,13 @@ impl Hub {
                     .as_ref()
                     .and_then(|(m, _)| m.snapshot())
                     .map(|s| s.cwd.clone())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .map(|(m, _)| m.workspace_folder().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
                 if folder.is_none() {
                     folder = cs
                         .panes
@@ -2306,7 +2314,18 @@ impl Hub {
                             .get("worktreeKeepWhen")
                             .and_then(|v| v.as_str())
                             .unwrap_or("uncommitted-changes");
-                        let (_, reason) = maybe_remove_worktree(cwd_path, keep_when).await;
+                        let excluded_terms: HashSet<String> =
+                            outcome.killed_terminals.iter().cloned().collect();
+                        let (_, reason) = remove_worktree_guarded(
+                            &self.store,
+                            &self.core_client,
+                            &self.tab_locks,
+                            cwd_path,
+                            keep_when,
+                            &tab_id,
+                            &excluded_terms,
+                        )
+                        .await;
                         wt_reason = reason;
                     } else {
                         wt_reason = "mode-off";
@@ -2385,6 +2404,56 @@ impl Hub {
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let fb_snap = fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
+                let resume_folder = self
+                    .store
+                    .get_session(&tab_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|(s, _)| {
+                        let wf = s.workspace_folder().trim().to_string();
+                        if !wf.is_empty() {
+                            Some(wf)
+                        } else {
+                            s.snapshot()
+                                .map(|snap| snap.cwd.trim().to_string())
+                                .filter(|cwd| !cwd.is_empty())
+                        }
+                    })
+                    .or_else(|| {
+                        fb_snap
+                            .as_ref()
+                            .map(|snap| snap.cwd.trim().to_string())
+                            .filter(|cwd| !cwd.is_empty())
+                    });
+                let resume_existed_before = resume_folder
+                    .as_deref()
+                    .is_some_and(|f| std::path::Path::new(f).exists());
+                let resume_canon = resume_folder.as_deref().map(canonical_worktree_key);
+                let resume_removing_before = resume_canon
+                    .as_deref()
+                    .is_some_and(|c| self.tab_locks.find_removing_worktree_root(c).is_some());
+                let _wt_guard = match resume_folder.as_deref() {
+                    Some(folder) => {
+                        match worktree_lock_key_for_folder(folder, &self.tab_locks).await {
+                            Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
+                            None => None,
+                        }
+                    }
+                    None => None,
+                };
+                if let (Some(folder), Some(canon)) =
+                    (resume_folder.as_deref(), resume_canon.as_ref())
+                {
+                    if self.tab_locks.find_removing_worktree_root(canon).is_some()
+                        || ((resume_removing_before || resume_existed_before)
+                            && !std::path::Path::new(folder).exists())
+                    {
+                        return Err(RpcErr::new(
+                            "worktree_unavailable",
+                            "Worktree is being removed or no longer exists",
+                        ));
+                    }
+                }
                 let out = resume_local_session_locked(
                     &_tab_guard,
                     &self.coordinator,
@@ -3044,6 +3113,30 @@ impl Hub {
                 prompt_text,
                 ..
             } => {
+                let existed_before =
+                    !folder.trim().is_empty() && std::path::Path::new(&folder).exists();
+                let canon_req = canonical_worktree_key(&folder);
+                let removing_before = self
+                    .tab_locks
+                    .find_removing_worktree_root(&canon_req)
+                    .is_some();
+                let _wt_guard = match worktree_lock_key_for_folder(&folder, &self.tab_locks).await {
+                    Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
+                    None => None,
+                };
+                if self
+                    .tab_locks
+                    .find_removing_worktree_root(&canon_req)
+                    .is_some()
+                    || ((removing_before || existed_before)
+                        && !std::path::Path::new(&folder).exists())
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "Worktree is currently being removed or no longer exists",
+                    }));
+                }
+                let wt_guard_held = _wt_guard.is_some();
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -3062,6 +3155,37 @@ impl Hub {
                 })
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    let is_wt_out = res
+                        .get("isWorktree")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let out_canon = res
+                        .get("folder")
+                        .and_then(|v| v.as_str())
+                        .filter(|_| is_wt_out || wt_guard_held)
+                        .map(canonical_worktree_key)
+                        .filter(|k| !k.is_empty());
+                    let mut reserve_paths: Vec<String> = Vec::new();
+                    if let Some(oc) = out_canon {
+                        reserve_paths.push(oc);
+                    }
+                    if wt_guard_held && !canon_req.is_empty() {
+                        #[cfg(windows)]
+                        let dup = reserve_paths
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&canon_req));
+                        #[cfg(not(windows))]
+                        let dup = reserve_paths.iter().any(|p| p == &canon_req);
+                        if !dup {
+                            reserve_paths.push(canon_req);
+                        }
+                    }
+                    for path in reserve_paths {
+                        self.tab_locks
+                            .lease_worktree(&path, std::time::Duration::from_secs(3));
+                    }
+                }
                 Ok(res)
             }
             DomainRequest::GitFetch { folder, .. } => {
@@ -8555,5 +8679,75 @@ mod tests {
             .await
             .unwrap();
         assert!(cleared["project"].get("icon").is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_prepare_thread_leases_existing_worktree_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("repo");
+        let existing_wt = tmp.path().join("wt-existing");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        let git_run = |cwd: &std::path::Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git_run(&main_repo, &["init", "-q"]);
+        git_run(&main_repo, &["config", "user.email", "qa@example.com"]);
+        git_run(&main_repo, &["config", "user.name", "QA"]);
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        git_run(&main_repo, &["add", "."]);
+        git_run(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+        git_run(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-ex",
+                &existing_wt.to_string_lossy(),
+            ],
+        );
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(3).unwrap();
+
+        let res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::WorkspacePrepareThread {
+                    target: TargetSpec::default(),
+                    folder: existing_wt.to_string_lossy().into_owned(),
+                    worktree_mode: Some("local".into()),
+                    branch_name: None,
+                    base_ref: None,
+                    is_scratch: false,
+                    agent: Some("claude".into()),
+                    name: Some("Reopen".into()),
+                    prompt_text: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        let canon = canonical_worktree_key(&existing_wt.to_string_lossy());
+        assert!(hub.tab_locks.is_worktree_leased(&canon));
+        hub.tab_locks.clear_worktree_lease(&canon);
+        assert!(!hub.tab_locks.is_worktree_leased(&canon));
     }
 }

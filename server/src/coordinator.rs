@@ -478,6 +478,7 @@ mod tests {
         let agg = SessionAggregate::from_persisted_row(StoredSessionRow {
             id: "tb-rm".into(),
             space_id: "sp1".into(),
+            workspace_folder: String::new(),
             title: "Remove me".into(),
             title_source: "auto".into(),
             last_seen_tab_name: String::new(),

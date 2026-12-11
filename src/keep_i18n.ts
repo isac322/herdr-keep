@@ -599,6 +599,9 @@ const EN = {
   "settings.wcCustom": "Custom",
   "settings.wcDelTitle": "Remove unused worktrees on thread delete",
   "settings.wcDelDesc": "Clean up linked git worktrees automatically when a thread is deleted.",
+  "settings.wcCloseTitle": "Remove managed worktrees on session close",
+  "settings.wcCloseDesc":
+    "Clean up Keep-managed git worktrees automatically when a tab or terminal is closed directly.",
   "settings.wcMrgTitle": "Remove when PR merges",
   "settings.wcMrgDesc": "Clean up threads and worktrees whose branch pull request is merged.",
   "settings.wcStldTitle": "Remove settled threads / worktrees after",
@@ -1439,6 +1442,8 @@ const KO = {
   "settings.wcCustom": "사용자 지정",
   "settings.wcDelTitle": "스레드 삭제 시 워크트리 제거",
   "settings.wcDelDesc": "스레드를 삭제할 때 연결된 Git 워크트리를 자동으로 삭제합니다.",
+  "settings.wcCloseTitle": "세션 닫기 시 워크트리 자동 제거",
+  "settings.wcCloseDesc": "탭이나 터미널을 직접 닫았을 때도 Keep이 생성한 Git 워크트리를 자동으로 삭제합니다.",
   "settings.wcMrgTitle": "PR 병합 시 제거",
   "settings.wcMrgDesc": "PR이 병합된 스레드와 워크트리를 정리합니다.",
   "settings.wcStldTitle": "정리된 스레드/워크트리 자동 제거 대기",
