@@ -1125,28 +1125,29 @@ impl HandoffManager {
 
         match fin_res {
             Ok(()) => {
-                view.status = "completed".into();
-                view.stage_idx = 4;
-                view.stage_pct = 100;
-                view.fail_reason = None;
-                view.pending_source_finalize = None;
-                view.updated_at_ms = now_ms();
+                let mut completed = view.clone();
+                completed.status = "completed".into();
+                completed.stage_idx = 4;
+                completed.stage_pct = 100;
+                completed.fail_reason = None;
+                completed.pending_source_finalize = None;
+                completed.updated_at_ms = now_ms();
                 push_log(
-                    &mut view,
+                    &mut completed,
                     "info",
                     &format!(
                         "Source A finalization recovered cleanly; handoff complete -> {}",
                         rec.dst_machine
                     ),
                 );
-                hub.store.upsert_handoff_transfer(&view).map_err(|e| {
+                hub.store.upsert_handoff_transfer(&completed).map_err(|e| {
                     RpcErr::internal_error(format!("persist completed transfer: {}", e))
                 })?;
                 if pending_path.is_file() {
                     let _ = fs::remove_file(&pending_path);
                 }
-                emit_transfer_event(hub, &view).await;
-                Ok(view)
+                emit_transfer_event(hub, &completed).await;
+                Ok(completed)
             }
             Err(err_msg) => {
                 view.updated_at_ms = now_ms();
@@ -1241,6 +1242,9 @@ impl HandoffManager {
                 "error",
                 &format!("Persist failed transfer state error: {}", store_err),
             );
+        }
+        if view.target_tab_id.is_some() && view.pending_source_finalize.is_some() {
+            spawn_source_finalize_recovery(Arc::clone(hub), view.id.clone());
         }
         emit_transfer_event(hub, view).await;
     }
@@ -2026,20 +2030,22 @@ impl HandoffManager {
             return Ok(());
         }
 
-        view.status = "completed".into();
-        view.stage_idx = 4;
-        view.stage_pct = 100;
-        view.fail_reason = None;
-        view.pending_source_finalize = None;
-        view.updated_at_ms = now_ms();
+        let mut completed = view.clone();
+        completed.status = "completed".into();
+        completed.stage_idx = 4;
+        completed.stage_pct = 100;
+        completed.fail_reason = None;
+        completed.pending_source_finalize = None;
+        completed.updated_at_ms = now_ms();
         push_log(
-            view,
+            &mut completed,
             "info",
             &format!("Handoff complete -> {} ({})", dst_machine, view.method),
         );
         hub.store
-            .upsert_handoff_transfer(view)
+            .upsert_handoff_transfer(&completed)
             .map_err(|e| format!("persist completed handoff transfer: {}", e))?;
+        *view = completed;
         if pending_path.is_file() {
             let _ = fs::remove_file(&pending_path);
         }
@@ -6372,6 +6378,64 @@ mod tests {
         let recovered_atomic = hub.handoff.retry(&hub, "hoff_f7_atomic").await.unwrap();
         assert_eq!(recovered_atomic["transfer"]["status"], "completed");
         assert!(recovered_atomic["transfer"]["pendingSourceFinalize"].is_null());
+
+        // Round 8 regression: if handle_pipeline_failure runs after target activation & atomic pending save
+        // (e.g. final completed upsert failed), pending_source_finalize MUST remain intact so Retry recovers
+        let agg_r8 = SessionAggregate::new_default("tb_f7_r8", 1000);
+        hub.store.upsert_session(&agg_r8).unwrap();
+        let r8_rec = PendingSourceFinalizeRecord {
+            transfer_id: "hoff_f7_r8".into(),
+            src_machine: "local".into(),
+            dst_machine: "remote-b".into(),
+            payload: json!({
+                "tabId": "tb_f7_r8",
+                "targetMachine": "remote-b",
+                "targetTabId": "tb_remote_r8",
+                "sourceDisposition": "keep_live",
+                "method": "native",
+                "agent": "shell",
+                "transcriptFile": "",
+                "transcriptId": "",
+            }),
+        };
+        let mut r8_view = HandoffTransferView {
+            id: "hoff_f7_r8".into(),
+            src_tab_id: "tb_f7_r8".into(),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+            target_tab_id: Some("tb_remote_r8".into()),
+            pending_source_finalize: Some(serde_json::to_value(&r8_rec).unwrap()),
+            status: "running".into(),
+            stage_idx: 3,
+            stage_pct: 80,
+            commit_locked: true,
+            ..Default::default()
+        };
+        let r8_rt = Arc::new(TransferRuntime {
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+        });
+        hub.handoff
+            .handle_pipeline_failure(
+                &hub,
+                &mut r8_view,
+                &r8_rt,
+                "persist completed handoff transfer: SQLITE_BUSY".into(),
+            )
+            .await;
+        assert!(r8_view.pending_source_finalize.is_some());
+        let stored_r8 = hub
+            .store
+            .get_handoff_transfer("hoff_f7_r8")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_r8.status, "failed");
+        assert!(stored_r8.pending_source_finalize.is_some());
+        let recovered_r8 = hub.handoff.retry(&hub, "hoff_f7_r8").await.unwrap();
+        assert_eq!(recovered_r8["transfer"]["status"], "completed");
+        assert!(recovered_r8["transfer"]["pendingSourceFinalize"].is_null());
     }
 
     #[cfg(unix)]
