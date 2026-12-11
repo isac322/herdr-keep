@@ -637,8 +637,8 @@ export const createOverlay = definePrimitive({
       else props.onClose?.(meta);
     },
     focus: (meta: UiActionMeta) => props.onFocus?.(meta),
-    key: (key: string, meta: UiActionMeta) => {
-      if (key.toLowerCase() === "escape") {
+    key: (key: string, meta: UiActionMeta, opts?: { raw?: boolean }) => {
+      if (!opts?.raw && key.toLowerCase() === "escape") {
         if (props.onEscape) props.onEscape(meta);
         else if (props.onClose) props.onClose(meta);
       }
@@ -671,7 +671,7 @@ export const createOverlay = definePrimitive({
         return { handled: true };
       case "key":
         if (typeof payload?.key !== "string") return { handled: false };
-        api.key(payload.key, meta);
+        api.key(payload.key, meta, { raw: Boolean(payload?.raw) });
         return { handled: true };
       default:
         return { handled: false };

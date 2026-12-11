@@ -666,7 +666,6 @@ export default class KeepSubtabs extends View {
                               onClick: onFtClick,
                               onDoubleClick: (_ev, c2) => onFtClick({ click_count: 2 }, c2),
                               onMiddleClick: onFtMiddle,
-                              onRightClick: onFtMiddle,
                             }
                           );
                         })

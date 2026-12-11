@@ -4375,6 +4375,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       findById(subWideTree, "st-filetabs-strip")?.node,
       "wide terminal_full shows unfolded file tabs in keep-subtabs"
     );
+    const ft0 = findById(subWideTree, "st-filetab-0")?.node;
+    assert.equal(typeof ft0?._meta?.handlers?.mousedown_middle, "function", "st-filetab-0 binds middle-click close");
+    assert.equal(ft0?._meta?.handlers?.mousedown_right, undefined, "st-filetab-0 must not bind right-click close");
     assert.equal(findById(subWideTree, "st-compact-file-picker")?.node, null);
     // Simulate st-file-view-ctrls size_change while unfolded vs folded (width guard + hysteresis)
     sub._fileViewCtrlsWidth = 130;
@@ -15339,6 +15342,162 @@ assert.equal(
       assert.equal(timerNotifyCount, beforeNotifies + 1, "26b: cTimer.notify() runs inside GPUI timer callback");
     } finally {
       timerScope.close();
+    }
+
+    // Verify GUI callbacks and QA bridge actions dispatch through the same shared primitive & allow guards,
+    // both when QA bridge is OFF (_qaFrame === null) and when QA bridge is ON (_qaFrame !== null).
+    {
+      let allowGate = false;
+      const counts = { inter: 0, btn: 0, disc: 0, sw: 0, seg: 0, confirmHuman: 0, escOnly: 0, keyDown: 0 };
+      const pal = uiWithBridge.C();
+      const renderParTree = (inBridge = false) =>
+        uiWithBridge.withFrameSnapshot(
+          () => {
+            assert.equal(Boolean(uiWithBridge.getQaFrameCollector()), inBridge);
+            const root = gpuiKitMock.div();
+            const children = [
+              uiWithBridge.zedInteractive(gpuiKitMock.div(), {
+                id: "par-inter",
+                label: "Par Inter",
+                allow: () => allowGate,
+                onClick: () => counts.inter++,
+              }),
+              uiWithBridge.zedBtn(pal, {
+                id: "par-btn",
+                label: "Par Btn",
+                allow: () => allowGate,
+                onClick: () => counts.btn++,
+              }),
+              uiWithBridge.zedDisclosureHeader(gpuiKitMock.div(), {
+                id: "par-disc",
+                label: "Par Disc",
+                expanded: false,
+                allow: () => allowGate,
+                onToggle: () => counts.disc++,
+              }),
+              uiWithBridge.zedSwitch(pal, "par-sw", false, () => counts.sw++, {
+                label: "Par Switch",
+                allow: () => allowGate,
+              }),
+              uiWithBridge.zedSeg(
+                pal,
+                "par-seg",
+                [
+                  { value: "x", label: "X" },
+                  { value: "y", label: "Y" },
+                ],
+                "x",
+                () => counts.seg++,
+                { allow: () => allowGate }
+              ),
+              uiWithBridge.zedBtn(pal, {
+                id: "par-danger",
+                label: "Danger",
+                variant: "danger",
+                onClick: () => counts.confirmHuman++,
+              }),
+              uiWithBridge.zedPopupFrame(pal, {
+                id: "par-popup",
+                onEscape: () => counts.escOnly++,
+                onKeyDown: (ev) => {
+                  counts.keyDown++;
+                  if (ev?.key === "Escape") counts.escOnly++;
+                },
+                child: gpuiKitMock.div().child("body"),
+              }),
+            ];
+            return children.reduce((acc, ch) => acc.child(ch), root);
+          },
+          inBridge ? brScope : null
+        );
+
+      // Part A: Normal rendering (_qaFrame === null) enforces allow guards on GPUI handlers
+      const offTreeDenied = renderParTree(false);
+      findById(offTreeDenied, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [0, 0, 0, 0, 0],
+        "26b parity (off): allow=false blocks GPUI clicks on all shared primitive adapters"
+      );
+
+      // Confirm-gated danger button still executes on direct human click when _qaFrame is off
+      findById(offTreeDenied, "par-danger")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(counts.confirmHuman, 1, "26b parity (off): human click executes confirmRequired button");
+
+      // GPUI keydown with Escape must not double-fire onEscape via createOverlay.key
+      findById(offTreeDenied, "par-popup")?.node?._meta?.handlers?.keydown?.({ key: "Escape" }, mockCx);
+      assert.equal(counts.keyDown, 1, "26b parity (off): zedPopupFrame keydown invokes onKeyDown once");
+      assert.equal(counts.escOnly, 1, "26b parity (off): zedPopupFrame keydown Escape does not double-fire onEscape");
+
+      // Part B: Opt-in bridge active (_qaFrame !== null) rejects both GPUI and QA bridge when allow=false
+      allowGate = false;
+      const onTreeDenied = renderParTree(true);
+      findById(onTreeDenied, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      for (const actReq of [
+        { id: "par-inter", action: "click" },
+        { id: "par-btn", action: "click" },
+        { id: "par-disc", action: "toggle" },
+        { id: "par-sw", action: "toggle" },
+        { id: "par-seg", action: "select", value: "y" },
+      ]) {
+        const res = await transport.act(actReq);
+        assert.equal(res.ok, false, `26b parity (on): bridge denies ${actReq.id} when allow=false`);
+        assert.equal(res.error?.code, "ACTION_CANCELLED");
+      }
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [0, 0, 0, 0, 0],
+        "26b parity (on): allow=false blocks both GPUI and bridge invocations"
+      );
+
+      // confirmRequired blocks agent act without allowConfirm, while allowing human GPUI click
+      const resConfirmDeny = await transport.act({ id: "par-danger", action: "click" });
+      assert.equal(resConfirmDeny.ok, false);
+      assert.equal(resConfirmDeny.error?.code, "CONFIRM_REQUIRED");
+      findById(onTreeDenied, "par-danger")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(counts.confirmHuman, 2, "26b parity (on): human GPUI click bypasses agent-only confirmRequired");
+
+      // QA bridge synthetic Escape key still triggers onEscape
+      const resEscBridge = await transport.act({ id: "par-popup", action: "key", key: "Escape" });
+      assert.equal(resEscBridge.ok, true);
+      assert.equal(counts.escOnly, 3, "26b parity (on): bridge key=Escape triggers onEscape (+onKeyDown)");
+
+      // Part C: allow=true permits both GPUI and QA bridge invocations
+      allowGate = true;
+      const onTreeAllowed = renderParTree(true);
+      findById(onTreeAllowed, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [1, 1, 1, 1, 1],
+        "26b parity: allow=true permits GPUI clicks"
+      );
+      for (const actReq of [
+        { id: "par-inter", action: "click" },
+        { id: "par-btn", action: "click" },
+        { id: "par-disc", action: "toggle" },
+        { id: "par-sw", action: "toggle" },
+        { id: "par-seg", action: "select", value: "y" },
+      ]) {
+        const res = await transport.act(actReq);
+        assert.equal(res.ok, true, `26b parity: bridge permits ${actReq.id} when allow=true`);
+      }
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [2, 2, 2, 2, 2],
+        "26b parity: allow=true permits bridge actions"
+      );
     }
 
     console.log(
