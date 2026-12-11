@@ -806,7 +806,7 @@ function toHex6(r: number, g: number, b: number): Color {
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
-function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
+export function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
   const p = parseHexRgba(hex) || parseHexRgba(fallback) || { r: 255, g: 255, b: 255, a: 1 };
   const a = Math.max(0, Math.min(1, alpha));
   return `${toHex6(p.r, p.g, p.b)}${toHexByte(a * 255)}`;
@@ -959,6 +959,7 @@ export function C(): ThemePalette {
     popover,
     raised,
     hover,
+    hdrHover: mixHex(chrome, hover, isDark ? 0.5 : 0.45),
     selected,
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -2066,6 +2067,12 @@ export const SIDEBAR_MOTION = {
   tintDelayMs: 150,
   landTintDelayMs: 240,
   shelfResizeMs: 200,
+  shelfOpenMs: 260,
+  shelfCloseMs: 200,
+  shelfContentFadeInMs: 220,
+  shelfContentFadeOutMs: 130,
+  shelfChevMs: 150,
+  shelfShadowMs: 160,
   userMoveWindowMs: 4000,
   maxMovesPerFrame: 8,
 } as const;
