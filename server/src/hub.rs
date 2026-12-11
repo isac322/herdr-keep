@@ -1,6 +1,7 @@
 use crate::config::DaemonPaths;
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
+use crate::domain::path::{canonical_folder_key, normalize_folder as norm_path_folder};
 use crate::domain::project::{
     apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
@@ -2320,13 +2321,41 @@ impl Hub {
                             .map(|snap| snap.cwd.trim().to_string())
                             .filter(|cwd| !cwd.is_empty())
                     });
+                let resume_existed_before = resume_folder
+                    .as_deref()
+                    .is_some_and(|f| std::path::Path::new(f).exists());
+                let resume_canon = resume_folder
+                    .as_deref()
+                    .map(|f| canonical_folder_key(f).unwrap_or_else(|| norm_path_folder(f)));
+                let resume_removing_before = resume_canon
+                    .as_deref()
+                    .is_some_and(|c| self.tab_locks.find_removing_worktree_root(c).is_some());
                 let _wt_guard = match resume_folder.as_deref() {
-                    Some(folder) => match worktree_lock_key_for_folder(folder).await {
-                        Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
-                        None => None,
-                    },
+                    Some(folder) => {
+                        match worktree_lock_key_for_folder(folder, &self.tab_locks).await {
+                            Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
+                            None => None,
+                        }
+                    }
                     None => None,
                 };
+                if let (Some(folder), Some(canon)) =
+                    (resume_folder.as_deref(), resume_canon.as_ref())
+                {
+                    if self.tab_locks.find_removing_worktree_root(canon).is_some()
+                        || ((resume_removing_before || resume_existed_before)
+                            && !std::path::Path::new(folder).exists())
+                    {
+                        return Err(RpcErr::new(
+                            "worktree_unavailable",
+                            "Worktree is being removed or no longer exists",
+                        ));
+                    }
+                    if _wt_guard.is_some() {
+                        self.tab_locks
+                            .lease_worktree(canon, std::time::Duration::from_secs(30));
+                    }
+                }
                 let out = resume_local_session_locked(
                     &_tab_guard,
                     &self.coordinator,
@@ -2986,10 +3015,32 @@ impl Hub {
                 prompt_text,
                 ..
             } => {
-                let _wt_guard = match worktree_lock_key_for_folder(&folder).await {
+                let existed_before =
+                    !folder.trim().is_empty() && std::path::Path::new(&folder).exists();
+                let canon_req =
+                    canonical_folder_key(&folder).unwrap_or_else(|| norm_path_folder(&folder));
+                let removing_before = self
+                    .tab_locks
+                    .find_removing_worktree_root(&canon_req)
+                    .is_some();
+                let _wt_guard = match worktree_lock_key_for_folder(&folder, &self.tab_locks).await {
                     Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
                     None => None,
                 };
+                if self
+                    .tab_locks
+                    .find_removing_worktree_root(&canon_req)
+                    .is_some()
+                    || ((removing_before || existed_before)
+                        && !std::path::Path::new(&folder).exists())
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "Worktree is currently being removed or no longer exists",
+                    }));
+                }
+                let req_folder = folder.clone();
+                let wt_guard_held = _wt_guard.is_some();
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -3008,6 +3059,26 @@ impl Hub {
                 })
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    let is_wt_out = res
+                        .get("isWorktree")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(out_folder) = res.get("folder").and_then(|v| v.as_str()) {
+                        if is_wt_out || wt_guard_held {
+                            let out_canon = canonical_folder_key(out_folder)
+                                .unwrap_or_else(|| norm_path_folder(out_folder));
+                            self.tab_locks
+                                .lease_worktree(&out_canon, std::time::Duration::from_secs(30));
+                        }
+                    }
+                    if wt_guard_held && !req_folder.trim().is_empty() {
+                        let req_canon = canonical_folder_key(&req_folder)
+                            .unwrap_or_else(|| norm_path_folder(&req_folder));
+                        self.tab_locks
+                            .lease_worktree(&req_canon, std::time::Duration::from_secs(30));
+                    }
+                }
                 Ok(res)
             }
             DomainRequest::GitFetch { folder, .. } => {

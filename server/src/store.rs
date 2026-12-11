@@ -188,6 +188,23 @@ const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
     tombstone  INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
  );";
+/// Additive WAL table (no `user_version` bump): crash/cancel recovery state for two-phase worktree removal.
+const WORKTREE_QUARANTINES_DDL: &str = "CREATE TABLE IF NOT EXISTS worktree_quarantines (
+    quarantine_path TEXT PRIMARY KEY,
+    original_path   TEXT NOT NULL,
+    main_repo       TEXT NOT NULL,
+    phase           TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+ );";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeQuarantineRow {
+    pub quarantine_path: String,
+    pub original_path: String,
+    pub main_repo: String,
+    pub phase: String,
+    pub created_at: i64,
+}
 /// Additive table (no `user_version` bump): branches each session pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
     tab_id          TEXT NOT NULL REFERENCES sessions(tab_id) ON DELETE CASCADE,
@@ -1164,6 +1181,7 @@ impl Store {
 
                  {pending_prs_ddl}
                  {FLEET_SETTINGS_DDL}
+                 {WORKTREE_QUARANTINES_DDL}
 
                  INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
                  PRAGMA user_version = 3;"
@@ -1323,6 +1341,7 @@ impl Store {
                  DROP INDEX IF EXISTS idx_threads_space;",
             )?;
             tx.execute_batch(FLEET_SETTINGS_DDL)?;
+            tx.execute_batch(WORKTREE_QUARANTINES_DDL)?;
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', '3')
                  ON CONFLICT(key) DO UPDATE SET value = '3'",
@@ -1335,6 +1354,7 @@ impl Store {
             conn.execute_batch(SESSIONS_V3_DDL)?;
             conn.execute_batch(&pending_prs_ddl)?;
             conn.execute_batch(FLEET_SETTINGS_DDL)?;
+            conn.execute_batch(WORKTREE_QUARANTINES_DDL)?;
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS deleted_projects (
                     key        TEXT PRIMARY KEY,
@@ -2642,6 +2662,75 @@ impl Store {
             .iter()
             .cloned()
             .collect())
+    }
+
+    pub fn upsert_worktree_quarantine(
+        &self,
+        row: &WorktreeQuarantineRow,
+    ) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "INSERT INTO worktree_quarantines (quarantine_path, original_path, main_repo, phase, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(quarantine_path) DO UPDATE SET
+               original_path = excluded.original_path,
+               main_repo = excluded.main_repo,
+               phase = excluded.phase,
+               created_at = excluded.created_at",
+            params![
+                row.quarantine_path,
+                row.original_path,
+                row.main_repo,
+                row.phase,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_worktree_quarantine_phase(
+        &self,
+        quarantine_path: &str,
+        phase: &str,
+    ) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "UPDATE worktree_quarantines SET phase = ?2 WHERE quarantine_path = ?1",
+            params![quarantine_path, phase],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_worktree_quarantine(&self, quarantine_path: &str) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "DELETE FROM worktree_quarantines WHERE quarantine_path = ?1",
+            params![quarantine_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_worktree_quarantines(&self) -> Result<Vec<WorktreeQuarantineRow>, StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        let mut stmt = conn.prepare_cached(
+            "SELECT quarantine_path, original_path, main_repo, phase, created_at
+             FROM worktree_quarantines
+             ORDER BY created_at ASC, quarantine_path ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WorktreeQuarantineRow {
+                quarantine_path: r.get(0)?,
+                original_path: r.get(1)?,
+                main_repo: r.get(2)?,
+                phase: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     #[cfg(test)]

@@ -1,13 +1,41 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+fn norm_worktree_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while s.ends_with('/') && s.len() > 1 {
+        if s.len() == 3 && s.as_bytes().get(1) == Some(&b':') {
+            break;
+        }
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
+fn paths_overlap_or_same(a: &str, b: &str) -> bool {
+    let an = norm_worktree_key(a);
+    let bn = norm_worktree_key(b);
+    if an.is_empty() || bn.is_empty() {
+        return false;
+    }
+    an == bn || an.starts_with(&format!("{bn}/")) || bn.starts_with(&format!("{an}/"))
+}
 
 /// Per-`tab_id` asynchronous mutex registry shared across `Hub`, `scheduler`,
 /// and `reconciler` so compound layout/DB/terminal transitions serialize per tab
-/// without re-entrant deadlocks or cross-tab blocking.
+/// without re-entrant deadlocks or cross-tab blocking. Also coordinates short-lived
+/// worktree acquisition leases and in-flight removal roots across `Hub` and `scheduler`.
 #[derive(Default)]
 pub struct TabLockRegistry {
     locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    worktree_leases: StdMutex<HashMap<String, Instant>>,
+    removing_worktrees: StdMutex<HashSet<String>>,
 }
 
 /// Owned guard representing exclusive access to one `tab_id`.
@@ -59,6 +87,72 @@ impl TabLockRegistry {
             tab_id: tab_id.to_string(),
             _guard: guard,
         })
+    }
+
+    pub fn lease_worktree(&self, canon_root: &str, ttl: Duration) {
+        let key = norm_worktree_key(canon_root);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let exp = now + ttl;
+        let mut leases = self
+            .worktree_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, deadline| *deadline > now);
+        leases.insert(key, exp);
+    }
+
+    pub fn is_worktree_leased(&self, canon_root: &str) -> bool {
+        let now = Instant::now();
+        let mut leases = self
+            .worktree_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, deadline| *deadline > now);
+        leases
+            .keys()
+            .any(|leased| paths_overlap_or_same(canon_root, leased))
+    }
+
+    pub fn mark_worktree_removing(&self, canon_root: &str) {
+        let key = norm_worktree_key(canon_root);
+        if key.is_empty() {
+            return;
+        }
+        let mut removing = self
+            .removing_worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        removing.insert(key);
+    }
+
+    pub fn unmark_worktree_removing(&self, canon_root: &str) {
+        let key = norm_worktree_key(canon_root);
+        if key.is_empty() {
+            return;
+        }
+        let mut removing = self
+            .removing_worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        removing.remove(&key);
+    }
+
+    pub fn find_removing_worktree_root(&self, canon_path: &str) -> Option<String> {
+        let target = norm_worktree_key(canon_path);
+        if target.is_empty() {
+            return None;
+        }
+        let removing = self
+            .removing_worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        removing
+            .iter()
+            .find(|root| target == **root || target.starts_with(&format!("{root}/")))
+            .cloned()
     }
 
     #[cfg(test)]
@@ -115,5 +209,35 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worktree_leases_and_removing_roots_handle_expiry_and_subpaths() {
+        let reg = TabLockRegistry::new();
+        reg.lease_worktree("/tmp/wts/repo/wt-1", Duration::from_secs(30));
+        assert!(reg.is_worktree_leased("/tmp/wts/repo/wt-1"));
+        assert!(reg.is_worktree_leased("/tmp/wts/repo/wt-1/subdir"));
+        assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-2"));
+
+        reg.lease_worktree("/tmp/wts/repo/wt-exp", Duration::ZERO);
+        assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-exp"));
+
+        reg.mark_worktree_removing("/tmp/wts/repo/wt-del/");
+        assert_eq!(
+            reg.find_removing_worktree_root("/tmp/wts/repo/wt-del")
+                .as_deref(),
+            Some("/tmp/wts/repo/wt-del")
+        );
+        assert_eq!(
+            reg.find_removing_worktree_root("/tmp/wts/repo/wt-del/nested/dir")
+                .as_deref(),
+            Some("/tmp/wts/repo/wt-del")
+        );
+        assert_eq!(reg.find_removing_worktree_root("/tmp/wts/repo/wt-2"), None);
+        reg.unmark_worktree_removing("/tmp/wts/repo/wt-del");
+        assert_eq!(
+            reg.find_removing_worktree_root("/tmp/wts/repo/wt-del"),
+            None
+        );
     }
 }
