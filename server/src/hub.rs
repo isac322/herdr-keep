@@ -30,8 +30,9 @@ use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutati
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
-    git_fetch_prune, list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents,
-    read_cached_favicon_hex, read_file_text, stat_path, validate_cached_favicon_rel_path,
+    git_fetch_prune, list_branches, list_dirs_with_options, list_files, prepare_thread_workspace,
+    probe_agents, read_cached_favicon_hex, read_file_text, stat_path,
+    validate_cached_favicon_rel_path, ListDirsOptions,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
@@ -2906,10 +2907,22 @@ impl Hub {
                 offset,
                 limit,
                 query,
+                prefetch_children,
+                fallback_to_home,
                 ..
             } => {
                 let res = tokio::task::spawn_blocking(move || {
-                    list_dirs(&path, show_hidden, offset, limit, &query)
+                    list_dirs_with_options(
+                        &path,
+                        show_hidden,
+                        offset,
+                        limit,
+                        &query,
+                        ListDirsOptions {
+                            prefetch_children,
+                            fallback_to_home,
+                        },
+                    )
                 })
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
@@ -4060,6 +4073,8 @@ async fn run_ssh_peer_loop(
                 "-T",
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "IPQoS=lowdelay",
                 "-o",
                 "ServerAliveInterval=15",
                 "-o",

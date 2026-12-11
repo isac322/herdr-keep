@@ -8204,18 +8204,49 @@ export interface MachineDirsResult {
   truncated: boolean;
   partial: boolean;
   error: string | null;
+  prefetched?: Record<string, MachineDirsResult> | null;
+}
+
+function normalizeMachineDirsResult(
+  res: Record<string, any>,
+  fallbackCwd: string,
+  includePrefetched = false
+): MachineDirsResult {
+  let prefetched: Record<string, MachineDirsResult> | null = null;
+  if (includePrefetched && res.prefetched && typeof res.prefetched === "object" && !Array.isArray(res.prefetched)) {
+    const out: Record<string, MachineDirsResult> = {};
+    for (const [k, v] of Object.entries(res.prefetched as Record<string, any>)) {
+      if (v && typeof v === "object") {
+        out[k] = normalizeMachineDirsResult(v, k, false);
+      }
+    }
+    if (Object.keys(out).length > 0) prefetched = out;
+  }
+  return {
+    cwd: res.cwd || fallbackCwd,
+    isGit: Boolean(res.isGit),
+    dirs: Array.isArray(res.dirs) ? res.dirs : [],
+    total: Number(res.total) || 0,
+    hasMore: Boolean(res.hasMore),
+    truncated: Boolean(res.truncated || res.hasMore),
+    partial: Boolean(res.partial),
+    error: res.error || null,
+    prefetched,
+  };
 }
 
 export async function listMachineDirectories(
   dirPath: string | null | undefined,
   on: string | null = null,
   showHidden = false,
-  opts: { offset?: number; limit?: number; query?: string } = {}
+  opts: { offset?: number; limit?: number; query?: string; prefetchChildren?: boolean; fallbackToHome?: boolean } = {}
 ): Promise<MachineDirsResult> {
   const target = dirPath && String(dirPath).trim() ? String(dirPath).trim() : "~";
   const offset = Math.max(0, Number(opts?.offset) || 0);
   const limit = Math.max(1, Math.min(1000, Number(opts?.limit) || 100));
   const query = String(opts?.query || "").trim();
+  const prefetchChildren = Boolean(opts?.prefetchChildren);
+  const fallbackToHome = Boolean(opts?.fallbackToHome);
   if (typeof checking === "function" && checking()) {
     return {
       cwd: target,
@@ -8226,23 +8257,24 @@ export async function listMachineDirectories(
       truncated: false,
       partial: false,
       error: null,
+      prefetched: null,
     };
   }
   try {
     const res = (await sendDaemonRpc((c) =>
-      c.fsDirs({ path: target, showHidden, offset, limit, query, target: resolveDaemonTarget(on) })
+      c.fsDirs({
+        path: target,
+        showHidden,
+        offset,
+        limit,
+        query,
+        prefetchChildren,
+        fallbackToHome,
+        target: resolveDaemonTarget(on),
+      })
     )) as Record<string, any> | null;
     if (res && typeof res === "object") {
-      return {
-        cwd: res.cwd || target,
-        isGit: Boolean(res.isGit),
-        dirs: Array.isArray(res.dirs) ? res.dirs : [],
-        total: Number(res.total) || 0,
-        hasMore: Boolean(res.hasMore),
-        truncated: Boolean(res.truncated || res.hasMore),
-        partial: Boolean(res.partial),
-        error: res.error || null,
-      };
+      return normalizeMachineDirsResult(res, target, true);
     }
   } catch (e: any) {
     return {
@@ -8254,6 +8286,7 @@ export async function listMachineDirectories(
       truncated: false,
       partial: false,
       error: formatDaemonError(e, on),
+      prefetched: null,
     };
   }
   return {
@@ -8265,6 +8298,7 @@ export async function listMachineDirectories(
     truncated: false,
     partial: false,
     error: t("daemon.offlineOn", { host: on || formatLocalMachineScope() }),
+    prefetched: null,
   };
 }
 

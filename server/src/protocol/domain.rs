@@ -712,6 +712,8 @@ pub enum DomainRequest {
         offset: usize,
         limit: usize,
         query: String,
+        prefetch_children: bool,
+        fallback_to_home: bool,
     },
     FsFiles {
         target: TargetSpec,

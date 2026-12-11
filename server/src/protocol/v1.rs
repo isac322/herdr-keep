@@ -263,6 +263,10 @@ impl WireCodec for V1Codec {
                 offset: opt_i64(&params, &["offset"]).unwrap_or(0).max(0) as usize,
                 limit: opt_i64(&params, &["limit"]).unwrap_or(100).clamp(1, 1000) as usize,
                 query: opt_str(&params, &["query"]).unwrap_or_default(),
+                prefetch_children: opt_bool(&params, &["prefetch_children", "prefetchChildren"])
+                    .unwrap_or(false),
+                fallback_to_home: opt_bool(&params, &["fallback_to_home", "fallbackToHome"])
+                    .unwrap_or(false),
             }),
             "fs.files" => Ok(DomainRequest::FsFiles {
                 target,
@@ -642,11 +646,25 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             offset,
             limit,
             query,
+            prefetch_children,
+            fallback_to_home,
             ..
-        } => (
-            "fs.dirs".into(),
-            json!({ "path": path, "show_hidden": show_hidden, "offset": offset, "limit": limit, "query": query }),
-        ),
+        } => {
+            let mut p = json!({
+                "path": path,
+                "show_hidden": show_hidden,
+                "offset": offset,
+                "limit": limit,
+                "query": query,
+            });
+            if *prefetch_children {
+                p["prefetch_children"] = json!(true);
+            }
+            if *fallback_to_home {
+                p["fallback_to_home"] = json!(true);
+            }
+            ("fs.dirs".into(), p)
+        }
         DomainRequest::FsFiles {
             path,
             offset,

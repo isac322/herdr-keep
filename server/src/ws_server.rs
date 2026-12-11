@@ -1196,11 +1196,12 @@ async fn handle_tcp_ndjson_conn(
             }
 
             if !batch.is_empty() {
+                let batch_has_rpc = batch.iter().any(|f| matches!(f, OutFrame::Rpc(_)));
                 fill_coalesced_batch(
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    ev_rx.as_mut(),
+                    if batch_has_rpc { None } else { ev_rx.as_mut() },
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
@@ -1524,8 +1525,13 @@ async fn handle_ws_conn(
             {
                 ws_sent_at.pop_front();
             }
-            let remaining_budget = WS_MAX_BATCH_FRAMES.saturating_sub(ws_sent_at.len());
-            let ws_pace_until = if remaining_budget == 0 {
+            let pace_enforced = !ev_closed || !staged_events.is_empty();
+            let remaining_budget = if pace_enforced {
+                WS_MAX_BATCH_FRAMES.saturating_sub(ws_sent_at.len())
+            } else {
+                WS_MAX_BATCH_FRAMES
+            };
+            let ws_pace_until = if pace_enforced && remaining_budget == 0 {
                 ws_sent_at.front().map(|&t| t + WS_INTER_BATCH_PACE)
             } else {
                 None
@@ -1707,11 +1713,12 @@ async fn handle_ws_conn(
             }
 
             if !batch.is_empty() {
+                let batch_has_rpc = batch.iter().any(|f| matches!(f, OutFrame::Rpc(_)));
                 fill_coalesced_batch(
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    ev_rx.as_mut(),
+                    if batch_has_rpc { None } else { ev_rx.as_mut() },
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
@@ -1789,7 +1796,7 @@ async fn handle_ws_conn(
                     break;
                 }
                 ping_interval.reset();
-                if frames > 0 {
+                if pace_enforced && frames > 0 {
                     let sent_now = tokio::time::Instant::now();
                     for _ in 0..frames {
                         ws_sent_at.push_back(sent_now);
@@ -2010,11 +2017,12 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
             }
 
             if !batch.is_empty() {
+                let batch_has_rpc = batch.iter().any(|f| matches!(f, OutFrame::Rpc(_)));
                 fill_coalesced_batch(
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    ev_rx.as_mut(),
+                    if batch_has_rpc { None } else { ev_rx.as_mut() },
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
@@ -3621,5 +3629,72 @@ mod tests {
             "excess events past MAX_EV_DRAIN_PER_PASS should remain queued for subsequent batches"
         );
         drop(out_tx);
+    }
+
+    #[tokio::test]
+    async fn ws_subscribe_events_false_skips_60ms_pacing_for_rpc_burst() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-no-pace-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-nopace",
+            "token": tok,
+            "client": {
+                "kind": "herdr-mod-rpc",
+                "name": "ws-nopace-test",
+                "version": "0.7.1",
+                "schema_version": 2,
+                "subscribe_events": false
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        let t_start = tokio::time::Instant::now();
+        for i in 1..=8 {
+            let req = json!({
+                "type": "req",
+                "id": format!("np-{i}"),
+                "method": "protocol.describe",
+                "params": {}
+            });
+            ws.send(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let txt = msg.into_text().unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["type"], json!("res"));
+            assert_eq!(v["id"], json!(format!("np-{i}")));
+        }
+        let elapsed = t_start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(55),
+            "subscribe_events=false must not incur 60ms WS pacing across 8 sequential RPCs (elapsed={elapsed:?})"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
     }
 }

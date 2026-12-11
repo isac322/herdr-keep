@@ -4749,6 +4749,51 @@ export default class KeepSettings extends View {
       }
       const activeLocale = getActiveLocale();
       return withActiveLocale(activeLocale, () => {
+        if (this.browsingLoc) {
+          const locMeta = this.browsingLoc;
+          return zedDialogFrame(c, {
+            id: "keep-settings-card",
+            width: 940,
+            height: 640,
+            onClose: () => {
+              this.browser.commitRememberedPath();
+              this.browsingLoc = null;
+              this.handle.focus();
+              cx.notify();
+            },
+            focusHandle: this.handle,
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified) {
+                c2?.stop_propagation?.();
+                this.browser.commitRememberedPath();
+                this.browsingLoc = null;
+                this.handle.focus();
+                (c2 || cx).notify();
+              }
+            },
+            child: this.browser.render(
+              c,
+              {
+                onCancel: (c2) => {
+                  this.browser.commitRememberedPath();
+                  this.browsingLoc = null;
+                  this.handle.focus();
+                  (c2 || cx).notify();
+                },
+                onSelect: (chosen, c2) => {
+                  this.browser.commitRememberedPath();
+                  this.browsingLoc = null;
+                  if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
+                  this.handle.focus();
+                  (c2 || cx).notify();
+                },
+              },
+              cx
+            ),
+          });
+        }
+
         const s = getSettings();
         const cachedMachines = this.computeMachinesForScopeUi();
         const cachedHasScopeUi = cachedMachines.length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
@@ -4795,47 +4840,6 @@ export default class KeepSettings extends View {
               if (this._closed) return;
               this.syncLocationLocale();
               c2?.notify?.();
-            });
-          }
-
-          if (this.browsingLoc) {
-            const locMeta = this.browsingLoc;
-            return zedDialogFrame(c, {
-              id: "keep-settings-card",
-              width: 940,
-              height: 640,
-              onClose: () => {
-                this.browsingLoc = null;
-                this.handle.focus();
-                cx.notify();
-              },
-              focusHandle: this.handle,
-              onKeyDown: (ev, c2) => {
-                const nk = normalizeKey(ev);
-                if (nk.key === "escape" && nk.unmodified) {
-                  c2?.stop_propagation?.();
-                  this.browsingLoc = null;
-                  this.handle.focus();
-                  (c2 || cx).notify();
-                }
-              },
-              child: this.browser.render(
-                c,
-                {
-                  onCancel: (c2) => {
-                    this.browsingLoc = null;
-                    this.handle.focus();
-                    (c2 || cx).notify();
-                  },
-                  onSelect: (chosen, c2) => {
-                    this.browsingLoc = null;
-                    if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
-                    this.handle.focus();
-                    (c2 || cx).notify();
-                  },
-                },
-                cx
-              ),
             });
           }
 

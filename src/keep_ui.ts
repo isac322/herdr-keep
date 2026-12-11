@@ -588,20 +588,28 @@ export class AsyncLoader {
       cx = null,
       showLoadingDelayMs = 0,
       keepErrorUntilSettled = false,
-    }: { cx?: KeepCx | null; showLoadingDelayMs?: number; keepErrorUntilSettled?: boolean } = {}
+      notifyOnStart = true,
+    }: {
+      cx?: KeepCx | null;
+      showLoadingDelayMs?: number;
+      keepErrorUntilSettled?: boolean;
+      notifyOnStart?: boolean;
+    } = {}
   ): Promise<{ stale: boolean; value?: T; error?: unknown }> {
     const gen = ++this._gen;
     if (this._cancelDelay) {
       this._cancelDelay();
       this._cancelDelay = null;
     }
+    const prevError = this.error;
     this.loading = true;
     this.loadingMore = false;
     this.showLoading = showLoadingDelayMs <= 0;
     if (!keepErrorUntilSettled) {
       this.error = null;
     }
-    this._sync(cx);
+    const shouldNotifyStart = notifyOnStart || this.showLoading || prevError !== this.error;
+    this._sync(shouldNotifyStart ? cx : null);
 
     if (showLoadingDelayMs > 0) {
       this._cancelDelay = scheduleSafeTimer(showLoadingDelayMs, () => {
