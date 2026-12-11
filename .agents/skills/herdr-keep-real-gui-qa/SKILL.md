@@ -9,11 +9,11 @@ description: >-
 
 Run real `herdr-app`, `herdr-core` (`hc`), `herdr-keepd`, and mock agent CLIs inside an Xvfb + Vulkan (`lavapipe`) Docker container. Container assets live in [scripts/](scripts/): `Dockerfile`, `build-qa-keepd-linux.sh`, `qa-helper.sh`, `mock-agent.py`.
 
-## 1. Build QA Image & Local Linux Daemon
+## 1. Build QA Image & Bridge-Enabled Linux Daemon
 
 ```bash
 docker build -t herdr-keep-qa:latest .agents/skills/herdr-keep-real-gui-qa/scripts
-# Optional Linux herdr-keepd (with --features ui-bridge) when server/ has local edits:
+# Required for UI Bridge (`wait-ui` / `qa-helper ui`), since the baked release binary omits `ui-bridge`:
 .agents/skills/herdr-keep-real-gui-qa/scripts/build-qa-keepd-linux.sh
 ```
 

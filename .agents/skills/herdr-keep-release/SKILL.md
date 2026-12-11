@@ -23,7 +23,7 @@ Run `./scripts/verify.sh` and confirm `--release --no-default-features` excludes
 ./scripts/verify.sh
 cargo build --manifest-path server/Cargo.toml --release --locked --no-default-features
 ```
-Also run `herdr-app check` across all **24** installed mods (or via `herdr-keep-real-gui-qa`) whenever UI or daemon behavior changed.
+Also run `herdr-app check` across all **24** installed mods (via `herdr-keep-real-gui-qa` if headless) **plus** isolated real-GUI QA whenever UI or daemon behavior changed.
 
 ## 3. Annotated Tag & Release Monitoring
 Always pass `-m` on tag creation (`core.editor=false`) and `GH_PAGER=cat < /dev/null` with `gh`:
