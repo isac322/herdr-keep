@@ -190,19 +190,44 @@ impl HandoffManager {
                         .flatten()
                 });
                 let Some(mut tr) = existing else {
+                    let _ = fs::remove_file(&pending_path);
                     continue;
                 };
                 if matches!(tr.status.as_str(), "completed" | "cancelled") {
                     let _ = fs::remove_file(&pending_path);
                     continue;
                 }
-                let target_tab_id = tr.target_tab_id.clone().or_else(|| {
-                    rec.payload
-                        .get("targetTabId")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                });
-                tr.target_tab_id = target_tab_id.clone();
+                let payload_tid = rec
+                    .payload
+                    .get("targetTabId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let db_tid = tr
+                    .target_tab_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if db_tid.is_none() || payload_tid != db_tid {
+                    // Pre-ack aborted or unconfirmed cutover: NEVER finalize Source A from an unpersisted/mismatched pending file!
+                    tr.status = "failed".into();
+                    tr.commit_locked = true;
+                    tr.target_rollback_unconfirmed = true;
+                    tr.updated_at_ms = now_ms();
+                    let unconfirmed = UnconfirmedTargetRecord {
+                        transfer_id: tr.id.clone(),
+                        src_machine: tr.src_machine.clone(),
+                        target_machine: tr.target_machine.clone(),
+                    };
+                    if let Ok(mut guard) = self.unconfirmed_targets.lock() {
+                        guard.insert(tr.id.clone(), unconfirmed);
+                    }
+                    let msg = "Handoff interrupted before target persistence confirmed — Retry will reconcile target first";
+                    tr.fail_reason.get_or_insert_with(|| msg.into());
+                    push_log(&mut tr, "warn", msg);
+                    let _ = hub.store.upsert_handoff_transfer(&tr);
+                    continue;
+                }
                 tr.commit_locked = true;
                 tr.stage_idx = 3;
                 tr.stage_pct = 90;
@@ -211,7 +236,7 @@ impl HandoffManager {
                 if tr.fail_reason.is_none() {
                     let msg = format!(
                         "Target live ({} on {}), source finalization pending after daemon restart — Retry to finalize source",
-                        target_tab_id.as_deref().unwrap_or("?"),
+                        db_tid.unwrap_or("?"),
                         rec.dst_machine
                     );
                     tr.fail_reason = Some(msg.clone());
@@ -824,6 +849,10 @@ impl HandoffManager {
                     RpcErr::internal_error(format!("remove unconfirmed_target.json: {}", e))
                 })?;
             }
+            let aborted_pending = work_dir.join("pending_source_finalize.json");
+            if prev.target_tab_id.is_none() && aborted_pending.is_file() {
+                let _ = fs::remove_file(&aborted_pending);
+            }
             self.unconfirmed_targets.lock().unwrap().remove(transfer_id);
             if prev.target_rollback_unconfirmed {
                 prev.target_rollback_unconfirmed = false;
@@ -842,9 +871,18 @@ impl HandoffManager {
                 })?;
         }
 
-        if prev.target_tab_id.is_some() && work_dir.join("pending_source_finalize.json").is_file() {
-            let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
-            return Ok(json!({ "transfer": updated }));
+        if prev.target_tab_id.is_some() {
+            if work_dir.join("pending_source_finalize.json").is_file() {
+                let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
+                return Ok(json!({ "transfer": updated }));
+            }
+            return Err(RpcErr::new(
+                "already_activated",
+                format!(
+                    "Transfer {} already activated target tab {:?} and cannot start a duplicate handoff",
+                    transfer_id, prev.target_tab_id
+                ),
+            ));
         }
 
         if !matches!(prev.status.as_str(), "failed" | "cancelled") {
@@ -971,6 +1009,38 @@ impl HandoffManager {
             RpcErr::internal_error(format!("corrupt pending_source_finalize: {}", e))
         })?;
 
+        let mut view = hub
+            .store
+            .get_handoff_transfer(transfer_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .ok_or_else(|| {
+                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
+            })?;
+        if view.status == "completed" {
+            let _ = fs::remove_file(&pending_path);
+            return Ok(view);
+        }
+        let payload_tid = rec
+            .payload
+            .get("targetTabId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let db_tid = view
+            .target_tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if db_tid.is_none() || payload_tid != db_tid {
+            return Err(RpcErr::new(
+                "unconfirmed_cutover",
+                format!(
+                    "Refusing source finalization for {} with unconfirmed targetTabId",
+                    transfer_id
+                ),
+            ));
+        }
+
         let is_src_local = is_machine_local(hub, &rec.src_machine).await;
         let fin_res = if is_src_local {
             self.handle_peer_finalize_source(hub, transfer_id.to_string(), rec.payload.clone())
@@ -994,7 +1064,7 @@ impl HandoffManager {
             .map_err(|e| e.message)
         };
 
-        let mut view = hub
+        view = hub
             .store
             .get_handoff_transfer(transfer_id)
             .map_err(|e| RpcErr::internal_error(e.to_string()))?
@@ -1004,7 +1074,6 @@ impl HandoffManager {
 
         match fin_res {
             Ok(()) => {
-                let _ = fs::remove_file(&pending_path);
                 view.status = "completed".into();
                 view.stage_idx = 4;
                 view.stage_pct = 100;
@@ -1018,7 +1087,10 @@ impl HandoffManager {
                         rec.dst_machine
                     ),
                 );
-                let _ = hub.store.upsert_handoff_transfer(&view);
+                hub.store.upsert_handoff_transfer(&view).map_err(|e| {
+                    RpcErr::internal_error(format!("persist completed transfer: {}", e))
+                })?;
+                let _ = fs::remove_file(&pending_path);
                 emit_transfer_event(hub, &view).await;
                 Ok(view)
             }
@@ -1064,6 +1136,12 @@ impl HandoffManager {
         };
         if view.target_tab_id.is_none() {
             if !view.commit_locked || dst_rb_res.is_ok() {
+                if dst_rb_res.is_ok() {
+                    let _ = fs::remove_file(
+                        transfer_work_dir(&hub.paths.state_dir, &view.id)
+                            .join("pending_source_finalize.json"),
+                    );
+                }
                 let _ = rollback_peer_or_local(hub, &rt.src_machine, &view.id).await;
             } else {
                 view.target_rollback_unconfirmed = true;
@@ -1652,7 +1730,10 @@ impl HandoffManager {
             "info",
             "Stage 4/4: Commit boundary locked — launching and verifying target session",
         );
-        let _ = hub.store.upsert_handoff_transfer(view);
+        if let Err(e) = hub.store.upsert_handoff_transfer(view) {
+            view.commit_locked = false;
+            return Err(format!("persist commit boundary before activation: {}", e));
+        }
         emit_transfer_event(hub, view).await;
 
         let banner_tone = if view.used_fallback {
@@ -1804,27 +1885,29 @@ impl HandoffManager {
             payload: finalize_payload.clone(),
         };
         let hub_work_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
-        let pre_ack_res: Result<(), String> = (|| {
+        let pending_path = hub_work_dir.join("pending_source_finalize.json");
+        // F8: Persist committed target_tab_id in DB BEFORE creating pending_source_finalize.json
+        hub.store.upsert_handoff_transfer(view).map_err(|e| {
+            view.target_tab_id = None;
+            view.target_space_id = None;
+            format!("persist handoff target_tab_id: {}", e)
+        })?;
+        let pending_write_res: Result<(), String> = (|| {
             fs::create_dir_all(&hub_work_dir)
                 .map_err(|e| format!("mkdir {}: {}", hub_work_dir.display(), e))?;
             let pending_bytes = serde_json::to_vec_pretty(&pending_rec)
                 .map_err(|e| format!("serialize pending_source_finalize: {}", e))?;
-            write_atomic_private(
-                &hub_work_dir.join("pending_source_finalize.json"),
-                &pending_bytes,
-            )
-            .map_err(|e| format!("persist pending_source_finalize.json: {}", e))?;
-            hub.store
-                .upsert_handoff_transfer(view)
-                .map_err(|e| format!("persist handoff target_tab_id: {}", e))?;
+            write_atomic_private(&pending_path, &pending_bytes)
+                .map_err(|e| format!("persist pending_source_finalize.json: {}", e))?;
             Ok(())
         })();
-        if let Err(err) = pre_ack_res {
+        if let Err(err) = pending_write_res {
             view.target_tab_id = None;
             view.target_space_id = None;
+            let _ = fs::remove_file(&pending_path);
+            let _ = hub.store.upsert_handoff_transfer(view);
             return Err(err);
         }
-        let pending_path = hub_work_dir.join("pending_source_finalize.json");
         emit_transfer_event(hub, view).await;
 
         // Coordinator has durably persisted target_tab_id & pending_source_finalize; now ack Target B
@@ -1892,17 +1975,20 @@ impl HandoffManager {
             return Ok(());
         }
 
-        let _ = fs::remove_file(&pending_path);
         view.status = "completed".into();
         view.stage_idx = 4;
         view.stage_pct = 100;
+        view.fail_reason = None;
         view.updated_at_ms = now_ms();
         push_log(
             view,
             "info",
             &format!("Handoff complete -> {} ({})", dst_machine, view.method),
         );
-        let _ = hub.store.upsert_handoff_transfer(view);
+        hub.store
+            .upsert_handoff_transfer(view)
+            .map_err(|e| format!("persist completed handoff transfer: {}", e))?;
+        let _ = fs::remove_file(&pending_path);
         emit_transfer_event(hub, view).await;
         Ok(())
     }
@@ -2601,6 +2687,7 @@ impl HandoffManager {
             if !existed_before && final_wt != target_repo {
                 rb.created_worktree = Some(final_wt.to_string_lossy().into_owned());
                 rb.main_repo = Some(target_repo.to_string_lossy().into_owned());
+                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
             }
             if final_wt != target_repo {
                 mark_handoff_managed_worktree(&final_wt, &transfer_id, repo_id, lineage_id)
@@ -6048,6 +6135,105 @@ mod tests {
         assert_eq!(recovered_r["transfer"]["status"], "completed");
         assert_eq!(recovered_r["transfer"]["targetTabId"], "tb_remote_restart");
         assert!(!r_dir.join("pending_source_finalize.json").is_file());
+
+        // F7 duplicate-start guard: failed transfer that already persisted target_tab_id without pending file MUST reject retry
+        let dup_tr = HandoffTransferView {
+            id: "hoff_f7_dup".into(),
+            src_tab_id: "tb_f7_restart".into(),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+            target_tab_id: Some("tb_dup_live".into()),
+            status: "failed".into(),
+            commit_locked: true,
+            ..Default::default()
+        };
+        hub.store.upsert_handoff_transfer(&dup_tr).unwrap();
+        let dup_err =
+            hub.handoff.retry(&hub, "hoff_f7_dup").await.expect_err(
+                "F7: must never start duplicate handoff when target_tab_id already exists",
+            );
+        assert_eq!(dup_err.code, "already_activated");
+
+        // F7 leftover pending file after completed status is cleaned up during startup reconciliation
+        let done_tr = HandoffTransferView {
+            id: "hoff_f7_done_leftover".into(),
+            src_tab_id: "tb_f7_restart".into(),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+            target_tab_id: Some("tb_done_live".into()),
+            status: "completed".into(),
+            stage_idx: 4,
+            stage_pct: 100,
+            ..Default::default()
+        };
+        hub.store.upsert_handoff_transfer(&done_tr).unwrap();
+        let done_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f7_done_leftover");
+        fs::create_dir_all(&done_dir).unwrap();
+        fs::write(
+            done_dir.join("pending_source_finalize.json"),
+            serde_json::to_vec(&PendingSourceFinalizeRecord {
+                transfer_id: "hoff_f7_done_leftover".into(),
+                src_machine: "local".into(),
+                dst_machine: "remote-b".into(),
+                payload: json!({ "tabId": "tb_f7_restart", "targetTabId": "tb_done_live" }),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_done = hub.handoff.reconcile_interrupted_transfers(&hub);
+        assert!(!rec_done.contains(&"hoff_f7_done_leftover".to_string()));
+        assert!(!done_dir.join("pending_source_finalize.json").is_file());
+
+        // F8 aborted pre-ack protection: pending file WITHOUT persisted DB target_tab_id MUST NOT finalize source
+        let aborted_src = SessionAggregate::new_default("tb_f8_aborted", 1000);
+        hub.store.upsert_session(&aborted_src).unwrap();
+        let aborted_tr = HandoffTransferView {
+            id: "hoff_f8_aborted".into(),
+            src_tab_id: "tb_f8_aborted".into(),
+            src_machine: "local".into(),
+            target_machine: "unreachable-b".into(),
+            target_tab_id: None,
+            status: "failed".into(),
+            commit_locked: true,
+            ..Default::default()
+        };
+        hub.store.upsert_handoff_transfer(&aborted_tr).unwrap();
+        let aborted_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f8_aborted");
+        fs::create_dir_all(&aborted_dir).unwrap();
+        fs::write(
+            aborted_dir.join("pending_source_finalize.json"),
+            serde_json::to_vec(&PendingSourceFinalizeRecord {
+                transfer_id: "hoff_f8_aborted".into(),
+                src_machine: "local".into(),
+                dst_machine: "unreachable-b".into(),
+                payload: json!({
+                    "tabId": "tb_f8_aborted",
+                    "targetMachine": "unreachable-b",
+                    "targetTabId": "tb_ghost",
+                    "sourceDisposition": "settle_unload",
+                }),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_aborted = hub.handoff.reconcile_interrupted_transfers(&hub);
+        assert!(
+            !rec_aborted.contains(&"hoff_f8_aborted".to_string()),
+            "F8: aborted pre-ack pending record without persisted target_tab_id must NEVER schedule source finalization"
+        );
+        let stored_aborted = hub
+            .store
+            .get_handoff_transfer("hoff_f8_aborted")
+            .unwrap()
+            .unwrap();
+        assert!(stored_aborted.target_tab_id.is_none());
+        assert!(stored_aborted.target_rollback_unconfirmed);
+        let aborted_retry_err = hub.handoff.retry(&hub, "hoff_f8_aborted").await.expect_err(
+            "F8: retry on unconfirmed pre-ack record must reconcile target fail-closed first",
+        );
+        assert_eq!(aborted_retry_err.code, "target_rollback_unconfirmed");
+        let (src_after, _) = hub.store.get_session("tb_f8_aborted").unwrap().unwrap();
+        assert!(src_after.handoff_lineage().is_none());
     }
 
     #[cfg(unix)]
