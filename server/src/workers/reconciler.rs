@@ -12167,6 +12167,7 @@ mod tests {
         let cleanup_res = crate::workers::scheduler::cleanup_closed_session_worktrees(
             &store,
             &core_client,
+            &tab_locks,
             &out3.closed_worktree_candidates,
         )
         .await;
