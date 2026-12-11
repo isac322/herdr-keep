@@ -28,22 +28,22 @@ fn paths_overlap_or_same(a: &str, b: &str) -> bool {
 
 #[derive(Default)]
 struct ReservationState {
-    next_id: u64,
     active_owners: HashSet<u64>,
-    reservations: HashMap<u64, WorktreeReservation>,
+    groups: HashMap<String, WorktreeReservationGroup>,
 }
 
-struct WorktreeReservation {
-    canon_root: String,
-    owner_id: Option<u64>,
+#[derive(Default)]
+struct WorktreeReservationGroup {
+    pending_count: usize,
+    owner_slots: HashMap<Option<u64>, usize>,
     baseline_tab_ids: HashSet<String>,
-    baseline_term_ids: HashSet<String>,
+    claimed_tab_ids: HashSet<String>,
 }
 
 /// Per-`tab_id` asynchronous mutex registry shared across `Hub`, `scheduler`,
 /// and `reconciler` so compound layout/DB/terminal transitions serialize per tab
 /// without re-entrant deadlocks or cross-tab blocking. Also tracks owner-scoped
-/// non-expiring worktree acquisition reservations and in-flight removal roots.
+/// 1-to-1 counting worktree acquisition reservations and in-flight removal roots.
 #[derive(Default)]
 pub struct TabLockRegistry {
     locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
@@ -116,8 +116,12 @@ impl TabLockRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.active_owners.remove(&owner_id);
-        st.reservations
-            .retain(|_, res| res.owner_id != Some(owner_id));
+        st.groups.retain(|_, group| {
+            group.owner_slots.remove(&Some(owner_id));
+            let remaining_slots: usize = group.owner_slots.values().sum();
+            group.pending_count = group.pending_count.min(remaining_slots);
+            group.pending_count > 0
+        });
     }
 
     pub fn reserve_worktree(
@@ -125,11 +129,10 @@ impl TabLockRegistry {
         canon_root: &str,
         owner_id: Option<u64>,
         baseline_tab_ids: HashSet<String>,
-        baseline_term_ids: HashSet<String>,
-    ) -> Option<u64> {
+    ) -> bool {
         let key = norm_worktree_key(canon_root);
         if key.is_empty() {
-            return None;
+            return false;
         }
         let mut st = self
             .reservation_state
@@ -137,30 +140,36 @@ impl TabLockRegistry {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(id) = owner_id {
             if !st.active_owners.contains(&id) {
-                return None;
+                return false;
             }
         }
-        st.next_id += 1;
-        let id = st.next_id;
-        st.reservations.insert(
-            id,
-            WorktreeReservation {
-                canon_root: key,
-                owner_id,
-                baseline_tab_ids,
-                baseline_term_ids,
-            },
-        );
-        Some(id)
+        let group = st.groups.entry(key).or_default();
+        group.pending_count += 1;
+        *group.owner_slots.entry(owner_id).or_insert(0) += 1;
+        group.baseline_tab_ids.extend(baseline_tab_ids);
+        true
     }
 
     #[cfg(test)]
-    pub fn release_worktree_reservation(&self, reservation_id: u64) {
-        self.reservation_state
+    pub fn release_unowned_worktree_reservation(&self, canon_root: &str) {
+        let key = norm_worktree_key(canon_root);
+        let mut st = self
+            .reservation_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reservations
-            .remove(&reservation_id);
+            .unwrap_or_else(|e| e.into_inner());
+        st.groups.retain(|group_key, group| {
+            if group_key == &key {
+                if let Some(cnt) = group.owner_slots.get_mut(&None) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        group.owner_slots.remove(&None);
+                    }
+                }
+                let remaining_slots: usize = group.owner_slots.values().sum();
+                group.pending_count = group.pending_count.min(remaining_slots);
+            }
+            group.pending_count > 0
+        });
     }
 
     pub fn is_worktree_reserved(&self, canon_root: &str) -> bool {
@@ -168,33 +177,45 @@ impl TabLockRegistry {
             .reservation_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.reservations
-            .values()
-            .any(|res| paths_overlap_or_same(canon_root, &res.canon_root))
+        st.groups.iter().any(|(group_key, group)| {
+            group.pending_count > 0 && paths_overlap_or_same(canon_root, group_key)
+        })
     }
 
-    pub fn acknowledge_worktree_reservations_for_live_refs(
-        &self,
-        live_tabs: &[(String, String)],
-        live_terms: &[(String, String)],
-    ) {
-        if live_tabs.is_empty() && live_terms.is_empty() {
+    pub fn acknowledge_worktree_reservations_for_live_tabs(&self, live_tabs: &[(String, String)]) {
+        if live_tabs.is_empty() {
+            return;
+        }
+        let mut paths_by_tab: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (tid, path) in live_tabs {
+            if !tid.trim().is_empty() && !path.trim().is_empty() {
+                paths_by_tab
+                    .entry(tid.as_str())
+                    .or_default()
+                    .push(path.as_str());
+            }
+        }
+        if paths_by_tab.is_empty() {
             return;
         }
         let mut st = self
             .reservation_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.reservations.retain(|_, res| {
-            let confirmed_by_new_tab = live_tabs.iter().any(|(tid, path)| {
-                !res.baseline_tab_ids.contains(tid) && paths_overlap_or_same(path, &res.canon_root)
-            });
-            let confirmed_by_new_term = live_terms.iter().any(|(addr, path)| {
-                !res.baseline_term_ids.contains(addr)
-                    && paths_overlap_or_same(path, &res.canon_root)
-            });
-            !(confirmed_by_new_tab || confirmed_by_new_term)
-        });
+        for (tid, paths) in paths_by_tab {
+            for (group_key, group) in st.groups.iter_mut() {
+                if group.pending_count > 0
+                    && !group.baseline_tab_ids.contains(tid)
+                    && !group.claimed_tab_ids.contains(tid)
+                    && paths.iter().any(|p| paths_overlap_or_same(p, group_key))
+                {
+                    group.pending_count -= 1;
+                    group.claimed_tab_ids.insert(tid.to_string());
+                    break;
+                }
+            }
+        }
+        st.groups.retain(|_, group| group.pending_count > 0);
     }
 
     pub fn mark_worktree_removing(&self, canon_root: &str) {
@@ -298,74 +319,57 @@ mod tests {
         reg.register_reservation_owner(101);
         reg.register_reservation_owner(202);
         // Unregistered owner cannot leak a reservation.
-        assert_eq!(
-            reg.reserve_worktree(
-                "/tmp/wts/repo/wt-ghost",
-                Some(999),
-                HashSet::new(),
-                HashSet::new()
-            ),
-            None
-        );
+        assert!(!reg.reserve_worktree("/tmp/wts/repo/wt-ghost", Some(999), HashSet::new()));
 
-        let r1 = reg
-            .reserve_worktree(
-                "/tmp/wts/repo/wt-1",
-                Some(101),
-                HashSet::from(["tb-old-1".to_string()]),
-                HashSet::from(["tm-old-1".to_string()]),
-            )
-            .expect("registered owner reserves");
-        let r2 = reg
-            .reserve_worktree(
-                "/tmp/wts/repo/wt-2",
-                Some(202),
-                HashSet::from(["tb-old-2".to_string()]),
-                HashSet::new(),
-            )
-            .expect("second owner reserves");
-        let r_unowned = reg
-            .reserve_worktree("/tmp/wts/repo/wt-3", None, HashSet::new(), HashSet::new())
-            .expect("unowned reservation");
+        // Client A and B concurrently reserve the SAME worktree wt-1.
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-1",
+            Some(101),
+            HashSet::from(["tb-old-1".to_string()]),
+        ));
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-1",
+            Some(202),
+            HashSet::from(["tb-old-1".to_string()]),
+        ));
+        assert!(reg.reserve_worktree("/tmp/wts/repo/wt-3", None, HashSet::new()));
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1/subdir"));
         assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-other"));
 
-        // Existing baseline tabs/terminals must NOT clear a newer reservation on the same path.
-        reg.acknowledge_worktree_reservations_for_live_refs(
-            &[
-                ("tb-old-1".to_string(), "/tmp/wts/repo/wt-1".to_string()),
-                ("tb-old-2".to_string(), "/tmp/wts/repo/wt-2".to_string()),
-            ],
-            &[("tm-old-1".to_string(), "/tmp/wts/repo/wt-1".to_string())],
-        );
+        // Baseline tab must NOT consume either slot.
+        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
+            "tb-old-1".to_string(),
+            "/tmp/wts/repo/wt-1".to_string(),
+        )]);
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
-        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-2"));
 
-        // Owner disconnect releases only that owner's reservations.
+        // Client A opens tb-a (with multiple panes): consumes only 1 slot, keeping B's reservation alive.
+        reg.acknowledge_worktree_reservations_for_live_tabs(&[
+            ("tb-a".to_string(), "/tmp/wts/repo/wt-1".to_string()),
+            ("tb-a".to_string(), "/tmp/wts/repo/wt-1/nested".to_string()),
+        ]);
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
+
+        // Repeated snapshots with tb-a + disconnecting A still keep B's slot alive.
+        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
+            "tb-a".to_string(),
+            "/tmp/wts/repo/wt-1".to_string(),
+        )]);
         reg.release_worktree_reservations_for_owner(101);
-        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
-        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-2"));
-        assert_eq!(
-            reg.reserve_worktree(
-                "/tmp/wts/repo/wt-1",
-                Some(101),
-                HashSet::new(),
-                HashSet::new()
-            ),
-            None
-        );
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
+        assert!(!reg.reserve_worktree("/tmp/wts/repo/wt-1", Some(101), HashSet::new()));
 
-        // Only a NEW tab/terminal releases matching reservations.
-        reg.acknowledge_worktree_reservations_for_live_refs(
-            &[("tb-new-2".to_string(), "/tmp/wts/repo/wt-2".to_string())],
-            &[],
-        );
-        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-2"));
+        // Client B opening tb-b consumes the second slot and clears wt-1's reservation group.
+        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
+            "tb-b".to_string(),
+            "/tmp/wts/repo/wt-1".to_string(),
+        )]);
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
+
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
-        reg.release_worktree_reservation(r_unowned);
+        reg.release_unowned_worktree_reservation("/tmp/wts/repo/wt-3");
         assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
-        let _ = (r1, r2);
 
         reg.mark_worktree_removing("/tmp/wts/repo/wt-del/");
         assert_eq!(

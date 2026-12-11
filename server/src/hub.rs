@@ -46,8 +46,8 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
-    remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
-    worktree_lock_key_for_folder,
+    acknowledge_worktree_reservations_for_snapshot, remove_worktree_guarded, run_storage_cleanup,
+    spawn_background_loop, worktree_lock_key_for_folder,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -3088,13 +3088,15 @@ impl Hub {
                     if out_canon.is_some() || (wt_guard_held && !canon_req.is_empty()) {
                         let _ = self.core_client.refresh_live_state_strict().await;
                         let snap = self.core_client.snapshot().await;
+                        if snap.connected && snap.doc_loaded && snap.terminals_loaded {
+                            acknowledge_worktree_reservations_for_snapshot(&self.tab_locks, &snap);
+                        }
                         let mut baseline_tab_ids: HashSet<String> = self
                             .store
                             .list_sessions()
                             .unwrap_or_default()
                             .into_keys()
                             .collect();
-                        let mut baseline_term_ids: HashSet<String> = HashSet::new();
                         let mut local_tab_ids: HashSet<&str> = HashSet::new();
                         for sp in &snap.spaces {
                             if sp.machine.is_none() {
@@ -3109,26 +3111,13 @@ impl Hub {
                                 baseline_tab_ids.insert(pane.tab.clone());
                             }
                         }
-                        for addr in snap.terminals.keys() {
-                            if !addr.contains('/') {
-                                baseline_term_ids.insert(addr.clone());
-                            }
-                        }
                         if let Some(ref oc) = out_canon {
-                            self.tab_locks.reserve_worktree(
-                                oc,
-                                owner_id,
-                                baseline_tab_ids.clone(),
-                                baseline_term_ids.clone(),
-                            );
+                            self.tab_locks
+                                .reserve_worktree(oc, owner_id, baseline_tab_ids.clone());
                         }
                         if wt_guard_held && !canon_req.is_empty() {
-                            self.tab_locks.reserve_worktree(
-                                &canon_req,
-                                owner_id,
-                                baseline_tab_ids,
-                                baseline_term_ids,
-                            );
+                            self.tab_locks
+                                .reserve_worktree(&canon_req, owner_id, baseline_tab_ids);
                         }
                     }
                 }
