@@ -199,6 +199,12 @@ export interface ActivePopupState {
 
 export interface WorktreeCleanupRule {
   mode: "inherit" | "off" | "custom" | string;
+  worktreeOnDelete?: boolean;
+  worktreeOnClose?: boolean;
+  worktreeOnMerge?: boolean;
+  worktreeUnchanged?: boolean;
+  worktreeAfterDays?: number | null;
+  worktreeSettledAfterDays?: number | null;
   worktreeKeepWhen?: string;
   settledAction?: string;
   deleteAfterDays?: number;

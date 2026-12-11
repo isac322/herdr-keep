@@ -188,6 +188,23 @@ const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
     tombstone  INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
  );";
+/// Additive WAL table (no `user_version` bump): crash/cancel recovery state for two-phase worktree removal.
+const WORKTREE_QUARANTINES_DDL: &str = "CREATE TABLE IF NOT EXISTS worktree_quarantines (
+    quarantine_path TEXT PRIMARY KEY,
+    original_path   TEXT NOT NULL,
+    main_repo       TEXT NOT NULL,
+    phase           TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+ );";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeQuarantineRow {
+    pub quarantine_path: String,
+    pub original_path: String,
+    pub main_repo: String,
+    pub phase: String,
+    pub created_at: i64,
+}
 /// Additive table (no `user_version` bump): branches each session pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
     tab_id          TEXT NOT NULL REFERENCES sessions(tab_id) ON DELETE CASCADE,
@@ -262,6 +279,7 @@ impl PendingPrRow {
 pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
   "mode": "custom",
   "worktreeOnDelete": true,
+  "worktreeOnClose": true,
   "worktreeOnMerge": false,
   "worktreeAfterDays": null,
   "worktreeSettledAfterDays": null,
@@ -926,6 +944,7 @@ impl Store {
             Ok(StoredSessionRow {
                 id: tab_id,
                 space_id: r.get(1)?,
+                workspace_folder: String::new(),
                 title: r.get(2)?,
                 title_source: r.get(3)?,
                 last_seen_tab_name: r.get(4)?,
@@ -975,6 +994,14 @@ impl Store {
         for row_res in rows {
             let mut row = row_res?;
             row.snapshot = snap_by_tab.remove(&row.id);
+            if row.workspace_folder.is_empty() {
+                if let Some(ref snap) = row.snapshot {
+                    let cwd = snap.cwd.trim();
+                    if !cwd.is_empty() {
+                        row.workspace_folder = cwd.to_string();
+                    }
+                }
+            }
             sessions.push(SessionAggregate::from_persisted_row(row));
         }
         Ok((sessions, snapshots))
@@ -1029,6 +1056,7 @@ impl Store {
                 transcript_file               TEXT,
                 agent_started_at_ms           INTEGER,
                 revision                      INTEGER NOT NULL DEFAULT 0,
+                workspace_folder              TEXT NOT NULL DEFAULT '',
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL AND wake_seq IS NULL) OR
@@ -1155,6 +1183,7 @@ impl Store {
 
                  {pending_prs_ddl}
                  {FLEET_SETTINGS_DDL}
+                 {WORKTREE_QUARANTINES_DDL}
 
                  INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
                  PRAGMA user_version = 3;"
@@ -1314,6 +1343,7 @@ impl Store {
                  DROP INDEX IF EXISTS idx_threads_space;",
             )?;
             tx.execute_batch(FLEET_SETTINGS_DDL)?;
+            tx.execute_batch(WORKTREE_QUARANTINES_DDL)?;
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', '3')
                  ON CONFLICT(key) DO UPDATE SET value = '3'",
@@ -1326,6 +1356,7 @@ impl Store {
             conn.execute_batch(SESSIONS_V3_DDL)?;
             conn.execute_batch(&pending_prs_ddl)?;
             conn.execute_batch(FLEET_SETTINGS_DDL)?;
+            conn.execute_batch(WORKTREE_QUARANTINES_DDL)?;
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS deleted_projects (
                     key        TEXT PRIMARY KEY,
@@ -1353,6 +1384,11 @@ impl Store {
             }
             if !Self::table_has_column(&conn, "projects", "icon")? {
                 conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
+            }
+            if !Self::table_has_column(&conn, "sessions", "workspace_folder")? {
+                conn.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN workspace_folder TEXT NOT NULL DEFAULT '';",
+                )?;
             }
             if !Self::table_has_column(&conn, "sessions", "awaiting_children_since")? {
                 conn.execute_batch(
@@ -1758,8 +1794,7 @@ impl Store {
                     last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                     unread, seen_turn, last_turn, turn_starts,
-                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision,
-                    awaiting_children_since
+                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
              FROM sessions";
 
     const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
@@ -1847,6 +1882,7 @@ impl Store {
         Ok(StoredSessionRow {
             id: r.get(0)?,
             space_id: r.get(1)?,
+            workspace_folder: r.get(44)?,
             title: r.get(2)?,
             title_source: r.get(3)?,
             last_seen_tab_name: r.get(4)?,
@@ -1870,7 +1906,7 @@ impl Store {
             last_status: r.get(22)?,
             working_since: r.get(23)?,
             working_left_at: r.get(24)?,
-            awaiting_children_since: r.get(44)?,
+            awaiting_children_since: r.get(45)?,
             status_kind: r.get(25)?,
             status_msg: r.get(26)?,
             status_progress,
@@ -2634,6 +2670,75 @@ impl Store {
             .iter()
             .cloned()
             .collect())
+    }
+
+    pub fn upsert_worktree_quarantine(
+        &self,
+        row: &WorktreeQuarantineRow,
+    ) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "INSERT INTO worktree_quarantines (quarantine_path, original_path, main_repo, phase, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(quarantine_path) DO UPDATE SET
+               original_path = excluded.original_path,
+               main_repo = excluded.main_repo,
+               phase = excluded.phase,
+               created_at = excluded.created_at",
+            params![
+                row.quarantine_path,
+                row.original_path,
+                row.main_repo,
+                row.phase,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_worktree_quarantine_phase(
+        &self,
+        quarantine_path: &str,
+        phase: &str,
+    ) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "UPDATE worktree_quarantines SET phase = ?2 WHERE quarantine_path = ?1",
+            params![quarantine_path, phase],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_worktree_quarantine(&self, quarantine_path: &str) -> Result<(), StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        conn.execute(
+            "DELETE FROM worktree_quarantines WHERE quarantine_path = ?1",
+            params![quarantine_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_worktree_quarantines(&self) -> Result<Vec<WorktreeQuarantineRow>, StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        let mut stmt = conn.prepare_cached(
+            "SELECT quarantine_path, original_path, main_repo, phase, created_at
+             FROM worktree_quarantines
+             ORDER BY created_at ASC, quarantine_path ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WorktreeQuarantineRow {
+                quarantine_path: r.get(0)?,
+                original_path: r.get(1)?,
+                main_repo: r.get(2)?,
+                phase: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -3413,8 +3518,7 @@ impl Store {
                 last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
-                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision,
-                awaiting_children_since
+                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3424,11 +3528,11 @@ impl Store {
                 ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
-                ?39, ?40, ?41, ?42, ?43, ?44,
-                ?45
+                ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
+                workspace_folder = excluded.workspace_folder,
                 title = excluded.title,
                 title_source = excluded.title_source,
                 last_seen_tab_name = excluded.last_seen_tab_name,
@@ -3517,6 +3621,7 @@ impl Store {
             row.transcript_file,
             row.agent_started_at_ms,
             row.revision,
+            row.workspace_folder,
             row.awaiting_children_since,
         ])?;
         Ok(())
@@ -4740,6 +4845,7 @@ impl Store {
                                         .and_then(|x| x.as_str())
                                         .unwrap_or("")
                                         .to_string(),
+                                    workspace_folder: String::new(),
                                     title: v
                                         .get("title")
                                         .and_then(|x| x.as_str())
@@ -5028,6 +5134,7 @@ mod tests {
         SessionAggregate::from_persisted_row(StoredSessionRow {
             id: id.into(),
             space_id: "sp1".into(),
+            workspace_folder: String::new(),
             title: title.into(),
             title_source: "auto".into(),
             last_seen_tab_name: String::new(),
@@ -5100,6 +5207,7 @@ mod tests {
         let agg = SessionAggregate::from_persisted_row(StoredSessionRow {
             id: "tab_1".into(),
             space_id: "sp_1".into(),
+            workspace_folder: String::new(),
             title: "Fix protocol".into(),
             title_source: "manual".into(),
             last_seen_tab_name: String::new(),
@@ -6429,6 +6537,83 @@ mod tests {
         }
         let err = Store::open(&db_path).err().expect("v4 DB must fail closed");
         assert!(matches!(err, StoreError::UnsupportedSchemaVersion(4)));
+    }
+
+    #[test]
+    fn v3_db_without_workspace_folder_migrates_and_roundtrips() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("v3_no_wf.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '3');
+                 CREATE TABLE projects (key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, custom_name INTEGER NOT NULL DEFAULT 0, color TEXT, custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '', favicon_checked_at INTEGER NOT NULL DEFAULT 0, icon TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+                 CREATE TABLE sessions (
+                    tab_id TEXT PRIMARY KEY,
+                    space_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    title_source TEXT NOT NULL DEFAULT 'auto',
+                    last_seen_tab_name TEXT NOT NULL DEFAULT '',
+                    jsonl_title TEXT NOT NULL DEFAULT '',
+                    jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0,
+                    session_discovery_checked_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_activity_at INTEGER NOT NULL,
+                    shelf_state TEXT NOT NULL DEFAULT 'active',
+                    pinned_at INTEGER,
+                    settled_at INTEGER,
+                    settled_reason TEXT,
+                    settled_active_anchor TEXT,
+                    snoozed_at INTEGER,
+                    snoozed_until INTEGER,
+                    archived_at INTEGER,
+                    child_baseline_json TEXT,
+                    dormant INTEGER NOT NULL DEFAULT 0,
+                    unloaded_at INTEGER,
+                    last_status TEXT NOT NULL DEFAULT 'idle',
+                    working_since INTEGER,
+                    working_left_at INTEGER,
+                    status_kind TEXT,
+                    status_msg TEXT,
+                    status_progress INTEGER,
+                    wake_seq INTEGER,
+                    wake_origin_json TEXT,
+                    wake_at_ms INTEGER,
+                    wake_awaiting_restore_settle INTEGER NOT NULL DEFAULT 0,
+                    wake_restore_grace_until_ms INTEGER,
+                    next_wake_seq INTEGER NOT NULL DEFAULT 1,
+                    unread INTEGER NOT NULL DEFAULT 0,
+                    seen_turn INTEGER NOT NULL DEFAULT 0,
+                    last_turn INTEGER NOT NULL DEFAULT 0,
+                    turn_starts INTEGER NOT NULL DEFAULT 0,
+                    last_known_agent TEXT,
+                    live_agent TEXT,
+                    transcript_id TEXT,
+                    transcript_file TEXT,
+                    agent_started_at_ms INTEGER,
+                    revision INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE session_snapshots (tab_id TEXT PRIMARY KEY, agent TEXT NOT NULL, transcript_id TEXT NOT NULL DEFAULT '', pending_transcript_id TEXT, transcript_file TEXT NOT NULL DEFAULT '', transcript_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0, canonical_cwd TEXT, repo_identity TEXT, remote_url TEXT, remote_forge TEXT, remote_slug TEXT, default_branch TEXT);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let mut row = mk_session("tb-wf", "WF").to_persisted_row();
+        row.workspace_folder = "/tmp/wt-path".into();
+        let agg = SessionAggregate::from_persisted_row(row);
+        store.upsert_session(&agg).unwrap();
+        let (loaded, _) = store.get_session("tb-wf").unwrap().unwrap();
+        assert_eq!(loaded.workspace_folder(), "/tmp/wt-path");
     }
 
     #[test]

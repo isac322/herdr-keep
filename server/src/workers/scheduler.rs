@@ -1,7 +1,8 @@
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
 use crate::domain::path::{
-    canonical_existing_path_for_compare, canonical_folder_key, normalize_folder,
+    canonical_existing_path_for_compare, canonical_folder_key, canonical_worktree_key,
+    is_managed_worktree_folder, normalize_folder,
 };
 use crate::domain::session::{
     SessionAggregate, SessionAutomationPolicy, SessionEvent, SnoozeWakePolicy, TransitionCtx,
@@ -13,7 +14,8 @@ pub(crate) use crate::domain::settings::{
 };
 use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
-use crate::store::{now_ms, MutationPolicy, Store};
+use crate::store::{now_ms, MutationPolicy, Store, WorktreeQuarantineRow};
+use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
@@ -30,10 +32,17 @@ use crate::workers::reconciler::{
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Notify};
 use tokio::time::Duration;
 use tracing::Instrument;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedWorktreeCandidate {
+    pub tab_id: String,
+    pub folder: String,
+}
 
 pub struct DeadlineEvalCtx {
     pub snap: Arc<CoreSnapshot>,
@@ -333,16 +342,13 @@ async fn attribute_observed_pushes(
     git_pr.requeue_observed_pushes(retry);
 }
 
-fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
-    if Path::new(top_path).exists() {
-        return false;
-    }
+static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn find_matching_worktree_admin_dir(main_repo: &str, top_path: &str) -> Option<PathBuf> {
     let worktrees_admin = Path::new(main_repo).join(".git").join("worktrees");
-    let Ok(entries) = std::fs::read_dir(&worktrees_admin) else {
-        return false;
-    };
+    let entries = std::fs::read_dir(&worktrees_admin).ok()?;
     let target_norm = normalize_folder(top_path);
-    let target_cmp = canonical_existing_path_for_compare(top_path);
+    let target_canon = canonical_worktree_key(top_path);
     for ent in entries.flatten() {
         let ent_path = ent.path();
         if !ent_path.is_dir() {
@@ -362,19 +368,58 @@ fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool
             continue;
         }
         let wt_norm = normalize_folder(&wt_root);
-        let wt_cmp = canonical_existing_path_for_compare(&wt_root);
-        if (wt_norm == target_norm || (!target_cmp.is_empty() && wt_cmp == target_cmp))
-            && std::fs::remove_dir_all(&ent_path).is_ok()
-        {
-            return true;
+        let wt_canon = canonical_worktree_key(&wt_root);
+        #[cfg(windows)]
+        let matched = wt_norm.eq_ignore_ascii_case(&target_norm)
+            || (!target_canon.is_empty() && wt_canon.eq_ignore_ascii_case(&target_canon));
+        #[cfg(not(windows))]
+        let matched =
+            wt_norm == target_norm || (!target_canon.is_empty() && wt_canon == target_canon);
+        if matched {
+            return Some(ent_path);
         }
     }
-    false
+    None
 }
 
-pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static str) {
+fn is_worktree_admin_locked(main_repo: &str, top_path: &str) -> bool {
+    find_matching_worktree_admin_dir(main_repo, top_path)
+        .is_some_and(|dir| dir.join("locked").exists())
+}
+
+fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
+    if Path::new(top_path).exists() {
+        return false;
+    }
+    find_matching_worktree_admin_dir(main_repo, top_path)
+        .is_some_and(|ent_path| std::fs::remove_dir_all(ent_path).is_ok())
+}
+
+pub(crate) async fn worktree_lock_key_for_folder(
+    folder: &str,
+    tab_locks: &TabLockRegistry,
+) -> Option<String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = canonical_worktree_key(trimmed);
+    if let Some(removing_root) = tab_locks.find_removing_worktree_root(&canon) {
+        return Some(format!("wt::{removing_root}"));
+    }
+    if Path::new(trimmed).exists() {
+        let (top_path, _) = resolve_worktree_top_and_main(trimmed).await.ok()?;
+        let top_canon = canonical_worktree_key(&top_path);
+        return Some(format!("wt::{top_canon}"));
+    }
+    Some(format!("wt::{canon}"))
+}
+
+pub(crate) async fn resolve_worktree_top_and_main(
+    folder: &str,
+) -> Result<(String, String), &'static str> {
     if folder.trim().is_empty() {
-        return (false, "empty-path");
+        return Err("empty-path");
     }
     let folder_path = Path::new(folder);
     let Ok(rev_out) = run_git_async(
@@ -389,7 +434,7 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
     )
     .await
     else {
-        return (false, "not-git");
+        return Err("not-git");
     };
 
     let rev_stdout = String::from_utf8_lossy(&rev_out.stdout);
@@ -399,57 +444,159 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
         .filter(|s| !s.is_empty())
         .collect();
     if rev_lines.len() != 2 {
-        return (false, "not-git");
+        return Err("not-git");
     }
     let top_path = rev_lines[0].replace('\\', "/");
     let common_path = rev_lines[1].replace('\\', "/");
     let top_trimmed = top_path.trim_end_matches('/');
     let common_trimmed = common_path.trim_end_matches('/');
-    if common_trimmed == format!("{}/.git", top_trimmed) {
-        return (false, "main-checkout");
+    let expected_main_git = format!("{}/.git", top_trimmed);
+    #[cfg(windows)]
+    let is_main = common_trimmed.eq_ignore_ascii_case(&expected_main_git);
+    #[cfg(not(windows))]
+    let is_main = common_trimmed == expected_main_git;
+    if is_main {
+        return Err("main-checkout");
     }
     let Some(main_repo) = common_trimmed
         .strip_suffix("/.git")
         .filter(|s| !s.is_empty())
         .or_else(|| (!common_trimmed.ends_with("/.git")).then_some(common_trimmed))
     else {
-        return (false, "not-git");
+        return Err("not-git");
     };
+    Ok((top_path, main_repo.to_string()))
+}
 
-    if matches!(
-        keep_when,
-        "any-local-files" | "uncommitted-changes" | "tracked-changes"
-    ) {
-        let Ok(st) = run_git_async(
-            Some(Path::new(&top_path)),
-            &["status", "--porcelain", "-uall"],
-            Duration::from_secs(5),
-        )
-        .await
-        else {
-            // Fail-closed: if git status fails or times out, never delete a potentially dirty worktree.
-            return (false, "status-error");
-        };
-        let lines: Vec<String> = String::from_utf8_lossy(&st.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(str::to_string)
-            .collect();
-        if (keep_when == "any-local-files" || keep_when == "uncommitted-changes")
-            && !lines.is_empty()
-        {
-            return (false, "dirty-kept");
+fn path_in_worktree_root(candidate: &str, wt_root_cmp: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || wt_root_cmp.is_empty() {
+        return false;
+    }
+    let cmp = canonical_worktree_key(trimmed);
+    let cmp = cmp.trim_end_matches('/');
+    let root = wt_root_cmp.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        let cmp_lc = cmp.to_ascii_lowercase();
+        let root_lc = root.to_ascii_lowercase();
+        cmp_lc == root_lc || cmp_lc.starts_with(&format!("{root_lc}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        cmp == root || cmp.starts_with(&format!("{root}/"))
+    }
+}
+
+pub(crate) fn is_worktree_in_use_by_other(
+    wt_top_path: &str,
+    excluded_tab_id: &str,
+    excluded_term_ids: &HashSet<String>,
+    snap: &CoreSnapshot,
+    sessions: &BTreeMap<String, SessionAggregate>,
+) -> bool {
+    let wt_root_cmp = canonical_worktree_key(wt_top_path);
+    if wt_root_cmp.trim().is_empty() {
+        return false;
+    }
+
+    let mut local_tab_ids: HashSet<&str> = HashSet::new();
+    for sp in &snap.spaces {
+        if sp.machine.is_some() {
+            continue;
         }
-        if keep_when == "tracked-changes" && lines.iter().any(|l| !l.starts_with("?? ")) {
-            return (false, "tracked-dirty-kept");
+        let mut has_other_tab = false;
+        for tb in &sp.tabs {
+            local_tab_ids.insert(tb.id.as_str());
+            if tb.id != excluded_tab_id {
+                has_other_tab = true;
+            }
+        }
+        if has_other_tab && path_in_worktree_root(&sp.folder, &wt_root_cmp) {
+            return true;
         }
     }
 
+    for pane in &snap.panes {
+        if pane.tab == excluded_tab_id || !local_tab_ids.contains(pane.tab.as_str()) {
+            continue;
+        }
+        if path_in_worktree_root(&pane.cwd, &wt_root_cmp) {
+            return true;
+        }
+    }
+
+    for (addr, term) in &snap.terminals {
+        if addr.contains('/') || excluded_term_ids.contains(addr) || term.term_state == "finished" {
+            continue;
+        }
+        if path_in_worktree_root(&term.cwd, &wt_root_cmp) {
+            return true;
+        }
+    }
+
+    for (tid, sess) in sessions {
+        if tid == excluded_tab_id {
+            continue;
+        }
+        if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp) {
+            return true;
+        }
+        if let Some(s) = sess.snapshot() {
+            if path_in_worktree_root(&s.cwd, &wt_root_cmp) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+async fn check_worktree_clean(top_path: &str, keep_when: &str) -> Result<(), &'static str> {
+    if !matches!(
+        keep_when,
+        "any-local-files" | "uncommitted-changes" | "tracked-changes"
+    ) {
+        return Ok(());
+    }
+    let status_args: &[&str] = if keep_when == "any-local-files" {
+        // Include gitignored files (e.g. .env, local caches) only under the "any-local-files" policy;
+        // "uncommitted-changes" intentionally excludes gitignored build artifacts (target/, node_modules/).
+        &["status", "--porcelain", "-uall", "--ignored=matching"]
+    } else {
+        &["status", "--porcelain", "-uall"]
+    };
+    let Ok(st) = run_git_async(
+        Some(Path::new(top_path)),
+        status_args,
+        Duration::from_secs(5),
+    )
+    .await
+    else {
+        // Fail-closed: if git status fails or times out, never delete a potentially dirty worktree.
+        return Err("status-error");
+    };
+    let lines: Vec<String> = String::from_utf8_lossy(&st.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    if (keep_when == "any-local-files" || keep_when == "uncommitted-changes") && !lines.is_empty() {
+        return Err("dirty-kept");
+    }
+    if keep_when == "tracked-changes" && lines.iter().any(|l| !l.starts_with("?? ")) {
+        return Err("tracked-dirty-kept");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn remove_worktree_dir(main_repo: &str, top_path: &str) -> (bool, &'static str) {
     #[cfg(not(windows))]
     {
         if run_git_async(
             Some(Path::new(main_repo)),
-            &["worktree", "remove", "--force", "--", &top_path],
+            &["worktree", "remove", "--force", "--", top_path],
             Duration::from_secs(10),
         )
         .await
@@ -457,7 +604,7 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
         {
             return (true, "removed");
         }
-        if prune_single_prunable_worktree_admin(main_repo, &top_path) {
+        if prune_single_prunable_worktree_admin(main_repo, top_path) {
             return (true, "pruned");
         }
         (false, "git-error")
@@ -467,7 +614,7 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
         for attempt in 0..5 {
             if run_git_async(
                 Some(Path::new(main_repo)),
-                &["worktree", "remove", "--force", "--", &top_path],
+                &["worktree", "remove", "--force", "--", top_path],
                 Duration::from_secs(10),
             )
             .await
@@ -479,11 +626,516 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
-        if prune_single_prunable_worktree_admin(main_repo, &top_path) {
+        if prune_single_prunable_worktree_admin(main_repo, top_path) {
             return (true, "pruned");
         }
         (false, "git-error")
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static str) {
+    let (top_path, main_repo) = match resolve_worktree_top_and_main(folder).await {
+        Ok(v) => v,
+        Err(reason) => return (false, reason),
+    };
+    if let Err(reason) = check_worktree_clean(&top_path, keep_when).await {
+        return (false, reason);
+    }
+    remove_worktree_dir(&main_repo, &top_path).await
+}
+
+async fn verify_worktree_unused_now(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    top_path: &str,
+    excluded_tab_id: &str,
+    excluded_term_ids: &HashSet<String>,
+) -> Result<(), &'static str> {
+    let snap = core_client.snapshot().await;
+    if !snap.connected {
+        return Err("core-disconnected");
+    }
+    if !snap.doc_loaded || !snap.terminals_loaded {
+        return Err("core-incomplete");
+    }
+    let Ok(sessions) = store.list_sessions() else {
+        return Err("store-error");
+    };
+    let wt_canon = canonical_worktree_key(top_path);
+    if tab_locks.is_worktree_leased(&wt_canon)
+        || is_worktree_in_use_by_other(
+            top_path,
+            excluded_tab_id,
+            excluded_term_ids,
+            &snap,
+            &sessions,
+        )
+    {
+        return Err("in-use-kept");
+    }
+    Ok(())
+}
+
+async fn remove_quarantined_dir(quarantine_path: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        tokio::fs::remove_dir_all(quarantine_path).await.is_ok()
+    }
+    #[cfg(windows)]
+    {
+        for attempt in 0..5 {
+            if tokio::fs::remove_dir_all(quarantine_path).await.is_ok() {
+                return true;
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        false
+    }
+}
+
+async fn refresh_live_state_with_retry(core_client: &CoreClient) -> Result<(), &'static str> {
+    for _ in 0..2 {
+        if core_client.refresh_live_state_strict().await.is_ok() {
+            return Ok(());
+        }
+    }
+    Err("core-refresh-failed")
+}
+
+/// Recovery RAII guard ensuring cancelled/panicked tasks restore an intact `"quarantined"`
+/// directory back to its original path, while never restoring after entering `"deleting"`.
+struct QuarantineRollbackGuard<'a> {
+    store: &'a Store,
+    tab_locks: &'a TabLockRegistry,
+    wt_lock_key: String,
+    original_path: PathBuf,
+    quarantine_path: PathBuf,
+    quarantine_str: String,
+    deleting: bool,
+    disarmed: bool,
+}
+
+impl QuarantineRollbackGuard<'_> {
+    fn enter_deleting_phase(&mut self) {
+        self.deleting = true;
+    }
+
+    fn rollback_now(&mut self) {
+        if self.deleting || self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        let restored_or_gone = if !self.quarantine_path.exists() {
+            true
+        } else if !self.original_path.exists() {
+            std::fs::rename(&self.quarantine_path, &self.original_path).is_ok()
+        } else {
+            false
+        };
+        if restored_or_gone {
+            let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
+        }
+        self.tab_locks.unmark_worktree_removing(&self.wt_lock_key);
+    }
+
+    fn commit_or_leave_deleting_row(&mut self) {
+        self.disarmed = true;
+        self.tab_locks.unmark_worktree_removing(&self.wt_lock_key);
+    }
+}
+
+impl Drop for QuarantineRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if !self.deleting {
+            let restored_or_gone = if !self.quarantine_path.exists() {
+                true
+            } else if !self.original_path.exists() {
+                std::fs::rename(&self.quarantine_path, &self.original_path).is_ok()
+            } else {
+                false
+            };
+            if restored_or_gone {
+                let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
+            }
+        }
+        self.tab_locks.unmark_worktree_removing(&self.wt_lock_key);
+    }
+}
+
+/// Recover or complete any worktree removals left mid-flight in `worktree_quarantines` across a crash/restart.
+pub(crate) fn recover_interrupted_worktree_quarantines(store: &Store) {
+    let Ok(rows) = store.list_worktree_quarantines() else {
+        return;
+    };
+    for row in rows {
+        let q = Path::new(&row.quarantine_path);
+        let orig = Path::new(&row.original_path);
+        if row.phase == "quarantined" {
+            if !q.exists() {
+                let _ = store.delete_worktree_quarantine(&row.quarantine_path);
+            } else if !orig.exists() && std::fs::rename(q, orig).is_ok() {
+                let _ = store.delete_worktree_quarantine(&row.quarantine_path);
+                tracing::info!(
+                    original = %row.original_path,
+                    "restored interrupted quarantined worktree on startup"
+                );
+            }
+        } else if row.phase == "deleting" {
+            if q.exists() {
+                let _ = std::fs::remove_dir_all(q);
+            }
+            if !q.exists() {
+                let _ = prune_single_prunable_worktree_admin(&row.main_repo, &row.original_path);
+                let _ = store.delete_worktree_quarantine(&row.quarantine_path);
+                tracing::info!(
+                    original = %row.original_path,
+                    "finished deleting interrupted worktree quarantine on startup"
+                );
+            } else {
+                tracing::warn!(
+                    original = %row.original_path,
+                    quarantine = %row.quarantine_path,
+                    "interrupted worktree deletion still incomplete on startup; keeping quarantine state"
+                );
+            }
+        }
+    }
+}
+
+/// Remove a linked worktree using a WAL-backed two-phase atomic quarantine protocol under a per-worktree lock:
+/// 1) verify unused + leased + clean + unlocked + fresh core state,
+/// 2) persist `"quarantined"` WAL row and atomically rename to a sibling `.keep-deleting-*` directory,
+/// 3) run strict core refresh and re-verify both original and quarantined paths are still unused/unleased,
+///    rolling back atomically (and on task cancellation/panic) if any reuse or refresh error occurred,
+/// 4) transition WAL row to `"deleting"`, delete the quarantined directory (never restoring partial failures),
+///    and prune only its matching git worktree admin entry.
+///
+/// Lock ordering: always acquire any `tab_id` lock before calling this (never reverse).
+pub(crate) async fn remove_worktree_guarded(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    folder: &str,
+    keep_when: &str,
+    excluded_tab_id: &str,
+    excluded_term_ids: &HashSet<String>,
+) -> (bool, &'static str) {
+    remove_worktree_guarded_with_options(
+        store,
+        core_client,
+        tab_locks,
+        folder,
+        keep_when,
+        excluded_tab_id,
+        excluded_term_ids,
+        || async {},
+        false,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn remove_worktree_guarded_with_hook<F, Fut>(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    folder: &str,
+    keep_when: &str,
+    excluded_tab_id: &str,
+    excluded_term_ids: &HashSet<String>,
+    on_after_quarantine: F,
+) -> (bool, &'static str)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    remove_worktree_guarded_with_options(
+        store,
+        core_client,
+        tab_locks,
+        folder,
+        keep_when,
+        excluded_tab_id,
+        excluded_term_ids,
+        on_after_quarantine,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remove_worktree_guarded_with_options<F, Fut>(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    folder: &str,
+    keep_when: &str,
+    excluded_tab_id: &str,
+    excluded_term_ids: &HashSet<String>,
+    on_after_quarantine: F,
+    simulate_partial_delete_failure: bool,
+) -> (bool, &'static str)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (top_path, main_repo) = match resolve_worktree_top_and_main(folder).await {
+        Ok(v) => v,
+        Err(reason) => return (false, reason),
+    };
+    let wt_lock_key = canonical_worktree_key(&top_path);
+    let _wt_guard = tab_locks.lock(&format!("wt::{wt_lock_key}")).await;
+
+    if let Err(reason) = verify_worktree_unused_now(
+        store,
+        core_client,
+        tab_locks,
+        &top_path,
+        excluded_tab_id,
+        excluded_term_ids,
+    )
+    .await
+    {
+        return (false, reason);
+    }
+
+    if let Err(reason) = check_worktree_clean(&top_path, keep_when).await {
+        return (false, reason);
+    }
+
+    if is_worktree_admin_locked(&main_repo, &top_path) {
+        return (false, "locked-kept");
+    }
+
+    if let Err(reason) = refresh_live_state_with_retry(core_client).await {
+        return (false, reason);
+    }
+    if let Err(reason) = verify_worktree_unused_now(
+        store,
+        core_client,
+        tab_locks,
+        &top_path,
+        excluded_tab_id,
+        excluded_term_ids,
+    )
+    .await
+    {
+        return (false, reason);
+    }
+
+    let top = Path::new(&top_path);
+    let (Some(parent), Some(leaf)) = (top.parent(), top.file_name().and_then(|n| n.to_str()))
+    else {
+        return (false, "git-error");
+    };
+    let seq = QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let quarantine_path = parent.join(format!(
+        ".keep-deleting-{leaf}-{}-{seq}",
+        std::process::id()
+    ));
+    let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+
+    if store
+        .upsert_worktree_quarantine(&WorktreeQuarantineRow {
+            quarantine_path: quarantine_str.clone(),
+            original_path: top_path.clone(),
+            main_repo: main_repo.clone(),
+            phase: "quarantined".into(),
+            created_at: now_ms(),
+        })
+        .is_err()
+    {
+        return (false, "store-error");
+    }
+    tab_locks.mark_worktree_removing(&wt_lock_key);
+    let mut guard = QuarantineRollbackGuard {
+        store,
+        tab_locks,
+        wt_lock_key: wt_lock_key.clone(),
+        original_path: top.to_path_buf(),
+        quarantine_path: quarantine_path.clone(),
+        quarantine_str: quarantine_str.clone(),
+        deleting: false,
+        disarmed: false,
+    };
+
+    // Synchronous rename ensures task cancellation cannot leave an orphaned rename without the guard.
+    if std::fs::rename(top, &quarantine_path).is_err() {
+        guard.commit_or_leave_deleting_row();
+        if !quarantine_path.exists() {
+            let _ = store.delete_worktree_quarantine(&quarantine_str);
+        }
+        if !Path::new(&top_path).exists()
+            && prune_single_prunable_worktree_admin(&main_repo, &top_path)
+        {
+            return (true, "pruned");
+        }
+        return (false, "in-use-or-rename-failed");
+    }
+
+    on_after_quarantine().await;
+
+    let revalidate_res = match refresh_live_state_with_retry(core_client).await {
+        Err(reason) => Err(reason),
+        Ok(()) => {
+            if let Err(reason) = verify_worktree_unused_now(
+                store,
+                core_client,
+                tab_locks,
+                &top_path,
+                excluded_tab_id,
+                excluded_term_ids,
+            )
+            .await
+            {
+                Err(reason)
+            } else {
+                verify_worktree_unused_now(
+                    store,
+                    core_client,
+                    tab_locks,
+                    &quarantine_str,
+                    excluded_tab_id,
+                    excluded_term_ids,
+                )
+                .await
+            }
+        }
+    };
+    if let Err(reason) = revalidate_res {
+        guard.rollback_now();
+        return (false, reason);
+    }
+
+    if store
+        .set_worktree_quarantine_phase(&quarantine_str, "deleting")
+        .is_err()
+    {
+        guard.rollback_now();
+        return (false, "store-error");
+    }
+    guard.enter_deleting_phase();
+
+    let removed_ok = if simulate_partial_delete_failure {
+        let victim = quarantine_path.join("README.md");
+        if victim.exists() {
+            let _ = tokio::fs::remove_file(&victim).await;
+        }
+        false
+    } else {
+        remove_quarantined_dir(&quarantine_path).await
+    };
+    if !removed_ok {
+        guard.commit_or_leave_deleting_row();
+        tracing::warn!(
+            worktree = %top_path,
+            quarantine = %quarantine_str,
+            "partial worktree deletion failed; preserving quarantine state without restoring damaged worktree"
+        );
+        return (false, "partial-remove-failed");
+    }
+
+    let _ = prune_single_prunable_worktree_admin(&main_repo, &top_path);
+    let _ = store.delete_worktree_quarantine(&quarantine_str);
+    guard.commit_or_leave_deleting_row();
+    (true, "removed")
+}
+
+pub(crate) async fn cleanup_closed_session_worktree(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    candidate: &ClosedWorktreeCandidate,
+) -> (bool, &'static str) {
+    let (top_path, main_repo) = match resolve_worktree_top_and_main(&candidate.folder).await {
+        Ok(v) => v,
+        Err(reason) => return (false, reason),
+    };
+    let settings = store.get_settings_map().unwrap_or_default();
+    if !is_managed_worktree_folder(&top_path, &settings) {
+        return (false, "unmanaged-kept");
+    }
+    let global_rule = normalized_global_cleanup_rule(&settings);
+    let eff_rule = resolve_project_cleanup_rule(
+        &global_rule,
+        &settings,
+        &[&candidate.folder, &top_path, &main_repo],
+    );
+    let mode_on = eff_rule
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("off")
+        == "custom";
+    let close_on = eff_rule
+        .get("worktreeOnClose")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !mode_on || !close_on {
+        return (false, "mode-off");
+    }
+    let keep_when = eff_rule
+        .get("worktreeKeepWhen")
+        .and_then(|v| v.as_str())
+        .unwrap_or("uncommitted-changes");
+    let empty_terms = HashSet::new();
+    let res = remove_worktree_guarded(
+        store,
+        core_client,
+        tab_locks,
+        &top_path,
+        keep_when,
+        &candidate.tab_id,
+        &empty_terms,
+    )
+    .await;
+    if res.0 {
+        tracing::info!(
+            tab_id = %candidate.tab_id,
+            worktree = %top_path,
+            reason = res.1,
+            "removed managed worktree after session close"
+        );
+    } else {
+        tracing::debug!(
+            tab_id = %candidate.tab_id,
+            worktree = %top_path,
+            reason = res.1,
+            "kept managed worktree after session close"
+        );
+    }
+    res
+}
+
+pub(crate) async fn cleanup_closed_session_worktrees(
+    store: &Store,
+    core_client: &CoreClient,
+    tab_locks: &TabLockRegistry,
+    candidates: &[ClosedWorktreeCandidate],
+) -> Vec<(String, bool, &'static str)> {
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    for cand in candidates {
+        let trimmed = cand.folder.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dedup_key = canonical_worktree_key(trimmed);
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let (ok, reason) =
+            cleanup_closed_session_worktree(store, core_client, tab_locks, cand).await;
+        results.push((cand.tab_id.clone(), ok, reason));
+    }
+    results
 }
 
 pub async fn run_storage_cleanup(
@@ -664,7 +1316,20 @@ pub async fn run_storage_cleanup(
             if gi.map(|g| g.is_worktree).unwrap_or(false) {
                 match tokio::fs::try_exists(&ws_root).await {
                     Ok(true) => {
-                        let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
+                        let excluded_terms: HashSet<String> = tab_panes
+                            .iter()
+                            .filter_map(|p| p.terminal.clone())
+                            .collect();
+                        let (rm_ok, wt_reason) = remove_worktree_guarded(
+                            store,
+                            core_client,
+                            tab_locks,
+                            &ws_root,
+                            keep_when,
+                            &tab.id,
+                            &excluded_terms,
+                        )
+                        .await;
                         if !rm_ok {
                             kept += 1;
                             entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": wt_reason }));
@@ -1481,6 +2146,7 @@ pub fn spawn_background_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let store = Arc::clone(coordinator.store());
+    recover_interrupted_worktree_quarantines(&store);
     spawn_pending_pr_poller(
         coordinator.clone(),
         Arc::clone(&wake_notify),
@@ -1509,6 +2175,7 @@ pub fn spawn_background_loop(
         let mut trigger: &'static str = "initial";
         let mut rec_state = ReconcileState::default();
         let mut consecutive_past_due: u32 = 0;
+        let wt_close_sem = Arc::new(tokio::sync::Semaphore::new(2));
 
         loop {
             let force_git = {
@@ -1532,6 +2199,25 @@ pub fn spawn_background_loop(
                     &mut rec_state,
                 )
                 .await;
+                if !outcome.closed_worktree_candidates.is_empty() {
+                    let store_c = Arc::clone(&store);
+                    let core_c = Arc::clone(&core_client);
+                    let tab_locks_c = Arc::clone(coordinator.tab_locks());
+                    let sem_c = Arc::clone(&wt_close_sem);
+                    let candidates = outcome.closed_worktree_candidates;
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem_c.acquire_owned().await else {
+                            return;
+                        };
+                        let _ = cleanup_closed_session_worktrees(
+                            &store_c,
+                            &core_c,
+                            &tab_locks_c,
+                            &candidates,
+                        )
+                        .await;
+                    });
+                }
                 let s_due = outcome.shell_cleanup_due_at;
                 let m_due = outcome.missing_prune_due_at;
                 let lc_due = outcome.live_claim_due_at;
@@ -3994,5 +4680,831 @@ mod tests {
             next_dl >= now + 4_500,
             "stale/archived past-due working_left_at must not pin wake_at in the past: got {next_dl} vs now {now}"
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_closed_session_worktrees_respects_managed_settings_dirty_and_in_use_guards() {
+        let dir = TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let main_repo = dir.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_g(&main_repo, &["init", "-q"]);
+        run_g(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&main_repo, &["config", "user.name", "QA"]);
+        fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_g(&main_repo, &["add", "."]);
+        run_g(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_clean = wt_base.join("repo/wt-clean");
+        let wt_dirty = wt_base.join("repo/wt-dirty");
+        let wt_shared = wt_base.join("repo/wt-shared");
+        let wt_unmanaged = dir.path().join("manual-wt");
+        for (path, br) in [
+            (&wt_clean, "br-clean"),
+            (&wt_dirty, "br-dirty"),
+            (&wt_shared, "br-shared"),
+            (&wt_unmanaged, "br-unmanaged"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            run_g(
+                &main_repo,
+                &["worktree", "add", "-q", "-b", br, &path.to_string_lossy()],
+            );
+        }
+        fs::write(wt_dirty.join("untracked.txt"), "keep me\n").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .update_settings_patch(
+                json!({ "worktreeBaseDir": wt_base.to_string_lossy() })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+
+        // Seed another active session holding wt_shared
+        let mut other = seed_row("tb-other", now_ms());
+        other.workspace_folder = wt_shared.to_string_lossy().into_owned();
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(other))
+            .unwrap();
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let tab_locks = TabLockRegistry::new();
+
+        // 1. worktreeOnClose=false preserves clean managed worktree
+        store
+            .update_settings_patch(
+                json!({ "worktreeCleanup": { "mode": "custom", "worktreeOnClose": false } })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let r_off = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-clean".into(),
+                folder: wt_clean.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_off, vec![("tb-clean".into(), false, "mode-off")]);
+        assert!(wt_clean.exists());
+
+        // 2. Enable worktreeOnClose=true: unmanaged, dirty, in-use, and project-override=off stay; clean is removed (branch preserved)
+        let wt_proj_off = wt_base.join("repo/wt-proj-off");
+        std::fs::create_dir_all(wt_proj_off.parent().unwrap()).unwrap();
+        run_g(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-proj-off",
+                &wt_proj_off.to_string_lossy(),
+            ],
+        );
+        let main_ov_key = format!("local::{}", main_repo.to_string_lossy());
+        store
+            .update_settings_patch(
+                json!({
+                    "worktreeCleanup": { "mode": "custom", "worktreeOnClose": true },
+                    "projectCleanupOverrides": {
+                        main_ov_key: { "mode": "custom", "worktreeOnClose": false }
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let r_proj_off = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-proj-off".into(),
+                folder: wt_proj_off.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_proj_off, vec![("tb-proj-off".into(), false, "mode-off")]);
+        assert!(wt_proj_off.exists());
+        store
+            .update_settings_patch(
+                json!({ "projectCleanupOverrides": {} })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let res = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[
+                ClosedWorktreeCandidate {
+                    tab_id: "tb-unmanaged".into(),
+                    folder: wt_unmanaged.to_string_lossy().into_owned(),
+                },
+                ClosedWorktreeCandidate {
+                    tab_id: "tb-dirty".into(),
+                    folder: wt_dirty.to_string_lossy().into_owned(),
+                },
+                ClosedWorktreeCandidate {
+                    tab_id: "tb-shared".into(),
+                    folder: wt_shared.to_string_lossy().into_owned(),
+                },
+                ClosedWorktreeCandidate {
+                    tab_id: "tb-clean".into(),
+                    folder: wt_clean.to_string_lossy().into_owned(),
+                },
+            ],
+        )
+        .await;
+        assert_eq!(
+            res,
+            vec![
+                ("tb-unmanaged".into(), false, "unmanaged-kept"),
+                ("tb-dirty".into(), false, "dirty-kept"),
+                ("tb-shared".into(), false, "in-use-kept"),
+                ("tb-clean".into(), true, "removed"),
+            ]
+        );
+        assert!(wt_unmanaged.exists());
+        assert!(wt_dirty.exists());
+        assert!(wt_shared.exists());
+        assert!(!wt_clean.exists());
+
+        // Branch remains intact in main_repo after worktree removal.
+        let br_check = std::process::Command::new("git")
+            .args(["show-ref", "--verify", "refs/heads/br-clean"])
+            .current_dir(&main_repo)
+            .output()
+            .unwrap();
+        assert!(br_check.status.success(), "branch must remain in main repo");
+
+        // 3. Once the other session leaves, wt_shared can be removed.
+        store.delete_session("tb-other").unwrap();
+        let r_shared2 = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-shared".into(),
+                folder: wt_shared.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_shared2, vec![("tb-shared".into(), true, "removed")]);
+        assert!(!wt_shared.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_guarded_respects_ignored_files_and_incomplete_live_state() {
+        fs_write_gitignore_regression_helper().await;
+    }
+
+    async fn fs_write_gitignore_regression_helper() {
+        let dir = TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let main_repo = dir.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_g(&main_repo, &["init", "-q"]);
+        run_g(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&main_repo, &["config", "user.name", "QA"]);
+        fs::write(main_repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_g(&main_repo, &["add", "."]);
+        run_g(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_env = wt_base.join("repo/wt-env");
+        let wt_reused = wt_base.join("repo/wt-reused");
+        for (p, br) in [(&wt_env, "br-env"), (&wt_reused, "br-reused")] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            run_g(
+                &main_repo,
+                &["worktree", "add", "-q", "-b", br, &p.to_string_lossy()],
+            );
+        }
+        fs::write(wt_env.join(".env"), "SECRET=keep\n").unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .update_settings_patch(
+                json!({
+                    "worktreeBaseDir": wt_base.to_string_lossy(),
+                    "worktreeCleanup": {
+                        "mode": "custom",
+                        "worktreeOnClose": true,
+                        "worktreeKeepWhen": "any-local-files"
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        let tab_locks = TabLockRegistry::new();
+
+        // F3: disconnected or partially loaded live snapshot must fail closed before deleting.
+        core_client
+            .set_snapshot_for_test(crate::core_client::CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                doc_loaded: false,
+                terminals_loaded: true,
+                ..Default::default()
+            })
+            .await;
+        let r_incomplete_doc = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-env".into(),
+                folder: wt_env.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            r_incomplete_doc,
+            vec![("tb-env".into(), false, "core-incomplete")]
+        );
+        assert!(wt_env.exists());
+
+        core_client
+            .set_snapshot_for_test(crate::core_client::CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                doc_loaded: true,
+                terminals_loaded: false,
+                ..Default::default()
+            })
+            .await;
+        let r_incomplete_terms = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-env".into(),
+                folder: wt_env.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            r_incomplete_terms,
+            vec![("tb-env".into(), false, "core-incomplete")]
+        );
+        assert!(wt_env.exists());
+
+        // Complete live state: F1 any-local-files keeps ignored .env, while uncommitted-changes removes it.
+        core_client.refresh_all().await.unwrap();
+        let r_any_local = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-env".into(),
+                folder: wt_env.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_any_local, vec![("tb-env".into(), false, "dirty-kept")]);
+        assert!(wt_env.exists());
+
+        store
+            .update_settings_patch(
+                json!({
+                    "worktreeCleanup": {
+                        "mode": "custom",
+                        "worktreeOnClose": true,
+                        "worktreeKeepWhen": "uncommitted-changes"
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let r_uncommitted = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-env".into(),
+                folder: wt_env.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_uncommitted, vec![("tb-env".into(), true, "removed")]);
+        assert!(!wt_env.exists());
+
+        // F2: if core opens a new space/tab referencing wt_reused AFTER the cached snapshot
+        // was taken (without calling core_client.refresh_all()), pre-removal strict refresh must catch it.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({
+                "spaces": [{
+                    "id": "sp-new",
+                    "name": "repo",
+                    "folder": wt_reused.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-other-new",
+                        "name": "Reused",
+                        "root": { "id": "p-new", "type": "block", "content": { "type": "terminal", "terminal": "tm-new" } }
+                    }]
+                }]
+            });
+            st.doc_version += 1;
+        }
+        let r_reused = cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &tab_locks,
+            &[ClosedWorktreeCandidate {
+                tab_id: "tb-reused".into(),
+                folder: wt_reused.to_string_lossy().into_owned(),
+            }],
+        )
+        .await;
+        assert_eq!(r_reused, vec![("tb-reused".into(), false, "in-use-kept")]);
+        assert!(wt_reused.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_guarded_rolls_back_quarantine_when_reused_in_final_window() {
+        let dir = TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let main_repo = dir.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run_g(&main_repo, &["init", "-q"]);
+        run_g(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&main_repo, &["config", "user.name", "QA"]);
+        fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_g(&main_repo, &["add", "."]);
+        run_g(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_race = wt_base.join("repo/wt-race");
+        let wt_sibling = wt_base.join("repo/wt-sibling");
+        for (p, br) in [(&wt_race, "br-race"), (&wt_sibling, "br-sibling")] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            run_g(
+                &main_repo,
+                &["worktree", "add", "-q", "-b", br, &p.to_string_lossy()],
+            );
+        }
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let tab_locks = TabLockRegistry::new();
+        let empty_terms = HashSet::new();
+
+        let res = remove_worktree_guarded_with_hook(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_race.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-closing",
+            &empty_terms,
+            || async {
+                assert!(
+                    !wt_race.exists(),
+                    "worktree must already be quarantined away from its original path during final window"
+                );
+                let mut st = mock.state.lock().unwrap();
+                st.doc = json!({
+                    "spaces": [{
+                        "id": "sp-race",
+                        "name": "repo",
+                        "folder": wt_race.to_string_lossy(),
+                        "tabs": [{
+                            "id": "tb-late-open",
+                            "name": "Race",
+                            "root": { "id": "p-race", "type": "block", "content": { "type": "terminal", "terminal": "tm-race" } }
+                        }]
+                    }]
+                });
+                st.doc_version += 1;
+            },
+        )
+        .await;
+
+        assert_eq!(res, (false, "in-use-kept"));
+        assert!(wt_race.exists(), "quarantined worktree must be rolled back");
+        assert_eq!(
+            fs::read_to_string(wt_race.join("README.md"))
+                .unwrap()
+                .trim(),
+            "hi"
+        );
+        let leftovers: Vec<_> = fs::read_dir(wt_base.join("repo"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".keep-deleting-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no quarantine dirs may remain");
+        let wt_list_after_rollback = run_g(&main_repo, &["worktree", "list", "--porcelain"]);
+        assert!(wt_list_after_rollback.contains("br-race"));
+        assert!(wt_list_after_rollback.contains("br-sibling"));
+
+        // Clear late tab reference and confirm normal two-phase removal prunes only wt_race admin entry.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({ "spaces": [] });
+            st.doc_version += 1;
+        }
+        core_client.refresh_all().await.unwrap();
+        let res_ok = remove_worktree_guarded(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_race.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-closing",
+            &empty_terms,
+        )
+        .await;
+        assert_eq!(res_ok, (true, "removed"));
+        assert!(!wt_race.exists());
+        let wt_list_after_remove = run_g(&main_repo, &["worktree", "list", "--porcelain"]);
+        assert!(!wt_list_after_remove.contains("br-race"));
+        assert!(wt_list_after_remove.contains("br-sibling"));
+        assert!(store.list_worktree_quarantines().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_guarded_respects_acquisition_lease_and_quarantined_lock_key() {
+        let dir = TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let main_repo = dir.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+        };
+        run_g(&main_repo, &["init", "-q"]);
+        run_g(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&main_repo, &["config", "user.name", "QA"]);
+        fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_g(&main_repo, &["add", "."]);
+        run_g(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_lease = wt_base.join("repo/wt-lease");
+        fs::create_dir_all(wt_lease.parent().unwrap()).unwrap();
+        run_g(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-lease",
+                &wt_lease.to_string_lossy(),
+            ],
+        );
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let tab_locks = TabLockRegistry::new();
+        let wt_canon = canonical_worktree_key(&wt_lease.to_string_lossy());
+
+        // Active TTL lease blocks removal ("in-use-kept"); once expired/cleared, removal succeeds.
+        tab_locks.lease_worktree(&wt_canon, std::time::Duration::from_secs(30));
+        assert!(tab_locks.is_worktree_leased(&wt_canon));
+
+        let empty_terms = HashSet::new();
+        let res_leased = remove_worktree_guarded(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_lease.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-lease",
+            &empty_terms,
+        )
+        .await;
+        assert_eq!(res_leased, (false, "in-use-kept"));
+        assert!(wt_lease.exists());
+
+        tab_locks.clear_worktree_lease(&wt_canon);
+        assert!(!tab_locks.is_worktree_leased(&wt_canon));
+        let res_removed = remove_worktree_guarded(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_lease.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-lease",
+            &empty_terms,
+        )
+        .await;
+        assert_eq!(res_removed, (true, "removed"));
+        assert!(!wt_lease.exists());
+
+        // While removing (original path quarantined away), worktree_lock_key_for_folder
+        // resolves both the root and subpaths to the same removing lock key.
+        let wt_missing = dir.path().join("quarantined-missing/wt-q");
+        let miss_canon = canonical_worktree_key(&wt_missing.to_string_lossy());
+        tab_locks.mark_worktree_removing(&miss_canon);
+        assert_eq!(
+            worktree_lock_key_for_folder(&wt_missing.to_string_lossy(), &tab_locks).await,
+            Some(format!("wt::{miss_canon}"))
+        );
+        assert_eq!(
+            worktree_lock_key_for_folder(&wt_missing.join("sub").to_string_lossy(), &tab_locks)
+                .await,
+            Some(format!("wt::{miss_canon}"))
+        );
+        tab_locks.unmark_worktree_removing(&miss_canon);
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_guarded_restores_on_cancellation_and_startup_recovery_handles_both_phases(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let main_repo = dir.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run_g(&main_repo, &["init", "-q"]);
+        run_g(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&main_repo, &["config", "user.name", "QA"]);
+        fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        run_g(&main_repo, &["add", "."]);
+        run_g(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_cancel = wt_base.join("repo/wt-cancel");
+        let wt_rec_q = wt_base.join("repo/wt-rec-q");
+        let wt_rec_d = wt_base.join("repo/wt-rec-d");
+        let wt_partial = wt_base.join("repo/wt-partial");
+        for (p, br) in [
+            (&wt_cancel, "br-cancel"),
+            (&wt_rec_q, "br-rec-q"),
+            (&wt_rec_d, "br-rec-d"),
+            (&wt_partial, "br-partial"),
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            run_g(
+                &main_repo,
+                &["worktree", "add", "-q", "-b", br, &p.to_string_lossy()],
+            );
+        }
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let tab_locks = Arc::new(TabLockRegistry::new());
+
+        // 1. Task cancellation during quarantine rolls back atomically via Drop guard.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let store_t = Arc::clone(&store);
+        let core_t = Arc::clone(&core_client);
+        let locks_t = Arc::clone(&tab_locks);
+        let wt_cancel_str = wt_cancel.to_string_lossy().into_owned();
+        let entered_c = Arc::clone(&entered);
+        let proceed_c = Arc::clone(&proceed);
+        let handle = tokio::spawn(async move {
+            let empty_terms = HashSet::new();
+            remove_worktree_guarded_with_hook(
+                &store_t,
+                &core_t,
+                &locks_t,
+                &wt_cancel_str,
+                "uncommitted-changes",
+                "tb-cancel",
+                &empty_terms,
+                move || async move {
+                    entered_c.notify_one();
+                    proceed_c.notified().await;
+                },
+            )
+            .await;
+        });
+        entered.notified().await;
+        assert!(!wt_cancel.exists());
+        assert_eq!(store.list_worktree_quarantines().unwrap().len(), 1);
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            wt_cancel.exists(),
+            "Drop guard must restore original path on abort"
+        );
+        assert_eq!(
+            fs::read_to_string(wt_cancel.join("README.md"))
+                .unwrap()
+                .trim(),
+            "hi"
+        );
+        assert!(store.list_worktree_quarantines().unwrap().is_empty());
+
+        // If original_path was recreated externally before rollback, WAL row MUST be retained (never dropped).
+        let wt_collide = wt_base.join("repo/wt-collide");
+        fs::create_dir_all(wt_collide.parent().unwrap()).unwrap();
+        run_g(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-collide",
+                &wt_collide.to_string_lossy(),
+            ],
+        );
+        let empty_collide = HashSet::new();
+        let wt_collide_clone = wt_collide.clone();
+        let locks_collide = Arc::clone(&tab_locks);
+        let collide_reserved_key = canonical_worktree_key(&wt_collide.to_string_lossy());
+        let res_collide = remove_worktree_guarded_with_hook(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_collide.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-collide",
+            &empty_collide,
+            move || async move {
+                fs::create_dir_all(&wt_collide_clone).unwrap();
+                locks_collide.lease_worktree(
+                    &canonical_worktree_key(&wt_collide_clone.to_string_lossy()),
+                    std::time::Duration::from_secs(30),
+                );
+            },
+        )
+        .await;
+        tab_locks.clear_worktree_lease(&collide_reserved_key);
+        assert_eq!(res_collide, (false, "in-use-kept"));
+        let kept_rows = store.list_worktree_quarantines().unwrap();
+        assert_eq!(
+            kept_rows.len(),
+            1,
+            "WAL row must remain when rollback cannot safely rename over recreated original_path"
+        );
+        let _ = store.delete_worktree_quarantine(&kept_rows[0].quarantine_path);
+        if Path::new(&kept_rows[0].quarantine_path).exists() {
+            fs::remove_dir_all(&kept_rows[0].quarantine_path).unwrap();
+        }
+        fs::remove_dir_all(&wt_collide).unwrap();
+        run_g(&main_repo, &["worktree", "prune"]);
+
+        // 2. Startup recovery: "quarantined" restores original; "deleting" finishes deleting & prunes admin only.
+        let q_restore = wt_base.join("repo/.keep-deleting-wt-rec-q-test");
+        let q_delete = wt_base.join("repo/.keep-deleting-wt-rec-d-test");
+        fs::rename(&wt_rec_q, &q_restore).unwrap();
+        fs::rename(&wt_rec_d, &q_delete).unwrap();
+        store
+            .upsert_worktree_quarantine(&WorktreeQuarantineRow {
+                quarantine_path: q_restore.to_string_lossy().into_owned(),
+                original_path: wt_rec_q.to_string_lossy().into_owned(),
+                main_repo: main_repo.to_string_lossy().into_owned(),
+                phase: "quarantined".into(),
+                created_at: now_ms(),
+            })
+            .unwrap();
+        store
+            .upsert_worktree_quarantine(&WorktreeQuarantineRow {
+                quarantine_path: q_delete.to_string_lossy().into_owned(),
+                original_path: wt_rec_d.to_string_lossy().into_owned(),
+                main_repo: main_repo.to_string_lossy().into_owned(),
+                phase: "deleting".into(),
+                created_at: now_ms(),
+            })
+            .unwrap();
+
+        recover_interrupted_worktree_quarantines(&store);
+        assert!(wt_rec_q.exists(), "quarantined crash row must be restored");
+        assert!(
+            !wt_rec_d.exists(),
+            "deleting crash row must never be restored"
+        );
+        assert!(
+            !q_delete.exists(),
+            "deleting crash dir must be removed on startup"
+        );
+        assert!(store.list_worktree_quarantines().unwrap().is_empty());
+        let wt_list = run_g(&main_repo, &["worktree", "list", "--porcelain"]);
+        assert!(wt_list.contains("br-rec-q"));
+        assert!(!wt_list.contains("br-rec-d"));
+
+        // 3. Partial delete failure after entering "deleting" must NOT restore damaged worktree back to original_path.
+        let empty_terms = HashSet::new();
+        let res_partial = remove_worktree_guarded_with_options(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_partial.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-partial",
+            &empty_terms,
+            || async {},
+            true,
+        )
+        .await;
+        assert_eq!(res_partial, (false, "partial-remove-failed"));
+        assert!(
+            !wt_partial.exists(),
+            "partially deleted worktree must NOT be renamed back as intact"
+        );
+        let wal_rows = store.list_worktree_quarantines().unwrap();
+        assert_eq!(wal_rows.len(), 1);
+        assert_eq!(wal_rows[0].phase, "deleting");
+
+        // Startup recovery completes cleanup of the leftover partial quarantine.
+        recover_interrupted_worktree_quarantines(&store);
+        assert!(!wt_partial.exists());
+        assert!(store.list_worktree_quarantines().unwrap().is_empty());
     }
 }

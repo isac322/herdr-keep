@@ -1765,6 +1765,7 @@ export const DEFAULT_SNOOZE_PRESETS = [
 export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
   mode: "off",
   worktreeOnDelete: false,
+  worktreeOnClose: false,
   worktreeOnMerge: false,
   worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
@@ -1775,6 +1776,7 @@ export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
 export const DEFAULT_WORKTREE_CLEANUP = {
   mode: "custom",
   worktreeOnDelete: true,
+  worktreeOnClose: true,
   worktreeOnMerge: false,
   worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
@@ -1878,6 +1880,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "autoResumeOnUnsettle",
   "worktreeCleanup.mode",
   "worktreeCleanup.worktreeOnDelete",
+  "worktreeCleanup.worktreeOnClose",
   "worktreeCleanup.worktreeOnMerge",
   "worktreeCleanup.worktreeSettledAfterDays",
   "worktreeCleanup.worktreeAfterDays",

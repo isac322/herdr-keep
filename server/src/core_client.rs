@@ -888,6 +888,21 @@ impl CoreClient {
     /// subscription events mutated `terminals` while the list read was in flight. Returns
     /// `Ok(true)` when terminals were applied (or not returned), `Ok(false)` when superseded.
     pub async fn refresh_all_checked(&self) -> Result<bool, String> {
+        self.refresh_all_inner().await.map(|(_, terms_ok)| terms_ok)
+    }
+
+    /// Strict refresh for safety-critical paths: fails unless BOTH `doc.get` and `terminal.list`
+    /// succeeded cleanly without stale fallbacks or concurrent mutation races.
+    pub async fn refresh_live_state_strict(&self) -> Result<(), String> {
+        let (doc_ok, terms_ok) = self.refresh_all_inner().await?;
+        if doc_ok && terms_ok {
+            Ok(())
+        } else {
+            Err("incomplete core refresh".into())
+        }
+    }
+
+    async fn refresh_all_inner(&self) -> Result<(bool, bool), String> {
         let span = tracing::info_span!("core_client.refresh_all");
         async move {
             let hello_res = self.call_rpc("hello", json!({})).await?;
@@ -921,6 +936,7 @@ impl CoreClient {
             };
 
             let doc_res = self.doc_get_raw("herdr-app").await;
+            let doc_ok = doc_res.is_ok();
 
             let mut applied_clean = true;
             let mut applied_meta_and_doc = false;
@@ -1012,7 +1028,7 @@ impl CoreClient {
                 self.send_update(CoreUpdate::MachinesChanged(m));
             }
             self.send_update(CoreUpdate::Synced);
-            Ok(applied_clean)
+            Ok((doc_ok, applied_clean))
         }
         .instrument(span)
         .await

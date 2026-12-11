@@ -176,6 +176,7 @@ const AUTOMATION_OVERRIDE_KEYS = [
 const STORAGE_OVERRIDE_KEYS = [
   "worktreeCleanup.mode",
   "worktreeCleanup.worktreeOnDelete",
+  "worktreeCleanup.worktreeOnClose",
   "worktreeCleanup.worktreeOnMerge",
   "worktreeCleanup.worktreeSettledAfterDays",
   "worktreeCleanup.worktreeAfterDays",
@@ -253,6 +254,7 @@ const POLICY_PRESETS = [
       worktreeCleanup: {
         mode: "off",
         worktreeOnDelete: false,
+        worktreeOnClose: false,
         worktreeOnMerge: false,
         worktreeSettledAfterDays: null,
         worktreeAfterDays: null,
@@ -277,6 +279,7 @@ const POLICY_PRESETS = [
       worktreeCleanup: {
         mode: "custom",
         worktreeOnDelete: true,
+        worktreeOnClose: true,
         worktreeOnMerge: false,
         worktreeSettledAfterDays: null,
         worktreeAfterDays: null,
@@ -301,6 +304,7 @@ const POLICY_PRESETS = [
       worktreeCleanup: {
         mode: "custom",
         worktreeOnDelete: true,
+        worktreeOnClose: true,
         worktreeOnMerge: true,
         worktreeSettledAfterDays: 7,
         worktreeAfterDays: 14,
@@ -2913,6 +2917,29 @@ export default class KeepSettings extends View {
         )
       );
     }
+    if (showKey("worktreeCleanup.worktreeOnClose")) {
+      const mod = inMachineScope
+        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeOnClose")
+        : wc.worktreeOnClose !== baseWc.worktreeOnClose;
+      triggerRows.push(
+        this.row(
+          c,
+          "set-wc-close",
+          t("settings.wcCloseTitle"),
+          t("settings.wcCloseDesc"),
+          zedSwitch(c, "set-wc-close", Boolean(wc.worktreeOnClose), () =>
+            updateWc({ worktreeOnClose: !wc.worktreeOnClose })
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeOnClose",
+            modified: mod,
+            dimOff: !wc.worktreeOnClose,
+            highlightNeeds: hl,
+            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeOnClose") : null,
+          }
+        )
+      );
+    }
     if (showKey("worktreeCleanup.worktreeOnMerge")) {
       const mod = inMachineScope
         ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeOnMerge")
@@ -3832,6 +3859,17 @@ export default class KeepSettings extends View {
                                   null,
                                   zedSwitch(c, `pc-del-${idx}`, Boolean(effC.worktreeOnDelete), () =>
                                     patchPc({ worktreeOnDelete: !effC.worktreeOnDelete })
+                                  )
+                                )
+                              )
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-close-${idx}`,
+                                  t("settings.wcCloseTitle"),
+                                  null,
+                                  zedSwitch(c, `pc-close-${idx}`, Boolean(effC.worktreeOnClose), () =>
+                                    patchPc({ worktreeOnClose: !effC.worktreeOnClose })
                                   )
                                 )
                               )
