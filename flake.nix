@@ -33,6 +33,8 @@
             fileset = lib.fileset.unions [
               ./LICENSE
               ./protocol/schema_version.json
+              ./protocol/session_semantics.json
+              ./protocol/session_transitions.golden.json
               ./server/Cargo.toml
               ./server/Cargo.lock
               ./server/build.rs
@@ -54,6 +56,9 @@
 
           nativeCheckInputs = [ pkgs.git ];
 
+          preCheck = ''
+            export HOME="$(mktemp -d)"
+          '';
           doCheck = true;
           doInstallCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
           installCheckPhase = ''

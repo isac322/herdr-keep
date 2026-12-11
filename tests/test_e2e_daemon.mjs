@@ -3684,6 +3684,34 @@ try {
       }
       assert.ok(cancelErr, "E2E-26: cannot cancel completed transfer");
 
+      // Dismiss banner error mapping & positive/idempotent behavior
+      let dismissMissingErr = null;
+      try {
+        await hoClientA.handoffDismissBanner("nonexistent-tab-id");
+      } catch (err) {
+        dismissMissingErr = err;
+      }
+      assert.equal(
+        dismissMissingErr?.code,
+        "not_found",
+        `E2E-26: handoffDismissBanner on nonexistent tab rejects with not_found (got ${dismissMissingErr?.code})`
+      );
+
+      assert.ok(finalTr?.targetTabId, "E2E-26: completed transfer reports targetTabId");
+      const disTarget1 = await hoClientB.handoffDismissBanner(finalTr.targetTabId);
+      assert.equal(disTarget1.changed, true, "E2E-26: dismissing target handoff banner returns changed=true");
+      assert.equal(
+        disTarget1.session?.handoffBanner?.dismissed,
+        true,
+        "E2E-26: target handoffBanner.dismissed becomes true"
+      );
+      const disTarget2 = await hoClientB.handoffDismissBanner(finalTr.targetTabId);
+      assert.equal(disTarget2.changed, false, "E2E-26: repeat dismiss on target banner returns changed=false");
+      assert.equal(disTarget2.session?.handoffBanner?.dismissed, true);
+
+      const disSource = await hoClientA.handoffDismissBanner("tb-ho-a");
+      assert.equal(disSource.changed, false, "E2E-26: dismiss on source tab without banner returns changed=false");
+
       console.log(
         "PASS E2E-26: 2-daemon SSH Session Handoff (preflight, Zero-Mutation git bundle, .env* opt-in, E2E cutover)"
       );

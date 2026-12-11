@@ -3718,7 +3718,7 @@ fn map_delete_err(e: DeleteSessionError) -> RpcErr {
     }
 }
 
-fn map_mutation_err(e: StoreMutationError) -> RpcErr {
+pub(crate) fn map_mutation_err(e: StoreMutationError) -> RpcErr {
     match e {
         StoreMutationError::Store(se) => RpcErr::new("internal_error", se.to_string()),
         StoreMutationError::Domain(de) => match de {

@@ -65,6 +65,46 @@ jobs:
               assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}"' in src
           assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
           print("Version & schema parity OK:", schema)
+          repo_root = pathlib.Path(".").resolve()
+          flake_text = pathlib.Path("flake.nix").read_text()
+          m_block = re.search(r"mkHerdrKeepd\s*=.*?(?=mkClientBundle\s*=|\Z)", flake_text, re.S)
+          assert m_block, "Could not locate mkHerdrKeepd block in flake.nix"
+          m_pkg = re.search(r"fileset\s*=\s*lib\.fileset\.unions\s*\[(.*?)\];", m_block.group(0), re.S)
+          assert m_pkg, "Could not locate mkHerdrKeepd fileset in flake.nix"
+          fileset_entries = []
+          for raw_line in m_pkg.group(1).splitlines():
+              line = raw_line.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              assert line.startswith("./"), f"Unexpected non-relative fileset entry in mkHerdrKeepd: {line!r}"
+              fileset_entries.append(line[2:].rstrip("/"))
+          assert fileset_entries, "mkHerdrKeepd fileset is empty"
+          include_macro_re = re.compile(r'\b(?:include_str|include_bytes|include)!\s*\(([^)]+)\)')
+          single_str_re = re.compile(r'^\s*"([^"]+)"\s*$')
+          build_rel_re = re.compile(r'"(\.\./[^"]+)"')
+          required_paths = set()
+          for rs_path in sorted(pathlib.Path("server").rglob("*.rs")):
+              rs_text = rs_path.read_text()
+              for im in include_macro_re.finditer(rs_text):
+                  arg = im.group(1)
+                  if "OUT_DIR" in arg:
+                      continue
+                  sm = single_str_re.match(arg)
+                  if sm:
+                      resolved = (rs_path.parent / sm.group(1)).resolve()
+                      assert resolved.is_relative_to(repo_root), f"{rs_path}: include escapes repo root: {sm.group(1)}"
+                      assert resolved.exists(), f"{rs_path}: include target missing: {sm.group(1)}"
+                      required_paths.add((rs_path.as_posix(), resolved.relative_to(repo_root).as_posix()))
+              if rs_path.as_posix() == "server/build.rs":
+                  for bm in build_rel_re.finditer(rs_text):
+                      resolved = (rs_path.parent / bm.group(1)).resolve()
+                      assert resolved.is_relative_to(repo_root), f"{rs_path}: path escapes repo root: {bm.group(1)}"
+                      assert resolved.exists(), f"{rs_path}: path target missing: {bm.group(1)}"
+                      required_paths.add((rs_path.as_posix(), resolved.relative_to(repo_root).as_posix()))
+          for src_rs, req_rel in sorted(required_paths):
+              covered = any(req_rel == entry or req_rel.startswith(entry + "/") for entry in fileset_entries)
+              assert covered, f"{src_rs} references {req_rel!r}, which is missing from flake.nix mkHerdrKeepd.src fileset {fileset_entries}"
+          print("Nix mkHerdrKeepd fileset parity OK:", sorted(p for _, p in required_paths))
           PY
           cargo test --manifest-path server/Cargo.toml --locked
           cargo build --manifest-path server/Cargo.toml --locked
@@ -72,6 +112,7 @@ jobs:
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
+          python3 -m unittest tests/test_install_py.py
 
   build-daemon:
     name: Build herdr-keepd (${{ matrix.target }})
