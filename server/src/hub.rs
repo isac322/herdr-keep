@@ -46,6 +46,7 @@ use crate::workers::reconciler::{
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
+    worktree_lock_key_for_folder,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -2298,6 +2299,34 @@ impl Hub {
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let fb_snap = fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
+                let resume_folder = self
+                    .store
+                    .get_session(&tab_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|(s, _)| {
+                        let wf = s.workspace_folder().trim().to_string();
+                        if !wf.is_empty() {
+                            Some(wf)
+                        } else {
+                            s.snapshot()
+                                .map(|snap| snap.cwd.trim().to_string())
+                                .filter(|cwd| !cwd.is_empty())
+                        }
+                    })
+                    .or_else(|| {
+                        fb_snap
+                            .as_ref()
+                            .map(|snap| snap.cwd.trim().to_string())
+                            .filter(|cwd| !cwd.is_empty())
+                    });
+                let _wt_guard = match resume_folder.as_deref() {
+                    Some(folder) => match worktree_lock_key_for_folder(folder).await {
+                        Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
+                        None => None,
+                    },
+                    None => None,
+                };
                 let out = resume_local_session_locked(
                     &_tab_guard,
                     &self.coordinator,
@@ -2957,6 +2986,10 @@ impl Hub {
                 prompt_text,
                 ..
             } => {
+                let _wt_guard = match worktree_lock_key_for_folder(&folder).await {
+                    Some(wt_key) => Some(self.tab_locks.lock(&wt_key).await),
+                    None => None,
+                };
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
                 let res = tokio::task::spawn_blocking(move || {
