@@ -408,6 +408,8 @@ pub struct HandoffTransferView {
     pub commit_locked: bool,
     #[serde(default)]
     pub target_rollback_unconfirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_source_finalize: Option<Value>,
     pub bytes_sent: u64,
     pub bytes_total: u64,
     pub started_at_ms: i64,

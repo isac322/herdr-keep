@@ -430,6 +430,7 @@ export interface HandoffTransferView {
   fallbackReason?: string | null;
   commitLocked: boolean;
   targetRollbackUnconfirmed?: boolean;
+  pendingSourceFinalize?: unknown | null;
   bytesSent: number;
   bytesTotal: number;
   startedAtMs: number;

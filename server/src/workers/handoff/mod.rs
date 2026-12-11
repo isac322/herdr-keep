@@ -228,6 +228,11 @@ impl HandoffManager {
                     let _ = hub.store.upsert_handoff_transfer(&tr);
                     continue;
                 }
+                if tr.pending_source_finalize.is_none() {
+                    if let Ok(val) = serde_json::to_value(&rec) {
+                        tr.pending_source_finalize = Some(val);
+                    }
+                }
                 tr.commit_locked = true;
                 tr.stage_idx = 3;
                 tr.stage_pct = 90;
@@ -248,6 +253,40 @@ impl HandoffManager {
         }
 
         for (_, mut tr) in active_by_id {
+            if let Some(ref embedded_pending) = tr.pending_source_finalize {
+                if let (Some(db_tid), Ok(rec)) = (
+                    tr.target_tab_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    serde_json::from_value::<PendingSourceFinalizeRecord>(embedded_pending.clone()),
+                ) {
+                    let payload_tid = rec
+                        .payload
+                        .get("targetTabId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if payload_tid == Some(db_tid) {
+                        tr.commit_locked = true;
+                        tr.stage_idx = 3;
+                        tr.stage_pct = 90;
+                        tr.status = "failed".into();
+                        tr.updated_at_ms = now_ms();
+                        if tr.fail_reason.is_none() {
+                            let msg = format!(
+                                "Target live ({} on {}), source finalization pending after daemon restart — Retry to finalize source",
+                                db_tid, rec.dst_machine
+                            );
+                            tr.fail_reason = Some(msg.clone());
+                            push_log(&mut tr, "warn", &msg);
+                        }
+                        let _ = hub.store.upsert_handoff_transfer(&tr);
+                        recovery_ids.push(tr.id);
+                        continue;
+                    }
+                }
+            }
             if matches!(
                 tr.status.as_str(),
                 "queued_busy" | "running" | "staged" | "activated"
@@ -699,6 +738,7 @@ impl HandoffManager {
             fallback_reason: None,
             commit_locked: false,
             target_rollback_unconfirmed: false,
+            pending_source_finalize: None,
             bytes_sent: 0,
             bytes_total: 0,
             started_at_ms: now,
@@ -872,7 +912,9 @@ impl HandoffManager {
         }
 
         if prev.target_tab_id.is_some() {
-            if work_dir.join("pending_source_finalize.json").is_file() {
+            if prev.pending_source_finalize.is_some()
+                || work_dir.join("pending_source_finalize.json").is_file()
+            {
                 let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
                 return Ok(json!({ "transfer": updated }));
             }
@@ -999,16 +1041,6 @@ impl HandoffManager {
     ) -> Result<HandoffTransferView, RpcErr> {
         let work_dir = transfer_work_dir(&hub.paths.state_dir, transfer_id);
         let pending_path = work_dir.join("pending_source_finalize.json");
-        let raw = fs::read(&pending_path).map_err(|e| {
-            RpcErr::not_found(format!(
-                "No pending source finalization for {}: {}",
-                transfer_id, e
-            ))
-        })?;
-        let rec: PendingSourceFinalizeRecord = serde_json::from_slice(&raw).map_err(|e| {
-            RpcErr::internal_error(format!("corrupt pending_source_finalize: {}", e))
-        })?;
-
         let mut view = hub
             .store
             .get_handoff_transfer(transfer_id)
@@ -1017,9 +1049,28 @@ impl HandoffManager {
                 RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
             })?;
         if view.status == "completed" {
-            let _ = fs::remove_file(&pending_path);
+            if pending_path.is_file() {
+                let _ = fs::remove_file(&pending_path);
+            }
             return Ok(view);
         }
+        let rec: PendingSourceFinalizeRecord = if let Some(ref embedded) =
+            view.pending_source_finalize
+        {
+            serde_json::from_value(embedded.clone()).map_err(|e| {
+                RpcErr::internal_error(format!("corrupt embedded pending_source_finalize: {}", e))
+            })?
+        } else {
+            let raw = fs::read(&pending_path).map_err(|e| {
+                RpcErr::not_found(format!(
+                    "No pending source finalization for {}: {}",
+                    transfer_id, e
+                ))
+            })?;
+            serde_json::from_slice(&raw).map_err(|e| {
+                RpcErr::internal_error(format!("corrupt pending_source_finalize: {}", e))
+            })?
+        };
         let payload_tid = rec
             .payload
             .get("targetTabId")
@@ -1078,6 +1129,7 @@ impl HandoffManager {
                 view.stage_idx = 4;
                 view.stage_pct = 100;
                 view.fail_reason = None;
+                view.pending_source_finalize = None;
                 view.updated_at_ms = now_ms();
                 push_log(
                     &mut view,
@@ -1090,7 +1142,9 @@ impl HandoffManager {
                 hub.store.upsert_handoff_transfer(&view).map_err(|e| {
                     RpcErr::internal_error(format!("persist completed transfer: {}", e))
                 })?;
-                let _ = fs::remove_file(&pending_path);
+                if pending_path.is_file() {
+                    let _ = fs::remove_file(&pending_path);
+                }
                 emit_transfer_event(hub, &view).await;
                 Ok(view)
             }
@@ -1886,27 +1940,24 @@ impl HandoffManager {
         };
         let hub_work_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
         let pending_path = hub_work_dir.join("pending_source_finalize.json");
-        // F8: Persist committed target_tab_id in DB BEFORE creating pending_source_finalize.json
+        let pending_val = serde_json::to_value(&pending_rec)
+            .map_err(|e| format!("serialize pending_source_finalize value: {}", e))?;
+        // F7/F8: Persist target_tab_id AND pending_source_finalize atomically in one DB transaction BEFORE acking Target B
+        view.pending_source_finalize = Some(pending_val);
         hub.store.upsert_handoff_transfer(view).map_err(|e| {
             view.target_tab_id = None;
             view.target_space_id = None;
-            format!("persist handoff target_tab_id: {}", e)
+            view.pending_source_finalize = None;
+            format!(
+                "persist handoff target_tab_id & pending_source_finalize: {}",
+                e
+            )
         })?;
-        let pending_write_res: Result<(), String> = (|| {
-            fs::create_dir_all(&hub_work_dir)
-                .map_err(|e| format!("mkdir {}: {}", hub_work_dir.display(), e))?;
-            let pending_bytes = serde_json::to_vec_pretty(&pending_rec)
-                .map_err(|e| format!("serialize pending_source_finalize: {}", e))?;
-            write_atomic_private(&pending_path, &pending_bytes)
-                .map_err(|e| format!("persist pending_source_finalize.json: {}", e))?;
-            Ok(())
-        })();
-        if let Err(err) = pending_write_res {
-            view.target_tab_id = None;
-            view.target_space_id = None;
-            let _ = fs::remove_file(&pending_path);
-            let _ = hub.store.upsert_handoff_transfer(view);
-            return Err(err);
+        // Best-effort mirror on disk (DB already holds atomic recovery state)
+        if fs::create_dir_all(&hub_work_dir).is_ok() {
+            if let Ok(pending_bytes) = serde_json::to_vec_pretty(&pending_rec) {
+                let _ = write_atomic_private(&pending_path, &pending_bytes);
+            }
         }
         emit_transfer_event(hub, view).await;
 
@@ -1979,6 +2030,7 @@ impl HandoffManager {
         view.stage_idx = 4;
         view.stage_pct = 100;
         view.fail_reason = None;
+        view.pending_source_finalize = None;
         view.updated_at_ms = now_ms();
         push_log(
             view,
@@ -1988,7 +2040,9 @@ impl HandoffManager {
         hub.store
             .upsert_handoff_transfer(view)
             .map_err(|e| format!("persist completed handoff transfer: {}", e))?;
-        let _ = fs::remove_file(&pending_path);
+        if pending_path.is_file() {
+            let _ = fs::remove_file(&pending_path);
+        }
         emit_transfer_event(hub, view).await;
         Ok(())
     }
@@ -2637,7 +2691,12 @@ impl HandoffManager {
                 })?;
                 if !repo_dir_existed_before {
                     rb.created_repo_dir = Some(target_repo.to_string_lossy().into_owned());
-                    save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+                    if let Err(rb_err) =
+                        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
+                    {
+                        let _ = fs::remove_dir_all(&target_repo);
+                        return Err(RpcErr::internal_error(rb_err));
+                    }
                 }
                 git_bundle::init_empty_repo(&target_repo).map_err(RpcErr::internal_error)?;
             }
@@ -2669,7 +2728,8 @@ impl HandoffManager {
                     .or_else(|| git_stdout(rw, &["rev-parse", "--verify", "HEAD"]));
                 rb.reused_worktree = Some(rw.to_string_lossy().into_owned());
                 rb.reused_prev_ref = prev_ref;
-                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
+                    .map_err(RpcErr::internal_error)?;
             }
             let existed_before = reuse_clean.is_some()
                 || (!target_repo.join(".git").exists() && preferred_wt.exists());
@@ -2687,7 +2747,10 @@ impl HandoffManager {
             if !existed_before && final_wt != target_repo {
                 rb.created_worktree = Some(final_wt.to_string_lossy().into_owned());
                 rb.main_repo = Some(target_repo.to_string_lossy().into_owned());
-                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+                if let Err(rb_err) = save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb) {
+                    let _ = git_bundle::remove_worktree_safe(&target_repo, &final_wt);
+                    return Err(RpcErr::internal_error(rb_err));
+                }
             }
             if final_wt != target_repo {
                 mark_handoff_managed_worktree(&final_wt, &transfer_id, repo_id, lineage_id)
@@ -2702,6 +2765,10 @@ impl HandoffManager {
                 .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", dir.display(), e)))?;
             if !dir_existed {
                 rb.created_repo_dir = Some(dir.to_string_lossy().into_owned());
+                if let Err(rb_err) = save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb) {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(RpcErr::internal_error(rb_err));
+                }
             }
             let ds = dir.to_string_lossy().into_owned();
             (dir, ds, false)
@@ -2709,7 +2776,8 @@ impl HandoffManager {
 
         let handoff_dir = dest_cwd.join(".herdr-handoff").join(&transfer_id);
         rb.handoff_dir = Some(handoff_dir.to_string_lossy().into_owned());
-        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
+            .map_err(RpcErr::internal_error)?;
 
         let mat: AgentMaterializeResult = materialize_agent_on_target(
             &transfer_id,
@@ -2721,7 +2789,8 @@ impl HandoffManager {
         )
         .map_err(RpcErr::internal_error)?;
 
-        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
+            .map_err(RpcErr::internal_error)?;
 
         serde_json::to_value(MaterializePeerResponse {
             dest_cwd: dest_cwd.to_string_lossy().into_owned(),
@@ -2863,7 +2932,11 @@ impl HandoffManager {
         let mut rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
         rb.spawned_terminal = Some(term_addr.clone());
         rb.target_tab_id = Some(target_tab_id.clone());
-        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+        if let Err(rb_err) = save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb) {
+            let _ = hub.core_client.kill_terminal(&term_addr).await;
+            let _ = hub.core_client.rm_terminal(&term_addr).await;
+            return Err(RpcErr::internal_error(rb_err));
+        }
 
         // Verify terminal did not crash immediately with non-zero exit
         for _ in 0..4 {
@@ -2955,7 +3028,8 @@ impl HandoffManager {
         }
         if created_sp {
             rb.recreated_space_id = Some(final_space_id.clone());
-            save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+            save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
+                .map_err(RpcErr::internal_error)?;
         }
 
         let mut final_labels = build_terminal_spawn_labels(&final_space_id, &target_tab_id);
@@ -4425,12 +4499,16 @@ fn load_target_rollback(state_dir: &Path, transfer_id: &str) -> TargetRollbackRe
         })
 }
 
-fn save_target_rollback(state_dir: &Path, transfer_id: &str, rb: &TargetRollbackRecord) {
+fn save_target_rollback(
+    state_dir: &Path,
+    transfer_id: &str,
+    rb: &TargetRollbackRecord,
+) -> Result<(), String> {
     let dir = transfer_work_dir(state_dir, transfer_id);
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(b) = serde_json::to_vec_pretty(rb) {
-        let _ = write_atomic_private(&dir.join("rollback.json"), &b);
-    }
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+    let b = serde_json::to_vec_pretty(rb).map_err(|e| format!("serialize rollback.json: {}", e))?;
+    write_atomic_private(&dir.join("rollback.json"), &b)
+        .map_err(|e| format!("write rollback.json: {}", e))
 }
 
 fn cleanup_relay_artifacts(state_dir: &Path, transfer_id: &str) {
@@ -4455,7 +4533,17 @@ fn spawn_source_finalize_recovery(hub: Arc<Hub>, transfer_id: String) {
             .join("pending_source_finalize.json");
         for delay_secs in [1u64, 5, 15, 30] {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            if !pending_path.is_file() {
+            let has_db_pending = hub
+                .store
+                .get_handoff_transfer(&transfer_id)
+                .ok()
+                .flatten()
+                .is_some_and(|tr| {
+                    tr.status != "completed"
+                        && tr.status != "cancelled"
+                        && tr.pending_source_finalize.is_some()
+                });
+            if !has_db_pending && !pending_path.is_file() {
                 break;
             }
             if hub
@@ -5824,7 +5912,7 @@ mod tests {
             spawned_terminal: Some("term-rb-err".into()),
             ..Default::default()
         };
-        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail);
+        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail).unwrap();
         mock_state
             .lock()
             .unwrap()
@@ -5841,7 +5929,7 @@ mod tests {
             .is_file());
         mock_state.lock().unwrap().fail_methods.clear();
         rb_fail.spawned_terminal = Some("term-rb-err".into());
-        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail);
+        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail).unwrap();
         hub.handoff
             .handle_peer_rollback(&hub, "hoff_f6_rberr".into())
             .await
@@ -6234,6 +6322,56 @@ mod tests {
         assert_eq!(aborted_retry_err.code, "target_rollback_unconfirmed");
         let (src_after, _) = hub.store.get_session("tb_f8_aborted").unwrap().unwrap();
         assert!(src_after.handoff_lineage().is_none());
+
+        // F7 atomic DB recovery: crash right after single SQLite upsert BEFORE pending_source_finalize.json exists on disk
+        let agg_atomic = SessionAggregate::new_default("tb_f7_atomic", 1000);
+        hub.store.upsert_session(&agg_atomic).unwrap();
+        let atomic_rec = PendingSourceFinalizeRecord {
+            transfer_id: "hoff_f7_atomic".into(),
+            src_machine: "local".into(),
+            dst_machine: "remote-b".into(),
+            payload: json!({
+                "tabId": "tb_f7_atomic",
+                "targetMachine": "remote-b",
+                "targetTabId": "tb_remote_atomic",
+                "sourceDisposition": "keep_live",
+                "method": "native",
+                "agent": "shell",
+                "transcriptFile": "",
+                "transcriptId": "",
+            }),
+        };
+        let atomic_tr = HandoffTransferView {
+            id: "hoff_f7_atomic".into(),
+            src_tab_id: "tb_f7_atomic".into(),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+            target_tab_id: Some("tb_remote_atomic".into()),
+            pending_source_finalize: Some(serde_json::to_value(&atomic_rec).unwrap()),
+            status: "running".into(),
+            stage_idx: 3,
+            stage_pct: 80,
+            commit_locked: true,
+            ..Default::default()
+        };
+        hub.store.upsert_handoff_transfer(&atomic_tr).unwrap();
+        assert!(!transfer_work_dir(&hub.paths.state_dir, "hoff_f7_atomic")
+            .join("pending_source_finalize.json")
+            .is_file());
+        let rec_atomic = hub.handoff.reconcile_interrupted_transfers(&hub);
+        assert!(
+            rec_atomic.contains(&"hoff_f7_atomic".to_string()),
+            "F7: restart reconciliation must recover atomic DB pending_source_finalize even when pending file is absent"
+        );
+        let after_atomic_rec = hub
+            .store
+            .get_handoff_transfer("hoff_f7_atomic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_atomic_rec.status, "failed");
+        let recovered_atomic = hub.handoff.retry(&hub, "hoff_f7_atomic").await.unwrap();
+        assert_eq!(recovered_atomic["transfer"]["status"], "completed");
+        assert!(recovered_atomic["transfer"]["pendingSourceFinalize"].is_null());
     }
 
     #[cfg(unix)]
