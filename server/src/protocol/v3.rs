@@ -176,6 +176,11 @@ impl WireCodec for V3Codec {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
             }),
+            "session.await_children" => Ok(DomainRequest::SessionAwaitChildren {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                awaiting: opt_bool(&params, &["awaiting"]).unwrap_or(true),
+            }),
             "session.mark_unread" => Ok(DomainRequest::SessionMarkUnread {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
@@ -470,6 +475,7 @@ impl WireCodec for V3Codec {
                 "session.snooze",
                 "session.wake",
                 "session.dismiss_woke",
+                "session.await_children",
                 "session.mark_unread",
                 "session.mark_seen",
                 "session.rename",
@@ -611,6 +617,12 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
         DomainRequest::SessionDismissWoke { tab_id, .. } => {
             ("session.dismiss_woke".into(), json!({ "tab_id": tab_id }))
         }
+        DomainRequest::SessionAwaitChildren {
+            tab_id, awaiting, ..
+        } => (
+            "session.await_children".into(),
+            json!({ "tab_id": tab_id, "awaiting": awaiting }),
+        ),
         DomainRequest::SessionMarkUnread { tab_id, unread, .. } => (
             "session.mark_unread".into(),
             json!({ "tab_id": tab_id, "unread": unread }),

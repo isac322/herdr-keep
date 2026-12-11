@@ -972,6 +972,7 @@ impl Store {
                 last_status: r.get(11)?,
                 working_since: r.get(12)?,
                 working_left_at: r.get(13)?,
+                awaiting_children_since: None,
                 status_kind: r.get(28)?,
                 status_msg: r.get(29)?,
                 status_progress: progress_raw.and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
@@ -1035,6 +1036,7 @@ impl Store {
                 last_status                   TEXT NOT NULL DEFAULT 'idle',
                 working_since                 INTEGER,
                 working_left_at               INTEGER,
+                awaiting_children_since       INTEGER,
                 status_kind                   TEXT,
                 status_msg                    TEXT,
                 status_progress               INTEGER,
@@ -1386,6 +1388,11 @@ impl Store {
             if !Self::table_has_column(&conn, "sessions", "workspace_folder")? {
                 conn.execute_batch(
                     "ALTER TABLE sessions ADD COLUMN workspace_folder TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            if !Self::table_has_column(&conn, "sessions", "awaiting_children_since")? {
+                conn.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN awaiting_children_since INTEGER;",
                 )?;
             }
             conn.execute(
@@ -1787,7 +1794,7 @@ impl Store {
                     last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                     unread, seen_turn, last_turn, turn_starts,
-                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder
+                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
              FROM sessions";
 
     const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
@@ -1899,6 +1906,7 @@ impl Store {
             last_status: r.get(22)?,
             working_since: r.get(23)?,
             working_left_at: r.get(24)?,
+            awaiting_children_since: r.get(45)?,
             status_kind: r.get(25)?,
             status_msg: r.get(26)?,
             status_progress,
@@ -3510,7 +3518,7 @@ impl Store {
                 last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
-                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder
+                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3520,7 +3528,7 @@ impl Store {
                 ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
-                ?39, ?40, ?41, ?42, ?43, ?44, ?45
+                ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -3565,7 +3573,8 @@ impl Store {
                 transcript_id = excluded.transcript_id,
                 transcript_file = excluded.transcript_file,
                 agent_started_at_ms = excluded.agent_started_at_ms,
-                revision = excluded.revision",
+                revision = excluded.revision,
+                awaiting_children_since = excluded.awaiting_children_since",
         )?;
         stmt.execute(params![
             row.id,
@@ -3613,6 +3622,7 @@ impl Store {
             row.agent_started_at_ms,
             row.revision,
             row.workspace_folder,
+            row.awaiting_children_since,
         ])?;
         Ok(())
     }
@@ -4881,6 +4891,7 @@ impl Store {
                                     last_status: "idle".into(),
                                     working_since: None,
                                     working_left_at: None,
+                                    awaiting_children_since: None,
                                     status_kind: None,
                                     status_msg: None,
                                     status_progress: None,
@@ -5147,6 +5158,7 @@ mod tests {
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,
+            awaiting_children_since: None,
             status_kind: None,
             status_msg: None,
             status_progress: None,
@@ -5219,6 +5231,7 @@ mod tests {
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,
+            awaiting_children_since: None,
             status_kind: None,
             status_msg: None,
             status_progress: None,
@@ -6601,5 +6614,45 @@ mod tests {
         store.upsert_session(&agg).unwrap();
         let (loaded, _) = store.get_session("tb-wf").unwrap().unwrap();
         assert_eq!(loaded.workspace_folder(), "/tmp/wt-path");
+    }
+
+    #[test]
+    fn awaiting_children_since_persists_and_migrates_existing_v3_tables() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("existing_v3_no_await_col.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '3');
+                 CREATE TABLE projects (key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, custom_name INTEGER NOT NULL DEFAULT 0, color TEXT, custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '', favicon_checked_at INTEGER NOT NULL DEFAULT 0, icon TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+                 CREATE TABLE sessions (tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', title_source TEXT NOT NULL DEFAULT 'auto', last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '', jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0, session_discovery_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, shelf_state TEXT NOT NULL DEFAULT 'active', pinned_at INTEGER, settled_at INTEGER, settled_reason TEXT, settled_active_anchor TEXT, snoozed_at INTEGER, snoozed_until INTEGER, archived_at INTEGER, child_baseline_json TEXT, dormant INTEGER NOT NULL DEFAULT 0, unloaded_at INTEGER, last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER, status_kind TEXT, status_msg TEXT, status_progress INTEGER, wake_seq INTEGER, wake_origin_json TEXT, wake_at_ms INTEGER, wake_awaiting_restore_settle INTEGER NOT NULL DEFAULT 0, wake_restore_grace_until_ms INTEGER, next_wake_seq INTEGER NOT NULL DEFAULT 1, unread INTEGER NOT NULL DEFAULT 0, seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, turn_starts INTEGER NOT NULL DEFAULT 0, last_known_agent TEXT, live_agent TEXT, transcript_id TEXT, transcript_file TEXT, agent_started_at_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE session_snapshots (tab_id TEXT PRIMARY KEY REFERENCES sessions(tab_id) ON DELETE CASCADE, agent TEXT NOT NULL, transcript_id TEXT NOT NULL DEFAULT '', transcript_file TEXT NOT NULL DEFAULT '', transcript_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT, pending_transcript_id TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 INSERT INTO sessions(tab_id, space_id, title, created_at, updated_at, last_activity_at, shelf_state)
+                 VALUES ('tb-old-v3', 'sp1', 'Old v3', 100, 1000, 1000, 'active');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let (old, _) = store.get_session("tb-old-v3").unwrap().unwrap();
+        assert!(old.awaiting_children_since().is_none());
+
+        let mut row = SessionAggregate::new_default("tb-await", 2000).to_persisted_row();
+        row.awaiting_children_since = Some(2500);
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+        drop(store);
+
+        let store2 = Store::open(&db_path).unwrap();
+        let (reloaded, _) = store2.get_session("tb-await").unwrap().unwrap();
+        assert_eq!(reloaded.awaiting_children_since(), Some(2500));
     }
 }

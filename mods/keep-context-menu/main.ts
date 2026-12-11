@@ -11,6 +11,8 @@ import {
   getSettings,
   getMachineSettings,
   lookupSessionView,
+  canSessionAwaitChildren,
+  isSessionAwaitingChildren,
   updateMachineSettings,
   projectOverrideKeyForProject,
   spaceMachine,
@@ -19,6 +21,7 @@ import {
   requestSettleThread,
   wakeThread,
   dismissWoke,
+  awaitChildrenThread,
   markUnread,
   archiveThread,
   unarchiveThread,
@@ -259,6 +262,8 @@ export default class KeepContextMenu extends View {
     const isSettled = sess?.shelf === "settled";
     const isArchived = sess?.shelf === "archived" || sess?.archivedAt != null;
     const isWoke = sess?.wake?.origin?.kind === "timer_expired";
+    const isAwaitingChildren = isSessionAwaitingChildren(sess);
+    const canAwaitChildren = canSessionAwaitChildren(sess);
     const tabPanes = panes().filter((x) => x.tab === tabId);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");
@@ -332,6 +337,16 @@ export default class KeepContextMenu extends View {
                 label: t("ctx.dismissWoke"),
                 icon: "bell",
                 run: () => dismissWoke(tabId),
+              },
+            ]
+          : []),
+        ...(canAwaitChildren || isAwaitingChildren
+          ? [
+              {
+                id: "await-children",
+                label: isAwaitingChildren ? t("ctx.stopAwaitChildren") : t("ctx.awaitChildren"),
+                icon: isAwaitingChildren ? "rotate-ccw" : "hourglass",
+                run: () => awaitChildrenThread(tabId, !isAwaitingChildren),
               },
             ]
           : []),

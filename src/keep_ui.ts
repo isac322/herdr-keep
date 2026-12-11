@@ -806,7 +806,7 @@ function toHex6(r: number, g: number, b: number): Color {
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
-function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
+export function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
   const p = parseHexRgba(hex) || parseHexRgba(fallback) || { r: 255, g: 255, b: 255, a: 1 };
   const a = Math.max(0, Math.min(1, alpha));
   return `${toHex6(p.r, p.g, p.b)}${toHexByte(a * 255)}`;
@@ -959,6 +959,7 @@ export function C(): ThemePalette {
     popover,
     raised,
     hover,
+    hdrHover: mixHex(chrome, hover, isDark ? 0.5 : 0.45),
     selected,
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -1108,6 +1109,10 @@ export function zedIconBtn(
     bordered = false,
     flush = false,
     bg = null,
+    hoverBg = null,
+    color = null,
+    activeBg = null,
+    activeUnderline = null,
     onClick,
     onMouseDown = null,
     activeColor = null,
@@ -1123,6 +1128,10 @@ export function zedIconBtn(
     bordered?: boolean;
     flush?: boolean;
     bg?: Color | null;
+    hoverBg?: Color | null;
+    color?: Color | null;
+    activeBg?: Color | null;
+    activeUnderline?: Color | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
@@ -1132,18 +1141,20 @@ export function zedIconBtn(
     disabled?: boolean;
   }
 ): Element {
-  const fg = active ? activeColor || c.fg : c.muted;
-  const idleBg: Color = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
+  const fg = active ? activeColor || c.fg : color || c.muted;
+  const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
+  const hovBg: Color = active ? activeBg || c.selected : hoverBg || c.hover;
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
+    .when(active && Boolean(activeUnderline), (x) => x.border_b(2).border_color(activeUnderline!))
     .opacity(quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
     .cursor_pointer()
-    .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
+    .hover((sh) => sh.bg(hovBg).opacity(1))
     .on_mouse_down("left", (ev, cx) => {
       cx.stop_propagation();
       onMouseDown?.(ev, cx);
@@ -2066,6 +2077,12 @@ export const SIDEBAR_MOTION = {
   tintDelayMs: 150,
   landTintDelayMs: 240,
   shelfResizeMs: 200,
+  shelfOpenMs: 260,
+  shelfCloseMs: 200,
+  shelfContentFadeInMs: 220,
+  shelfContentFadeOutMs: 130,
+  shelfChevMs: 150,
+  shelfShadowMs: 160,
   userMoveWindowMs: 4000,
   maxMovesPerFrame: 8,
 } as const;

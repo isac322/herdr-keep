@@ -39,6 +39,7 @@ import {
   requestSettleThread,
   reattachThread,
   wakeThread,
+  awaitChildrenThread,
   renameThread,
   titlebarLeftPadding,
   buildShortcutMap,
@@ -408,7 +409,7 @@ export default class KeepHeader extends View {
             ? Object.entries(st.sessions || {})
                 .map(
                   ([id, sObj]) =>
-                    `${id}:${sObj.revision || 0}:${sObj.shelf || ""}:${sObj.residency || ""}:${sObj.effectiveActivity || ""}:${sObj.isWorkingEffective ? 1 : 0}:${sObj.primaryAttention?.kind || ""}:${sObj.primaryAttention?.source || ""}:${sObj.wake?.seq || 0}:${sObj.turnStarts || 0}:${sObj.unread ? 1 : 0}:${sObj.children?.total || 0}:${sObj.children?.working || 0}:${sObj.children?.attention || 0}:${sObj.children?.failed || 0}:${(sObj.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(sObj.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${sObj.detachedFromTab || ""}`
+                    `${id}:${sObj.revision || 0}:${sObj.shelf || ""}:${sObj.residency || ""}:${sObj.effectiveActivity || ""}:${sObj.isWorkingEffective ? 1 : 0}:${sObj.awaitingChildrenSince ? 1 : 0}:${sObj.primaryAttention?.kind || ""}:${sObj.primaryAttention?.source || ""}:${sObj.wake?.seq || 0}:${sObj.turnStarts || 0}:${sObj.unread ? 1 : 0}:${sObj.children?.total || 0}:${sObj.children?.working || 0}:${sObj.children?.attention || 0}:${sObj.children?.failed || 0}:${(sObj.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(sObj.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${sObj.detachedFromTab || ""}`
                 )
                 .join(";")
             : `rev:${stateRev}`,
@@ -678,7 +679,7 @@ export default class KeepHeader extends View {
       let badgeTone = "neutral";
       if (info.badge?.id === "pending_approval") badgeTone = "blocked";
       else if (info.badge?.id === "awaiting_input") badgeTone = "indigo";
-      else if (info.badge?.id === "working") badgeTone = "working";
+      else if (info.badge?.id === "working" || info.badge?.id === "awaiting_children") badgeTone = "working";
       else if (info.badge?.id === "failed") badgeTone = "error";
       else if (info.badge?.id === "plan_ready") badgeTone = "violet";
       else if (info.badge?.id === "completed") badgeTone = "done";
@@ -951,7 +952,7 @@ export default class KeepHeader extends View {
                     : null,
                 };
                 return el.child(
-                  info.badge.id === "working"
+                  info.badge.id === "working" || info.badge.id === "awaiting_children"
                     ? zedPill(c, { ...pill, icon: "spinner", spin: true })
                     : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
                       ? zedPill(c, { ...pill, dot: true, pulseDot: true })
@@ -965,6 +966,28 @@ export default class KeepHeader extends View {
               .flex_none()
               .gap(3)
               .items_center()
+              .when(Boolean(info.canAwaitChildren || info.isAwaitingChildren), (el) =>
+                el.child(
+                  div()
+                    .id("hdr-await-wrap")
+                    .mr(4)
+                    .child(
+                      zedIconBtn(c, {
+                        id: "hdr-await-children",
+                        icon: "hourglass",
+                        tip: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+                        bg: c.raised,
+                        color: c.working,
+                        hoverBg: c.workingSurface,
+                        active: Boolean(info.isAwaitingChildren),
+                        activeBg: c.workingSurface,
+                        activeColor: c.working,
+                        activeUnderline: c.working,
+                        onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
+                      })
+                    )
+                )
+              )
               .child(
                 h_flex()
                   .id("hdr-state-track")

@@ -1737,6 +1737,14 @@ export class KeepClient {
     );
   }
 
+  awaitChildren(tabId: string, awaiting = true, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.await_children",
+      { ...toTargetParams(target), tab_id: tabId, awaiting },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
   markUnread(tabId: string, unread = true, target: KeepTarget = null): Promise<any> {
     return this.request(
       "session.mark_unread",

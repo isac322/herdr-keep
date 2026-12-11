@@ -1848,6 +1848,72 @@ impl Hub {
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 Ok(json!({ "seq": seq, "session": applied.view }))
             }
+            DomainRequest::SessionAwaitChildren {
+                tab_id, awaiting, ..
+            } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (live_activity, has_working_children, has_attention_or_failed_children) =
+                    if awaiting {
+                        let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
+                        let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                        let tables = self.store.cached_tables_for_snapshot().ok();
+                        let rt = {
+                            let mut f = self.live_forest.write().await;
+                            if let Some(ref tbl) = tables {
+                                f.rebuild(
+                                    &cs,
+                                    &tbl.sessions,
+                                    &tbl.projects,
+                                    &tbl.git_cache,
+                                    tctx.now_ms,
+                                );
+                            }
+                            f.live_runtime_for_tab(&tab_id)
+                        };
+                        (
+                            Some(sum.activity),
+                            rt.children.working > 0,
+                            rt.children.attention > 0
+                                || rt.children.failed > 0
+                                || rt.has_pending_child_failure,
+                        )
+                    } else {
+                        (None, false, false)
+                    };
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        &tctx,
+                        |opt| {
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
+                            });
+                            Ok((
+                                init,
+                                SessionEvent::AwaitChildren {
+                                    awaiting,
+                                    live_activity: live_activity.clone(),
+                                    has_working_children,
+                                    has_attention_or_failed_children,
+                                },
+                            ))
+                        },
+                    )
+                    .await
+                    .map_err(map_mutation_err)?;
+                let seq = applied
+                    .seq
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "seq": seq, "session": applied.view }))
+            }
             DomainRequest::SessionMarkUnread { tab_id, unread, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
@@ -7971,6 +8037,77 @@ mod tests {
         assert_eq!(dis_ev.len(), 1);
         assert!(dis_ev[0].wake.is_none());
         assert!(dis_ev[0].primary_attention.is_none());
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn session_await_children_promotes_done_parent_with_working_child_and_clears_manually() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Tab 1",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t1", "status": "done", "state": "live", "app": "claude" }),
+                json!({
+                    "address": "t2",
+                    "parent": "t1",
+                    "status": "working",
+                    "state": "live",
+                    "app": "codex"
+                }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events.clone(), tmp.path());
+        let codec3 = codec_for(3).expect("v3");
+
+        let res_on = hub
+            .execute_local_json(
+                codec3.as_ref(),
+                "core-local".into(),
+                DomainRequest::SessionAwaitChildren {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    awaiting: true,
+                },
+            )
+            .await
+            .expect("await_children on ok");
+        assert!(res_on["session"]["awaitingChildrenSince"]
+            .as_i64()
+            .is_some());
+        assert_eq!(res_on["session"]["isWorkingEffective"], json!(true));
+        assert_eq!(res_on["session"]["ownActivity"], json!("completed"));
+        assert_eq!(res_on["session"]["effectiveActivity"], json!("working"));
+
+        let res_off = hub
+            .execute_local_json(
+                codec3.as_ref(),
+                "core-local".into(),
+                DomainRequest::SessionAwaitChildren {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    awaiting: false,
+                },
+            )
+            .await
+            .expect("await_children off ok");
+        assert!(res_off["session"]["awaitingChildrenSince"].is_null());
+        assert_eq!(res_off["session"]["isWorkingEffective"], json!(false));
+        assert_eq!(res_off["session"]["ownActivity"], json!("completed"));
+        assert_eq!(res_off["session"]["effectiveActivity"], json!("working"));
         drop(mock);
     }
 
