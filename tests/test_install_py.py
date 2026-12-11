@@ -22,6 +22,7 @@ def run_script(script: Path, args: list[str], *, home_dir: Path | None = None, e
     env = dict(os.environ)
     if home_dir is not None:
         env["HOME"] = str(home_dir)
+        env["USERPROFILE"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
         env.pop("GIT_CONFIG_GLOBAL", None)
     if extra_env:
@@ -160,7 +161,9 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         probe_mod.write_json_tracked = rec_json
         saved_argv = sys.argv
         saved_home = os.environ.get("HOME")
+        saved_userprofile = os.environ.get("USERPROFILE")
         os.environ["HOME"] = str(self.fake_home)
+        os.environ["USERPROFILE"] = str(self.fake_home)
         try:
             sys.argv = [
                 "install.py",
@@ -178,6 +181,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
                 os.environ.pop("HOME", None)
             else:
                 os.environ["HOME"] = saved_home
+            if saved_userprofile is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = saved_userprofile
         self.assertIn("mod.json", inst_order)
         mod_json_idx = inst_order.index("mod.json")
         for before_name in ("keep_links.js", "link.js", "main.js"):
@@ -1266,6 +1273,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         env = dict(os.environ)
         env["HOME"] = str(self.fake_home)
+        env["USERPROFILE"] = str(self.fake_home)
         env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
         env.pop("GIT_CONFIG_GLOBAL", None)
         old_umask = os.umask(0o022)
@@ -1494,6 +1502,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         probe_env = dict(os.environ)
         probe_env["HOME"] = str(self.fake_home)
+        probe_env["USERPROFILE"] = str(self.fake_home)
         probe_env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
         probe_env.pop("GIT_CONFIG_GLOBAL", None)
         probe = subprocess.run([sys.executable, "-c", probe_code], env=probe_env, capture_output=True, text=True)
@@ -1881,6 +1890,7 @@ class TestGitPushHook(unittest.TestCase):
         self.app_home = self.root / "app home"
         self.env = {
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
