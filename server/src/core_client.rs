@@ -3281,10 +3281,11 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let active = tb
-                    .get("active")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| focused_tab.as_deref() == Some(tid.as_str()));
+                let active = if let Some(ft) = focused_tab.as_deref() {
+                    ft == tid.as_str()
+                } else {
+                    sp_active && tb.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
+                };
                 let changed_at = tb.get("changed_at").and_then(|v| v.as_i64());
                 let working_since = tb.get("working_since").and_then(|v| v.as_i64());
 
@@ -5225,10 +5226,7 @@ mod tests {
         };
 
         let mut forest = crate::domain::terminal_tree::LiveTerminalForest::default();
-        forest.import_settled_children(HashMap::from([(
-            "tb1".to_string(),
-            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
-        )]));
+        let mut baseline = BTreeMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]);
         assert!(snap_before.connected);
         assert!(snap_before.doc_loaded);
         assert!(!snap_before.terminals_loaded);
@@ -5239,10 +5237,16 @@ mod tests {
             &BTreeMap::new(),
             1_000,
         );
+        let sig_before = forest.child_signals_for_tab(
+            "tb1",
+            Some(&baseline),
+            snap_before.doc_loaded && snap_before.terminals_loaded,
+        );
+        if let Some(next) = sig_before.ratcheted_baseline {
+            baseline = next;
+        }
         assert_eq!(
-            forest
-                .settled_children_for_tab("tb1")
-                .and_then(|m| m.get("t-sub-1")),
+            baseline.get("t-sub-1"),
             Some(&"awaiting_input".to_string()),
             "imported baseline must be preserved while terminal subscription retries"
         );
@@ -5261,10 +5265,18 @@ mod tests {
                     &BTreeMap::new(),
                     2_000,
                 );
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    snap.doc_loaded && snap.terminals_loaded,
+                );
                 assert!(
-                    !forest.child_signals_for_tab("tb1").has_attention_children,
+                    !sig.has_attention_children,
                     "pre-existing blocked child stays suppressed after snapshot recovery"
                 );
+                if let Some(next) = sig.ratcheted_baseline {
+                    baseline = next;
+                }
                 break;
             }
             assert!(
@@ -5308,8 +5320,16 @@ mod tests {
                     &BTreeMap::new(),
                     3_000,
                 );
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    snap.doc_loaded && snap.terminals_loaded,
+                );
+                if let Some(next) = sig.ratcheted_baseline {
+                    baseline = next;
+                }
                 assert!(
-                    forest.settled_children_for_tab("tb1").is_none(),
+                    baseline.is_empty(),
                     "baseline must ratchet/clear once resolved child becomes idle"
                 );
                 break;
@@ -5352,8 +5372,13 @@ mod tests {
                     &BTreeMap::new(),
                     4_000,
                 );
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    snap.doc_loaded && snap.terminals_loaded,
+                );
                 assert!(
-                    forest.child_signals_for_tab("tb1").has_attention_children,
+                    sig.has_attention_children,
                     "re-escalation after recovery and idle ratchet must trigger new attention"
                 );
                 break;
@@ -5487,10 +5512,7 @@ mod tests {
         }
 
         let mut forest = crate::domain::terminal_tree::LiveTerminalForest::default();
-        forest.import_settled_children(HashMap::from([(
-            "tb1".to_string(),
-            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
-        )]));
+        let mut baseline = BTreeMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]);
 
         // Now terminal recovery succeeds while doc.get fails in that background refresh_all_checked.
         fail_doc_get.store(true, std::sync::atomic::Ordering::Release);
@@ -5510,7 +5532,15 @@ mod tests {
                     &BTreeMap::new(),
                     1_000,
                 );
-                assert!(!forest.child_signals_for_tab("tb1").has_attention_children);
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    s.doc_loaded && s.terminals_loaded,
+                );
+                assert!(!sig.has_attention_children);
+                if let Some(next) = sig.ratcheted_baseline {
+                    baseline = next;
+                }
                 break;
             }
             assert!(tokio::time::Instant::now() < recover_deadline);
@@ -5550,7 +5580,15 @@ mod tests {
                     &BTreeMap::new(),
                     2_000,
                 );
-                assert!(forest.settled_children_for_tab("tb1").is_none());
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    s.doc_loaded && s.terminals_loaded,
+                );
+                if let Some(next) = sig.ratcheted_baseline {
+                    baseline = next;
+                }
+                assert!(baseline.is_empty());
                 break;
             }
             assert!(tokio::time::Instant::now() < idle_deadline);
@@ -5590,7 +5628,12 @@ mod tests {
                     &BTreeMap::new(),
                     3_000,
                 );
-                assert!(forest.child_signals_for_tab("tb1").has_attention_children);
+                let sig = forest.child_signals_for_tab(
+                    "tb1",
+                    Some(&baseline),
+                    s.doc_loaded && s.terminals_loaded,
+                );
+                assert!(sig.has_attention_children);
                 break;
             }
             assert!(tokio::time::Instant::now() < wake_deadline);

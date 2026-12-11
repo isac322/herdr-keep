@@ -1,5 +1,4 @@
 use crate::domain::settings::{FleetSettingEntry, PROJECT_OVERRIDE_MAP_KEYS};
-use crate::domain::terminal_tree::EffectiveThreadView;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -98,26 +97,18 @@ pub struct ProjectRecord {
     pub archived_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingClosePane {
-    pub pane: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SecondaryPaneSnapshot {
     pub agent: String,
     #[serde(default)]
-    pub session_id: String,
+    pub transcript_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_session_id: Option<String>,
+    pub pending_transcript_id: Option<String>,
     #[serde(default)]
-    pub session_file: String,
+    pub transcript_file: String,
     #[serde(default)]
-    pub session_file_exists: bool,
+    pub transcript_file_exists: bool,
     #[serde(default)]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,19 +136,19 @@ pub enum PaneLayoutNode {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ThreadSnapshot {
+pub struct SessionSnapshot {
     pub tab_id: String,
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     #[serde(default)]
-    pub session_id: String,
+    pub transcript_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_session_id: Option<String>,
+    pub pending_transcript_id: Option<String>,
     #[serde(default)]
-    pub session_file: String,
+    pub transcript_file: String,
     #[serde(default)]
-    pub session_file_exists: bool,
+    pub transcript_file_exists: bool,
     #[serde(default)]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,41 +167,137 @@ pub struct ThreadSnapshot {
     pub pane_layout: Option<PaneLayoutNode>,
 }
 
-fn is_zero_i64(n: &i64) -> bool {
-    *n == 0
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ThreadRecord {
-    pub id: String,
-    #[serde(default)]
-    pub space_id: String,
-    pub title: String,
-    #[serde(default = "default_auto")]
-    pub title_source: String,
-    #[serde(default)]
-    pub _last_seen_tab_name: String,
-    #[serde(default)]
-    pub jsonl_title: String,
-    #[serde(default)]
-    pub jsonl_title_checked_at: i64,
-    #[serde(default)]
-    pub session_discovery_checked_at: i64,
-    #[serde(default)]
-    pub created_at: i64,
-    #[serde(default)]
-    pub updated_at: i64,
-    #[serde(default)]
-    pub last_activity_at: i64,
-    #[serde(default = "default_idle")]
-    pub last_status: String,
+pub struct ChildAgentView {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub root_tab_id: String,
+    pub name: String,
+    pub agent: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_msg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_progress: Option<u8>,
+    pub term_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_since: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_left_at: Option<i64>,
+    pub changed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<i64>,
+    pub is_cross_project: bool,
+    pub is_cross_worktree: bool,
+    pub is_detached: bool,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildrenRollup {
+    pub total: usize,
+    pub working: usize,
+    pub attention: usize,
+    pub failed: usize,
+    pub done: usize,
+    pub idle: usize,
+    pub highest_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_status_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_status_msg: Option<String>,
+    pub has_active: bool,
+    pub has_cross_project: bool,
+    pub items: Vec<ChildAgentView>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGuards {
+    pub can_archive: bool,
+    pub can_auto_unload: bool,
+    pub can_auto_settle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_blocked_reason: Option<String>,
+    pub settle_needs_cascade_confirm: bool,
+    pub active_child_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeOrigin {
+    TimerExpired {
+        #[serde(rename = "snoozedAt")]
+        snoozed_at: i64,
+        #[serde(rename = "untilMs")]
+        until_ms: i64,
+    },
+    Escalated {
+        trigger: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeSignalView {
+    pub seq: u64,
+    pub origin: WakeOrigin,
+    pub woke_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAttention {
+    pub kind: String,
+    pub source: String,
+    pub urgency_rank: u8,
+    pub elevates_in_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
     #[serde(default)]
-    pub settled: bool,
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub live_epoch: u64,
+
+    pub title: String,
+    pub title_source: String,
+    #[serde(default)]
+    pub jsonl_title: String,
+
+    // Axis 1: DurableIntent (Shelf & Residency)
+    pub shelf: String,
+    pub residency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,37 +305,23 @@ pub struct ThreadRecord {
     #[serde(default)]
     pub settled_while_working: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snoozed_at: Option<i64>,
-    #[serde(default)]
-    pub woke_from_snooze: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,
-    #[serde(default)]
-    pub seen_turn: i64,
-    #[serde(default)]
-    pub last_turn: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub turn_starts: i64,
-    #[serde(default)]
-    pub unread: bool,
-    #[serde(default)]
-    pub unloaded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unloaded_at: Option<i64>,
-    #[serde(default = "default_true")]
-    pub dormant_pane_synced: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_close_panes: Vec<PendingClosePane>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<ThreadSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shelf: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_active_anchor: Option<String>,
+    pub snapshot: Option<SessionSnapshot>,
+
+    // Axis 2: Multi-pane LiveRuntime synthesis
+    pub own_activity: String,
+    pub effective_activity: String,
+    #[serde(default)]
+    pub is_working_effective: bool,
+    #[serde(default)]
+    pub has_busy_pane: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,26 +329,58 @@ pub struct ThreadRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_progress: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_left_at: Option<i64>,
+
+    // Axis 3: AttentionLedger
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakeSignalView>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub seen_turn: i64,
+    #[serde(default)]
+    pub last_turn: i64,
+    #[serde(default)]
+    pub turn_starts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_attention: Option<SessionAttention>,
+
+    // Identity & AgentTranscript
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_known_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_session_id: Option<String>,
+    pub transcript_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_session_file: Option<String>,
+    pub transcript_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_started_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub revision: i64,
-    /// Branches this thread pushed and the PRs they resolved to (`thread_pending_prs`). Read-only: filled in by
-    /// the store whenever it loads or sends the thread (an empty list when there are none); writes never come
-    /// from this field. `None` only for a record from a daemon that predates it, so clients can tell "no PRs"
-    /// apart from "unknown".
+
+    // Timestamps
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub last_activity_at: i64,
+
+    // Sub-agents, guards, and PRs
+    pub children: ChildrenRollup,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_failed_children: Vec<ChildAgentView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_from_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_terminal: Option<String>,
+    pub guards: SessionGuards,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_prs: Option<Vec<TrackedPr>>,
 }
 
-/// A branch a thread pushed, and the pull request it resolved to once one exists.
+/// A branch a session pushed, and the pull request it resolved to once one exists.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedPr {
@@ -302,69 +407,6 @@ pub struct TrackedPr {
     /// The `settledAt` of the settle this PR caused; absent if it caused none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caused_settle_at: Option<i64>,
-}
-
-impl Default for ThreadRecord {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            space_id: String::new(),
-            title: String::new(),
-            title_source: default_auto(),
-            _last_seen_tab_name: String::new(),
-            jsonl_title: String::new(),
-            jsonl_title_checked_at: 0,
-            session_discovery_checked_at: 0,
-            created_at: 0,
-            updated_at: 0,
-            last_activity_at: 0,
-            last_status: default_idle(),
-            working_since: None,
-            working_left_at: None,
-            settled: false,
-            settled_at: None,
-            settled_reason: None,
-            settled_while_working: false,
-            snoozed_until: None,
-            snoozed_at: None,
-            woke_from_snooze: false,
-            pinned_at: None,
-            archived_at: None,
-            seen_turn: 0,
-            last_turn: 0,
-            turn_starts: 0,
-            unread: false,
-            unloaded: false,
-            unloaded_at: None,
-            dormant_pane_synced: true,
-            pending_close_panes: Vec::new(),
-            snapshot: None,
-            shelf: None,
-            settled_active_anchor: None,
-            status_kind: None,
-            status_msg: None,
-            status_progress: None,
-            last_known_agent: None,
-            live_agent: None,
-            live_session_id: None,
-            live_session_file: None,
-            agent_started_at_ms: None,
-            revision: 0,
-            tracked_prs: None,
-        }
-    }
-}
-
-fn default_auto() -> String {
-    "auto".to_string()
-}
-
-fn default_idle() -> String {
-    "idle".to_string()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -495,7 +537,7 @@ pub struct MachineStateSnapshot {
     pub machine: Option<String>,
     pub head_seq: i64,
     pub projects: BTreeMap<String, ProjectRecord>,
-    pub threads: BTreeMap<String, ThreadRecord>,
+    pub sessions: BTreeMap<String, SessionView>,
     pub settings: Value,
     #[serde(default)]
     pub settings_overrides: Map<String, Value>,
@@ -509,14 +551,6 @@ pub struct MachineStateSnapshot {
     pub deleted_tabs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_projects: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        rename = "liveViews"
-    )]
-    pub live_views: BTreeMap<String, EffectiveThreadView>,
-    /// A peer snapshot's sequence history as named by the hub (`peer_history_token`). Seqs
-    /// compare only within one history. Absent for the hub's own store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
 }
@@ -552,14 +586,14 @@ pub enum DomainRequest {
         target: TargetSpec,
         after_seq: i64,
     },
-    ThreadPin {
+    SessionPin {
         target: TargetSpec,
         tab_id: String,
         pinned: bool,
         #[serde(default)]
         resume_if_unloaded: Option<bool>,
     },
-    ThreadSettle {
+    SessionSettle {
         target: TargetSpec,
         tab_id: String,
         settled: bool,
@@ -569,75 +603,75 @@ pub enum DomainRequest {
         #[serde(default)]
         cascade: Option<String>,
     },
-    ThreadKillChild {
+    SessionKillChild {
         target: TargetSpec,
         tab_id: String,
         address: String,
     },
-    ThreadDetachChild {
+    SessionDetachChild {
         target: TargetSpec,
         tab_id: String,
         address: String,
         #[serde(default)]
         space_id: Option<String>,
     },
-    ThreadReattachChild {
+    SessionReattachChild {
         target: TargetSpec,
         tab_id: String,
     },
-    ThreadSnooze {
+    SessionSnooze {
         target: TargetSpec,
         tab_id: String,
         until_ms: i64,
         #[serde(default)]
         resume_if_unloaded: Option<bool>,
     },
-    ThreadWake {
+    SessionWake {
         target: TargetSpec,
         tab_id: String,
         #[serde(default)]
         resume_if_unloaded: Option<bool>,
     },
-    ThreadDismissWoke {
+    SessionDismissWoke {
         target: TargetSpec,
         tab_id: String,
     },
-    ThreadMarkUnread {
+    SessionMarkUnread {
         target: TargetSpec,
         tab_id: String,
         unread: bool,
     },
-    ThreadMarkSeen {
+    SessionMarkSeen {
         target: TargetSpec,
         tab_id: String,
         seen_turn: i64,
     },
-    ThreadRename {
+    SessionRename {
         target: TargetSpec,
         tab_id: String,
         title: Option<String>,
     },
-    ThreadArchive {
+    SessionArchive {
         target: TargetSpec,
         tab_id: String,
         archived: bool,
         #[serde(default)]
         resume_if_unloaded: Option<bool>,
     },
-    ThreadDelete {
+    SessionDelete {
         target: TargetSpec,
         tab_id: String,
     },
-    ThreadUnload {
+    SessionUnload {
         target: TargetSpec,
         tab_id: String,
         force: bool,
     },
-    ThreadAckDormantPane {
+    SessionAckDormantPane {
         target: TargetSpec,
         tab_id: String,
     },
-    ThreadResume {
+    SessionResume {
         target: TargetSpec,
         tab_id: String,
         #[serde(default)]
@@ -789,22 +823,22 @@ impl DomainRequest {
             Self::ProtocolDescribe | Self::PeerRefresh | Self::ProjectSyncFavicon { .. } => None,
             Self::StateSnapshot { target }
             | Self::SyncSince { target, .. }
-            | Self::ThreadPin { target, .. }
-            | Self::ThreadSettle { target, .. }
-            | Self::ThreadKillChild { target, .. }
-            | Self::ThreadDetachChild { target, .. }
-            | Self::ThreadReattachChild { target, .. }
-            | Self::ThreadSnooze { target, .. }
-            | Self::ThreadWake { target, .. }
-            | Self::ThreadDismissWoke { target, .. }
-            | Self::ThreadMarkUnread { target, .. }
-            | Self::ThreadMarkSeen { target, .. }
-            | Self::ThreadRename { target, .. }
-            | Self::ThreadArchive { target, .. }
-            | Self::ThreadDelete { target, .. }
-            | Self::ThreadUnload { target, .. }
-            | Self::ThreadAckDormantPane { target, .. }
-            | Self::ThreadResume { target, .. }
+            | Self::SessionPin { target, .. }
+            | Self::SessionSettle { target, .. }
+            | Self::SessionKillChild { target, .. }
+            | Self::SessionDetachChild { target, .. }
+            | Self::SessionReattachChild { target, .. }
+            | Self::SessionSnooze { target, .. }
+            | Self::SessionWake { target, .. }
+            | Self::SessionDismissWoke { target, .. }
+            | Self::SessionMarkUnread { target, .. }
+            | Self::SessionMarkSeen { target, .. }
+            | Self::SessionRename { target, .. }
+            | Self::SessionArchive { target, .. }
+            | Self::SessionDelete { target, .. }
+            | Self::SessionUnload { target, .. }
+            | Self::SessionAckDormantPane { target, .. }
+            | Self::SessionResume { target, .. }
             | Self::ProjectUpsert { target, .. }
             | Self::ProjectRename { target, .. }
             | Self::ProjectSetColor { target, .. }
@@ -837,22 +871,22 @@ impl DomainRequest {
             Self::ProtocolDescribe => "protocol.describe",
             Self::StateSnapshot { .. } => "state.snapshot",
             Self::SyncSince { .. } => "sync.since",
-            Self::ThreadPin { .. } => "thread.pin",
-            Self::ThreadSettle { .. } => "thread.settle",
-            Self::ThreadKillChild { .. } => "thread.kill_child",
-            Self::ThreadDetachChild { .. } => "thread.detach_child",
-            Self::ThreadReattachChild { .. } => "thread.reattach_child",
-            Self::ThreadSnooze { .. } => "thread.snooze",
-            Self::ThreadWake { .. } => "thread.wake",
-            Self::ThreadDismissWoke { .. } => "thread.dismiss_woke",
-            Self::ThreadMarkUnread { .. } => "thread.mark_unread",
-            Self::ThreadMarkSeen { .. } => "thread.mark_seen",
-            Self::ThreadRename { .. } => "thread.rename",
-            Self::ThreadArchive { .. } => "thread.archive",
-            Self::ThreadDelete { .. } => "thread.delete",
-            Self::ThreadUnload { .. } => "thread.unload",
-            Self::ThreadAckDormantPane { .. } => "thread.ack_dormant_pane",
-            Self::ThreadResume { .. } => "thread.resume",
+            Self::SessionPin { .. } => "session.pin",
+            Self::SessionSettle { .. } => "session.settle",
+            Self::SessionKillChild { .. } => "session.kill_child",
+            Self::SessionDetachChild { .. } => "session.detach_child",
+            Self::SessionReattachChild { .. } => "session.reattach_child",
+            Self::SessionSnooze { .. } => "session.snooze",
+            Self::SessionWake { .. } => "session.wake",
+            Self::SessionDismissWoke { .. } => "session.dismiss_woke",
+            Self::SessionMarkUnread { .. } => "session.mark_unread",
+            Self::SessionMarkSeen { .. } => "session.mark_seen",
+            Self::SessionRename { .. } => "session.rename",
+            Self::SessionArchive { .. } => "session.archive",
+            Self::SessionDelete { .. } => "session.delete",
+            Self::SessionUnload { .. } => "session.unload",
+            Self::SessionAckDormantPane { .. } => "session.ack_dormant_pane",
+            Self::SessionResume { .. } => "session.resume",
             Self::ProjectUpsert { .. } => "project.upsert",
             Self::ProjectRename { .. } => "project.rename",
             Self::ProjectSetColor { .. } => "project.set_color",
@@ -882,9 +916,6 @@ impl DomainRequest {
         }
     }
 
-    /// Returns a concurrency-serialization key for mutating RPCs (`None` for parallel read/IO RPCs).
-    /// Mutating requests sharing a `(connection, scope)` run in strict FIFO order without head-of-line
-    /// blocking unrelated threads, read RPCs, or local clicks behind slow remote/worktree operations.
     pub fn mutation_scope(&self) -> Option<String> {
         let target_scope = self.target().and_then(|t| {
             t.machine
@@ -894,29 +925,29 @@ impl DomainRequest {
                 .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
         });
         match self {
-            Self::ThreadPin { tab_id, .. }
-            | Self::ThreadSettle { tab_id, .. }
-            | Self::ThreadKillChild { tab_id, .. }
-            | Self::ThreadDetachChild { tab_id, .. }
-            | Self::ThreadReattachChild { tab_id, .. }
-            | Self::ThreadSnooze { tab_id, .. }
-            | Self::ThreadWake { tab_id, .. }
-            | Self::ThreadDismissWoke { tab_id, .. }
-            | Self::ThreadMarkUnread { tab_id, .. }
-            | Self::ThreadMarkSeen { tab_id, .. }
-            | Self::ThreadRename { tab_id, .. }
-            | Self::ThreadArchive { tab_id, .. }
-            | Self::ThreadDelete { tab_id, .. }
-            | Self::ThreadUnload { tab_id, .. }
-            | Self::ThreadAckDormantPane { tab_id, .. }
-            | Self::ThreadResume { tab_id, .. } => {
+            Self::SessionPin { tab_id, .. }
+            | Self::SessionSettle { tab_id, .. }
+            | Self::SessionKillChild { tab_id, .. }
+            | Self::SessionDetachChild { tab_id, .. }
+            | Self::SessionReattachChild { tab_id, .. }
+            | Self::SessionSnooze { tab_id, .. }
+            | Self::SessionWake { tab_id, .. }
+            | Self::SessionDismissWoke { tab_id, .. }
+            | Self::SessionMarkUnread { tab_id, .. }
+            | Self::SessionMarkSeen { tab_id, .. }
+            | Self::SessionRename { tab_id, .. }
+            | Self::SessionArchive { tab_id, .. }
+            | Self::SessionDelete { tab_id, .. }
+            | Self::SessionUnload { tab_id, .. }
+            | Self::SessionAckDormantPane { tab_id, .. }
+            | Self::SessionResume { tab_id, .. } => {
                 let (effective_target, raw_tab) =
                     if let Some((alias, rest)) = tab_id.split_once('/') {
                         (target_scope.unwrap_or(alias), rest)
                     } else {
                         (target_scope.unwrap_or("local"), tab_id.as_str())
                     };
-                Some(format!("{}::thread::{}", effective_target, raw_tab))
+                Some(format!("{}::session::{}", effective_target, raw_tab))
             }
             Self::ProjectRename { key, .. }
             | Self::ProjectSetColor { key, .. }
@@ -971,8 +1002,6 @@ impl DomainRequest {
         }
     }
 
-    /// Rewrites all hub-prefixed tab IDs and project keys (`<alias>/...` and `<alias>::...`) into
-    /// peer-local namespace (`...` and `local::...`) and clears `target` prior to forwarding.
     pub fn strip_peer_alias(&mut self, alias: &str) {
         let tab_prefix = format!("{}/", alias);
         let proj_prefix = format!("{}::", alias);
@@ -1010,25 +1039,25 @@ impl DomainRequest {
             | Self::ProjectUpsert { target, .. } => {
                 *target = TargetSpec::default();
             }
-            Self::ThreadPin { target, tab_id, .. }
-            | Self::ThreadSettle { target, tab_id, .. }
-            | Self::ThreadKillChild { target, tab_id, .. }
-            | Self::ThreadDetachChild { target, tab_id, .. }
-            | Self::ThreadReattachChild { target, tab_id }
-            | Self::ThreadSnooze { target, tab_id, .. }
-            | Self::ThreadWake { target, tab_id, .. }
-            | Self::ThreadDismissWoke { target, tab_id }
-            | Self::ThreadMarkUnread { target, tab_id, .. }
-            | Self::ThreadMarkSeen { target, tab_id, .. }
-            | Self::ThreadRename { target, tab_id, .. }
-            | Self::ThreadArchive { target, tab_id, .. }
-            | Self::ThreadDelete { target, tab_id }
-            | Self::ThreadUnload { target, tab_id, .. }
-            | Self::ThreadAckDormantPane { target, tab_id } => {
+            Self::SessionPin { target, tab_id, .. }
+            | Self::SessionSettle { target, tab_id, .. }
+            | Self::SessionKillChild { target, tab_id, .. }
+            | Self::SessionDetachChild { target, tab_id, .. }
+            | Self::SessionReattachChild { target, tab_id }
+            | Self::SessionSnooze { target, tab_id, .. }
+            | Self::SessionWake { target, tab_id, .. }
+            | Self::SessionDismissWoke { target, tab_id }
+            | Self::SessionMarkUnread { target, tab_id, .. }
+            | Self::SessionMarkSeen { target, tab_id, .. }
+            | Self::SessionRename { target, tab_id, .. }
+            | Self::SessionArchive { target, tab_id, .. }
+            | Self::SessionDelete { target, tab_id }
+            | Self::SessionUnload { target, tab_id, .. }
+            | Self::SessionAckDormantPane { target, tab_id } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);
             }
-            Self::ThreadResume {
+            Self::SessionResume {
                 target,
                 tab_id,
                 fallback_snapshot,
@@ -1091,6 +1120,24 @@ impl DomainRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data")]
 pub enum DomainEvent {
+    #[serde(rename = "session.upserted")]
+    SessionUpserted {
+        core_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i64>,
+        session: Box<SessionView>,
+    },
+    #[serde(rename = "session.removed")]
+    SessionRemoved {
+        core_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i64>,
+        tab_id: String,
+    },
     #[serde(rename = "state.patch")]
     StatePatch {
         core_id: String,
@@ -1133,18 +1180,13 @@ pub enum DomainEvent {
     CoreDisconnected { core_id: String, reason: String },
     #[serde(rename = "sync.reset_required")]
     SyncResetRequired { core_id: String, reason: String },
-    #[serde(rename = "live.updated")]
-    LiveUpdated {
-        core_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        machine: Option<String>,
-        threads: BTreeMap<String, EffectiveThreadView>,
-    },
 }
 
 impl DomainEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
+            Self::SessionUpserted { .. } => "session.upserted",
+            Self::SessionRemoved { .. } => "session.removed",
             Self::StatePatch { .. } => "state.patch",
             Self::StateSnapshot { .. } => "state.snapshot",
             Self::PeerStatusChanged(_) => "peer.status",
@@ -1154,27 +1196,28 @@ impl DomainEvent {
             Self::DocSynced { .. } => "doc.synced",
             Self::CoreDisconnected { .. } => "core.disconnected",
             Self::SyncResetRequired { .. } => "sync.reset_required",
-            Self::LiveUpdated { .. } => "live.updated",
         }
     }
 
     pub fn core_id(&self) -> &str {
         match self {
-            Self::StatePatch { core_id, .. }
+            Self::SessionUpserted { core_id, .. }
+            | Self::SessionRemoved { core_id, .. }
+            | Self::StatePatch { core_id, .. }
             | Self::StateSnapshot { core_id, .. }
             | Self::GitPrUpdated { core_id, .. }
             | Self::CleanupStatus { core_id, .. }
             | Self::MachinesUpdated { core_id, .. }
             | Self::DocSynced { core_id, .. }
             | Self::CoreDisconnected { core_id, .. }
-            | Self::SyncResetRequired { core_id, .. }
-            | Self::LiveUpdated { core_id, .. } => core_id,
+            | Self::SyncResetRequired { core_id, .. } => core_id,
             Self::PeerStatusChanged(p) => &p.core_id,
         }
     }
 
     pub fn seq(&self) -> Option<i64> {
         match self {
+            Self::SessionUpserted { seq, .. } | Self::SessionRemoved { seq, .. } => *seq,
             Self::StatePatch { seq, .. } => Some(*seq),
             Self::StateSnapshot { snapshot, .. } => Some(snapshot.head_seq),
             _ => None,
@@ -1186,6 +1229,52 @@ impl DomainEvent {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         match self {
+            Self::SessionUpserted {
+                core_id,
+                machine,
+                seq,
+                session,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    seq: Option<i64>,
+                    session: &'a SessionView,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    seq: *seq,
+                    session,
+                }
+                .serialize(serializer)
+            }
+            Self::SessionRemoved {
+                core_id,
+                machine,
+                seq,
+                tab_id,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    seq: Option<i64>,
+                    tab_id: &'a str,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    seq: *seq,
+                    tab_id,
+                }
+                .serialize(serializer)
+            }
             Self::StatePatch {
                 core_id,
                 machine,
@@ -1293,25 +1382,10 @@ impl DomainEvent {
                 }
                 Ref { core_id, reason }.serialize(serializer)
             }
-            Self::LiveUpdated {
-                core_id,
-                machine,
-                threads,
-            } => {
-                #[derive(Serialize)]
-                struct Ref<'a> {
-                    core_id: &'a str,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    machine: Option<&'a str>,
-                    threads: &'a BTreeMap<String, EffectiveThreadView>,
-                }
-                Ref {
-                    core_id,
-                    machine: machine.as_deref(),
-                    threads,
-                }
-                .serialize(serializer)
-            }
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }

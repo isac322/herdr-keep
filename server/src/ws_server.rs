@@ -124,28 +124,48 @@ enum OutFrame {
     Event(Arc<BroadcastEnvelope>),
 }
 
-fn should_deliver_event(schema_version: u32, ev: &DomainEvent) -> bool {
-    !(schema_version == 1 && matches!(ev, DomainEvent::LiveUpdated { .. }))
+fn should_deliver_event(_schema_version: u32, _ev: &DomainEvent) -> bool {
+    true
 }
 
-fn event_coalesce_key(ev: &DomainEvent) -> Option<(&'static str, &str, Option<&str>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalesceKey<'a> {
+    SessionLive {
+        core_id: &'a str,
+        machine: Option<&'a str>,
+        tab_id: &'a str,
+    },
+    MachinesUpdated(&'a str),
+    CleanupStatus(&'a str),
+    PeerStatus(&'a str, &'a str),
+}
+
+fn event_coalesce_key(ev: &DomainEvent) -> Option<CoalesceKey<'_>> {
     match ev {
-        DomainEvent::LiveUpdated {
-            core_id, machine, ..
-        } => Some(("live.updated", core_id.as_str(), machine.as_deref())),
+        DomainEvent::SessionUpserted {
+            core_id,
+            machine,
+            seq: None,
+            session,
+        } => Some(CoalesceKey::SessionLive {
+            core_id: core_id.as_str(),
+            machine: machine.as_deref(),
+            tab_id: session.id.as_str(),
+        }),
         DomainEvent::MachinesUpdated { core_id, .. } => {
-            Some(("machines.updated", core_id.as_str(), None))
+            Some(CoalesceKey::MachinesUpdated(core_id.as_str()))
         }
         DomainEvent::CleanupStatus { core_id, .. } => {
-            Some(("cleanup.status", core_id.as_str(), None))
+            Some(CoalesceKey::CleanupStatus(core_id.as_str()))
         }
-        DomainEvent::PeerStatusChanged(peer) => Some((
-            "peer.status",
+        DomainEvent::PeerStatusChanged(peer) => Some(CoalesceKey::PeerStatus(
             peer.core_id.as_str(),
-            Some(peer.name.as_str()),
+            peer.name.as_str(),
         )),
-        // Never coalesce sequenced state patches/snapshots or non-idempotent notifications.
-        DomainEvent::StatePatch { .. }
+        // Never coalesce sequenced events, removals, snapshots, or notifications.
+        DomainEvent::SessionUpserted { seq: Some(_), .. }
+        | DomainEvent::SessionRemoved { .. }
+        | DomainEvent::StatePatch { .. }
         | DomainEvent::StateSnapshot { .. }
         | DomainEvent::SyncResetRequired { .. }
         | DomainEvent::DocSynced { .. }
@@ -156,9 +176,10 @@ fn event_coalesce_key(ev: &DomainEvent) -> Option<(&'static str, &str, Option<&s
 
 fn approx_event_bytes(ev: &DomainEvent) -> usize {
     match ev {
-        DomainEvent::LiveUpdated { threads, .. } => threads.len().saturating_mul(256).max(128),
+        DomainEvent::SessionUpserted { .. } => 512,
+        DomainEvent::SessionRemoved { .. } => 192,
         DomainEvent::StateSnapshot { snapshot, .. } => snapshot
-            .threads
+            .sessions
             .len()
             .saturating_add(snapshot.projects.len())
             .saturating_mul(256)
@@ -338,10 +359,8 @@ fn fill_coalesced_batch(
 }
 
 fn encode_ws_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow<'a, str> {
-    if codec.schema_version() == 1 {
-        Cow::Borrowed(env.encode_v1_ws_text())
-    } else if codec.schema_version() == 2 {
-        Cow::Borrowed(env.encode_v2_ws_text())
+    if codec.schema_version() == 3 {
+        Cow::Borrowed(env.encode_v3_ws_text())
     } else {
         let enc_span = tracing::info_span!(
             "ws.broadcast_encode",
@@ -358,10 +377,8 @@ fn encode_ws_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow
 }
 
 fn encode_unix_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow<'a, str> {
-    if codec.schema_version() == 1 {
-        Cow::Borrowed(env.encode_v1_line())
-    } else if codec.schema_version() == 2 {
-        Cow::Borrowed(env.encode_v2_line())
+    if codec.schema_version() == 3 {
+        Cow::Borrowed(env.encode_v3_line())
     } else {
         let enc_span = tracing::info_span!(
             "unix.broadcast_encode",
@@ -380,6 +397,8 @@ fn encode_unix_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> C
 
 fn domain_event_kind(ev: &DomainEvent) -> &'static str {
     match ev {
+        DomainEvent::SessionUpserted { .. } => "session_upserted",
+        DomainEvent::SessionRemoved { .. } => "session_removed",
         DomainEvent::StatePatch { .. } => "state_patch",
         DomainEvent::StateSnapshot { .. } => "state_snapshot",
         DomainEvent::PeerStatusChanged(_) => "peer_status",
@@ -389,7 +408,6 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
         DomainEvent::DocSynced { .. } => "doc_synced",
         DomainEvent::CoreDisconnected { .. } => "core_disconnected",
         DomainEvent::SyncResetRequired { .. } => "sync_reset_required",
-        DomainEvent::LiveUpdated { .. } => "live_updated",
     }
 }
 
@@ -2307,7 +2325,7 @@ mod tests {
                 "name": "keep-sidebar-rpc",
                 "kind": "herdr-mod-rpc",
                 "version": "0.1.11",
-                "schema_version": 1,
+                "schema_version": 3,
                 "subscribe_events": false
             }
         });
@@ -2349,19 +2367,13 @@ mod tests {
     async fn conn_request_dispatcher_serializes_same_scope_fifo() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = build_ws_test_hub(tmp.path()).await;
-        hub.store
-            .upsert_thread(&crate::protocol::domain::ThreadRecord {
-                id: "tb-fifo".into(),
-                space_id: "sp1".into(),
-                title: "Initial".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let codec = codec_for(1).expect("codec v1");
+        let agg = crate::domain::session::SessionAggregate::new_default("tb-fifo", 100);
+        hub.store.upsert_session(&agg).unwrap();
+        let codec = codec_for(3).expect("codec v3");
         let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
         let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), codec, out_tx);
 
-        // Send 3 renames on the same thread in strict order + an un-scoped protocol.describe
+        // Send 3 renames on the same session in strict order + an un-scoped protocol.describe
         for (idx, name) in ["FirstTitle", "SecondTitle", "FinalFifoTitle"]
             .iter()
             .enumerate()
@@ -2369,7 +2381,7 @@ mod tests {
             let msg = json!({
                 "type": "req",
                 "id": format!("ren-{idx}"),
-                "method": "thread.rename",
+                "method": "session.rename",
                 "params": { "tab_id": "tb-fifo", "title": name }
             })
             .to_string();
@@ -2392,8 +2404,8 @@ mod tests {
         assert!(replies
             .iter()
             .any(|v| v["id"] == "desc-1" && v["ok"] == true));
-        let stored = hub.store.get_thread("tb-fifo").unwrap().unwrap();
-        assert_eq!(stored.title, "FinalFifoTitle");
+        let (stored, _) = hub.store.get_session("tb-fifo").unwrap().unwrap();
+        assert_eq!(stored.title(), "FinalFifoTitle");
     }
 
     #[test]
@@ -2422,85 +2434,47 @@ mod tests {
     }
 
     #[test]
-    fn v1_connection_filters_live_updated_while_v2_receives_it() {
-        let bus = crate::protocol::EventBus::new(16);
-        let mut rx1 = bus.subscribe();
-        let mut rx2 = bus.subscribe();
-        let _ = bus.send(DomainEvent::LiveUpdated {
-            core_id: "c1".into(),
-            machine: None,
-            threads: std::collections::BTreeMap::new(),
-        });
-        let _ = bus.send(DomainEvent::CleanupStatus {
-            core_id: "c1".into(),
-            cleanup: json!({ "running": false }),
-        });
-
-        let mut b1 = Vec::new();
-        let mut oc = false;
-        let mut ec = false;
-        fill_coalesced_batch(
-            &mut b1,
-            0,
-            &mut mpsc::channel(1).1,
-            Some(&mut rx1),
-            &mut oc,
-            &mut ec,
-            1,
-            "ws.broadcast_lagged",
-            "c1",
-            None,
-            WS_MAX_BATCH_FRAMES,
-        );
-        assert_eq!(b1.len(), 1);
-        match &b1[0] {
-            OutFrame::Event(env) => assert_eq!(env.event.event_name(), "cleanup.status"),
-            OutFrame::Rpc(_) => panic!("expected event frame"),
-        }
-
-        let mut b2 = Vec::new();
-        fill_coalesced_batch(
-            &mut b2,
-            0,
-            &mut mpsc::channel(1).1,
-            Some(&mut rx2),
-            &mut oc,
-            &mut ec,
-            2,
-            "ws.broadcast_lagged",
-            "c1",
-            None,
-            WS_MAX_BATCH_FRAMES,
-        );
-        assert_eq!(b2.len(), 2);
-    }
-
-    #[test]
-    fn coalesced_batch_preserves_seq_and_causal_order_per_machine() {
+    fn coalesced_batch_preserves_seq_and_removed_and_coalesces_only_unsequenced_session_updates() {
         let bus = crate::protocol::EventBus::new(128);
         let mut rx = bus.subscribe();
-        let _ = bus.send(DomainEvent::LiveUpdated {
+        let mk_view = |id: &str, title: &str| crate::protocol::domain::SessionView {
+            id: id.into(),
+            title: title.into(),
+            shelf: "active".into(),
+            residency: "live".into(),
+            own_activity: "idle".into(),
+            effective_activity: "idle".into(),
+            ..Default::default()
+        };
+        let _ = bus.send(DomainEvent::SessionUpserted {
             core_id: "c1".into(),
             machine: None,
-            threads: std::collections::BTreeMap::new(),
+            seq: None,
+            session: Box::new(mk_view("t1", "old")),
         });
-        let _ = bus.send(DomainEvent::LiveUpdated {
+        let _ = bus.send(DomainEvent::SessionUpserted {
             core_id: "peer-1".into(),
             machine: Some("m1".into()),
-            threads: std::collections::BTreeMap::new(),
+            seq: None,
+            session: Box::new(mk_view("t1", "peer")),
         });
-        let _ = bus.send(DomainEvent::StatePatch {
+        let _ = bus.send(DomainEvent::SessionUpserted {
             core_id: "c1".into(),
             machine: None,
-            seq: 1,
-            kind: "upsert_thread".into(),
-            entity_id: "t1".into(),
-            payload: json!({}),
+            seq: Some(1),
+            session: Box::new(mk_view("t2", "sequenced")),
         });
-        let _ = bus.send(DomainEvent::LiveUpdated {
+        let _ = bus.send(DomainEvent::SessionRemoved {
             core_id: "c1".into(),
             machine: None,
-            threads: std::collections::BTreeMap::new(),
+            seq: None,
+            tab_id: "t3".into(),
+        });
+        let _ = bus.send(DomainEvent::SessionUpserted {
+            core_id: "c1".into(),
+            machine: None,
+            seq: None,
+            session: Box::new(mk_view("t1", "latest")),
         });
 
         let mut batch = Vec::new();
@@ -2513,33 +2487,34 @@ mod tests {
             Some(&mut rx),
             &mut oc,
             &mut ec,
-            2,
+            3,
             "tcp.broadcast_lagged",
             "c1",
             None,
             LOCAL_MAX_BATCH_FRAMES,
         );
-        // Should keep peer LiveUpdated, StatePatch(seq=1), and latest local LiveUpdated moved to tail (3 frames total).
-        assert_eq!(batch.len(), 3);
-        let kinds: Vec<(&str, Option<&str>)> = batch
+        assert_eq!(batch.len(), 4);
+        let kinds: Vec<(&str, Option<&str>, Option<i64>)> = batch
             .iter()
             .map(|f| match f {
                 OutFrame::Event(e) => (
                     e.event.event_name(),
                     match &e.event {
-                        DomainEvent::LiveUpdated { machine, .. } => machine.as_deref(),
+                        DomainEvent::SessionUpserted { machine, .. } => machine.as_deref(),
                         _ => None,
                     },
+                    e.event.seq(),
                 ),
-                OutFrame::Rpc(_) => ("rpc", None),
+                OutFrame::Rpc(_) => ("rpc", None, None),
             })
             .collect();
         assert_eq!(
             kinds,
             vec![
-                ("live.updated", Some("m1")),
-                ("state.patch", None),
-                ("live.updated", None),
+                ("session.upserted", Some("m1"), None),
+                ("session.upserted", None, Some(1)),
+                ("session.removed", None, None),
+                ("session.upserted", None, None),
             ]
         );
     }
@@ -2584,7 +2559,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "hdr1",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2612,7 +2587,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "hdr-other",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2657,7 +2632,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "hdr2",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2724,7 +2699,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2744,7 +2719,7 @@ mod tests {
                 core_id: hub.local_core_id().await,
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("t-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -2802,7 +2777,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-partial-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2823,7 +2798,7 @@ mod tests {
                     core_id: core_id.clone(),
                     machine: None,
                     seq,
-                    kind: "upsert_thread".into(),
+                    kind: "upsert_project".into(),
                     entity_id: format!("tp-{seq}"),
                     payload: json!({ "seq": seq }),
                 });
@@ -2886,7 +2861,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-sw-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -2902,7 +2877,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("sw-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -2931,7 +2906,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("sw-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -2990,7 +2965,7 @@ mod tests {
             "id": "ph-filter",
             "peer_core_id": "remote-peer",
             "peer_version": SERVER_RELEASE_VERSION,
-            "schema_range": { "min": 1, "max": 2 }
+            "schema_range": { "min": 3, "max": 3 }
         });
         cw.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
         cw.flush().await.unwrap();
@@ -3028,21 +3003,18 @@ mod tests {
     }
 
     #[test]
-    fn push_coalesced_staged_keeps_newer_live_after_snapshot() {
+    fn push_coalesced_staged_keeps_newer_unsequenced_session_after_snapshot() {
         let mut staged = std::collections::VecDeque::new();
         let make_live = |turn: i64| {
-            let mut threads = std::collections::BTreeMap::new();
-            threads.insert(
-                "t1".to_string(),
-                crate::domain::terminal_tree::EffectiveThreadView {
-                    tab_id: format!("t-{turn}"),
-                    ..Default::default()
-                },
-            );
-            Arc::new(BroadcastEnvelope::new(DomainEvent::LiveUpdated {
+            Arc::new(BroadcastEnvelope::new(DomainEvent::SessionUpserted {
                 core_id: "c1".into(),
                 machine: None,
-                threads,
+                seq: None,
+                session: Box::new(crate::protocol::domain::SessionView {
+                    id: "t1".into(),
+                    last_turn: turn,
+                    ..Default::default()
+                }),
             }))
         };
         let make_snap = || {
@@ -3059,10 +3031,10 @@ mod tests {
         assert_eq!(staged.len(), 2);
         assert!(matches!(staged[0].event, DomainEvent::StateSnapshot { .. }));
         match &staged[1].event {
-            DomainEvent::LiveUpdated { threads, .. } => {
-                assert_eq!(threads["t1"].tab_id, "t-2");
+            DomainEvent::SessionUpserted { session, .. } => {
+                assert_eq!(session.last_turn, 2);
             }
-            other => panic!("expected newer LiveUpdated last, got {other:?}"),
+            other => panic!("expected newer SessionUpserted last, got {other:?}"),
         }
     }
 
@@ -3093,7 +3065,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-rpc-pace-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -3110,7 +3082,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("rp-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -3137,7 +3109,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("rp-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -3219,7 +3191,7 @@ mod tests {
             "id": "ph-cid",
             "peer_core_id": "remote-peer",
             "peer_version": SERVER_RELEASE_VERSION,
-            "schema_range": { "min": 1, "max": 2 }
+            "schema_range": { "min": 3, "max": 3 }
         });
         cw.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
         cw.flush().await.unwrap();
@@ -3274,7 +3246,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-starve-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -3289,7 +3261,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("st-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -3379,7 +3351,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-large-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -3394,7 +3366,7 @@ mod tests {
                 core_id: core_id.clone(),
                 machine: None,
                 seq,
-                kind: "upsert_thread".into(),
+                kind: "upsert_project".into(),
                 entity_id: format!("lg-{seq}"),
                 payload: json!({ "seq": seq }),
             });
@@ -3495,7 +3467,7 @@ mod tests {
                 "kind": "herdr-app",
                 "name": "ws-fresh-test",
                 "version": "0.2.0",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": true
             }
         });
@@ -3658,7 +3630,7 @@ mod tests {
                 "kind": "herdr-mod-rpc",
                 "name": "ws-nopace-test",
                 "version": "0.7.1",
-                "schema_version": 2,
+                "schema_version": 3,
                 "subscribe_events": false
             }
         });
