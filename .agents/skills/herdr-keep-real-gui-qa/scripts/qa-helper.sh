@@ -10,6 +10,8 @@ set -euo pipefail
 #   start-x11           Start Xvfb (QA_SCREEN, default 1440x900x24) + openbox
 #   start-core          Start herdr-core server
 #   start-app           Start herdr-app in background with software Vulkan (lavapipe)
+#   wait-ui [timeout]   Wait for keep-sidebar and keep-header to register on ui-bridge
+#   ui [...]            Run `herdr-keepd ui ...` against the running session
 #   shot [out.png]      Capture screenshot via scrot
 
 find_lavapipe_icd() {
@@ -55,6 +57,12 @@ EOF
     ;;
   install-keep)
     shift || true
+    for arg in "$@"; do
+      if [ "$arg" = "--qa-bridge" ]; then
+        export HERDR_KEEP_UI_BRIDGE=1
+        break
+      fi
+    done
     python3 /repo/scripts/install.py --prebuilt-bin "${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}" --start-daemon --reset-layout-state "$@"
     ;;
   preseed-welcome)
@@ -105,8 +113,43 @@ PYEOF
     fi
     export LIBGL_ALWAYS_SOFTWARE=1
     nohup herdr-app >/tmp/herdr-app.log 2>&1 &
-    echo $! > /tmp/herdr-app.pid
+    pid=$!
+    echo "$pid" > /tmp/herdr-app.pid
     sleep 1.5
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "herdr-app exited prematurely (pid=$pid); tail /tmp/herdr-app.log:" >&2
+      tail -n 40 /tmp/herdr-app.log >&2 || true
+      exit 1
+    fi
+    echo "herdr-app running (pid=$pid)"
+    ;;
+  wait-ui)
+    timeout_s="${2:-20}"
+    keepd_bin="${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}"
+    deadline=$((SECONDS + timeout_s))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if out=$("$keepd_bin" ui instances 2>/dev/null); then
+        if python3 - "$out" <<'PYEOF'
+import json, sys
+data = json.loads(sys.argv[1])
+mods = {item.get("mod") for item in (data.get("instances") or [])}
+sys.exit(0 if {"keep-sidebar", "keep-header"}.issubset(mods) else 1)
+PYEOF
+        then
+          echo "ui-bridge ready (keep-sidebar + keep-header registered)"
+          exit 0
+        fi
+      fi
+      sleep 0.25
+    done
+    echo "Timed out after ${timeout_s}s waiting for ui-bridge instances" >&2
+    "$keepd_bin" ui instances >&2 || true
+    tail -n 40 /tmp/herdr-app.log >&2 || true
+    exit 1
+    ;;
+  ui)
+    shift || true
+    exec "${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}" ui "$@"
     ;;
   shot)
     out="${2:-/tmp/shot.png}"
@@ -114,7 +157,7 @@ PYEOF
     echo "$out"
     ;;
   *)
-    echo "Usage: $0 {start-sshd|init-repos|install-keep|preseed-welcome|start-x11|start-core|start-app|shot}" >&2
+    echo "Usage: $0 {start-sshd|init-repos|install-keep|preseed-welcome|start-x11|start-core|start-app|wait-ui|ui|shot}" >&2
     exit 1
     ;;
 esac

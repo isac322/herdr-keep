@@ -25,6 +25,11 @@ import {
   isInputFocused,
   anyInputFocused,
   flexTruncateText,
+  zedInteractive,
+  zedTab,
+  zedScrollRegion,
+  zedInputField,
+  setQaScopeMeta,
   zedBtn,
   zedIconBtn,
   zedFloatCard,
@@ -108,7 +113,7 @@ export default class KeepProjectHome extends View {
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-project-home" });
     this._branchGenByKey = {};
     this._lastKey = null;
     this._lastBindingTrack = null;
@@ -707,18 +712,26 @@ export default class KeepProjectHome extends View {
   }
 
   wrapPopoverContent(kind: Exclude<PopoverKind, null>, opensUp: boolean, card: Element): Element {
-    return div()
-      .when(opensUp, (el) => el.pb(4))
-      .when(!opensUp, (el) => el.pt(4))
-      .on_mouse_down_out((_ev, c2) => {
-        if (this.popover !== kind) return;
-        this._closedOutKind = kind;
-        this._closedOutAt = Date.now();
-        this.popover = null;
-        this.popIdx = -1;
-        c2.notify();
-      })
-      .child(card);
+    return zedInteractive(
+      div()
+        .when(opensUp, (el) => el.pb(4))
+        .when(!opensUp, (el) => el.pt(4))
+        .child(card),
+      {
+        id: `ph-pop-wrap-inner-${kind}`,
+        role: "region",
+        label: kind,
+        cursorPointer: false,
+        onMouseDownOut: (_ev, c2) => {
+          if (this.popover !== kind) return;
+          this._closedOutKind = kind;
+          this._closedOutAt = Date.now();
+          this.popover = null;
+          this.popIdx = -1;
+          c2?.notify?.();
+        },
+      }
+    );
   }
 
   groupThreadRows(rows: ReturnType<KeepProjectHome["projectThreadBuckets"]>["all"]) {
@@ -1710,68 +1723,84 @@ export default class KeepProjectHome extends View {
                   .items_center()
                   .flex_wrap()
                   .children([
-                    h_flex()
-                      .id("ph-th-filter-all")
-                      .h(24)
-                      .px(8)
-                      .items_center()
-                      .bg(this.threadHostFilter === "all" ? c.selected : "#00000000")
-                      .when(this.threadHostFilter === "all", (el) => el.border_b(2).border_color(c.accent))
-                      .cursor_pointer()
-                      .hover((sh) => {
-                        if (this.threadHostFilter !== "all") sh.bg(c.hover);
-                      })
-                      .on_click((_e, c2) => {
-                        this.threadHostFilter = "all";
-                        this.popIdx = -1;
-                        this.popScroll?.scroll_to_item?.(0);
-                        this.handle?.focus?.();
-                        c2.notify();
-                      })
-                      .child(
-                        div()
-                          .text_size(UI.fsMeta)
-                          .when(this.threadHostFilter === "all", (el) => el.font_medium())
-                          .text_color(this.threadHostFilter === "all" ? c.fg : c.muted)
-                          .child(t("projectHome.allHosts"))
-                      ),
-                    ...proj.bindings.map((bd) => {
-                      const on = this.threadHostFilter === bd.bindingKey;
-                      return h_flex()
-                        .id(`ph-th-filter-${bd.bindingKey}`)
+                    zedInteractive(
+                      h_flex()
                         .h(24)
                         .px(8)
                         .items_center()
-                        .bg(on ? c.selected : "#00000000")
-                        .when(on, (el) => el.border_b(2).border_color(c.accent))
-                        .cursor_pointer()
+                        .bg(this.threadHostFilter === "all" ? c.selected : "#00000000")
+                        .when(this.threadHostFilter === "all", (el) => el.border_b(2).border_color(c.accent))
                         .hover((sh) => {
-                          if (!on) sh.bg(c.hover);
-                        })
-                        .on_click((_e, c2) => {
-                          this.threadHostFilter = bd.bindingKey;
-                          this.popIdx = -1;
-                          this.popScroll?.scroll_to_item?.(0);
-                          this.handle?.focus?.();
-                          c2.notify();
+                          if (this.threadHostFilter !== "all") sh.bg(c.hover);
                         })
                         .child(
                           div()
                             .text_size(UI.fsMeta)
-                            .when(on, (el) => el.font_medium())
-                            .text_color(on ? c.fg : c.muted)
-                            .child(formatBindingLabel(bd, proj.bindings))
-                        );
+                            .when(this.threadHostFilter === "all", (el) => el.font_medium())
+                            .text_color(this.threadHostFilter === "all" ? c.fg : c.muted)
+                            .child(t("projectHome.allHosts"))
+                        ),
+                      {
+                        id: "ph-th-filter-all",
+                        role: "button",
+                        label: t("projectHome.allHosts"),
+                        selected: this.threadHostFilter === "all",
+                        onClick: (_e, c2) => {
+                          this.threadHostFilter = "all";
+                          this.popIdx = -1;
+                          this.popScroll?.scroll_to_item?.(0);
+                          this.handle?.focus?.();
+                          c2?.notify?.();
+                        },
+                      }
+                    ),
+                    ...proj.bindings.map((bd) => {
+                      const on = this.threadHostFilter === bd.bindingKey;
+                      const lbl = formatBindingLabel(bd, proj.bindings);
+                      return zedInteractive(
+                        h_flex()
+                          .h(24)
+                          .px(8)
+                          .items_center()
+                          .bg(on ? c.selected : "#00000000")
+                          .when(on, (el) => el.border_b(2).border_color(c.accent))
+                          .hover((sh) => {
+                            if (!on) sh.bg(c.hover);
+                          })
+                          .child(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .when(on, (el) => el.font_medium())
+                              .text_color(on ? c.fg : c.muted)
+                              .child(lbl)
+                          ),
+                        {
+                          id: `ph-th-filter-${bd.bindingKey}`,
+                          role: "button",
+                          label: lbl,
+                          selected: on,
+                          onClick: (_e, c2) => {
+                            this.threadHostFilter = bd.bindingKey;
+                            this.popIdx = -1;
+                            this.popScroll?.scroll_to_item?.(0);
+                            this.handle?.focus?.();
+                            c2?.notify?.();
+                          },
+                        }
+                      );
                     }),
                   ]),
               ]
             : []),
-          v_flex()
-            .id("ph-pop-threads-scroll")
-            .track_scroll(this.popScroll)
-            .w_full()
-            .when(estH > scrollMaxH, (el) => el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar())
-            .children(scrollChildren),
+          zedScrollRegion(
+            v_flex()
+              .w_full()
+              .when(estH > scrollMaxH, (el) => el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar())
+              .children(scrollChildren),
+            "ph-pop-threads-scroll",
+            this.popScroll,
+            { qaId: "ph-pop-scroll", trackScroll: true }
+          ),
         ]),
     });
   }
@@ -1783,8 +1812,10 @@ export default class KeepProjectHome extends View {
       const { proj, binding } = this.resolveContext();
 
       if (!proj || !binding) {
+        setQaScopeMeta(this._scope, { visible: false });
         return v_flex().size_full().bg(c.canvas).track_focus(this.handle);
       }
+      setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this._submitting || this._fetching) });
 
       const bindingTrack = `${proj.projectId}::${binding.bindingKey}`;
       const stateTrack = `${bindingTrack}::${binding.online ? 1 : 0}`;
@@ -1898,47 +1929,53 @@ export default class KeepProjectHome extends View {
             );
         }
         const baseOpen = basePopOpen;
-        const baseTrigger = h_flex()
-          .id("ph-trigger-base")
-          .size_full()
-          .px(10)
-          .gap(7)
-          .items_center()
-          .justify_between()
-          .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
-          .when(baseOpen && !flipHeroPopUp, (el) => el.border_b(2).border_color(c.focusBorder))
-          .when(baseOpen && flipHeroPopUp, (el) => el.border_t(2).border_color(c.focusBorder))
-          .when(isOnline, (el) =>
-            el
-              .cursor_pointer()
-              .hover((sh) => {
+        const baseTrigger = zedInteractive(
+          h_flex()
+            .size_full()
+            .px(10)
+            .gap(7)
+            .items_center()
+            .justify_between()
+            .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
+            .when(baseOpen && !flipHeroPopUp, (el) => el.border_b(2).border_color(c.focusBorder))
+            .when(baseOpen && flipHeroPopUp, (el) => el.border_t(2).border_color(c.focusBorder))
+            .when(isOnline, (el) =>
+              el.hover((sh) => {
                 if (!baseOpen) sh.bg(c.hover);
               })
-              .on_click((_e, c2) => this.togglePopover("base", c2))
-          )
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(7)
-              .items_center()
-              .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
-              .child(
-                flexTruncateText(resolvedBase, {
-                  size: UI.fsControl,
-                  weight: "medium",
-                  color: isOnline ? c.fg : c.dim,
-                  fontFamily: hostCodeFont().family,
-                })
-              )
-          )
-          .child(
-            svg(I(baseOpen !== flipHeroPopUp ? "chevron-up" : "chevron-down"))
-              .w(11)
-              .h(11)
-              .flex_none()
-              .text_color(baseOpen ? c.fg : c.dim)
-          );
+            )
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(7)
+                .items_center()
+                .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                .child(
+                  flexTruncateText(resolvedBase, {
+                    size: UI.fsControl,
+                    weight: "medium",
+                    color: isOnline ? c.fg : c.dim,
+                    fontFamily: hostCodeFont().family,
+                  })
+                )
+            )
+            .child(
+              svg(I(baseOpen !== flipHeroPopUp ? "chevron-up" : "chevron-down"))
+                .w(11)
+                .h(11)
+                .flex_none()
+                .text_color(baseOpen ? c.fg : c.dim)
+            ),
+          {
+            id: "ph-trigger-base",
+            role: "button",
+            label: resolvedBase,
+            enabled: isOnline,
+            cursorPointer: isOnline,
+            onClick: (_e, c2) => this.togglePopover("base", c2),
+          }
+        );
         return Popup.new("ph-pop-wrap-base", baseTrigger)
           .flex_1()
           .min_w(0)
@@ -2068,189 +2105,197 @@ export default class KeepProjectHome extends View {
         getState().ui.projectHomePrevTabId || spaces().some((sp) => Array.isArray(sp?.tabs) && sp.tabs.length > 0)
       );
 
-      return v_flex()
-        .id("keep-project-home-root")
-        .size_full()
-        .bg(c.canvas)
-        .relative()
-        .track_focus(this.handle)
-        .on_size_change((sz, c2) => {
-          const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
-          const w = Math.round((Number(sz?.width) || 0) / zoom);
-          const h = Math.round((Number(sz?.height) || 0) / zoom);
-          if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
-            this._viewW = w;
-            this._viewH = h;
-            c2?.notify?.();
-          }
-        })
-        .on_key_down((e, c2) => {
-          const nk = normalizeKey(e);
-          const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
+      return zedInteractive(
+        v_flex()
+          .size_full()
+          .bg(c.canvas)
+          .relative()
+          .on_size_change((sz, c2) => {
+            const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
+            const w = Math.round((Number(sz?.width) || 0) / zoom);
+            const h = Math.round((Number(sz?.height) || 0) / zoom);
+            if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
+              this._viewW = w;
+              this._viewH = h;
+              c2?.notify?.();
+            }
+          }),
+        {
+          id: "keep-project-home-root",
+          role: "region",
+          label: proj.name,
+          focusHandle: this.handle,
+          cx,
+          cursorPointer: false,
+          onKeyDown: (e, c2) => {
+            const nk = normalizeKey(e);
+            const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
 
-          if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
-            c2?.stop_propagation?.();
-            const nextMode = mode === "worktree" ? "local" : "worktree";
-            setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
-            this.popover = null;
-            this.popIdx = -1;
-            c2.notify();
-            return;
-          }
-          if (nk.key === "escape") {
-            c2?.stop_propagation?.();
-            if (this.popover) {
+            if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
+              c2?.stop_propagation?.();
+              const nextMode = mode === "worktree" ? "local" : "worktree";
+              setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
               this.popover = null;
               this.popIdx = -1;
-              c2.notify();
+              c2?.notify?.();
               return;
             }
-            if (activeInput.value()) {
-              activeInput.set_value("");
-              c2.notify();
-              return;
-            }
-            if (canEscapeClose) {
-              closeProjectHome();
-              c2.notify();
-            }
-            return;
-          }
-          if (this.popover) {
-            const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
-            if (nk.key === "down" || nk.key === "arrowdown") {
+            if (nk.key === "escape") {
               c2?.stop_propagation?.();
-              if (actions.length > 0) {
-                this.popIdx = this.popIdx < 0 ? 0 : (this.popIdx + 1) % actions.length;
-                const scrollIdx = this._popScrollIndexMap[this.popIdx] ?? this.popIdx;
-                this.popScroll?.scroll_to_item?.(scrollIdx);
-                c2.notify();
+              if (this.popover) {
+                this.popover = null;
+                this.popIdx = -1;
+                c2?.notify?.();
+                return;
+              }
+              if (activeInput.value()) {
+                activeInput.set_value("");
+                c2?.notify?.();
+                return;
+              }
+              if (canEscapeClose) {
+                closeProjectHome();
+                c2?.notify?.();
               }
               return;
             }
-            if (nk.key === "up" || nk.key === "arrowup") {
-              c2?.stop_propagation?.();
-              if (actions.length > 0) {
-                this.popIdx = this.popIdx <= 0 ? actions.length - 1 : (this.popIdx - 1) % actions.length;
-                const scrollIdx = this._popScrollIndexMap[this.popIdx] ?? this.popIdx;
-                this.popScroll?.scroll_to_item?.(scrollIdx);
-                c2.notify();
-              }
-              return;
-            }
-            if (nk.key === "enter" && !typing) {
-              c2?.stop_propagation?.();
-              const act = (this.popIdx >= 0 ? actions[this.popIdx] : actions[0]) || actions[0];
-              if (act) act(c2);
-              return;
-            }
-          }
-          if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
-            if (!this.popover && nk.key === "enter") {
-              c2?.stop_propagation?.();
-              this.launch(c2);
-              return;
-            }
-            if (nk.key >= "1" && nk.key <= "6" && isOnline) {
-              const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
-              if (nextAg) {
+            if (this.popover) {
+              const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
+              if (nk.key === "down" || nk.key === "arrowdown") {
                 c2?.stop_propagation?.();
-                this.agent = nextAg;
-                if (this.popover === "agent") {
-                  this.popover = null;
-                  this.popIdx = -1;
+                if (actions.length > 0) {
+                  this.popIdx = this.popIdx < 0 ? 0 : (this.popIdx + 1) % actions.length;
+                  const scrollIdx = this._popScrollIndexMap[this.popIdx] ?? this.popIdx;
+                  this.popScroll?.scroll_to_item?.(scrollIdx);
+                  c2?.notify?.();
                 }
-                c2.notify();
+                return;
+              }
+              if (nk.key === "up" || nk.key === "arrowup") {
+                c2?.stop_propagation?.();
+                if (actions.length > 0) {
+                  this.popIdx = this.popIdx <= 0 ? actions.length - 1 : (this.popIdx - 1) % actions.length;
+                  const scrollIdx = this._popScrollIndexMap[this.popIdx] ?? this.popIdx;
+                  this.popScroll?.scroll_to_item?.(scrollIdx);
+                  c2?.notify?.();
+                }
+                return;
+              }
+              if (nk.key === "enter" && !typing) {
+                c2?.stop_propagation?.();
+                const act = (this.popIdx >= 0 ? actions[this.popIdx] : actions[0]) || actions[0];
+                if (act) act(c2);
+                return;
               }
             }
-          }
-        })
-        .child(
-          v_flex()
-            .size_full()
-            .px(20)
-            .pt(20)
-            .pb(14)
-            .justify_between()
-            .items_center()
-            // Top balancing spacer so the hero stage sits at true vertical center
-            .child(div().h(28).w_full())
-            // Vertically centered 620px Creation Hero Stage (CLS=0)
-            .child(
-              v_flex()
-                .flex_1()
-                .w_full()
-                .max_w(620)
-                .justify_center()
-                .items_center()
-                .child(
-                  v_flex()
-                    .id("ph-hero-box")
-                    .relative()
-                    .w_full()
-                    .gap(12)
-                    // Masthead Row (32px fixed height)
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .h(32)
-                        .items_center()
-                        .justify_between()
-                        .gap(12)
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(9)
-                            .items_center()
-                            .child(
-                              renderProjectIcon(proj.name, {
-                                size: 20,
-                                c,
-                                showFavicons,
-                                color: (proj.color as Color | null) || null,
-                                faviconPath: proj.faviconPath,
-                                faviconMachine: proj.faviconMachine ?? null,
-                                icon: proj.icon || null,
-                                seed: proj.repoIdentity || proj.projectId || proj.name,
-                                isScratch: false,
-                              })
-                            )
-                            .child(
-                              flexTruncateText(proj.name, {
-                                size: Math.round(UI.fsTitle * 1.3),
-                                weight: "semibold",
-                                color: c.fg,
-                              })
-                            )
-                            .when(isSingleRemote, (el) =>
-                              el.child(
-                                renderHostPill(c, {
-                                  id: "ph-single-host-pill",
-                                  machine: binding.machine,
-                                  online: isOnline,
-                                  size: "sm",
-                                })
-                              )
-                            )
-                        )
-                        .when(!isMultiMachine, (el) =>
-                          el.child(
-                            zedIconBtn(c, {
-                              id: "ph-link-machine",
-                              icon: "plus",
-                              tip: t("projectHome.addAnotherMachine"),
-                              quiet: true,
-                              size: 26,
-                              iconSize: 13,
-                              onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
+            if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
+              if (!this.popover && nk.key === "enter") {
+                c2?.stop_propagation?.();
+                this.launch(c2);
+                return;
+              }
+              if (nk.key >= "1" && nk.key <= "6" && isOnline) {
+                const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
+                if (nextAg) {
+                  c2?.stop_propagation?.();
+                  this.agent = nextAg;
+                  if (this.popover === "agent") {
+                    this.popover = null;
+                    this.popIdx = -1;
+                  }
+                  c2?.notify?.();
+                }
+              }
+            }
+          },
+        }
+      ).child(
+        v_flex()
+          .size_full()
+          .px(20)
+          .pt(20)
+          .pb(14)
+          .justify_between()
+          .items_center()
+          // Top balancing spacer so the hero stage sits at true vertical center
+          .child(div().h(28).w_full())
+          // Vertically centered 620px Creation Hero Stage (CLS=0)
+          .child(
+            v_flex()
+              .flex_1()
+              .w_full()
+              .max_w(620)
+              .justify_center()
+              .items_center()
+              .child(
+                v_flex()
+                  .id("ph-hero-box")
+                  .relative()
+                  .w_full()
+                  .gap(12)
+                  // Masthead Row (32px fixed height)
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .h(32)
+                      .items_center()
+                      .justify_between()
+                      .gap(12)
+                      .child(
+                        h_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .gap(9)
+                          .items_center()
+                          .child(
+                            renderProjectIcon(proj.name, {
+                              size: 20,
+                              c,
+                              showFavicons,
+                              color: (proj.color as Color | null) || null,
+                              faviconPath: proj.faviconPath,
+                              faviconMachine: proj.faviconMachine ?? null,
+                              icon: proj.icon || null,
+                              seed: proj.repoIdentity || proj.projectId || proj.name,
+                              isScratch: false,
                             })
                           )
+                          .child(
+                            flexTruncateText(proj.name, {
+                              size: Math.round(UI.fsTitle * 1.3),
+                              weight: "semibold",
+                              color: c.fg,
+                            })
+                          )
+                          .when(isSingleRemote, (el) =>
+                            el.child(
+                              renderHostPill(c, {
+                                id: "ph-single-host-pill",
+                                machine: binding.machine,
+                                online: isOnline,
+                                size: "sm",
+                              })
+                            )
+                          )
+                      )
+                      .when(!isMultiMachine, (el) =>
+                        el.child(
+                          zedIconBtn(c, {
+                            id: "ph-link-machine",
+                            icon: "plus",
+                            tip: t("projectHome.addAnotherMachine"),
+                            quiet: true,
+                            size: 26,
+                            iconSize: 13,
+                            onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
+                          })
                         )
-                        .when(isMultiMachine, (el) => {
-                          const mOpen = machinePopOpen;
-                          const machineTrigger = h_flex()
-                            .id("ph-trigger-machine")
+                      )
+                      .when(isMultiMachine, (el) => {
+                        const mOpen = machinePopOpen;
+                        const machineLabel = formatBindingLabel(binding, proj.bindings);
+                        const machineTrigger = zedInteractive(
+                          h_flex()
                             .size_full()
                             .px(9)
                             .gap(6)
@@ -2258,11 +2303,9 @@ export default class KeepProjectHome extends View {
                             .justify_between()
                             .bg(mOpen ? c.selected : c.chrome)
                             .when(mOpen, (e2) => e2.border_b(2).border_color(c.focusBorder))
-                            .cursor_pointer()
                             .hover((sh) => {
                               if (!mOpen) sh.bg(c.hover);
                             })
-                            .on_click((_e, c2) => this.togglePopover("machine", c2))
                             .child(
                               h_flex()
                                 .flex_1()
@@ -2277,7 +2320,7 @@ export default class KeepProjectHome extends View {
                                     .text_color(isOnline ? c.muted : c.blocked)
                                 )
                                 .child(
-                                  flexTruncateText(formatBindingLabel(binding, proj.bindings), {
+                                  flexTruncateText(machineLabel, {
                                     size: UI.fsControl,
                                     weight: "medium",
                                     color: c.fg,
@@ -2297,37 +2340,44 @@ export default class KeepProjectHome extends View {
                                 .h(11)
                                 .flex_none()
                                 .text_color(mOpen ? c.fg : c.dim)
-                            );
-                          return el.child(
-                            Popup.new("ph-pop-wrap-machine", machineTrigger)
-                              .w(narrowHome ? 156 : 212)
-                              .h(30)
-                              .anchor("top_right")
-                              .when(machinePopOpen, (p) =>
-                                p.content(
-                                  this.wrapPopoverContent(
-                                    "machine",
-                                    false,
-                                    this.renderMachinePopover(proj, binding, wEff, hEff)
-                                  )
+                            ),
+                          {
+                            id: "ph-trigger-machine",
+                            role: "button",
+                            label: machineLabel,
+                            onClick: (_e, c2) => this.togglePopover("machine", c2),
+                          }
+                        );
+                        return el.child(
+                          Popup.new("ph-pop-wrap-machine", machineTrigger)
+                            .w(narrowHome ? 156 : 212)
+                            .h(30)
+                            .anchor("top_right")
+                            .when(machinePopOpen, (p) =>
+                              p.content(
+                                this.wrapPopoverContent(
+                                  "machine",
+                                  false,
+                                  this.renderMachinePopover(proj, binding, wEff, hEff)
                                 )
                               )
-                          );
-                        })
-                    )
-                    // Row 1: Fixed-Slot Carbon Action Bar (h=36)
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .h(36)
-                        .gap(6)
-                        .items_stretch()
-                        // Slot 1: Agent Trigger
-                        .child(
-                          (() => {
-                            const agOpen = agentPopOpen;
-                            const agentTrigger = h_flex()
-                              .id("ph-trigger-agent")
+                            )
+                        );
+                      })
+                  )
+                  // Row 1: Fixed-Slot Carbon Action Bar (h=36)
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .h(36)
+                      .gap(6)
+                      .items_stretch()
+                      // Slot 1: Agent Trigger
+                      .child(
+                        (() => {
+                          const agOpen = agentPopOpen;
+                          const agentTrigger = zedInteractive(
+                            h_flex()
                               .size_full()
                               .px(10)
                               .gap(7)
@@ -2337,12 +2387,9 @@ export default class KeepProjectHome extends View {
                               .when(agOpen && !flipHeroPopUp, (el) => el.border_b(2).border_color(c.focusBorder))
                               .when(agOpen && flipHeroPopUp, (el) => el.border_t(2).border_color(c.focusBorder))
                               .when(isOnline, (el) =>
-                                el
-                                  .cursor_pointer()
-                                  .hover((sh) => {
-                                    if (!agOpen) sh.bg(c.hover);
-                                  })
-                                  .on_click((_e, c2) => this.togglePopover("agent", c2))
+                                el.hover((sh) => {
+                                  if (!agOpen) sh.bg(c.hover);
+                                })
                               )
                               .child(
                                 h_flex()
@@ -2365,38 +2412,47 @@ export default class KeepProjectHome extends View {
                                   .h(11)
                                   .flex_none()
                                   .text_color(agOpen ? c.fg : c.dim)
-                              );
-                            return Popup.new("ph-pop-wrap-agent", agentTrigger)
-                              .w(narrowHome ? 124 : 148)
-                              .h(36)
-                              .anchor(flipHeroPopUp ? "bottom_left" : "top_left")
-                              .when(agentPopOpen, (p) =>
-                                p.content(
-                                  this.wrapPopoverContent(
-                                    "agent",
-                                    flipHeroPopUp,
-                                    this.renderAgentPopover(hEff, flipHeroPopUp)
-                                  )
+                              ),
+                            {
+                              id: "ph-trigger-agent",
+                              role: "button",
+                              label: curAgent.name,
+                              enabled: isOnline,
+                              cursorPointer: isOnline,
+                              onClick: (_e, c2) => this.togglePopover("agent", c2),
+                            }
+                          );
+                          return Popup.new("ph-pop-wrap-agent", agentTrigger)
+                            .w(narrowHome ? 124 : 148)
+                            .h(36)
+                            .anchor(flipHeroPopUp ? "bottom_left" : "top_left")
+                            .when(agentPopOpen, (p) =>
+                              p.content(
+                                this.wrapPopoverContent(
+                                  "agent",
+                                  flipHeroPopUp,
+                                  this.renderAgentPopover(hEff, flipHeroPopUp)
                                 )
-                              );
-                          })()
-                        )
-                        // Slot 2: Local | Worktree Segment
-                        .when(effIsGit, (el) =>
-                          el.child(
-                            h_flex()
-                              .id("ph-slot-mode")
-                              .w(narrowHome ? 128 : 156)
-                              .h(36)
-                              .bg(isOnline ? c.raised : c.chrome)
-                              .children(
-                                [
-                                  { val: "local" as const, label: t("newThread.modeLocalShort") },
-                                  { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
-                                ].map((opt) => {
-                                  const on = mode === opt.val;
-                                  return h_flex()
-                                    .id(`ph-mode-${opt.val}`)
+                              )
+                            );
+                        })()
+                      )
+                      // Slot 2: Local | Worktree Segment
+                      .when(effIsGit, (el) =>
+                        el.child(
+                          h_flex()
+                            .id("ph-slot-mode")
+                            .w(narrowHome ? 128 : 156)
+                            .h(36)
+                            .bg(isOnline ? c.raised : c.chrome)
+                            .children(
+                              [
+                                { val: "local" as const, label: t("newThread.modeLocalShort") },
+                                { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
+                              ].map((opt) => {
+                                const on = mode === opt.val;
+                                return zedTab(
+                                  h_flex()
                                     .w(narrowHome ? 64 : 78)
                                     .h_full()
                                     .items_center()
@@ -2404,17 +2460,9 @@ export default class KeepProjectHome extends View {
                                     .bg(isOnline && on ? c.selected : "#00000000")
                                     .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
                                     .when(isOnline, (e2) =>
-                                      e2
-                                        .cursor_pointer()
-                                        .hover((sh) => {
-                                          if (!on) sh.bg(c.hover);
-                                        })
-                                        .on_click((_e, c2) => {
-                                          setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
-                                          this.popover = null;
-                                          this.popIdx = -1;
-                                          c2.notify();
-                                        })
+                                      e2.hover((sh) => {
+                                        if (!on) sh.bg(c.hover);
+                                      })
                                     )
                                     .child(
                                       div()
@@ -2422,124 +2470,144 @@ export default class KeepProjectHome extends View {
                                         .font_medium()
                                         .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
                                         .child(opt.label)
-                                    );
-                                })
-                              )
-                          )
-                        )
-                        // Slot 3: Constant flex-1 Base/Checkout Slot
-                        .child(slotBaseEl())
-                        // Slot 4: Start CTA
-                        .child(
-                          zedBtn(c, {
-                            id: "ph-cta-start",
-                            label: t("newThread.start"),
-                            icon: "play",
-                            kbd: "↵",
-                            variant: "primary",
-                            flush: true,
-                            minW: narrowHome ? 88 : 104,
-                            disabled: !isOnline || this._submitting,
-                            onClick: (_e, c2) => this.launch(c2),
-                          })
-                        )
-                    )
-                    // Row 2: Carbon Left-Aligned Input Row (h=34) with permanently mounted 30px clear slot
-                    .child(
-                      h_flex()
-                        .id("ph-input-row")
-                        .w_full()
-                        .h(34)
-                        .items_center()
-                        .bg(isOnline ? c.inputBg : c.chrome)
-                        .when(isInputFocused(activeInput, cx) && isOnline, (el) =>
-                          el.border_b(2).border_color(c.focusBorder)
-                        )
-                        .child(
-                          div()
-                            .w(68)
-                            .pl(10)
-                            .flex_none()
-                            .text_size(UI.fsSub)
-                            .font_medium()
-                            .text_color(isOnline ? c.muted : c.dim)
-                            .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
-                        )
-                        .child(
-                          Input.new(activeInput)
-                            .flex_1()
-                            .min_w(0)
-                            .h_full()
-                            .text_size(UI.fsControl)
-                            .text_color(isOnline ? c.fg : c.dim)
-                            .when(isWt && hasTyped && Boolean(hostCodeFont().family), (el) =>
-                              el.font_family(hostCodeFont().family as string)
+                                    ),
+                                  {
+                                    id: `ph-mode-${opt.val}`,
+                                    label: opt.label,
+                                    selected: on,
+                                    enabled: isOnline,
+                                    cursorPointer: isOnline,
+                                    onClick: (_e, c2) => {
+                                      setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
+                                      this.popover = null;
+                                      this.popIdx = -1;
+                                      c2?.notify?.();
+                                    },
+                                  }
+                                );
+                              })
                             )
                         )
-                        .child(
-                          h_flex()
-                            .id("ph-input-clear")
-                            .w(30)
-                            .h_full()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .when(hasTyped && isOnline, (el) =>
-                              el
-                                .cursor_pointer()
+                      )
+                      // Slot 3: Constant flex-1 Base/Checkout Slot
+                      .child(slotBaseEl())
+                      // Slot 4: Start CTA
+                      .child(
+                        zedBtn(c, {
+                          id: "ph-cta-start",
+                          label: t("newThread.start"),
+                          icon: "play",
+                          kbd: "↵",
+                          variant: "primary",
+                          flush: true,
+                          minW: narrowHome ? 88 : 104,
+                          disabled: !isOnline || this._submitting,
+                          onClick: (_e, c2) => this.launch(c2),
+                        })
+                      )
+                  )
+                  // Row 2: Carbon Left-Aligned Input Row (h=34) with permanently mounted 30px clear slot
+                  .child(
+                    h_flex()
+                      .id("ph-input-row")
+                      .w_full()
+                      .h(34)
+                      .items_center()
+                      .bg(isOnline ? c.inputBg : c.chrome)
+                      .when(isInputFocused(activeInput, cx) && isOnline, (el) =>
+                        el.border_b(2).border_color(c.focusBorder)
+                      )
+                      .child(
+                        div()
+                          .w(68)
+                          .pl(10)
+                          .flex_none()
+                          .text_size(UI.fsSub)
+                          .font_medium()
+                          .text_color(isOnline ? c.muted : c.dim)
+                          .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
+                      )
+                      .child(
+                        zedInputField(c, activeInput, cx, {
+                          id: "ph-active-input",
+                          quiet: true,
+                          noFocusBorder: true,
+                          enabled: isOnline,
+                          flex: true,
+                          hFull: true,
+                          textSize: UI.fsControl,
+                          textColor: isOnline ? c.fg : c.dim,
+                          fontFamily: isWt && hasTyped ? hostCodeFont().family : null,
+                        })
+                      )
+                      .child(
+                        h_flex()
+                          .id("ph-input-clear")
+                          .w(30)
+                          .h_full()
+                          .flex_none()
+                          .items_center()
+                          .justify_center()
+                          .when(hasTyped && isOnline, () =>
+                            zedInteractive(
+                              h_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
                                 .tooltip(t("projectHome.clearInput"))
                                 .hover((sh) => sh.bg(c.hover))
-                                .on_click((_e, c2) => {
+                                .child(svg(I("x")).w(12).h(12).text_color(c.dim)),
+                              {
+                                id: "ph-input-clear",
+                                role: "button",
+                                label: t("projectHome.clearInput"),
+                                onClick: (_e, c2) => {
                                   activeInput.set_value("");
                                   activeInput.focus();
-                                  c2.notify();
-                                })
-                                .child(svg(I("x")).w(12).h(12).text_color(c.dim))
+                                  c2?.notify?.();
+                                },
+                              }
                             )
-                        )
-                    )
-                    // Permanently reserved 32px feedback slot (0.0px shift)
-                    .child(
-                      (() => {
-                        const slotEl = feedbackSlot();
-                        return h_flex()
-                          .w_full()
-                          .h(32)
-                          .items_center()
-                          .when(Boolean(slotEl), (el) => el.child(slotEl!));
-                      })()
-                    )
-                )
-            )
-            // Bottom Corners (28px single-line height)
-            .child(
-              h_flex()
-                .w_full()
-                .max_w(1120)
-                .h(28)
-                .items_center()
-                .justify_between()
-                .gap(12)
-                .child(
-                  h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(4)
-                    .items_center()
-                    .child(
+                          )
+                      )
+                  )
+                  // Permanently reserved 32px feedback slot (0.0px shift)
+                  .child(
+                    (() => {
+                      const slotEl = feedbackSlot();
+                      return h_flex()
+                        .w_full()
+                        .h(32)
+                        .items_center()
+                        .when(Boolean(slotEl), (el) => el.child(slotEl!));
+                    })()
+                  )
+              )
+          )
+          // Bottom Corners (28px single-line height)
+          .child(
+            h_flex()
+              .w_full()
+              .max_w(1120)
+              .h(28)
+              .items_center()
+              .justify_between()
+              .gap(12)
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(4)
+                  .items_center()
+                  .child(
+                    zedInteractive(
                       h_flex()
-                        .id("ph-copy-path")
                         .h(26)
                         .px(6)
                         .max_w(240)
                         .items_center()
-                        .cursor_pointer()
                         .hover((sh) => sh.bg(c.hover))
                         .tooltip(binding.folder)
-                        .on_click((_e, c2) => {
-                          copyToClipboard(binding.folder, c2);
-                          showToast(t("projectHome.pathCopied"));
-                        })
                         .child(
                           flexTruncateText(
                             binding.machine
@@ -2547,66 +2615,75 @@ export default class KeepProjectHome extends View {
                               : this.shortFolder(binding.folder),
                             { size: UI.fsMeta, color: c.dim, fontFamily: hostCodeFont().family }
                           )
-                        )
+                        ),
+                      {
+                        id: "ph-copy-path",
+                        role: "button",
+                        label: binding.folder,
+                        onClick: (_e, c2) => {
+                          copyToClipboard(binding.folder, c2);
+                          showToast(t("projectHome.pathCopied"));
+                        },
+                      }
                     )
-                    .when(effIsGit, (el) =>
-                      el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
-                        h_flex()
-                          .h(26)
-                          .px(4)
-                          .gap(5)
-                          .items_center()
-                          .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.dim))
-                          .child(
-                            flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
-                              size: UI.fsMeta,
-                              color: c.dim,
-                              fontFamily: hostCodeFont().family,
+                  )
+                  .when(effIsGit, (el) =>
+                    el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                      h_flex()
+                        .h(26)
+                        .px(4)
+                        .gap(5)
+                        .items_center()
+                        .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.dim))
+                        .child(
+                          flexTruncateText(binding.currentBranch || cachedInfo?.current || "HEAD", {
+                            size: UI.fsMeta,
+                            color: c.dim,
+                            fontFamily: hostCodeFont().family,
+                          })
+                        )
+                        .when(binding.dirty, (e2) =>
+                          e2.child(
+                            div()
+                              .id("ph-footer-dirty-dot")
+                              .w(6)
+                              .h(6)
+                              .rounded_full()
+                              .bg(c.blocked)
+                              .tooltip(t("projectHome.dirtyFiles"))
+                          )
+                        )
+                        .when(Number(binding.aheadCount) > 0, (e2) =>
+                          e2.child(
+                            zedPill(c, {
+                              id: "ph-footer-ahead",
+                              label: t("projectHome.aheadCount", { n: binding.aheadCount }),
+                              tone: "done",
+                              size: "xs",
                             })
                           )
-                          .when(binding.dirty, (e2) =>
-                            e2.child(
-                              div()
-                                .id("ph-footer-dirty-dot")
-                                .w(6)
-                                .h(6)
-                                .rounded_full()
-                                .bg(c.blocked)
-                                .tooltip(t("projectHome.dirtyFiles"))
-                            )
-                          )
-                          .when(Number(binding.aheadCount) > 0, (e2) =>
-                            e2.child(
-                              zedPill(c, {
-                                id: "ph-footer-ahead",
-                                label: t("projectHome.aheadCount", { n: binding.aheadCount }),
-                                tone: "done",
-                                size: "xs",
-                              })
-                            )
-                          )
-                      )
+                        )
                     )
-                    .when(effIsGit && worktreeList.length > 0, (el) => {
-                      const wtTrigger = h_flex()
-                        .id("ph-trigger-worktrees")
+                  )
+                  .when(effIsGit && worktreeList.length > 0, (el) => {
+                    const wtLabel = t("projectHome.worktreesCount", { n: worktreeList.length });
+                    const wtTrigger = zedInteractive(
+                      h_flex()
                         .h(26)
                         .px(6)
                         .gap(4)
                         .items_center()
                         .bg(wtPopOpen ? c.selected : "#00000000")
                         .when(wtPopOpen, (e2) => e2.border_t(2).border_color(c.focusBorder))
-                        .cursor_pointer()
                         .hover((sh) => {
                           if (!wtPopOpen) sh.bg(c.hover);
                         })
-                        .on_click((_e, c2) => this.togglePopover("worktrees", c2))
                         .child(
                           div()
                             .text_size(UI.fsMeta)
                             .when(wtPopOpen, (e2) => e2.font_medium())
                             .text_color(wtPopOpen ? c.fg : c.dim)
-                            .child(t("projectHome.worktreesCount", { n: worktreeList.length }))
+                            .child(wtLabel)
                         )
                         .child(
                           svg(I(wtPopOpen ? "chevron-down" : "chevron-up"))
@@ -2614,105 +2691,110 @@ export default class KeepProjectHome extends View {
                             .h(10)
                             .flex_none()
                             .text_color(wtPopOpen ? c.fg : c.dim)
-                        );
-                      return el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
-                        Popup.new("ph-pop-wrap-worktrees", wtTrigger)
-                          .flex_none()
-                          .anchor("bottom_left")
-                          .when(wtPopOpen, (p) =>
-                            p.content(
-                              this.wrapPopoverContent(
-                                "worktrees",
-                                true,
-                                this.renderWorktreesPopover(proj, binding, buckets, wEff, hEff)
-                              )
+                        ),
+                      {
+                        id: "ph-trigger-worktrees",
+                        role: "button",
+                        label: wtLabel,
+                        onClick: (_e, c2) => this.togglePopover("worktrees", c2),
+                      }
+                    );
+                    return el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                      Popup.new("ph-pop-wrap-worktrees", wtTrigger)
+                        .flex_none()
+                        .anchor("bottom_left")
+                        .when(wtPopOpen, (p) =>
+                          p.content(
+                            this.wrapPopoverContent(
+                              "worktrees",
+                              true,
+                              this.renderWorktreesPopover(proj, binding, buckets, wEff, hEff)
                             )
                           )
+                        )
+                    );
+                  })
+              )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .items_center()
+                  .when(buckets.all.length > 0, (el) => {
+                    const tokens: Element[] = [];
+                    if (narrowHome) {
+                      tokens.push(
+                        div()
+                          .text_size(UI.fsMeta)
+                          .text_color(thPopOpen || buckets.attn > 0 ? c.fg : c.dim)
+                          .child(t("projectHome.threadsTotal", { n: buckets.all.length }))
                       );
-                    })
-                )
-                .child(
-                  h_flex()
-                    .flex_none()
-                    .items_center()
-                    .when(buckets.all.length > 0, (el) => {
-                      const tokens: Element[] = [];
-                      if (narrowHome) {
+                    } else {
+                      if (buckets.attn > 0) {
+                        tokens.push(
+                          h_flex()
+                            .gap(5)
+                            .items_center()
+                            .child(div().w(6).h(6).rounded_full().bg(c.blocked))
+                            .child(
+                              div()
+                                .text_size(UI.fsMeta)
+                                .font_medium()
+                                .text_color(c.fg)
+                                .child(`${t("projectHome.threadsAttn")} ${buckets.attn}`)
+                            )
+                        );
+                      }
+                      if (buckets.working > 0) {
+                        if (tokens.length > 0) {
+                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                        }
+                        tokens.push(
+                          h_flex()
+                            .gap(5)
+                            .items_center()
+                            .child(div().w(6).h(6).rounded_full().bg(c.working))
+                            .child(
+                              div()
+                                .text_size(UI.fsMeta)
+                                .text_color(thPopOpen ? c.fg : c.muted)
+                                .child(`${t("badge.working")} ${buckets.working}`)
+                            )
+                        );
+                      }
+                      if (buckets.active > 0) {
+                        if (tokens.length > 0) {
+                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                        }
                         tokens.push(
                           div()
                             .text_size(UI.fsMeta)
-                            .text_color(thPopOpen || buckets.attn > 0 ? c.fg : c.dim)
-                            .child(t("projectHome.threadsTotal", { n: buckets.all.length }))
+                            .text_color(thPopOpen ? c.fg : c.muted)
+                            .child(`${t("projectHome.threadsActive")} ${buckets.active}`)
                         );
-                      } else {
-                        if (buckets.attn > 0) {
-                          tokens.push(
-                            h_flex()
-                              .gap(5)
-                              .items_center()
-                              .child(div().w(6).h(6).rounded_full().bg(c.blocked))
-                              .child(
-                                div()
-                                  .text_size(UI.fsMeta)
-                                  .font_medium()
-                                  .text_color(c.fg)
-                                  .child(`${t("projectHome.threadsAttn")} ${buckets.attn}`)
-                              )
-                          );
-                        }
-                        if (buckets.working > 0) {
-                          if (tokens.length > 0) {
-                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                          }
-                          tokens.push(
-                            h_flex()
-                              .gap(5)
-                              .items_center()
-                              .child(div().w(6).h(6).rounded_full().bg(c.working))
-                              .child(
-                                div()
-                                  .text_size(UI.fsMeta)
-                                  .text_color(thPopOpen ? c.fg : c.muted)
-                                  .child(`${t("badge.working")} ${buckets.working}`)
-                              )
-                          );
-                        }
-                        if (buckets.active > 0) {
-                          if (tokens.length > 0) {
-                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                          }
-                          tokens.push(
-                            div()
-                              .text_size(UI.fsMeta)
-                              .text_color(thPopOpen ? c.fg : c.muted)
-                              .child(`${t("projectHome.threadsActive")} ${buckets.active}`)
-                          );
-                        }
-                        if (buckets.dormant > 0) {
-                          if (tokens.length > 0) {
-                            tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
-                          }
-                          tokens.push(
-                            div()
-                              .text_size(UI.fsMeta)
-                              .text_color(thPopOpen ? c.fg : c.dim)
-                              .child(`${t("projectHome.threadsDormant")} ${buckets.dormant}`)
-                          );
-                        }
                       }
-                      const thTrigger = h_flex()
-                        .id("ph-trigger-threads")
+                      if (buckets.dormant > 0) {
+                        if (tokens.length > 0) {
+                          tokens.push(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"));
+                        }
+                        tokens.push(
+                          div()
+                            .text_size(UI.fsMeta)
+                            .text_color(thPopOpen ? c.fg : c.dim)
+                            .child(`${t("projectHome.threadsDormant")} ${buckets.dormant}`)
+                        );
+                      }
+                    }
+                    const thTrigger = zedInteractive(
+                      h_flex()
                         .h(26)
                         .px(6)
                         .gap(5)
                         .items_center()
                         .bg(thPopOpen ? c.selected : "#00000000")
                         .when(thPopOpen, (e2) => e2.border_t(2).border_color(c.focusBorder))
-                        .cursor_pointer()
                         .hover((sh) => {
                           if (!thPopOpen) sh.bg(c.hover);
                         })
-                        .on_click((_e, c2) => this.togglePopover("threads", c2))
                         .children(tokens)
                         .child(
                           svg(I(thPopOpen ? "chevron-down" : "chevron-up"))
@@ -2720,33 +2802,40 @@ export default class KeepProjectHome extends View {
                             .h(10)
                             .flex_none()
                             .text_color(thPopOpen ? c.fg : c.dim)
-                        );
-                      return el.child(
-                        Popup.new("ph-pop-wrap-threads", thTrigger)
-                          .flex_none()
-                          .anchor("bottom_right")
-                          .when(thPopOpen, (p) =>
-                            p.content(
-                              this.wrapPopoverContent(
-                                "threads",
-                                true,
-                                this.renderThreadsPopover(proj, buckets, wEff, hEff)
-                              )
+                        ),
+                      {
+                        id: "ph-trigger-threads",
+                        role: "button",
+                        label: t("projectHome.threadsTotal", { n: buckets.all.length }),
+                        onClick: (_e, c2) => this.togglePopover("threads", c2),
+                      }
+                    );
+                    return el.child(
+                      Popup.new("ph-pop-wrap-threads", thTrigger)
+                        .flex_none()
+                        .anchor("bottom_right")
+                        .when(thPopOpen, (p) =>
+                          p.content(
+                            this.wrapPopoverContent(
+                              "threads",
+                              true,
+                              this.renderThreadsPopover(proj, buckets, wEff, hEff)
                             )
                           )
-                      );
-                    })
-                    .when(buckets.all.length === 0, (el) =>
-                      el.child(
-                        h_flex()
-                          .gap(4)
-                          .items_center()
-                          .child(zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter"))
-                      )
+                        )
+                    );
+                  })
+                  .when(buckets.all.length === 0, (el) =>
+                    el.child(
+                      h_flex()
+                        .gap(4)
+                        .items_center()
+                        .child(zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter"))
                     )
-                )
-            )
-        );
-    });
+                  )
+              )
+          )
+      );
+    }, this._scope);
   }
 }

@@ -26,6 +26,7 @@ import {
   fileTabKey,
   fileExtensionOf,
   fileExtensionColor,
+  zedScrollRegion,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { ViewScope } from "../../src/keep_types.ts";
@@ -37,7 +38,11 @@ export default class KeepFilePicker extends View {
   at!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-file-picker",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     bindPopupEscapeKey(cx);
     this.at = -1;
     this.handle = cx.focus_handle();
@@ -139,85 +144,88 @@ export default class KeepFilePicker extends View {
           )
           .when(files.length > 0, (el) =>
             el.child(
-              v_flex()
-                .id("fp-list")
-                .track_scroll(this.scroll!)
-                .w_full()
-                .when(needsScroll, (x) => x.h(listH).overflow_hidden().overflow_y_scrollbar())
-                .py(3)
-                .children(
-                  files.map((ft, idx) => {
-                    const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
-                    const ext = fileExtensionOf(ft.name);
-                    const ec = fileExtensionColor(c, ext);
-                    const key = fileTabKey(ft.path, ft.machine);
-                    return zedRailRow(c, {
-                      id: `fp-row-${idx}-${key}`,
-                      h: 30,
-                      px: 9,
-                      railColor: isActive ? c.selRail : "#00000000",
-                      bg: isActive ? c.selected : this.at === idx ? c.hover : "#00000000",
-                      hoverBg: isActive ? c.selected : c.hover,
-                      onClick: () => selectIdx(idx),
-                      child: h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(6)
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(6)
-                            .items_center()
-                            .child(
-                              div()
-                                .flex_none()
-                                .text_size(Math.max(8.5, UI.fsMeta - 1))
-                                .font_semibold()
-                                .text_color(ec)
-                                .child(ext)
-                            )
-                            .child(
-                              flexTruncateText(ft.name, {
-                                size: UI.fsSub,
-                                weight: isActive ? "semibold" : "medium",
-                                color: isActive ? c.fg : c.muted,
-                                childEl: div()
-                                  .when(ft.preview, (el2) => el2.italic())
-                                  .text_size(UI.fsSub)
-                                  .when(isActive, (el2) => el2.font_semibold())
-                                  .when(!isActive, (el2) => el2.font_medium())
-                                  .text_color(isActive ? c.fg : c.muted)
-                                  .truncate()
-                                  .child(ft.name),
+              zedScrollRegion(
+                v_flex()
+                  .w_full()
+                  .when(needsScroll, (x) => x.h(listH).overflow_hidden().overflow_y_scrollbar())
+                  .py(3)
+                  .children(
+                    files.map((ft, idx) => {
+                      const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
+                      const ext = fileExtensionOf(ft.name);
+                      const ec = fileExtensionColor(c, ext);
+                      const key = fileTabKey(ft.path, ft.machine);
+                      return zedRailRow(c, {
+                        id: `fp-row-${idx}-${key}`,
+                        h: 30,
+                        px: 9,
+                        railColor: isActive ? c.selRail : "#00000000",
+                        bg: isActive ? c.selected : this.at === idx ? c.hover : "#00000000",
+                        hoverBg: isActive ? c.selected : c.hover,
+                        onClick: () => selectIdx(idx),
+                        child: h_flex()
+                          .w_full()
+                          .items_center()
+                          .justify_between()
+                          .gap(6)
+                          .child(
+                            h_flex()
+                              .flex_1()
+                              .min_w(0)
+                              .gap(6)
+                              .items_center()
+                              .child(
+                                div()
+                                  .flex_none()
+                                  .text_size(Math.max(8.5, UI.fsMeta - 1))
+                                  .font_semibold()
+                                  .text_color(ec)
+                                  .child(ext)
+                              )
+                              .child(
+                                flexTruncateText(ft.name, {
+                                  size: UI.fsSub,
+                                  weight: isActive ? "semibold" : "medium",
+                                  color: isActive ? c.fg : c.muted,
+                                  childEl: div()
+                                    .when(ft.preview, (el2) => el2.italic())
+                                    .text_size(UI.fsSub)
+                                    .when(isActive, (el2) => el2.font_semibold())
+                                    .when(!isActive, (el2) => el2.font_medium())
+                                    .text_color(isActive ? c.fg : c.muted)
+                                    .truncate()
+                                    .child(ft.name),
+                                })
+                              )
+                          )
+                          .when(mode !== "secondary", (el2) =>
+                            el2.child(
+                              zedIconBtn(c, {
+                                id: `fp-close-${idx}`,
+                                icon: "x",
+                                tip: t("common.close"),
+                                size: 18,
+                                iconSize: 11,
+                                quiet: true,
+                                onMouseDown: (_ev, c2) => c2.stop_propagation(),
+                                onClick: (_ev, c2) => {
+                                  c2.stop_propagation();
+                                  const remaining = closeFileTab(tabId, ft.path, ft.machine).files.length;
+                                  if (remaining === 0) {
+                                    focusActiveTerminalPane(tabId);
+                                    closePopupAction(p, "action");
+                                  } else c2.notify();
+                                },
                               })
                             )
-                        )
-                        .when(mode !== "secondary", (el2) =>
-                          el2.child(
-                            zedIconBtn(c, {
-                              id: `fp-close-${idx}`,
-                              icon: "x",
-                              tip: t("common.close"),
-                              size: 18,
-                              iconSize: 11,
-                              quiet: true,
-                              onMouseDown: (_ev, c2) => c2.stop_propagation(),
-                              onClick: (_ev, c2) => {
-                                c2.stop_propagation();
-                                const remaining = closeFileTab(tabId, ft.path, ft.machine).files.length;
-                                if (remaining === 0) {
-                                  focusActiveTerminalPane(tabId);
-                                  closePopupAction(p, "action");
-                                } else c2.notify();
-                              },
-                            })
-                          )
-                        ),
-                    });
-                  })
-                )
+                          ),
+                      });
+                    })
+                  ),
+                "fp-list",
+                this.scroll,
+                { trackScroll: true }
+              )
             )
           )
           .when(mode !== "secondary" && files.length > 1, (el) =>
@@ -250,6 +258,6 @@ export default class KeepFilePicker extends View {
             )
           ),
       });
-    });
+    }, this._scope);
   }
 }

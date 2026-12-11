@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import {
   focused,
   spaces,
@@ -51,6 +51,8 @@ import {
   openFileInStage,
   pinFileTab,
   fileTabKey,
+  zedVirtualList,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import { FILE_LINK_REQUEST_KEY, readFileLinkRequest, splitLinkParentAndName } from "../../src/keep_links.ts";
@@ -119,7 +121,7 @@ export default class KeepFiles extends View {
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-files" });
     this._loader = new AsyncLoader({
       view: this,
       fields: { loading: "loading", loadingMore: "loadingMore", showLoading: undefined, error: "loadError" },
@@ -429,8 +431,10 @@ export default class KeepFiles extends View {
           this.wasVisible = false;
           this.stopWatch();
         }
+        setQaScopeMeta(this._scope, { visible: false, busy: false });
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this.loading || this.loadingMore) });
 
       const { cwd, on } = this.activeLoc();
       const k = rootKeyFor(on, cwd);
@@ -667,14 +671,35 @@ export default class KeepFiles extends View {
                   )
                 )
                 .when(displayEntries.length > 0, (el) =>
-                  el
-                    .child(
-                      v_virtual_list(
-                        "keep-files-list",
-                        displayEntries.length,
-                        36,
-                        (i) => displayEntries[i] || String(i),
-                        (range) =>
+                  el.child(
+                    (() => {
+                      const onItemClick = (entry: string, c2: KeepCx | Context | null | undefined) => {
+                        if (!entry || !c2) return;
+                        if (entry === "__LOAD_MORE__") {
+                          c2.spawn?.(async (c3: AsyncContext) => this.loadMore(c3));
+                        } else if (entry.endsWith("/")) {
+                          const sub = childPath(this.cwd || "/", entry);
+                          c2.spawn?.(async (c3: AsyncContext) => {
+                            await this.loadFiles(sub, c3);
+                            c3.notify();
+                          });
+                        } else {
+                          const now = Date.now();
+                          const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
+                          this._lastClickEntry = entry;
+                          this._lastClickAt = now;
+                          this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
+                        }
+                      };
+                      return zedVirtualList({
+                        id: "keep-files-list",
+                        itemCount: displayEntries.length,
+                        rowHeight: 36,
+                        keyFn: (i) => displayEntries[i] || String(i),
+                        items: displayEntries.map((e) => ({ key: e, id: e, label: e })),
+                        scrollbar: true,
+                        onSelect: (v, c2) => onItemClick(String(v ?? ""), c2),
+                        renderRange: (range) =>
                           displayEntries.slice(range.start, range.end).map((entry, offset) => {
                             const idx = range.start + offset;
                             if (entry === "__LOAD_MORE__") {
@@ -732,34 +757,18 @@ export default class KeepFiles extends View {
                                   .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
                               )
                               .child(
-                                flexTruncateText(entry, { size: UI.fsControl, color: isActiveInStage ? c.fg : c.muted })
+                                flexTruncateText(entry, {
+                                  size: UI.fsControl,
+                                  color: isActiveInStage ? c.fg : c.muted,
+                                })
                               )
                               .when(isOpenInStage && !isActiveInStage, (el2) =>
                                 el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
                               );
-                          })
-                      )
-                        .size_full()
-                        .on_item_click((entry, c2) => {
-                          if (!entry) return;
-                          if (entry === "__LOAD_MORE__") {
-                            c2.spawn(async (c3) => this.loadMore(c3));
-                          } else if (entry.endsWith("/")) {
-                            const sub = childPath(this.cwd || "/", entry);
-                            c2.spawn(async (c3) => {
-                              await this.loadFiles(sub, c3);
-                              c3.notify();
-                            });
-                          } else {
-                            const now = Date.now();
-                            const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
-                            this._lastClickEntry = entry;
-                            this._lastClickAt = now;
-                            this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
-                          }
-                        })
-                    )
-                    .child(Scrollbar.vertical("keep-files-list").viewport_from_layout().absolute().inset_0())
+                          }),
+                      });
+                    })()
+                  )
                 )
             )
             .when(this.hasMore && !q, (el) =>
@@ -794,6 +803,6 @@ export default class KeepFiles extends View {
               )
             )
         );
-    });
+    }, this._scope);
   }
 }

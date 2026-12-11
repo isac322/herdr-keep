@@ -3,11 +3,49 @@
 
 import { div, svg } from "gpui-kit";
 import type { ClickEvent, Color, Context, Element, FocusHandle, KeyEvent, MouseButtonEvent } from "gpui-kit";
-import { h_flex, v_flex, Input, type InputState } from "gpui-base";
-import { settings as hostSettings, theme, shared, checking } from "herdr";
+import {
+  h_flex,
+  v_flex,
+  Input,
+  Editor,
+  TextView,
+  Scrollbar,
+  v_virtual_list,
+  type InputState,
+  type EditorState,
+} from "gpui-base";
+import { settings as hostSettings, theme, shared, setShared, checking } from "herdr";
 import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
 import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
-import type { KeepCx, NormalizedKey, ThemePalette, TimerProvider, ViewScope } from "./keep_types.ts";
+import {
+  createAction,
+  createToggle,
+  createSelection,
+  createDisclosure,
+  createTextField,
+  createOverlay,
+  createVirtualList,
+  createReorder,
+  createInlineEdit,
+  createCodeEditor,
+  createStepper,
+  definePrimitive,
+} from "./keep_ui_sdk.ts";
+import type {
+  KeepCx,
+  NormalizedKey,
+  QaBridgePeerMeta,
+  QaBridgeSessionLike,
+  QaBridgeViewOpts,
+  QaFrameCollector,
+  QaNodeRole,
+  ThemePalette,
+  TimerProvider,
+  UiActionMeta,
+  UiAllowFn,
+  UiPrimitiveInstance,
+  ViewScope,
+} from "./keep_types.ts";
 
 export interface FrameSnapshot {
   shared: Map<string, unknown>;
@@ -21,7 +59,378 @@ export interface FrameSnapshot {
   core: Record<string, any>;
 }
 
+interface QaScopeSlot {
+  view: Record<string, any> | null | undefined;
+  cx: KeepCx | Record<string, any> | null | undefined;
+  opts: QaBridgeViewOpts;
+  session: QaBridgeSessionLike | null;
+  loading: boolean;
+  missing: boolean;
+  closed: boolean;
+  notifyPending?: boolean;
+  notifyTask?: { cancel?: () => void } | null;
+}
+
 let _frameSnap: FrameSnapshot | null = null;
+let _qaFrame: QaFrameCollector | null = null;
+let _qaPokeSeq = 0;
+const _qaSlots = new Map<ViewScope, QaScopeSlot>();
+
+function qaNowMs(): number {
+  const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+  return perf && typeof perf.now === "function" ? perf.now() : Date.now();
+}
+
+function qaTaskOptions(slot: QaScopeSlot): { owner: unknown } | undefined {
+  return slot.view ? { owner: slot.view } : undefined;
+}
+
+function scheduleQaTimerAfter(
+  timerAfter: (ms: number, cb: (cTimer: Record<string, any>) => void, opts?: { owner: unknown }) => any,
+  cb: (cTimer: Record<string, any>) => void,
+  taskOpts: { owner: unknown } | undefined
+): any {
+  if (!taskOpts) return timerAfter(0, cb);
+  try {
+    return timerAfter(0, cb, taskOpts);
+  } catch {
+    return timerAfter(0, cb);
+  }
+}
+
+function spawnWithQaOwner(
+  spawnFn: (fn: (cAsync: Record<string, any>) => Promise<void> | void, opts?: { owner: unknown }) => any,
+  fn: (cAsync: Record<string, any>) => Promise<void> | void,
+  taskOpts: { owner: unknown } | undefined
+): any {
+  if (!taskOpts) return spawnFn(fn);
+  try {
+    return spawnFn(fn, taskOpts);
+  } catch {
+    return spawnFn(fn);
+  }
+}
+
+function notifyQaSlot(slot: QaScopeSlot): void {
+  if (slot.closed) return;
+  const cAny = slot.cx as Record<string, any> | null | undefined;
+  if (!cAny) return;
+  const taskOpts = qaTaskOptions(slot);
+  let notified = false;
+  if (typeof cAny.notify === "function") {
+    try {
+      cAny.notify();
+      notified = true;
+    } catch {}
+  }
+  let timerScheduled = Boolean(slot.notifyPending);
+  if (typeof cAny.timer?.after === "function") {
+    if (!slot.notifyPending) {
+      slot.notifyPending = true;
+      try {
+        slot.notifyTask = scheduleQaTimerAfter(
+          (ms, cb, opts) => cAny.timer.after(ms, cb, opts),
+          (cTimer: Record<string, any>) => {
+            slot.notifyPending = false;
+            slot.notifyTask = null;
+            if (slot.closed) return;
+            try {
+              cTimer?.notify?.();
+            } catch {}
+          },
+          taskOpts
+        );
+        timerScheduled = true;
+      } catch {
+        slot.notifyPending = false;
+        slot.notifyTask = null;
+      }
+    } else {
+      timerScheduled = true;
+    }
+  }
+  if (!notified && !timerScheduled && typeof cAny.spawn === "function") {
+    try {
+      spawnWithQaOwner(
+        (fn, opts) => cAny.spawn(fn, opts),
+        async (cAsync: Record<string, any>) => {
+          if (slot.closed) return;
+          try {
+            cAsync?.notify?.();
+          } catch {}
+        },
+        taskOpts
+      );
+    } catch {}
+  }
+  // Wake stack/inactive child views (e.g. panel-body) in live herdr-app QA sessions
+  // where view-local cx.notify() without an X11 event does not schedule an immediate redraw.
+  if (!slot.opts.qaTransport && typeof setShared === "function") {
+    try {
+      setShared("keep.ui_bridge.poke", ++_qaPokeSeq);
+    } catch {}
+  }
+}
+
+function spawnQaSlot(slot: QaScopeSlot, fn: (cAsync: Record<string, any>) => Promise<void> | void): any {
+  if (slot.closed || typeof fn !== "function") return null;
+  const cAny = slot.cx as Record<string, any> | null | undefined;
+  const taskOpts = qaTaskOptions(slot);
+  if (cAny && typeof cAny.spawn === "function") {
+    try {
+      return spawnWithQaOwner(
+        (cb, opts) => cAny.spawn(cb, opts),
+        async (cAsync: Record<string, any>) => {
+          if (slot.closed) return;
+          await fn(cAsync);
+        },
+        taskOpts
+      );
+    } catch {
+      if (typeof cAny.timer?.after === "function") {
+        let canceled = false;
+        let innerTask: { cancel?: () => void } | null = null;
+        try {
+          const timerTask = scheduleQaTimerAfter(
+            (ms, cb, opts) => cAny.timer.after(ms, cb, opts),
+            (cTimer: Record<string, any>) => {
+              if (canceled || slot.closed) return;
+              if (typeof cTimer?.spawn === "function") {
+                try {
+                  innerTask = spawnWithQaOwner(
+                    (cb, opts) => cTimer.spawn(cb, opts),
+                    async (cAsync: Record<string, any>) => {
+                      if (canceled || slot.closed) return;
+                      await fn(cAsync);
+                    },
+                    taskOpts
+                  );
+                  return;
+                } catch {}
+              }
+              void Promise.resolve()
+                .then(() => (canceled || slot.closed ? undefined : fn(cTimer || cAny)))
+                .catch(() => {});
+            },
+            taskOpts
+          );
+          return {
+            cancel: () => {
+              canceled = true;
+              try {
+                timerTask?.cancel?.();
+              } catch {}
+              try {
+                innerTask?.cancel?.();
+              } catch {}
+            },
+          };
+        } catch {}
+      }
+    }
+  }
+  let canceled = false;
+  const fallbackCx: Record<string, any> = {
+    stop_propagation: () => {},
+    notify: () => notifyQaSlot(slot),
+    spawn: (nested: (cAsync: Record<string, any>) => Promise<void> | void) => spawnQaSlot(slot, nested),
+    sleep: (ms = 0) => {
+      const st = (globalThis as { setTimeout?: (cb: () => void, delay: number) => unknown }).setTimeout;
+      return typeof st === "function"
+        ? new Promise<void>((resolve) => {
+            st(resolve, Math.max(0, Number(ms) || 0));
+          })
+        : Promise.resolve();
+    },
+  };
+  Promise.resolve()
+    .then(() => (canceled || slot.closed ? undefined : fn(fallbackCx)))
+    .catch(() => {});
+  return {
+    cancel: () => {
+      canceled = true;
+    },
+  };
+}
+
+function startQaSessionLoad(slot: QaScopeSlot): void {
+  if (slot.loading || slot.missing || slot.closed || slot.session) return;
+  if (typeof checking === "function" && checking()) return;
+  slot.loading = true;
+  import("./keep_ui_bridge.ts")
+    .then((mod) => {
+      slot.loading = false;
+      if (slot.closed || slot.session) return;
+      const transport =
+        slot.opts.qaTransport ||
+        new mod.KeepClientQaTransport({
+          session: slot.opts.bridgeSession || "default",
+          clientName: slot.opts.modName || "herdr-keep",
+          autoReconnect: slot.opts.autoReconnect ?? true,
+        });
+      const modName =
+        slot.opts.modName ||
+        (slot.view && typeof slot.view === "object" ? String(slot.view._modName || "") : "") ||
+        "keep-mod";
+      const instanceId = slot.opts.instanceId || modName;
+      slot.session = new mod.UiBridgeSession({
+        instanceId,
+        modName,
+        slot: slot.opts.slot ?? null,
+        overlay: slot.opts.overlay ?? null,
+        modal: Boolean(slot.opts.modal),
+        visible: slot.opts.visible !== false,
+        transport,
+        notify: () => notifyQaSlot(slot),
+        spawn: (fn) => spawnQaSlot(slot, fn),
+      });
+      notifyQaSlot(slot);
+    })
+    .catch(() => {
+      slot.loading = false;
+      slot.missing = true;
+    });
+}
+
+export function getQaFrameCollector(): QaFrameCollector | null {
+  return _qaFrame;
+}
+
+function resolveKeyEvent(key: string, m: UiActionMeta): KeyEvent {
+  return (m.ev && typeof (m.ev as any).key === "string" ? m.ev : { ...(m.ev || {}), key }) as KeyEvent;
+}
+
+function mountPrimitive<
+  P extends Record<string, any>,
+  S extends Record<string, any>,
+  A extends Record<string, (...args: any[]) => any>,
+>(
+  id: string | null | undefined,
+  factory: (nodeId: string, p: P) => UiPrimitiveInstance<S, A>,
+  opts: P
+): UiPrimitiveInstance<S, A> {
+  const prim = factory(id || "", opts);
+  if (_qaFrame && id) {
+    _qaFrame.register(prim.toQaNode());
+  }
+  return prim;
+}
+
+const createScrollRegionPrimitive = definePrimitive({
+  name: "scroll-region",
+  role: "scroll",
+  state: (p: { label?: string | null; meta?: Record<string, unknown> }) => ({
+    label: p.label ?? null,
+    enabled: true,
+  }),
+  api: () => ({}),
+  actions: () => ["scroll_to"],
+  dispatch: (action, payload, { props, meta }) => {
+    if (action === "scroll_to") {
+      (props as { onScrollTo: (offset: number, cx: any) => void }).onScrollTo(
+        Number(payload?.value ?? 0) || 0,
+        meta.cx
+      );
+      return { handled: true };
+    }
+    return { handled: false };
+  },
+  describe: (p) => ({
+    label: p.label ?? null,
+    ...(p.meta ? { meta: p.meta } : {}),
+  }),
+});
+
+export function setQaScopeMeta(scope: ViewScope | null | undefined, patch: Partial<QaBridgePeerMeta>): void {
+  if (!scope) return;
+  const slot = _qaSlots.get(scope);
+  if (!slot) return;
+  if (patch.visible !== undefined) slot.opts.visible = patch.visible;
+  if (patch.modal !== undefined) slot.opts.modal = patch.modal;
+  if (patch.slot !== undefined) slot.opts.slot = patch.slot;
+  if (patch.overlay !== undefined) slot.opts.overlay = patch.overlay;
+  slot.session?.setMeta(patch);
+}
+
+export function zedInertRegion<T>(inert: boolean, fn: () => T): T {
+  if (!_qaFrame) return fn();
+  _qaFrame.pushInert(inert);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popInert();
+  }
+}
+
+export function zedParentScope<T>(parentId: string | null | undefined, fn: () => T): T {
+  if (!_qaFrame || !parentId || typeof _qaFrame.pushParent !== "function") return fn();
+  _qaFrame.pushParent(parentId);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popParent?.();
+  }
+}
+
+export function zedHoverGroup<T>(parentId: string | null | undefined, fn: () => T): T {
+  if (!_qaFrame || !parentId) return fn();
+  const hasParent = typeof _qaFrame.pushParent === "function";
+  if (hasParent) _qaFrame.pushParent!(parentId);
+  _qaFrame.pushHoverParent(parentId);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popHoverParent();
+    if (hasParent) _qaFrame.popParent?.();
+  }
+}
+
+export function zedDisclosureBody<T>(expanded: boolean, fn: () => T, parentId?: string | null): T {
+  if (!_qaFrame) return fn();
+  const hasParent = Boolean(parentId && typeof _qaFrame.pushParent === "function");
+  if (hasParent) _qaFrame.pushParent!(parentId!);
+  _qaFrame.pushCollapsed(!expanded);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popCollapsed();
+    if (hasParent) _qaFrame.popParent?.();
+  }
+}
+
+export function zedScrollRegion(
+  el: Element,
+  id: string,
+  scrollHandle: any,
+  opts?: {
+    qaId?: string | null;
+    onScrollTo?: (offset: number, cx: any) => void;
+    onScrollWheel?: ((ev: any, cx: any) => void) | null;
+    trackScroll?: boolean;
+    label?: string | null;
+    meta?: Record<string, unknown>;
+  }
+): Element {
+  let out = el.id(id);
+  if (opts?.trackScroll && scrollHandle && typeof (out as any).track_scroll === "function") {
+    out = (out as any).track_scroll(scrollHandle);
+  }
+  if (opts?.onScrollWheel && typeof (out as any).on_scroll_wheel === "function") {
+    out = (out as any).on_scroll_wheel(opts.onScrollWheel);
+  }
+  const onScrollTo =
+    opts?.onScrollTo ||
+    ((offset: number, c2: any) => {
+      scrollHandle?.scroll_to_item?.(offset);
+      c2?.notify?.();
+    });
+  mountPrimitive(opts?.qaId ?? id, createScrollRegionPrimitive, {
+    label: opts?.label ?? null,
+    meta: opts?.meta,
+    onScrollTo,
+  } as any);
+  return out;
+}
 
 export function getActiveFrameSnapshot(): FrameSnapshot | null {
   return _frameSnap;
@@ -31,7 +440,7 @@ export function getActiveFrameSnapshot(): FrameSnapshot | null {
  * Pins Host FFI reads (`shared`, `settings`, `theme`, `window`, etc.) for the duration
  * of a single synchronous UI render pass. Re-entrant: nested calls share the outer snapshot.
  */
-export function withFrameSnapshot<T>(fn: () => T): T {
+export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
   if (_frameSnap !== null) return fn();
   _frameSnap = {
     shared: new Map<string, unknown>(),
@@ -44,9 +453,30 @@ export function withFrameSnapshot<T>(fn: () => T): T {
     raw: {},
     core: {},
   };
+  const slot = scope ? (_qaSlots.get(scope) ?? null) : null;
+  let activeSession: QaBridgeSessionLike | null = null;
+  let t0 = 0;
+  if (slot && !slot.closed && !(typeof checking === "function" && checking())) {
+    if (!slot.session && !slot.loading && !slot.missing) {
+      if (slot.opts.qaTransport || frameShared("keep.ui_bridge.enabled") === true) {
+        startQaSessionLoad(slot);
+      }
+    }
+    activeSession = slot.session;
+    if (activeSession) {
+      t0 = qaNowMs();
+      activeSession.beginFrame();
+      _qaFrame = activeSession.collector;
+    }
+  }
   try {
     return fn();
   } finally {
+    if (activeSession) {
+      _qaFrame = null;
+      const elapsedMs = Math.max(0, qaNowMs() - t0);
+      activeSession.endFrame(elapsedMs);
+    }
     _frameSnap = null;
   }
 }
@@ -380,7 +810,8 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
  */
 export function createViewScope(
   view: Record<string, any> | null | undefined,
-  cx: KeepCx | Record<string, any> | null | undefined
+  cx: KeepCx | Record<string, any> | null | undefined,
+  opts?: QaBridgeViewOpts | null
 ): ViewScope {
   if (view && typeof view === "object") {
     view._closed = false;
@@ -391,6 +822,18 @@ export function createViewScope(
   let closed = false;
   let gen = 0;
   const cxAny = cx as Record<string, any> | null | undefined;
+  const qaSlot: QaScopeSlot | null =
+    opts || (typeof shared === "function" && shared("keep.ui_bridge.enabled") === true)
+      ? {
+          view,
+          cx,
+          opts: opts || {},
+          session: null,
+          loading: false,
+          missing: false,
+          closed: false,
+        }
+      : null;
 
   const scope: ViewScope = {
     get closed() {
@@ -474,6 +917,19 @@ export function createViewScope(
       if (closed) return;
       closed = true;
       gen++;
+      if (qaSlot) {
+        qaSlot.closed = true;
+        qaSlot.notifyPending = false;
+        try {
+          qaSlot.notifyTask?.cancel?.();
+        } catch {}
+        qaSlot.notifyTask = null;
+        _qaSlots.delete(scope);
+        try {
+          qaSlot.session?.dispose();
+        } catch {}
+        qaSlot.session = null;
+      }
       if (view && typeof view === "object") {
         view._closed = true;
       }
@@ -496,6 +952,15 @@ export function createViewScope(
       }
     },
   };
+  if (qaSlot) {
+    _qaSlots.set(scope, qaSlot);
+    if (
+      !(typeof checking === "function" && checking()) &&
+      (qaSlot.opts.qaTransport || (typeof shared === "function" && shared("keep.ui_bridge.enabled") === true))
+    ) {
+      startQaSessionLoad(qaSlot);
+    }
+  }
   return scope;
 }
 
@@ -1099,6 +1564,557 @@ export function flexRowClipped({
 // Shared Option B (Carbon-Style) & Shadow Primitives
 // ---------------------------------------------------------------------------
 
+function registerTextFieldPrimitive(
+  id: string,
+  input: InputState,
+  opts: {
+    cx?: KeepCx | Context | null;
+    focused?: boolean;
+    label?: string | null;
+    placeholder?: string | null;
+    onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    onChange?: ((nextValue: string) => void) | null;
+    enabled?: boolean;
+    visible?: boolean;
+    allow?: UiAllowFn<any>;
+    meta?: Record<string, unknown>;
+  }
+): UiPrimitiveInstance<any, any> | null {
+  if (!id || !input) return null;
+  let value = "";
+  let focused = Boolean(opts.focused);
+  if (_qaFrame) {
+    try {
+      value = typeof input.value === "function" ? String(input.value() ?? "") : "";
+    } catch {}
+    focused = opts.focused ?? isInputFocused(input, opts.cx ?? null);
+  }
+  return mountPrimitive(id, createTextField, {
+    label: opts.label ?? null,
+    placeholder: opts.placeholder ?? null,
+    value,
+    focused,
+    enabled: opts.enabled ?? true,
+    allow: opts.allow,
+    meta: opts.meta,
+    onSetValue: (text: string, typeOpts: { replace: boolean }, m: UiActionMeta) => {
+      const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
+      const next = typeOpts.replace ? text : cur + text;
+      input.set_value?.(next);
+      opts.onChange?.(next);
+      m.cx?.notify?.();
+    },
+    onClear: (m: UiActionMeta) => {
+      input.set_value?.("");
+      opts.onChange?.("");
+      m.cx?.notify?.();
+    },
+    onFocus: (m: UiActionMeta) => {
+      try {
+        input.focus?.();
+        setInputFocusTracked(input, true);
+      } catch {}
+      m.cx?.notify?.();
+    },
+    onBlur: (m: UiActionMeta) => {
+      try {
+        (input as any).blur?.();
+        setInputFocusTracked(input, false);
+      } catch {}
+      m.cx?.notify?.();
+    },
+    ...(opts.onKeyDown
+      ? {
+          onKey: (key: string, m: UiActionMeta) => opts.onKeyDown?.(resolveKeyEvent(key, m), (m.cx ?? {}) as Context),
+        }
+      : {}),
+  });
+}
+
+export interface ZedInteractiveSpec {
+  id: string;
+  role?: QaNodeRole;
+  label?: string | null;
+  value?: string | boolean | number | null;
+  enabled?: boolean;
+  visible?: boolean;
+  selected?: boolean;
+  checked?: boolean;
+  focused?: boolean;
+  focusHandle?: FocusHandle | null;
+  cx?: KeepCx | Context | null;
+  keyContext?: string | null;
+  actions?: Array<{ name: string; handler: (ev: any, cx: Context) => void }>;
+  cursorPointer?: boolean;
+  hoverParentId?: string | null;
+  requiresHover?: boolean;
+  confirmRequired?: boolean;
+  stopProp?: boolean;
+  meta?: Record<string, unknown>;
+  allow?: UiAllowFn<any>;
+  onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+  onDoubleClick?: ((ev: any, cx: Context) => void) | null;
+  onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+  onMiddleClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+  onMouseDownLeft?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+  onMouseDownOut?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+  onWindowMouseMove?: ((ev: any, cx: Context) => void) | null;
+  onWindowMouseUp?: ((ev: any, cx: Context) => void) | null;
+  onHover?: ((hovered: boolean, cx: Context) => void) | null;
+  onFocus?: ((cx: Context) => void) | null;
+  onBlur?: ((cx: Context) => void) | null;
+  onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+}
+
+export function zedInteractive(el: Element, spec: ZedInteractiveSpec): Element {
+  let out = el.id(spec.id);
+  const enabled = spec.enabled !== false;
+  let isFocused = Boolean(spec.focused);
+  if (_qaFrame && !spec.focused && spec.focusHandle && spec.cx) {
+    try {
+      isFocused = Boolean(
+        typeof (spec.focusHandle as any).is_focused === "function" && (spec.focusHandle as any).is_focused(spec.cx)
+      );
+    } catch {}
+  }
+  const prim = mountPrimitive(spec.id, createAction, {
+    role: spec.role || "button",
+    label: spec.label ?? null,
+    value: spec.value ?? null,
+    enabled,
+    visible: spec.visible !== false,
+    selected: spec.selected,
+    checked: spec.checked,
+    focused: isFocused,
+    hoverParentId: spec.hoverParentId,
+    requiresHover: spec.requiresHover,
+    confirmRequired: spec.confirmRequired,
+    meta: spec.meta,
+    allow: spec.allow,
+    onClick: spec.onClick
+      ? (m: UiActionMeta) => spec.onClick?.((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context)
+      : null,
+    onDoubleClick: spec.onDoubleClick
+      ? (m: UiActionMeta) => spec.onDoubleClick?.(m.ev ?? {}, (m.cx ?? {}) as Context)
+      : null,
+    onRightClick: spec.onRightClick
+      ? (m: UiActionMeta) => spec.onRightClick?.((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+    onMiddleClick: spec.onMiddleClick
+      ? (m: UiActionMeta) => spec.onMiddleClick?.((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+    onMouseDownLeft: spec.onMouseDownLeft
+      ? (m: UiActionMeta) => spec.onMouseDownLeft?.((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+    onMouseDownOut: spec.onMouseDownOut
+      ? (m: UiActionMeta) => spec.onMouseDownOut?.((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+    onHover: spec.onHover ? (hov: boolean, m: UiActionMeta) => spec.onHover?.(hov, (m.cx ?? {}) as Context) : null,
+    onFocus: spec.onFocus
+      ? (m: UiActionMeta) => spec.onFocus?.((m.cx ?? {}) as Context)
+      : spec.focusHandle
+        ? () => spec.focusHandle?.focus?.()
+        : null,
+    onBlur: spec.onBlur ? (m: UiActionMeta) => spec.onBlur?.((m.cx ?? {}) as Context) : null,
+    onKey: spec.onKeyDown
+      ? (key: string, m: UiActionMeta) => spec.onKeyDown?.(resolveKeyEvent(key, m), (m.cx ?? {}) as Context)
+      : null,
+  });
+
+  if (spec.cursorPointer ?? (enabled && Boolean(spec.onClick || spec.onDoubleClick || spec.onRightClick))) {
+    out = out.cursor_pointer();
+  }
+  if (spec.focusHandle) out = out.track_focus(spec.focusHandle);
+  if (spec.keyContext) out = out.key_context(spec.keyContext);
+  if (spec.actions) {
+    for (const actSpec of spec.actions) {
+      out = out.on_action(actSpec.name, actSpec.handler);
+    }
+  }
+  if (enabled && (spec.stopProp || spec.onMouseDownLeft)) {
+    out = out.on_mouse_down("left", (ev, cx) => {
+      if (spec.stopProp) cx?.stop_propagation?.();
+      if (spec.onMouseDownLeft) {
+        prim.invoke("mouse_down_left", {}, { ev, cx, source: "user" });
+      }
+    });
+  }
+  if (enabled && (spec.onClick || spec.onDoubleClick)) {
+    out = out.on_click((ev, cx) => {
+      if (spec.stopProp) cx?.stop_propagation?.();
+      if (spec.onDoubleClick && (ev as any)?.click_count >= 2) {
+        prim.invoke("double_click", {}, { ev, cx, source: "user" });
+      } else if (spec.onClick) {
+        prim.invoke("click", {}, { ev, cx, source: "user" });
+      }
+    });
+  }
+  if (enabled && spec.onMiddleClick) {
+    out = out.on_mouse_down("middle", (ev, cx) => {
+      cx?.stop_propagation?.();
+      prim.invoke("middle_click", {}, { ev, cx, source: "user" });
+    });
+  }
+  if (enabled && spec.onRightClick) {
+    out = out.on_mouse_down("right", (ev, cx) => {
+      cx?.stop_propagation?.();
+      prim.invoke("right_click", {}, { ev, cx, source: "user" });
+    });
+  }
+  if (spec.onMouseDownOut) {
+    out = out.on_mouse_down_out((ev, cx) => {
+      prim.invoke("dismiss", {}, { ev, cx, source: "user" });
+    });
+  }
+  if (spec.onWindowMouseMove) out = out.on_window_mouse_move(spec.onWindowMouseMove);
+  if (spec.onWindowMouseUp) out = out.on_window_mouse_up("left", spec.onWindowMouseUp);
+  if (spec.onHover) {
+    out = out.on_hover((hov, cx) => {
+      prim.invoke("hover", { value: Boolean(hov) }, { cx, source: "user" });
+    });
+  }
+  if (spec.onKeyDown) {
+    out = out.on_key_down((ev, cx) => {
+      prim.invoke("key", { key: String((ev as any)?.key ?? "") }, { ev, cx, source: "user" });
+    });
+  }
+  return out;
+}
+
+export function zedTab(el: Element, spec: Omit<ZedInteractiveSpec, "role"> & { selected?: boolean }): Element {
+  let themed = el.role("tab").aria_selected(Boolean(spec.selected));
+  if (spec.label) themed = themed.accessibility_label(spec.label);
+  return zedInteractive(themed, { ...spec, role: "tab", cursorPointer: spec.cursorPointer ?? true });
+}
+
+export function zedListRow(el: Element, spec: Omit<ZedInteractiveSpec, "role"> & { hoverParent?: boolean }): Element {
+  return zedInteractive(el, {
+    ...spec,
+    role: "row",
+    cursorPointer: spec.cursorPointer ?? Boolean(spec.onClick || spec.onHover || spec.onRightClick),
+  });
+}
+
+export function zedDisclosureHeader(
+  el: Element,
+  spec: {
+    id: string;
+    label: string;
+    expanded: boolean;
+    enabled?: boolean;
+    stopProp?: boolean;
+    meta?: Record<string, unknown>;
+    allow?: UiAllowFn<any>;
+    onHover?: ((hovered: boolean, cx: Context) => void) | null;
+    onToggle: (cx: Context) => void;
+  }
+): Element {
+  const enabled = spec.enabled !== false;
+  const prim = mountPrimitive(spec.id, createDisclosure, {
+    label: spec.label,
+    expanded: spec.expanded,
+    enabled,
+    allow: spec.allow,
+    meta: spec.meta,
+    onToggle: (_nextExpanded: boolean, m: UiActionMeta) => spec.onToggle((m.cx ?? {}) as Context),
+  });
+  let out = el.id(spec.id).role("button").aria_selected(spec.expanded);
+  if (spec.label) out = out.accessibility_label(spec.label);
+  if (spec.onHover) out = out.on_hover(spec.onHover);
+  if (enabled) {
+    if (spec.stopProp) {
+      out = out.on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
+    }
+    out = out.cursor_pointer().on_click((ev, cx) => {
+      if (spec.stopProp) cx?.stop_propagation?.();
+      prim.invoke("toggle", {}, { ev, cx, source: "user" });
+    });
+  }
+  return out;
+}
+
+export function zedVirtualList({
+  id,
+  itemCount,
+  rowHeight,
+  keyFn,
+  renderRange,
+  items,
+  label = null,
+  selectedKey = null,
+  scrollHandle = null,
+  scrollbar = false,
+  opacity = 1,
+  allow,
+  meta,
+  onSelect = null,
+  onScrollToItem = null,
+}: {
+  id: string;
+  itemCount: number;
+  rowHeight: number;
+  keyFn: (index: number) => string;
+  renderRange: (range: { start: number; end: number }) => Element[];
+  items: Array<{ key: string; id?: string; label?: string }>;
+  label?: string | null;
+  selectedKey?: string | null;
+  scrollHandle?: any;
+  scrollbar?: boolean;
+  opacity?: number;
+  allow?: UiAllowFn<any>;
+  meta?: Record<string, unknown>;
+  onSelect?: ((key: string, cx: Context) => void) | null;
+  onScrollToItem?: ((index: number, itemKey: string | undefined, cx: Context) => void) | null;
+}): Element {
+  const prim = mountPrimitive(id, createVirtualList, {
+    label,
+    items: items.map((it) => ({ id: it.id || it.key, key: it.key, label: it.label ?? it.key })),
+    allow,
+    meta: { selectedKey, ...meta },
+    onSelect: onSelect ? (key: string, m: UiActionMeta) => onSelect(key, (m.cx ?? {}) as Context) : null,
+    onScrollTo: scrollHandle
+      ? (offset: number, m: UiActionMeta) => {
+          scrollHandle.scroll_to_item?.(offset);
+          m.cx?.notify?.();
+        }
+      : null,
+    onScrollToItem: onScrollToItem
+      ? (index: number, itemKey: string | undefined, m: UiActionMeta) =>
+          onScrollToItem(index, itemKey, (m.cx ?? {}) as Context)
+      : scrollHandle
+        ? (index: number, _k: string | undefined, m: UiActionMeta) => {
+            scrollHandle.scroll_to_item?.(index);
+            m.cx?.notify?.();
+          }
+        : null,
+  });
+  let listEl: any = v_virtual_list(id, itemCount, rowHeight, keyFn, renderRange).size_full();
+  if (opacity !== 1) listEl = listEl.opacity(opacity);
+  if (scrollHandle && typeof listEl.track_scroll === "function") listEl = listEl.track_scroll(scrollHandle);
+  if (onSelect) {
+    listEl = listEl.on_item_click((key: string, c2: Context) =>
+      prim.invoke("select", { itemKey: String(key ?? "") }, { cx: c2, source: "user" })
+    );
+  }
+  if (!scrollbar) return listEl as Element;
+  return div()
+    .relative()
+    .size_full()
+    .child(listEl as Element)
+    .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0());
+}
+
+export function zedReorderStrip(
+  el: Element,
+  spec: {
+    id: string;
+    qaId?: string | null;
+    label?: string | null;
+    items: Array<{ key: string; label?: string }>;
+    scrollHandle?: any;
+    trackScroll?: boolean;
+    meta?: Record<string, unknown>;
+    onReorder: (fromKey: string, toKey: string, after: boolean, cx: Context) => void;
+    onWindowMouseMove?: ((ev: any, cx: Context) => void) | null;
+    onWindowMouseUp?: ((ev: any, cx: Context) => void) | null;
+    onScrollWheel?: ((ev: any, cx: Context) => void) | null;
+    onScrollTo?: ((offset: number, cx: Context) => void) | null;
+    onScrollToItem?: ((index: number, itemKey: string | undefined, cx: Context) => void) | null;
+  }
+): Element {
+  let out: any = el.id(spec.id);
+  if (spec.trackScroll && spec.scrollHandle && typeof out.track_scroll === "function") {
+    out = out.track_scroll(spec.scrollHandle);
+  }
+  if (spec.onWindowMouseMove) out = out.on_window_mouse_move(spec.onWindowMouseMove);
+  if (spec.onWindowMouseUp) out = out.on_window_mouse_up("left", spec.onWindowMouseUp);
+  if (spec.onScrollWheel) out = out.on_scroll_wheel(spec.onScrollWheel);
+
+  const qId = spec.qaId ?? spec.id;
+  if (_qaFrame && qId) {
+    mountPrimitive(qId, createReorder, {
+      label: spec.label ?? null,
+      items: spec.items,
+      meta: spec.meta,
+      onReorder: (fromKey: string, toKey: string, after: boolean, m: UiActionMeta) =>
+        spec.onReorder(fromKey, toKey, after, (m.cx || {}) as Context),
+      onScrollTo: spec.onScrollTo
+        ? (offset: number, m: UiActionMeta) => spec.onScrollTo?.(offset, (m.cx || {}) as Context)
+        : spec.scrollHandle
+          ? (offset: number, m: UiActionMeta) => {
+              spec.scrollHandle.scroll_to_item?.(offset);
+              m.cx?.notify?.();
+            }
+          : null,
+      onScrollToItem: spec.onScrollToItem
+        ? (index: number, itemKey: string | undefined, m: UiActionMeta) =>
+            spec.onScrollToItem?.(index, itemKey, (m.cx || {}) as Context)
+        : spec.scrollHandle
+          ? (index: number, _k: string | undefined, m: UiActionMeta) => {
+              spec.scrollHandle.scroll_to_item?.(index);
+              m.cx?.notify?.();
+            }
+          : null,
+    });
+  }
+  return out as Element;
+}
+
+export function zedCodeEditor({
+  id,
+  editorState,
+  label = null,
+  fontFamily = null,
+  fontSize,
+  flex = true,
+  readOnly = false,
+  focused = false,
+  onChange = null,
+  onKeyDown = null,
+  meta,
+}: {
+  id: string;
+  editorState: EditorState | any;
+  label?: string | null;
+  fontFamily?: string | null;
+  fontSize: number;
+  flex?: boolean;
+  readOnly?: boolean;
+  focused?: boolean;
+  onChange?: ((nextValue: string) => void) | null;
+  onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+  meta?: Record<string, unknown>;
+}): Element {
+  let el: any = Editor.new(editorState).text_size(fontSize);
+  if (fontFamily) el = el.font_family(fontFamily);
+  if (flex) el = el.flex_1().min_w(0).w_full();
+  if (_qaFrame && id && editorState) {
+    let value = "";
+    try {
+      value =
+        typeof editorState.value === "function"
+          ? String(editorState.value() ?? "")
+          : typeof editorState.text === "function"
+            ? String(editorState.text() ?? "")
+            : "";
+    } catch {}
+    mountPrimitive(id, createCodeEditor, {
+      label,
+      value,
+      mode: "editor",
+      focused,
+      readOnly,
+      meta,
+      onSetValue: (text: string, typeOpts: { replace: boolean }, m: UiActionMeta) => {
+        const cur = typeof editorState.value === "function" ? String(editorState.value() ?? "") : "";
+        const next = typeOpts.replace ? text : cur + text;
+        editorState.set_value?.(next);
+        onChange?.(next);
+        m.cx?.notify?.();
+      },
+      onClear: (m: UiActionMeta) => {
+        editorState.set_value?.("");
+        onChange?.("");
+        m.cx?.notify?.();
+      },
+      onFocus: (m: UiActionMeta) => {
+        editorState.focus?.();
+        m.cx?.notify?.();
+      },
+      onBlur: (m: UiActionMeta) => {
+        editorState.blur?.();
+        m.cx?.notify?.();
+      },
+      ...(onKeyDown
+        ? { onKey: (key: string, m: UiActionMeta) => onKeyDown(resolveKeyEvent(key, m), (m.cx ?? {}) as Context) }
+        : {}),
+    });
+  }
+  return el as Element;
+}
+
+export function zedMarkdownView({
+  id,
+  viewKey,
+  markdown,
+  label = null,
+  selectable = true,
+  scrollable = true,
+  meta,
+}: {
+  id: string;
+  viewKey: string;
+  markdown: string;
+  label?: string | null;
+  selectable?: boolean;
+  scrollable?: boolean;
+  meta?: Record<string, unknown>;
+}): Element {
+  const el = TextView.markdown(viewKey, markdown).selectable(selectable).scrollable(scrollable).size_full();
+  if (_qaFrame && id) {
+    mountPrimitive(id, createCodeEditor, {
+      label: label ?? viewKey,
+      value: markdown,
+      mode: "markdown",
+      readOnly: true,
+      meta,
+    });
+  }
+  return el;
+}
+
+export function zedInlineEdit(
+  el: Element,
+  spec: {
+    id: string;
+    label?: string | null;
+    value: string;
+    editing: boolean;
+    enabled?: boolean;
+    stopProp?: boolean;
+    allow?: UiAllowFn<any>;
+    meta?: Record<string, unknown>;
+    onBegin: (cx: Context) => void;
+    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+    onSetValue: (next: string, opts: { replace: boolean }, cx: Context) => void;
+    onCommit: (cx: Context) => void;
+    onCancel: (cx: Context) => void;
+  }
+): Element {
+  let out = el.id(spec.id);
+  const enabled = spec.enabled !== false;
+  const prim = mountPrimitive(spec.id, createInlineEdit, {
+    label: spec.label ?? spec.value,
+    value: spec.value,
+    editing: spec.editing,
+    enabled,
+    allow: spec.allow,
+    meta: spec.meta,
+    onBegin: (m: UiActionMeta) => spec.onBegin((m.cx ?? {}) as Context),
+    onSetValue: (next: string, opts: { replace: boolean }, m: UiActionMeta) =>
+      spec.onSetValue(next, opts, (m.cx ?? {}) as Context),
+    onCommit: (m: UiActionMeta) => spec.onCommit((m.cx ?? {}) as Context),
+    onCancel: (m: UiActionMeta) => spec.onCancel((m.cx ?? {}) as Context),
+  });
+  if (enabled) {
+    out = out.cursor_pointer();
+    if (spec.stopProp) out = out.on_mouse_down("left", (_ev, cx) => cx?.stop_propagation?.());
+    out = out.on_click((ev, cx) => {
+      if (spec.stopProp) cx?.stop_propagation?.();
+      if ((ev as any)?.click_count >= 2) prim.invoke("begin_edit", {}, { ev, cx, source: "user" });
+      else spec.onClick?.(ev, cx);
+    });
+    if (spec.onRightClick) {
+      out = out.on_mouse_down("right", (ev, cx) => {
+        cx?.stop_propagation?.();
+        spec.onRightClick?.(ev, cx);
+      });
+    }
+  }
+  return out;
+}
+
 export function zedIconBtn(
   c: ThemePalette,
   {
@@ -1120,6 +2136,8 @@ export function zedIconBtn(
     iconSize = UI.icon,
     quiet = false,
     disabled = false,
+    confirmRequired = false,
+    allow,
   }: {
     id?: string | null;
     icon: string;
@@ -1139,9 +2157,23 @@ export function zedIconBtn(
     iconSize?: number;
     quiet?: boolean;
     disabled?: boolean;
+    confirmRequired?: boolean;
+    allow?: UiAllowFn<any>;
   }
 ): Element {
-  const fg = active ? activeColor || c.fg : color || c.muted;
+  const prim = mountPrimitive(id, createAction, {
+    role: "button",
+    label: tip || icon,
+    enabled: !disabled,
+    selected: Boolean(active),
+    confirmRequired: Boolean(confirmRequired),
+    allow,
+    onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
+    onMouseDownLeft: onMouseDown
+      ? (m: UiActionMeta) => onMouseDown((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+  });
+  const fg = disabled ? c.dim : active ? activeColor || c.fg : color || c.muted;
   const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
   const hovBg: Color = active ? activeBg || c.selected : hoverBg || c.hover;
   let el = div()
@@ -1149,20 +2181,25 @@ export function zedIconBtn(
     .rounded(0)
     .bg(idleBg)
     .when(active && Boolean(activeUnderline), (x) => x.border_b(2).border_color(activeUnderline!))
-    .opacity(quiet && !active ? 0.72 : 1)
+    .opacity(disabled ? 0.42 : quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
-    .cursor_pointer()
-    .hover((sh) => sh.bg(hovBg).opacity(1))
-    .on_mouse_down("left", (ev, cx) => {
-      cx.stop_propagation();
-      onMouseDown?.(ev, cx);
-    })
-    .on_click((ev, cx) => {
-      cx?.stop_propagation?.();
-      onClick?.(ev, cx);
-    })
+    .role("button")
+    .accessibility_label(tip || icon)
+    .when(!disabled, (x) =>
+      x
+        .cursor_pointer()
+        .hover((sh) => sh.bg(hovBg).opacity(1))
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          if (onMouseDown) prim.invoke("mouse_down_left", {}, { ev, cx, source: "user" });
+        })
+        .on_click((ev, cx) => {
+          cx?.stop_propagation?.();
+          if (onClick) prim.invoke("click", {}, { ev, cx, source: "user" });
+        })
+    )
     .child(svg(I(icon)).w(iconSize).h(iconSize).text_color(fg));
   if (id) el = el.id(id);
   el = flush ? el.w(size || 38).h_full() : el.w(size).h(size);
@@ -1185,6 +2222,8 @@ export function zedBtn(
     onMouseDown = null,
     tooltip = null,
     disabled = false,
+    confirmRequired,
+    allow,
   }: {
     id?: string | null;
     label?: string | null;
@@ -1198,6 +2237,8 @@ export function zedBtn(
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     tooltip?: string | null;
     disabled?: boolean;
+    confirmRequired?: boolean;
+    allow?: UiAllowFn<any>;
   }
 ): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
@@ -1233,7 +2274,21 @@ export function zedBtn(
     fg = c.dim;
   }
 
-  let el = h_flex().flex_none().px(px).rounded(0).bg(bg).gap(5).items_center().justify_center();
+  const prim = mountPrimitive(id, createAction, {
+    role: "button",
+    label: label || tooltip || icon || id || "",
+    enabled: !disabled,
+    confirmRequired: Boolean(confirmRequired ?? (variant === "danger" || variant === "dangerGhost")),
+    allow,
+    onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
+    onMouseDownLeft: onMouseDown
+      ? (m: UiActionMeta) => onMouseDown((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+      : null,
+  });
+
+  let el = h_flex().flex_none().px(px).rounded(0).bg(bg).gap(5).items_center().justify_center().role("button");
+  const accLabel = label || tooltip || icon;
+  if (accLabel) el = el.accessibility_label(accLabel);
 
   if (id) el = el.id(id);
   el = flush ? el.h_full() : el.h(h);
@@ -1246,11 +2301,11 @@ export function zedBtn(
       .hover((sh) => (variant === "primary" || variant === "danger" ? sh.opacity(0.9) : sh.bg(hovBg)))
       .on_mouse_down("left", (ev, cx) => {
         cx.stop_propagation();
-        onMouseDown?.(ev, cx);
+        if (onMouseDown) prim.invoke("mouse_down_left", {}, { ev, cx, source: "user" });
       })
       .on_click((ev, cx) => {
         cx?.stop_propagation?.();
-        onClick?.(ev, cx);
+        if (onClick) prim.invoke("click", {}, { ev, cx, source: "user" });
       });
   } else {
     el = el.opacity(0.55);
@@ -1296,6 +2351,8 @@ export function zedRailRow(
     onClick = null,
     onRightClick = null,
     onHover = null,
+    confirmRequired = false,
+    allow,
     tooltip = null,
     child = null,
     children = null,
@@ -1316,6 +2373,8 @@ export function zedRailRow(
     onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
     onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     onHover?: ((hovered: boolean, cx: Context) => void) | null;
+    confirmRequired?: boolean;
+    allow?: UiAllowFn<any>;
     tooltip?: string | null;
     child?: Element | string | null;
     children?: Element[] | null;
@@ -1341,14 +2400,32 @@ export function zedRailRow(
     if (hoverBg) row = row.hover((sh) => sh.bg(hoverBg));
   }
   if (tooltip && id) row = row.tooltip(tooltip);
-  if (onHover) row = row.on_hover(onHover);
-  if (onClick && id) {
-    row = row.on_click(onClick).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  const prim =
+    id || onHover
+      ? mountPrimitive(id, createAction, {
+          role: "row",
+          label: tooltip || undefined,
+          confirmRequired: Boolean(confirmRequired),
+          allow,
+          onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
+          onRightClick: onRightClick
+            ? (m: UiActionMeta) => onRightClick((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
+            : null,
+          onHover: onHover ? (hov: boolean, m: UiActionMeta) => onHover(hov, (m.cx ?? {}) as Context) : null,
+        })
+      : null;
+  if (onHover && prim) {
+    row = row.on_hover((hov, cx) => prim.invoke("hover", { value: Boolean(hov) }, { cx, source: "user" }));
   }
-  if (onRightClick && id) {
+  if (onClick && id && prim) {
+    row = row
+      .on_click((ev, cx) => prim.invoke("click", {}, { ev, cx, source: "user" }))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  }
+  if (onRightClick && id && prim) {
     row = row.on_mouse_down("right", (e, c2) => {
       c2?.stop_propagation?.();
-      onRightClick(e, c2);
+      prim.invoke("right_click", {}, { ev: e, cx: c2, source: "user" });
     });
   }
 
@@ -1361,20 +2438,30 @@ export function zedInputField(
   input: InputState,
   cx: KeepCx | Context | null = null,
   {
+    id = null,
     quiet = false,
     invalid = false,
     focused = null,
+    enabled = true,
+    noFocusBorder = false,
     textSize = UI.fsControl,
+    textColor = null,
+    fontFamily = null,
     w = null,
     h = null,
     hFull = false,
     px = null,
     flex = false,
   }: {
+    id?: string | null;
     quiet?: boolean;
     invalid?: boolean;
     focused?: boolean | null;
+    enabled?: boolean;
+    noFocusBorder?: boolean;
     textSize?: number;
+    textColor?: Color | null;
+    fontFamily?: string | null;
     w?: number | null;
     h?: number | null;
     hFull?: boolean;
@@ -1387,14 +2474,19 @@ export function zedInputField(
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
-    .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .when(!noFocusBorder && (invalid || isFocused), (x) =>
+      x.border_b(2).border_color(invalid ? c.error : c.focusBorder)
+    )
     .text_size(textSize)
-    .text_color(c.fg);
+    .text_color(textColor || c.fg);
+  if (fontFamily) el = el.font_family(fontFamily);
+  if (id) el = el.id(id);
   if (flex) el = el.flex_1().min_w(0);
   if (w != null) el = el.w(w);
   if (hFull) el = el.h_full();
   else if (h != null) el = el.h(h);
   if (px != null) el = el.px(px);
+  if (id) registerTextFieldPrimitive(id, input, { cx, focused: isFocused, enabled });
   return el;
 }
 
@@ -1462,7 +2554,14 @@ export function zedInputBar(
   if (id) wrap = wrap.id(id);
   if (minW != null) wrap = wrap.min_w(minW);
   if (maxW != null) wrap = wrap.max_w(maxW);
-  if (onKeyDown) wrap = wrap.on_key_down(onKeyDown);
+  const textPrim = id && input ? registerTextFieldPrimitive(id, input, { cx, focused: isFocused, onKeyDown }) : null;
+  if (onKeyDown) {
+    wrap = wrap.on_key_down((ev, c2) =>
+      textPrim
+        ? textPrim.invoke("key", { key: String((ev as any)?.key ?? "") }, { ev, cx: c2, source: "user" })
+        : onKeyDown(ev, c2)
+    );
+  }
   if (leading) wrap = wrap.child(leading);
 
   let inpEl = Input.new(input).flex_1().min_w(0).text_size(textSize).text_color(c.fg);
@@ -1494,6 +2593,8 @@ export function zedPill(
     icon = null,
     spin = false,
     onClick = null,
+    disabled = false,
+    allow,
     tooltip = null,
   }: {
     id?: string | null;
@@ -1508,6 +2609,8 @@ export function zedPill(
     icon?: string | null;
     spin?: boolean;
     onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    disabled?: boolean;
+    allow?: UiAllowFn<any>;
     tooltip?: string | null;
   }
 ): Element {
@@ -1534,14 +2637,24 @@ export function zedPill(
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
-    el = el
-      .cursor_pointer()
-      .hover((sh) => sh.opacity(0.88))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((ev, cx) => {
-        cx?.stop_propagation?.();
-        onClick(ev, cx);
-      });
+    const prim = mountPrimitive(id, createAction, {
+      role: "pill",
+      label,
+      enabled: !disabled,
+      allow,
+      onClick: (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+    });
+    el = el.role("button").accessibility_label(label);
+    if (!disabled) {
+      el = el
+        .cursor_pointer()
+        .hover((sh) => sh.opacity(0.88))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((ev, cx) => {
+          cx?.stop_propagation?.();
+          prim.invoke("click", {}, { ev, cx, source: "user" });
+        });
+    }
   }
   if (dot) {
     let dotEl = div().w(5).h(5).rounded_full().bg(toneStyle.fg);
@@ -1853,6 +2966,7 @@ export function zedDialogFrame(
     onClose = null,
     focusHandle = null,
     onKeyDown = null,
+    allow,
     child,
   }: {
     id?: string;
@@ -1863,9 +2977,35 @@ export function zedDialogFrame(
     onClose?: ((cx: Context) => void) | null;
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    allow?: UiAllowFn<any>;
     child: Element;
   }
 ): Element {
+  const wrapPrim = id
+    ? mountPrimitive(`${id}-wrap`, createOverlay, {
+        modal: Boolean(modal),
+        open: true,
+        allow,
+        onClose: onClose ? (m: UiActionMeta) => onClose((m.cx ?? {}) as Context) : null,
+        onEscape: onClose ? (m: UiActionMeta) => onClose((m.cx ?? {}) as Context) : null,
+        onFocus: focusHandle ? () => focusHandle.focus?.() : null,
+        onKey: onKeyDown
+          ? (key: string, m: UiActionMeta) => onKeyDown(resolveKeyEvent(key, m), (m.cx ?? {}) as Context)
+          : null,
+      })
+    : null;
+  const scrimPrim =
+    id && !modal && onClose
+      ? zedParentScope(`${id}-wrap`, () =>
+          mountPrimitive(`${id}-scrim`, createAction, {
+            role: "button",
+            label: "Dismiss dialog scrim",
+            allow,
+            onClick: (m: UiActionMeta) =>
+              wrapPrim ? wrapPrim.invoke("dismiss", {}, m) : onClose((m.cx ?? {}) as Context),
+          })
+        )
+      : null;
   return div()
     .id(`${id}-wrap`)
     .relative()
@@ -1875,16 +3015,25 @@ export function zedDialogFrame(
     .justify_center()
     .p(24)
     .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
-    .when(Boolean(onKeyDown), (el) => el.on_key_down(onKeyDown!))
+    .when(Boolean(onKeyDown), (el) =>
+      el.on_key_down((ev, cx) =>
+        wrapPrim
+          ? wrapPrim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx, source: "user" })
+          : onKeyDown!(ev, cx)
+      )
+    )
     .child(
       div()
         .id(`${id}-scrim`)
         .absolute()
         .inset_0()
         .bg(c.scrim)
-        .on_mouse_down("left", (_e, cx) => {
+        .on_mouse_down("left", (ev, cx) => {
           cx.stop_propagation();
-          if (!modal && onClose) onClose(cx);
+          if (!modal && onClose) {
+            if (scrimPrim) scrimPrim.invoke("click", {}, { ev, cx, source: "user" });
+            else onClose(cx);
+          }
         })
     )
     .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }));
@@ -1904,6 +3053,7 @@ export function zedPopupFrame(
     focusHandle = null,
     onKeyDown = null,
     onEscape = null,
+    allow,
     child,
   }: {
     id?: string;
@@ -1911,17 +3061,40 @@ export function zedPopupFrame(
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
     onEscape?: ((cx: Context) => void) | null;
+    allow?: UiAllowFn<any>;
     child: Element;
   }
 ): Element {
+  const prim = id
+    ? mountPrimitive(id, createOverlay, {
+        modal: false,
+        open: true,
+        allow,
+        onEscape: onEscape ? (m: UiActionMeta) => onEscape((m.cx ?? {}) as Context) : null,
+        onClose: onEscape ? (m: UiActionMeta) => onEscape((m.cx ?? {}) as Context) : null,
+        onFocus: focusHandle ? () => focusHandle.focus?.() : null,
+        onKey: onKeyDown
+          ? (key: string, m: UiActionMeta) => onKeyDown(resolveKeyEvent(key, m), (m.cx ?? {}) as Context)
+          : null,
+      })
+    : null;
   let el = v_flex().id(id).relative().rounded(0).bg(c.popover).border_1().border_color(c.floatEdge).overflow_hidden();
   el = width != null ? el.w(width) : el.w_full();
   return el
     .when(Boolean(onEscape), (x) =>
-      x.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, c2) => onEscape!(c2))
+      x.key_context("KeepPopup").on_action("keep_popup_escape", (ev, c2) => {
+        if (prim) prim.invoke("dismiss", {}, { ev, cx: c2, source: "user" });
+        else onEscape!(c2);
+      })
     )
     .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle!))
-    .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown!))
+    .when(Boolean(onKeyDown), (x) =>
+      x.on_key_down((ev, c2) => {
+        if (prim)
+          prim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx: c2, source: "user" });
+        else onKeyDown!(ev, c2);
+      })
+    )
     .child(child)
     .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
 }
@@ -1930,31 +3103,48 @@ export function zedSwitch(
   c: ThemePalette,
   id: string,
   checked: boolean,
-  onClick: (ev: ClickEvent, cx: Context) => void
+  onClick: (ev: ClickEvent, cx: Context) => void,
+  opts?: { label?: string | null; disabled?: boolean; confirmRequired?: boolean; allow?: UiAllowFn<any> }
 ): Element {
-  return div()
+  const disabled = Boolean(opts?.disabled);
+  const prim = mountPrimitive(id, createToggle, {
+    label: opts?.label ?? null,
+    checked,
+    enabled: !disabled,
+    confirmRequired: opts?.confirmRequired,
+    allow: opts?.allow,
+    onToggle: (_next: boolean, m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+  });
+  let el = div()
     .id(id)
     .relative()
     .flex_none()
     .w(40)
     .h(22)
     .rounded_full()
-    .bg(checked ? c.accent : c.raised)
-    .cursor_pointer()
-    .hover((sh) => sh.opacity(0.9))
-    .on_click(onClick)
-    .child(
-      div()
-        .id(`${id}-knob`)
-        .absolute()
-        .top(3)
-        .left(checked ? 21 : 3)
-        .w(16)
-        .h(16)
-        .rounded_full()
-        .bg(checked ? c.accentFg : c.switchKnobOff)
-        .spring("left", { response: 180, damping: 0.88 })
-    );
+    .role("switch")
+    .aria_selected(checked)
+    .bg(checked ? c.accent : c.raised);
+  if (disabled) {
+    el = el.opacity(0.45);
+  } else {
+    el = el
+      .cursor_pointer()
+      .hover((sh) => sh.opacity(0.9))
+      .on_click((ev, cx) => prim.invoke("toggle", {}, { ev, cx, source: "user" }));
+  }
+  return el.child(
+    div()
+      .id(`${id}-knob`)
+      .absolute()
+      .top(3)
+      .left(checked ? 21 : 3)
+      .w(16)
+      .h(16)
+      .rounded_full()
+      .bg(checked ? c.accentFg : c.switchKnobOff)
+      .spring("left", { response: 180, damping: 0.88 })
+  );
 }
 
 export function zedSeg<T extends string = string>(
@@ -1963,31 +3153,66 @@ export function zedSeg<T extends string = string>(
   options: Array<{ value: T; label: string }>,
   value: T,
   onSelect: (value: T, cx: Context) => void,
-  { flush = false, h = 32 }: { flush?: boolean; h?: number } = {}
+  {
+    flush = false,
+    h = 32,
+    enabled = true,
+    allow,
+  }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
 ): Element {
   let box = h_flex().flex_none().rounded(0).bg(c.raised).overflow_hidden().items_stretch();
+  if (idPrefix) box = box.id(idPrefix);
   box = flush ? box.h_full() : box.h(h);
+  const selPrim = mountPrimitive(idPrefix, createSelection, {
+    role: "segment",
+    value,
+    enabled,
+    allow,
+    options: options.map((o) => ({ key: o.value, label: o.label })),
+    onSelect: (nextVal: string, m: UiActionMeta) => onSelect(nextVal as T, (m.cx ?? {}) as Context),
+  });
   return box.children(
-    options.map((opt) => {
-      const on = opt.value === value;
-      const cell = div()
-        .id(`${idPrefix}-${opt.value}`)
-        .h_full()
-        .px(12)
-        .bg(on ? c.selected : "#00000000")
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsControl)
-        .text_color(on ? c.fg : c.muted)
-        .hover((sh) => {
-          if (!on) sh.bg(c.hover).text_color(c.fg);
-        })
-        .on_click((_e, c2) => onSelect(opt.value, c2))
-        .child(opt.label);
-      return on ? cell.font_semibold() : cell.font_medium();
-    })
+    zedParentScope(idPrefix, () =>
+      options.map((opt) => {
+        const on = opt.value === value;
+        const cellId = `${idPrefix}-${opt.value}`;
+        const cellPrim = mountPrimitive(idPrefix ? cellId : null, createAction, {
+          role: "segment",
+          label: opt.label,
+          selected: on,
+          value: opt.value,
+          enabled,
+          allow: (_a, _p, _s, m) => selPrim.allow("select", { value: opt.value }, m),
+          onClick: (m: UiActionMeta) => {
+            selPrim.invoke("select", { value: opt.value }, m);
+          },
+        });
+        let cell = div()
+          .id(cellId)
+          .h_full()
+          .px(12)
+          .role("button")
+          .aria_selected(on)
+          .bg(on ? c.selected : "#00000000")
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(UI.fsControl)
+          .text_color(enabled ? (on ? c.fg : c.muted) : c.dim);
+        if (enabled) {
+          cell = cell
+            .cursor_pointer()
+            .hover((sh) => {
+              if (!on) sh.bg(c.hover).text_color(c.fg);
+            })
+            .on_click((ev, c2) => cellPrim.invoke("click", {}, { ev, cx: c2, source: "user" }));
+        } else {
+          cell = cell.opacity(0.45);
+        }
+        cell = cell.child(opt.label);
+        return on ? cell.font_semibold() : cell.font_medium();
+      })
+    )
   );
 }
 
@@ -1997,29 +3222,106 @@ export function zedStepper(
   label: string,
   onMinus: (ev: ClickEvent, cx: Context) => void,
   onPlus: (ev: ClickEvent, cx: Context) => void,
-  valueW = 84
+  valueW = 84,
+  stepperOpts?: {
+    value: number;
+    min: number;
+    max: number;
+    step?: number;
+    enabled?: boolean;
+    allow?: UiAllowFn<any>;
+    onChange?: (nextValue: number, cx: Context) => void;
+  }
 ): Element {
+  const enabled = stepperOpts?.enabled !== false;
+  const stepAmt = stepperOpts?.step ?? 1;
+  const stepperPrim = mountPrimitive(
+    idPrefix,
+    createStepper,
+    stepperOpts?.onChange
+      ? {
+          label,
+          value: stepperOpts.value,
+          min: stepperOpts.min,
+          max: stepperOpts.max,
+          step: stepAmt,
+          enabled,
+          allow: stepperOpts.allow,
+          onChange: (nextVal: number, m: UiActionMeta) => stepperOpts.onChange?.(nextVal, (m.cx ?? {}) as Context),
+        }
+      : {
+          label,
+          value: stepperOpts?.value ?? 0,
+          min: stepperOpts?.min ?? 0,
+          max: stepperOpts?.max ?? 0,
+          step: stepAmt,
+          enabled,
+          allow: stepperOpts?.allow,
+          onDecrement: (m: UiActionMeta) => onMinus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+          onIncrement: (m: UiActionMeta) => onPlus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+        }
+  );
+  const { minusPrim, plusPrim } = zedParentScope(idPrefix || null, () => ({
+    minusPrim: mountPrimitive(idPrefix ? `${idPrefix}-minus` : null, createAction, {
+      role: "stepper",
+      label: `${label} -`,
+      value: label,
+      enabled,
+      allow: (_a, _p, _s, m) => stepperPrim.allow("step", { delta: -stepAmt }, m),
+      onClick: (m: UiActionMeta) => {
+        stepperPrim.invoke("step", { delta: -stepAmt }, m);
+      },
+    }),
+    plusPrim: mountPrimitive(idPrefix ? `${idPrefix}-plus` : null, createAction, {
+      role: "stepper",
+      label: `${label} +`,
+      value: label,
+      enabled,
+      allow: (_a, _p, _s, m) => stepperPrim.allow("step", { delta: stepAmt }, m),
+      onClick: (m: UiActionMeta) => {
+        stepperPrim.invoke("step", { delta: stepAmt }, m);
+      },
+    }),
+  }));
+  let minusBtn = div()
+    .id(`${idPrefix}-minus`)
+    .w(32)
+    .h_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_size(UI.fsBody)
+    .text_color(enabled ? c.muted : c.dim);
+  minusBtn = enabled
+    ? minusBtn
+        .cursor_pointer()
+        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+        .on_click((ev, cx) => minusPrim.invoke("click", {}, { ev, cx, source: "user" }))
+    : minusBtn.opacity(0.45);
+
+  let plusBtn = div()
+    .id(`${idPrefix}-plus`)
+    .w(32)
+    .h_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_size(UI.fsBody)
+    .text_color(enabled ? c.muted : c.dim);
+  plusBtn = enabled
+    ? plusBtn
+        .cursor_pointer()
+        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+        .on_click((ev, cx) => plusPrim.invoke("click", {}, { ev, cx, source: "user" }))
+    : plusBtn.opacity(0.45);
+
   return h_flex()
     .flex_none()
     .h(32)
     .rounded(0)
     .bg(c.raised)
     .overflow_hidden()
-    .child(
-      div()
-        .id(`${idPrefix}-minus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click(onMinus)
-        .child("−")
-    )
+    .child(minusBtn.child("−"))
     .child(
       div()
         .w(valueW)
@@ -2031,21 +3333,7 @@ export function zedStepper(
         .justify_center()
         .child(label)
     )
-    .child(
-      div()
-        .id(`${idPrefix}-plus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click(onPlus)
-        .child("+")
-    );
+    .child(plusBtn.child("+"));
 }
 
 /**

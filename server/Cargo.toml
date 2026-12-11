@@ -6,6 +6,9 @@ license = "MIT"
 repository = "https://github.com/isac322/herdr-keep"
 description = "Stateful sidecar daemon, SQLite store, background workers, and SSH hub for herdr-keep"
 
+[features]
+ui-bridge = []
+
 [[bin]]
 name = "herdr-keepd"
 path = "src/main.rs"

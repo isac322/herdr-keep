@@ -123,6 +123,22 @@ import {
   hasActiveModTimerEntries,
   bindModTimerContext,
   createViewScope,
+  getQaFrameCollector,
+  setQaScopeMeta,
+  zedInertRegion,
+  zedParentScope,
+  zedHoverGroup,
+  zedDisclosureBody,
+  zedScrollRegion,
+  zedInteractive,
+  zedTab,
+  zedListRow,
+  zedDisclosureHeader,
+  zedVirtualList,
+  zedReorderStrip,
+  zedCodeEditor,
+  zedMarkdownView,
+  zedInlineEdit,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -160,7 +176,23 @@ import {
   sidebarMoveMarks,
   fileExtensionColor,
 } from "./keep_ui.ts";
-import type { SidebarUserMove } from "./keep_ui.ts";
+import {
+  definePrimitive,
+  createAction,
+  createToggle,
+  createSelection,
+  createDisclosure,
+  createTextField,
+  createOverlay,
+  createHoverReveal,
+  createVirtualList,
+  createReorder,
+  createContextMenu,
+  createInlineEdit,
+  createCodeEditor,
+  createStepper,
+} from "./keep_ui_sdk.ts";
+import type { SidebarUserMove, ZedInteractiveSpec } from "./keep_ui.ts";
 
 export {
   FILE_STAGE_KEY,
@@ -221,6 +253,36 @@ export {
   hasLiveTimerProvider,
   closeSocketWithTimeout,
   createViewScope,
+  getQaFrameCollector,
+  setQaScopeMeta,
+  zedInertRegion,
+  zedParentScope,
+  zedHoverGroup,
+  zedDisclosureBody,
+  zedScrollRegion,
+  zedInteractive,
+  zedTab,
+  zedListRow,
+  zedDisclosureHeader,
+  zedVirtualList,
+  zedReorderStrip,
+  zedCodeEditor,
+  zedMarkdownView,
+  zedInlineEdit,
+  definePrimitive,
+  createAction,
+  createToggle,
+  createSelection,
+  createDisclosure,
+  createTextField,
+  createOverlay,
+  createHoverReveal,
+  createVirtualList,
+  createReorder,
+  createContextMenu,
+  createInlineEdit,
+  createCodeEditor,
+  createStepper,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -258,6 +320,7 @@ export {
   sidebarMoveMarks,
   fileExtensionColor,
 };
+export type { ZedInteractiveSpec };
 
 import {
   spaces as _rawSpaces,
@@ -6214,6 +6277,9 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
 
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
     setShared("keep.daemonStatus", st);
+    const uiBridgeEnabled =
+      st.status === "connected" && Array.isArray(st.capabilities) && st.capabilities.includes("ui-bridge");
+    setShared("keep.ui_bridge.enabled", uiBridgeEnabled);
     if (st.status === "connected") {
       setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
       syncSnapshotFromDaemon(cx);

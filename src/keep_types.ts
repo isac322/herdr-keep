@@ -51,6 +51,7 @@ export interface KeepClientStatusInfo {
   localCoreId: string | null;
   session: string;
   managedByApp: boolean;
+  capabilities?: string[];
 }
 
 export interface KeepWsConfig {
@@ -86,6 +87,9 @@ export interface KeepClientOpts {
   slotId?: string;
   autoReconnect?: boolean;
   timerProvider?: TimerProvider | null;
+  onServerRequest?:
+    | ((msg: { id: string; method: string; params?: Record<string, unknown> }) => void | Promise<void>)
+    | null;
 }
 
 export interface KeepRpcEvent {
@@ -584,3 +588,275 @@ export type ResolvedSession = {
 };
 
 export type InputFocusTrackable = InputState | null | undefined;
+
+export type QaNodeRole =
+  | "button"
+  | "input"
+  | "editor"
+  | "toggle"
+  | "segment"
+  | "stepper"
+  | "row"
+  | "pill"
+  | "tab"
+  | "scroll"
+  | "list"
+  | "modal"
+  | "region"
+  | "text"
+  | "custom";
+
+export type UiActionSource = "agent" | "user";
+
+export interface UiActionMeta {
+  source: UiActionSource;
+  cx?: KeepCx | Record<string, any> | null;
+  ev?: any;
+  allowConfirm?: boolean;
+  revealHover?: boolean;
+  delta?: number;
+  fromKey?: string;
+  toKey?: string;
+  after?: boolean;
+}
+
+export type UiAllowDecision = { ok: true } | { ok: false; code: string; message: string };
+
+export type UiAllowFn<S = Record<string, any>> = (
+  action: string,
+  payload: any,
+  state: S,
+  meta: UiActionMeta
+) => UiAllowDecision | boolean | string | null | undefined;
+
+export interface UiPrimitiveInstance<
+  S extends Record<string, any> = Record<string, any>,
+  A extends Record<string, any> = Record<string, any>,
+> {
+  readonly id: string;
+  readonly component: string;
+  readonly role: QaNodeRole;
+  readonly state: S;
+  readonly api: A;
+  allow(action: string, payload: any, meta: UiActionMeta): UiAllowDecision;
+  invoke(
+    action: string,
+    payload: any,
+    meta: UiActionMeta
+  ): { ok: boolean; result?: unknown; error?: { code: string; message: string } };
+  toQaNode(): QaNodeInput;
+}
+
+export type QaActionKind =
+  | "click"
+  | "double_click"
+  | "right_click"
+  | "middle_click"
+  | "hover"
+  | "focus"
+  | "blur"
+  | "type"
+  | "clear"
+  | "key"
+  | "toggle"
+  | "select"
+  | "scroll_to"
+  | "scroll_to_item"
+  | "set_value"
+  | "set_checked"
+  | "expand"
+  | "collapse"
+  | "step"
+  | "reorder"
+  | "begin_edit"
+  | "commit_edit"
+  | "cancel_edit"
+  | "open"
+  | "close"
+  | "dismiss";
+
+export interface QaNodeHandlers {
+  onClick?: ((ev: any, cx: any) => void) | null;
+  onDoubleClick?: ((ev: any, cx: any) => void) | null;
+  onRightClick?: ((ev: any, cx: any) => void) | null;
+  onMiddleClick?: ((ev: any, cx: any) => void) | null;
+  onHover?: ((hovered: boolean, cx: any) => void) | null;
+  onFocus?: ((cx: any) => void) | null;
+  onBlur?: ((cx: any) => void) | null;
+  onType?: ((text: string, cx: any, opts?: { replace?: boolean }) => void) | null;
+  onClear?: ((cx: any) => void) | null;
+  onKey?: ((key: string, cx: any) => void) | null;
+  onToggle?: ((next: boolean | undefined, cx: any) => void) | null;
+  onSelect?: ((value: string | number | boolean | undefined, cx: any) => void) | null;
+  onScrollTo?: ((offset: number, cx: any) => void) | null;
+  onScrollToItem?: ((index: number, itemKey: string | undefined, cx: any) => void) | null;
+}
+
+export interface QaNodeInput {
+  id: string;
+  role: QaNodeRole;
+  component?: string;
+  parentId?: string | null;
+  label?: string | null;
+  value?: string | boolean | number | null;
+  placeholder?: string | null;
+  enabled?: boolean;
+  visible?: boolean;
+  focused?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  modal?: boolean;
+  hoverParentId?: string | null;
+  requiresHover?: boolean;
+  confirmRequired?: boolean;
+  actions?: QaActionKind[];
+  meta?: Record<string, unknown>;
+  handlers?: QaNodeHandlers;
+  primitive?: UiPrimitiveInstance | null;
+}
+
+export interface QaNodeSnapshot {
+  ref: string;
+  id: string;
+  instanceId: string;
+  mod: string;
+  role: QaNodeRole;
+  component?: string;
+  parentId?: string;
+  label?: string;
+  value?: string | boolean | number;
+  placeholder?: string;
+  enabled: boolean;
+  visible: boolean;
+  inert: boolean;
+  collapsed: boolean;
+  focused: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  modal?: boolean;
+  hoverParentId?: string;
+  requiresHover?: boolean;
+  confirmRequired?: boolean;
+  actions: QaActionKind[];
+  meta?: Record<string, unknown>;
+}
+
+export interface QaFrameCollector {
+  readonly instanceId: string;
+  readonly modName: string;
+  register(node: QaNodeInput): void;
+  pushInert(inert: boolean): void;
+  popInert(): void;
+  pushCollapsed(collapsed: boolean): void;
+  popCollapsed(): void;
+  pushHoverParent(parentId: string | null): void;
+  popHoverParent(): void;
+  pushParent?(parentId: string | null): void;
+  popParent?(): void;
+}
+
+export interface QaBridgePeerMeta {
+  instanceId: string;
+  mod: string;
+  slot?: string | null;
+  overlay?: string | null;
+  modal?: boolean;
+  visible?: boolean;
+  treeVersion?: number;
+  renderEpoch?: number;
+  focused?: boolean;
+  busy?: boolean;
+}
+
+export interface QaBridgeIncomingRequest {
+  id: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface QaBridgeTransport {
+  connect(meta: QaBridgePeerMeta, onRequest: (req: QaBridgeIncomingRequest) => Promise<unknown>): void;
+  sendState(patch: Partial<QaBridgePeerMeta>): void;
+  sendEvent(kind: string, data?: Record<string, unknown>): void;
+  dispose(): void;
+}
+
+export interface QaBridgeViewOpts {
+  modName?: string;
+  instanceId?: string;
+  slot?: string | null;
+  overlay?: string | null;
+  modal?: boolean;
+  visible?: boolean;
+  autoReconnect?: boolean;
+  qaTransport?: QaBridgeTransport | null;
+  bridgeSession?: string;
+}
+
+export interface QaActParams {
+  ref?: string;
+  instance?: string;
+  id?: string;
+  action: QaActionKind;
+  text?: string;
+  key?: string;
+  value?: string | number | boolean;
+  index?: number;
+  itemKey?: string;
+  replace?: boolean;
+  forceStale?: boolean;
+  allowConfirm?: boolean;
+  revealHover?: boolean;
+  source?: "agent" | "user";
+  delta?: number;
+  fromKey?: string;
+  toKey?: string;
+  after?: boolean;
+}
+
+export interface QaActResult {
+  ok: boolean;
+  ref?: string;
+  id?: string;
+  treeVersion?: number;
+  error?: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
+export interface QaQueryParams {
+  id?: string;
+  role?: QaNodeRole | string;
+  textContains?: string;
+  state?: string;
+  visible?: boolean;
+  enabled?: boolean;
+  limit?: number;
+}
+
+export interface QaSnapshotResult {
+  instanceId: string;
+  mod: string;
+  slot?: string | null;
+  overlay?: string | null;
+  modal: boolean;
+  visible: boolean;
+  treeVersion: number;
+  renderEpoch: number;
+  frameRenderMs: number;
+  nodes: QaNodeSnapshot[];
+}
+
+export interface QaBridgeSessionLike {
+  readonly collector: QaFrameCollector;
+  readonly treeVersion: number;
+  readonly renderEpoch: number;
+  readonly lastFrameMs: number;
+  beginFrame(): void;
+  endFrame(elapsedMs: number): void;
+  setMeta(patch: Partial<QaBridgePeerMeta>): void;
+  emitEvent(kind: string, data?: Record<string, unknown>): void;
+  dispose(): void;
+}

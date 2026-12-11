@@ -489,6 +489,27 @@ impl WireCodec for V3Codec {
                 transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
             }),
             "peer.refresh" => Ok(DomainRequest::PeerRefresh),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.instances" => Ok(DomainRequest::UiInstances),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.snapshot" => Ok(DomainRequest::UiSnapshot { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.query" => Ok(DomainRequest::UiQuery { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.act" => Ok(DomainRequest::UiAct { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.wait_settle" => Ok(DomainRequest::UiWaitSettle { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.events" => Ok(DomainRequest::UiEvents {
+                since_seq: params
+                    .get("since_seq")
+                    .or_else(|| params.get("sinceSeq"))
+                    .and_then(|v| v.as_u64()),
+                limit: params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            }),
             other => Err(ProtocolError::UnknownMethod(other.to_string())),
         }
     }
@@ -1086,5 +1107,20 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             json!({ "transfer_id": transfer_id }),
         ),
         DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiInstances => ("ui.instances".into(), json!({})),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiSnapshot { params } => ("ui.snapshot".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiQuery { params } => ("ui.query".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiAct { params } => ("ui.act".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiWaitSettle { params } => ("ui.wait_settle".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiEvents { since_seq, limit } => (
+            "ui.events".into(),
+            json!({ "since_seq": since_seq, "limit": limit }),
+        ),
     }
 }

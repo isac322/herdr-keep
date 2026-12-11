@@ -33,6 +33,12 @@ import {
   fileTabKey,
   fileExtensionOf,
   fileExtensionColor,
+  zedInteractive,
+  zedTab,
+  zedHoverGroup,
+  zedScrollRegion,
+  zedReorderStrip,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -123,7 +129,7 @@ export default class KeepSubtabs extends View {
     | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-subtabs" });
     this.scroll = ScrollHandle.new();
     this.fileScroll = ScrollHandle.new();
     this._lastTabId = "";
@@ -176,6 +182,7 @@ export default class KeepSubtabs extends View {
       if (isProjectHomeOpen(st)) {
         this._hoveredChildAddr = null;
         this._childWidths = {};
+        setQaScopeMeta(this._scope, { visible: false });
         return div().id("keep-subtabs-empty").w_full().h(0);
       }
       const f = focused();
@@ -184,6 +191,7 @@ export default class KeepSubtabs extends View {
       if (!tab) {
         this._hoveredChildAddr = null;
         this._childWidths = {};
+        setQaScopeMeta(this._scope, { visible: false });
         return div().id("keep-subtabs-empty").w_full().h(0);
       }
 
@@ -208,8 +216,10 @@ export default class KeepSubtabs extends View {
         this._fileTabWidths = {};
         this._dragCandidate = null;
         this._dragActive = null;
+        setQaScopeMeta(this._scope, { visible: false });
         return div().id("keep-subtabs-empty").w_full().h(0);
       }
+      setQaScopeMeta(this._scope, { visible: true });
 
       function effModeNeedsRow(m: string, ax: string): boolean {
         return m === "split" && ax === "row";
@@ -451,39 +461,45 @@ export default class KeepSubtabs extends View {
       const compactFiles = shouldCompactFiles();
       this._compactFiles = compactFiles;
 
-      const mainAnchor = h_flex()
-        .id("subtab-main")
-        .h_full()
-        .px(9)
-        .gap(6)
-        .flex_none()
-        .items_center()
-        .bg(mainActive ? c.raised : c.chrome)
-        .border_b(2)
-        .border_color(mainActive ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
-        .cursor_pointer()
-        .hover((sh) => {
-          if (!mainActive) sh.bg(c.hover);
-        })
-        .on_size_change((sz: Size) => {
-          if (!sz || sz.width <= 0) return;
-          const zoom = Number(hostSettings?.()?.zoom) || 1;
-          this._mainAnchorWidth = sz.width / zoom;
-        })
-        .on_click(() => {
-          if (hasFiles) setFileStageFocus(tab.id, "terminal");
-          showSubAgent(tab.id, null);
-        })
-        .child(statusDot(c, ownStatus))
-        .child(
-          flexTruncateText(t("subtabs.parentTab"), {
-            size: UI.fsMeta,
-            weight: mainActive ? "semibold" : "medium",
-            color: mainActive ? c.fg : c.muted,
-            flex: false,
-            maxW: 120,
+      const onMainClick = () => {
+        if (hasFiles) setFileStageFocus(tab.id, "terminal");
+        showSubAgent(tab.id, null);
+      };
+      const mainAnchor = zedTab(
+        h_flex()
+          .h_full()
+          .px(9)
+          .gap(6)
+          .flex_none()
+          .items_center()
+          .bg(mainActive ? c.raised : c.chrome)
+          .border_b(2)
+          .border_color(mainActive ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
+          .hover((sh) => {
+            if (!mainActive) sh.bg(c.hover);
           })
-        );
+          .on_size_change((sz: Size) => {
+            if (!sz || sz.width <= 0) return;
+            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            this._mainAnchorWidth = sz.width / zoom;
+          })
+          .child(statusDot(c, ownStatus))
+          .child(
+            flexTruncateText(t("subtabs.parentTab"), {
+              size: UI.fsMeta,
+              weight: mainActive ? "semibold" : "medium",
+              color: mainActive ? c.fg : c.muted,
+              flex: false,
+              maxW: 120,
+            })
+          ),
+        {
+          id: "subtab-main",
+          label: t("subtabs.parentTab"),
+          selected: mainActive,
+          onClick: onMainClick,
+        }
+      );
 
       const activeFileEntry =
         openFiles.find(
@@ -505,142 +521,159 @@ export default class KeepSubtabs extends View {
                 const ext = fileExtensionOf(activeFileEntry.name);
                 const ec = fileExtensionColor(c, ext);
                 const extra = openFiles.length > 1 ? ` (+${openFiles.length - 1})` : "";
+                const onCompactPicker = (_ev: any, c2: any) => {
+                  const press = this._pickerPress || { bounds: null, suppressOpen: false };
+                  this._pickerPress = null;
+                  if (press.suppressOpen) return;
+                  toggleAnchoredPopup({
+                    triggerId: "st-compact-file-picker",
+                    pressState: press,
+                    mod: "keep-file-picker",
+                    props: { tabId: tab.id, mode: "stage" },
+                    width: 280,
+                    align: "right",
+                  });
+                  c2?.notify?.();
+                };
                 return el.child(
-                  h_flex()
-                    .id("st-compact-file-picker")
-                    .h(24)
-                    .px(8)
-                    .gap(5)
-                    .flex_none()
-                    .items_center()
-                    .bg(c.raised)
-                    .cursor_pointer()
-                    .tooltip(t("files.openFilesSwitch"))
-                    .hover((sh) => sh.bg(c.hover))
-                    .on_mouse_down("left", (ev) => {
-                      this._pickerPress = capturePopupTriggerPress("st-compact-file-picker", ev);
-                    })
-                    .on_click((_ev, c2) => {
-                      const press = this._pickerPress || { bounds: null, suppressOpen: false };
-                      this._pickerPress = null;
-                      if (press.suppressOpen) return;
-                      toggleAnchoredPopup({
-                        triggerId: "st-compact-file-picker",
-                        pressState: press,
-                        mod: "keep-file-picker",
-                        props: { tabId: tab.id, mode: "stage" },
-                        width: 280,
-                        align: "right",
-                      });
-                      c2.notify();
-                    })
-                    .child(
-                      div()
-                        .flex_none()
-                        .text_size(Math.max(8.5, UI.fsMeta - 1))
-                        .font_semibold()
-                        .text_color(ec)
-                        .child(ext)
-                    )
-                    .child(
-                      div()
-                        .flex_none()
-                        .text_size(UI.fsMeta)
-                        .font_medium()
-                        .text_color(c.fg)
-                        .child(`${activeFileEntry.name}${extra}`)
-                    )
-                    .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim))
+                  zedInteractive(
+                    h_flex()
+                      .h(24)
+                      .px(8)
+                      .gap(5)
+                      .flex_none()
+                      .items_center()
+                      .bg(c.raised)
+                      .tooltip(t("files.openFilesSwitch"))
+                      .hover((sh) => sh.bg(c.hover))
+                      .child(
+                        div()
+                          .flex_none()
+                          .text_size(Math.max(8.5, UI.fsMeta - 1))
+                          .font_semibold()
+                          .text_color(ec)
+                          .child(ext)
+                      )
+                      .child(
+                        div()
+                          .flex_none()
+                          .text_size(UI.fsMeta)
+                          .font_medium()
+                          .text_color(c.fg)
+                          .child(`${activeFileEntry.name}${extra}`)
+                      )
+                      .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim)),
+                    {
+                      id: "st-compact-file-picker",
+                      role: "button",
+                      label: `${activeFileEntry.name}${extra}`,
+                      onMouseDownLeft: (ev) => {
+                        this._pickerPress = capturePopupTriggerPress("st-compact-file-picker", ev);
+                      },
+                      onClick: onCompactPicker,
+                    }
+                  )
                 );
               })
               .when(!compactFiles, (el) =>
                 el.child(
-                  h_flex()
-                    .id("st-filetabs-strip")
-                    .flex_none()
-                    .h_full()
-                    .gap(1)
-                    .items_center()
-                    .track_scroll(this.fileScroll!)
-                    .children(
-                      openFiles.map((ft, fIdx) => {
-                        const fk = fileTabKey(ft.path, ft.machine);
-                        const ext = fileExtensionOf(ft.name);
-                        const ec = fileExtensionColor(c, ext);
-                        return h_flex()
-                          .id(`st-filetab-${fIdx}`)
-                          .h_full()
-                          .flex_none()
-                          .pl(8)
-                          .pr(5)
-                          .gap(5)
-                          .items_center()
-                          .bg(c.chrome)
-                          .cursor_pointer()
-                          .hover((sh) => sh.bg(c.hover))
-                          .on_size_change((sz: Size, c2: Context) => {
-                            if (!sz || sz.width <= 0) return;
-                            const zoom = Number(hostSettings?.()?.zoom) || 1;
-                            const wLog = sz.width / zoom;
-                            if (Math.abs(wLog - (this._fileTabWidths[fk] ?? -1)) > 0.5) {
-                              this._fileTabWidths[fk] = wLog;
-                              if (shouldCompactFiles() !== this._compactFiles) c2.notify();
-                            }
-                          })
-                          .on_mouse_down("middle", (_ev, c2) => {
+                  zedScrollRegion(
+                    h_flex()
+                      .flex_none()
+                      .h_full()
+                      .gap(1)
+                      .items_center()
+                      .children(
+                        openFiles.map((ft, fIdx) => {
+                          const fk = fileTabKey(ft.path, ft.machine);
+                          const ext = fileExtensionOf(ft.name);
+                          const ec = fileExtensionColor(c, ext);
+                          const ftId = `st-filetab-${fIdx}`;
+                          const onFtMiddle = (_ev: any, c2: any) => {
                             closeFileTab(tab.id, ft.path, ft.machine);
-                            c2.notify();
-                          })
-                          .on_click((ev, c2) => {
-                            if (ev.click_count >= 2 && ft.preview) {
+                            c2?.notify?.();
+                          };
+                          const onFtClick = (ev: any, c2: any) => {
+                            if (ev?.click_count >= 2 && ft.preview) {
                               pinFileTab(tab.id, ft.path, ft.machine);
                             } else {
                               activateFileTab(tab.id, ft.path, ft.machine, { ensureVisible: true, focusFiles: true });
                             }
-                            c2.notify();
-                          })
-                          .child(
-                            div()
+                            c2?.notify?.();
+                          };
+                          return zedTab(
+                            h_flex()
+                              .h_full()
                               .flex_none()
-                              .text_size(Math.max(8.5, UI.fsMeta - 1))
-                              .font_semibold()
-                              .text_color(ec)
-                              .child(ext)
-                          )
-                          .child(
-                            flexTruncateText(ft.name, {
-                              size: UI.fsMeta,
-                              weight: "medium",
-                              color: c.muted,
-                              flex: false,
-                              maxW: 136,
-                              childEl: div()
-                                .when(ft.preview, (el2) => el2.italic())
-                                .text_size(UI.fsMeta)
-                                .font_medium()
-                                .text_color(c.muted)
-                                .truncate()
-                                .child(ft.name),
-                            })
-                          )
-                          .child(
-                            zedIconBtn(c, {
-                              id: `st-filetab-close-${fIdx}`,
-                              icon: "x",
-                              tip: t("common.close"),
-                              size: 16,
-                              iconSize: 10,
-                              quiet: true,
-                              onMouseDown: (_e, c2) => c2.stop_propagation(),
-                              onClick: (_e, c2) => {
-                                c2.stop_propagation();
-                                closeFileTab(tab.id, ft.path, ft.machine);
-                                c2.notify();
-                              },
-                            })
+                              .pl(8)
+                              .pr(5)
+                              .gap(5)
+                              .items_center()
+                              .bg(c.chrome)
+                              .hover((sh) => sh.bg(c.hover))
+                              .on_size_change((sz: Size, c2: Context) => {
+                                if (!sz || sz.width <= 0) return;
+                                const zoom = Number(hostSettings?.()?.zoom) || 1;
+                                const wLog = sz.width / zoom;
+                                if (Math.abs(wLog - (this._fileTabWidths[fk] ?? -1)) > 0.5) {
+                                  this._fileTabWidths[fk] = wLog;
+                                  if (shouldCompactFiles() !== this._compactFiles) c2.notify();
+                                }
+                              })
+                              .child(
+                                div()
+                                  .flex_none()
+                                  .text_size(Math.max(8.5, UI.fsMeta - 1))
+                                  .font_semibold()
+                                  .text_color(ec)
+                                  .child(ext)
+                              )
+                              .child(
+                                flexTruncateText(ft.name, {
+                                  size: UI.fsMeta,
+                                  weight: "medium",
+                                  color: c.muted,
+                                  flex: false,
+                                  maxW: 136,
+                                  childEl: div()
+                                    .when(ft.preview, (el2) => el2.italic())
+                                    .text_size(UI.fsMeta)
+                                    .font_medium()
+                                    .text_color(c.muted)
+                                    .truncate()
+                                    .child(ft.name),
+                                })
+                              )
+                              .child(
+                                zedIconBtn(c, {
+                                  id: `st-filetab-close-${fIdx}`,
+                                  icon: "x",
+                                  tip: t("common.close"),
+                                  size: 16,
+                                  iconSize: 10,
+                                  quiet: true,
+                                  onMouseDown: (_e, c2) => c2.stop_propagation(),
+                                  onClick: (_e, c2) => {
+                                    c2.stop_propagation();
+                                    closeFileTab(tab.id, ft.path, ft.machine);
+                                    c2.notify();
+                                  },
+                                })
+                              ),
+                            {
+                              id: ftId,
+                              label: ft.name,
+                              onClick: onFtClick,
+                              onDoubleClick: (_ev, c2) => onFtClick({ click_count: 2 }, c2),
+                              onMiddleClick: onFtMiddle,
+                            }
                           );
-                      })
-                    )
+                        })
+                      ),
+                    "st-filetabs-strip",
+                    this.fileScroll,
+                    { qaId: "subtabs-file-scroll", trackScroll: true }
+                  )
                 )
               )
               .child(
@@ -706,271 +739,304 @@ export default class KeepSubtabs extends View {
           el.child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
         )
         .child(
-          h_flex()
-            .id("keep-subtabs-strip-slot")
-            .flex_1()
-            .min_w(0)
-            .h_full()
-            .items_center()
-            .on_size_change(onSlotSize)
-            .on_hover((isOver, c2) => {
+          zedInteractive(h_flex().flex_1().min_w(0).h_full().items_center().on_size_change(onSlotSize), {
+            id: "keep-subtabs-strip-slot",
+            role: "region",
+            cursorPointer: false,
+            onHover: (isOver, c2) => {
               if (isOver) notifyIfOverflowChanged(null, c2);
-            })
+            },
+          })
             .child(
-              (ov.showScrollbar
-                ? h_flex().id("keep-subtabs-strip").overflow_x_scrollbar()
-                : h_flex().id("keep-subtabs-strip").overflow_x_scroll()
-              )
-                .flex_1()
-                .min_w(0)
-                .h_full()
-                .gap(0)
-                .items_center()
-                .track_scroll(this.scroll!)
-                .on_size_change(onStripSize)
-                .on_window_mouse_move((ev, c2) => {
-                  if (!this._dragCandidate && !this._dragActive) return;
-                  if (ev.pressed_button !== "left") {
-                    this._dragCandidate = null;
-                    if (this._dragActive) {
-                      this._dragActive = null;
-                      c2.notify();
-                    }
-                    return;
-                  }
-                  if (this._dragCandidate && !this._dragActive) {
-                    if (Math.abs(ev.position.x - this._dragCandidate.startX) < 6) return;
-                    this._dragActive = { key: this._dragCandidate.key, targetKey: null, after: false };
-                  }
-                  if (this._dragActive && children.length > 1) {
-                    const offX = Number(this.scroll?.offset()?.x) || 0;
-                    const relX = ev.local_position.x + offX;
-                    const dragIdx = children.findIndex((ch) => ch.address === this._dragActive!.key);
-                    let cursor = 0;
-                    let nextTarget: string | null = null;
-                    let nextAfter = false;
-                    for (let idx = 0; idx < children.length; idx++) {
-                      const ch = children[idx];
-                      const w = this._childWidths[ch.address] || 110;
-                      if (relX <= cursor + w || idx === children.length - 1) {
-                        if (ch.address !== this._dragActive.key) {
-                          nextTarget = ch.address;
-                          if (dragIdx >= 0 && idx === dragIdx + 1) {
-                            nextAfter = relX > cursor + Math.min(w * 0.35, 36);
-                          } else if (dragIdx >= 0 && idx === dragIdx - 1) {
-                            nextAfter = relX >= cursor + w - Math.min(w * 0.35, 36);
-                          } else {
-                            nextAfter = relX > cursor + w / 2;
-                          }
-                        }
-                        break;
+              zedReorderStrip(
+                (ov.showScrollbar ? h_flex().overflow_x_scrollbar() : h_flex().overflow_x_scroll())
+                  .flex_1()
+                  .min_w(0)
+                  .h_full()
+                  .gap(0)
+                  .items_center()
+                  .on_size_change(onStripSize),
+                {
+                  id: "keep-subtabs-strip",
+                  qaId: "subtabs-scroll",
+                  items: children.map((ch) => ({ key: ch.address, label: String(ch.name || ch.agent || ch.address) })),
+                  scrollHandle: this.scroll,
+                  trackScroll: true,
+                  onReorder: (fromKey, toKey, after, c2) => {
+                    reorderSubtabs(
+                      tab.id,
+                      children.map((ch) => ch.address),
+                      fromKey,
+                      toKey,
+                      after
+                    );
+                    c2?.notify?.();
+                  },
+                  onWindowMouseMove: (ev, c2) => {
+                    if (!this._dragCandidate && !this._dragActive) return;
+                    if (ev.pressed_button !== "left") {
+                      this._dragCandidate = null;
+                      if (this._dragActive) {
+                        this._dragActive = null;
+                        c2.notify();
                       }
-                      cursor += w;
+                      return;
                     }
-                    if (this._dragActive.targetKey !== nextTarget || this._dragActive.after !== nextAfter) {
-                      this._dragActive = { ...this._dragActive, targetKey: nextTarget, after: nextAfter };
-                      c2.notify();
+                    if (this._dragCandidate && !this._dragActive) {
+                      if (Math.abs(ev.position.x - this._dragCandidate.startX) < 6) return;
+                      this._dragActive = { key: this._dragCandidate.key, targetKey: null, after: false };
                     }
-                  }
-                })
-                .on_window_mouse_up("left", (_ev, c2) => {
-                  const active = this._dragActive;
-                  this._dragCandidate = null;
-                  this._dragActive = null;
-                  if (active) {
-                    this._lastDragCommitAt = Date.now();
-                    if (active.targetKey && active.targetKey !== active.key) {
-                      reorderSubtabs(
-                        tab.id,
-                        children.map((ch) => ch.address),
-                        active.key,
-                        active.targetKey,
-                        active.after
-                      );
-                    }
-                  }
-                  c2.notify();
-                })
-                .on_scroll_wheel((ev, c2) => {
-                  if (!this.scroll || totalItems <= 0) return;
-                  const dx = Number(ev?.delta?.x) || 0;
-                  const dy = Number(ev?.delta?.y) || 0;
-                  const ldx = Number(ev?.delta_lines?.x) || 0;
-                  const ldy = Number(ev?.delta_lines?.y) || 0;
-                  const primary = Math.abs(dy) >= Math.abs(dx) ? (dy !== 0 ? dy : ldy) : dx !== 0 ? dx : ldx;
-                  if (!primary) return;
-                  const m = computeOverflowMetrics();
-                  if (Math.abs(dx) > Math.abs(dy) && m.contW > 0) {
-                    if (m.overflowing) schedulePostScrollRefresh(m.offX, 0, true);
-                    return;
-                  }
-                  if (totalItems <= 1) return;
-                  stepScroll(primary < 0 ? 1 : -1, c2);
-                })
-                .children(
-                  children.map((child, idx) => {
-                    const isCrossProj = Boolean(child.isCrossProject);
-                    const isCrossWt = Boolean(child.isCrossWorktree);
-                    const rawCtx = isCrossProj
-                      ? child.projectName || t("subtabs.crossProjectTag")
-                      : isCrossWt
-                        ? child.branch || t("subtabs.crossWorktreeTag")
-                        : child.branch && child.branch !== parentBranch
-                          ? child.branch
-                          : null;
-                    const label = child.name || child.agent || child.address;
-                    const contextText = rawCtx && rawCtx !== label ? rawCtx : null;
-                    const active = shownAddr === child.address;
-                    const hovered = this._hoveredChildAddr === child.address;
-                    const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
-                    const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
-                    const draggingSelf = this._dragActive?.key === child.address;
-
-                    return div()
-                      .id(`subtab-slot-${tab.id}::${child.address}`)
-                      .flex_none()
-                      .h_full()
-                      .on_size_change((sz, c2) => {
-                        if (!sz || sz.width <= 0) return;
-                        const zoom = Number(hostSettings?.()?.zoom) || 1;
-                        const wLog = sz.width / zoom;
-                        if (Math.abs(wLog - (this._childWidths[child.address] ?? -1)) > 0.5) {
-                          this._childWidths[child.address] = wLog;
-                          notifyIfOverflowChanged(null, c2);
+                    if (this._dragActive && children.length > 1) {
+                      const offX = Number(this.scroll?.offset()?.x) || 0;
+                      const relX = ev.local_position.x + offX;
+                      const dragIdx = children.findIndex((ch) => ch.address === this._dragActive!.key);
+                      let cursor = 0;
+                      let nextTarget: string | null = null;
+                      let nextAfter = false;
+                      for (let idx = 0; idx < children.length; idx++) {
+                        const ch = children[idx];
+                        const w = this._childWidths[ch.address] || 110;
+                        if (relX <= cursor + w || idx === children.length - 1) {
+                          if (ch.address !== this._dragActive.key) {
+                            nextTarget = ch.address;
+                            if (dragIdx >= 0 && idx === dragIdx + 1) {
+                              nextAfter = relX > cursor + Math.min(w * 0.35, 36);
+                            } else if (dragIdx >= 0 && idx === dragIdx - 1) {
+                              nextAfter = relX >= cursor + w - Math.min(w * 0.35, 36);
+                            } else {
+                              nextAfter = relX > cursor + w / 2;
+                            }
+                          }
+                          break;
                         }
-                      })
-                      .child(
-                        h_flex()
-                          .id(`subtab-child-${idx}`)
-                          .h_full()
-                          .px(10)
-                          .gap(0)
-                          .flex_none()
-                          .items_center()
-                          .bg(active ? c.raised : c.chrome)
-                          .when(draggingSelf, (el) => el.opacity(0.5))
-                          .border_b(2)
-                          .border_color(active ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
-                          .when(dragLeft, (el) => el.border_l(2).border_color(c.accent))
-                          .when(dragRight, (el) => el.border_r(2).border_color(c.accent))
-                          .cursor_pointer()
-                          .hover((sh) => {
-                            if (!active) sh.bg(c.hover);
-                          })
-                          .on_hover((isOver, c2) => {
-                            if (isOver) {
-                              if (this._hoveredChildAddr !== child.address) {
-                                this._hoveredChildAddr = child.address;
-                                c2?.notify?.();
-                              }
-                            } else if (this._hoveredChildAddr === child.address) {
-                              this._hoveredChildAddr = null;
+                        cursor += w;
+                      }
+                      if (this._dragActive.targetKey !== nextTarget || this._dragActive.after !== nextAfter) {
+                        this._dragActive = { ...this._dragActive, targetKey: nextTarget, after: nextAfter };
+                        c2.notify();
+                      }
+                    }
+                  },
+                  onWindowMouseUp: (_ev, c2) => {
+                    const active = this._dragActive;
+                    this._dragCandidate = null;
+                    this._dragActive = null;
+                    if (active) {
+                      this._lastDragCommitAt = Date.now();
+                      if (active.targetKey && active.targetKey !== active.key) {
+                        reorderSubtabs(
+                          tab.id,
+                          children.map((ch) => ch.address),
+                          active.key,
+                          active.targetKey,
+                          active.after
+                        );
+                      }
+                    }
+                    c2.notify();
+                  },
+                  onScrollWheel: (ev, c2) => {
+                    if (!this.scroll || totalItems <= 0) return;
+                    const dx = Number(ev?.delta?.x) || 0;
+                    const dy = Number(ev?.delta?.y) || 0;
+                    const ldx = Number(ev?.delta_lines?.x) || 0;
+                    const ldy = Number(ev?.delta_lines?.y) || 0;
+                    const primary = Math.abs(dy) >= Math.abs(dx) ? (dy !== 0 ? dy : ldy) : dx !== 0 ? dx : ldx;
+                    if (!primary) return;
+                    const m = computeOverflowMetrics();
+                    if (Math.abs(dx) > Math.abs(dy) && m.contW > 0) {
+                      if (m.overflowing) schedulePostScrollRefresh(m.offX, 0, true);
+                      return;
+                    }
+                    if (totalItems <= 1) return;
+                    stepScroll(primary < 0 ? 1 : -1, c2);
+                  },
+                }
+              ).children(
+                children.map((child, idx) => {
+                  const isCrossProj = Boolean(child.isCrossProject);
+                  const isCrossWt = Boolean(child.isCrossWorktree);
+                  const rawCtx = isCrossProj
+                    ? child.projectName || t("subtabs.crossProjectTag")
+                    : isCrossWt
+                      ? child.branch || t("subtabs.crossWorktreeTag")
+                      : child.branch && child.branch !== parentBranch
+                        ? child.branch
+                        : null;
+                  const label = child.name || child.agent || child.address;
+                  const contextText = rawCtx && rawCtx !== label ? rawCtx : null;
+                  const active = shownAddr === child.address;
+                  const hovered = this._hoveredChildAddr === child.address;
+                  const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
+                  const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
+                  const draggingSelf = this._dragActive?.key === child.address;
+
+                  return div()
+                    .id(`subtab-slot-${tab.id}::${child.address}`)
+                    .flex_none()
+                    .h_full()
+                    .on_size_change((sz, c2) => {
+                      if (!sz || sz.width <= 0) return;
+                      const zoom = Number(hostSettings?.()?.zoom) || 1;
+                      const wLog = sz.width / zoom;
+                      if (Math.abs(wLog - (this._childWidths[child.address] ?? -1)) > 0.5) {
+                        this._childWidths[child.address] = wLog;
+                        notifyIfOverflowChanged(null, c2);
+                      }
+                    })
+                    .child(
+                      (() => {
+                        const childTabId = `subtab-child-${idx}`;
+                        const onChildHover = (isOver: boolean, c2: any) => {
+                          if (isOver) {
+                            if (this._hoveredChildAddr !== child.address) {
+                              this._hoveredChildAddr = child.address;
                               c2?.notify?.();
                             }
-                          })
-                          .on_mouse_down("left", (ev) => {
-                            this._dragCandidate = { key: child.address, startX: ev.position.x };
-                          })
-                          .on_click(() => {
-                            if (Date.now() - this._lastDragCommitAt < 120) return;
-                            if (hasFiles) setFileStageFocus(tab.id, "terminal");
-                            showSubAgent(tab.id, child.address);
-                          })
-                          .child(
-                            h_flex()
-                              .gap(6)
-                              .items_center()
-                              .flex_none()
-                              .child(statusDot(c, child.status))
-                              .child(
-                                flexTruncateText(label, {
-                                  size: UI.fsMeta,
-                                  weight: active ? "semibold" : "medium",
-                                  color: active ? c.fg : c.muted,
-                                  flex: false,
-                                  maxW: 138,
-                                })
-                              )
-                              .when(Boolean(contextText), (el) =>
-                                el.child(
-                                  h_flex()
-                                    .gap(3)
-                                    .items_center()
-                                    .flex_none()
-                                    .child(
-                                      svg(I("git-branch"))
-                                        .w(11)
-                                        .h(11)
-                                        .flex_none()
-                                        .text_color(active ? c.muted : c.dim)
-                                    )
-                                    .child(
-                                      flexTruncateText(contextText!, {
-                                        size: UI.fsMeta,
-                                        weight: "normal",
-                                        color: active ? c.muted : c.dim,
-                                        flex: false,
-                                        maxW: 96,
-                                      })
-                                    )
+                          } else if (this._hoveredChildAddr === child.address) {
+                            this._hoveredChildAddr = null;
+                            c2?.notify?.();
+                          }
+                        };
+                        const onChildClick = () => {
+                          if (Date.now() - this._lastDragCommitAt < 120) return;
+                          if (hasFiles) setFileStageFocus(tab.id, "terminal");
+                          showSubAgent(tab.id, child.address);
+                        };
+                        return zedTab(
+                          h_flex()
+                            .h_full()
+                            .px(10)
+                            .gap(0)
+                            .flex_none()
+                            .items_center()
+                            .bg(active ? c.raised : c.chrome)
+                            .when(draggingSelf, (el) => el.opacity(0.5))
+                            .border_b(2)
+                            .border_color(active ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
+                            .when(dragLeft, (el) => el.border_l(2).border_color(c.accent))
+                            .when(dragRight, (el) => el.border_r(2).border_color(c.accent))
+                            .hover((sh) => {
+                              if (!active) sh.bg(c.hover);
+                            })
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .flex_none()
+                                .child(statusDot(c, child.status))
+                                .child(
+                                  flexTruncateText(label, {
+                                    size: UI.fsMeta,
+                                    weight: active ? "semibold" : "medium",
+                                    color: active ? c.fg : c.muted,
+                                    flex: false,
+                                    maxW: 138,
+                                  })
                                 )
-                              )
-                          )
-                          .child(
-                            div()
-                              .id(`subtab-actions-reveal-${child.address}`)
-                              .flex_none()
-                              .min_w(0)
-                              .h(18)
-                              .w(hovered ? 44 : 0)
-                              .opacity(hovered ? 1 : 0)
-                              .overflow_hidden()
-                              .spring("width", { response: 150, damping: 1 })
-                              .transition("opacity", { duration: 110, easing: "ease-out" })
-                              .on_mouse_down("left", (_e, c2) => c2.stop_propagation())
-                              .child(
-                                h_flex()
-                                  .id(`subtab-actions-${idx}`)
-                                  .w(44)
-                                  .h(18)
-                                  .pl(6)
+                                .when(Boolean(contextText), (el) =>
+                                  el.child(
+                                    h_flex()
+                                      .gap(3)
+                                      .items_center()
+                                      .flex_none()
+                                      .child(
+                                        svg(I("git-branch"))
+                                          .w(11)
+                                          .h(11)
+                                          .flex_none()
+                                          .text_color(active ? c.muted : c.dim)
+                                      )
+                                      .child(
+                                        flexTruncateText(contextText!, {
+                                          size: UI.fsMeta,
+                                          weight: "normal",
+                                          color: active ? c.muted : c.dim,
+                                          flex: false,
+                                          maxW: 96,
+                                        })
+                                      )
+                                  )
+                                )
+                            )
+                            .child(
+                              zedInteractive(
+                                div()
                                   .flex_none()
-                                  .items_center()
-                                  .justify_end()
-                                  .gap(2)
+                                  .min_w(0)
+                                  .h(18)
+                                  .w(hovered ? 44 : 0)
+                                  .opacity(hovered ? 1 : 0)
+                                  .overflow_hidden()
+                                  .spring("width", { response: 150, damping: 1 })
+                                  .transition("opacity", { duration: 110, easing: "ease-out" })
                                   .child(
-                                    zedIconBtn(c, {
-                                      id: `subtab-detach-${idx}`,
-                                      icon: "arrow-up-right",
-                                      tip: t("subtabs.detachTip"),
-                                      size: 18,
-                                      iconSize: 11,
-                                      onClick: () => {
-                                        if (this._hoveredChildAddr === child.address) {
-                                          detachChild(tab.id, child.address);
-                                        }
-                                      },
-                                    })
-                                  )
-                                  .child(
-                                    zedIconBtn(c, {
-                                      id: `subtab-kill-${idx}`,
-                                      icon: "x",
-                                      tip: t("subtabs.killTip"),
-                                      size: 18,
-                                      iconSize: 11,
-                                      onClick: () => {
-                                        if (this._hoveredChildAddr === child.address) {
-                                          killChild(tab.id, child.address);
-                                        }
-                                      },
-                                    })
-                                  )
+                                    h_flex()
+                                      .id(`subtab-actions-${idx}`)
+                                      .w(44)
+                                      .h(18)
+                                      .pl(6)
+                                      .flex_none()
+                                      .items_center()
+                                      .justify_end()
+                                      .gap(2)
+                                      .child(
+                                        zedHoverGroup(`subtab-child-${idx}`, () =>
+                                          zedIconBtn(c, {
+                                            id: `subtab-detach-${idx}`,
+                                            icon: "arrow-up-right",
+                                            tip: t("subtabs.detachTip"),
+                                            size: 18,
+                                            iconSize: 11,
+                                            onClick: () => {
+                                              if (this._hoveredChildAddr === child.address) {
+                                                detachChild(tab.id, child.address);
+                                              }
+                                            },
+                                          })
+                                        )
+                                      )
+                                      .child(
+                                        zedHoverGroup(`subtab-child-${idx}`, () =>
+                                          zedIconBtn(c, {
+                                            id: `subtab-kill-${idx}`,
+                                            icon: "x",
+                                            tip: t("subtabs.killTip"),
+                                            size: 18,
+                                            iconSize: 11,
+                                            confirmRequired: true,
+                                            onClick: () => {
+                                              if (this._hoveredChildAddr === child.address) {
+                                                killChild(tab.id, child.address);
+                                              }
+                                            },
+                                          })
+                                        )
+                                      )
+                                  ),
+                                {
+                                  id: `subtab-actions-reveal-${child.address}`,
+                                  role: "region",
+                                  cursorPointer: false,
+                                  stopProp: true,
+                                }
                               )
-                          )
-                      );
-                  })
-                )
+                            ),
+                          {
+                            id: childTabId,
+                            label,
+                            selected: active,
+                            onHover: onChildHover,
+                            onMouseDownLeft: (ev) => {
+                              this._dragCandidate = { key: child.address, startX: ev.position.x };
+                            },
+                            onClick: onChildClick,
+                          }
+                        );
+                      })()
+                    );
+                })
+              )
             )
             .when(ov.showStepCtrls, (el) =>
               el.child(
@@ -1025,6 +1091,6 @@ export default class KeepSubtabs extends View {
             )
         )
         .when(Boolean(rightFileZoneEl), (el) => el.child(rightFileZoneEl!));
-    });
+    }, this._scope);
   }
 }

@@ -743,7 +743,8 @@ function loadModuleFile(filePath, extraImports = {}) {
     .replace(
       /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
-    );
+    )
+    .replace(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g, (_m, mod) => `__importDynamic(${JSON.stringify(mod)})`);
 
   const exportNames = [];
   let hasDefaultClass = null;
@@ -897,6 +898,8 @@ function loadModuleFile(filePath, extraImports = {}) {
       if (!(m in mods)) throw new Error(`Unexpected import ${m} in ${filePath}`);
       return mods[m];
     },
+    __importDynamic: (m) =>
+      m in mods ? Promise.resolve(mods[m]) : Promise.reject(new Error(`Optional import not installed: ${m}`)),
     __exports: {},
     globalThis: {},
     Map,
@@ -937,14 +940,17 @@ const clientMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_client.js"), {
 const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
 const semanticsMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_session_semantics.js"));
 const fileStageMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_file_stage.js"));
+const uiSdkMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_sdk.js"));
 const uiMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
 });
 const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_schema_version.js": schemaMod,
   "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
   "./keep_ui.js": uiMod,
   "./keep_file_stage.js": fileStageMod,
   "./keep_session_semantics.js": semanticsMod,
@@ -961,6 +967,7 @@ for (const entry of manifest.mods) {
     "./keep_i18n.js": i18nMod,
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
+    "./keep_ui_sdk.js": uiSdkMod,
     "./keep_ui.js": uiMod,
     "./keep_session_semantics.js": semanticsMod,
   });
@@ -2218,7 +2225,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       removedFrom.absY - removedFrom.viewLo,
       "Top-list copy animates in its old viewport's coordinates, independent of its clip"
     );
-    assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
+    assert.equal(findById(ghost, "th-item-tb4").node, null, "Ghost copy must not collide with live th-item-tb4 id");
+    assert.equal(findById(ghost, "th-ghost-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
     fireUpTo(40);
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
     fireUpTo(2000);
@@ -4370,6 +4378,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       findById(subWideTree, "st-filetabs-strip")?.node,
       "wide terminal_full shows unfolded file tabs in keep-subtabs"
     );
+    const ft0 = findById(subWideTree, "st-filetab-0")?.node;
+    assert.equal(typeof ft0?._meta?.handlers?.mousedown_middle, "function", "st-filetab-0 binds middle-click close");
+    assert.equal(ft0?._meta?.handlers?.mousedown_right, undefined, "st-filetab-0 must not bind right-click close");
     assert.equal(findById(subWideTree, "st-compact-file-picker")?.node, null);
     // Simulate st-file-view-ctrls size_change while unfolded vs folded (width guard + hysteresis)
     sub._fileViewCtrlsWidth = 130;
@@ -15071,6 +15082,1473 @@ assert.equal(
     if (savedHeaderOwner26 === undefined) host.shared.delete("keep.headerOwnerAlive");
     else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner26);
     core.updateSettings(savedSettings26);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 27. Opt-in UI Monitoring & Interaction Bridge (InMemoryQaTransport + keep_ui primitives)
+// ---------------------------------------------------------------------------
+{
+  const savedBridgeShared = host.shared.has("keep.ui_bridge.enabled")
+    ? host.shared.get("keep.ui_bridge.enabled")
+    : undefined;
+  const savedChecking26 = host.checking;
+  host.checking = false;
+  host.shared.delete("keep.ui_bridge.enabled");
+
+  const uiBridgeMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_bridge.js"), {
+    "./keep_client.js": clientMod,
+  });
+  const uiWithBridge = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
+    "./keep_i18n.js": i18nMod,
+    "./keep_client.js": clientMod,
+    "./keep_ui_sdk.js": uiSdkMod,
+    "./keep_ui_bridge.js": uiBridgeMod,
+  });
+
+  // 26a: Default disabled (even with keep_ui_bridge loaded in loader) stays completely inert
+  let defaultNotifies = 0;
+  const offScope = uiWithBridge.createViewScope(
+    { _modName: "test-off" },
+    {
+      notify() {
+        defaultNotifies++;
+      },
+    }
+  );
+  const offRes = uiWithBridge.withFrameSnapshot(() => {
+    assert.equal(uiWithBridge.getQaFrameCollector(), null, "26a: _qaFrame is null when disabled");
+    return "ok-off";
+  }, offScope);
+  assert.equal(offRes, "ok-off");
+  await Promise.resolve();
+  assert.equal(defaultNotifies, 0, "26a: disabled bridge emits 0 notifications");
+  offScope.close();
+
+  // 26b: Opt-in session via InMemoryQaTransport covers primitives, actionability gates & stale refs
+  const transport = new uiBridgeMod.InMemoryQaTransport();
+  let bridgeNotifies = 0;
+  let btnClicks = 0;
+  let switchState = false;
+  let segVal = "a";
+  let stepVal = 10;
+  let keyPressed = null;
+  let btnLabel = "Save";
+  let hoverRevealedClicks = 0;
+  const inp = new MockInputState({ value: "" });
+  const mockCx = {
+    notify() {
+      bridgeNotifies++;
+    },
+    spawn() {
+      return null;
+    },
+  };
+  const brScope = uiWithBridge.createViewScope({ _modName: "test-bridge" }, mockCx, {
+    modName: "test-bridge",
+    instanceId: "test-bridge",
+    slot: "sidebar",
+    qaTransport: transport,
+  });
+
+  try {
+    // Allow lazy import("./keep_ui_bridge.js") microtask to settle
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(bridgeNotifies >= 1, "26b: session attachment triggers initial notify");
+
+    const renderBridgeFrame = () =>
+      uiWithBridge.withFrameSnapshot(() => {
+        const pal = uiWithBridge.C();
+        assert.ok(uiWithBridge.getQaFrameCollector(), "26b: collector active during render");
+        uiWithBridge.zedBtn(pal, {
+          id: "br-save",
+          label: btnLabel,
+          onClick: () => {
+            btnClicks++;
+          },
+        });
+        uiWithBridge.zedBtn(pal, {
+          id: "br-disabled",
+          label: "Disabled",
+          disabled: true,
+          onClick: () => {
+            btnClicks += 100;
+          },
+        });
+        uiWithBridge.zedInputBar(pal, {
+          id: "br-input",
+          input: inp,
+          cx: mockCx,
+          onKeyDown: (ev) => {
+            keyPressed = ev?.key ?? null;
+          },
+        });
+        uiWithBridge.zedSwitch(pal, "br-switch", switchState, () => {
+          switchState = !switchState;
+        });
+        uiWithBridge.zedSeg(
+          pal,
+          "br-seg",
+          [
+            { value: "a", label: "Alpha" },
+            { value: "b", label: "Beta" },
+          ],
+          segVal,
+          (v) => {
+            segVal = v;
+          }
+        );
+        uiWithBridge.zedStepper(
+          pal,
+          "br-step",
+          String(stepVal),
+          () => {
+            stepVal--;
+          },
+          () => {
+            stepVal++;
+          }
+        );
+        uiWithBridge.zedInertRegion(true, () => {
+          uiWithBridge.zedBtn(pal, { id: "br-inert", label: "Inert", onClick: () => {} });
+        });
+        uiWithBridge.zedDisclosureBody(false, () => {
+          uiWithBridge.zedBtn(pal, { id: "br-collapsed", label: "Collapsed", onClick: () => {} });
+        });
+        uiWithBridge.zedRailRow(pal, {
+          id: "br-row-1",
+          onClick: () => {},
+        });
+        uiWithBridge.zedHoverGroup("br-row-1", () => {
+          uiWithBridge.zedInteractive(gpuiKitMock.div(), {
+            id: "br-row-action",
+            role: "button",
+            label: "More",
+            requiresHover: true,
+            onClick: () => {
+              hoverRevealedClicks++;
+            },
+          });
+        });
+        return true;
+      }, brScope);
+
+    renderBridgeFrame();
+    const snap1 = await transport.snapshot();
+    assert.equal(snap1.treeVersion, 1, "26b: first populated render sets treeVersion=1");
+    assert.equal(snap1.renderEpoch, 1, "26b: renderEpoch=1");
+    const saveNode = snap1.nodes.find((n) => n.id === "br-save");
+    assert.equal(saveNode?.ref, "test-bridge@v1:br-save");
+    assert.equal(saveNode?.component, "action", "26b: primitive component metadata exposed");
+    const hoverActionNode = snap1.nodes.find((n) => n.id === "br-row-action");
+    assert.equal(hoverActionNode?.parentId, "br-row-1", "26b: hover group sets parentId");
+
+    // Unchanged re-render must increment renderEpoch without bumping treeVersion
+    renderBridgeFrame();
+    const snap1b = await transport.snapshot();
+    assert.equal(snap1b.treeVersion, 1, "26b: unchanged frame keeps treeVersion=1");
+    assert.equal(snap1b.renderEpoch, 2, "26b: unchanged frame bumps renderEpoch");
+
+    // Query filters
+    const qDisabled = await transport.query({ state: "disabled" });
+    assert.equal(qDisabled.matches.length, 1);
+    assert.equal(qDisabled.matches[0].id, "br-disabled");
+    const qInput = await transport.query({ role: "input" });
+    assert.equal(qInput.matches[0]?.id, "br-input");
+
+    // Actionability gates
+    const resDis = await transport.act({ ref: "test-bridge@v1:br-disabled", action: "click" });
+    assert.equal(resDis.ok, false);
+    assert.equal(resDis.error?.code, "NODE_DISABLED");
+
+    const resInert = await transport.act({ ref: "test-bridge@v1:br-inert", action: "click" });
+    assert.equal(resInert.ok, false);
+    assert.equal(resInert.error?.code, "NODE_INERT");
+
+    const resCol = await transport.act({ ref: "test-bridge@v1:br-collapsed", action: "click" });
+    assert.equal(resCol.ok, false);
+    assert.equal(resCol.error?.code, "NODE_COLLAPSED");
+
+    const resHoverBlocked = await transport.act({ ref: "test-bridge@v1:br-row-action", action: "click" });
+    assert.equal(resHoverBlocked.ok, false);
+    assert.equal(resHoverBlocked.error?.code, "NOT_VISIBLE_UNTIL_HOVERED");
+
+    const resHover = await transport.act({ ref: "test-bridge@v1:br-row-1", action: "hover" });
+    assert.equal(resHover.ok, true);
+    const resAfterHover = await transport.act({ ref: "test-bridge@v1:br-row-action", action: "click" });
+    assert.equal(resAfterHover.ok, true);
+    assert.equal(hoverRevealedClicks, 1);
+
+    // Valid actions on primitives
+    const resClick = await transport.act({ ref: "test-bridge@v1:br-save", action: "click" });
+    assert.equal(resClick.ok, true);
+    assert.equal(btnClicks, 1);
+
+    const resType = await transport.act({ id: "br-input", action: "type", text: "hello" });
+    assert.equal(resType.ok, true);
+    assert.equal(inp.value(), "hello");
+    await transport.act({ id: "br-input", action: "key", key: "enter" });
+    assert.equal(keyPressed, "enter");
+    await transport.act({ id: "br-input", action: "clear" });
+    assert.equal(inp.value(), "");
+
+    await transport.act({ id: "br-switch", action: "toggle" });
+    assert.equal(switchState, true);
+    await transport.act({ id: "br-seg-b", action: "select", value: "b" });
+    assert.equal(segVal, "b");
+    await transport.act({ id: "br-step-plus", action: "click" });
+    assert.equal(stepVal, 11);
+
+    // Mutation bumps treeVersion -> old v1 ref rejected unless forceStale=true
+    btnLabel = "Save Now";
+    renderBridgeFrame();
+    const snap2 = await transport.snapshot();
+    assert.equal(snap2.treeVersion, 2, "26b: mutated label bumps treeVersion=2");
+    const resStale = await transport.act({ ref: "test-bridge@v1:br-save", action: "click" });
+    assert.equal(resStale.ok, false);
+    assert.equal(resStale.error?.code, "STALE_REF");
+    const resForce = await transport.act({
+      ref: "test-bridge@v1:br-save",
+      action: "click",
+      forceStale: true,
+    });
+    assert.equal(resForce.ok, true);
+    assert.equal(btnClicks, 2);
+
+    // Regression: socket-microtask act where cx.notify/cx.spawn throw outside host call falls back to timer.after(0, cb, { owner })
+    let timerNotifyCount = 0;
+    let timerSchedules = 0;
+    let pendingTimerCb = null;
+    let lastTimerOpts = null;
+    const timerView = {};
+    const throwingCx = {
+      notify() {
+        throw new Error("outside host call");
+      },
+      spawn() {
+        throw new Error("outside host call");
+      },
+      timer: {
+        after(ms, cb, opts) {
+          assert.equal(ms, 0, "26b: coalesced notify fallback uses 0ms timer");
+          timerSchedules++;
+          pendingTimerCb = cb;
+          lastTimerOpts = opts;
+          return { cancel() {} };
+        },
+      },
+    };
+    const timerTransport = new uiBridgeMod.InMemoryQaTransport();
+    const timerScope = uiWithBridge.createViewScope(timerView, throwingCx, {
+      modName: "test-timer-notify",
+      instanceId: "test-timer-notify",
+      qaTransport: timerTransport,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      let toggled = false;
+      uiWithBridge.withFrameSnapshot(() => {
+        uiWithBridge.zedDisclosureHeader(gpuiKitMock.div(), {
+          id: "tn-disc",
+          label: "State",
+          expanded: !toggled,
+          onToggle: (c2) => {
+            toggled = !toggled;
+            c2?.notify?.();
+          },
+        });
+      }, timerScope);
+      // Wait for queued timer callback from initial session mount to clear before triggering act
+      if (pendingTimerCb) {
+        pendingTimerCb({
+          notify() {
+            timerNotifyCount++;
+          },
+        });
+        pendingTimerCb = null;
+      }
+      const beforeTimers = timerSchedules;
+      const beforeNotifies = timerNotifyCount;
+      lastTimerOpts = null;
+      await timerTransport.act({ id: "tn-disc", action: "collapse" });
+      await timerTransport.act({ id: "tn-disc", action: "expand" });
+      assert.equal(timerSchedules, beforeTimers + 1, "26b: coalesce multiple notifies before timer tick");
+      assert.strictEqual(lastTimerOpts?.owner, timerView, "26b: timer.after fallback receives { owner: slot.view }");
+      assert.ok(typeof pendingTimerCb === "function", "26b: scheduled timer.after(0) notify callback");
+      pendingTimerCb({
+        notify() {
+          timerNotifyCount++;
+        },
+      });
+      assert.equal(timerNotifyCount, beforeNotifies + 1, "26b: cTimer.notify() runs inside GPUI timer callback");
+    } finally {
+      timerScope.close();
+    }
+
+    // Verify GUI callbacks and QA bridge actions dispatch through the same shared primitive & allow guards,
+    // both when QA bridge is OFF (_qaFrame === null) and when QA bridge is ON (_qaFrame !== null).
+    {
+      let allowGate = false;
+      let parStepVal = 10;
+      const counts = { inter: 0, btn: 0, disc: 0, sw: 0, seg: 0, step: 0, confirmHuman: 0, escOnly: 0, keyDown: 0 };
+      const pal = uiWithBridge.C();
+      const renderParTree = (inBridge = false) =>
+        uiWithBridge.withFrameSnapshot(
+          () => {
+            assert.equal(Boolean(uiWithBridge.getQaFrameCollector()), inBridge);
+            const root = gpuiKitMock.div();
+            const children = [
+              uiWithBridge.zedInteractive(gpuiKitMock.div(), {
+                id: "par-inter",
+                label: "Par Inter",
+                allow: () => allowGate,
+                onClick: () => counts.inter++,
+              }),
+              uiWithBridge.zedBtn(pal, {
+                id: "par-btn",
+                label: "Par Btn",
+                allow: () => allowGate,
+                onClick: () => counts.btn++,
+              }),
+              uiWithBridge.zedDisclosureHeader(gpuiKitMock.div(), {
+                id: "par-disc",
+                label: "Par Disc",
+                expanded: false,
+                allow: () => allowGate,
+                onToggle: () => counts.disc++,
+              }),
+              uiWithBridge.zedSwitch(pal, "par-sw", false, () => counts.sw++, {
+                label: "Par Switch",
+                allow: () => allowGate,
+              }),
+              uiWithBridge.zedSeg(
+                pal,
+                "par-seg",
+                [
+                  { value: "x", label: "X" },
+                  { value: "y", label: "Y" },
+                ],
+                "x",
+                () => counts.seg++,
+                { allow: (act, p) => allowGate && !(act === "select" && p?.value === "z") }
+              ),
+              uiWithBridge.zedStepper(
+                pal,
+                "par-step",
+                String(parStepVal),
+                () => {
+                  throw new Error("should not bypass createStepper onMinus when stepperOpts.onChange is present");
+                },
+                () => {
+                  throw new Error("should not bypass createStepper onPlus when stepperOpts.onChange is present");
+                },
+                84,
+                {
+                  value: parStepVal,
+                  min: 0,
+                  max: 20,
+                  step: 2,
+                  // Action + state + payload-sensitive guard: blocks stepping up while value === 10
+                  allow: (act, p, st) => {
+                    if (!allowGate) return false;
+                    if (act === "step" && Number(p?.delta) > 0 && st.value === 10) return false;
+                    return true;
+                  },
+                  onChange: (nextVal) => {
+                    parStepVal = nextVal;
+                    counts.step++;
+                  },
+                }
+              ),
+              uiWithBridge.zedBtn(pal, {
+                id: "par-danger",
+                label: "Danger",
+                variant: "danger",
+                onClick: () => counts.confirmHuman++,
+              }),
+              uiWithBridge.zedPopupFrame(pal, {
+                id: "par-popup",
+                onEscape: () => counts.escOnly++,
+                onKeyDown: (ev) => {
+                  counts.keyDown++;
+                  if (ev?.key === "Escape") counts.escOnly++;
+                },
+                child: gpuiKitMock.div().child("body"),
+              }),
+            ];
+            return children.reduce((acc, ch) => acc.child(ch), root);
+          },
+          inBridge ? brScope : null
+        );
+
+      // Part A: Normal rendering (_qaFrame === null) enforces allow guards on GPUI handlers
+      const offTreeDenied = renderParTree(false);
+      findById(offTreeDenied, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg, counts.step],
+        [0, 0, 0, 0, 0, 0],
+        "26b parity (off): allow=false blocks GPUI clicks on all shared primitive adapters including stepper"
+      );
+
+      // Confirm-gated danger button still executes on direct human click when _qaFrame is off
+      findById(offTreeDenied, "par-danger")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(counts.confirmHuman, 1, "26b parity (off): human click executes confirmRequired button");
+
+      // GPUI keydown with Escape must not double-fire onEscape via createOverlay.key
+      findById(offTreeDenied, "par-popup")?.node?._meta?.handlers?.keydown?.({ key: "Escape" }, mockCx);
+      assert.equal(counts.keyDown, 1, "26b parity (off): zedPopupFrame keydown invokes onKeyDown once");
+      assert.equal(counts.escOnly, 1, "26b parity (off): zedPopupFrame keydown Escape does not double-fire onEscape");
+
+      // Part B: Opt-in bridge active (_qaFrame !== null) rejects both GPUI and QA bridge when allow=false
+      allowGate = false;
+      const onTreeDenied = renderParTree(true);
+      findById(onTreeDenied, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      for (const actReq of [
+        { id: "par-inter", action: "click" },
+        { id: "par-btn", action: "click" },
+        { id: "par-disc", action: "toggle" },
+        { id: "par-sw", action: "toggle" },
+        { id: "par-seg", action: "select", value: "y" },
+        { id: "par-seg-y", action: "click" },
+        { id: "par-step", action: "step", delta: 2 },
+        { id: "par-step-plus", action: "click" },
+        { id: "par-step-minus", action: "click" },
+      ]) {
+        const res = await transport.act(actReq);
+        assert.equal(res.ok, false, `26b parity (on): bridge denies ${actReq.id} when allow=false`);
+        assert.equal(res.error?.code, "ACTION_CANCELLED");
+      }
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg, counts.step],
+        [0, 0, 0, 0, 0, 0],
+        "26b parity (on): allow=false blocks both GPUI and bridge invocations including seg cell & stepper"
+      );
+
+      // confirmRequired blocks agent act without allowConfirm, while allowing human GPUI click
+      const resConfirmDeny = await transport.act({ id: "par-danger", action: "click" });
+      assert.equal(resConfirmDeny.ok, false);
+      assert.equal(resConfirmDeny.error?.code, "CONFIRM_REQUIRED");
+      findById(onTreeDenied, "par-danger")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(counts.confirmHuman, 2, "26b parity (on): human GPUI click bypasses agent-only confirmRequired");
+
+      // QA bridge synthetic Escape key still triggers onEscape
+      const resEscBridge = await transport.act({ id: "par-popup", action: "key", key: "Escape" });
+      assert.equal(resEscBridge.ok, true);
+      assert.equal(counts.escOnly, 3, "26b parity (on): bridge key=Escape triggers onEscape (+onKeyDown)");
+
+      // Part C: allow=true permits both GPUI and QA bridge invocations
+      allowGate = true;
+      const onTreeAllowed = renderParTree(true);
+      findById(onTreeAllowed, "par-inter")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-btn")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeAllowed, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [1, 1, 1, 1, 1],
+        "26b parity: allow=true permits GPUI clicks"
+      );
+      for (const actReq of [
+        { id: "par-inter", action: "click" },
+        { id: "par-btn", action: "click" },
+        { id: "par-disc", action: "toggle" },
+        { id: "par-sw", action: "toggle" },
+        { id: "par-seg", action: "select", value: "y" },
+      ]) {
+        const res = await transport.act(actReq);
+        assert.equal(res.ok, true, `26b parity: bridge permits ${actReq.id} when allow=true`);
+      }
+      assert.deepEqual(
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
+        [2, 2, 2, 2, 2],
+        "26b parity: allow=true permits bridge actions"
+      );
+
+      // Part D: Action-sensitive stepper allow guard checks `step` with delta & state across GUI and bridge
+      // Step-up is blocked at parStepVal=10 through GUI +click, bridge par-step-plus click, and bridge step(+2)
+      parStepVal = 10;
+      const onStepTree = renderParTree(true);
+      findById(onStepTree, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 10, "26b stepper parity: GUI +click honors step allow guard");
+      const resStepPlus = await transport.act({ id: "par-step-plus", action: "click" });
+      assert.equal(resStepPlus.ok, false);
+      assert.equal(resStepPlus.error?.code, "ACTION_CANCELLED");
+      const resStepUp = await transport.act({ id: "par-step", action: "step", delta: 2 });
+      assert.equal(resStepUp.ok, false);
+      assert.equal(resStepUp.error?.code, "ACTION_CANCELLED");
+      assert.equal(parStepVal, 10);
+
+      // Stepping down uses delta=-2, which IS permitted by the action-sensitive guard (10 -> 8 -> 6 -> 4)
+      findById(onStepTree, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 8, "26b stepper parity: GUI -click steps via createStepper (10 -> 8)");
+      const resStepMinus = await transport.act({ id: "par-step-minus", action: "click" });
+      assert.equal(resStepMinus.ok, true);
+      assert.equal(parStepVal, 6, "26b stepper parity: bridge -click steps via createStepper (8 -> 6)");
+      const resStepDown = await transport.act({ id: "par-step", action: "step", delta: -2 });
+      assert.equal(resStepDown.ok, true);
+      assert.equal(parStepVal, 4, "26b stepper parity: bridge step(-2) steps via createStepper (6 -> 4)");
+
+      // Now value != 10, so stepping up IS allowed through GUI +click too (4 -> 6)
+      findById(onStepTree, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 6, "26b stepper parity: GUI +click allowed once value != 10");
+    }
+
+    console.log(
+      "PASS (26b): UI bridge unit tests (default-off inertness, actionability gates, stale refs, primitives)"
+    );
+  } finally {
+    brScope.close();
+    inp.release();
+    host.checking = savedChecking26;
+    if (savedBridgeShared === undefined) host.shared.delete("keep.ui_bridge.enabled");
+    else host.shared.set("keep.ui_bridge.enabled", savedBridgeShared);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 26c: Headless UI SDK unit tests (definePrimitive + all 13 behaviors)
+// ---------------------------------------------------------------------------
+{
+  const userMeta = { source: "user", cx: { notify() {} } };
+  const agentMeta = { source: "agent", cx: { notify() {} } };
+
+  // 1. definePrimitive + createAction + confirmRequired + custom allow guard
+  let actClicks = 0;
+  let allowReject = false;
+  const actInst = uiSdkMod.createAction("sdk-act", {
+    label: "Run",
+    confirmRequired: true,
+    allow: (action) => (allowReject && action === "click" ? "Custom blocked" : true),
+    onClick: () => {
+      actClicks++;
+    },
+  });
+  assert.equal(actInst.component, "action");
+  assert.equal(actInst.invoke("click", null, agentMeta).error?.code, "CONFIRM_REQUIRED");
+  assert.equal(actInst.invoke("click", null, userMeta).ok, true);
+  assert.equal(actInst.invoke("click", null, { ...agentMeta, allowConfirm: true }).ok, true);
+  assert.equal(actClicks, 2);
+  allowReject = true;
+  assert.equal(actInst.invoke("click", null, userMeta).error?.code, "ACTION_CANCELLED");
+
+  // 2. createToggle (toggle / set_checked)
+  let togVal = false;
+  const togInst = uiSdkMod.createToggle("sdk-tog", {
+    checked: togVal,
+    onToggle: (next) => {
+      togVal = next;
+    },
+  });
+  assert.equal(togInst.invoke("set_checked", { checked: true }, agentMeta).ok, true);
+  assert.equal(togVal, true);
+  assert.equal(togInst.invoke("toggle", null, userMeta).ok, true);
+  assert.equal(togVal, false);
+
+  // 3. createSelection (select + roving key navigation)
+  let selVal = "a";
+  const selInst = uiSdkMod.createSelection("sdk-sel", {
+    options: [
+      { key: "a", label: "Alpha" },
+      { key: "b", label: "Beta", disabled: true },
+      { key: "c", label: "Gamma" },
+    ],
+    value: selVal,
+    onSelect: (v) => {
+      selVal = v;
+    },
+  });
+  assert.equal(selInst.api.selectNext(userMeta), true, "26c: roving focus skips disabled item");
+  assert.equal(selVal, "c");
+  assert.equal(selInst.invoke("select", { value: "a" }, agentMeta).ok, true);
+  assert.equal(selVal, "a");
+  assert.equal(selInst.invoke("select", { value: "b" }, agentMeta).error?.code, "ITEM_DISABLED");
+
+  // 4. createDisclosure (expand / collapse / toggle)
+  let openState = false;
+  const discInst = uiSdkMod.createDisclosure("sdk-disc", {
+    label: "Details",
+    expanded: openState,
+    onToggle: (next) => {
+      openState = next;
+    },
+  });
+  assert.equal(discInst.invoke("expand", null, agentMeta).ok, true);
+  assert.equal(openState, true);
+  assert.equal(discInst.invoke("collapse", null, agentMeta).ok, true);
+  assert.equal(openState, false);
+
+  // 5. createTextField
+  let tfVal = "init";
+  let tfFocused = false;
+  let tfKey = "";
+  const tfInst = uiSdkMod.createTextField("sdk-tf", {
+    value: tfVal,
+    onSetValue: (text, opts) => {
+      tfVal = opts.replace ? text : tfVal + text;
+    },
+    onClear: () => {
+      tfVal = "";
+    },
+    onFocus: () => {
+      tfFocused = true;
+    },
+    onBlur: () => {
+      tfFocused = false;
+    },
+    onKey: (k) => {
+      tfKey = k;
+    },
+  });
+  assert.equal(tfInst.invoke("set_value", { value: "abc" }, agentMeta).ok, true);
+  assert.equal(tfVal, "abc");
+  assert.equal(tfInst.invoke("type", { text: "!" }, agentMeta).ok, true);
+  assert.equal(tfVal, "abc!");
+  assert.equal(tfInst.invoke("focus", null, agentMeta).ok, true);
+  assert.equal(tfFocused, true);
+  assert.equal(tfInst.invoke("blur", null, agentMeta).ok, true);
+  assert.equal(tfFocused, false);
+  assert.equal(tfInst.invoke("key", { key: "enter" }, agentMeta).ok, true);
+  assert.equal(tfKey, "enter");
+
+  // 6. createOverlay
+  let ovOpen = false;
+  const ovInst = uiSdkMod.createOverlay("sdk-ov", {
+    open: ovOpen,
+    onOpen: () => {
+      ovOpen = true;
+    },
+    onClose: () => {
+      ovOpen = false;
+    },
+    onEscape: () => {
+      ovOpen = false;
+    },
+  });
+  assert.equal(ovInst.invoke("open", null, agentMeta).ok, true);
+  assert.equal(ovOpen, true);
+  assert.equal(ovInst.invoke("dismiss", null, agentMeta).ok, true);
+  assert.equal(ovOpen, false);
+
+  // 7. createHoverReveal
+  let hovOpen = false;
+  const hrInst = uiSdkMod.createHoverReveal("sdk-hr", {
+    hovered: hovOpen,
+    onHover: (next) => {
+      hovOpen = next;
+    },
+  });
+  assert.equal(hrInst.state.hovered, false);
+  assert.equal(hrInst.invoke("hover", { value: true }, agentMeta).ok, true);
+  assert.equal(hovOpen, true);
+  assert.equal(hrInst.state.hovered, true);
+
+  // 8. createVirtualList
+  let vlSel = "";
+  let vlScrolled = -1;
+  const vlInst = uiSdkMod.createVirtualList("sdk-vl", {
+    items: [
+      { id: "k1", key: "k1", label: "One" },
+      { id: "k2", key: "k2", label: "Two" },
+    ],
+    onSelect: (k) => {
+      vlSel = k;
+    },
+    onScrollTo: (off) => {
+      vlScrolled = off;
+    },
+  });
+  assert.equal(vlInst.invoke("select", { value: "k2" }, agentMeta).ok, true);
+  assert.equal(vlSel, "k2");
+  assert.equal(vlInst.invoke("scroll_to", { value: 1 }, agentMeta).ok, true);
+  assert.equal(vlScrolled, 1);
+
+  // 9. createReorder
+  let reordered = null;
+  const roInst = uiSdkMod.createReorder("sdk-ro", {
+    items: [
+      { key: "t1", label: "Tab 1" },
+      { key: "t2", label: "Tab 2" },
+    ],
+    onReorder: (fromKey, toKey, after) => {
+      reordered = { fromKey, toKey, after };
+    },
+  });
+  assert.equal(roInst.invoke("reorder", { fromKey: "t1", toKey: "t2", after: true }, agentMeta).ok, true);
+  assert.deepEqual(reordered, { fromKey: "t1", toKey: "t2", after: true });
+  assert.equal(roInst.invoke("reorder", { fromKey: "missing", toKey: "t2" }, agentMeta).error?.code, "ITEM_NOT_FOUND");
+
+  // 10. createContextMenu
+  let cmClosed = 0;
+  let cmOpened = 0;
+  const cmInst = uiSdkMod.createContextMenu("sdk-cm", {
+    open: false,
+    onOpen: () => {
+      cmOpened++;
+    },
+    onDismiss: () => {
+      cmClosed++;
+    },
+  });
+  assert.equal(cmInst.invoke("open", null, agentMeta).ok, true);
+  assert.equal(cmOpened, 1);
+  assert.equal(cmInst.invoke("dismiss", null, agentMeta).ok, true);
+  assert.equal(cmClosed, 1);
+
+  // 11. createInlineEdit
+  let ieVal = "title";
+  let ieEditing = false;
+  let ieCommitted = false;
+  const ieInst = uiSdkMod.createInlineEdit("sdk-ie", {
+    value: ieVal,
+    editing: ieEditing,
+    onBegin: () => {
+      ieEditing = true;
+    },
+    onSetValue: (next) => {
+      ieVal = next;
+    },
+    onCommit: () => {
+      ieCommitted = true;
+      ieEditing = false;
+    },
+    onCancel: () => {
+      ieEditing = false;
+    },
+  });
+  assert.equal(ieInst.invoke("begin_edit", null, agentMeta).ok, true);
+  assert.equal(ieEditing, true);
+  assert.equal(ieInst.invoke("set_value", { value: "new title" }, agentMeta).ok, true);
+  assert.equal(ieInst.invoke("commit_edit", null, agentMeta).ok, true);
+  assert.equal(ieCommitted, true);
+  assert.equal(ieVal, "new title");
+
+  // 12. createCodeEditor
+  let ceVal = "const x = 1;";
+  const ceInst = uiSdkMod.createCodeEditor("sdk-ce", {
+    value: ceVal,
+    onSetValue: (next) => {
+      ceVal = next;
+    },
+    onClear: () => {
+      ceVal = "";
+    },
+  });
+  assert.equal(ceInst.invoke("set_value", { value: "const y = 2;" }, agentMeta).ok, true);
+  assert.equal(ceVal, "const y = 2;");
+
+  // 13. createStepper
+  let stepN = 5;
+  const stInst = uiSdkMod.createStepper("sdk-st", {
+    value: stepN,
+    min: 0,
+    max: 10,
+    step: 1,
+    onChange: (next) => {
+      stepN = next;
+    },
+  });
+  assert.equal(stInst.invoke("step", { delta: -2 }, agentMeta).ok, true);
+  assert.equal(stepN, 3);
+
+  console.log("PASS (26c): Headless UI SDK primitives & 13 behaviors unit tests");
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 27a: Static coverage lint across all 24 mods + src/keep_folder_browser.ts
+// ---------------------------------------------------------------------------
+{
+  const modDirs = fs
+    .readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name.startsWith("keep-"))
+    .map((d) => d.name)
+    .sort();
+  assert.equal(modDirs.length, 24, `27a: expected 24 keep-* mod dirs, got ${modDirs.length}`);
+  assert.deepEqual(
+    manifest.mods.map((m) => m.name).sort(),
+    modDirs,
+    "27a: manifest.json matches all 24 keep-* mod dirs"
+  );
+
+  const FORBIDDEN_LEGACY =
+    /\b(qaNode|qaInput|qaVirtualList|qaEditor|qaScroll|qaFocus|withQaInert|withQaCollapsed|withQaHoverParent)\b/;
+  const FORBIDDEN_RAW_HANDLER =
+    /\.(on_click|on_mouse_down|on_key_down|on_hover|on_item_click|on_window_mouse_move|on_window_mouse_up|on_mouse_down_out|on_scroll_wheel|on_action)\s*\(/;
+
+  for (const modName of modDirs) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, "mods", modName, "main.ts"), "utf8");
+    const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+    assert.ok(src.includes("createViewScope("), `27a (${modName}): missing createViewScope call`);
+    assert.ok(
+      new RegExp(`modName:\\s*"${modName}"`).test(src),
+      `27a (${modName}): createViewScope must pass modName: "${modName}"`
+    );
+    assert.ok(
+      src.includes("withFrameSnapshot(") && /withFrameSnapshot\([\s\S]*,\s*this\._scope\s*\)/.test(src),
+      `27a (${modName}): render must pass this._scope to withFrameSnapshot`
+    );
+
+    const legacyMatch = stripped.match(FORBIDDEN_LEGACY);
+    assert.equal(
+      legacyMatch,
+      null,
+      `27a (${modName}): legacy instrumentation '${legacyMatch?.[0]}' must not appear in mods; use zed* SDK primitives`
+    );
+    const rawMatch = stripped.match(FORBIDDEN_RAW_HANDLER);
+    assert.equal(
+      rawMatch,
+      null,
+      `27a (${modName}): raw GPUI handler '${rawMatch?.[0]}' must be routed through zed* SDK primitives`
+    );
+    assert.equal(
+      /\bv_virtual_list\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedVirtualList instead of raw v_virtual_list`
+    );
+    assert.equal(
+      /\bEditor\.new\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedCodeEditor instead of raw Editor.new`
+    );
+    assert.equal(
+      /\bTextView\.markdown\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedMarkdownView instead of raw TextView.markdown`
+    );
+    if (/\bInput(?:State)?\.new\s*\(/.test(stripped)) {
+      assert.ok(
+        /\b(zedInputBar|zedInputField)\s*\(/.test(stripped) || modName === "keep-files",
+        `27a (${modName}): InputState must be paired with zedInputBar/zedInputField`
+      );
+    }
+  }
+  const fbSrc = fs
+    .readFileSync(path.join(REPO_ROOT, "src", "keep_folder_browser.ts"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  assert.equal(FORBIDDEN_LEGACY.test(fbSrc), false, "27a (keep_folder_browser): no legacy qa* calls");
+  assert.equal(FORBIDDEN_RAW_HANDLER.test(fbSrc), false, "27a (keep_folder_browser): no raw .on_* handlers");
+  console.log("PASS (27a): strict UI SDK architectural lint across all 24 mods + FolderBrowserController");
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 27b: All 24 mods InMemoryQaTransport + confirmRequired/revealHover + 120-thread/30-proj perf
+// ---------------------------------------------------------------------------
+{
+  const savedChecking27 = host.checking;
+  const savedBridge27 = host.shared.has("keep.ui_bridge.enabled")
+    ? host.shared.get("keep.ui_bridge.enabled")
+    : undefined;
+  const mountedQaViews = [];
+  const createdTransports = [];
+
+  try {
+    host.checking = false;
+    host.shared.set("keep.ui_bridge.enabled", true);
+    seedWorkspace();
+
+    const uiBridge27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_bridge.js"), {
+      "./keep_client.js": clientMod,
+    });
+    const uiBase27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
+      "./keep_i18n.js": i18nMod,
+      "./keep_client.js": clientMod,
+      "./keep_ui_sdk.js": uiSdkMod,
+      "./keep_ui_bridge.js": uiBridge27,
+    });
+    const uiProxy27 = new Proxy(uiBase27, {
+      get(target, prop) {
+        if (prop === "createViewScope") {
+          return (view, cx, opts = {}) => {
+            const tr = new uiBridge27.InMemoryQaTransport();
+            const mergedOpts = { ...opts, qaTransport: opts?.qaTransport || tr };
+            createdTransports.push({
+              transport: mergedOpts.qaTransport,
+              modName: mergedOpts.modName || view?._modName || null,
+            });
+            return target.createViewScope(view, cx, mergedOpts);
+          };
+        }
+        return target[prop];
+      },
+    });
+    const core27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
+      "./keep_i18n.js": i18nMod,
+      "./keep_schema_version.js": schemaMod,
+      "./keep_session_semantics.js": semanticsMod,
+      "./keep_client.js": clientMod,
+      "./keep_ui_sdk.js": uiSdkMod,
+      "./keep_ui.js": uiProxy27,
+      "./keep_file_stage.js": fileStageMod,
+    });
+    const browser27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), {
+      "./keep_core.js": core27,
+    });
+    const qaModClasses = {};
+    for (const entry of manifest.mods) {
+      const loaded = loadModuleFile(path.join(JS_ROOT, "mods", entry.name, "main.js"), {
+        "./keep_core.js": core27,
+        "./keep_folder_browser.js": browser27,
+        "./keep_links.js": linksMod,
+        "./keep_file_stage.js": fileStageMod,
+        "./keep_i18n.js": i18nMod,
+        "./keep_schema_version.js": schemaMod,
+        "./keep_session_semantics.js": semanticsMod,
+        "./keep_client.js": clientMod,
+        "./keep_ui_sdk.js": uiSdkMod,
+        "./keep_ui.js": uiProxy27,
+      });
+      qaModClasses[entry.name] = loaded.default;
+    }
+
+    const mountQaMod = async (modName, propsObj = {}) => {
+      const prevLen = createdTransports.length;
+      host.props = { overlay: `qa-${modName}`, ...propsObj };
+      const cx = makeCx();
+      const Cls = qaModClasses[modName];
+      const view = new Cls();
+      view.init?.(host.props, cx);
+      mountedQaViews.push({ view, cx, modName });
+      await new Promise((r) => setTimeout(r, 15));
+      const tr = createdTransports.slice(prevLen).at(-1)?.transport || null;
+      assert.ok(tr, `27b (${modName}): InMemoryQaTransport connected`);
+      return { view, cx, transport: tr };
+    };
+
+    const assertSnap = async (tr, expectedMod, minNodes = 0) => {
+      const snap = await tr.snapshot();
+      assert.equal(snap.mod, expectedMod, `27b: snapshot.mod === ${expectedMod}`);
+      assert.ok(snap.nodes.length >= minNodes, `27b (${expectedMod}): nodes=${snap.nodes.length} >= ${minNodes}`);
+      return snap;
+    };
+
+    // 1. keep-side-head
+    resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
+    {
+      const { view, cx, transport } = await mountQaMod("keep-side-head");
+      view.render(cx);
+      await assertSnap(transport, "keep-side-head", 1);
+      const res = await transport.act({ id: "side-toggle-btn", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-side-head): toggle sidebar click");
+    }
+
+    // 2. keep-panel-head
+    {
+      const { view, cx, transport } = await mountQaMod("keep-panel-head");
+      view.render(cx);
+      await assertSnap(transport, "keep-panel-head", 3);
+      const res = await transport.act({ id: "ph-tab-files", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-panel-head): switch to files tab");
+    }
+
+    // 3. keep-pane + confirmRequired/revealHover on ph-x-p1
+    {
+      const { view, cx, transport } = await mountQaMod("keep-pane", { pane: "p1" });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-pane", 2);
+      const closeBtn = snap.nodes.find((n) => n.id === "ph-x-p1");
+      assert.ok(closeBtn?.confirmRequired, "27b (keep-pane): ph-x-p1 has confirmRequired");
+      assert.ok(closeBtn?.requiresHover, "27b (keep-pane): ph-x-p1 inherits requiresHover");
+      const rNoHover = await transport.act({ id: "ph-x-p1", action: "click" });
+      assert.equal(rNoHover.ok, false);
+      assert.equal(rNoHover.error?.code, "NOT_VISIBLE_UNTIL_HOVERED", "27b (keep-pane): requires hover first");
+      const rNoConfirm = await transport.act({ id: "ph-x-p1", action: "click", revealHover: true });
+      assert.equal(rNoConfirm.ok, false);
+      assert.equal(
+        rNoConfirm.error?.code,
+        "CONFIRM_REQUIRED",
+        "27b (keep-pane): revealHover unlocks hover, still requires confirm"
+      );
+      const rAllowed = await transport.act({
+        id: "ph-x-p1",
+        action: "click",
+        revealHover: true,
+        allowConfirm: true,
+      });
+      assert.equal(rAllowed.ok, true, "27b (keep-pane): revealHover + allowConfirm executes");
+    }
+
+    // 4. keep-banner
+    {
+      core27.mutateState((d) => {
+        if (d.sessions?.tb1) {
+          d.sessions.tb1.wake = { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() };
+        }
+      });
+      const { view, cx, transport } = await mountQaMod("keep-banner");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-banner", 1);
+      const wakeAct = snap.nodes.find((n) => n.actions.includes("click"));
+      if (wakeAct) {
+        const res = await transport.act({ id: wakeAct.id, action: "click" });
+        assert.equal(res.ok, true, "27b (keep-banner): primary banner action");
+      }
+      core27.mutateState((d) => {
+        if (d.sessions?.tb1) d.sessions.tb1.wake = null;
+      });
+    }
+
+    // 5. keep-toast
+    {
+      const { view, cx, transport } = await mountQaMod("keep-toast", {
+        overlay: "qa-toast-1",
+        toast: { id: "qa-t1", title: "Ready", agent: "claude", status: "done" },
+      });
+      view.render(cx);
+      await assertSnap(transport, "keep-toast", 1);
+      const res = await transport.act({ id: "keep-toast", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-toast): click toast");
+    }
+
+    // 6. keep-dormant
+    {
+      host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
+      const { view, cx, transport } = await mountQaMod("keep-dormant");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-dormant", 1);
+      assert.ok(snap.nodes.some((n) => n.id === "dormant-resume-primary" || n.id === "dormant-resume-keep"));
+      host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    }
+
+    // 7. keep-details (disclosure semantic collapse/expand + component metadata)
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "details", bannerHidden: false });
+      const { view, cx, transport } = await mountQaMod("keep-details");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-details", 2);
+      const hdrNode = snap.nodes.find((n) => n.id === "dt-hdr-state");
+      assert.equal(hdrNode?.component, "disclosure", "27b (keep-details): dt-hdr-state uses disclosure primitive");
+      const res = await transport.act({ id: "dt-hdr-state", action: "collapse" });
+      assert.equal(res.ok, true, "27b (keep-details): collapse state section via semantic action");
+      assert.equal(view.collapsed.state, true);
+      view.render(cx);
+      const expRes = await transport.act({ id: "dt-hdr-state", action: "expand" });
+      assert.equal(expRes.ok, true, "27b (keep-details): expand state section via semantic action");
+      assert.equal(view.collapsed.state, false);
+    }
+
+    // 8. keep-subtabs & 15. keep-file-viewer (dual right/bottom slot instances + reorder strip)
+    {
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/README.md",
+        name: "README.md",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/index.ts",
+        name: "index.ts",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      const subM = await mountQaMod("keep-subtabs");
+      subM.view.render(subM.cx);
+      const subSnap = await assertSnap(subM.transport, "keep-subtabs", 1);
+      assert.ok(
+        subSnap.nodes.some((n) => n.id === "subtabs-scroll" && n.component === "reorder-strip"),
+        "27b (keep-subtabs): subtabs-scroll backed by reorder primitive"
+      );
+      const subRes = await subM.transport.act({ id: "subtab-main", action: "click" });
+      assert.equal(subRes.ok, true, "27b (keep-subtabs): click subtab-main");
+
+      const fvRight = await mountQaMod("keep-file-viewer", { slot: "right" });
+      const fvBottom = await mountQaMod("keep-file-viewer", { slot: "bottom" });
+      host.props = { slot: "right" };
+      fvRight.view.render(fvRight.cx);
+      host.props = { slot: "bottom" };
+      fvBottom.view.render(fvBottom.cx);
+      const snapR = await assertSnap(fvRight.transport, "keep-file-viewer", 3);
+      const snapB = await assertSnap(fvBottom.transport, "keep-file-viewer", 0);
+      assert.equal(snapR.instanceId, "keep-file-viewer:right", "27b: right file viewer instanceId");
+      assert.equal(snapB.instanceId, "keep-file-viewer:bottom", "27b: bottom file viewer instanceId");
+      assert.equal(snapR.visible, true);
+      assert.equal(snapB.visible, false, "27b: inactive bottom slot reports visible=false");
+      assert.ok(
+        snapR.nodes.some((n) => n.id === "fv-tabs-strip-right" && n.component === "reorder-strip"),
+        "27b (keep-file-viewer): fv-tabs-strip-right backed by reorder primitive"
+      );
+      host.props = { slot: "right" };
+      const reordRes = await fvRight.transport.act({
+        id: "fv-tabs-strip-right",
+        action: "reorder",
+        fromKey: core27.fileTabKey("/tmp/alpha/README.md", null),
+        toKey: core27.fileTabKey("/tmp/alpha/index.ts", null),
+        after: true,
+      });
+      assert.equal(reordRes.ok, true, "27b (keep-file-viewer): reorder file tabs semantically");
+      fvRight.view.render(fvRight.cx);
+      const modeRes = await fvRight.transport.act({ id: "fv-mode-full-right", action: "click" });
+      assert.equal(modeRes.ok, true, "27b (keep-file-viewer): switch to full view");
+      assert.equal(core27.getThreadFileStage("tb1").mode, "file_full");
+      core27.closeAllFileTabs("tb1");
+    }
+
+    // 9. keep-header
+    {
+      const { view, cx, transport } = await mountQaMod("keep-header");
+      view.render(cx);
+      await assertSnap(transport, "keep-header", 2);
+      const res = await transport.act({ id: "hdr-pin", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-header): toggle pin");
+    }
+
+    // 10. keep-sidebar + revealHover check
+    {
+      const { view, cx, transport } = await mountQaMod("keep-sidebar");
+      view.render(cx);
+      await assertSnap(transport, "keep-sidebar", 3);
+      const typeRes = await transport.act({ id: "sb-search-wrap", action: "type", text: "Active" });
+      assert.equal(typeRes.ok, true, "27b (keep-sidebar): type in search");
+      assert.equal(view.search.value(), "Active");
+      await transport.act({ id: "sb-search-wrap", action: "clear" });
+      assert.equal(view.search.value(), "");
+    }
+
+    // 11. keep-project-home
+    {
+      core27.openProjectHome("local::/tmp/alpha");
+      const { view, cx, transport } = await mountQaMod("keep-project-home");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-project-home", 3);
+      const inpRes = await transport.act({ id: "ph-active-input", action: "type", text: "feat-branch" });
+      assert.equal(inpRes.ok, true, "27b (keep-project-home): type into ph-active-input");
+      assert.ok(snap.nodes.some((n) => n.id === "ph-cta-start"));
+      core27.closeProjectHome();
+    }
+
+    // 12. keep-diff
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
+      const { view, cx, transport } = await mountQaMod("keep-diff");
+      const loc = view.activeLoc();
+      view.cwd = loc.cwd;
+      view.machine = loc.on ?? null;
+      view.statusLines = ["M  src/keep_ui.ts"];
+      view.lines = [{ kind: "+", text: "+added line" }];
+      view.loadedLocKey = view.diffLocKey(loc.cwd, loc.on);
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-diff", 2);
+      assert.ok(
+        snap.nodes.some((n) => n.id === "keep-diff-patch"),
+        "27b (keep-diff): virtual diff list present"
+      );
+      const colRes = await transport.act({ id: "diff-hdr-files", action: "click" });
+      assert.equal(colRes.ok, true, "27b (keep-diff): toggle changed files header");
+      assert.equal(view.collapsed.files, true);
+    }
+
+    // 13. keep-files (async spawn controls: files-up, files-refresh, and directory navigation)
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "files", bannerHidden: false });
+      const origRpcFiles = host.rpcHandler;
+      const origWsFiles = host.wsMockActive;
+      const fileRpcCalls = [];
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.files") {
+          fileRpcCalls.push(params.path);
+          if (params.path === "/tmp") {
+            return { cwd: "/tmp", entries: ["alpha/"], total: 1, hasMore: false, partial: false, error: null };
+          }
+          return {
+            cwd: params.path,
+            entries: ["README.md", "src/"],
+            total: 2,
+            hasMore: false,
+            partial: false,
+            error: null,
+          };
+        }
+        return origRpcFiles ? origRpcFiles(method, params) : {};
+      };
+      try {
+        const { view, cx, transport } = await mountQaMod("keep-files");
+        const loc = view.activeLoc();
+        view.wasVisible = true;
+        view.cwd = loc.cwd;
+        view.machine = loc.on ?? null;
+        view.rootKey = loc.cwd ? `${loc.on || "local"}::${loc.cwd}` : "";
+        view.entries = ["README.md", "src/"];
+        view.render(cx);
+        const snap = await assertSnap(transport, "keep-files", 1);
+        assert.ok(
+          snap.nodes.some((n) => n.id === "keep-files-list"),
+          "27b (keep-files): virtual list present"
+        );
+        const selRes = await transport.act({ id: "keep-files-list", action: "select", value: "README.md" });
+        assert.equal(selRes.ok, true, "27b (keep-files): select entry");
+        const upRes = await transport.act({ id: "files-up", action: "click" });
+        assert.equal(upRes.ok, true, "27b (keep-files): files-up click with spawn");
+        await flushAsync();
+        assert.equal(view.cwd, "/tmp", "27b (keep-files): files-up navigates to parent dir");
+        view.render(cx);
+        const dirRes = await transport.act({ id: "keep-files-list", action: "select", value: "alpha/" });
+        assert.equal(dirRes.ok, true, "27b (keep-files): select directory with spawn");
+        await flushAsync();
+        assert.equal(view.cwd, "/tmp/alpha", "27b (keep-files): directory click navigates via spawn");
+        view.render(cx);
+        const callsBeforeRefresh = fileRpcCalls.length;
+        const refRes = await transport.act({ id: "files-refresh", action: "click" });
+        assert.equal(refRes.ok, true, "27b (keep-files): files-refresh click with spawn");
+        await flushAsync();
+        assert.ok(fileRpcCalls.length > callsBeforeRefresh, "27b (keep-files): files-refresh triggers RPC");
+      } finally {
+        host.rpcHandler = origRpcFiles;
+        host.wsMockActive = origWsFiles;
+        core27.closeAllFileTabs("tb1");
+      }
+    }
+
+    // 14. keep-file-picker
+    {
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/a.ts",
+        name: "a.ts",
+        machine: null,
+        preview: true,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/b.ts",
+        name: "b.ts",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      const { view, cx, transport } = await mountQaMod("keep-file-picker", { tabId: "tb1", mode: "stage" });
+      view.render(cx);
+      await assertSnap(transport, "keep-file-picker", 2);
+      const res = await transport.act({ id: "fp-close-all", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-file-picker): close all file tabs");
+    }
+
+    // 15. keep-handoff
+    {
+      const { view, cx, transport } = await mountQaMod("keep-handoff", { tabId: "tb1" });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-handoff", 1);
+      if (snap.nodes.some((n) => n.id === "ho-opt-toggle")) {
+        const optRes = await transport.act({ id: "ho-opt-toggle", action: "click" });
+        assert.equal(optRes.ok, true, "27b (keep-handoff): toggle options disclosure");
+        assert.equal(view.showOptions, true);
+      } else {
+        const machRes = await transport.act({ id: "ho-open-machines", action: "click" });
+        assert.equal(machRes.ok, true, "27b (keep-handoff): click ho-open-machines in empty peer state");
+      }
+    }
+
+    // 16. keep-confirm (modal:true + confirmRequired on destructive)
+    {
+      const { view, cx, transport } = await mountQaMod("keep-confirm", {
+        overlay: "qa-confirm-1",
+        destructive: true,
+        title: "Delete thread?",
+        action: { type: "archive", tabId: "tb4" },
+      });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-confirm", 3);
+      assert.equal(snap.modal, true, "27b (keep-confirm): modal=true");
+      const blocked = await transport.act({ id: "confirm-ok", action: "click" });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.error?.code, "CONFIRM_REQUIRED", "27b (keep-confirm): destructive requires allowConfirm");
+      const allowed = await transport.act({ id: "confirm-ok", action: "click", allowConfirm: true });
+      assert.equal(allowed.ok, true, "27b (keep-confirm): allowConfirm=true proceeds");
+    }
+
+    // 17. keep-snooze
+    {
+      const { view, cx, transport } = await mountQaMod("keep-snooze", { tabId: "tb1" });
+      view.render(cx);
+      await assertSnap(transport, "keep-snooze", 2);
+      const res = await transport.act({ id: "snz-custom-bar", action: "type", text: "20m", replace: true });
+      assert.equal(res.ok, true, "27b (keep-snooze): type custom snooze");
+      assert.equal(view.input.value(), "20m");
+    }
+
+    // 18. keep-project-filter
+    {
+      const { view, cx, transport } = await mountQaMod("keep-project-filter");
+      view.render(cx);
+      await assertSnap(transport, "keep-project-filter", 2);
+      const res = await transport.act({ id: "pf-all", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-project-filter): select all projects");
+    }
+
+    // 19. keep-prs
+    {
+      const { view, cx, transport } = await mountQaMod("keep-prs");
+      view.render(cx);
+      await assertSnap(transport, "keep-prs", 4);
+      const res = await transport.act({ id: "prs-flt-MERGED", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-prs): switch filter to MERGED");
+      assert.equal(view.filter, "MERGED");
+    }
+
+    // 20. keep-context-menu
+    {
+      const { view, cx, transport } = await mountQaMod("keep-context-menu", { tabId: "tb1", mode: "thread" });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-context-menu", 3);
+      const delRow = snap.nodes.find((n) => n.id.startsWith("cm-delete-"));
+      assert.ok(delRow?.confirmRequired, "27b (keep-context-menu): delete item marks confirmRequired");
+      const resDel = await transport.act({ id: delRow.id, action: "click" });
+      assert.equal(resDel.error?.code, "CONFIRM_REQUIRED");
+      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-grid-pin") || n.id.startsWith("cm-pin-"));
+      if (nonDanger) {
+        const resPin = await transport.act({ id: nonDanger.id, action: "click" });
+        assert.equal(resPin.ok, true, "27b (keep-context-menu): click pin item");
+      }
+    }
+
+    // 21. keep-new-project
+    {
+      const { view, cx, transport } = await mountQaMod("keep-new-project");
+      view.render(cx);
+      await assertSnap(transport, "keep-new-project", 3);
+      const beforeOpenTab = view.openTabNow;
+      const togRes = await transport.act({ id: "np-open-tab", action: "click" });
+      assert.equal(togRes.ok, true, "27b (keep-new-project): toggle np-open-tab");
+      assert.equal(view.openTabNow, !beforeOpenTab);
+    }
+
+    // 22. keep-new-thread
+    {
+      const { view, cx, transport } = await mountQaMod("keep-new-thread");
+      view.render(cx);
+      await assertSnap(transport, "keep-new-thread", 3);
+      const agRes = await transport.act({ id: "nt-agent-toggle", action: "click" });
+      assert.equal(agRes.ok, true, "27b (keep-new-thread): toggle agent popover");
+      assert.equal(view.showAgents, true);
+    }
+
+    // 23. keep-settings (tabs + confirmRequired + keep-required fallback safety)
+    {
+      const { view, cx, transport } = await mountQaMod("keep-settings", { tab: "display" });
+      view.render(cx);
+      await assertSnap(transport, "keep-settings", 4);
+      const navRes = await transport.act({ id: "set-nav-storage", action: "click" });
+      assert.equal(navRes.ok, true, "27b (keep-settings): switch to storage tab");
+      assert.equal(view._tab, "storage");
+      view.render(cx);
+      const snapStorage = await transport.snapshot();
+      if (snapStorage.nodes.some((n) => n.id === "set-delete-now")) {
+        const delBlocked = await transport.act({ id: "set-delete-now", action: "click" });
+        assert.equal(delBlocked.ok, false);
+        assert.equal(delBlocked.error?.code, "CONFIRM_REQUIRED");
+      }
+
+      // Inactive keep layout fallback safely closes without leaking
+      const savedLayoutRoot = host.layout.root;
+      host.layout.root = { type: "pane", children: [] };
+      const reqFallback = await mountQaMod("keep-settings", { overlay: "qa-settings-req" });
+      reqFallback.view.render(reqFallback.cx);
+      const reqSnap = await assertSnap(reqFallback.transport, "keep-settings", 1);
+      assert.ok(reqSnap.nodes.some((n) => n.id.includes("settings-keep-required")));
+      host.layout.root = savedLayoutRoot;
+    }
+
+    // Verify all 24 mods were covered via InMemoryQaTransport
+    const coveredMods = new Set(mountedQaViews.map((m) => m.modName));
+    assert.equal(coveredMods.size, 24, `27b: covered ${coveredMods.size}/24 mods`);
+
+    // Large scale perf + FFI budget check: 30 projects x 4 threads = 120 threads
+    host.spaces = Array.from({ length: 30 }, (_, pi) => ({
+      id: `perf30-sp-${pi}`,
+      name: `proj-${pi}`,
+      folder: `/tmp/perf30-${pi}`,
+      machine: null,
+      active: pi === 0,
+      tabs: Array.from({ length: 4 }, (_, ti) => ({
+        id: `perf30-tb-${pi}-${ti}`,
+        index: ti + 1,
+        name: `Thread ${pi}-${ti}`,
+        named: true,
+        active: pi === 0 && ti === 0,
+        settled: false,
+      })),
+    }));
+    host.panes = host.spaces.flatMap((sp, pi) =>
+      sp.tabs.map((tb, ti) => ({
+        pane: `perf30-p-${pi}-${ti}`,
+        tab: tb.id,
+        terminal: `perf30-term-${pi}-${ti}`,
+        status: ti === 1 ? "working" : "idle",
+        cwd: sp.folder,
+        program: "claude",
+      }))
+    );
+    host.focused = { space: "perf30-sp-0", tab: "perf30-tb-0-0", pane: "perf30-p-0-0" };
+
+    // With bridge OFF: sidebar preserves strict warm FFI budget & zero collector
+    host.shared.delete("keep.ui_bridge.enabled");
+    const sbOffM = mountView("keep-sidebar");
+    sbOffM.view.render(sbOffM.cx);
+    let getCallsOff = 0;
+    let setCallsOff = 0;
+    const origGet27 = host.shared.get.bind(host.shared);
+    const origSet27 = host.shared.set.bind(host.shared);
+    host.shared.get = (k) => {
+      getCallsOff++;
+      return origGet27(k);
+    };
+    host.shared.set = (k, v) => {
+      setCallsOff++;
+      return origSet27(k, v);
+    };
+    try {
+      sbOffM.view.render(sbOffM.cx);
+    } finally {
+      host.shared.get = origGet27;
+      host.shared.set = origSet27;
+    }
+    sbOffM.view.close();
+    assert.ok(getCallsOff < 30, `27b (120-thread OFF): sharedGet=${getCallsOff} < 30`);
+    assert.equal(setCallsOff, 0, "27b (120-thread OFF): sharedSet === 0");
+
+    // With bridge ON: 120-thread snapshot & query complete quickly and stay bounded
+    host.shared.set("keep.ui_bridge.enabled", true);
+    const sbOnM = await mountQaMod("keep-sidebar");
+    const t0 = performance.now();
+    sbOnM.view.render(sbOnM.cx);
+    const largeSnap = await sbOnM.transport.snapshot();
+    const rowMatches = await sbOnM.transport.query({ role: "row" });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(largeSnap.mod, "keep-sidebar");
+    assert.ok(rowMatches.matches.length >= 20, `27b (120-thread ON): rows=${rowMatches.matches.length}`);
+    assert.ok(elapsedMs < 1500, `27b (120-thread ON): snapshot+query took ${elapsedMs.toFixed(1)}ms < 1500ms`);
+
+    console.log(
+      `PASS (27b): 23-mod QA bridge matrix, dual-instance viewer, confirmRequired/revealHover, 120-thread perf (${elapsedMs.toFixed(1)}ms)`
+    );
+  } finally {
+    for (const item of mountedQaViews) {
+      try {
+        item.view?.close?.();
+      } catch {}
+    }
+    host.checking = savedChecking27;
+    if (savedBridge27 === undefined) host.shared.delete("keep.ui_bridge.enabled");
+    else host.shared.set("keep.ui_bridge.enabled", savedBridge27);
+    seedWorkspace();
   }
 }
 

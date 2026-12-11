@@ -1077,6 +1077,29 @@ pub enum DomainRequest {
         transfer_id: String,
     },
     PeerRefresh,
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiInstances,
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiSnapshot {
+        params: Value,
+    },
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiQuery {
+        params: Value,
+    },
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiAct {
+        params: Value,
+    },
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiWaitSettle {
+        params: Value,
+    },
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    UiEvents {
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+    },
 }
 
 impl DomainRequest {
@@ -1090,6 +1113,13 @@ impl DomainRequest {
             | Self::SessionHandoffCancel { .. }
             | Self::SessionHandoffRetry { .. }
             | Self::SessionHandoffStatus { .. } => None,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiInstances
+            | Self::UiSnapshot { .. }
+            | Self::UiQuery { .. }
+            | Self::UiAct { .. }
+            | Self::UiWaitSettle { .. }
+            | Self::UiEvents { .. } => None,
             Self::StateSnapshot { target }
             | Self::SyncSince { target, .. }
             | Self::SessionPin { target, .. }
@@ -1207,6 +1237,18 @@ impl DomainRequest {
             Self::HandoffPeerFinalizeSource { .. } => "handoff.peer.finalize_source",
             Self::HandoffPeerRollback { .. } => "handoff.peer.rollback",
             Self::PeerRefresh => "peer.refresh",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiInstances => "ui.instances",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiSnapshot { .. } => "ui.snapshot",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiQuery { .. } => "ui.query",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiAct { .. } => "ui.act",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiWaitSettle { .. } => "ui.wait_settle",
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiEvents { .. } => "ui.events",
         }
     }
 
@@ -1308,6 +1350,14 @@ impl DomainRequest {
             | Self::HandoffPeerFinalizeSource { .. }
             | Self::HandoffPeerRollback { .. }
             | Self::PeerRefresh => None,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiInstances
+            | Self::UiSnapshot { .. }
+            | Self::UiQuery { .. }
+            | Self::UiWaitSettle { .. }
+            | Self::UiEvents { .. } => None,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiAct { .. } => Some("ui-act".to_string()),
         }
     }
 
@@ -1442,6 +1492,13 @@ impl DomainRequest {
                 *target = TargetSpec::default();
             }
             Self::ProtocolDescribe | Self::PeerRefresh => {}
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Self::UiInstances
+            | Self::UiSnapshot { .. }
+            | Self::UiQuery { .. }
+            | Self::UiAct { .. }
+            | Self::UiWaitSettle { .. }
+            | Self::UiEvents { .. } => {}
         }
     }
 }

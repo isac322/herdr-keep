@@ -1,5 +1,5 @@
 use crate::config::write_atomic_private;
-use crate::hub::Hub;
+use crate::hub::{ConnContext, Hub};
 use crate::platform::{split_server, LocalListener, LocalServerStream};
 use crate::protocol::domain::{DomainEvent, DomainRequest};
 use crate::protocol::{
@@ -429,7 +429,8 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
     let local_cid = hub.local_core_id().await;
     let range = server_schema_range();
 
-    let ws_meta = json!({
+    #[allow(unused_mut)]
+    let mut ws_meta = json!({
         "host": "127.0.0.1",
         "port": actual_port,
         "url": format!("ws://127.0.0.1:{}/ws", actual_port),
@@ -441,6 +442,12 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         "managed_by_app": hub.is_managed_by_app(),
         "schema_range": { "min": range.min, "max": range.max },
     });
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    if hub.ui_bridge.is_enabled() {
+        if let Some(obj) = ws_meta.as_object_mut() {
+            obj.insert("ui_bridge".to_string(), json!(true));
+        }
+    }
     // Write ws.json + pid BEFORE binding daemon.sock so any client observing daemon.sock
     // ready can immediately read ws.json without an ENOENT race.
     write_atomic_private(
@@ -610,6 +617,37 @@ async fn negotiate_first_frame(
                 }
             }
 
+            if client.kind == "ui-bridge" {
+                #[cfg(not(any(debug_assertions, feature = "ui-bridge")))]
+                {
+                    let err = json!({
+                        "type": "hello_error",
+                        "id": id,
+                        "ok": false,
+                        "code": "ui_bridge_disabled",
+                        "message": "UI bridge is not compiled into release builds",
+                        "client_schema": client.schema_version,
+                        "server_schema_range": { "min": range.min, "max": range.max },
+                        "server_version": SERVER_RELEASE_VERSION,
+                    });
+                    return Err((err, 4403));
+                }
+                #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+                if !hub.ui_bridge.is_enabled() {
+                    let err = json!({
+                        "type": "hello_error",
+                        "id": id,
+                        "ok": false,
+                        "code": "ui_bridge_disabled",
+                        "message": "UI bridge is disabled; restart daemon with --ui-bridge or HERDR_KEEP_UI_BRIDGE=1",
+                        "client_schema": client.schema_version,
+                        "server_schema_range": { "min": range.min, "max": range.max },
+                        "server_version": SERVER_RELEASE_VERSION,
+                    });
+                    return Err((err, 4403));
+                }
+            }
+
             match negotiate_client(client.schema_version, range) {
                 Ok(ver) => {
                     let codec = codec_for(ver).ok_or_else(|| {
@@ -624,6 +662,12 @@ async fn negotiate_first_frame(
                             4500,
                         )
                     })?;
+                    #[allow(unused_mut)]
+                    let mut caps = vec!["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"];
+                    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+                    if hub.ui_bridge.is_enabled() {
+                        caps.push("ui-bridge");
+                    }
                     let welcome = json!({
                         "type": "welcome",
                         "id": id,
@@ -634,7 +678,7 @@ async fn negotiate_first_frame(
                         "local_core_id": local_cid,
                         "session": hub.paths.session,
                         "managed_by_app": hub.is_managed_by_app(),
-                        "capabilities": ["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"],
+                        "capabilities": caps,
                     });
                     Ok((
                         codec,
@@ -808,8 +852,9 @@ async fn execute_decoded_request(
     codec: &dyn WireCodec,
     id: &str,
     req: DomainRequest,
+    ctx: &ConnContext,
 ) -> String {
-    match hub.handle_local_request(codec, req).await {
+    match hub.handle_local_request_with_ctx(codec, req, ctx).await {
         Ok(RpcResult::Json(res)) => {
             let val = codec.encode_response(id, res);
             serde_json::to_string(&val).unwrap_or_default()
@@ -836,16 +881,23 @@ struct ConnRequestDispatcher {
     out_tx: mpsc::Sender<String>,
     inflight: Arc<tokio::sync::Semaphore>,
     scopes: HashMap<String, mpsc::Sender<(String, DomainRequest, tracing::Span)>>,
+    ctx: ConnContext,
 }
 
 impl ConnRequestDispatcher {
-    fn new(hub: Arc<Hub>, codec: Arc<dyn WireCodec>, out_tx: mpsc::Sender<String>) -> Self {
+    fn new(
+        hub: Arc<Hub>,
+        codec: Arc<dyn WireCodec>,
+        out_tx: mpsc::Sender<String>,
+        ctx: ConnContext,
+    ) -> Self {
         Self {
             hub,
             codec,
             out_tx,
             inflight: Arc::new(tokio::sync::Semaphore::new(32)),
             scopes: HashMap::new(),
+            ctx,
         }
     }
 
@@ -856,6 +908,7 @@ impl ConnRequestDispatcher {
         let c = Arc::clone(&self.codec);
         let out = self.out_tx.clone();
         let sem = Arc::clone(&self.inflight);
+        let ctx = self.ctx.clone();
         tokio::spawn(async move {
             while let Ok(Some((item_id, item_req, item_span))) =
                 tokio::time::timeout(std::time::Duration::from_secs(30), scope_rx.recv()).await
@@ -870,7 +923,7 @@ impl ConnRequestDispatcher {
                     break;
                 }
                 let resp_str = async {
-                    let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req).await;
+                    let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req, &ctx).await;
                     tracing::Span::current().record("res.bytes", s.len() as i64);
                     s
                 }
@@ -951,6 +1004,7 @@ impl ConnRequestDispatcher {
                     let c = Arc::clone(&self.codec);
                     let out = self.out_tx.clone();
                     let sem = Arc::clone(&self.inflight);
+                    let ctx = self.ctx.clone();
                     tokio::spawn(
                         async move {
                             if out.is_closed() {
@@ -962,7 +1016,7 @@ impl ConnRequestDispatcher {
                             if out.is_closed() {
                                 return;
                             }
-                            let s = execute_decoded_request(&h, c.as_ref(), &id, *req).await;
+                            let s = execute_decoded_request(&h, c.as_ref(), &id, *req, &ctx).await;
                             tracing::Span::current().record("res.bytes", s.len() as i64);
                             let _ = out.send(s).await;
                         }
@@ -972,6 +1026,177 @@ impl ConnRequestDispatcher {
             }
         }
     }
+}
+
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+fn handle_ui_bridge_incoming_frame(
+    hub: &Arc<Hub>,
+    raw: &str,
+    out_tx: &mpsc::Sender<String>,
+    guard: &mut Option<crate::ui_bridge::UiBridgeGuard>,
+    evict_rx: &mut Option<watch::Receiver<bool>>,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return;
+    };
+    let Some(kind) = val.get("type").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match kind {
+        "ui_register" => {
+            if let Ok(info) = serde_json::from_value::<crate::ui_bridge::UiBridgePeerInfo>(val) {
+                let (new_guard, new_evict_rx) = hub.ui_bridge.register_peer(info, out_tx.clone());
+                *guard = Some(new_guard);
+                *evict_rx = Some(new_evict_rx);
+            }
+        }
+        "ui_state" => {
+            if let Some(g) = guard.as_ref() {
+                g.update_state(&val);
+            }
+        }
+        "ui_res" => {
+            if let Some(req_id) = val.get("id").and_then(|v| v.as_str()) {
+                let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let result = val.get("result").cloned();
+                let error = val.get("error").cloned();
+                hub.ui_bridge.complete_reply(req_id, ok, result, error);
+            }
+        }
+        "ui_event" => {
+            let inst = val
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| guard.as_ref().map(|g| g.instance_id().to_string()));
+            if let (Some(instance_id), Some(ev_kind)) =
+                (inst, val.get("kind").and_then(|v| v.as_str()))
+            {
+                let data = val.get("data").cloned().unwrap_or(Value::Null);
+                hub.ui_bridge
+                    .record_client_event(&instance_id, ev_kind, data);
+            }
+        }
+        "hb" => {
+            let _ = out_tx.try_send("{\"type\":\"hb_ack\"}".to_string());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+async fn handle_ui_bridge_tcp_conn(
+    hub: Arc<Hub>,
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write_half: tokio::net::tcp::OwnedWriteHalf,
+) {
+    let mut writer = BufWriter::with_capacity(8 * 1024, write_half);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+    let mut guard: Option<crate::ui_bridge::UiBridgeGuard> = None;
+    let mut evict_rx: Option<watch::Receiver<bool>> = None;
+
+    loop {
+        if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            evict_res = async {
+                match evict_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if evict_res.is_ok() && evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    break;
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(line) = maybe_out else {
+                    break;
+                };
+                let ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    writer.write_all(line.as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await
+                })
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !ok {
+                    break;
+                }
+            }
+            read_res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
+                match read_res {
+                    Ok(Some(line)) => {
+                        handle_ui_bridge_incoming_frame(&hub, &line, &out_tx, &mut guard, &mut evict_rx);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer.shutdown()).await;
+}
+
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+async fn handle_ui_bridge_ws_conn(
+    hub: Arc<Hub>,
+    mut ws_tx: futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+        Message,
+    >,
+    mut ws_rx: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
+) {
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+    let mut guard: Option<crate::ui_bridge::UiBridgeGuard> = None;
+    let mut evict_rx: Option<watch::Receiver<bool>> = None;
+
+    loop {
+        if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            evict_res = async {
+                match evict_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if evict_res.is_ok() && evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    break;
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(line) = maybe_out else {
+                    break;
+                };
+                let ok = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    ws_tx.send(Message::Text(line.into())),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !ok {
+                    break;
+                }
+            }
+            msg_res = ws_rx.next() => {
+                match msg_res {
+                    Some(Ok(Message::Text(txt))) => {
+                        handle_ui_bridge_incoming_frame(&hub, txt.as_str(), &out_tx, &mut guard, &mut evict_rx);
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws_tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_tx.close()).await;
 }
 
 async fn handle_tcp_ndjson_conn(
@@ -1073,6 +1298,12 @@ async fn handle_tcp_ndjson_conn(
                 return;
             }
         };
+
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    if client_kind == "ui-bridge" {
+        handle_ui_bridge_tcp_conn(hub, reader, writer.into_inner()).await;
+        return;
+    }
 
     let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
     let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
@@ -1305,7 +1536,17 @@ async fn handle_tcp_ndjson_conn(
         let _ = writer_shutdown_tx.send(true);
     });
 
-    let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
+    let mut dispatcher = ConnRequestDispatcher::new(
+        Arc::clone(&hub),
+        Arc::clone(&codec),
+        out_tx,
+        ConnContext {
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            client_kind: client_kind.clone(),
+            is_peer: client_kind == "peer",
+            is_local_socket: false,
+        },
+    );
     let read_close_reason;
     loop {
         if *shutdown_rx.borrow() {
@@ -1439,7 +1680,7 @@ async fn handle_ws_conn(
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, _client_kind, subscribe_events, local_cid, _app_guard, _slot_guard, mut evict_rx) =
+    let (codec, client_kind, subscribe_events, local_cid, _app_guard, _slot_guard, mut evict_rx) =
         match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
             .instrument(hs_span)
             .await
@@ -1506,6 +1747,12 @@ async fn handle_ws_conn(
                 return;
             }
         };
+
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    if client_kind == "ui-bridge" {
+        handle_ui_bridge_ws_conn(hub, ws_tx, ws_rx).await;
+        return;
+    }
 
     let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1836,7 +2083,17 @@ async fn handle_ws_conn(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_tx.close()).await;
     });
 
-    let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
+    let mut dispatcher = ConnRequestDispatcher::new(
+        Arc::clone(&hub),
+        Arc::clone(&codec),
+        out_tx,
+        ConnContext {
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            client_kind: client_kind.clone(),
+            is_peer: client_kind == "peer",
+            is_local_socket: false,
+        },
+    );
     loop {
         if *shutdown_rx.borrow() || evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
@@ -2128,7 +2385,17 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         .as_ref()
         .is_some_and(|rx| *rx.borrow() != local_cid);
 
-    let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
+    let mut dispatcher = ConnRequestDispatcher::new(
+        Arc::clone(&hub),
+        Arc::clone(&codec),
+        out_tx,
+        ConnContext {
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            client_kind: client_kind.clone(),
+            is_peer: client_kind == "peer",
+            is_local_socket: true,
+        },
+    );
     loop {
         if *writer_shutdown_rx.borrow() || cid_changed_at_start {
             break;
@@ -2378,7 +2645,17 @@ mod tests {
         hub.store.upsert_session(&agg).unwrap();
         let codec = codec_for(3).expect("codec v3");
         let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
-        let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), codec, out_tx);
+        let mut dispatcher = ConnRequestDispatcher::new(
+            Arc::clone(&hub),
+            codec,
+            out_tx,
+            ConnContext {
+                conn_id: 0,
+                client_kind: "test".to_string(),
+                is_peer: false,
+                is_local_socket: false,
+            },
+        );
 
         // Send 3 renames on the same session in strict order + an un-scoped protocol.describe
         for (idx, name) in ["FirstTitle", "SecondTitle", "FinalFifoTitle"]

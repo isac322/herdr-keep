@@ -2905,6 +2905,417 @@ try {
     }
   }
 
+  // =========================================================================
+  // E2E-25: Opt-in UI Monitoring & Interaction Bridge (default-off vs --ui-bridge / HERDR_KEEP_UI_BRIDGE=1)
+  // =========================================================================
+  {
+    // 24a: Default daemon (no --ui-bridge / no HERDR_KEEP_UI_BRIDGE) rejects both RPCs and ui-bridge WS connections
+    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
+    const defWsCfg = JSON.parse(await waitForFile(wsJsonPath));
+    assert.equal(defWsCfg.ui_bridge, undefined, "E2E-24a: default ws.json omits ui_bridge");
+
+    const defClient = new KeepClient({
+      autoReconnect: false,
+      readWsConfig: async () => defWsCfg,
+    });
+    await defClient.connect();
+    assert.equal(
+      Array.isArray(defClient.statusInfo.capabilities) && defClient.statusInfo.capabilities.includes("ui-bridge"),
+      false,
+      "E2E-24a: default welcome.capabilities must not include ui-bridge"
+    );
+    await assert.rejects(
+      () => defClient.request("ui.instances", {}),
+      (err) => err && err.code === "unknown_method",
+      "E2E-24a: default daemon returns unknown_method for ui.instances"
+    );
+    await defClient.disconnect();
+
+    const disProbe = await rawWsProbe(defWsCfg.url, {
+      type: "hello",
+      id: "ui-dis-1",
+      token: defWsCfg.token,
+      client: { kind: "ui-bridge", name: "probe-mod", schema_version: 3, subscribe_events: false },
+    });
+    assert.equal(
+      disProbe.frames[0]?.code,
+      "ui_bridge_disabled",
+      "E2E-24a: default rejects ui-bridge hello with ui_bridge_disabled"
+    );
+    assert.equal(disProbe.closeCode, 4403, "E2E-24a: default closes ui-bridge WS with 4403");
+
+    // 24b: Opt-in daemon via HERDR_KEEP_UI_BRIDGE=1 supports full bridge + CLI + peer guard + eviction + AppClientGuard exclusion
+    const ubRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(shortTmpBase, "hke2e-ub-")));
+    const ubState = path.join(ubRoot, "state");
+    const ubHome = path.join(ubRoot, "home");
+    const ubApp = path.join(ubRoot, "app");
+    const ubSock = makeCoreSock(ubRoot, "core");
+    fs.mkdirSync(ubState, { recursive: true });
+    fs.mkdirSync(ubHome, { recursive: true });
+    fs.mkdirSync(ubApp, { recursive: true });
+    const ubEnv = {
+      ...process.env,
+      HOME: ubHome,
+      HERDR_KEEPD_STATE_DIR: ubState,
+      HERDR_CORE_SOCK: ubSock,
+      HERDR_APP_HOME: ubApp,
+      HERDR_KEEP_UI_BRIDGE: "1",
+    };
+
+    let ubCore = null;
+    let obsClient = null;
+    const openSockets = [];
+    const openWs = (url) =>
+      new Promise((resolve, reject) => {
+        const ws = new globalThis.WebSocket(url);
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+        ws.addEventListener("open", () => resolve({ ws, nextFrame, isClosed: () => closed, closeEvt: null }));
+        ws.addEventListener("message", (ev) => {
+          const parsed = JSON.parse(String(ev.data));
+          if (waiters.length > 0) waiters.shift()(parsed);
+          else queue.push(parsed);
+        });
+        ws.addEventListener("close", () => {
+          closed = true;
+          while (waiters.length > 0) waiters.shift()(null);
+        });
+        ws.addEventListener("error", (e) => reject(e));
+        function nextFrame(ms = 4000) {
+          if (queue.length > 0) return Promise.resolve(queue.shift());
+          if (closed) return Promise.resolve(null);
+          return new Promise((res, rej) => {
+            const t = setTimeout(() => rej(new Error("ws frame timeout")), ms);
+            waiters.push((v) => {
+              clearTimeout(t);
+              res(v);
+            });
+          });
+        }
+        openSockets.push(ws);
+      });
+
+    try {
+      ubCore = await startMockCore(ubSock, { coreId: "core-uibridge" });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: ubEnv, timeout: 20000 });
+      const ubWsPath = path.join(ubState, "ws.json");
+      const ubWsCfg = JSON.parse(await waitForFile(ubWsPath));
+      assert.equal(ubWsCfg.ui_bridge, true, "E2E-24b: HERDR_KEEP_UI_BRIDGE=1 sets ui_bridge=true in ws.json");
+
+      obsClient = new KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => ubWsCfg,
+      });
+      await obsClient.connect();
+      assert.ok(
+        obsClient.statusInfo.capabilities?.includes("ui-bridge"),
+        "E2E-24b: welcome.capabilities includes ui-bridge"
+      );
+
+      // Peer clients must receive forbidden_peer when calling ui.*
+      const peerConn = await openWs(ubWsCfg.url);
+      peerConn.ws.send(
+        JSON.stringify({
+          type: "hello",
+          id: "p-hello",
+          token: ubWsCfg.token,
+          client: { kind: "peer", name: "remote-peer", schema_version: 3, subscribe_events: false },
+        })
+      );
+      const pWelcome = await peerConn.nextFrame();
+      assert.equal(pWelcome?.ok, true, "E2E-24b: peer handshake succeeds");
+      peerConn.ws.send(JSON.stringify({ type: "req", id: "p-ui-1", method: "ui.instances", params: {} }));
+      let pRes = await peerConn.nextFrame();
+      while (pRes && pRes.type === "event") pRes = await peerConn.nextFrame();
+      assert.equal(pRes?.ok, false);
+      assert.equal(pRes?.error?.code, "forbidden_peer", "E2E-24b: peer calling ui.instances gets forbidden_peer");
+      peerConn.ws.close();
+
+      // herdr-keepd connect (SSH proxy) must enforce peer_hello and reject spoofed non-peer hello frames
+      const spoofedConnect = await new Promise((resolve, reject) => {
+        const child = spawn(DAEMON_BIN, ["connect", "--no-autostart"], { env: ubEnv, stdio: ["pipe", "pipe", "pipe"] });
+        let outText = "";
+        let errText = "";
+        child.stdout.on("data", (d) => {
+          outText += d.toString("utf8");
+        });
+        child.stderr.on("data", (d) => {
+          errText += d.toString("utf8");
+        });
+        child.once("error", reject);
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          reject(new Error(`E2E-24b connect proxy check timed out (stderr=${errText})`));
+        }, 10000);
+        child.stdin.write(
+          `${JSON.stringify({
+            type: "hello",
+            id: "spoof-1",
+            client: { kind: "ui-cli", name: "spoof", schema_version: 3, subscribe_events: false },
+          })}\n${JSON.stringify({ type: "req", id: "spoof-ui", method: "ui.instances", params: {} })}\n`
+        );
+        child.stdin.end();
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code, outText, errText });
+        });
+      });
+      assert.notEqual(spoofedConnect.code, 0, "E2E-24b: connect proxy rejects non-peer hello with non-zero exit");
+      const spoofLines = spoofedConnect.outText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => JSON.parse(s));
+      assert.equal(spoofLines[0]?.type, "peer_welcome");
+      assert.equal(spoofLines[0]?.ok, false);
+      assert.equal(
+        spoofLines[0]?.error?.code,
+        "peer_handshake_required",
+        "E2E-24b: connect proxy rejects spoofed hello with peer_handshake_required"
+      );
+      assert.equal(
+        spoofLines.some((f) => f.id === "spoof-ui"),
+        false,
+        "E2E-24b: connect proxy never forwards subsequent ui.* requests after rejected frame 1"
+      );
+
+      // Mock ui-bridge peer registers & answers CLI roundtrips
+      let treeVer = 1;
+      const bridgeConn1 = await openWs(ubWsCfg.url);
+      bridgeConn1.ws.send(
+        JSON.stringify({
+          type: "hello",
+          id: "ub-h1",
+          token: ubWsCfg.token,
+          client: { kind: "ui-bridge", name: "keep-test-mod", schema_version: 3, subscribe_events: false },
+        })
+      );
+      const bWelcome = await bridgeConn1.nextFrame();
+      assert.equal(bWelcome?.ok, true, "E2E-24b: ui-bridge welcome ok");
+      bridgeConn1.ws.send(
+        JSON.stringify({
+          type: "ui_register",
+          instanceId: "keep-test-mod",
+          mod: "keep-test-mod",
+          slot: "sidebar",
+          modal: false,
+          visible: true,
+          treeVersion: 1,
+          renderEpoch: 1,
+          focused: false,
+          busy: false,
+        })
+      );
+
+      // Pump incoming ui_req frames from daemon
+      const pumpStop = { done: false };
+      const pumpPromise = (async () => {
+        while (!pumpStop.done) {
+          const msg = await bridgeConn1.nextFrame(500).catch(() => null);
+          if (!msg) {
+            if (bridgeConn1.isClosed()) break;
+            continue;
+          }
+          if (msg.type === "ui_req") {
+            let result = {};
+            if (msg.method === "ui.instance.snapshot") {
+              result = {
+                instanceId: "keep-test-mod",
+                mod: "keep-test-mod",
+                treeVersion: treeVer,
+                modal: false,
+                visible: true,
+                frameRenderMs: 0.42,
+                nodes: [
+                  {
+                    ref: `keep-test-mod@v${treeVer}:btn-ok`,
+                    id: "btn-ok",
+                    instanceId: "keep-test-mod",
+                    mod: "keep-test-mod",
+                    role: "button",
+                    label: "Save",
+                    enabled: true,
+                    visible: true,
+                    inert: false,
+                    collapsed: false,
+                    focused: false,
+                    actions: ["click"],
+                  },
+                ],
+              };
+            } else if (msg.method === "ui.instance.query") {
+              result = {
+                matches: [
+                  {
+                    ref: `keep-test-mod@v${treeVer}:btn-ok`,
+                    id: "btn-ok",
+                    role: "button",
+                    label: "Save",
+                  },
+                ],
+              };
+            } else if (msg.method === "ui.instance.act") {
+              treeVer += 1;
+              result = { ok: true, ref: `keep-test-mod@v${treeVer}:btn-ok`, id: "btn-ok", treeVersion: treeVer };
+              bridgeConn1.ws.send(JSON.stringify({ type: "ui_state", treeVersion: treeVer }));
+            }
+            bridgeConn1.ws.send(JSON.stringify({ type: "ui_res", id: msg.id, ok: true, result }));
+          }
+        }
+      })();
+
+      // Wait briefly for ui_register processing then test all `herdr-keepd ui` subcommands
+      await sleep(100);
+      const { stdout: instOut } = await execFileAsync(DAEMON_BIN, ["ui", "instances"], { env: ubEnv, timeout: 10000 });
+      const instJson = JSON.parse(instOut);
+      assert.ok(
+        instJson.instances?.some((x) => x.instanceId === "keep-test-mod"),
+        "E2E-24b: herdr-keepd ui instances lists registered mod"
+      );
+
+      const { stdout: snapOut } = await execFileAsync(DAEMON_BIN, ["ui", "snapshot", "--mod", "keep-test-mod"], {
+        env: ubEnv,
+        timeout: 10000,
+      });
+      const snapJson = JSON.parse(snapOut);
+      assert.equal(snapJson.nodes?.[0]?.ref, "keep-test-mod@v1:btn-ok");
+
+      const { stdout: qOut } = await execFileAsync(
+        DAEMON_BIN,
+        ["ui", "query", "--mod", "keep-test-mod", "--id", "btn-ok"],
+        { env: ubEnv, timeout: 10000 }
+      );
+      assert.equal(JSON.parse(qOut).matches?.[0]?.id, "btn-ok");
+
+      const { stdout: actOut } = await execFileAsync(
+        DAEMON_BIN,
+        ["ui", "act", "--ref", "keep-test-mod@v1:btn-ok", "--action", "click"],
+        { env: ubEnv, timeout: 10000 }
+      );
+      assert.equal(JSON.parse(actOut).treeVersion, 2);
+
+      const { stdout: waitOut } = await execFileAsync(
+        DAEMON_BIN,
+        ["ui", "wait", "--mod", "keep-test-mod", "--expect-id", "btn-ok", "--quiet-ms", "30", "--timeout-ms", "1500"],
+        { env: ubEnv, timeout: 10000 }
+      );
+      assert.equal(JSON.parse(waitOut).settled, true);
+
+      const { stdout: evOut } = await execFileAsync(DAEMON_BIN, ["ui", "events"], { env: ubEnv, timeout: 10000 });
+      const evKinds = JSON.parse(evOut).events?.map((e) => e.kind) || [];
+      assert.ok(evKinds.includes("mounted") && evKinds.includes("act_completed"));
+
+      // Duplicate instanceId registration evicts previous connection cleanly
+      pumpStop.done = true;
+      await pumpPromise;
+      const bridgeConn2 = await openWs(ubWsCfg.url);
+      bridgeConn2.ws.send(
+        JSON.stringify({
+          type: "hello",
+          id: "ub-h2",
+          token: ubWsCfg.token,
+          client: { kind: "ui-bridge", name: "keep-test-mod", schema_version: 3, subscribe_events: false },
+        })
+      );
+      await bridgeConn2.nextFrame();
+      bridgeConn2.ws.send(
+        JSON.stringify({
+          type: "ui_register",
+          instanceId: "keep-test-mod",
+          mod: "keep-test-mod",
+          modal: false,
+          visible: true,
+        })
+      );
+      const evictDl = Date.now() + 3000;
+      while (!bridgeConn1.isClosed() && Date.now() < evictDl) await sleep(30);
+      assert.equal(bridgeConn1.isClosed(), true, "E2E-24b: duplicate instanceId evicts prior ui-bridge socket");
+      bridgeConn2.ws.close();
+
+      // AppClientGuard exclusion: ui-bridge connection must NOT keep --managed-by-app daemon alive
+      const mState = path.join(ubRoot, "managed-state");
+      fs.mkdirSync(mState, { recursive: true });
+      const mEnv = { ...ubEnv, HERDR_KEEPD_STATE_DIR: mState };
+      const managedProc = spawn(DAEMON_BIN, ["serve", "--managed-by-app", "--idle-exit-secs", "1", "--ui-bridge"], {
+        env: mEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      try {
+        const mWsCfg = JSON.parse(await waitForFile(path.join(mState, "ws.json")));
+        const mBridge = await openWs(mWsCfg.url);
+        mBridge.ws.send(
+          JSON.stringify({
+            type: "hello",
+            id: "m-ub",
+            token: mWsCfg.token,
+            client: { kind: "ui-bridge", name: "keep-idle-test", schema_version: 3, subscribe_events: false },
+          })
+        );
+        await mBridge.nextFrame();
+        mBridge.ws.send(
+          JSON.stringify({
+            type: "ui_register",
+            instanceId: "keep-idle-test",
+            mod: "keep-idle-test",
+          })
+        );
+
+        const mApp = await openWs(mWsCfg.url);
+        mApp.ws.send(
+          JSON.stringify({
+            type: "hello",
+            id: "m-app",
+            token: mWsCfg.token,
+            client: { kind: "herdr-app", name: "app-test", schema_version: 3, subscribe_events: false },
+          })
+        );
+        await mApp.nextFrame();
+        mApp.ws.close();
+
+        const exitCode = await new Promise((resolve, reject) => {
+          const t = setTimeout(
+            () => reject(new Error("managed daemon failed to idle-exit while ui-bridge stayed open")),
+            5000
+          );
+          managedProc.once("exit", (code) => {
+            clearTimeout(t);
+            resolve(code);
+          });
+        });
+        assert.equal(exitCode, 0, "E2E-24b: managed daemon exits on idle even when ui-bridge connection stays open");
+      } finally {
+        try {
+          managedProc.kill("SIGKILL");
+        } catch {}
+      }
+
+      console.log(
+        "PASS E2E-25: ui-bridge default-off rejection, CLI roundtrip, peer guard, instance eviction & AppClientGuard exclusion"
+      );
+    } finally {
+      for (const s of openSockets) {
+        try {
+          s.close();
+        } catch {}
+      }
+      try {
+        await obsClient?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: ubEnv, timeout: 15000 });
+      } catch {}
+      try {
+        await ubCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(ubRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {}
+    }
+  }
+
   // -------------------------------------------------------------------------
   // E2E-24: SQLite v2 -> v3 schema upgrade with 0600 .v2.bak backup & dirty row canonicalization
   // -------------------------------------------------------------------------
@@ -3071,10 +3482,10 @@ try {
   }
 
   // -------------------------------------------------------------------------
-  // E2E-25: 2-daemon real SSH Cross-Machine Session Handoff (preflight, start, stream, banner dismiss, settings sync)
+  // E2E-26: 2-daemon real SSH Cross-Machine Session Handoff (preflight, start, stream, banner dismiss, settings sync)
   // -------------------------------------------------------------------------
   if (IS_WIN) {
-    console.log("SKIP E2E-25: POSIX SSH/via mock requires /bin/sh");
+    console.log("SKIP E2E-26: POSIX SSH/via mock requires /bin/sh");
   } else {
     const hoRoot = path.join(rootTmp, "e2e-handoff");
     const repoSrc = path.join(hoRoot, "repo-a");
@@ -3223,18 +3634,18 @@ try {
         }
         await sleep(80);
       }
-      assert.equal(peerReady, true, "E2E-25: Hub A must connect to peer-ho-b");
+      assert.equal(peerReady, true, "E2E-26: Hub A must connect to peer-ho-b");
 
       // 1) Preflight detects .env.local candidate and target CWD preview
       const pre = await hoClientA.handoffPreflight({
         tab_id: "tb-ho-a",
         target_machine: "peer-ho-b",
       });
-      assert.equal(pre.targetOnline, true, "E2E-25: preflight sees targetOnline=true");
-      assert.equal(pre.canMove, true, "E2E-25: preflight allows clean handoff");
+      assert.equal(pre.targetOnline, true, "E2E-26: preflight sees targetOnline=true");
+      assert.equal(pre.canMove, true, "E2E-26: preflight allows clean handoff");
       assert.ok(
         (pre.gitignoredCandidates || []).some((g) => g.path.includes(".env.local")),
-        "E2E-25: preflight detects opt-in .env.local gitignored candidate"
+        "E2E-26: preflight detects opt-in .env.local gitignored candidate"
       );
 
       // 2) Execute full A -> B handoff over Hub/Peer RPC + streaming payload
@@ -3244,7 +3655,7 @@ try {
         include_gitignored: [".env.local"],
       });
       const trId = started?.transfer?.id;
-      assert.ok(trId, "E2E-25: handoffStart returns transfer id");
+      assert.ok(trId, "E2E-26: handoffStart returns transfer id");
 
       let finalTr = null;
       const hoDl = Date.now() + 12000;
@@ -3254,8 +3665,8 @@ try {
         if (finalTr?.status === "completed" || finalTr?.status === "failed") break;
         await sleep(80);
       }
-      assert.equal(finalTr?.status, "completed", `E2E-25: handoff completes cleanly (fail=${finalTr?.failReason})`);
-      assert.ok(finalTr?.targetCwd, "E2E-25: targetCwd materialized on peer B");
+      assert.equal(finalTr?.status, "completed", `E2E-26: handoff completes cleanly (fail=${finalTr?.failReason})`);
+      assert.ok(finalTr?.targetCwd, "E2E-26: targetCwd materialized on peer B");
       assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, "README.md"), "utf8"), "# Modified\n");
       assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, "notes.txt"), "utf8"), "untracked-ok\n");
       assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, ".env.local"), "utf8"), "SECRET=keep-safe\n");
@@ -3271,10 +3682,10 @@ try {
       } catch (err) {
         cancelErr = err;
       }
-      assert.ok(cancelErr, "E2E-25: cannot cancel completed transfer");
+      assert.ok(cancelErr, "E2E-26: cannot cancel completed transfer");
 
       console.log(
-        "PASS E2E-25: 2-daemon SSH Session Handoff (preflight, Zero-Mutation git bundle, .env* opt-in, E2E cutover)"
+        "PASS E2E-26: 2-daemon SSH Session Handoff (preflight, Zero-Mutation git bundle, .env* opt-in, E2E cutover)"
       );
     } finally {
       try {

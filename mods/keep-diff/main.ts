@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, ScrollHandle, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
 import type { FolderWatch, PaneInfo } from "herdr";
 import {
@@ -26,6 +26,11 @@ import {
   zedBtn,
   zedIconBtn,
   t,
+  zedDisclosureHeader,
+  zedDisclosureBody,
+  zedScrollRegion,
+  zedVirtualList,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -58,7 +63,7 @@ export default class KeepDiff extends View {
   filesScroll!: ScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-diff" });
     this._loader = new AsyncLoader({ view: this });
     this.filesScroll = ScrollHandle.new();
     this.cwd = null;
@@ -264,37 +269,43 @@ export default class KeepDiff extends View {
 
   sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
     const col = Boolean(this.collapsed[key]);
-    return h_flex()
-      .id(`diff-hdr-${key}`)
-      .flex_none()
-      .w_full()
-      .h(32)
-      .px(14)
-      .bg(c.raised)
-      .items_center()
-      .justify_between()
-      .cursor_pointer()
-      .hover((sh) => sh.bg(c.hover))
-      .on_click((_e, c2) => {
-        this.collapsed[key] = !this.collapsed[key];
-        c2.notify();
-      })
-      .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(6)
-          .items_center()
-          .child(
-            svg(I(col ? "chevron-right" : "chevron-down"))
-              .w(13)
-              .h(13)
-              .flex_none()
-              .text_color(c.dim)
-          )
-          .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
-      )
-      .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(countText));
+    return zedDisclosureHeader(
+      h_flex()
+        .flex_none()
+        .w_full()
+        .h(32)
+        .px(14)
+        .bg(c.raised)
+        .items_center()
+        .justify_between()
+        .hover((sh) => sh.bg(c.hover))
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(6)
+            .items_center()
+            .child(
+              svg(I(col ? "chevron-right" : "chevron-down"))
+                .w(13)
+                .h(13)
+                .flex_none()
+                .text_color(c.dim)
+            )
+            .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
+        )
+        .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(countText)),
+      {
+        id: `diff-hdr-${key}`,
+        label,
+        expanded: !col,
+        meta: { expanded: !col },
+        onToggle: (c2) => {
+          this.collapsed[key] = !this.collapsed[key];
+          c2?.notify?.();
+        },
+      }
+    );
   }
 
   render(cx: Context): Element {
@@ -310,8 +321,10 @@ export default class KeepDiff extends View {
           this._loader.cancel();
           this.stopWatch();
         }
+        setQaScopeMeta(this._scope, { visible: false, busy: false });
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this._loader.loading) });
 
       const { cwd, on, tabPanes } = this.activeLoc();
       this.syncTargetLocation(cwd, on);
@@ -489,35 +502,40 @@ export default class KeepDiff extends View {
             )
             .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
               el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
-                v_flex()
-                  .id("diff-sec-files")
-                  .w_full()
-                  .flex_none()
-                  .h(filesOpen ? filesBodyH : 0)
-                  .opacity(filesOpen ? 1 : 0)
-                  .overflow_y_scrollbar()
-                  .track_scroll(this.filesScroll!)
-                  .px(0)
-                  .py(filesOpen ? 4 : 0)
-                  .gap(0)
-                  .transition("height", { duration: 160, easing: "ease-out" })
-                  .transition("opacity", { duration: 130, easing: "ease-out" })
-                  .when(filesOpen, (e2) =>
-                    e2.children(
-                      this.statusLines.map((l, idx) =>
-                        h_flex()
-                          .w_full()
-                          .h(26)
-                          .px(14)
-                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                          .flex_none()
-                          .items_center()
-                          .min_w(0)
-                          .overflow_hidden()
-                          .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                zedScrollRegion(
+                  v_flex()
+                    .w_full()
+                    .flex_none()
+                    .h(filesOpen ? filesBodyH : 0)
+                    .opacity(filesOpen ? 1 : 0)
+                    .overflow_y_scrollbar()
+                    .px(0)
+                    .py(filesOpen ? 4 : 0)
+                    .gap(0)
+                    .transition("height", { duration: 160, easing: "ease-out" })
+                    .transition("opacity", { duration: 130, easing: "ease-out" })
+                    .when(filesOpen, (e2) =>
+                      zedDisclosureBody(filesOpen, () =>
+                        e2.children(
+                          this.statusLines.map((l, idx) =>
+                            h_flex()
+                              .w_full()
+                              .h(26)
+                              .px(14)
+                              .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .flex_none()
+                              .items_center()
+                              .min_w(0)
+                              .overflow_hidden()
+                              .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                          )
+                        )
                       )
-                    )
-                  )
+                    ),
+                  "diff-sec-files",
+                  this.filesScroll,
+                  { trackScroll: true }
+                )
               )
             )
             .when(hasDataForLoc && this.lines.length > 0, (el) =>
@@ -534,12 +552,14 @@ export default class KeepDiff extends View {
                       .w_full()
                       .bg(c.codeBg)
                       .child(
-                        v_virtual_list(
-                          "keep-diff-patch",
-                          this.lines.length,
-                          lineH,
-                          (i) => String(i),
-                          (range) =>
+                        zedVirtualList({
+                          id: "keep-diff-patch",
+                          itemCount: this.lines.length,
+                          rowHeight: lineH,
+                          keyFn: (i) => String(i),
+                          items: this.lines.map((l, i) => ({ key: String(i), label: l.text })),
+                          scrollbar: true,
+                          renderRange: (range) =>
                             this.lines.slice(range.start, range.end).map((item) => {
                               let fg = c.muted;
                               if (item.kind === "+") fg = c.done;
@@ -563,14 +583,13 @@ export default class KeepDiff extends View {
                                       .child(item.text),
                                   })
                                 );
-                            })
-                        ).size_full()
+                            }),
+                        })
                       )
-                      .child(Scrollbar.vertical("keep-diff-patch").viewport_from_layout().absolute().inset_0())
                   )
                 )
             )
         );
-    });
+    }, this._scope);
   }
 }

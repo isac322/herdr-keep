@@ -32,6 +32,7 @@ import {
   normalizeTabId,
   zedBtn,
   zedPill,
+  zedInteractive,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -47,7 +48,7 @@ export default class KeepDormant extends View {
   _autoExpandedTransferId!: string | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
     this.handle = cx.focus_handle();
     this.logScroll = ScrollHandle.new();
     this.copied = false;
@@ -250,6 +251,13 @@ export default class KeepDormant extends View {
           .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
           .child(div().flex_1().min_w(0).overflow_hidden().child(valueEl));
 
+      const onPaneKey = (ev: any): void => {
+        const nk = normalizeKey(ev);
+        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming && !isFrozen) {
+          triggerResume(false);
+        }
+      };
+
       if (isFrozen && activeHandoff) {
         const logs = Array.isArray(activeHandoff.logs) ? activeHandoff.logs : [];
         if (this.showLogDrawer && logs.length > this._lastLogCount && logs.length > 0) {
@@ -262,13 +270,15 @@ export default class KeepDormant extends View {
         const isFailed = activeHandoff.status === "failed";
         const canCancel = !isFailed && stageIdx < 3 && !activeHandoff.commitLocked;
 
-        return v_flex()
-          .id("keep-dormant-pane")
-          .size_full()
-          .min_w(0)
-          .overflow_hidden()
-          .bg(c.codeBg)
-          .track_focus(this.handle)
+        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+          id: "keep-dormant-pane",
+          role: "region",
+          label: displayTitle,
+          focusHandle: this.handle,
+          cx: _cx,
+          cursorPointer: false,
+          onKeyDown: (ev) => onPaneKey(ev),
+        })
           .child(
             v_flex()
               .id("dormant-frozen-strip")
@@ -527,21 +537,16 @@ export default class KeepDormant extends View {
               )
           );
       }
-
       return (
-        v_flex()
-          .id("keep-dormant-pane")
-          .size_full()
-          .min_w(0)
-          .overflow_hidden()
-          .bg(c.codeBg)
-          .track_focus(this.handle)
-          .on_key_down((ev, _cx) => {
-            const nk = normalizeKey(ev);
-            if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming) {
-              triggerResume(false);
-            }
-          })
+        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+          id: "keep-dormant-pane",
+          role: "region",
+          label: displayTitle,
+          focusHandle: this.handle,
+          cx: _cx,
+          cursorPointer: false,
+          onKeyDown: (ev) => onPaneKey(ev),
+        })
           // 1) Top full-width 40px status strip
           .child(
             h_flex()
@@ -951,6 +956,6 @@ export default class KeepDormant extends View {
               )
           )
       );
-    });
+    }, this._scope);
   }
 }

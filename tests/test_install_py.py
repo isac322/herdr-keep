@@ -90,6 +90,8 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         stale_svg = self.app_home / "mods" / "keep-sidebar" / "icons" / "legacy_stale.svg"
         stale_svg.parent.mkdir(parents=True, exist_ok=True)
         stale_svg.write_text("<svg></svg>\n", encoding="utf-8")
+        stale_bridge = self.app_home / "mods" / "keep-sidebar" / "keep_ui_bridge.js"
+        stale_bridge.write_text("// stale bridge\n", encoding="utf-8")
 
         proc = run_script(
             INSTALL_PY,
@@ -98,11 +100,13 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, keep_session_semantics.js, mod.json, main.js
+        # Every mod receives keep_ui_sdk.js, keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, keep_session_semantics.js, mod.json, main.js
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "main.js"):
+            for req in ("mod.json", "keep_ui_sdk.js", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
+            # Default install must NEVER ship keep_ui_bridge.js and must prune stale copies
+            self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install must omit keep_ui_bridge.js in {mod_name}")
 
         # Layout preview SVG is installed and recorded in the ledger
         self.assertTrue((self.app_home / "layouts" / "keep.svg").is_file())
@@ -1764,6 +1768,31 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(un_missing.returncode, 0, un_missing.stderr)
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+    def test_qa_bridge_opt_in_installs_bridge(self):
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--qa-bridge"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for mod_name in EXPECTED_MODS:
+            mod_dir = self.app_home / "mods" / mod_name
+            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"--qa-bridge must keep keep_ui_sdk.js in {mod_name}")
+            self.assertTrue((mod_dir / "keep_ui_bridge.js").is_file(), f"--qa-bridge must install keep_ui_bridge.js in {mod_name}")
+
+        # Re-running without --qa-bridge removes keep_ui_bridge.js from every mod directory
+        proc2 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        for mod_name in EXPECTED_MODS:
+            mod_dir = self.app_home / "mods" / mod_name
+            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"Default install must keep keep_ui_sdk.js in {mod_name}")
+            self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install after --qa-bridge must prune keep_ui_bridge.js in {mod_name}")
+
 
 def load_install_module():
     import importlib.util

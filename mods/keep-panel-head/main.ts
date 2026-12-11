@@ -1,6 +1,7 @@
 import { View, div, svg, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout, settings as hostSettings } from "herdr";
+import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -15,6 +16,9 @@ import {
   findLayoutNode,
   getRememberedRightPanelTab,
   zedIconBtn,
+  createViewScope,
+  zedTab,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -25,15 +29,26 @@ const TABS = [
 ];
 
 export default class KeepPanelHead extends View {
+  _scope!: ViewScope | null;
   compact!: boolean;
 
-  init(_props: Record<string, any> | undefined, _cx: AsyncContext): void {
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    this._scope = createViewScope(this, cx, { modName: "keep-panel-head" });
     this.compact = false;
+  }
+
+  close(): void {
+    this._scope?.close();
+    this._scope = null;
   }
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
-      if (!isPanelOpen("panel")) return div();
+      if (!isPanelOpen("panel")) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
+      setQaScopeMeta(this._scope, { visible: true });
 
       const c = C();
       const lTree = layout() as Record<string, any> | null;
@@ -75,42 +90,48 @@ export default class KeepPanelHead extends View {
             .children(
               TABS.map((tItem) => {
                 const on = activeTab === tItem.id;
-                return h_flex()
-                  .id(`ph-tab-${tItem.id}`)
-                  .flex_1()
-                  .min_w(0)
-                  .overflow_hidden()
-                  .h_full()
-                  .px(this.compact ? 4 : 8)
-                  .gap(this.compact ? 0 : 6)
-                  .items_center()
-                  .justify_center()
-                  .bg(on ? c.raised : c.chrome)
-                  .border_b(on ? 2 : 0)
-                  .border_color(c.accent)
-                  .cursor_pointer()
-                  .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
-                  .hover((sh) => {
-                    if (!on) sh.bg(c.hover);
-                  })
-                  .on_click((_e, cx) => openRightPanel(tItem.id, cx))
-                  .child(
-                    svg(I(tItem.icon))
-                      .w(15)
-                      .h(15)
-                      .flex_none()
-                      .text_color(on ? c.fg : c.muted)
-                  )
-                  .when(!this.compact, (el) =>
-                    el.child(
-                      flexTruncateText(t(tItem.labelKey), {
-                        size: UI.fsControl,
-                        weight: "medium",
-                        color: on ? c.fg : c.muted,
-                        flex: false,
-                      })
+                const tabId = `ph-tab-${tItem.id}`;
+                return zedTab(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .h_full()
+                    .px(this.compact ? 4 : 8)
+                    .gap(this.compact ? 0 : 6)
+                    .items_center()
+                    .justify_center()
+                    .bg(on ? c.raised : c.chrome)
+                    .border_b(on ? 2 : 0)
+                    .border_color(c.accent)
+                    .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
+                    .hover((sh) => {
+                      if (!on) sh.bg(c.hover);
+                    })
+                    .child(
+                      svg(I(tItem.icon))
+                        .w(15)
+                        .h(15)
+                        .flex_none()
+                        .text_color(on ? c.fg : c.muted)
                     )
-                  );
+                    .when(!this.compact, (el) =>
+                      el.child(
+                        flexTruncateText(t(tItem.labelKey), {
+                          size: UI.fsControl,
+                          weight: "medium",
+                          color: on ? c.fg : c.muted,
+                          flex: false,
+                        })
+                      )
+                    ),
+                  {
+                    id: tabId,
+                    label: t(tItem.labelKey),
+                    selected: on,
+                    onClick: (_e, cx) => openRightPanel(tItem.id, cx),
+                  }
+                );
               })
             )
             .child(
@@ -126,6 +147,6 @@ export default class KeepPanelHead extends View {
               })
             )
         );
-    });
+    }, this._scope);
   }
 }

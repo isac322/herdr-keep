@@ -28,7 +28,12 @@ export default class KeepConfirm extends View {
   handle!: FocusHandle;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-confirm",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      modal: true,
+      autoReconnect: false,
+    });
     this._submitting = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -193,12 +198,13 @@ export default class KeepConfirm extends View {
                     flush: true,
                     minW: 86,
                     disabled: this._submitting,
+                    confirmRequired: Boolean(p.destructive),
                     onClick: (_e, c2) => triggerConfirm(c2),
                   })
                 ),
             })
           ),
       });
-    });
+    }, this._scope);
   }
 }

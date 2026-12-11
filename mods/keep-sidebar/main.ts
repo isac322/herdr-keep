@@ -100,6 +100,13 @@ import {
   zedPill,
   zedRailRow,
   zedBtn,
+  zedInteractive,
+  zedListRow,
+  zedDisclosureHeader,
+  zedHoverGroup,
+  zedInertRegion,
+  zedScrollRegion,
+  setQaScopeMeta,
   t,
   getActiveLocale,
   withFrameSnapshot,
@@ -317,7 +324,7 @@ export default class KeepSidebar extends View {
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-sidebar", slot: "sidebar" });
     this._localeSyncPending = false;
     this.hoveredRow = null;
     this.searchQuery = "";
@@ -672,91 +679,97 @@ export default class KeepSidebar extends View {
     topDivider = false
   ): Element {
     const collapsed = isSectionCollapsed(getState(), key);
+    const hdrId = `sec-hdr-${key}`;
     const isHov = this._hoveredShelfHdr === key;
     const chevColor = isHov ? c.fg : c.dim;
     const chevMs = checking() ? 0 : SIDEBAR_MOTION.shelfChevMs;
     const insetRuleColor = c.isDark ? c.borderSubtle : c.border;
-    return h_flex()
-      .id(`sec-hdr-${key}`)
-      .relative()
-      .w_full()
-      .h(32)
-      .px(12)
-      .gap(6)
-      .items_center()
-      .bg(c.chrome)
-      .cursor_pointer()
-      .hover((sh) => sh.bg(c.hdrHover))
-      .on_hover((hov, c2) => {
-        const next = hov ? key : this._hoveredShelfHdr === key ? null : this._hoveredShelfHdr;
-        if (next !== this._hoveredShelfHdr) {
-          this._hoveredShelfHdr = next;
-          c2.notify();
-        }
-      })
-      .on_click(() => this.toggleSection(key))
-      .when(topDivider, (el) =>
-        el.child(
-          div()
-            .id(`sec-hdr-sep-${key}`)
-            .absolute()
-            .left(0)
-            .right(0)
-            .top(0)
-            .h(1)
-            .bg(c.isDark ? c.border : c.borderSubtle)
+    return zedDisclosureHeader(
+      h_flex()
+        .relative()
+        .w_full()
+        .h(32)
+        .px(12)
+        .gap(6)
+        .items_center()
+        .bg(c.chrome)
+        .hover((sh) => sh.bg(c.hdrHover))
+        .when(topDivider, (el) =>
+          el.child(
+            div()
+              .id(`sec-hdr-sep-${key}`)
+              .absolute()
+              .left(0)
+              .right(0)
+              .top(0)
+              .h(1)
+              .bg(c.isDark ? c.border : c.borderSubtle)
+          )
         )
-      )
-      .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.muted).child(String(label)))
-      .when(Boolean(telemetryText), (el) =>
-        el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(telemetryText))
-      )
-      .child(div().flex_1())
-      .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(`${count}`))
-      .child(
-        div()
-          .id(`sec-chev-${key}`)
-          .relative()
-          .w(13)
-          .h(13)
-          .flex_none()
-          .child(
-            svg(I("chevron-right"))
-              .id(`sec-chev-r-${key}`)
-              .absolute()
-              .left(0)
-              .top(0)
-              .w(13)
-              .h(13)
-              .text_color(chevColor)
-              .opacity(collapsed ? 1 : 0)
-              .transition("opacity", { duration: chevMs, easing: "ease-out" })
-          )
-          .child(
-            svg(I("chevron-down"))
-              .id(`sec-chev-d-${key}`)
-              .absolute()
-              .left(0)
-              .top(0)
-              .w(13)
-              .h(13)
-              .text_color(chevColor)
-              .opacity(collapsed ? 0 : 1)
-              .transition("opacity", { duration: chevMs, easing: "ease-out" })
-          )
-      )
-      .child(
-        div()
-          .id(`sec-hdr-rule-${key}`)
-          .absolute()
-          .left(12)
-          .right(12)
-          .bottom(0)
-          .h(1)
-          .bg(insetRuleColor)
-          .opacity(collapsed ? 0 : 1)
-          .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
-      );
+        .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.muted).child(String(label)))
+        .when(Boolean(telemetryText), (el) =>
+          el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(telemetryText))
+        )
+        .child(div().flex_1())
+        .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(`${count}`))
+        .child(
+          div()
+            .id(`sec-chev-${key}`)
+            .relative()
+            .w(13)
+            .h(13)
+            .flex_none()
+            .child(
+              svg(I("chevron-right"))
+                .id(`sec-chev-r-${key}`)
+                .absolute()
+                .left(0)
+                .top(0)
+                .w(13)
+                .h(13)
+                .text_color(chevColor)
+                .opacity(collapsed ? 1 : 0)
+                .transition("opacity", { duration: chevMs, easing: "ease-out" })
+            )
+            .child(
+              svg(I("chevron-down"))
+                .id(`sec-chev-d-${key}`)
+                .absolute()
+                .left(0)
+                .top(0)
+                .w(13)
+                .h(13)
+                .text_color(chevColor)
+                .opacity(collapsed ? 0 : 1)
+                .transition("opacity", { duration: chevMs, easing: "ease-out" })
+            )
+        )
+        .child(
+          div()
+            .id(`sec-hdr-rule-${key}`)
+            .absolute()
+            .left(12)
+            .right(12)
+            .bottom(0)
+            .h(1)
+            .bg(insetRuleColor)
+            .opacity(collapsed ? 0 : 1)
+            .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
+        ),
+      {
+        id: hdrId,
+        label: String(label),
+        expanded: !collapsed,
+        onHover: (hov, c2) => {
+          const next = hov ? key : this._hoveredShelfHdr === key ? null : this._hoveredShelfHdr;
+          if (next !== this._hoveredShelfHdr) {
+            this._hoveredShelfHdr = next;
+            c2.notify();
+          }
+        },
+        onToggle: () => this.toggleSection(key),
+      }
+    );
   }
 
   isWokeAttention(item: ResolvedSession | null | undefined): boolean {
@@ -965,7 +978,9 @@ export default class KeepSidebar extends View {
     if (view.spring) el = el.spring("top", { response: M.springResponse, damping: M.springDamping });
     if (opacity !== null) el = el.opacity(opacity);
     if (fadeMs !== null) el = el.transition("opacity", { duration: fadeMs, easing: "ease-out" });
-    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0));
+    el = el.child(
+      zedInertRegion(opacity === 0, () => this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0))
+    );
 
     if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
       const shown = move.kind !== "glide" || move.step >= 3;
@@ -1033,7 +1048,9 @@ export default class KeepSidebar extends View {
         .opacity(leaving ? 0 : 1)
         .transition("top", { duration: ms, easing: "ease-in" })
         .transition("opacity", { duration: ms, easing: "ease-in" })
-        .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
+        .child(
+          this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true, `th-ghost-${move.fromItem.tabId}`)
+        );
       // Every copy animates in its old viewport's coordinates (origin `vLo`), so its animation
       // target stays the same when it changes parent (its shelf closes mid-fade), when the shelf
       // stops scrolling, or when its clip moves. The clip keeps the old viewport's crop. If the
@@ -1126,7 +1143,7 @@ export default class KeepSidebar extends View {
             .size_full()
             .overflow_hidden()
             .bg(c.chrome)
-            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true))
+            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, `th-fly-${toItem.tabId}`))
         )
       );
     }
@@ -1135,39 +1152,44 @@ export default class KeepSidebar extends View {
 
   attnShelfHeader(c: ThemePalette, count: number): Element {
     const collapsed = isSectionCollapsed(getState(), "attn");
-    return h_flex()
-      .id("sec-hdr-attn")
-      .w_full()
-      .h(32)
-      .px(12)
-      .gap(6)
-      .items_center()
-      .justify_between()
-      .bg(c.indigoSoft)
-      .cursor_pointer()
-      .hover((sh) => sh.bg(c.hover))
-      .on_click(() => this.toggleSection("attn"))
-      .child(flexTruncateText(t("sidebar.needsAttention"), { size: UI.fsSub, weight: "semibold", color: c.indigo }))
-      .child(
-        h_flex()
-          .flex_none()
-          .gap(6)
-          .items_center()
-          .child(
-            zedPill(c, {
-              label: `${count}`,
-              tone: "indigo",
-              size: "xs",
-              fontWeight: "medium",
-            })
-          )
-          .child(
-            svg(I(collapsed ? "chevron-right" : "chevron-down"))
-              .w(13)
-              .h(13)
-              .text_color(c.indigo)
-          )
-      );
+    return zedDisclosureHeader(
+      h_flex()
+        .w_full()
+        .h(32)
+        .px(12)
+        .gap(6)
+        .items_center()
+        .justify_between()
+        .bg(c.indigoSoft)
+        .hover((sh) => sh.bg(c.hover))
+        .child(flexTruncateText(t("sidebar.needsAttention"), { size: UI.fsSub, weight: "semibold", color: c.indigo }))
+        .child(
+          h_flex()
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .child(
+              zedPill(c, {
+                label: `${count}`,
+                tone: "indigo",
+                size: "xs",
+                fontWeight: "medium",
+              })
+            )
+            .child(
+              svg(I(collapsed ? "chevron-right" : "chevron-down"))
+                .w(13)
+                .h(13)
+                .text_color(c.indigo)
+            )
+        ),
+      {
+        id: "sec-hdr-attn",
+        label: t("sidebar.needsAttention"),
+        expanded: !collapsed,
+        onToggle: () => this.toggleSection("attn"),
+      }
+    );
   }
 
   cardRow(
@@ -1243,76 +1265,78 @@ export default class KeepSidebar extends View {
     };
     let rightSlot: Element | null = null;
     if (isHov) {
-      rightSlot = h_flex()
-        .h(24)
-        .gap(2)
-        .items_center()
-        .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
-          el.child(
+      rightSlot = zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+        h_flex()
+          .h(24)
+          .gap(2)
+          .items_center()
+          .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
+            el.child(
+              zedIconBtn(c, {
+                id: innerId(`ra-await-${item.tabId}`),
+                icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
+                tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+                bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
+                color: c.working,
+                hoverBg: c.workingSurface,
+                active: Boolean(item.isAwaitingChildren),
+                activeBg: c.workingSurface,
+                activeColor: c.working,
+                size: 24,
+                iconSize: 13,
+                onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
+              })
+            )
+          )
+          .child(
             zedIconBtn(c, {
-              id: `ra-await-${item.tabId}`,
-              icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
-              tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-              bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
-              color: c.working,
-              hoverBg: c.workingSurface,
-              active: Boolean(item.isAwaitingChildren),
-              activeBg: c.workingSurface,
-              activeColor: c.working,
+              id: innerId(`ra-pin-${item.tabId}`),
+              icon: item.pinned ? "pin-off" : "pin",
+              tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+              bg: c.raised,
+              active: item.pinned,
+              activeColor: c.fg,
               size: 24,
               iconSize: 13,
-              onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
+              onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
             })
           )
-        )
-        .child(
-          zedIconBtn(c, {
-            id: innerId(`ra-pin-${item.tabId}`),
-            icon: item.pinned ? "pin-off" : "pin",
-            tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-            bg: c.raised,
-            active: item.pinned,
-            activeColor: c.fg,
-            size: 24,
-            iconSize: 13,
-            onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
-          })
-        )
-        .child(
-          zedIconBtn(c, {
-            id: snoozeTriggerId,
-            icon: "alarm-clock",
-            tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
-            bg: c.raised,
-            size: 24,
-            iconSize: 13,
-            onMouseDown: (ev) => {
-              this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
-            },
-            onClick: () => {
-              toggleAnchoredPopup({
-                triggerId: snoozeTriggerId,
-                pressState: this._snoozePress,
-                mod: "keep-snooze",
-                width: UI.popupSnoozeW,
-                align: "left",
-                props: { tabId: item.tabId, title: item.title },
-              });
-              this._snoozePress = null;
-            },
-          })
-        )
-        .child(
-          zedIconBtn(c, {
-            id: innerId(`ra-stl-${item.tabId}`),
-            icon: item.settled ? "rotate-ccw" : "circle-check",
-            tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-            bg: c.raised,
-            size: 24,
-            iconSize: 13,
-            onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
-          })
-        );
+          .child(
+            zedIconBtn(c, {
+              id: snoozeTriggerId,
+              icon: "alarm-clock",
+              tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
+              bg: c.raised,
+              size: 24,
+              iconSize: 13,
+              onMouseDown: (ev) => {
+                this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
+              },
+              onClick: () => {
+                toggleAnchoredPopup({
+                  triggerId: snoozeTriggerId,
+                  pressState: this._snoozePress,
+                  mod: "keep-snooze",
+                  width: UI.popupSnoozeW,
+                  align: "left",
+                  props: { tabId: item.tabId, title: item.title },
+                });
+                this._snoozePress = null;
+              },
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: innerId(`ra-stl-${item.tabId}`),
+              icon: item.settled ? "rotate-ccw" : "circle-check",
+              tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+              bg: c.raised,
+              size: 24,
+              iconSize: 13,
+              onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
+            })
+          )
+      );
     } else if (item.badge?.id === "pending_approval") {
       rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
     } else if (item.badge?.id === "awaiting_input") {
@@ -1381,25 +1405,24 @@ export default class KeepSidebar extends View {
       !item.isBlocked &&
       !item.isWorkingNow
     ) {
-      let settlePill = h_flex()
-        .id(innerId(`ra-attn-stl-${item.tabId}`))
+      const settleId = innerId(`ra-attn-stl-${item.tabId}`);
+      const onSettlePill = () => requestSettleThread(item.tabId, true, "manual");
+      const basePill = h_flex()
+        .id(settleId)
         .h(20)
         .px(7)
         .bg(c.doneSurface)
         .items_center()
         .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
-      if (!inert) {
-        settlePill = settlePill
-          .cursor_pointer()
-          .hover((sh) => sh.opacity(0.85))
-          .tooltip(t("sidebar.settleUnreadTip"))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx?.stop_propagation?.();
-            requestSettleThread(item.tabId, true, "manual");
+      rightSlot = inert
+        ? basePill
+        : zedInteractive(basePill.hover((sh) => sh.opacity(0.85)).tooltip(t("sidebar.settleUnreadTip")), {
+            id: settleId,
+            role: "pill",
+            label: t("common.settle"),
+            stopProp: true,
+            onClick: onSettlePill,
           });
-      }
-      rightSlot = settlePill;
     } else if (item.badge && item.badge.id !== "sleeping") {
       rightSlot = h_flex()
         .h(20)
@@ -1525,7 +1548,14 @@ export default class KeepSidebar extends View {
               .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
               .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.dim, flex: false }))
           )
-          .child(h_flex().min_w(76).flex_none().justify_end().items_center().child(rightSlot)),
+          .child(
+            h_flex()
+              .min_w(76)
+              .flex_none()
+              .justify_end()
+              .items_center()
+              .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
+          ),
         // Line 2: Single-line Title (+ right Device/Agent when in automatic 2-Line mode)
         h_flex()
           .h(24)
@@ -1725,70 +1755,70 @@ export default class KeepSidebar extends View {
 
     let rightSlot: Element | null = null;
     if (isHov) {
-      if (mode === "snoozed") {
-        rightSlot = zedIconBtn(c, {
-          id: innerId(`ra-wake-${item.tabId}`),
-          icon: "bell",
-          tip: t("sidebar.wakeThread"),
-          bg: c.raised,
-          activeColor: c.blocked,
-          size: 24,
-          iconSize: 13,
-          onClick: () => wakeThread(item.tabId),
-        });
-      } else if (mode === "settled") {
-        rightSlot = zedIconBtn(c, {
-          id: innerId(`ra-unstl-${item.tabId}`),
-          icon: "rotate-ccw",
-          tip: t("sidebar.unsettleThread"),
-          bg: c.raised,
-          size: 24,
-          iconSize: 13,
-          onClick: () => requestSettleThread(item.tabId, false, "manual"),
-        });
-      } else if (item.isAwaitingChildren) {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(2)
-          .items_center()
-          .child(
-            zedIconBtn(c, {
-              id: `ra-await-s-${item.tabId}`,
-              icon: "rotate-ccw",
-              tip: t("sidebar.stopAwaitChildren"),
-              bg: c.workingSurface,
-              color: c.working,
-              hoverBg: c.workingSurface,
-              active: true,
-              activeBg: c.workingSurface,
-              activeColor: c.working,
-              size: 24,
-              iconSize: 13,
-              onClick: () => awaitChildrenThread(item.tabId, false),
-            })
-          )
-          .child(
-            zedIconBtn(c, {
-              id: `ra-stl-s-${item.tabId}`,
-              icon: "circle-check",
-              tip: t("sidebar.settleThread"),
+      rightSlot = zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+        mode === "snoozed"
+          ? zedIconBtn(c, {
+              id: innerId(`ra-wake-${item.tabId}`),
+              icon: "bell",
+              tip: t("sidebar.wakeThread"),
               bg: c.raised,
+              activeColor: c.blocked,
               size: 24,
               iconSize: 13,
-              onClick: () => requestSettleThread(item.tabId, true, "manual"),
+              onClick: () => wakeThread(item.tabId),
             })
-          );
-      } else {
-        rightSlot = zedIconBtn(c, {
-          id: innerId(`ra-stl-s-${item.tabId}`),
-          icon: "circle-check",
-          tip: t("sidebar.settleThread"),
-          bg: c.raised,
-          size: 24,
-          iconSize: 13,
-          onClick: () => requestSettleThread(item.tabId, true, "manual"),
-        });
-      }
+          : mode === "settled"
+            ? zedIconBtn(c, {
+                id: innerId(`ra-unstl-${item.tabId}`),
+                icon: "rotate-ccw",
+                tip: t("sidebar.unsettleThread"),
+                bg: c.raised,
+                size: 24,
+                iconSize: 13,
+                onClick: () => requestSettleThread(item.tabId, false, "manual"),
+              })
+            : item.isAwaitingChildren
+              ? h_flex()
+                  .h(20)
+                  .gap(2)
+                  .items_center()
+                  .child(
+                    zedIconBtn(c, {
+                      id: innerId(`ra-await-s-${item.tabId}`),
+                      icon: "rotate-ccw",
+                      tip: t("sidebar.stopAwaitChildren"),
+                      bg: c.workingSurface,
+                      color: c.working,
+                      hoverBg: c.workingSurface,
+                      active: true,
+                      activeBg: c.workingSurface,
+                      activeColor: c.working,
+                      size: 24,
+                      iconSize: 13,
+                      onClick: () => awaitChildrenThread(item.tabId, false),
+                    })
+                  )
+                  .child(
+                    zedIconBtn(c, {
+                      id: innerId(`ra-stl-s-${item.tabId}`),
+                      icon: "circle-check",
+                      tip: t("sidebar.settleThread"),
+                      bg: c.raised,
+                      size: 24,
+                      iconSize: 13,
+                      onClick: () => requestSettleThread(item.tabId, true, "manual"),
+                    })
+                  )
+              : zedIconBtn(c, {
+                  id: innerId(`ra-stl-s-${item.tabId}`),
+                  icon: "circle-check",
+                  tip: t("sidebar.settleThread"),
+                  bg: c.raised,
+                  size: 24,
+                  iconSize: 13,
+                  onClick: () => requestSettleThread(item.tabId, true, "manual"),
+                })
+      );
     } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -2030,7 +2060,14 @@ export default class KeepSidebar extends View {
                     el.child(zedPill(c, { label: item.machine!, size: "xs" }))
                   )
               )
-              .child(h_flex().min_w(68).flex_none().justify_end().items_center().child(rightSlot)),
+              .child(
+                h_flex()
+                  .min_w(68)
+                  .flex_none()
+                  .justify_end()
+                  .items_center()
+                  .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
+              ),
             ...(sub.length > 0
               ? [
                   div()
@@ -2050,6 +2087,7 @@ export default class KeepSidebar extends View {
     return withFrameSnapshot(() => {
       const now = Date.now();
       if (isSidebarHidden()) {
+        setQaScopeMeta(this._scope, { visible: false });
         this.syncWorkingTimer([], [], now, cx);
         this.cancelClosingShelves();
         this.cancelScrollEdgeTimers();
@@ -2061,6 +2099,7 @@ export default class KeepSidebar extends View {
         this.clearMoves();
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true });
 
       this._waitingRows = [];
       const s = getSettings();
@@ -2501,28 +2540,35 @@ export default class KeepSidebar extends View {
         countBadge: number,
         onClick: (ev: ClickEvent, cx: Context) => void,
         notifDot = false
-      ): Element =>
-        h_flex()
-          .id(id)
-          .relative()
-          .h(28)
-          .min_w(countBadge > 0 ? 40 : 28)
-          .px(countBadge > 0 ? 7 : 0)
-          .rounded(0)
-          .gap(5)
-          .items_center()
-          .justify_center()
-          .opacity(quiet ? 0.68 : 1)
-          .cursor_pointer()
-          .tooltip(tip)
-          .hover((sh) => sh.bg(c.hover).opacity(1))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(onClick)
-          .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
-          .when(countBadge > 0, (el) =>
-            el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
-          )
-          .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked)));
+      ): Element => {
+        return zedInteractive(
+          h_flex()
+            .relative()
+            .h(28)
+            .min_w(countBadge > 0 ? 40 : 28)
+            .px(countBadge > 0 ? 7 : 0)
+            .rounded(0)
+            .gap(5)
+            .items_center()
+            .justify_center()
+            .opacity(quiet ? 0.68 : 1)
+            .tooltip(tip)
+            .hover((sh) => sh.bg(c.hover).opacity(1))
+            .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
+            .when(countBadge > 0, (el) =>
+              el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
+            )
+            .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked))),
+          {
+            id,
+            role: "button",
+            label: tip,
+            value: countBadge || undefined,
+            stopProp: true,
+            onClick,
+          }
+        );
+      };
 
       // Use normal-flow v_flex for Search & By-Project modes (zero position collision),
       // and deterministic .spring("top") canvas only for Inbox mode.
@@ -2694,61 +2740,55 @@ export default class KeepSidebar extends View {
                 props: projMenuProps,
               });
             };
-            const groupChildren = [
-              h_flex()
-                .w_full()
-                .h(36)
-                .pr(12)
-                .pl(isHomeActive ? 3 : 6)
-                .border_l(isHomeActive ? 3 : 0)
-                .border_color(c.selRail)
-                .bg(isHomeActive ? c.selected : c.chrome)
-                .items_center()
-                .justify_between()
-                .gap(4)
-                .when(!pg.isScratch, (el) =>
-                  el.on_mouse_down("right", (ev, c2) => {
-                    c2?.stop_propagation?.();
-                    openProjMenuFromHdr(ev);
-                  })
-                )
-                .child(
+            const rowBase = h_flex()
+              .id(`pg-row-${pg.key}`)
+              .w_full()
+              .h(36)
+              .pr(12)
+              .pl(isHomeActive ? 3 : 6)
+              .border_l(isHomeActive ? 3 : 0)
+              .border_color(c.selRail)
+              .bg(isHomeActive ? c.selected : c.chrome)
+              .items_center()
+              .justify_between()
+              .gap(4)
+              .child(
+                zedDisclosureHeader(
                   h_flex()
-                    .id(`pg-chevron-${pg.key}`)
                     .w(26)
                     .h_full()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .hover((sh) => sh.bg(c.hover))
-                    .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
-                    .on_click(() => this.toggleSection(pSecKey))
                     .child(
                       svg(I(col ? "chevron-right" : "chevron-down"))
                         .w(13)
                         .h(13)
                         .flex_none()
                         .text_color(c.dim)
-                    )
+                    ),
+                  {
+                    id: `pg-chevron-${pg.key}`,
+                    label: `Toggle ${pg.name}`,
+                    expanded: !col,
+                    stopProp: true,
+                    onToggle: () => this.toggleSection(pSecKey),
+                  }
                 )
-                .child(
+              )
+              .child(
+                zedInteractive(
                   h_flex()
-                    .id(`pg-hdr-${pg.key}`)
                     .flex_1()
                     .h_full()
                     .px(4)
                     .gap(7)
                     .items_center()
                     .min_w(0)
-                    .cursor_pointer()
                     .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
                     .hover((sh) => {
                       if (!isHomeActive) sh.bg(c.hover);
-                    })
-                    .on_click(() => {
-                      if (pg.isScratch) this.toggleSection(pSecKey);
-                      else openProjectHome(pg.key);
                     })
                     .child(
                       renderProjectIcon(pg.name, {
@@ -2773,62 +2813,82 @@ export default class KeepSidebar extends View {
                     .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
                     .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
                       e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
-                    )
+                    ),
+                  {
+                    id: `pg-hdr-${pg.key}`,
+                    role: "button",
+                    label: pg.name,
+                    selected: isHomeActive,
+                    onClick: () => {
+                      if (pg.isScratch) this.toggleSection(pSecKey);
+                      else openProjectHome(pg.key);
+                    },
+                  }
                 )
-                .child(
-                  h_flex()
-                    .flex_none()
-                    .gap(2)
-                    .items_center()
-                    .when(!pg.isScratch, (el) =>
-                      el.child(
-                        zedIconBtn(c, {
-                          id: pgMenuId,
-                          icon: "more-vertical",
-                          tip: activePopupTrigger === pgMenuId ? "" : t("sidebar.projectMenuTip"),
-                          size: 26,
-                          iconSize: 14,
-                          quiet: true,
-                          onMouseDown: (ev) => {
-                            this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
-                          },
-                          onClick: () => {
-                            toggleAnchoredPopup({
-                              triggerId: pgMenuId,
-                              pressState: this._projMenuPress,
-                              mod: "keep-context-menu",
-                              width: UI.popupMenuW,
-                              align: "right",
-                              props: projMenuProps,
-                            });
-                            this._projMenuPress = null;
-                          },
-                        })
-                      )
-                    )
-                    .child(
+              )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .gap(2)
+                  .items_center()
+                  .when(!pg.isScratch, (el) =>
+                    el.child(
                       zedIconBtn(c, {
-                        id: `pg-new-${pg.key}`,
-                        icon: "plus",
-                        tip: t("sidebar.newThreadIn", { name: pg.isScratch ? t("common.noProject") : pg.name }),
+                        id: pgMenuId,
+                        icon: "more-vertical",
+                        tip: activePopupTrigger === pgMenuId ? "" : t("sidebar.projectMenuTip"),
                         size: 26,
                         iconSize: 14,
-                        onClick: () =>
-                          openNewThreadDialog(
-                            pg.isScratch
-                              ? { isScratch: true, machine: pg.machine ?? null }
-                              : pg.isMultiBinding
-                                ? { projectKey: pg.key }
-                                : {
-                                    projectKey: pg.key,
-                                    projectSpaceId: pg.spaceIds?.[0] || null,
-                                    folder: pg.folder,
-                                    machine: pg.machine ?? null,
-                                  }
-                          ),
+                        quiet: true,
+                        onMouseDown: (ev) => {
+                          this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
+                        },
+                        onClick: () => {
+                          toggleAnchoredPopup({
+                            triggerId: pgMenuId,
+                            pressState: this._projMenuPress,
+                            mod: "keep-context-menu",
+                            width: UI.popupMenuW,
+                            align: "right",
+                            props: projMenuProps,
+                          });
+                          this._projMenuPress = null;
+                        },
                       })
                     )
-                ),
+                  )
+                  .child(
+                    zedIconBtn(c, {
+                      id: `pg-new-${pg.key}`,
+                      icon: "plus",
+                      tip: t("sidebar.newThreadIn", { name: pg.isScratch ? t("common.noProject") : pg.name }),
+                      size: 26,
+                      iconSize: 14,
+                      onClick: () =>
+                        openNewThreadDialog(
+                          pg.isScratch
+                            ? { isScratch: true, machine: pg.machine ?? null }
+                            : pg.isMultiBinding
+                              ? { projectKey: pg.key }
+                              : {
+                                  projectKey: pg.key,
+                                  projectSpaceId: pg.spaceIds?.[0] || null,
+                                  folder: pg.folder,
+                                  machine: pg.machine ?? null,
+                                }
+                        ),
+                    })
+                  )
+              );
+            const groupChildren = [
+              pg.isScratch
+                ? rowBase
+                : zedListRow(rowBase, {
+                    id: `pg-row-${pg.key}`,
+                    label: pg.name,
+                    cursorPointer: false,
+                    onRightClick: (ev) => openProjMenuFromHdr(ev),
+                  }),
             ];
             topCursorY += 36;
             if (!col) {
@@ -3037,52 +3097,60 @@ export default class KeepSidebar extends View {
             contentH += h;
           }
           if (!colSet && hasMoreSettled) {
+            const moreLabel = t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) });
+            const onMore = () => {
+              if (settledLimit + 5 >= settledRows.length) {
+                setUi({ expandedOlderSettled: true });
+              } else {
+                setUi({ settledVisibleCount: settledLimit + 5 });
+              }
+            };
             extras.push({
               key: "more",
               y: contentH,
               h: 34,
-              node: h_flex()
-                .id("sb-show-more-settled")
-                .w_full()
-                .h(34)
-                .px(12)
-                .bg(c.rowAlt)
-                .gap(6)
-                .items_center()
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .on_click(() => {
-                  if (settledLimit + 5 >= settledRows.length) {
-                    setUi({ expandedOlderSettled: true });
-                  } else {
-                    setUi({ settledVisibleCount: settledLimit + 5 });
-                  }
-                })
-                .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
-                .child(
-                  div()
-                    .text_size(UI.fsMeta)
-                    .text_color(c.muted)
-                    .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
-                ),
+              node: zedInteractive(
+                h_flex()
+                  .w_full()
+                  .h(34)
+                  .px(12)
+                  .bg(c.rowAlt)
+                  .gap(6)
+                  .items_center()
+                  .hover((sh) => sh.bg(c.hover))
+                  .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
+                  .child(div().text_size(UI.fsMeta).text_color(c.muted).child(moreLabel)),
+                {
+                  id: "sb-show-more-settled",
+                  role: "button",
+                  label: moreLabel,
+                  onClick: onMore,
+                }
+              ),
             });
             contentH += 34;
           }
           if (!colSet && expandedSettled && settledRows.length > 10) {
+            const onLess = () => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 });
             extras.push({
               key: "less",
               y: contentH,
               h: 32,
-              node: h_flex()
-                .id("sb-collapse-settled")
-                .w_full()
-                .h(32)
-                .px(12)
-                .items_center()
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
-                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
+              node: zedInteractive(
+                h_flex()
+                  .w_full()
+                  .h(32)
+                  .px(12)
+                  .items_center()
+                  .hover((sh) => sh.bg(c.hover))
+                  .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
+                {
+                  id: "sb-collapse-settled",
+                  role: "button",
+                  label: t("sidebar.showLess"),
+                  onClick: onLess,
+                }
+              ),
             });
             contentH += 32;
           }
@@ -3506,159 +3574,187 @@ export default class KeepSidebar extends View {
         if (tp) run("pane.focus", { pane: tp });
       };
 
-      const tree = div()
-        .id("keep-sidebar-root")
-        .size_full()
-        .track_focus(this.handle!)
-        .bg(c.chrome)
-        .overflow_hidden()
-        .on_window_mouse_move((ev, c2) => {
-          const drag = this._sashDrag;
-          if (!drag) return;
-          if (ev.pressed_button !== "left") {
+      const onRootKey = (ev: any, c2: any) => {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) {
+          c2?.stop_propagation?.();
+          if (closeActivePopup("escape")) {
+            if (q.length > 0) this.search?.focus?.();
+            c2?.notify?.();
+            return;
+          }
+          if (q.length > 0) {
+            this.searchQuery = "";
+            this.search.set_value("");
+            if (st.ui.searchQuery) setUi({ searchQuery: "" });
+            c2?.notify?.();
+            return;
+          }
+          focusActiveTerminal();
+        }
+      };
+      const tree = zedInteractive(
+        div()
+          .size_full()
+          .bg(c.chrome)
+          .overflow_hidden()
+          .on_size_change((sz, c2) => {
+            if (!sz || sz.height <= 0) return;
+            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            const nextH = Math.round(sz.height / zoom);
+            const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : this.viewW || 0;
+            const prevSideW = Number(shared("keep.sideW") || 0);
+            if (nextW > 0 && (prevSideW === 0 || Math.abs(nextW - prevSideW) >= 16)) {
+              setShared("keep.sideW", nextW);
+            }
+            if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
+              this.viewH = nextH;
+              this.viewW = nextW;
+              c2?.notify?.();
+            }
+          }),
+        {
+          id: "keep-sidebar-root",
+          role: "region",
+          label: "Sidebar",
+          focusHandle: this.handle,
+          cx,
+          cursorPointer: false,
+          onWindowMouseMove: (ev, c2) => {
+            const drag = this._sashDrag;
+            if (!drag) return;
+            if (ev.pressed_button !== "left") {
+              if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
+              this._dragPreviewRatio = null;
+              this._sashDrag = null;
+              this._sashDragging = false;
+              c2.notify();
+              return;
+            }
+            if (typeof ev?.position?.y !== "number") return;
+            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            const curY = ev.position.y / zoom;
+            const dy = drag.startY - curY;
+            const avail = Math.max(1, drag.avail);
+            const nextBotH = Math.max(drag.minH, Math.min(drag.maxH, Math.round(drag.startBotH + dy)));
+            const minRatio = drag.minH / avail;
+            const maxRatio = Math.max(minRatio, drag.maxH / avail);
+            const nextRatio = Math.max(minRatio, Math.min(maxRatio, nextBotH / avail));
+            if (this._dragPreviewRatio === null || Math.abs(nextRatio - this._dragPreviewRatio) >= 0.004) {
+              this._dragPreviewRatio = nextRatio;
+              c2.notify();
+            }
+          },
+          onWindowMouseUp: (_ev, c2) => {
+            if (!this._sashDrag && !this._sashDragging) return;
             if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
             this._dragPreviewRatio = null;
             this._sashDrag = null;
             this._sashDragging = false;
             c2.notify();
-            return;
-          }
-          if (typeof ev?.position?.y !== "number") return;
-          const zoom = Number(hostSettings?.()?.zoom) || 1;
-          const curY = ev.position.y / zoom;
-          const dy = drag.startY - curY;
-          const avail = Math.max(1, drag.avail);
-          const nextBotH = Math.max(drag.minH, Math.min(drag.maxH, Math.round(drag.startBotH + dy)));
-          const minRatio = drag.minH / avail;
-          const maxRatio = Math.max(minRatio, drag.maxH / avail);
-          const nextRatio = Math.max(minRatio, Math.min(maxRatio, nextBotH / avail));
-          if (this._dragPreviewRatio === null || Math.abs(nextRatio - this._dragPreviewRatio) >= 0.004) {
-            this._dragPreviewRatio = nextRatio;
-            c2.notify();
-          }
-        })
-        .on_window_mouse_up("left", (_ev, c2) => {
-          if (!this._sashDrag && !this._sashDragging) return;
-          if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
-          this._dragPreviewRatio = null;
-          this._sashDrag = null;
-          this._sashDragging = false;
-          c2.notify();
-        })
-        .on_key_down((ev, c2) => {
-          const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) {
-            c2?.stop_propagation?.();
-            if (closeActivePopup("escape")) {
-              if (q.length > 0) this.search?.focus?.();
-              c2?.notify?.();
-              return;
-            }
-            if (q.length > 0) {
-              this.searchQuery = "";
-              this.search.set_value("");
-              if (st.ui.searchQuery) setUi({ searchQuery: "" });
-              c2?.notify?.();
-              return;
-            }
-            focusActiveTerminal();
-          }
-        })
-        .on_size_change((sz, c2) => {
-          if (!sz || sz.height <= 0) return;
-          const zoom = Number(hostSettings?.()?.zoom) || 1;
-          const nextH = Math.round(sz.height / zoom);
-          const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : this.viewW || 0;
-          const prevSideW = Number(shared("keep.sideW") || 0);
-          if (nextW > 0 && (prevSideW === 0 || Math.abs(nextW - prevSideW) >= 16)) {
-            setShared("keep.sideW", nextW);
-          }
-          if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
-            this.viewH = nextH;
-            this.viewW = nextW;
-            c2?.notify?.();
-          }
-        })
-        .child(
-          v_flex()
-            .id("side-body-anim")
-            .size_full()
-            .min_h(0)
-            .overflow_hidden()
-            .relative()
-            .left(sideOut ? -18 : 0)
-            .opacity(sideOut ? 0 : 1)
-            .spring("left", { response: 200, damping: 0.92 })
-            .transition("opacity", { duration: 140, easing: "ease-out" })
-            .bg(c.chrome)
-            // Variation C Header: [flex-1 Search] + [list-filter] [folder-plus] [square-pen]
-            .child(
-              h_flex()
-                .flex_none()
-                .h(46)
-                .bg(c.chrome)
-                .px(10)
-                .gap(4)
-                .items_center()
-                .child(
-                  zedInputBar(c, {
-                    id: "sb-search-wrap",
-                    input: this.search,
-                    cx,
-                    flex: true,
-                    h: 34,
-                    px: 10,
-                    gap: 7,
-                    textSize: UI.fsBody,
-                    quiet: true,
-                    hoverBg: c.hover,
-                    leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
-                    trailing:
-                      q.length > 0
-                        ? div()
-                            .id("sb-search-clear")
+          },
+          onKeyDown: onRootKey,
+        }
+      ).child(
+        v_flex()
+          .id("side-body-anim")
+          .size_full()
+          .min_h(0)
+          .overflow_hidden()
+          .relative()
+          .left(sideOut ? -18 : 0)
+          .opacity(sideOut ? 0 : 1)
+          .spring("left", { response: 200, damping: 0.92 })
+          .transition("opacity", { duration: 140, easing: "ease-out" })
+          .bg(c.chrome)
+          // Variation C Header: [flex-1 Search] + [list-filter] [folder-plus] [square-pen]
+          .child(
+            h_flex()
+              .flex_none()
+              .h(46)
+              .bg(c.chrome)
+              .px(10)
+              .gap(4)
+              .items_center()
+              .child(
+                zedInputBar(c, {
+                  id: "sb-search-wrap",
+                  input: this.search,
+                  cx,
+                  flex: true,
+                  h: 34,
+                  px: 10,
+                  gap: 7,
+                  textSize: UI.fsBody,
+                  quiet: true,
+                  hoverBg: c.hover,
+                  leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
+                  trailing:
+                    q.length > 0
+                      ? zedInteractive(
+                          div()
                             .w(22)
                             .h(22)
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
                             .hover((sh) => sh.bg(c.selected))
-                            .on_click((_e, c2) => {
+                            .child(svg(I("x")).w(13).h(13).text_color(c.muted)),
+                          {
+                            id: "sb-search-clear",
+                            role: "button",
+                            label: "Clear search",
+                            onClick: (_e, c2) => {
                               this.searchQuery = "";
                               this.search.set_value("");
                               if (st.ui.searchQuery) setUi({ searchQuery: "" });
                               focusActiveTerminal();
                               c2?.notify();
-                            })
-                            .child(svg(I("x")).w(13).h(13).text_color(c.muted))
-                        : null,
-                    onKeyDown: (ev, c2) => {
-                      const nk = normalizeKey(ev);
-                      if (nk.key === "escape" && nk.unmodified) {
-                        c2.stop_propagation();
-                        if (closeActivePopup("escape")) {
-                          if (q.length > 0) this.search?.focus?.();
-                          c2.notify();
-                          return;
-                        }
-                        if (q.length > 0) {
-                          this.searchQuery = "";
-                          this.search.set_value("");
-                          if (st.ui.searchQuery) setUi({ searchQuery: "" });
-                          c2.notify();
-                        } else {
-                          focusActiveTerminal();
-                        }
+                            },
+                          }
+                        )
+                      : null,
+                  onKeyDown: (ev, c2) => {
+                    const nk = normalizeKey(ev);
+                    if (nk.key === "escape" && nk.unmodified) {
+                      c2.stop_propagation();
+                      if (closeActivePopup("escape")) {
+                        if (q.length > 0) this.search?.focus?.();
+                        c2.notify();
+                        return;
                       }
-                    },
-                  })
-                )
-                .when(projectsMap.size > 0, (el) =>
-                  el.child(
+                      if (q.length > 0) {
+                        this.searchQuery = "";
+                        this.search.set_value("");
+                        if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                        c2.notify();
+                      } else {
+                        focusActiveTerminal();
+                      }
+                    }
+                  },
+                })
+              )
+              .when(projectsMap.size > 0, (el) => {
+                const filterTip = projFilter
+                  ? t("sidebar.filterByProjectActive", { name: filterName })
+                  : t("sidebar.filterByProject");
+                const onFilterClick = (_ev: any, cx: any) => {
+                  cx?.stop_propagation?.();
+                  toggleAnchoredPopup({
+                    triggerId: "sb-filter-proj",
+                    pressState: this._filterPress,
+                    mod: "keep-project-filter",
+                    width: UI.popupFilterW,
+                    align: "left",
+                    props: { projects: projectList },
+                  });
+                  this._filterPress = null;
+                };
+                return el.child(
+                  zedInteractive(
                     div()
-                      .id("sb-filter-proj")
                       .relative()
                       .w(32)
                       .h(32)
@@ -3667,31 +3763,8 @@ export default class KeepSidebar extends View {
                       .flex()
                       .items_center()
                       .justify_center()
-                      .cursor_pointer()
-                      .when(activePopupTrigger !== "sb-filter-proj", (e2) =>
-                        e2.tooltip(
-                          projFilter
-                            ? t("sidebar.filterByProjectActive", { name: filterName })
-                            : t("sidebar.filterByProject")
-                        )
-                      )
+                      .when(activePopupTrigger !== "sb-filter-proj", (e2) => e2.tooltip(filterTip))
                       .hover((sh) => sh.bg(c.hover))
-                      .on_mouse_down("left", (ev, cx) => {
-                        cx.stop_propagation();
-                        this._filterPress = capturePopupTriggerPress("sb-filter-proj", ev);
-                      })
-                      .on_click((_ev, cx) => {
-                        cx?.stop_propagation?.();
-                        toggleAnchoredPopup({
-                          triggerId: "sb-filter-proj",
-                          pressState: this._filterPress,
-                          mod: "keep-project-filter",
-                          width: UI.popupFilterW,
-                          align: "left",
-                          props: { projects: projectList },
-                        });
-                        this._filterPress = null;
-                      })
                       .child(
                         projFilter
                           ? renderProjectIcon(filterName, {
@@ -3709,129 +3782,137 @@ export default class KeepSidebar extends View {
                       )
                       .when(Boolean(projFilter), (dotEl) =>
                         dotEl.child(div().absolute().right(3).bottom(3).w(6).h(6).rounded_full().bg(c.accent))
-                      )
+                      ),
+                    {
+                      id: "sb-filter-proj",
+                      role: "button",
+                      label: filterTip,
+                      selected: Boolean(projFilter),
+                      stopProp: true,
+                      onMouseDownLeft: (ev) => {
+                        this._filterPress = capturePopupTriggerPress("sb-filter-proj", ev);
+                      },
+                      onClick: onFilterClick,
+                    }
                   )
+                );
+              })
+              .child(
+                zedIconBtn(c, {
+                  id: "sb-add-proj",
+                  icon: "folder-plus",
+                  tip: shortcut("mod.open:keep-new-project")
+                    ? `${t("sidebar.addProject")} (${shortcut("mod.open:keep-new-project")})`
+                    : t("sidebar.addProject"),
+                  size: 32,
+                  iconSize: 16,
+                  quiet,
+                  onClick: () => openNewProjectDialog({}),
+                })
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "sb-new-thread",
+                  icon: "edit",
+                  tip: (() => {
+                    const ntKey = shortcut("mod.open:keep-new-thread");
+                    return ntKey ? `${t("sidebar.newThread")} (${ntKey})` : t("sidebar.newThread");
+                  })(),
+                  size: 32,
+                  iconSize: 16,
+                  quiet,
+                  onClick: () => openNewThreadDialog({}),
+                })
+              )
+          )
+          // Scrollable top thread list with P2-A Physical Ledge scroll-edge shadows
+          .child(
+            div()
+              .id("sb-top-region")
+              .relative()
+              .w_full()
+              .flex_1()
+              .min_h(0)
+              .overflow_hidden()
+              .child(
+                zedScrollRegion(
+                  v_flex().size_full().overflow_hidden().overflow_y_scrollbar().p(0).gap(0).child(topListNode),
+                  "sb-top-scroll",
+                  this.topScroll,
+                  {
+                    trackScroll: Boolean(this.topScroll),
+                    onScrollWheel: (_ev, c2) => this.scheduleScrollEdgeSync(c2),
+                  }
                 )
-                .child(
-                  zedIconBtn(c, {
-                    id: "sb-add-proj",
-                    icon: "folder-plus",
-                    tip: shortcut("mod.open:keep-new-project")
-                      ? `${t("sidebar.addProject")} (${shortcut("mod.open:keep-new-project")})`
-                      : t("sidebar.addProject"),
-                    size: 32,
-                    iconSize: 16,
-                    quiet,
-                    onClick: () => openNewProjectDialog({}),
-                  })
+              )
+              .child(
+                this.renderScrollEdgeShadow(
+                  c,
+                  "sb-top-shadow-top",
+                  "top",
+                  Boolean(this._scrollEdgeState.top?.top),
+                  shadowMs
                 )
-                .child(
-                  zedIconBtn(c, {
-                    id: "sb-new-thread",
-                    icon: "edit",
-                    tip: (() => {
-                      const ntKey = shortcut("mod.open:keep-new-thread");
-                      return ntKey ? `${t("sidebar.newThread")} (${ntKey})` : t("sidebar.newThread");
-                    })(),
-                    size: 32,
-                    iconSize: 16,
-                    quiet,
-                    onClick: () => openNewThreadDialog({}),
-                  })
+              )
+              .child(
+                this.renderScrollEdgeShadow(
+                  c,
+                  "sb-top-shadow-bottom",
+                  "bottom",
+                  Boolean(this._scrollEdgeState.top?.bottom),
+                  shadowMs
                 )
-            )
-            // Scrollable top thread list with P2-A Physical Ledge scroll-edge shadows
-            .child(
-              div()
-                .id("sb-top-region")
+              )
+          )
+          .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) => {
+            const sashMinH = fixedHeadersH;
+            const sashMaxH = Math.max(fixedHeadersH, availH - Math.min(topContentH, 120));
+            const curRatio = activeDockRatio ?? botBoxH / Math.max(1, availH);
+            const dragPct = Math.round(Math.max(0, Math.min(100, curRatio * 100)));
+            return el.child(
+              v_flex()
+                .id("sb-bottom-shelves")
                 .relative()
+                .flex_none()
                 .w_full()
-                .flex_1()
-                .min_h(0)
-                .overflow_hidden()
-                .child(
-                  v_flex()
-                    .id("sb-top-scroll")
-                    .size_full()
-                    .overflow_hidden()
-                    .overflow_y_scrollbar()
-                    .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
-                    .on_scroll_wheel((_ev, c2) => this.scheduleScrollEdgeSync(c2))
-                    .p(0)
-                    .gap(0)
-                    .child(topListNode)
-                )
-                .child(
-                  this.renderScrollEdgeShadow(
-                    c,
-                    "sb-top-shadow-top",
-                    "top",
-                    Boolean(this._scrollEdgeState.top?.top),
-                    shadowMs
-                  )
-                )
-                .child(
-                  this.renderScrollEdgeShadow(
-                    c,
-                    "sb-top-shadow-bottom",
-                    "bottom",
-                    Boolean(this._scrollEdgeState.top?.bottom),
-                    shadowMs
-                  )
-                )
-            )
-            .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) => {
-              const sashMinH = fixedHeadersH;
-              const sashMaxH = Math.max(fixedHeadersH, availH - Math.min(topContentH, 120));
-              const curRatio = activeDockRatio ?? botBoxH / Math.max(1, availH);
-              const dragPct = Math.round(Math.max(0, Math.min(100, curRatio * 100)));
-              return el.child(
-                v_flex()
-                  .id("sb-bottom-shelves")
-                  .relative()
-                  .flex_none()
-                  .w_full()
-                  .bg(c.chrome)
-                  .border_t(1)
-                  .border_color(c.border)
-                  .pt(1)
-                  .gap(0)
-                  .children(
-                    bottomShelves.map((sh) => {
-                      const isOpen = !sh.collapsed && sh.allocH > 0;
-                      const closingSnap = !isOpen ? this._closingShelves.get(sh.key) || null : null;
-                      const edge = this._scrollEdgeState[sh.key] || { top: false, bottom: false };
-                      const fadeMs = checking()
-                        ? 0
-                        : isOpen
-                          ? SIDEBAR_MOTION.shelfContentFadeInMs
-                          : SIDEBAR_MOTION.shelfContentFadeOutMs;
-                      return v_flex()
-                        .id(`sb-shelf-${sh.key}`)
-                        .flex_none()
-                        .w_full()
-                        .gap(0)
-                        .child(sh.headerNode)
-                        .child(
-                          // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
-                          div()
-                            .id(`sb-shelf-wrap-${sh.key}`)
-                            .relative()
-                            .flex_none()
-                            .w_full()
-                            .child(
+                .bg(c.chrome)
+                .border_t(1)
+                .border_color(c.border)
+                .pt(1)
+                .gap(0)
+                .children(
+                  bottomShelves.map((sh) => {
+                    const isOpen = !sh.collapsed && sh.allocH > 0;
+                    const closingSnap = !isOpen ? this._closingShelves.get(sh.key) || null : null;
+                    const edge = this._scrollEdgeState[sh.key] || { top: false, bottom: false };
+                    const fadeMs = checking()
+                      ? 0
+                      : isOpen
+                        ? SIDEBAR_MOTION.shelfContentFadeInMs
+                        : SIDEBAR_MOTION.shelfContentFadeOutMs;
+                    return v_flex()
+                      .id(`sb-shelf-${sh.key}`)
+                      .flex_none()
+                      .w_full()
+                      .gap(0)
+                      .child(sh.headerNode)
+                      .child(
+                        // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
+                        div()
+                          .id(`sb-shelf-wrap-${sh.key}`)
+                          .relative()
+                          .flex_none()
+                          .w_full()
+                          .child(
+                            zedScrollRegion(
                               v_flex()
-                                .id(`sb-shelf-body-${sh.key}`)
                                 .flex_none()
                                 .w_full()
                                 .h(isOpen ? sh.allocH : 0)
                                 .transition("height", shelfResize)
                                 .overflow_hidden()
                                 .when(isOpen && sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                                  scEl
-                                    .overflow_y_scrollbar()
-                                    .track_scroll(this.shelfScrolls[sh.key])
-                                    .on_scroll_wheel((_ev, c2) => this.scheduleScrollEdgeSync(c2))
+                                  scEl.overflow_y_scrollbar()
                                 )
                                 .gap(0)
                                 .child(
@@ -3848,45 +3929,53 @@ export default class KeepSidebar extends View {
                                           ? buildClosingShelfBody(sh.key, closingSnap)
                                           : div().id(`sb-shelf-empty-${sh.key}`).w_full().h(0)
                                     )
-                                )
+                                ),
+                              `sb-shelf-body-${sh.key}`,
+                              isOpen && sh.needsScroll ? this.shelfScrolls[sh.key] : null,
+                              {
+                                trackScroll: Boolean(isOpen && sh.needsScroll && this.shelfScrolls[sh.key]),
+                                onScrollWheel:
+                                  isOpen && sh.needsScroll ? (_ev, c2) => this.scheduleScrollEdgeSync(c2) : null,
+                              }
                             )
-                            .child(
-                              div()
-                                .id(`sb-shelf-ghosts-${sh.key}`)
-                                .absolute()
-                                .top(0)
-                                .bottom(0)
-                                .left(0)
-                                .right(0)
-                                .overflow_hidden()
-                                .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                          )
+                          .child(
+                            div()
+                              .id(`sb-shelf-ghosts-${sh.key}`)
+                              .absolute()
+                              .top(0)
+                              .bottom(0)
+                              .left(0)
+                              .right(0)
+                              .overflow_hidden()
+                              .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                          )
+                          .child(
+                            this.renderScrollEdgeShadow(
+                              c,
+                              `sb-shelf-shadow-top-${sh.key}`,
+                              "top",
+                              isOpen && sh.needsScroll && edge.top,
+                              shadowMs
                             )
-                            .child(
-                              this.renderScrollEdgeShadow(
-                                c,
-                                `sb-shelf-shadow-top-${sh.key}`,
-                                "top",
-                                isOpen && sh.needsScroll && edge.top,
-                                shadowMs
-                              )
+                          )
+                          .child(
+                            this.renderScrollEdgeShadow(
+                              c,
+                              `sb-shelf-shadow-bottom-${sh.key}`,
+                              "bottom",
+                              isOpen && sh.needsScroll && edge.bottom,
+                              shadowMs
                             )
-                            .child(
-                              this.renderScrollEdgeShadow(
-                                c,
-                                `sb-shelf-shadow-bottom-${sh.key}`,
-                                "bottom",
-                                isOpen && sh.needsScroll && edge.bottom,
-                                shadowMs
-                              )
-                            )
-                        );
-                    })
-                  )
-                  // Mount Sash last so it paints and hit-tests above the first shelf header.
-                  .when(hasExpandedShelf, (dEl) =>
-                    dEl.child(
+                          )
+                      );
+                  })
+                )
+                // Mount Sash last so it paints and hit-tests above the first shelf header.
+                .when(hasExpandedShelf, (dEl) =>
+                  dEl.child(
+                    zedInteractive(
                       div()
-                        .id("sb-dock-sash")
                         .absolute()
                         .left(0)
                         .right(0)
@@ -3894,36 +3983,6 @@ export default class KeepSidebar extends View {
                         .h(8)
                         .cursor_ns_resize()
                         .tooltip(t("sidebar.resizeDockTip"))
-                        .on_hover((hov, c2) => {
-                          if (this._sashHovered !== hov) {
-                            this._sashHovered = hov;
-                            c2.notify();
-                          }
-                        })
-                        .on_mouse_down("left", (ev, c2) => {
-                          c2.stop_propagation();
-                          if (ev.click_count >= 2) {
-                            this._sashDrag = null;
-                            this._sashDragging = false;
-                            this._dragPreviewRatio = null;
-                            this._userDockRatio = null;
-                            this._sashResetAnim = true;
-                            c2.notify();
-                            return;
-                          }
-                          if (typeof ev?.position?.y !== "number") return;
-                          const zoom = Number(hostSettings?.()?.zoom) || 1;
-                          this._sashDrag = {
-                            startY: ev.position.y / zoom,
-                            startBotH: botBoxH,
-                            avail: availH,
-                            minH: sashMinH,
-                            maxH: sashMaxH,
-                          };
-                          this._sashDragging = true;
-                          this._sashResetAnim = false;
-                          c2.notify();
-                        })
                         .child(
                           div()
                             .id("sb-dock-sash-bar")
@@ -3952,223 +4011,262 @@ export default class KeepSidebar extends View {
                               .text_color(c.solidFg)
                               .child(`${dragPct}%`)
                           )
-                        )
+                        ),
+                      {
+                        id: "sb-dock-sash",
+                        role: "region",
+                        label: t("sidebar.resizeDockTip"),
+                        cursorPointer: false,
+                        onHover: (hov, c2) => {
+                          if (this._sashHovered !== hov) {
+                            this._sashHovered = hov;
+                            c2.notify();
+                          }
+                        },
+                        onMouseDownLeft: (ev, c2) => {
+                          c2.stop_propagation();
+                          if (ev.click_count >= 2) {
+                            this._sashDrag = null;
+                            this._sashDragging = false;
+                            this._dragPreviewRatio = null;
+                            this._userDockRatio = null;
+                            this._sashResetAnim = true;
+                            c2.notify();
+                            return;
+                          }
+                          if (typeof ev?.position?.y !== "number") return;
+                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          this._sashDrag = {
+                            startY: ev.position.y / zoom,
+                            startBotH: botBoxH,
+                            avail: availH,
+                            minH: sashMinH,
+                            maxH: sashMaxH,
+                          };
+                          this._sashDragging = true;
+                          this._sashResetAnim = false;
+                          c2.notify();
+                        },
+                      }
                     )
                   )
-              );
-            })
-            // Animated Undo toast strip (always mounted for height+opacity glide)
-            .child(
-              h_flex()
-                .id("sb-toast-strip")
-                .flex_none()
-                .w_full()
-                .h(resultMessage ? 38 : 0)
-                .opacity(resultMessage ? 1 : 0)
-                .overflow_hidden()
-                .px(12)
-                .bg(c.selected)
-                .items_center()
-                .justify_between()
-                .gap(6)
-                .transition("height", { duration: 160, easing: "ease-out" })
-                .transition("opacity", { duration: 130, easing: "ease-out" })
-                .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
-                .when(Boolean(toast), (el) =>
-                  el.child(
-                    h_flex()
-                      .flex_none()
-                      .gap(6)
-                      .items_center()
-                      .when(Boolean(toast?.undoAction), (e2) =>
-                        e2.child(
-                          zedBtn(c, {
-                            id: "sb-toast-undo",
-                            label: t("common.undo"),
-                            size: "xs",
-                            variant: "primary",
-                            onClick: () => handleUndoToast(),
-                          })
-                        )
-                      )
-                      .child(
-                        zedIconBtn(c, {
-                          id: "sb-toast-x",
-                          icon: "x",
-                          tip: t("common.dismiss"),
-                          size: 26,
-                          iconSize: 13,
-                          onClick: () => clearToast(),
+                )
+            );
+          })
+          // Animated Undo toast strip (always mounted for height+opacity glide)
+          .child(
+            h_flex()
+              .id("sb-toast-strip")
+              .flex_none()
+              .w_full()
+              .h(resultMessage ? 38 : 0)
+              .opacity(resultMessage ? 1 : 0)
+              .overflow_hidden()
+              .px(12)
+              .bg(c.selected)
+              .items_center()
+              .justify_between()
+              .gap(6)
+              .transition("height", { duration: 160, easing: "ease-out" })
+              .transition("opacity", { duration: 130, easing: "ease-out" })
+              .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              .when(Boolean(toast), (el) =>
+                el.child(
+                  h_flex()
+                    .flex_none()
+                    .gap(6)
+                    .items_center()
+                    .when(Boolean(toast?.undoAction), (e2) =>
+                      e2.child(
+                        zedBtn(c, {
+                          id: "sb-toast-undo",
+                          label: t("common.undo"),
+                          size: "xs",
+                          variant: "primary",
+                          onClick: () => handleUndoToast(),
                         })
                       )
-                  )
+                    )
+                    .child(
+                      zedIconBtn(c, {
+                        id: "sb-toast-x",
+                        icon: "x",
+                        tip: t("common.dismiss"),
+                        size: 26,
+                        iconSize: 13,
+                        onClick: () => clearToast(),
+                      })
+                    )
                 )
-            )
-            // Variation C Footer (38px) with Inbox / By Project mode toggle chip
-            .child(
-              (() => {
-                const narrowFooter = this.viewW > 0 && this.viewW < 280;
-                return h_flex()
-                  .flex_none()
-                  .w_full()
-                  .h(38)
-                  .px(narrowFooter ? 6 : 10)
-                  .gap(narrowFooter ? 2 : 4)
-                  .bg(c.chrome)
-                  .items_center()
-                  .justify_between()
-                  .overflow_hidden()
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(narrowFooter ? 1 : 2)
-                      .items_center()
-                      .child(
+              )
+          )
+          // Variation C Footer (38px) with Inbox / By Project mode toggle chip
+          .child(
+            (() => {
+              const narrowFooter = this.viewW > 0 && this.viewW < 280;
+              return h_flex()
+                .flex_none()
+                .w_full()
+                .h(38)
+                .px(narrowFooter ? 6 : 10)
+                .gap(narrowFooter ? 2 : 4)
+                .bg(c.chrome)
+                .items_center()
+                .justify_between()
+                .overflow_hidden()
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(narrowFooter ? 1 : 2)
+                    .items_center()
+                    .child(
+                      footerBadgeBtn(
+                        "sb-footer-settings",
+                        "settings",
+                        shortcut("mod.open:keep-settings")
+                          ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
+                          : t("sidebar.settings"),
+                        0,
+                        () => openSettingsDialog({})
+                      )
+                    )
+                    .child(
+                      footerBadgeBtn("sb-footer-prs", "git-pull-request", t("sidebar.pullRequests"), openPrCount, () =>
+                        openPrsDialog({})
+                      )
+                    )
+                    .child(
+                      (() => {
+                        const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
+                        const dStatus = getDaemonStatus();
+                        const dPeers = getDaemonPeers();
+                        const issues: string[] = [];
+                        if (dStatus.status === "incompatible") {
+                          issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
+                        } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
+                          issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
+                        }
+                        const seenNames = new Set<string>();
+                        for (const p of dPeers) {
+                          const pName = p?.name || p?.target;
+                          if (!pName || seenNames.has(pName)) continue;
+                          seenNames.add(pName);
+                          if (p?.protocol_mismatch) {
+                            issues.push(`${pName}: ${p.error_code || "incompatible"}`);
+                          } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
+                            issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
+                          } else if (
+                            p?.state === "unreachable" ||
+                            p?.state === "reconnecting" ||
+                            p?.state === "offline"
+                          ) {
+                            issues.push(
+                              `${pName}: ${
+                                p.state === "reconnecting"
+                                  ? t("settings.machineStateConnecting")
+                                  : t("settings.machineStateUnreachable")
+                              }`
+                            );
+                          }
+                        }
+                        for (const m of remoteMachines) {
+                          if (!m.name || seenNames.has(m.name)) continue;
+                          if (m.protocolMismatch) {
+                            seenNames.add(m.name);
+                            issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
+                          } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
+                            seenNames.add(m.name);
+                            issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
+                          } else if (m.state === "needs_login") {
+                            seenNames.add(m.name);
+                            issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
+                          } else if (m.state === "unreachable" || m.layout === "unavailable") {
+                            seenNames.add(m.name);
+                            issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
+                          }
+                        }
+                        const needsAttn = issues.length > 0;
+                        const tipText = needsAttn
+                          ? `${t("sidebar.machines")} — ${issues.join(", ")}`
+                          : t("sidebar.machines");
+                        return footerBadgeBtn(
+                          "sb-footer-machines",
+                          "server",
+                          tipText,
+                          remoteMachines.length,
+                          () => openSettingsDialog({ tab: "machines" }),
+                          needsAttn
+                        );
+                      })()
+                    )
+                    .when(archivedCount > 0, (el) =>
+                      el.child(
+                        footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
+                          openSettingsDialog({ tab: "archived" })
+                        )
+                      )
+                    )
+                    .when(!narrowFooter, (el) =>
+                      el.child(
                         footerBadgeBtn(
-                          "sb-footer-settings",
-                          "settings",
-                          shortcut("mod.open:keep-settings")
-                            ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
-                            : t("sidebar.settings"),
+                          "sb-footer-keys",
+                          "keyboard",
+                          shortcut("app.help")
+                            ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
+                            : t("sidebar.keybinds"),
                           0,
-                          () => openSettingsDialog({})
+                          () => run("app.help")
                         )
                       )
-                      .child(
-                        footerBadgeBtn(
-                          "sb-footer-prs",
-                          "git-pull-request",
-                          t("sidebar.pullRequests"),
-                          openPrCount,
-                          () => openPrsDialog({})
-                        )
-                      )
-                      .child(
-                        (() => {
-                          const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
-                          const dStatus = getDaemonStatus();
-                          const dPeers = getDaemonPeers();
-                          const issues: string[] = [];
-                          if (dStatus.status === "incompatible") {
-                            issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
-                          } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
-                            issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
-                          }
-                          const seenNames = new Set<string>();
-                          for (const p of dPeers) {
-                            const pName = p?.name || p?.target;
-                            if (!pName || seenNames.has(pName)) continue;
-                            seenNames.add(pName);
-                            if (p?.protocol_mismatch) {
-                              issues.push(`${pName}: ${p.error_code || "incompatible"}`);
-                            } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
-                              issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
-                            } else if (
-                              p?.state === "unreachable" ||
-                              p?.state === "reconnecting" ||
-                              p?.state === "offline"
-                            ) {
-                              issues.push(
-                                `${pName}: ${
-                                  p.state === "reconnecting"
-                                    ? t("settings.machineStateConnecting")
-                                    : t("settings.machineStateUnreachable")
-                                }`
-                              );
-                            }
-                          }
-                          for (const m of remoteMachines) {
-                            if (!m.name || seenNames.has(m.name)) continue;
-                            if (m.protocolMismatch) {
-                              seenNames.add(m.name);
-                              issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
-                            } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
-                              seenNames.add(m.name);
-                              issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
-                            } else if (m.state === "needs_login") {
-                              seenNames.add(m.name);
-                              issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
-                            } else if (m.state === "unreachable" || m.layout === "unavailable") {
-                              seenNames.add(m.name);
-                              issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
-                            }
-                          }
-                          const needsAttn = issues.length > 0;
-                          const tipText = needsAttn
-                            ? `${t("sidebar.machines")} — ${issues.join(", ")}`
-                            : t("sidebar.machines");
-                          return footerBadgeBtn(
-                            "sb-footer-machines",
-                            "server",
-                            tipText,
-                            remoteMachines.length,
-                            () => openSettingsDialog({ tab: "machines" }),
-                            needsAttn
-                          );
-                        })()
-                      )
-                      .when(archivedCount > 0, (el) =>
-                        el.child(
-                          footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
-                            openSettingsDialog({ tab: "archived" })
-                          )
-                        )
-                      )
-                      .when(!narrowFooter, (el) =>
-                        el.child(
-                          footerBadgeBtn(
-                            "sb-footer-keys",
-                            "keyboard",
-                            shortcut("app.help")
-                              ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
-                              : t("sidebar.keybinds"),
-                            0,
-                            () => run("app.help")
-                          )
-                        )
-                      )
-                  )
-                  .child(
+                    )
+                )
+                .child(
+                  zedInteractive(
                     div()
-                      .id("sb-footer-mode")
                       .flex_none()
                       .h(24)
                       .px(narrowFooter ? 6 : 8)
                       .bg(c.raised)
                       .flex()
                       .items_center()
-                      .cursor_pointer()
                       .tooltip(t("sidebar.toggleModeTip"))
                       .text_size(UI.fsMeta)
                       .font_medium()
                       .text_color(c.muted)
                       .hover((sh) => sh.text_color(c.fg).bg(c.hover))
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click(() => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }))
-                      .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"))
-                  );
-              })()
+                      .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox")),
+                    {
+                      id: "sb-footer-mode",
+                      role: "button",
+                      label: s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"),
+                      selected: Boolean(s.boringSidebarEnabled),
+                      stopProp: true,
+                      onClick: () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }),
+                    }
+                  )
+                );
+            })()
+          )
+          // Ghosts and flights move between containers, so they draw in one layer over the
+          // list and shelves, clipped to that area (never over the search header or footer).
+          .when(this._moves.size > 0, (el) =>
+            el.child(
+              div()
+                .id("sb-motion-layer")
+                .absolute()
+                .left(0)
+                .right(0)
+                .top(46)
+                .h(availH)
+                .overflow_hidden()
+                .children(zedInertRegion(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 })))
+                .children(zedInertRegion(true, () => this.motionFlights(c, s, activeTabId, now, 46)))
             )
-            // Ghosts and flights move between containers, so they draw in one layer over the
-            // list and shelves, clipped to that area (never over the search header or footer).
-            .when(this._moves.size > 0, (el) =>
-              el.child(
-                div()
-                  .id("sb-motion-layer")
-                  .absolute()
-                  .left(0)
-                  .right(0)
-                  .top(46)
-                  .h(availH)
-                  .overflow_hidden()
-                  .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
-                  .children(this.motionFlights(c, s, activeTabId, now, 46))
-              )
-            )
-        );
+          )
+      );
       this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
       return tree;
-    });
+    }, this._scope);
   }
 }
