@@ -421,6 +421,8 @@ pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
 ) {
     let mut local_tab_ids: HashSet<&str> = HashSet::new();
     let mut live_tabs: Vec<(String, String)> = Vec::new();
+    let mut live_terms: Vec<(String, Option<String>, String)> = Vec::new();
+    let mut term_to_tab: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
     for sp in &snap.spaces {
         if sp.machine.is_some() {
             continue;
@@ -438,14 +440,31 @@ pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
         }
     }
     for pane in &snap.panes {
-        if local_tab_ids.contains(pane.tab.as_str()) && !pane.cwd.trim().is_empty() {
-            let k = canonical_worktree_key(&pane.cwd);
-            if !k.is_empty() {
-                live_tabs.push((pane.tab.clone(), k));
+        if local_tab_ids.contains(pane.tab.as_str()) {
+            if !pane.cwd.trim().is_empty() {
+                let k = canonical_worktree_key(&pane.cwd);
+                if !k.is_empty() {
+                    live_tabs.push((pane.tab.clone(), k));
+                }
+            }
+            if let Some(ref tid) = pane.terminal {
+                if !tid.trim().is_empty() {
+                    term_to_tab.insert(tid.as_str(), pane.tab.clone());
+                }
             }
         }
     }
-    tab_locks.acknowledge_worktree_reservations_for_live_tabs(&live_tabs);
+    for (addr, term) in &snap.terminals {
+        if addr.contains('/') || term.term_state == "finished" || term.cwd.trim().is_empty() {
+            continue;
+        }
+        let k = canonical_worktree_key(&term.cwd);
+        if !k.is_empty() {
+            let tab_opt = term_to_tab.get(addr.as_str()).cloned();
+            live_terms.push((addr.clone(), tab_opt, k));
+        }
+    }
+    tab_locks.acknowledge_worktree_reservations_for_live_refs(&live_tabs, &live_terms);
 }
 
 pub(crate) async fn resolve_worktree_top_and_main(
@@ -5287,11 +5306,13 @@ mod tests {
             &wt_canon,
             Some(7),
             HashSet::from(["tb-existing".to_string()]),
+            HashSet::from(["tm-existing".to_string()]),
         ));
         assert!(tab_locks.reserve_worktree(
             &wt_canon,
             Some(8),
             HashSet::from(["tb-existing".to_string()]),
+            HashSet::from(["tm-existing".to_string()]),
         ));
 
         // Snapshot with only baseline tb-existing keeps both slots intact.
@@ -5317,7 +5338,18 @@ mod tests {
         );
         assert!(tab_locks.is_worktree_reserved(&wt_canon));
 
-        // Client A creates tb-from-a, then A disconnects and tb-from-a closes: B's reservation keeps wt_lease alive.
+        // Client A creates tb-from-a + attached tm-from-a (consumes only 1 slot), then A disconnects
+        // and tb-from-a closes: B's reservation keeps wt_lease alive.
+        let mut a_terms = BTreeMap::new();
+        a_terms.insert(
+            "tm-from-a".to_string(),
+            CoreTerminal {
+                address: "tm-from-a".to_string(),
+                cwd: wt_lease.to_string_lossy().into_owned(),
+                term_state: "live".to_string(),
+                ..Default::default()
+            },
+        );
         acknowledge_worktree_reservations_for_snapshot(
             &tab_locks,
             &CoreSnapshot {
@@ -5335,6 +5367,14 @@ mod tests {
                     }],
                     ..Default::default()
                 }],
+                panes: vec![CorePane {
+                    pane: "p-a".into(),
+                    tab: "tb-from-a".into(),
+                    terminal: Some("tm-from-a".into()),
+                    cwd: wt_lease.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                terminals: a_terms,
                 ..Default::default()
             },
         );
@@ -5355,7 +5395,17 @@ mod tests {
         assert_eq!(res_reserved, (false, "in-use-kept"));
         assert!(wt_lease.exists());
 
-        // Client B creating tb-from-b consumes the final slot and clears the reservation group.
+        // Client B creating a new terminal tm-from-b inside baseline tb-existing consumes the final slot.
+        let mut b_terms = BTreeMap::new();
+        b_terms.insert(
+            "tm-from-b".to_string(),
+            CoreTerminal {
+                address: "tm-from-b".to_string(),
+                cwd: wt_lease.to_string_lossy().into_owned(),
+                term_state: "live".to_string(),
+                ..Default::default()
+            },
+        );
         acknowledge_worktree_reservations_for_snapshot(
             &tab_locks,
             &CoreSnapshot {
@@ -5366,20 +5416,28 @@ mod tests {
                     id: "sp-b".into(),
                     folder: wt_lease.to_string_lossy().into_owned(),
                     tabs: vec![crate::core_client::CoreTab {
-                        id: "tb-from-b".into(),
+                        id: "tb-existing".into(),
                         space_id: "sp-b".into(),
                         index: 0,
                         ..Default::default()
                     }],
                     ..Default::default()
                 }],
+                panes: vec![CorePane {
+                    pane: "p-b".into(),
+                    tab: "tb-existing".into(),
+                    terminal: Some("tm-from-b".into()),
+                    cwd: wt_lease.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                terminals: b_terms,
                 ..Default::default()
             },
         );
         assert!(!tab_locks.is_worktree_reserved(&wt_canon));
 
         // Disconnecting owner 8 clears unacknowledged reservations.
-        assert!(tab_locks.reserve_worktree(&wt_canon, Some(8), HashSet::new()));
+        assert!(tab_locks.reserve_worktree(&wt_canon, Some(8), HashSet::new(), HashSet::new()));
         assert!(tab_locks.is_worktree_reserved(&wt_canon));
         tab_locks.release_worktree_reservations_for_owner(8);
         assert!(!tab_locks.is_worktree_reserved(&wt_canon));
@@ -5526,6 +5584,7 @@ mod tests {
                 let _ = locks_collide.reserve_worktree(
                     &canonical_worktree_key(&wt_collide_clone.to_string_lossy()),
                     None,
+                    HashSet::new(),
                     HashSet::new(),
                 );
             },

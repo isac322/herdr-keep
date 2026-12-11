@@ -38,6 +38,8 @@ struct WorktreeReservationGroup {
     owner_slots: HashMap<Option<u64>, usize>,
     baseline_tab_ids: HashSet<String>,
     claimed_tab_ids: HashSet<String>,
+    baseline_term_ids: HashSet<String>,
+    claimed_term_ids: HashSet<String>,
 }
 
 /// Per-`tab_id` asynchronous mutex registry shared across `Hub`, `scheduler`,
@@ -129,6 +131,7 @@ impl TabLockRegistry {
         canon_root: &str,
         owner_id: Option<u64>,
         baseline_tab_ids: HashSet<String>,
+        baseline_term_ids: HashSet<String>,
     ) -> bool {
         let key = norm_worktree_key(canon_root);
         if key.is_empty() {
@@ -147,6 +150,7 @@ impl TabLockRegistry {
         group.pending_count += 1;
         *group.owner_slots.entry(owner_id).or_insert(0) += 1;
         group.baseline_tab_ids.extend(baseline_tab_ids);
+        group.baseline_term_ids.extend(baseline_term_ids);
         true
     }
 
@@ -182,8 +186,12 @@ impl TabLockRegistry {
         })
     }
 
-    pub fn acknowledge_worktree_reservations_for_live_tabs(&self, live_tabs: &[(String, String)]) {
-        if live_tabs.is_empty() {
+    pub fn acknowledge_worktree_reservations_for_live_refs(
+        &self,
+        live_tabs: &[(String, String)],
+        live_terms: &[(String, Option<String>, String)],
+    ) {
+        if live_tabs.is_empty() && live_terms.is_empty() {
             return;
         }
         let mut paths_by_tab: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -195,8 +203,16 @@ impl TabLockRegistry {
                     .push(path.as_str());
             }
         }
-        if paths_by_tab.is_empty() {
-            return;
+        let mut terms_by_tab: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut term_refs: Vec<(&str, Option<&str>, &str)> = Vec::new();
+        for (addr, tab_opt, path) in live_terms {
+            if addr.trim().is_empty() || path.trim().is_empty() {
+                continue;
+            }
+            if let Some(tid) = tab_opt.as_deref().filter(|t| !t.trim().is_empty()) {
+                terms_by_tab.entry(tid).or_default().push(addr.as_str());
+            }
+            term_refs.push((addr.as_str(), tab_opt.as_deref(), path.as_str()));
         }
         let mut st = self
             .reservation_state
@@ -211,8 +227,38 @@ impl TabLockRegistry {
                 {
                     group.pending_count -= 1;
                     group.claimed_tab_ids.insert(tid.to_string());
+                    if let Some(addrs) = terms_by_tab.get(tid) {
+                        for addr in addrs {
+                            group.claimed_term_ids.insert((*addr).to_string());
+                        }
+                    }
                     break;
                 }
+            }
+        }
+        for (addr, tab_opt, path) in term_refs {
+            for (group_key, group) in st.groups.iter_mut() {
+                if group.pending_count == 0
+                    || group.baseline_term_ids.contains(addr)
+                    || group.claimed_term_ids.contains(addr)
+                    || !paths_overlap_or_same(path, group_key)
+                {
+                    continue;
+                }
+                let attached_already_claimed =
+                    tab_opt.is_some_and(|tid| group.claimed_tab_ids.contains(tid));
+                if attached_already_claimed {
+                    group.claimed_term_ids.insert(addr.to_string());
+                    continue;
+                }
+                group.pending_count -= 1;
+                group.claimed_term_ids.insert(addr.to_string());
+                if let Some(tid) = tab_opt.filter(|t| !t.trim().is_empty()) {
+                    if !group.baseline_tab_ids.contains(tid) {
+                        group.claimed_tab_ids.insert(tid.to_string());
+                    }
+                }
+                break;
             }
         }
         st.groups.retain(|_, group| group.pending_count > 0);
@@ -319,56 +365,96 @@ mod tests {
         reg.register_reservation_owner(101);
         reg.register_reservation_owner(202);
         // Unregistered owner cannot leak a reservation.
-        assert!(!reg.reserve_worktree("/tmp/wts/repo/wt-ghost", Some(999), HashSet::new()));
+        assert!(!reg.reserve_worktree(
+            "/tmp/wts/repo/wt-ghost",
+            Some(999),
+            HashSet::new(),
+            HashSet::new()
+        ));
 
         // Client A and B concurrently reserve the SAME worktree wt-1.
         assert!(reg.reserve_worktree(
             "/tmp/wts/repo/wt-1",
             Some(101),
             HashSet::from(["tb-old-1".to_string()]),
+            HashSet::from(["tm-old-1".to_string()]),
         ));
         assert!(reg.reserve_worktree(
             "/tmp/wts/repo/wt-1",
             Some(202),
             HashSet::from(["tb-old-1".to_string()]),
+            HashSet::from(["tm-old-1".to_string()]),
         ));
-        assert!(reg.reserve_worktree("/tmp/wts/repo/wt-3", None, HashSet::new()));
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-3",
+            None,
+            HashSet::from(["tb-old-3".to_string()]),
+            HashSet::from(["tm-old-3".to_string()]),
+        ));
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1/subdir"));
         assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-other"));
 
-        // Baseline tab must NOT consume either slot.
-        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
-            "tb-old-1".to_string(),
-            "/tmp/wts/repo/wt-1".to_string(),
-        )]);
+        // Baseline tab & terminal must NOT consume any slot.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-old-1".to_string(), "/tmp/wts/repo/wt-1".to_string())],
+            &[(
+                "tm-old-1".to_string(),
+                Some("tb-old-1".to_string()),
+                "/tmp/wts/repo/wt-1".to_string(),
+            )],
+        );
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
 
-        // Client A opens tb-a (with multiple panes): consumes only 1 slot, keeping B's reservation alive.
-        reg.acknowledge_worktree_reservations_for_live_tabs(&[
-            ("tb-a".to_string(), "/tmp/wts/repo/wt-1".to_string()),
-            ("tb-a".to_string(), "/tmp/wts/repo/wt-1/nested".to_string()),
-        ]);
+        // Client A opens tb-a (with multiple panes + attached terminal tm-a): consumes ONLY 1 slot, keeping B's reservation alive.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[
+                ("tb-a".to_string(), "/tmp/wts/repo/wt-1".to_string()),
+                ("tb-a".to_string(), "/tmp/wts/repo/wt-1/nested".to_string()),
+            ],
+            &[(
+                "tm-a".to_string(),
+                Some("tb-a".to_string()),
+                "/tmp/wts/repo/wt-1".to_string(),
+            )],
+        );
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
 
-        // Repeated snapshots with tb-a + disconnecting A still keep B's slot alive.
-        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
-            "tb-a".to_string(),
-            "/tmp/wts/repo/wt-1".to_string(),
-        )]);
+        // Repeated snapshots with tb-a + tm-a and disconnecting A still keep B's slot alive.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-a".to_string(), "/tmp/wts/repo/wt-1".to_string())],
+            &[(
+                "tm-a".to_string(),
+                Some("tb-a".to_string()),
+                "/tmp/wts/repo/wt-1".to_string(),
+            )],
+        );
         reg.release_worktree_reservations_for_owner(101);
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
-        assert!(!reg.reserve_worktree("/tmp/wts/repo/wt-1", Some(101), HashSet::new()));
+        assert!(!reg.reserve_worktree(
+            "/tmp/wts/repo/wt-1",
+            Some(101),
+            HashSet::new(),
+            HashSet::new()
+        ));
 
         // Client B opening tb-b consumes the second slot and clears wt-1's reservation group.
-        reg.acknowledge_worktree_reservations_for_live_tabs(&[(
-            "tb-b".to_string(),
-            "/tmp/wts/repo/wt-1".to_string(),
-        )]);
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-b".to_string(), "/tmp/wts/repo/wt-1".to_string())],
+            &[],
+        );
         assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
 
+        // New terminal created inside an already-baselined tab (tb-old-3) acknowledges the reservation.
         assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
-        reg.release_unowned_worktree_reservation("/tmp/wts/repo/wt-3");
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-old-3".to_string(), "/tmp/wts/repo/wt-3".to_string())],
+            &[(
+                "tm-split-new".to_string(),
+                Some("tb-old-3".to_string()),
+                "/tmp/wts/repo/wt-3".to_string(),
+            )],
+        );
         assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
 
         reg.mark_worktree_removing("/tmp/wts/repo/wt-del/");

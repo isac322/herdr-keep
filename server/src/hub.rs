@@ -3085,7 +3085,22 @@ impl Hub {
                         .filter(|_| is_wt_out || wt_guard_held)
                         .map(canonical_worktree_key)
                         .filter(|k| !k.is_empty());
-                    if out_canon.is_some() || (wt_guard_held && !canon_req.is_empty()) {
+                    let mut reserve_paths: Vec<String> = Vec::new();
+                    if let Some(oc) = out_canon {
+                        reserve_paths.push(oc);
+                    }
+                    if wt_guard_held && !canon_req.is_empty() {
+                        #[cfg(windows)]
+                        let dup = reserve_paths
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&canon_req));
+                        #[cfg(not(windows))]
+                        let dup = reserve_paths.iter().any(|p| p == &canon_req);
+                        if !dup {
+                            reserve_paths.push(canon_req);
+                        }
+                    }
+                    if !reserve_paths.is_empty() {
                         let _ = self.core_client.refresh_live_state_strict().await;
                         let snap = self.core_client.snapshot().await;
                         if snap.connected && snap.doc_loaded && snap.terminals_loaded {
@@ -3097,6 +3112,7 @@ impl Hub {
                             .unwrap_or_default()
                             .into_keys()
                             .collect();
+                        let mut baseline_term_ids: HashSet<String> = HashSet::new();
                         let mut local_tab_ids: HashSet<&str> = HashSet::new();
                         for sp in &snap.spaces {
                             if sp.machine.is_none() {
@@ -3111,13 +3127,18 @@ impl Hub {
                                 baseline_tab_ids.insert(pane.tab.clone());
                             }
                         }
-                        if let Some(ref oc) = out_canon {
-                            self.tab_locks
-                                .reserve_worktree(oc, owner_id, baseline_tab_ids.clone());
+                        for addr in snap.terminals.keys() {
+                            if !addr.contains('/') {
+                                baseline_term_ids.insert(addr.clone());
+                            }
                         }
-                        if wt_guard_held && !canon_req.is_empty() {
-                            self.tab_locks
-                                .reserve_worktree(&canon_req, owner_id, baseline_tab_ids);
+                        for path in reserve_paths {
+                            self.tab_locks.reserve_worktree(
+                                &path,
+                                owner_id,
+                                baseline_tab_ids.clone(),
+                                baseline_term_ids.clone(),
+                            );
                         }
                     }
                 }
@@ -8527,5 +8548,101 @@ mod tests {
             .await
             .unwrap();
         assert!(cleared["project"].get("icon").is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_prepare_thread_deduplicates_same_worktree_reservation_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("repo");
+        let existing_wt = tmp.path().join("wt-existing");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        let git_run = |cwd: &std::path::Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git_run(&main_repo, &["init", "-q"]);
+        git_run(&main_repo, &["config", "user.email", "qa@example.com"]);
+        git_run(&main_repo, &["config", "user.name", "QA"]);
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        git_run(&main_repo, &["add", "."]);
+        git_run(&main_repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+        git_run(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-ex",
+                &existing_wt.to_string_lossy(),
+            ],
+        );
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        hub.tab_locks.register_reservation_owner(42);
+        let codec = codec_for(3).unwrap();
+
+        let res = hub
+            .execute_local_json_for_owner(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::WorkspacePrepareThread {
+                    target: TargetSpec::default(),
+                    folder: existing_wt.to_string_lossy().into_owned(),
+                    worktree_mode: Some("local".into()),
+                    branch_name: None,
+                    base_ref: None,
+                    is_scratch: false,
+                    agent: Some("claude".into()),
+                    name: Some("Reopen".into()),
+                    prompt_text: None,
+                },
+                Some(42),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        let canon = canonical_worktree_key(&existing_wt.to_string_lossy());
+        assert!(hub.tab_locks.is_worktree_reserved(&canon));
+
+        // One newly created tab must consume the single deduplicated reservation completely.
+        acknowledge_worktree_reservations_for_snapshot(
+            &hub.tab_locks,
+            &CoreSnapshot {
+                connected: true,
+                doc_loaded: true,
+                terminals_loaded: true,
+                spaces: vec![crate::core_client::CoreSpace {
+                    id: "sp-new".into(),
+                    folder: existing_wt.to_string_lossy().into_owned(),
+                    tabs: vec![crate::core_client::CoreTab {
+                        id: "tb-new".into(),
+                        space_id: "sp-new".into(),
+                        index: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(
+            !hub.tab_locks.is_worktree_reserved(&canon),
+            "existing worktree preparation must reserve only once even when canon_req == out_canon"
+        );
     }
 }
