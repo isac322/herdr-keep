@@ -13584,12 +13584,49 @@ assert.equal(
       "function",
       "24 (E1): active project custom rule enables All-scope Run cleanup"
     );
-    // B2: pc-inact-0 (worktreeAfterDays) restored in Custom project override
+    // B2: pc-inact-0 (worktreeAfterDays) & pc-close-0 (worktreeOnClose) in Custom project override + Storage set-wc-close
     const afterCustomIds = collectIds(afterCustomTree);
     assert.ok(
       afterCustomIds.includes("pc-inact-0-row") && afterCustomIds.includes("pc-inact-0-plus"),
       "24 (B2): Custom project override includes worktreeAfterDays"
     );
+    assert.ok(
+      afterCustomIds.includes("pc-close-0"),
+      "Custom project override includes worktreeOnClose switch (pc-close-0)"
+    );
+    clickElement(afterCustomTree, "pc-close-0");
+    const closeOutbox = host.shared.get("keep.rpcOutbox").at(-1);
+    const closeDeltaEntries = Object.values(closeOutbox?.projectOverrideDeltas?.projectCleanupOverrides || {});
+    const closePatchEntries = Object.values(closeOutbox?.params?.patch?.projectCleanupOverrides || {});
+    assert.equal(
+      closeDeltaEntries[0]?.$fields?.worktreeOnClose,
+      true,
+      "toggling pc-close-0 from off records worktreeOnClose=true field delta"
+    );
+    assert.ok(
+      closePatchEntries.some((r) => r?.mode === "custom" && r?.worktreeOnClose === true),
+      "toggling pc-close-0 from off sets project override worktreeOnClose=true"
+    );
+    host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
+    const customGlobalTree = perfView.render(perfCx);
+    assert.ok(collectIds(customGlobalTree).includes("set-wc-close"), "Storage tab renders set-wc-close");
+    clickElement(customGlobalTree, "set-wc-close");
+    assert.equal(
+      core.getFleetSettings().worktreeCleanup.worktreeOnClose,
+      false,
+      "set-wc-close toggles worktreeOnClose"
+    );
+    clickElement(perfView.render(perfCx), "set-wc-close");
+    assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true, "set-wc-close restores true");
+
+    // Policy presets (safe/balanced/lean) set worktreeOnClose appropriately
+    perfView._tab = "automation";
+    const presetsTree = perfView.render(perfCx);
+    clickElement(presetsTree, "set-preset-policy-safe");
+    assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, false);
+    clickElement(perfView.render(perfCx), "set-preset-policy-balanced");
+    assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true);
+    perfView._tab = "storage";
 
     // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope from both All scope & inheriting machine scope
     host.shared.set("keep.rpcOutbox", []);

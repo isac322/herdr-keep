@@ -45,12 +45,13 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
-    maybe_remove_worktree, run_storage_cleanup, spawn_background_loop,
+    is_worktree_in_use_by_other, maybe_remove_worktree, resolve_worktree_top_and_main,
+    run_storage_cleanup, spawn_background_loop,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2122,7 +2123,13 @@ impl Hub {
                     .as_ref()
                     .and_then(|(m, _)| m.snapshot())
                     .map(|s| s.cwd.clone())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .map(|(m, _)| m.workspace_folder().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
                 if folder.is_none() {
                     folder = cs
                         .panes
@@ -2202,8 +2209,28 @@ impl Hub {
                             .get("worktreeKeepWhen")
                             .and_then(|v| v.as_str())
                             .unwrap_or("uncommitted-changes");
-                        let (_, reason) = maybe_remove_worktree(cwd_path, keep_when).await;
-                        wt_reason = reason;
+                        let in_use = match resolve_worktree_top_and_main(cwd_path).await {
+                            Ok((top_path, _)) => {
+                                let post_snap = self.core_client.snapshot().await;
+                                let post_sessions = self.store.list_sessions().unwrap_or_default();
+                                let excluded_terms: HashSet<String> =
+                                    outcome.killed_terminals.iter().cloned().collect();
+                                is_worktree_in_use_by_other(
+                                    &top_path,
+                                    &tab_id,
+                                    &excluded_terms,
+                                    &post_snap,
+                                    &post_sessions,
+                                )
+                            }
+                            Err(_) => false,
+                        };
+                        if in_use {
+                            wt_reason = "in-use-kept";
+                        } else {
+                            let (_, reason) = maybe_remove_worktree(cwd_path, keep_when).await;
+                            wt_reason = reason;
+                        }
                     } else {
                         wt_reason = "mode-off";
                     }

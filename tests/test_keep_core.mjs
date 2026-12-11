@@ -6752,9 +6752,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // 4. resolveCleanupRule OFF_WORKTREE_CLEANUP_DEFAULTS & anyCleanupRuleActive + readProgramMeta
+    assert.equal(coreL.DEFAULT_WORKTREE_CLEANUP.worktreeOnClose, true);
+    assert.equal(coreL.OFF_WORKTREE_CLEANUP_DEFAULTS.worktreeOnClose, false);
+    assert.equal(
+      coreL.isCleanupRuleActive({
+        mode: "custom",
+        worktreeOnDelete: true,
+        worktreeOnClose: true,
+        worktreeOnMerge: false,
+        worktreeAfterDays: null,
+        worktreeSettledAfterDays: null,
+        worktreeUnchanged: false,
+        worktreeKeepWhen: "uncommitted-changes",
+      }),
+      false,
+      "worktreeOnClose alone does not activate periodic cleanup sweeps"
+    );
     const offGlobal = {
       mode: "off",
       worktreeOnDelete: true,
+      worktreeOnClose: true,
       worktreeOnMerge: true,
       worktreeSettledAfterDays: 7,
       worktreeAfterDays: 30,
@@ -6774,6 +6791,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       customWhenOff.worktreeOnDelete,
       false,
       "custom override over mode=off inherits OFF_WORKTREE_CLEANUP_DEFAULTS instead of dirty global flags"
+    );
+    assert.equal(
+      customWhenOff.worktreeOnClose,
+      false,
+      "custom override over mode=off inherits worktreeOnClose=false instead of dirty global flags"
     );
     assert.equal(coreL.anyCleanupRuleActive({ worktreeCleanup: offGlobal, projectCleanupOverrides: {} }), false);
     assert.equal(
@@ -10169,6 +10191,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadGraceSeconds"), true);
     assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnMerge"), true);
     assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnDelete"), false);
+    assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "worktreeCleanup.worktreeOnClose"), false);
     assert.equal(core.countScopeOverrides(core.LOCAL_SCOPE_ID), 2);
     assert.equal(
       core.getKeyScopeOverrides("unloadGraceSeconds").some((x) => x.scope === core.LOCAL_SCOPE_ID && x.value === 90),

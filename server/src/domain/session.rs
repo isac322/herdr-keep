@@ -681,6 +681,7 @@ impl Default for PersistedActivity {
 pub struct SessionAggregate {
     id: String,
     space_id: String,
+    workspace_folder: String,
     title: String,
     title_source: String,
     last_seen_tab_name: String,
@@ -705,6 +706,8 @@ pub struct SessionAggregate {
 pub struct StoredSessionRow {
     pub id: String,
     pub space_id: String,
+    #[serde(default)]
+    pub workspace_folder: String,
     pub title: String,
     pub title_source: String,
     pub last_seen_tab_name: String,
@@ -781,6 +784,7 @@ impl SessionAggregate {
         Self {
             id: tab_id.to_string(),
             space_id: String::new(),
+            workspace_folder: String::new(),
             title: "Session".to_string(),
             title_source: "auto".to_string(),
             last_seen_tab_name: String::new(),
@@ -901,6 +905,7 @@ impl SessionAggregate {
         Self {
             id: row.id,
             space_id: row.space_id,
+            workspace_folder: row.workspace_folder,
             title: row.title,
             title_source: if row.title_source == "manual" {
                 "manual".into()
@@ -1006,6 +1011,7 @@ impl SessionAggregate {
         StoredSessionRow {
             id: self.id.clone(),
             space_id: self.space_id.clone(),
+            workspace_folder: self.workspace_folder.clone(),
             title: self.title.clone(),
             title_source: self.title_source.clone(),
             last_seen_tab_name: self.last_seen_tab_name.clone(),
@@ -1054,6 +1060,9 @@ impl SessionAggregate {
     }
     pub fn space_id(&self) -> &str {
         &self.space_id
+    }
+    pub fn workspace_folder(&self) -> &str {
+        &self.workspace_folder
     }
     pub fn title(&self) -> &str {
         &self.title
@@ -1660,6 +1669,7 @@ pub struct LiveTranscriptClaim {
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeTickInput {
     pub space_id: String,
+    pub workspace_folder: Option<String>,
     pub tab_active: bool,
     pub live_activity: Option<ActivityState>,
     /// True whenever at least one live pane in this tab is `Working` (even if another pane is `Failed`/`Blocked`).
@@ -1806,6 +1816,7 @@ pub fn validate_compound_resume_flags(
 fn fields_semantically_equal(a: &SessionAggregate, b: &SessionAggregate) -> bool {
     a.id == b.id
         && a.space_id == b.space_id
+        && a.workspace_folder == b.workspace_folder
         && a.title == b.title
         && a.title_source == b.title_source
         && a.last_seen_tab_name == b.last_seen_tab_name
@@ -2451,6 +2462,12 @@ pub fn apply_event(
         SessionEvent::RuntimeTick(tick) => {
             if !tick.space_id.is_empty() && next.space_id != tick.space_id {
                 next.space_id = tick.space_id;
+            }
+            if let Some(wf) = tick.workspace_folder {
+                let clean = wf.trim();
+                if !clean.is_empty() && next.workspace_folder != clean {
+                    next.workspace_folder = clean.to_string();
+                }
             }
             if let Some(seen) = tick.last_seen_tab_name {
                 next.last_seen_tab_name = seen;

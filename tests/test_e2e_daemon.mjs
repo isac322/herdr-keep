@@ -848,6 +848,19 @@ try {
     "reset_machine clears machine-scoped override"
   );
   assert.equal(resetSnap.settings.unloadGraceSeconds, 10, "reset_machine restores default unloadGraceSeconds=10");
+  assert.equal(
+    resetSnap.settings.worktreeCleanup?.worktreeOnClose,
+    true,
+    "default worktreeCleanup.worktreeOnClose is true"
+  );
+
+  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnClose: false } });
+  const closeOffSnap = await clientC.getSnapshot(null);
+  assert.equal(
+    closeOffSnap.machines[closeOffSnap.local_core_id].settings.worktreeCleanup?.worktreeOnClose,
+    false,
+    "worktreeCleanup.worktreeOnClose=false persists in machine settings"
+  );
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true } });
   await clientC.pinSession("tb-wt-off", true);

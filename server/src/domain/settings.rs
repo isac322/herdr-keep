@@ -164,6 +164,7 @@ pub const VALID_WORKTREE_KEEP_WHEN: &[&str] = &[
 const WORKTREE_CLEANUP_SUBKEYS: &[&str] = &[
     "mode",
     "worktreeOnDelete",
+    "worktreeOnClose",
     "worktreeOnMerge",
     "worktreeAfterDays",
     "worktreeSettledAfterDays",
@@ -177,6 +178,7 @@ pub fn off_worktree_cleanup_defaults() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("mode".into(), json!("off"));
     m.insert("worktreeOnDelete".into(), Value::Bool(false));
+    m.insert("worktreeOnClose".into(), Value::Bool(false));
     m.insert("worktreeOnMerge".into(), Value::Bool(false));
     m.insert("worktreeAfterDays".into(), Value::Null);
     m.insert("worktreeSettledAfterDays".into(), Value::Null);
@@ -189,6 +191,7 @@ pub fn default_worktree_cleanup_map() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("mode".into(), json!("custom"));
     m.insert("worktreeOnDelete".into(), Value::Bool(true));
+    m.insert("worktreeOnClose".into(), Value::Bool(true));
     m.insert("worktreeOnMerge".into(), Value::Bool(false));
     m.insert("worktreeAfterDays".into(), Value::Null);
     m.insert("worktreeSettledAfterDays".into(), Value::Null);
@@ -459,7 +462,7 @@ fn validate_worktree_cleanup_rule(
                 };
                 out.insert(k.clone(), expect_enum("worktreeCleanup.mode", v, allowed)?);
             }
-            "worktreeOnDelete" | "worktreeOnMerge" | "worktreeUnchanged" => {
+            "worktreeOnDelete" | "worktreeOnClose" | "worktreeOnMerge" | "worktreeUnchanged" => {
                 out.insert(k.clone(), expect_bool(k, v)?);
             }
             "worktreeAfterDays" | "worktreeSettledAfterDays" => {
@@ -593,10 +596,19 @@ fn normalize_worktree_cleanup_map(
         out.insert("mode".into(), json!("off"));
     }
 
-    for bkey in ["worktreeOnDelete", "worktreeOnMerge", "worktreeUnchanged"] {
+    for bkey in [
+        "worktreeOnDelete",
+        "worktreeOnClose",
+        "worktreeOnMerge",
+        "worktreeUnchanged",
+    ] {
         if let Some(b) = obj.get(bkey).and_then(|v| v.as_bool()) {
             out.insert(bkey.into(), Value::Bool(b));
         }
+    }
+    if !is_project_override && !out.contains_key("worktreeOnClose") {
+        let mode_is_custom = out.get("mode").and_then(|v| v.as_str()) == Some("custom");
+        out.insert("worktreeOnClose".into(), Value::Bool(mode_is_custom));
     }
     for dkey in ["worktreeAfterDays", "worktreeSettledAfterDays"] {
         if let Some(v) = obj.get(dkey) {
@@ -1148,5 +1160,75 @@ mod tests {
             normalize_stored_setting_entry("snoozeWakePolicy", json!("bogus")),
             Some(json!("never"))
         );
+    }
+
+    #[test]
+    fn worktree_on_close_defaults_validation_and_legacy_normalization() {
+        let def_map = default_worktree_cleanup_map();
+        assert_eq!(def_map["mode"], json!("custom"));
+        assert_eq!(def_map["worktreeOnClose"], json!(true));
+        assert_eq!(
+            off_worktree_cleanup_defaults()["worktreeOnClose"],
+            json!(false)
+        );
+
+        let mut ok_patch = Map::new();
+        ok_patch.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "custom", "worktreeOnClose": false }),
+        );
+        let validated = validate_settings_patch(&ok_patch).unwrap();
+        assert_eq!(
+            validated["worktreeCleanup"]["worktreeOnClose"],
+            json!(false)
+        );
+
+        let mut bad_patch = Map::new();
+        bad_patch.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "custom", "worktreeOnClose": "yes" }),
+        );
+        assert!(matches!(
+            validate_settings_patch(&bad_patch),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        // Legacy global custom rule missing worktreeOnClose defaults to true; mode=off defaults to false.
+        let legacy_custom = normalize_stored_setting_entry(
+            "worktreeCleanup",
+            json!({ "mode": "custom", "worktreeOnDelete": true }),
+        )
+        .unwrap();
+        assert_eq!(legacy_custom["worktreeOnClose"], json!(true));
+
+        let legacy_off = normalize_stored_setting_entry(
+            "worktreeCleanup",
+            json!({ "mode": "off", "worktreeOnDelete": true }),
+        )
+        .unwrap();
+        assert_eq!(legacy_off["worktreeOnClose"], json!(false));
+
+        // Global mode=off with stale worktreeOnClose=true must not leak into custom project override.
+        let mut settings = Map::new();
+        settings.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "off", "worktreeOnClose": true }),
+        );
+        settings.insert(
+            "projectCleanupOverrides".into(),
+            json!({ "local::/repo/app": { "mode": "custom", "worktreeOnMerge": true } }),
+        );
+        let resolved =
+            resolve_project_cleanup_rule(&settings["worktreeCleanup"], &settings, &["/repo/app"]);
+        assert_eq!(resolved["worktreeOnClose"], json!(false));
+
+        // worktreeOnClose alone must not trigger periodic 15m sweep (rule_is_active stays false).
+        let mut close_only = Map::new();
+        close_only.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "custom", "worktreeOnClose": true, "worktreeOnDelete": true }),
+        );
+        assert!(!rule_is_active(&close_only["worktreeCleanup"]));
+        assert!(!any_cleanup_rule_active(&close_only));
     }
 }

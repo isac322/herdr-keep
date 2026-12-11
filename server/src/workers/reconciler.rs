@@ -33,7 +33,9 @@ use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_cmd::{run_git_async, GitError};
 use crate::workers::git_pr::GitPrWorker;
-use crate::workers::scheduler::DeadlineEvalCtx;
+use crate::workers::scheduler::{
+    resolve_session_workspace_root, ClosedWorktreeCandidate, DeadlineEvalCtx,
+};
 use crate::workers::sessions::{
     can_scan_fallback_sessions, canonical_path, clean_display_path, clean_harness_title,
     detect_agent_from_argv, detect_agent_kind, discover_session_filtered,
@@ -108,6 +110,7 @@ pub struct ReconcileOutcome {
     pub missing_prune_due_at: Option<i64>,
     pub live_claim_due_at: Option<i64>,
     pub title_settle_due_at: Option<i64>,
+    pub closed_worktree_candidates: Vec<ClosedWorktreeCandidate>,
 }
 
 pub(crate) fn session_views_equal_ignoring_epoch(a: &SessionView, b: &SessionView) -> bool {
@@ -2256,6 +2259,51 @@ pub async fn reconcile_local_with_coordinator(
                         .and_then(|addr| tab_snap.terminals.get(addr))
                         .is_some_and(|t| t.term_state != "finished")
                 });
+                let resolved_workspace_folder = {
+                    let sp_trimmed = sp.folder.trim();
+                    let raw = if !sp_trimmed.is_empty()
+                        && is_managed_worktree_folder(sp_trimmed, &settings)
+                    {
+                        sp_trimmed.to_string()
+                    } else {
+                        cur_panes
+                            .iter()
+                            .find_map(|p| {
+                                p.terminal
+                                    .as_deref()
+                                    .and_then(|addr| tab_snap.terminals.get(addr))
+                                    .map(|t| t.cwd.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .or_else(|| {
+                                cur_panes.iter().find_map(|p| {
+                                    let c = p.cwd.trim();
+                                    (!c.is_empty()).then(|| c.to_string())
+                                })
+                            })
+                            .or_else(|| {
+                                existing_sess_pre
+                                    .and_then(|s| s.snapshot())
+                                    .map(|sn| sn.cwd.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| sp_trimmed.to_string())
+                    };
+                    if raw.is_empty() {
+                        String::new()
+                    } else {
+                        let norm_raw = normalize_folder(&raw);
+                        let canon_raw =
+                            canonical_folder_key(&raw).unwrap_or_else(|| norm_raw.clone());
+                        let gi = git_cache
+                            .get(&format!("local::{}", canon_raw))
+                            .or_else(|| git_cache.get(&format!("local::{}", norm_raw)))
+                            .or_else(|| git_cache.get(&format!("local::{}", raw)));
+                        resolve_session_workspace_root(&raw, gi)
+                    }
+                };
                 let child_sig = child_signals_by_tab
                     .get(&tab.id)
                     .cloned()
@@ -2388,8 +2436,19 @@ pub async fn reconcile_local_with_coordinator(
                                     .is_some_and(|new_ag| !new_ag.is_empty() && new_ag != old_ag)
                             });
 
+                        let workspace_folder_opt = if !resolved_workspace_folder.is_empty() {
+                            (resolved_workspace_folder != base_state.workspace_folder())
+                                .then(|| resolved_workspace_folder.clone())
+                        } else {
+                            recovered_snapshot
+                                .as_ref()
+                                .map(|s| s.cwd.trim().to_string())
+                                .filter(|c| !c.is_empty() && c != base_state.workspace_folder())
+                        };
+
                         SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
                             space_id: sp.id.clone(),
+                            workspace_folder: workspace_folder_opt,
                             tab_active: tab.active,
                             live_activity: if is_new {
                                 None
@@ -2638,6 +2697,7 @@ pub async fn reconcile_local_with_coordinator(
             let _ = store.prune_deleted_tabs_with_grace(&active_tab_ids, state.tombstone_prune_grace_ms);
         }
 
+        let mut closed_worktree_candidates: Vec<ClosedWorktreeCandidate> = Vec::new();
         // F-09: Safe orphan DB pruning ONLY when doc_loaded && doc_version > 0.
         if !(snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0) {
             state.first_missing_at_by_tab.clear();
@@ -2656,9 +2716,32 @@ pub async fn reconcile_local_with_coordinator(
                 };
                 let first_at = *state.first_missing_at_by_tab.entry(tid.clone()).or_insert(now);
                 if now - first_at >= 5_000 {
+                    let orphan_folder = store
+                        .get_session(&tid)
+                        .ok()
+                        .flatten()
+                        .map(|(sess, _)| sess)
+                        .or_else(|| cur_sessions.get(&tid).cloned())
+                        .map(|sess| {
+                            let wf = sess.workspace_folder().trim();
+                            if !wf.is_empty() {
+                                wf.to_string()
+                            } else {
+                                sess.snapshot()
+                                    .map(|s| s.cwd.trim().to_string())
+                                    .unwrap_or_default()
+                            }
+                        })
+                        .unwrap_or_default();
                     if let Ok(ev_opt) = coordinator.delete_session_locked(&guard, &tid, false).await {
                         if ev_opt.is_some() {
                             sessions_written += 1;
+                            if !orphan_folder.is_empty() {
+                                closed_worktree_candidates.push(ClosedWorktreeCandidate {
+                                    tab_id: tid.clone(),
+                                    folder: orphan_folder,
+                                });
+                            }
                         }
                         cur_sessions.remove(&tid);
                         did_local_mutate = true;
@@ -3592,6 +3675,7 @@ pub async fn reconcile_local_with_coordinator(
             missing_prune_due_at,
             live_claim_due_at,
             title_settle_due_at,
+            closed_worktree_candidates,
         }
     }
     .instrument(span)
@@ -11909,5 +11993,189 @@ mod tests {
         assert!(!rstate.prior_agent_by_term.contains_key("t-race"));
         drop(st);
         drop(mock);
+    }
+
+    #[tokio::test]
+    async fn orphan_close_emits_managed_worktree_cleanup_and_skips_explicit_delete_or_archived() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wt_base = dir.path().join("managed-wts");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let mut full = vec!["-c", "commit.gpgsign=false"];
+            full.extend_from_slice(args);
+            let o = std::process::Command::new("git")
+                .args(&full)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        run_g(&repo, &["init", "-q"]);
+        run_g(&repo, &["config", "user.email", "qa@example.com"]);
+        run_g(&repo, &["config", "user.name", "QA"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_g(&repo, &["add", "."]);
+        run_g(&repo, &["commit", "--no-gpg-sign", "-q", "-m", "init"]);
+
+        let wt_close = wt_base.join("repo/wt-close");
+        let wt_arch = wt_base.join("repo/wt-arch");
+        let wt_del_off = wt_base.join("repo/wt-del-off");
+        for (p, br) in [
+            (&wt_close, "br-close"),
+            (&wt_arch, "br-arch"),
+            (&wt_del_off, "br-del-off"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            run_g(
+                &repo,
+                &["worktree", "add", "-q", "-b", br, &p.to_string_lossy()],
+            );
+        }
+
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        store
+            .update_settings_patch(
+                json!({ "worktreeBaseDir": wt_base.to_string_lossy() })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let events = EventBus::new(64);
+        let tab_locks = Arc::new(TabLockRegistry::new());
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".to_string()),
+        ));
+
+        // Live tab in managed wt_close whose shell temporarily cd'd to /tmp
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-close",
+                    "name": "repo",
+                    "folder": wt_close.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-close",
+                        "name": "1",
+                        "root": { "id": "p-close", "type": "block", "content": { "terminal": "t-close" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-close",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "status": null,
+                "cwd": dir.path().to_string_lossy(),
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        let mut arch_row = seed_row("tb-arch", now - 20_000);
+        arch_row.workspace_folder = wt_arch.to_string_lossy().into_owned();
+        arch_row.shelf_state = "archived".into();
+        arch_row.settled_at = Some(now - 10_000);
+        arch_row.archived_at = Some(now - 10_000);
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(arch_row))
+            .unwrap();
+
+        let mut del_row = seed_row("tb-del-off", now - 20_000);
+        del_row.workspace_folder = wt_del_off.to_string_lossy().into_owned();
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(del_row))
+            .unwrap();
+        // Simulate explicit session.delete (with worktreeOnDelete=false -> deleted_tabs tombstone exists)
+        store.delete_session("tb-del-off").unwrap();
+
+        let mut rstate = ReconcileState::default();
+        let out1 = reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(out1.closed_worktree_candidates.is_empty());
+        let (close_sess, _) = store.get_session("tb-close").unwrap().unwrap();
+        assert_eq!(
+            normalize_folder(close_sess.workspace_folder()),
+            normalize_folder(&wt_close.to_string_lossy()),
+            "managed sp.folder anchors workspace_folder even if shell cd'd elsewhere"
+        );
+
+        // User closes the tab directly (e.g. Cmd+W / exit)
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({ "spaces": [] });
+            st.doc_version += 1;
+            st.terminals.clear();
+        }
+        core_client.refresh_all().await.unwrap();
+
+        // Tick at t=0 of disappearance -> grace period, not pruned yet
+        let out2 = reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(out2.closed_worktree_candidates.is_empty());
+        assert!(store.get_session("tb-close").unwrap().is_some());
+        assert!(wt_close.exists());
+
+        // Backdate past 5s grace -> orphan pruned and candidate emitted only for tb-close
+        if let Some(ts) = rstate.first_missing_at_by_tab.get_mut("tb-close") {
+            *ts -= 6_000;
+        }
+        let out3 = reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(store.get_session("tb-close").unwrap().is_none());
+        assert!(store.get_session("tb-arch").unwrap().is_some());
+        assert_eq!(out3.closed_worktree_candidates.len(), 1);
+        assert_eq!(out3.closed_worktree_candidates[0].tab_id, "tb-close");
+
+        let cleanup_res = crate::workers::scheduler::cleanup_closed_session_worktrees(
+            &store,
+            &core_client,
+            &out3.closed_worktree_candidates,
+        )
+        .await;
+        assert_eq!(cleanup_res, vec![("tb-close".into(), true, "removed")]);
+        assert!(!wt_close.exists());
+        assert!(wt_arch.exists(), "archived session worktree must remain");
+        assert!(
+            wt_del_off.exists(),
+            "explicitly deleted session worktree must not be bypassed by orphan prune"
+        );
     }
 }
