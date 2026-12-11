@@ -10,6 +10,7 @@
     "cmd-shift-h": "keep-header.open_project_home",
     "cmd-shift-s": "keep-header.toggle_settle",
     "cmd-alt-z": "keep-header.open_snooze",
+    "cmd-shift-m": "keep-header.open_handoff",
     "cmd-alt-p": "keep-header.toggle_pin"
   }
 }

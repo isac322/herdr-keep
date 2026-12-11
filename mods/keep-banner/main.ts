@@ -21,12 +21,14 @@ import {
   unsettleThread,
   dismissWoke,
   resumeThread,
+  handoffDismissBanner,
   formatLocalMachineScope,
   reconnectDaemon,
   refreshDaemonPeers,
   openSettingsDialog,
   CLIENT_SCHEMA_VERSION,
   zedBtn,
+  zedPill,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -64,6 +66,7 @@ export default class KeepBanner extends View {
       let iconColor: Color = c.muted;
       let textColor: Color = c.fg;
       let msg = "";
+      let inlinePill: Element | null = null;
       let primaryBtn: Element | null = null;
       let secondaryBtn: Element | null = null;
 
@@ -255,6 +258,38 @@ export default class KeepBanner extends View {
             minW: 72,
             onClick: () => dismissWoke(tabId),
           });
+        } else if (model.kind === "handoff_done" || model.kind === "handoff_info") {
+          const hb = sess?.handoffBanner;
+          const fromHost = hb?.fromMachine || localHost;
+          if (model.kind === "handoff_info") {
+            bg = c.accentSurface;
+            iconName = "info";
+            iconColor = c.accentText;
+            textColor = c.accentText;
+            msg = t("banner.handoffInfoTitle", { from: fromHost });
+            inlinePill = zedPill(c, {
+              id: "banner-handoff-pill",
+              label: t("banner.handoffInfoPill"),
+              tone: "neutral",
+              size: "xs",
+            });
+          } else {
+            bg = c.doneSurface;
+            iconName = "circle-check";
+            iconColor = c.done;
+            textColor = c.done;
+            msg = t("banner.handoffDoneTitle", { from: fromHost });
+          }
+          primaryBtn = zedBtn(c, {
+            id: "banner-primary-act",
+            label: t("common.dismiss"),
+            variant: "default",
+            size: "sm",
+            minW: 72,
+            onClick: () => {
+              void handoffDismissBanner(tabId);
+            },
+          });
         }
       }
 
@@ -274,7 +309,8 @@ export default class KeepBanner extends View {
             .items_center()
             .min_w(0)
             .child(svg(I(iconName)).w(16).h(16).flex_none().text_color(iconColor))
-            .child(flexTruncateText(msg, { size: UI.fsControl, weight: "medium", color: textColor }))
+            .child(flexTruncateText(msg, { size: UI.fsControl, weight: "medium", color: textColor, flex: false }))
+            .when(Boolean(inlinePill), (el) => el.child(inlinePill!))
         )
         .child(
           h_flex()

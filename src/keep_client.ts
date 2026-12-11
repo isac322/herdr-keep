@@ -1827,6 +1827,54 @@ export class KeepClient {
     );
   }
 
+  handoffPreflight(params: Record<string, any>, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.preflight",
+      { ...toTargetParams(target), ...params },
+      { timeoutMs: this._rpcTimeout(target, 20000) }
+    );
+  }
+
+  handoffStart(params: Record<string, any>, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.start",
+      { ...toTargetParams(target), ...params },
+      { timeoutMs: this._rpcTimeout(target, 60000) }
+    );
+  }
+
+  handoffCancel(transferId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.cancel",
+      { ...toTargetParams(target), transfer_id: transferId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  handoffRetry(transferId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.retry",
+      { ...toTargetParams(target), transfer_id: transferId },
+      { timeoutMs: this._rpcTimeout(target, 60000) }
+    );
+  }
+
+  handoffStatus(transferId: string | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.status",
+      { ...toTargetParams(target), ...(transferId ? { transfer_id: transferId } : {}) },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  handoffDismissBanner(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "session.handoff.dismiss_banner",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
   upsertProject(proj: Record<string, any>, target: KeepTarget = null): Promise<any> {
     return this.request(
       "project.upsert",

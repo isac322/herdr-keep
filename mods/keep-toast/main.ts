@@ -243,7 +243,16 @@ export default class KeepToast extends View {
           ? t("toast.sessionEnded")
           : (p.title ?? "");
       const body = ended ? t("toast.sessionEndedBody") : p.body;
-      const level: ToastLevel = ended ? "info" : p.level;
+      const handoffStatus = typeof p.keep?.handoffStatus === "string" ? p.keep.handoffStatus : null;
+      const level: ToastLevel = ended
+        ? "info"
+        : handoffStatus === "handoff_done"
+          ? "success"
+          : handoffStatus === "handoff_info"
+            ? "info"
+            : handoffStatus === "handoff_failed"
+              ? "error"
+              : p.level;
       const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
       return this.frame(c, p)
         .child(

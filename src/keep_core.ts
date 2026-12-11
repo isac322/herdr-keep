@@ -37,6 +37,8 @@ import type {
   DaemonPeer,
   DaemonStatus,
   DormantSnapshot,
+  HandoffPreflightReport,
+  HandoffTransferView,
   KeepClientStatusInfo,
   KeepCx,
   KeepRpcEvent,
@@ -50,6 +52,7 @@ import type {
   ResolvedSession,
   SessionAttention,
   SessionGuards,
+  SessionHandoffSettings,
   SessionResidency,
   SessionShelf,
   SessionSnapshot,
@@ -594,6 +597,21 @@ export function openPrsDialog(props: Record<string, any> = {}): string {
     frame: "none",
     width: 1,
     height: 1,
+    props,
+  });
+}
+
+export function openHandoffPopup(
+  pressState: { bounds?: any; suppressOpen?: boolean } | null | undefined,
+  props: Record<string, any> = {},
+  triggerId = "hdr-handoff-btn"
+): boolean {
+  return toggleAnchoredPopup({
+    triggerId,
+    pressState,
+    mod: "keep-handoff",
+    width: 288,
+    align: "right",
     props,
   });
 }
@@ -1818,7 +1836,20 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "language",
 ]);
 
-export const PROJECT_OVERRIDE_MAP_KEYS = ["projectCleanupOverrides", "projectGitAutoFetchOverrides"] as const;
+export const DEFAULT_SESSION_HANDOFF: SessionHandoffSettings = {
+  mode: "auto",
+  sourceDisposition: "settle_unload",
+  codeScope: "working_tree",
+  crossAgentFallback: true,
+  gitignoredPolicy: "prompt",
+  gitignoredPatterns: [],
+};
+
+export const PROJECT_OVERRIDE_MAP_KEYS = [
+  "projectCleanupOverrides",
+  "projectGitAutoFetchOverrides",
+  "projectHandoffOverrides",
+] as const;
 type ProjectOverrideMapKey = (typeof PROJECT_OVERRIDE_MAP_KEYS)[number];
 type ProjectOverrideDeltas = Partial<Record<ProjectOverrideMapKey, Record<string, any>>>;
 
@@ -1831,6 +1862,7 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
+  "sessionHandoff",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1854,6 +1886,7 @@ export const FLEET_SYNCED_KEYS = [
   "snoozeWakePolicy",
   "worktreeCleanup",
   "gitAutoFetchMinutes",
+  "sessionHandoff",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1888,6 +1921,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "worktreeCleanup.worktreeKeepWhen",
   "settledThreadCleanupAction",
   "gitAutoFetchMinutes",
+  "sessionHandoff",
   "prPollSeconds",
   "workingHysteresisMs",
   "projectsBaseDir",
@@ -1914,6 +1948,7 @@ export const MACHINE_SCOPED_KEYS = [
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
+  "sessionHandoff",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1960,6 +1995,8 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   projectCleanupOverrides: {},
   gitAutoFetchMinutes: 15,
   projectGitAutoFetchOverrides: {},
+  sessionHandoff: DEFAULT_SESSION_HANDOFF,
+  projectHandoffOverrides: {},
   settledThreadCleanupAction: "delete_thread",
   unloadSettledWhenIdle: true,
   unloadGraceSeconds: 10,
@@ -2001,6 +2038,9 @@ function cloneMachineSettingsMap(rawMap: Record<string, any> | null | undefined)
     if (v.worktreeCleanup && typeof v.worktreeCleanup === "object") {
       entry.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...v.worktreeCleanup };
     }
+    if (v.sessionHandoff && typeof v.sessionHandoff === "object") {
+      entry.sessionHandoff = { ...DEFAULT_SESSION_HANDOFF, ...v.sessionHandoff };
+    }
     out[k] = entry;
   }
   return out;
@@ -2019,6 +2059,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   const r = raw && typeof raw === "object" ? (raw as Record<string, any>) : null;
   const s: ResolvedKeepSettings = { ...DEFAULT_SETTINGS, ...(r || {}) };
   s.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...(r?.worktreeCleanup || {}) };
+  s.sessionHandoff = { ...DEFAULT_SESSION_HANDOFF, ...(r?.sessionHandoff || {}) };
   for (const key of PROJECT_OVERRIDE_MAP_KEYS) s[key] = { ...(r?.[key] || {}) };
   s.machineSettings = cloneMachineSettingsMap(r?.machineSettings);
   if (!Array.isArray(s.snoozePresets) || s.snoozePresets.length === 0) {
@@ -5230,6 +5271,8 @@ function normalizeSessionView(
     recentFailedChildren: normFailed,
     guards:
       raw.guards && typeof raw.guards === "object" ? { ...EMPTY_SESSION_GUARDS, ...raw.guards } : EMPTY_SESSION_GUARDS,
+    handoffLineage: raw.handoffLineage ?? null,
+    handoffBanner: raw.handoffBanner ?? null,
     ...(raw.detachedTerminal && childMachine
       ? { detachedTerminal: remoteScopedTabKey(childMachine, raw.detachedTerminal) }
       : {}),
@@ -5491,6 +5534,15 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     if (mergedMachines) d.machines = mergedMachines;
     if (mergedCleanup) d.cleanup = { ...d.cleanup, ...mergedCleanup };
     d.cleanupByMachine = { ...(d.cleanupByMachine || {}), ...mergedCleanupByMachine };
+    const nextHandoffs: Record<string, HandoffTransferView> = {};
+    for (const mSnap of Object.values(machinesMap)) {
+      if (Array.isArray((mSnap as any)?.active_handoffs)) {
+        for (const tr of (mSnap as any).active_handoffs) {
+          if (tr?.id) nextHandoffs[tr.id] = tr;
+        }
+      }
+    }
+    d.activeHandoffs = nextHandoffs;
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, mergedSessions);
 
@@ -5591,6 +5643,13 @@ function applySingleMachineSnapshot(
         [mk]: { ...(d.cleanupByMachine?.[mk] || {}), ...mSnap.cleanup },
       };
       if (isLocal) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
+    }
+    if (Array.isArray(mSnap.active_handoffs)) {
+      const nextHandoffs = { ...(d.activeHandoffs || {}) };
+      for (const tr of mSnap.active_handoffs) {
+        if (tr?.id) nextHandoffs[tr.id] = tr;
+      }
+      d.activeHandoffs = nextHandoffs;
     }
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostSessions);
@@ -5843,6 +5902,10 @@ async function syncSnapshotFromDaemon(
             mutateState((d) => {
               d.machines = ev.data.machines;
             });
+            continue;
+          }
+          if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
+            applyHandoffUpdatedEvent(ev.data.transfer);
             continue;
           }
           if (ev.event !== "state.patch" && ev.event !== "session.upserted" && ev.event !== "session.removed") {
@@ -6186,6 +6249,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         ev.event === "state.patch" ||
         ev.event === "session.upserted" ||
         ev.event === "session.removed" ||
+        (ev.event === "handoff.updated" && Boolean(ev.data?.transfer?.id)) ||
         (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) ||
         (ev.event === "cleanup.status" && ev.data?.cleanup)
       ) {
@@ -6275,6 +6339,8 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       mutateState((d) => {
         d.machines = ev.data.machines;
       });
+    } else if (ev.event === "handoff.updated" && ev.data?.transfer?.id) {
+      applyHandoffUpdatedEvent(ev.data.transfer);
     } else if (ev.event === "cleanup.status" && ev.data?.cleanup) {
       mutateState((d) => {
         const evMachine = ev.data?.machine ?? ev.machine ?? null;
@@ -6708,6 +6774,7 @@ type KeepDomainState = {
   prCache: Record<string, any>;
   gitCache: Record<string, any>;
   machines: any[];
+  activeHandoffs: Record<string, HandoffTransferView>;
 };
 
 function sanitizeDomainStateShape(raw: any): KeepDomainState {
@@ -6720,6 +6787,7 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
       prCache: raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
       gitCache: raw.gitCache && typeof raw.gitCache === "object" ? raw.gitCache : {},
       machines: Array.isArray(raw.machines) ? raw.machines : [],
+      activeHandoffs: cloneShallowMap(raw.activeHandoffs),
     };
   }
   return {
@@ -6730,6 +6798,7 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
     prCache: {},
     gitCache: {},
     machines: [],
+    activeHandoffs: {},
   };
 }
 
@@ -6776,6 +6845,7 @@ function withStateBatch(fn: () => void): void {
       prCache: { ...(raw.prCache || {}) },
       gitCache: { ...(raw.gitCache || {}) },
       machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
+      activeHandoffs: cloneShallowMap(raw.activeHandoffs),
     };
   }
   _stateBatchDepth++;
@@ -6817,6 +6887,7 @@ export function getState(): KeepState {
     prCache: raw.prCache,
     gitCache: raw.gitCache,
     machines: raw.machines,
+    activeHandoffs: raw.activeHandoffs,
   };
   if (snap) snap.core.state = res;
   return res;
@@ -6859,6 +6930,7 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
     prCache: { ...(raw.prCache || {}) },
     gitCache: { ...(raw.gitCache || {}) },
     machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
+    activeHandoffs: cloneShallowMap(raw.activeHandoffs),
   };
   const res = fn(draft);
   const next = res === undefined ? draft : res;
@@ -7613,6 +7685,7 @@ export function resolveBannerViewModel(
     }) || null;
 
   const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
+  const activeHandoffHere = activeFocused?.tab ? getActiveHandoffForTab(activeFocused.tab, nextState) : null;
   let sessionBanner: BannerModel["sessionBanner"] = null;
   if (!homeOpen && curSession && activeFocused?.tab) {
     const isWorkingEff = Boolean(curSession.isWorkingEffective);
@@ -7629,6 +7702,20 @@ export function resolveBannerViewModel(
         tabId: activeFocused.tab,
         session: curSession,
         isUnloaded: curSession.residency === "unloaded",
+      };
+    } else if (activeHandoffHere && tabHasDormantPane) {
+      sessionBanner = null;
+    } else if (
+      !tabHasDormantPane &&
+      curSession.handoffBanner &&
+      !curSession.handoffBanner.dismissed &&
+      curSession.shelf !== "settled" &&
+      curSession.shelf !== "archived"
+    ) {
+      sessionBanner = {
+        kind: curSession.handoffBanner.tone === "info" ? "handoff_info" : "handoff_done",
+        tabId: activeFocused.tab,
+        session: curSession,
       };
     } else if (!tabHasDormantPane && curSession.shelf === "snoozed" && curSession.snoozedUntil) {
       sessionBanner = {
@@ -13565,4 +13652,160 @@ export async function createNewThread({
     });
   }
   return { ok: true };
+}
+
+const _handoffNotifiedIds = new Set<string>();
+
+function applyHandoffUpdatedEvent(tr: HandoffTransferView): void {
+  if (!tr?.id) return;
+  const prev = rawDomainState().activeHandoffs?.[tr.id] || null;
+  mutateState((d) => {
+    d.activeHandoffs = { ...(d.activeHandoffs || {}), [tr.id]: tr };
+  });
+
+  const terminalStatus = tr.status === "completed" || tr.status === "failed";
+  const wasActive = !prev || !["completed", "failed", "cancelled"].includes(prev.status);
+  if (!terminalStatus || !wasActive || _handoffNotifiedIds.has(tr.id) || checking()) return;
+  _handoffNotifiedIds.add(tr.id);
+
+  const focusTab = typeof focused === "function" ? focused()?.tab : null;
+  const targetTab = tr.targetTabId || tr.srcTabId;
+  if (tr.status === "completed") {
+    const isInfo = Boolean(tr.usedFallback);
+    if (focusTab && focusTab === targetTab && hostWindow()?.active !== false) return;
+    notify({
+      title: isInfo
+        ? t("toast.handoffInfo", { target: tr.targetMachine })
+        : t("toast.handoffDone", { target: tr.targetMachine }),
+      body: `${tr.title} · ${tr.targetAgent || tr.agent}`,
+      level: "info",
+      action: targetTab ? { name: "tab.select", args: { id: targetTab } } : undefined,
+      keep: {
+        tabId: targetTab,
+        handoffStatus: isInfo ? "handoff_info" : "handoff_done",
+        transferId: tr.id,
+        targetMachine: tr.targetMachine,
+        usedFallback: isInfo,
+      },
+    } as unknown as Parameters<typeof notify>[0]);
+  } else if (tr.status === "failed") {
+    notify({
+      title: t("toast.handoffFailed", { target: tr.targetMachine }),
+      body: tr.failReason || tr.title,
+      level: "error",
+      action: { name: "tab.select", args: { id: tr.srcTabId } },
+      keep: {
+        tabId: tr.srcTabId,
+        handoffStatus: "handoff_failed",
+        transferId: tr.id,
+        targetMachine: tr.targetMachine,
+      },
+    } as unknown as Parameters<typeof notify>[0]);
+  }
+}
+
+export function getActiveHandoffForTab(
+  tabId: string | null | undefined,
+  stArg: KeepState | null = null
+): HandoffTransferView | null {
+  const bare = normalizeTabId(tabId);
+  if (!bare) return null;
+  const st = stArg || getState();
+  const map = st.activeHandoffs || {};
+  let latest: HandoffTransferView | null = null;
+  for (const tr of Object.values(map)) {
+    if (!tr) continue;
+    if (normalizeTabId(tr.srcTabId) !== bare && tr.srcTabId !== tabId) continue;
+    if (!["queued_busy", "running", "staged", "activated", "failed"].includes(tr.status)) continue;
+    if (!latest || (tr.updatedAtMs || 0) >= (latest.updatedAtMs || 0)) latest = tr;
+  }
+  return latest;
+}
+
+export function getHandoffTransfer(
+  transferId: string | null | undefined,
+  stArg: KeepState | null = null
+): HandoffTransferView | null {
+  if (!transferId) return null;
+  const st = stArg || getState();
+  return st.activeHandoffs?.[transferId] || null;
+}
+
+export async function handoffPreflight(params: {
+  tabId: string;
+  srcMachine?: string | null;
+  targetMachine: string;
+  mode?: string | null;
+  codeScope?: string | null;
+  crossAgentFallback?: boolean | null;
+  includeGitignored?: string[];
+}): Promise<HandoffPreflightReport> {
+  return (await sendDaemonRpc((c) =>
+    c.handoffPreflight({
+      tab_id: wireTabIdForMachine(params.tabId, params.srcMachine || null),
+      src_machine: params.srcMachine || null,
+      target_machine: params.targetMachine,
+      ...(params.mode ? { mode: params.mode } : {}),
+      ...(params.codeScope ? { code_scope: params.codeScope } : {}),
+      ...(typeof params.crossAgentFallback === "boolean" ? { cross_agent_fallback: params.crossAgentFallback } : {}),
+      ...(Array.isArray(params.includeGitignored) ? { include_gitignored: params.includeGitignored } : {}),
+    })
+  )) as HandoffPreflightReport;
+}
+
+export async function handoffStart(params: {
+  tabId: string;
+  srcMachine?: string | null;
+  targetMachine: string;
+  mode?: string | null;
+  sourceDisposition?: string | null;
+  codeScope?: string | null;
+  crossAgentFallback?: boolean | null;
+  targetAgent?: string | null;
+  includeGitignored?: string[];
+  waitForIdle?: boolean;
+  cleanHandoff?: boolean;
+}): Promise<{ transfer: HandoffTransferView }> {
+  const res = (await sendDaemonRpc((c) =>
+    c.handoffStart({
+      tab_id: wireTabIdForMachine(params.tabId, params.srcMachine || null),
+      src_machine: params.srcMachine || null,
+      target_machine: params.targetMachine,
+      ...(params.mode ? { mode: params.mode } : {}),
+      ...(params.sourceDisposition ? { source_disposition: params.sourceDisposition } : {}),
+      ...(params.codeScope ? { code_scope: params.codeScope } : {}),
+      ...(typeof params.crossAgentFallback === "boolean" ? { cross_agent_fallback: params.crossAgentFallback } : {}),
+      ...(params.targetAgent ? { target_agent: params.targetAgent } : {}),
+      ...(Array.isArray(params.includeGitignored) ? { include_gitignored: params.includeGitignored } : {}),
+      wait_for_idle: Boolean(params.waitForIdle),
+      clean_handoff: Boolean(params.cleanHandoff),
+    })
+  )) as { transfer: HandoffTransferView };
+  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+  return res;
+}
+
+export async function handoffCancel(transferId: string): Promise<{ transfer: HandoffTransferView }> {
+  const res = (await sendDaemonRpc((c) => c.handoffCancel(transferId))) as { transfer: HandoffTransferView };
+  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+  return res;
+}
+
+export async function handoffRetry(transferId: string): Promise<{ transfer: HandoffTransferView }> {
+  const res = (await sendDaemonRpc((c) => c.handoffRetry(transferId))) as { transfer: HandoffTransferView };
+  if (res?.transfer?.id) applyHandoffUpdatedEvent(res.transfer);
+  return res;
+}
+
+export async function handoffDismissBanner(tabId: string): Promise<any> {
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  const res = await sendDaemonRpc((c) =>
+    c.handoffDismissBanner(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine))
+  );
+  if (res?.session) {
+    applyLifecycleSession(metaKey, machine, res.session as SessionView);
+  }
+  return res;
 }

@@ -1,0 +1,4014 @@
+pub mod agents;
+pub mod git_bundle;
+pub mod preflight;
+pub mod stream;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{Mutex, Notify};
+
+use crate::core_client::TerminalRunOpts;
+use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
+use crate::hub::{Hub, RpcErr};
+use crate::protocol::domain::{
+    AgentRuntimeInfo, DomainEvent, DomainRequest, HandoffBanner, HandoffGitignoredCandidate,
+    HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
+    PrInfoRecord, SessionSnapshot, TargetSpec,
+};
+use crate::store::{now_ms, MutationPolicy, PendingPrRow};
+use crate::workers::reconciler::{
+    build_keep_dormant_root, build_terminal_spawn_labels, collect_doc_terminal_ids,
+    detect_terminal_agent_kind, insert_tab_into_doc_or_recreate_space, normalize_tab_id,
+    random_hex_id, scrub_doc_after_tab_removed,
+};
+
+use agents::{
+    build_dual_layer_handoff_docs, capture_agent_state, check_gh_authenticated_fast,
+    current_arch_name, current_os_name, fallback_discover_transcript, finalize_source_agent_state,
+    home_dir, materialize_agent_on_target, probe_installed_agents_fast,
+    resolve_effective_handoff_agent, AgentCaptureManifest, AgentMaterializeResult,
+};
+use git_bundle::{
+    canonicalize_path_or_self, capture_git_bundle_zero_mutation, collect_candidate_shas,
+    detect_git_common_dir, detect_git_root, filter_existing_shas, git_stdout,
+    is_clean_existing_worktree, list_checked_out_branches, list_gitignored_candidates,
+    pack_selected_gitignored, restore_git_bundle_on_target, GitCaptureManifest,
+};
+use preflight::evaluate_preflight;
+use stream::{
+    append_stream_chunk, cleanup_staged_transfer_dir, prepare_stream_token,
+    send_file_over_ssh_stream, staged_artifact_path,
+};
+
+const MAX_LOG_ENTRIES: usize = 80;
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const BUSY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartParams {
+    tab_id: String,
+    src_machine: Option<String>,
+    target_machine: String,
+    mode: Option<String>,
+    source_disposition: Option<String>,
+    code_scope: Option<String>,
+    cross_agent_fallback: Option<bool>,
+    target_agent: Option<String>,
+    include_gitignored: Vec<String>,
+    wait_for_idle: bool,
+    clean_handoff: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalCaptureState {
+    transfer_id: String,
+    tab_id: String,
+    space_id: String,
+    prev_doc_root: Option<Value>,
+    live_terminal_ids: Vec<String>,
+    git_manifest: Option<GitCaptureManifest>,
+    agent_manifest: AgentCaptureManifest,
+    bundle_path: Option<String>,
+    bundle_sha256: String,
+    bundle_bytes: u64,
+    gitignored_path: Option<String>,
+    gitignored_sha256: String,
+    gitignored_bytes: u64,
+    agent_tgz_path: Option<String>,
+    agent_tgz_sha256: String,
+    agent_tgz_bytes: u64,
+    transcript_id: String,
+    transcript_file: String,
+    agent: String,
+    title: String,
+    branch: Option<String>,
+    src_cwd: String,
+    space_name: String,
+    space_folder: String,
+    tracked_prs: Vec<PendingPrRow>,
+    pr_cache_records: Vec<PrInfoRecord>,
+    snapshot: Option<SessionSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetRollbackRecord {
+    transfer_id: String,
+    created_worktree: Option<String>,
+    main_repo: Option<String>,
+    handoff_dir: Option<String>,
+    spawned_terminal: Option<String>,
+    target_tab_id: Option<String>,
+    recreated_space_id: Option<String>,
+}
+
+struct TransferRuntime {
+    cancel_requested: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    src_machine: String,
+    target_machine: String,
+}
+
+#[derive(Default)]
+pub struct HandoffManager {
+    runtimes: Mutex<HashMap<String, Arc<TransferRuntime>>>,
+}
+
+impl HandoffManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn preflight(&self, hub: &Arc<Hub>, params: Value) -> Result<Value, RpcErr> {
+        let req: StartParams = serde_json::from_value(params.clone())
+            .or_else(|_| {
+                Ok::<_, serde_json::Error>(StartParams {
+                    tab_id: params
+                        .get("tabId")
+                        .or_else(|| params.get("tab_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    src_machine: params
+                        .get("srcMachine")
+                        .or_else(|| params.get("src_machine"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    target_machine: params
+                        .get("targetMachine")
+                        .or_else(|| params.get("target_machine"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    mode: params
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    code_scope: params
+                        .get("codeScope")
+                        .or_else(|| params.get("code_scope"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    cross_agent_fallback: params
+                        .get("crossAgentFallback")
+                        .or_else(|| params.get("cross_agent_fallback"))
+                        .and_then(|v| v.as_bool()),
+                    include_gitignored: params
+                        .get("includeGitignored")
+                        .or_else(|| params.get("include_gitignored"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    ..Default::default()
+                })
+            })
+            .map_err(|e| RpcErr::invalid_params(format!("Invalid preflight params: {}", e)))?;
+
+        let tab_id = req.tab_id.trim().to_string();
+        if tab_id.is_empty() {
+            return Err(RpcErr::invalid_params("tabId is required"));
+        }
+        let target_machine = req.target_machine.trim().to_string();
+        if target_machine.is_empty() {
+            return Err(RpcErr::invalid_params("targetMachine is required"));
+        }
+
+        let src_machine = normalize_machine_arg(hub, req.src_machine.as_deref()).await;
+        let is_src_local = is_machine_local(hub, &src_machine).await;
+
+        let src_probe = if is_src_local {
+            self.collect_local_source_summary(hub, &tab_id, true)
+                .await?
+        } else {
+            hub.call_peer_domain_request(
+                &src_machine,
+                DomainRequest::HandoffPeerProbe {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.clone()),
+                    },
+                    payload: json!({
+                        "tabId": tab_id,
+                        "includeGitignored": true,
+                    }),
+                },
+            )
+            .await?
+        };
+
+        let src_cwd_str = src_probe
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let src_os = src_probe
+            .get("os")
+            .and_then(|v| v.as_str())
+            .unwrap_or("macos")
+            .to_string();
+        let agent = src_probe
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("shell")
+            .to_string();
+        let is_busy = src_probe
+            .get("isBusy")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let busy_children = src_probe
+            .get("busyChildren")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let repo_identity = src_probe
+            .get("repoIdentity")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let branch = src_probe
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let used_mcps: Vec<String> = src_probe
+            .get("usedMcps")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let tracked_paths: Vec<String> = src_probe
+            .get("trackedPathsSample")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let estimated_payload_bytes = src_probe
+            .get("estimatedBytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let gitignored_candidates: Vec<HandoffGitignoredCandidate> = src_probe
+            .get("gitignoredCandidates")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        // Read handoff settings (global + project override)
+        let (mode, source_disposition, code_scope, cross_agent_fallback, include_gitignored_cfg) =
+            resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd_str, &req);
+
+        // Probe target peer (also discovers existing project folder / worktree reuse on Target B)
+        let is_dst_local = is_machine_local(hub, &target_machine).await;
+        let target_peer_status = if is_dst_local {
+            Some(build_local_peer_status(hub).await)
+        } else {
+            hub.peer_status(&target_machine).await
+        };
+
+        let target_probe = if is_dst_local {
+            self.collect_local_target_probe(
+                hub,
+                repo_identity.as_deref(),
+                branch.as_deref(),
+                &src_cwd_str,
+                &[],
+            )
+            .await
+        } else if target_peer_status
+            .as_ref()
+            .is_some_and(|p| p.state == "connected")
+        {
+            hub.call_peer_domain_request(
+                &target_machine,
+                DomainRequest::HandoffPeerProbe {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(target_machine.clone()),
+                    },
+                    payload: json!({
+                        "repoIdentity": repo_identity,
+                        "branch": branch,
+                        "srcCwd": src_cwd_str,
+                    }),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
+
+        let target_cwd_preview = target_probe
+            .get("targetCwdPreview")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                infer_target_cwd_preview(&target_peer_status, &src_cwd_str, branch.as_deref())
+            });
+        let reuse_worktree = target_probe
+            .get("reuseWorktree")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut report: HandoffPreflightReport = evaluate_preflight(
+            &tab_id,
+            &src_machine,
+            &target_machine,
+            target_peer_status.as_ref(),
+            &src_os,
+            Path::new(&src_cwd_str),
+            &agent,
+            &mode,
+            &source_disposition,
+            &code_scope,
+            cross_agent_fallback,
+            req.target_agent.as_deref(),
+            is_busy,
+            busy_children,
+            &used_mcps,
+            target_cwd_preview,
+            reuse_worktree,
+            None,
+            &tracked_paths,
+            &include_gitignored_cfg,
+        );
+        report.estimated_bytes = report.estimated_bytes.max(estimated_payload_bytes);
+        report.gitignored_candidates = gitignored_candidates
+            .into_iter()
+            .map(|mut c| {
+                if include_gitignored_cfg.iter().any(|p| p == &c.path) {
+                    c.selected = true;
+                }
+                c
+            })
+            .collect();
+
+        serde_json::to_value(report)
+            .map_err(|e| RpcErr::internal_error(format!("serialize preflight: {}", e)))
+    }
+
+    pub async fn start(&self, hub: &Arc<Hub>, params: StartParamsInput) -> Result<Value, RpcErr> {
+        let tab_id = params.tab_id.trim().to_string();
+        if tab_id.is_empty() {
+            return Err(RpcErr::invalid_params("tabId is required"));
+        }
+        let target_machine = params.target_machine.trim().to_string();
+        if target_machine.is_empty() {
+            return Err(RpcErr::invalid_params("targetMachine is required"));
+        }
+        let src_machine = normalize_machine_arg(hub, params.src_machine.as_deref()).await;
+        if src_machine == target_machine
+            || (is_machine_local(hub, &src_machine).await
+                && is_machine_local(hub, &target_machine).await)
+        {
+            return Err(RpcErr::invalid_params(
+                "Source and destination machines must differ",
+            ));
+        }
+
+        // Prevent concurrent active handoffs for the same source tab
+        let bare_tab = normalize_tab_id(&tab_id);
+        let existing_active = hub
+            .store
+            .list_active_handoff_transfers()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|t| {
+                normalize_tab_id(&t.src_tab_id) == bare_tab
+                    && matches!(
+                        t.status.as_str(),
+                        "queued_busy" | "running" | "staged" | "activated"
+                    )
+            });
+        if let Some(ex) = existing_active {
+            return Err(RpcErr::new(
+                "handoff_in_progress",
+                format!(
+                    "Handoff {} is already in progress for tab {}",
+                    ex.id, tab_id
+                ),
+            ));
+        }
+
+        let transfer_id = format!("hoff_{}", &random_hex_id("")[..16]);
+        let start_req = StartParams {
+            tab_id: tab_id.clone(),
+            src_machine: Some(src_machine.clone()),
+            target_machine: target_machine.clone(),
+            mode: params.mode,
+            source_disposition: params.source_disposition,
+            code_scope: params.code_scope,
+            cross_agent_fallback: params.cross_agent_fallback,
+            target_agent: params.target_agent,
+            include_gitignored: params.include_gitignored,
+            wait_for_idle: params.wait_for_idle,
+            clean_handoff: params.clean_handoff,
+        };
+
+        // Quick metadata read for immediate optimistic UI view
+        let is_src_local = is_machine_local(hub, &src_machine).await;
+        let src_summary = if is_src_local {
+            self.collect_local_source_summary(hub, &tab_id, false)
+                .await?
+        } else {
+            hub.call_peer_domain_request(
+                &src_machine,
+                DomainRequest::HandoffPeerProbe {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.clone()),
+                    },
+                    payload: json!({ "tabId": tab_id, "includeGitignored": false }),
+                },
+            )
+            .await?
+        };
+        let space_id = src_summary
+            .get("spaceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let agent = src_summary
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("shell")
+            .to_string();
+        let title = src_summary
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tab_id)
+            .to_string();
+        let branch = src_summary
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let src_cwd = src_summary
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let repo_identity = src_summary
+            .get("repoIdentity")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (mode, source_disposition, code_scope, cross_agent_fallback, include_gitignored) =
+            resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd, &start_req);
+
+        // Save start_params for retry
+        let transfer_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        let _ = fs::create_dir_all(&transfer_dir);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&start_req) {
+            let _ = fs::write(transfer_dir.join("start_params.json"), bytes);
+        }
+
+        let is_busy = src_summary
+            .get("isBusy")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || src_summary
+                .get("busyChildren")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0;
+
+        let now = now_ms();
+        let view = HandoffTransferView {
+            id: transfer_id.clone(),
+            src_tab_id: tab_id.clone(),
+            src_space_id: space_id,
+            src_machine: src_machine.clone(),
+            target_machine: target_machine.clone(),
+            target_tab_id: None,
+            target_space_id: None,
+            target_cwd: None,
+            agent: agent.clone(),
+            target_agent: start_req
+                .target_agent
+                .clone()
+                .unwrap_or_else(|| agent.clone()),
+            title,
+            branch,
+            mode: mode.clone(),
+            method: if start_req.clean_handoff
+                || mode == "handoff_only"
+                || mode == "offline_summary"
+            {
+                "handoff_md".into()
+            } else {
+                "native".into()
+            },
+            status: if is_busy && start_req.wait_for_idle {
+                "queued_busy".into()
+            } else {
+                "running".into()
+            },
+            stage_idx: 0,
+            stage_pct: 5,
+            used_fallback: false,
+            fallback_reason: None,
+            commit_locked: false,
+            bytes_sent: 0,
+            bytes_total: 0,
+            started_at_ms: now,
+            updated_at_ms: now,
+            fail_reason: None,
+            logs: vec![HandoffLogEntry {
+                at_ms: now,
+                level: "info".into(),
+                text: format!(
+                    "Queued handoff {} -> {} ({}, {}, {})",
+                    src_machine, target_machine, mode, source_disposition, code_scope
+                ),
+            }],
+        };
+
+        hub.store
+            .upsert_handoff_transfer(&view)
+            .map_err(|e| RpcErr::internal_error(format!("persist transfer: {}", e)))?;
+        emit_transfer_event(hub, &view).await;
+
+        let rt = Arc::new(TransferRuntime {
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            src_machine,
+            target_machine,
+        });
+        {
+            let mut guard = self.runtimes.lock().await;
+            guard.insert(transfer_id.clone(), Arc::clone(&rt));
+        }
+
+        let hub_clone = Arc::clone(hub);
+        let mgr_req = StartParams {
+            mode: Some(mode),
+            source_disposition: Some(source_disposition),
+            code_scope: Some(code_scope),
+            cross_agent_fallback: Some(cross_agent_fallback),
+            include_gitignored,
+            ..start_req
+        };
+        let initial_view = view.clone();
+        tokio::spawn(async move {
+            hub_clone
+                .handoff
+                .execute_pipeline(hub_clone.clone(), initial_view, mgr_req, rt)
+                .await;
+        });
+
+        Ok(json!({ "transfer": view }))
+    }
+
+    pub async fn cancel(&self, hub: &Arc<Hub>, transfer_id: &str) -> Result<Value, RpcErr> {
+        let mut tr = hub
+            .store
+            .get_handoff_transfer(transfer_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .ok_or_else(|| {
+                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
+            })?;
+
+        if tr.commit_locked || tr.stage_idx >= 3 || tr.status == "completed" {
+            return Err(RpcErr::new(
+                "commit_boundary_locked",
+                "Cannot cancel handoff after Stage 4 commit boundary",
+            ));
+        }
+        if matches!(tr.status.as_str(), "cancelled" | "failed") {
+            return Ok(json!({ "transfer": tr }));
+        }
+
+        let rt_opt = {
+            let guard = self.runtimes.lock().await;
+            guard.get(transfer_id).cloned()
+        };
+        if let Some(rt) = rt_opt {
+            rt.cancel_requested.store(true, Ordering::SeqCst);
+            rt.cancel_notify.notify_waiters();
+            push_log(&mut tr, "warn", "Cancellation requested by user");
+            let _ = hub.store.upsert_handoff_transfer(&tr);
+            emit_transfer_event(hub, &tr).await;
+            Ok(json!({ "transfer": tr }))
+        } else {
+            // Daemon restarted while transfer was incomplete; clean up directly.
+            let _ = rollback_peer_or_local(hub, &tr.target_machine, &tr.id).await;
+            let _ = rollback_peer_or_local(hub, &tr.src_machine, &tr.id).await;
+            tr.status = "cancelled".into();
+            tr.updated_at_ms = now_ms();
+            push_log(
+                &mut tr,
+                "warn",
+                "Cancelled orphaned handoff and rolled back",
+            );
+            let _ = hub.store.upsert_handoff_transfer(&tr);
+            emit_transfer_event(hub, &tr).await;
+            Ok(json!({ "transfer": tr }))
+        }
+    }
+
+    pub async fn retry(&self, hub: &Arc<Hub>, transfer_id: &str) -> Result<Value, RpcErr> {
+        let prev = hub
+            .store
+            .get_handoff_transfer(transfer_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .ok_or_else(|| {
+                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
+            })?;
+
+        if !matches!(prev.status.as_str(), "failed" | "cancelled") {
+            return Err(RpcErr::invalid_params(format!(
+                "Cannot retry transfer {} in status {}",
+                transfer_id, prev.status
+            )));
+        }
+        let params_path =
+            transfer_work_dir(&hub.paths.state_dir, transfer_id).join("start_params.json");
+        let start_req: StartParams = fs::read(&params_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| StartParams {
+                tab_id: prev.src_tab_id.clone(),
+                src_machine: Some(prev.src_machine.clone()),
+                target_machine: prev.target_machine.clone(),
+                mode: Some(prev.mode.clone()),
+                target_agent: Some(prev.target_agent.clone()),
+                ..Default::default()
+            });
+        self.start(
+            hub,
+            StartParamsInput {
+                tab_id: start_req.tab_id,
+                src_machine: start_req.src_machine,
+                target_machine: start_req.target_machine,
+                mode: start_req.mode,
+                source_disposition: start_req.source_disposition,
+                code_scope: start_req.code_scope,
+                cross_agent_fallback: start_req.cross_agent_fallback,
+                target_agent: start_req.target_agent,
+                include_gitignored: start_req.include_gitignored,
+                wait_for_idle: start_req.wait_for_idle,
+                clean_handoff: start_req.clean_handoff,
+            },
+        )
+        .await
+    }
+
+    pub async fn status(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: Option<String>,
+    ) -> Result<Value, RpcErr> {
+        if let Some(id) = transfer_id {
+            let tr = hub
+                .store
+                .get_handoff_transfer(&id)
+                .map_err(|e| RpcErr::internal_error(e.to_string()))?
+                .ok_or_else(|| RpcErr::not_found(format!("Unknown handoff transfer {}", id)))?;
+            Ok(json!({ "transfer": tr }))
+        } else {
+            let list = hub
+                .store
+                .list_handoff_transfers()
+                .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+            Ok(json!({ "transfers": list }))
+        }
+    }
+
+    pub async fn dismiss_banner(&self, hub: &Arc<Hub>, tab_id: &str) -> Result<Value, RpcErr> {
+        let guard = hub.tab_locks.lock(tab_id).await;
+        let ctx = TransitionCtx {
+            now_ms: now_ms(),
+            working_hysteresis_ms: crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+            snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::Never,
+        };
+        let res = hub
+            .coordinator
+            .apply_locked(
+                &guard,
+                tab_id,
+                MutationPolicy::ExistingOnly,
+                &ctx,
+                |existing| {
+                    if existing.is_none() {
+                        return Err(crate::domain::DomainError::NotFound(tab_id.to_string()));
+                    }
+                    Ok((None, SessionEvent::DismissHandoffBanner))
+                },
+            )
+            .await
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+        Ok(json!({ "session": res.view, "changed": res.changed }))
+    }
+
+    // ------------------------------------------------------------------
+    // 4-Step Pipeline Execution
+    // ------------------------------------------------------------------
+    async fn execute_pipeline(
+        &self,
+        hub: Arc<Hub>,
+        mut view: HandoffTransferView,
+        req: StartParams,
+        rt: Arc<TransferRuntime>,
+    ) {
+        let outcome = self.run_pipeline_inner(&hub, &mut view, &req, &rt).await;
+        {
+            let mut guard = self.runtimes.lock().await;
+            guard.remove(&view.id);
+        }
+
+        if let Err(err_msg) = outcome {
+            let cancelled = rt.cancel_requested.load(Ordering::SeqCst);
+            let final_status = if cancelled { "cancelled" } else { "failed" };
+            push_log(
+                &mut view,
+                if cancelled { "warn" } else { "error" },
+                &err_msg,
+            );
+            view.status = final_status.into();
+            if !cancelled {
+                view.fail_reason = Some(err_msg.clone());
+            }
+            view.updated_at_ms = now_ms();
+            let _ = rollback_peer_or_local(&hub, &rt.target_machine, &view.id).await;
+            if !view.commit_locked {
+                let _ = rollback_peer_or_local(&hub, &rt.src_machine, &view.id).await;
+            }
+            let _ = hub.store.upsert_handoff_transfer(&view);
+            emit_transfer_event(&hub, &view).await;
+        }
+    }
+
+    async fn run_pipeline_inner(
+        &self,
+        hub: &Arc<Hub>,
+        view: &mut HandoffTransferView,
+        req: &StartParams,
+        rt: &Arc<TransferRuntime>,
+    ) -> Result<(), String> {
+        let src_machine = rt.src_machine.clone();
+        let dst_machine = rt.target_machine.clone();
+        let is_src_local = is_machine_local(hub, &src_machine).await;
+        let is_dst_local = is_machine_local(hub, &dst_machine).await;
+
+        // 0a. If Busy + wait_for_idle, wait up to 30s until session settles to idle/done
+        if view.status == "queued_busy" {
+            push_log(
+                view,
+                "info",
+                "Waiting for current agent turn to finish (max 30s)...",
+            );
+            emit_transfer_event(hub, view).await;
+            let deadline = tokio::time::Instant::now() + BUSY_WAIT_TIMEOUT;
+            loop {
+                if rt.cancel_requested.load(Ordering::SeqCst) {
+                    return Err("Handoff cancelled while waiting for turn to finish".into());
+                }
+                let probe = if is_src_local {
+                    self.collect_local_source_summary(hub, &req.tab_id, false)
+                        .await
+                        .map_err(|e| e.message)?
+                } else {
+                    hub.call_peer_domain_request(
+                        &src_machine,
+                        DomainRequest::HandoffPeerProbe {
+                            target: TargetSpec {
+                                target_core: None,
+                                machine: Some(src_machine.clone()),
+                            },
+                            payload: json!({ "tabId": req.tab_id, "includeGitignored": false }),
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.message)?
+                };
+                let busy = probe
+                    .get("isBusy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || probe
+                        .get("busyChildren")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        > 0;
+                if !busy {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for session to become idle (30s)".into());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+                    _ = rt.cancel_notify.notified() => {
+                        return Err("Handoff cancelled while waiting for turn".into());
+                    }
+                }
+            }
+        }
+
+        check_not_cancelled(rt)?;
+        view.status = "running".into();
+        view.stage_idx = 0;
+        view.stage_pct = 20;
+        push_log(
+            view,
+            "info",
+            "Stage 1/4: Locking viewport & capturing workspace snapshot",
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        // 0b. Swap Source A into Frozen Viewport & read lightweight source git candidate SHAs
+        let pre_probe = if is_src_local {
+            self.collect_local_source_summary(hub, &req.tab_id, false)
+                .await
+                .map_err(|e| e.message)?
+        } else {
+            hub.call_peer_domain_request(
+                &src_machine,
+                DomainRequest::HandoffPeerProbe {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.clone()),
+                    },
+                    payload: json!({ "tabId": req.tab_id, "includeGitignored": false }),
+                },
+            )
+            .await
+            .map_err(|e| e.message)?
+        };
+        let cand_shas: Vec<String> = pre_probe
+            .get("candidateShas")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let repo_identity = pre_probe
+            .get("repoIdentity")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let branch = pre_probe
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let src_cwd = pre_probe
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // 0c. Probe Target B (OS/arch/installed agents/existing commit SHAs via 1-RTT cat-file --batch-check)
+        let dst_probe = if is_dst_local {
+            self.collect_local_target_probe(
+                hub,
+                repo_identity.as_deref(),
+                branch.as_deref(),
+                &src_cwd,
+                &cand_shas,
+            )
+            .await
+        } else {
+            hub.call_peer_domain_request(
+                &dst_machine,
+                DomainRequest::HandoffPeerProbe {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(dst_machine.clone()),
+                    },
+                    payload: json!({
+                        "repoIdentity": repo_identity,
+                        "branch": branch,
+                        "srcCwd": src_cwd,
+                        "candidateShas": cand_shas,
+                    }),
+                },
+            )
+            .await
+            .map_err(|e| format!("Target peer {} unreachable: {}", dst_machine, e.message))?
+        };
+        let have_shas: Vec<String> = dst_probe
+            .get("existingShas")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let target_os = dst_probe
+            .get("os")
+            .and_then(|v| v.as_str())
+            .unwrap_or("linux")
+            .to_string();
+        let target_agents: Vec<AgentRuntimeInfo> = dst_probe
+            .get("installedAgents")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let target_cwd_preview = dst_probe
+            .get("targetCwdPreview")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (resolved_target_agent, cross_fallback_reason) = resolve_effective_handoff_agent(
+            &view.agent,
+            req.target_agent.as_deref(),
+            &target_agents,
+            req.cross_agent_fallback.unwrap_or(true),
+        )
+        .ok_or_else(|| {
+            format!(
+                "Target machine {} does not have agent '{}' installed and cross-agent fallback is disabled",
+                dst_machine, view.agent
+            )
+        })?;
+
+        view.target_agent = resolved_target_agent.clone();
+        if let Some(reason) = cross_fallback_reason.clone() {
+            view.used_fallback = true;
+            view.fallback_reason = Some(reason);
+        }
+
+        // 0d. Capture on Source A (freezes viewport cleanly!)
+        let capture_payload = json!({
+            "transferId": view.id,
+            "tabId": req.tab_id,
+            "srcMachine": src_machine,
+            "dstMachine": dst_machine,
+            "dstCwdPreview": target_cwd_preview,
+            "targetOs": target_os,
+            "targetAgent": resolved_target_agent,
+            "mode": view.mode,
+            "codeScope": req.code_scope.as_deref().unwrap_or("working_tree"),
+            "cleanHandoff": req.clean_handoff,
+            "includeGitignored": req.include_gitignored,
+            "haveShas": have_shas,
+            "transferView": view,
+        });
+
+        let capture_val = if is_src_local {
+            self.handle_peer_capture(hub, capture_payload)
+                .await
+                .map_err(|e| e.message)?
+        } else {
+            hub.call_peer_domain_request(
+                &src_machine,
+                DomainRequest::HandoffPeerCapture {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.clone()),
+                    },
+                    payload: capture_payload,
+                },
+            )
+            .await
+            .map_err(|e| e.message)?
+        };
+        let capture: LocalCaptureState = serde_json::from_value(capture_val)
+            .map_err(|e| format!("decode capture state: {}", e))?;
+
+        view.used_fallback = capture.agent_manifest.used_fallback;
+        view.fallback_reason = capture.agent_manifest.fallback_reason.clone();
+        view.method = if capture.agent_manifest.used_fallback {
+            "handoff_md".into()
+        } else {
+            "native".into()
+        };
+        view.bytes_total =
+            capture.bundle_bytes + capture.gitignored_bytes + capture.agent_tgz_bytes;
+        view.stage_pct = 100;
+        let bundle_note = if capture
+            .git_manifest
+            .as_ref()
+            .is_some_and(|g| g.bundle_skipped)
+        {
+            "clean HEAD already present on target (0 B git transfer)".to_string()
+        } else {
+            format!(
+                "git={}B, gitignored={}B, agent={}B (delta against {} existing SHAs)",
+                capture.bundle_bytes,
+                capture.gitignored_bytes,
+                capture.agent_tgz_bytes,
+                have_shas.len()
+            )
+        };
+        push_log(view, "info", &format!("Captured snapshot: {}", bundle_note));
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        check_not_cancelled(rt)?;
+
+        // ------------------------------------------------------------------
+        // Stage 1: Transfer payloads -> Target B
+        // ------------------------------------------------------------------
+        view.stage_idx = 1;
+        view.stage_pct = 5;
+        view.updated_at_ms = now_ms();
+        push_log(
+            view,
+            "info",
+            &format!(
+                "Stage 2/4: Transferring {} bytes to {}",
+                view.bytes_total, dst_machine
+            ),
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        let artifacts: Vec<(&str, Option<&str>, &str, u64)> = vec![
+            (
+                "git.bundle",
+                capture.bundle_path.as_deref(),
+                &capture.bundle_sha256,
+                capture.bundle_bytes,
+            ),
+            (
+                "gitignored.tar.gz",
+                capture.gitignored_path.as_deref(),
+                &capture.gitignored_sha256,
+                capture.gitignored_bytes,
+            ),
+            (
+                "agent.tar.gz",
+                capture.agent_tgz_path.as_deref(),
+                &capture.agent_tgz_sha256,
+                capture.agent_tgz_bytes,
+            ),
+        ];
+
+        for (kind, path_opt, expected_sha, size_bytes) in artifacts {
+            check_not_cancelled(rt)?;
+            if size_bytes == 0 || expected_sha.is_empty() {
+                continue;
+            }
+            let Some(src_path_str) = path_opt else {
+                continue;
+            };
+
+            if is_dst_local && is_src_local {
+                // impossible since src != dst, keep explicit
+            }
+
+            let dst_stage_path = if is_dst_local {
+                // Running on Hub where destination is local -> pull chunks from remote Source if needed
+                let dst_path = staged_artifact_path(&hub.paths.state_dir, &view.id, kind)?;
+                if is_src_local {
+                    fs::copy(src_path_str, &dst_path)
+                        .map_err(|e| format!("copy {}: {}", kind, e))?;
+                } else {
+                    let tid_copy = view.id.clone();
+                    pull_remote_artifact_to_local(
+                        hub,
+                        &src_machine,
+                        &tid_copy,
+                        kind,
+                        size_bytes,
+                        expected_sha,
+                        &dst_path,
+                        rt,
+                        view,
+                    )
+                    .await?;
+                }
+                dst_path
+            } else {
+                // Target B is remote -> prepare stream token on B
+                let prep = hub
+                    .call_peer_domain_request(
+                        &dst_machine,
+                        DomainRequest::HandoffPeerPrepareStream {
+                            target: TargetSpec {
+                                target_core: None,
+                                machine: Some(dst_machine.clone()),
+                            },
+                            transfer_id: view.id.clone(),
+                            kind: kind.to_string(),
+                            expected_sha256: expected_sha.to_string(),
+                            total_bytes: size_bytes,
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("prepare stream {} on {}: {}", kind, dst_machine, e.message)
+                    })?;
+                let token = prep
+                    .get("token")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing stream token".to_string())?
+                    .to_string();
+
+                let streamed_ok = if is_src_local {
+                    if let Some((ssh_target, via, ssh_session)) =
+                        hub.peer_transport_info(&dst_machine).await
+                    {
+                        match send_file_over_ssh_stream(
+                            &ssh_target,
+                            via,
+                            ssh_session.as_deref(),
+                            &token,
+                            Path::new(src_path_str),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                view.bytes_sent = view.bytes_sent.saturating_add(size_bytes);
+                                push_log(
+                                    view,
+                                    "info",
+                                    &format!(
+                                        "Streamed {} via direct SSH pipe ({} B)",
+                                        kind, size_bytes
+                                    ),
+                                );
+                                true
+                            }
+                            Err(e) => {
+                                push_log(
+                                    view,
+                                    "info",
+                                    &format!("SSH pipe fallback to RPC chunks for {}: {}", kind, e),
+                                );
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !streamed_ok {
+                    // Read bytes locally or from remote Source B, and push via HandoffPeerStageChunk
+                    let payload_bytes = if is_src_local {
+                        tokio::fs::read(src_path_str)
+                            .await
+                            .map_err(|e| format!("read {}: {}", src_path_str, e))?
+                    } else {
+                        let tmp_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
+                        let _ = fs::create_dir_all(&tmp_dir);
+                        let tmp_file = tmp_dir.join(format!("relay_{}", kind));
+                        let tid_copy = view.id.clone();
+                        pull_remote_artifact_to_local(
+                            hub,
+                            &src_machine,
+                            &tid_copy,
+                            kind,
+                            size_bytes,
+                            expected_sha,
+                            &tmp_file,
+                            rt,
+                            view,
+                        )
+                        .await?;
+                        tokio::fs::read(&tmp_file)
+                            .await
+                            .map_err(|e| format!("read relay {}: {}", kind, e))?
+                    };
+                    send_bytes_via_stage_chunks(
+                        hub,
+                        &dst_machine,
+                        &token,
+                        &payload_bytes,
+                        rt,
+                        view,
+                    )
+                    .await?;
+                }
+                PathBuf::new()
+            };
+            let _ = dst_stage_path;
+            view.stage_pct = (view.bytes_sent * 100)
+                .checked_div(view.bytes_total)
+                .map(|pct| pct.min(99) as u8)
+                .unwrap_or(95);
+            view.updated_at_ms = now_ms();
+            let _ = hub.store.upsert_handoff_transfer(view);
+            emit_transfer_event(hub, view).await;
+        }
+        view.stage_pct = 100;
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        check_not_cancelled(rt)?;
+
+        // ------------------------------------------------------------------
+        // Stage 2: Materialize on Target B (worktree + agent artifacts)
+        // ------------------------------------------------------------------
+        view.stage_idx = 2;
+        view.stage_pct = 20;
+        view.updated_at_ms = now_ms();
+        push_log(
+            view,
+            "info",
+            &format!(
+                "Stage 3/4: Materializing repository & agent state on {}",
+                dst_machine
+            ),
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        let mat_payload = json!({
+            "srcMachine": src_machine,
+            "srcTabId": req.tab_id,
+            "srcCwd": capture.src_cwd,
+            "spaceName": capture.space_name,
+            "spaceFolder": capture.space_folder,
+            "branch": capture.branch,
+            "gitManifest": capture.git_manifest,
+            "agentManifest": capture.agent_manifest,
+        });
+        let mat_val = if is_dst_local {
+            self.handle_peer_materialize(hub, view.id.clone(), mat_payload)
+                .await
+                .map_err(|e| e.message)?
+        } else {
+            hub.call_peer_domain_request(
+                &dst_machine,
+                DomainRequest::HandoffPeerMaterialize {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(dst_machine.clone()),
+                    },
+                    transfer_id: view.id.clone(),
+                    payload: mat_payload,
+                },
+            )
+            .await
+            .map_err(|e| e.message)?
+        };
+        let mat_res: MaterializePeerResponse = serde_json::from_value(mat_val)
+            .map_err(|e| format!("decode materialize response: {}", e))?;
+
+        view.target_cwd = Some(mat_res.dest_cwd.clone());
+        view.stage_pct = 100;
+        push_log(
+            view,
+            "info",
+            &format!(
+                "Materialized at {} ({})",
+                mat_res.dest_cwd,
+                if view.used_fallback {
+                    "Dual-Layer HANDOFF.md"
+                } else {
+                    "native resume"
+                }
+            ),
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        // LAST CANCEL CHECK BEFORE COMMIT BOUNDARY!
+        check_not_cancelled(rt)?;
+
+        // ------------------------------------------------------------------
+        // Stage 3: Verify & Cutover (Commit Boundary Locked!)
+        // ------------------------------------------------------------------
+        view.stage_idx = 3;
+        view.stage_pct = 15;
+        view.commit_locked = true;
+        view.updated_at_ms = now_ms();
+        push_log(
+            view,
+            "info",
+            "Stage 4/4: Commit boundary locked — launching and verifying target session",
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        let banner_tone = if view.used_fallback {
+            "info".to_string()
+        } else {
+            "done".to_string()
+        };
+        let lineage_for_dst = HandoffLineage {
+            from_machine: src_machine.clone(),
+            from_tab_id: req.tab_id.clone(),
+            from_worktree: capture.src_cwd.clone(),
+            to_machine: None,
+            to_tab_id: None,
+            method: view.method.clone(),
+            moved_at_ms: now_ms(),
+        };
+        let banner_for_dst = HandoffBanner {
+            tone: banner_tone,
+            method: view.method.clone(),
+            from_machine: src_machine.clone(),
+            to_machine: dst_machine.clone(),
+            fallback_reason: view.fallback_reason.clone(),
+            dismissed: false,
+        };
+
+        let activate_payload = json!({
+            "destCwd": mat_res.dest_cwd,
+            "isGit": mat_res.is_git,
+            "launchArgv": mat_res.launch_argv,
+            "agent": view.target_agent,
+            "transcriptId": mat_res.new_transcript_id.clone().unwrap_or_else(|| capture.transcript_id.clone()),
+            "transcriptFile": mat_res.handoff_md_path.clone(),
+            "title": capture.title,
+            "spaceName": capture.space_name,
+            "spaceFolder": mat_res.space_folder,
+            "branch": capture.branch,
+            "trackedPrs": capture.tracked_prs,
+            "prCacheRecords": capture.pr_cache_records,
+            "handoffLineage": lineage_for_dst,
+            "handoffBanner": banner_for_dst,
+        });
+
+        let act_val = if is_dst_local {
+            self.handle_peer_activate(hub, view.id.clone(), activate_payload)
+                .await
+                .map_err(|e| e.message)?
+        } else {
+            hub.call_peer_domain_request(
+                &dst_machine,
+                DomainRequest::HandoffPeerActivate {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(dst_machine.clone()),
+                    },
+                    transfer_id: view.id.clone(),
+                    payload: activate_payload,
+                },
+            )
+            .await
+            .map_err(|e| e.message)?
+        };
+        let target_tab_id = act_val
+            .get("targetTabId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Target activate did not return targetTabId".to_string())?
+            .to_string();
+        let target_space_id = act_val
+            .get("targetSpaceId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        view.target_tab_id = Some(target_tab_id.clone());
+        view.target_space_id = target_space_id.clone();
+        view.stage_pct = 80;
+        push_log(
+            view,
+            "info",
+            &format!(
+                "Target session verified live ({} on {})",
+                target_tab_id, dst_machine
+            ),
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+
+        // Now finalize Source A cleanly (even if finalize fails slightly, B is already live & verified)
+        let source_disp = req
+            .source_disposition
+            .as_deref()
+            .unwrap_or("settle_unload")
+            .to_string();
+        let finalize_payload = json!({
+            "tabId": req.tab_id,
+            "targetMachine": dst_machine,
+            "targetTabId": target_tab_id,
+            "sourceDisposition": source_disp,
+            "method": view.method,
+            "agent": capture.agent,
+            "transcriptFile": capture.transcript_file,
+            "transcriptId": capture.transcript_id,
+        });
+        if is_src_local {
+            self.handle_peer_finalize_source(hub, view.id.clone(), finalize_payload)
+                .await
+                .map_err(|e| e.message)?;
+        } else {
+            hub.call_peer_domain_request(
+                &src_machine,
+                DomainRequest::HandoffPeerFinalizeSource {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.clone()),
+                    },
+                    transfer_id: view.id.clone(),
+                    payload: finalize_payload,
+                },
+            )
+            .await
+            .map_err(|e| e.message)?;
+        }
+
+        // Clean Hub staging if any
+        cleanup_staged_transfer_dir(&hub.paths.state_dir, &view.id);
+
+        view.status = "completed".into();
+        view.stage_idx = 4;
+        view.stage_pct = 100;
+        view.updated_at_ms = now_ms();
+        push_log(
+            view,
+            "info",
+            &format!("Handoff complete -> {} ({})", dst_machine, view.method),
+        );
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Peer / Local Role Handlers
+    // ------------------------------------------------------------------
+
+    pub async fn handle_peer_probe(&self, hub: &Arc<Hub>, payload: Value) -> Result<Value, RpcErr> {
+        // Optional Source inspection branch (for B -> A / B -> C)
+        if let Some(tab_id) = payload
+            .get("tabId")
+            .or_else(|| payload.get("tab_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let inc_gi = payload
+                .get("includeGitignored")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return self.collect_local_source_summary(hub, tab_id, inc_gi).await;
+        }
+
+        // Target probe branch
+        let repo_identity = payload.get("repoIdentity").and_then(|v| v.as_str());
+        let branch = payload.get("branch").and_then(|v| v.as_str());
+        let src_cwd = payload.get("srcCwd").and_then(|v| v.as_str()).unwrap_or("");
+        let cand_shas: Vec<String> = payload
+            .get("candidateShas")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        Ok(self
+            .collect_local_target_probe(hub, repo_identity, branch, src_cwd, &cand_shas)
+            .await)
+    }
+
+    pub async fn handle_peer_capture(
+        &self,
+        hub: &Arc<Hub>,
+        payload: Value,
+    ) -> Result<Value, RpcErr> {
+        if payload.get("action").and_then(|v| v.as_str()) == Some("read_chunk") {
+            let transfer_id = payload
+                .get("transferId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcErr::invalid_params("transferId required"))?;
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcErr::invalid_params("kind required"))?;
+            let offset = payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let len = payload
+                .get("len")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(STREAM_CHUNK_SIZE as u64) as usize;
+            let work_dir = transfer_work_dir(&hub.paths.state_dir, transfer_id);
+            let artifact_path = work_dir.join(format!("capture_{}", sanitize_filename(kind)));
+            let bytes = fs::read(&artifact_path).map_err(|e| {
+                RpcErr::internal_error(format!("read capture {}: {}", artifact_path.display(), e))
+            })?;
+            let end = (offset.saturating_add(len)).min(bytes.len());
+            let slice = if offset < bytes.len() {
+                &bytes[offset..end]
+            } else {
+                &[]
+            };
+            return Ok(json!({
+                "dataHex": hex_encode(slice),
+                "totalBytes": bytes.len(),
+                "isLast": end >= bytes.len(),
+            }));
+        }
+
+        let transfer_id = payload
+            .get("transferId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcErr::invalid_params("transferId required"))?
+            .to_string();
+        let tab_id = payload
+            .get("tabId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcErr::invalid_params("tabId required"))?
+            .to_string();
+        let src_machine = payload
+            .get("srcMachine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("local")
+            .to_string();
+        let dst_machine = payload
+            .get("dstMachine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let dst_cwd_preview = payload
+            .get("dstCwdPreview")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target_os = payload
+            .get("targetOs")
+            .and_then(|v| v.as_str())
+            .unwrap_or("linux")
+            .to_string();
+        let target_agent = payload
+            .get("targetAgent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude")
+            .to_string();
+        let mode = payload
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        let code_scope = payload
+            .get("codeScope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("working_tree")
+            .to_string();
+        let clean_handoff = payload
+            .get("cleanHandoff")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let include_gitignored: Vec<String> = payload
+            .get("includeGitignored")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let have_shas: Vec<String> = payload
+            .get("haveShas")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let transfer_view: Option<HandoffTransferView> = payload
+            .get("transferView")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        let guard = hub.tab_locks.lock(&tab_id).await;
+        let core_snap = hub.core_client.snapshot().await;
+        let sess = hub
+            .store
+            .get_session(&tab_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .map(|(agg, _)| agg);
+
+        let tab_panes: Vec<_> = core_snap
+            .panes
+            .iter()
+            .filter(|p| normalize_tab_id(&p.tab) == normalize_tab_id(&tab_id))
+            .collect();
+        let live_terminal_ids: Vec<String> = tab_panes
+            .iter()
+            .filter_map(|p| p.terminal.clone())
+            .collect();
+        let lead_pane = tab_panes
+            .iter()
+            .find(|p| p.terminal.is_some())
+            .or_else(|| tab_panes.first())
+            .copied();
+        let lead_term = lead_pane
+            .and_then(|p| p.terminal.as_deref())
+            .and_then(|addr| core_snap.terminals.get(addr));
+        let lead_pane_id = lead_pane.map(|p| p.pane.clone());
+
+        let space_info = lead_pane
+            .and_then(|p| core_snap.spaces.iter().find(|s| s.id == p.space))
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| core_snap.spaces.iter().find(|sp| sp.id == s.space_id()))
+            });
+
+        let src_cwd = lead_term
+            .map(|t| t.cwd.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.cwd.as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| space_info.map(|s| s.folder.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if src_cwd.is_empty() {
+            return Err(RpcErr::invalid_params("Session has no working directory"));
+        }
+
+        let agent = lead_term
+            .map(|t| detect_terminal_agent_kind(t, lead_pane))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.agent.clone())
+            })
+            .unwrap_or_else(|| "shell".to_string());
+        let mut transcript_id = lead_term
+            .and_then(|t| t.labels.get("keep.session_id").cloned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.transcript_id.clone())
+            })
+            .unwrap_or_default();
+        let mut transcript_file = lead_term
+            .and_then(|t| t.labels.get("keep.transcript").cloned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.transcript_file.clone())
+            })
+            .unwrap_or_default();
+        if transcript_file.is_empty() || !Path::new(&transcript_file).is_file() {
+            if let Some((disc_id, disc_file)) =
+                fallback_discover_transcript(&agent, &src_cwd, &transcript_id)
+            {
+                if transcript_id.is_empty() {
+                    transcript_id = disc_id;
+                }
+                transcript_file = disc_file;
+            }
+        }
+        let title = sess
+            .as_ref()
+            .map(|s| s.title().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                space_info.and_then(|sp| {
+                    sp.tabs
+                        .iter()
+                        .find(|t| normalize_tab_id(&t.id) == normalize_tab_id(&tab_id))
+                        .map(|t| t.name.clone())
+                })
+            })
+            .unwrap_or_else(|| tab_id.clone());
+        let branch = lead_pane
+            .and_then(|p| p.branch.clone())
+            .or_else(|| git_stdout(Path::new(&src_cwd), &["branch", "--show-current"]))
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .and_then(|sn| sn.branch.clone())
+            });
+
+        let mut scrollback_lines = Vec::new();
+        if let Some(addr) = lead_term.map(|t| t.address.as_str()) {
+            if let Ok(raw_scroll) = hub.core_client.read_terminal(addr, 240).await {
+                scrollback_lines = raw_scroll.lines().map(str::to_string).collect();
+            }
+        }
+        let preview_lines = sess
+            .as_ref()
+            .and_then(|s| s.snapshot())
+            .map(|sn| sn.preview_lines.clone())
+            .unwrap_or_else(|| scrollback_lines.iter().rev().take(12).cloned().collect());
+
+        let snapshot_for_dormant = SessionSnapshot {
+            tab_id: tab_id.clone(),
+            agent: agent.clone(),
+            machine: Some(src_machine.clone()),
+            transcript_id: transcript_id.clone(),
+            pending_transcript_id: None,
+            transcript_file: transcript_file.clone(),
+            transcript_file_exists: !transcript_file.is_empty()
+                && Path::new(&transcript_file).exists(),
+            cwd: src_cwd.clone(),
+            branch: branch.clone(),
+            is_scratch: sess
+                .as_ref()
+                .and_then(|s| s.snapshot())
+                .is_some_and(|sn| sn.is_scratch),
+            title: title.clone(),
+            preview_lines: preview_lines.clone(),
+            captured_at: now_ms(),
+            secondary_panes: Vec::new(),
+            pane_layout: None,
+        };
+
+        // Swap Source A doc tab into Frozen Viewport (`keep-dormant` with `props.handoff`)
+        // WITHOUT killing the backing PTY yet, preserving `prev_doc_root` for rollback!
+        let mut prev_doc_root: Option<Value> = None;
+        let tid_bare = normalize_tab_id(&tab_id);
+        if core_snap.connected && core_snap.doc_loaded {
+            let snap_json = serde_json::to_value(&snapshot_for_dormant).unwrap_or(json!({}));
+            let tv_json = transfer_view
+                .as_ref()
+                .and_then(|v| serde_json::to_value(v).ok())
+                .unwrap_or(json!({ "id": transfer_id, "status": "running", "stageIdx": 0 }));
+            let _ = hub
+                .core_client
+                .update_herdr_app_doc_detailed(|existed, val| {
+                    if !existed {
+                        return Ok(((), false));
+                    }
+                    let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) else {
+                        return Ok(((), false));
+                    };
+                    for sp in spaces.iter_mut() {
+                        let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) else {
+                            continue;
+                        };
+                        for tb in tabs.iter_mut() {
+                            let matched = tb
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare);
+                            if matched {
+                                prev_doc_root = tb.get("root").cloned();
+                                let mut dormant_root = build_keep_dormant_root(
+                                    &tab_id,
+                                    snap_json.clone(),
+                                    prev_doc_root.as_ref(),
+                                    lead_pane_id.as_deref(),
+                                );
+                                // Attach `props.handoff` so keep-dormant renders Approach 1 Frozen Viewport
+                                if let Some(props) = dormant_root
+                                    .pointer_mut("/children/0/content/props")
+                                    .and_then(|v| v.as_object_mut())
+                                {
+                                    props.insert("handoff".into(), tv_json.clone());
+                                }
+                                tb["root"] = dormant_root;
+                                return Ok(((), true));
+                            }
+                        }
+                    }
+                    Ok(((), false))
+                })
+                .await;
+        }
+        drop(guard);
+
+        // Capture git bundle & selected gitignored files (ZERO mutation to Source A repo!)
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", work_dir.display(), e)))?;
+
+        let src_cwd_path = PathBuf::from(&src_cwd);
+        let git_root = detect_git_root(&src_cwd_path);
+        let git_info_proj = git_root.as_ref().and_then(|r| {
+            hub.store.list_git_cache().ok().and_then(|m| {
+                let canon = canonicalize_path_or_self(r).to_string_lossy().into_owned();
+                m.values()
+                    .find(|gi| gi.root == canon || gi.root == src_cwd)
+                    .and_then(|gi| gi.repo_identity.clone())
+            })
+        });
+
+        let mut git_manifest: Option<GitCaptureManifest> = None;
+        let mut bundle_path_str: Option<String> = None;
+        let mut bundle_sha256 = String::new();
+        let mut bundle_bytes = 0u64;
+        let mut gitignored_path_str: Option<String> = None;
+        let mut gitignored_sha256 = String::new();
+        let mut gitignored_bytes = 0u64;
+
+        if let Some(ref root) = git_root {
+            let bundle_out = work_dir.join("capture_git.bundle");
+            let gm = capture_git_bundle_zero_mutation(
+                root,
+                &transfer_id,
+                &code_scope,
+                branch.clone(),
+                git_info_proj.clone(),
+                &have_shas,
+                &bundle_out,
+            )
+            .map_err(RpcErr::internal_error)?;
+            if !gm.bundle_skipped && bundle_out.is_file() {
+                bundle_sha256 = gm.bundle_sha256.clone().unwrap_or_default();
+                bundle_bytes = gm.bundle_bytes;
+                bundle_path_str = Some(bundle_out.to_string_lossy().into_owned());
+            }
+            git_manifest = Some(gm);
+
+            if !include_gitignored.is_empty() {
+                let gi_out = work_dir.join("capture_gitignored.tar.gz");
+                if let Some((sz, sha)) =
+                    pack_selected_gitignored(root, &include_gitignored, &gi_out)
+                        .map_err(RpcErr::internal_error)?
+                {
+                    gitignored_bytes = sz;
+                    gitignored_sha256 = sha;
+                    gitignored_path_str = Some(gi_out.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        let agent_tgz_out = work_dir.join("capture_agent.tar.gz");
+        let agent_manifest = capture_agent_state(
+            &agent,
+            &target_agent,
+            &transcript_id,
+            &transcript_file,
+            &mode,
+            clean_handoff,
+            &current_os_name(),
+            &target_os,
+            false,
+            &src_machine,
+            &dst_machine,
+            &src_cwd,
+            &dst_cwd_preview,
+            branch.as_deref(),
+            &title,
+            &preview_lines,
+            &scrollback_lines,
+            &transfer_id,
+            &agent_tgz_out,
+        )
+        .map_err(RpcErr::internal_error)?;
+        let (agent_tgz_path, agent_tgz_sha256, agent_tgz_bytes) =
+            if !agent_manifest.used_fallback && agent_manifest.archive_bytes > 0 {
+                (
+                    Some(agent_tgz_out.to_string_lossy().into_owned()),
+                    agent_manifest.archive_sha256.clone().unwrap_or_default(),
+                    agent_manifest.archive_bytes,
+                )
+            } else {
+                (None, String::new(), 0)
+            };
+
+        let tracked_prs: Vec<PendingPrRow> = hub
+            .store
+            .list_pending_prs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| normalize_tab_id(&r.tab_id) == tid_bare)
+            .collect();
+        let pr_cache_records: Vec<PrInfoRecord> = hub
+            .store
+            .list_pr_cache()
+            .unwrap_or_default()
+            .into_values()
+            .filter(|pr| branch.as_deref() == Some(pr.branch.as_str()))
+            .collect();
+
+        let state = LocalCaptureState {
+            transfer_id: transfer_id.clone(),
+            tab_id: tab_id.clone(),
+            space_id: space_info.map(|s| s.id.clone()).unwrap_or_default(),
+            prev_doc_root,
+            live_terminal_ids,
+            git_manifest,
+            agent_manifest,
+            bundle_path: bundle_path_str,
+            bundle_sha256,
+            bundle_bytes,
+            gitignored_path: gitignored_path_str,
+            gitignored_sha256,
+            gitignored_bytes,
+            agent_tgz_path,
+            agent_tgz_sha256,
+            agent_tgz_bytes,
+            transcript_id,
+            transcript_file,
+            agent,
+            title,
+            branch,
+            src_cwd,
+            space_name: space_info
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Workspace".into()),
+            space_folder: space_info.map(|s| s.folder.clone()).unwrap_or_default(),
+            tracked_prs,
+            pr_cache_records,
+            snapshot: Some(snapshot_for_dormant),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+            let _ = fs::write(work_dir.join("source_capture.json"), bytes);
+        }
+        serde_json::to_value(state)
+            .map_err(|e| RpcErr::internal_error(format!("serialize capture state: {}", e)))
+    }
+
+    pub async fn handle_peer_prepare_stream(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: String,
+        kind: String,
+        expected_sha256: String,
+        total_bytes: u64,
+    ) -> Result<Value, RpcErr> {
+        let rec = prepare_stream_token(
+            &hub.paths.state_dir,
+            &transfer_id,
+            &kind,
+            &expected_sha256,
+            total_bytes,
+        )
+        .map_err(RpcErr::internal_error)?;
+        Ok(json!({ "token": rec.token, "stagedPath": rec.staged_path }))
+    }
+
+    pub async fn handle_peer_stage_chunk(
+        &self,
+        hub: &Arc<Hub>,
+        token: String,
+        offset: u64,
+        data_hex: String,
+        is_last: bool,
+    ) -> Result<Value, RpcErr> {
+        let (written, completed) =
+            append_stream_chunk(&hub.paths.state_dir, &token, offset, &data_hex, is_last)
+                .map_err(RpcErr::internal_error)?;
+        Ok(json!({ "written": written, "completed": completed }))
+    }
+
+    pub async fn handle_peer_materialize(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: String,
+        payload: Value,
+    ) -> Result<Value, RpcErr> {
+        let src_machine = payload
+            .get("srcMachine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("source");
+        let src_cwd = payload.get("srcCwd").and_then(|v| v.as_str()).unwrap_or("");
+        let space_name = payload
+            .get("spaceName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Workspace");
+        let space_folder = payload
+            .get("spaceFolder")
+            .and_then(|v| v.as_str())
+            .unwrap_or(src_cwd);
+        let branch = payload.get("branch").and_then(|v| v.as_str());
+        let git_manifest: Option<GitCaptureManifest> = payload
+            .get("gitManifest")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let agent_manifest: AgentCaptureManifest = payload
+            .get("agentManifest")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .ok_or_else(|| RpcErr::invalid_params("missing agentManifest"))?;
+
+        let mut rb = TargetRollbackRecord {
+            transfer_id: transfer_id.clone(),
+            ..Default::default()
+        };
+
+        let bundle_staged = staged_artifact_path(&hub.paths.state_dir, &transfer_id, "git.bundle")
+            .ok()
+            .filter(|p| p.is_file());
+        let gitignored_staged =
+            staged_artifact_path(&hub.paths.state_dir, &transfer_id, "gitignored.tar.gz")
+                .ok()
+                .filter(|p| p.is_file());
+        let agent_staged = staged_artifact_path(&hub.paths.state_dir, &transfer_id, "agent.tar.gz")
+            .ok()
+            .filter(|p| p.is_file());
+
+        let (dest_cwd, final_space_folder, is_git) = if let Some(ref gm) = git_manifest {
+            let repo_id = gm.repo_identity.as_deref();
+            let target_repo = self
+                .find_local_repo_for_identity(hub, repo_id)
+                .unwrap_or_else(|| default_target_repo_path(hub, space_name, space_folder));
+            let repo_was_existing = target_repo.join(".git").exists();
+            if !repo_was_existing {
+                fs::create_dir_all(&target_repo).map_err(|e| {
+                    RpcErr::internal_error(format!("mkdir {}: {}", target_repo.display(), e))
+                })?;
+                git_bundle::init_empty_repo(&target_repo).map_err(RpcErr::internal_error)?;
+            }
+            let src_base = Path::new(&gm.src_cwd)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("worktree");
+            let preferred_wt = target_repo
+                .parent()
+                .unwrap_or(target_repo.as_path())
+                .join(".herdr-worktrees")
+                .join(format!(
+                    "{}-{}",
+                    src_base,
+                    &transfer_id[5..11.min(transfer_id.len())]
+                ));
+
+            // Reuse existing clean worktree on Target B when available (round-trip support)
+            let reuse_clean = find_clean_reusable_worktree(&target_repo, branch);
+            let existed_before = reuse_clean.is_some()
+                || (!target_repo.join(".git").exists() && preferred_wt.exists());
+            let final_wt = restore_git_bundle_on_target(
+                &target_repo,
+                &preferred_wt,
+                reuse_clean.as_deref(),
+                gm,
+                bundle_staged.as_deref(),
+                gitignored_staged.as_deref(),
+                src_machine,
+            )
+            .map_err(RpcErr::internal_error)?;
+
+            if !existed_before && final_wt != target_repo {
+                rb.created_worktree = Some(final_wt.to_string_lossy().into_owned());
+                rb.main_repo = Some(target_repo.to_string_lossy().into_owned());
+            }
+            let sf = target_repo.to_string_lossy().into_owned();
+            (final_wt, sf, true)
+        } else {
+            let dir = default_target_non_git_path(hub, space_name, src_cwd);
+            fs::create_dir_all(&dir)
+                .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", dir.display(), e)))?;
+            let ds = dir.to_string_lossy().into_owned();
+            (dir, ds, false)
+        };
+
+        let handoff_dir = dest_cwd.join(".herdr-handoff").join(&transfer_id);
+        rb.handoff_dir = Some(handoff_dir.to_string_lossy().into_owned());
+
+        let mat: AgentMaterializeResult = materialize_agent_on_target(
+            &transfer_id,
+            &dest_cwd,
+            is_git,
+            &hub.paths.app_home,
+            agent_staged.as_deref(),
+            &agent_manifest,
+        )
+        .map_err(RpcErr::internal_error)?;
+
+        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+
+        serde_json::to_value(MaterializePeerResponse {
+            dest_cwd: dest_cwd.to_string_lossy().into_owned(),
+            space_folder: final_space_folder,
+            is_git,
+            launch_argv: mat.launch_argv,
+            used_fallback: mat.used_fallback,
+            fallback_reason: mat.fallback_reason,
+            handoff_md_path: mat.handoff_md_path,
+            new_transcript_id: Some(mat.transcript_id).filter(|s| !s.is_empty()),
+        })
+        .map_err(|e| RpcErr::internal_error(e.to_string()))
+    }
+
+    pub async fn handle_peer_activate(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: String,
+        payload: Value,
+    ) -> Result<Value, RpcErr> {
+        let dest_cwd = payload
+            .get("destCwd")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcErr::invalid_params("destCwd required"))?
+            .to_string();
+        let launch_argv: Vec<String> = payload
+            .get("launchArgv")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let agent = payload
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("shell")
+            .to_string();
+        let transcript_id = payload
+            .get("transcriptId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let transcript_file = payload
+            .get("transcriptFile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Moved Session")
+            .to_string();
+        let space_name = payload
+            .get("spaceName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Workspace")
+            .to_string();
+        let space_folder = payload
+            .get("spaceFolder")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&dest_cwd)
+            .to_string();
+        let branch = payload
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let tracked_prs: Vec<PendingPrRow> = payload
+            .get("trackedPrs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let pr_cache_records: Vec<PrInfoRecord> = payload
+            .get("prCacheRecords")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let handoff_lineage: Option<HandoffLineage> = payload
+            .get("handoffLineage")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let handoff_banner: Option<HandoffBanner> = payload
+            .get("handoffBanner")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        let target_tab_id = random_hex_id("tb");
+        let new_space_id = random_hex_id("sp");
+        let term_labels = build_terminal_spawn_labels(&new_space_id, &target_tab_id);
+
+        let (term_addr, _) = hub
+            .core_client
+            .terminal_run_with_core(
+                TerminalRunOpts {
+                    argv: if launch_argv.is_empty() {
+                        None
+                    } else {
+                        Some(launch_argv.clone())
+                    },
+                    line: None,
+                    cwd: Some(dest_cwd.clone()),
+                    keep: true,
+                    rm: false,
+                    no_parent: false,
+                    outlive_parent: false,
+                    wait: Some(false),
+                    labels: term_labels,
+                    name: None,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| RpcErr::internal_error(format!("spawn target terminal: {}", e)))?;
+
+        // Track spawned terminal immediately so rollback can clean it up on early failure
+        let mut rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
+        rb.spawned_terminal = Some(term_addr.clone());
+        rb.target_tab_id = Some(target_tab_id.clone());
+        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+
+        // Verify terminal did not crash immediately with non-zero exit
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(tv) = hub.core_client.get_terminal(&term_addr).await {
+                let st = tv
+                    .pointer("/record/term_state")
+                    .or_else(|| tv.get("term_state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let exit_code = tv
+                    .pointer("/record/exit_code")
+                    .or_else(|| tv.get("exit_code"))
+                    .and_then(|v| v.as_i64());
+                if st == "finished" && exit_code.unwrap_or(1) != 0 {
+                    let _ = hub.core_client.kill_terminal(&term_addr).await;
+                    let _ = hub.core_client.rm_terminal(&term_addr).await;
+                    return Err(RpcErr::internal_error(format!(
+                        "Target agent '{}' exited immediately with code {:?}",
+                        agent, exit_code
+                    )));
+                }
+            }
+        }
+
+        // Insert tab into herdr-app doc CAS
+        let root_val = json!({
+            "id": random_hex_id("p"),
+            "type": "row",
+            "children": [{
+                "id": random_hex_id("p"),
+                "type": "block",
+                "size": { "weight": 1.0 },
+                "content": { "terminal": term_addr },
+            }],
+        });
+
+        let mut final_space_id = new_space_id.clone();
+        let core_snap = hub.core_client.snapshot().await;
+        if core_snap.connected && core_snap.doc_loaded {
+            let tid_ins = target_tab_id.clone();
+            let sp_ins = new_space_id.clone();
+            let sf_ins = space_folder.clone();
+            let sn_ins = space_name.clone();
+            let br_ins = branch.clone();
+            let title_ins = title.clone();
+            let mut created_sp = false;
+            let _ = hub
+                .core_client
+                .update_herdr_app_doc_detailed(|_existed, val| {
+                    let (fsid, changed, new_sp) = insert_tab_into_doc_or_recreate_space(
+                        val,
+                        &tid_ins,
+                        "",
+                        &sp_ins,
+                        &sf_ins,
+                        &sn_ins,
+                        br_ins.as_deref(),
+                        &title_ins,
+                        root_val.clone(),
+                    );
+                    final_space_id = fsid;
+                    created_sp = new_sp;
+                    Ok(((), changed))
+                })
+                .await;
+            if created_sp {
+                rb.recreated_space_id = Some(final_space_id.clone());
+                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+            }
+        }
+
+        let mut final_labels = build_terminal_spawn_labels(&final_space_id, &target_tab_id);
+        final_labels.insert("keep.agent".into(), agent.clone());
+        if !transcript_id.is_empty() {
+            final_labels.insert("keep.session_id".into(), transcript_id.clone());
+        }
+        if !transcript_file.is_empty() {
+            final_labels.insert("keep.transcript".into(), transcript_file.clone());
+        }
+        let _ = hub
+            .core_client
+            .label_terminal(&term_addr, final_labels)
+            .await;
+
+        // Seed PR cache & pending PRs so tracked PR badges follow session to Target B
+        for pr in &pr_cache_records {
+            let _ = hub.store.upsert_pr_cache(pr);
+        }
+        for mut row in tracked_prs {
+            row.tab_id = target_tab_id.clone();
+            let _ = hub.store.record_pending_push(
+                &row.tab_id,
+                &row.repo,
+                &row.branch,
+                row.shas.first().map(String::as_str).unwrap_or(""),
+                row.last_pushed_at,
+            );
+        }
+
+        // Persist target SessionAggregate with title + lineage + banner
+        let guard = hub.tab_locks.lock(&target_tab_id).await;
+        let now = now_ms();
+        let ctx = TransitionCtx {
+            now_ms: now,
+            working_hysteresis_ms: crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+            snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::Never,
+        };
+        let title_c = title.clone();
+        let space_c = final_space_id.clone();
+        let agent_c = agent.clone();
+        let cwd_c = dest_cwd.clone();
+        let br_c = branch.clone();
+        let tid_c = transcript_id.clone();
+        let tfile_c = transcript_file.clone();
+        let lineage_c = handoff_lineage.clone();
+        let banner_c = handoff_banner.clone();
+
+        hub.coordinator
+            .apply_locked(
+                &guard,
+                &target_tab_id,
+                MutationPolicy::CreateForce,
+                &ctx,
+                |_| {
+                    let mut agg = SessionAggregate::new_default(&target_tab_id, now);
+                    let mut row = agg.to_persisted_row();
+                    row.space_id = space_c.clone();
+                    row.title = title_c.clone();
+                    row.title_source = "manual".into();
+                    row.snapshot = Some(SessionSnapshot {
+                        tab_id: target_tab_id.clone(),
+                        agent: agent_c.clone(),
+                        machine: None,
+                        transcript_id: tid_c.clone(),
+                        pending_transcript_id: None,
+                        transcript_file: tfile_c.clone(),
+                        transcript_file_exists: !tfile_c.is_empty(),
+                        cwd: cwd_c.clone(),
+                        branch: br_c.clone(),
+                        is_scratch: false,
+                        title: title_c.clone(),
+                        preview_lines: Vec::new(),
+                        captured_at: now,
+                        secondary_panes: Vec::new(),
+                        pane_layout: None,
+                    });
+                    agg = SessionAggregate::from_persisted_row(row);
+                    Ok((
+                        Some(agg),
+                        SessionEvent::SetHandoffMeta {
+                            handoff_lineage: Some(lineage_c),
+                            handoff_banner: Some(banner_c),
+                        },
+                    ))
+                },
+            )
+            .await
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+
+        // Activation succeeded — clear target rollback file and staged payloads
+        let _ = fs::remove_file(
+            transfer_work_dir(&hub.paths.state_dir, &transfer_id).join("rollback.json"),
+        );
+        cleanup_staged_transfer_dir(&hub.paths.state_dir, &transfer_id);
+
+        Ok(json!({
+            "targetTabId": target_tab_id,
+            "targetSpaceId": final_space_id,
+            "terminal": term_addr,
+        }))
+    }
+
+    pub async fn handle_peer_finalize_source(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: String,
+        payload: Value,
+    ) -> Result<Value, RpcErr> {
+        let tab_id = payload
+            .get("tabId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RpcErr::invalid_params("tabId required"))?
+            .to_string();
+        let target_machine = payload
+            .get("targetMachine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target_tab_id = payload
+            .get("targetTabId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let source_disposition = payload
+            .get("sourceDisposition")
+            .and_then(|v| v.as_str())
+            .unwrap_or("settle_unload");
+        let method = payload
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("native")
+            .to_string();
+        let agent = payload
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("shell");
+        let transcript_file = payload
+            .get("transcriptFile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let transcript_id = payload
+            .get("transcriptId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        finalize_source_agent_state(agent, transcript_file, transcript_id, &target_machine);
+
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        let capture_opt: Option<LocalCaptureState> = fs::read(work_dir.join("source_capture.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+
+        let guard = hub.tab_locks.lock(&tab_id).await;
+        let now = now_ms();
+        let ctx = TransitionCtx {
+            now_ms: now,
+            working_hysteresis_ms: crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+            snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::Never,
+        };
+        let tid_bare = normalize_tab_id(&tab_id);
+
+        match source_disposition {
+            "keep_live" => {
+                // Restore original live terminal layout in herdr-app doc!
+                if let Some(ref cap) = capture_opt {
+                    if let Some(ref prev_root) = cap.prev_doc_root {
+                        let _ = hub
+                            .core_client
+                            .update_herdr_app_doc(|existed, val| {
+                                if !existed {
+                                    return Ok(((), false));
+                                }
+                                if let Some(spaces) =
+                                    val.get_mut("spaces").and_then(|v| v.as_array_mut())
+                                {
+                                    for sp in spaces.iter_mut() {
+                                        if let Some(tabs) =
+                                            sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                                        {
+                                            for tb in tabs.iter_mut() {
+                                                if tb
+                                                    .get("id")
+                                                    .and_then(|v| v.as_str())
+                                                    .is_some_and(|s| {
+                                                        s == tab_id
+                                                            || normalize_tab_id(s) == tid_bare
+                                                    })
+                                                {
+                                                    tb["root"] = prev_root.clone();
+                                                    return Ok(((), true));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(((), false))
+                            })
+                            .await;
+                    }
+                }
+            }
+            "archive" => {
+                let mut doc_terms = capture_opt
+                    .as_ref()
+                    .map(|c| c.live_terminal_ids.clone())
+                    .unwrap_or_default();
+                let _ = hub
+                    .core_client
+                    .update_herdr_app_doc(|existed, val| {
+                        if !existed {
+                            return Ok(((), false));
+                        }
+                        let mut removed_space = None;
+                        let mut changed = false;
+                        if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
+                            spaces.retain_mut(|sp| {
+                                let sid = sp
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                                else {
+                                    return true;
+                                };
+                                for tb in tabs.iter() {
+                                    if tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                        s == tab_id || normalize_tab_id(s) == tid_bare
+                                    }) {
+                                        if let Some(r) = tb.get("root") {
+                                            collect_doc_terminal_ids(r, &mut doc_terms);
+                                        }
+                                    }
+                                }
+                                let before = tabs.len();
+                                tabs.retain(|tb| {
+                                    !tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                        s == tab_id || normalize_tab_id(s) == tid_bare
+                                    })
+                                });
+                                if tabs.len() != before {
+                                    changed = true;
+                                    if tabs.is_empty() {
+                                        removed_space = Some(sid);
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+                            if changed {
+                                scrub_doc_after_tab_removed(val, &tab_id, removed_space.as_deref());
+                            }
+                        }
+                        Ok(((), changed))
+                    })
+                    .await;
+                for tid_rm in doc_terms {
+                    let _ = hub.core_client.kill_terminal(&tid_rm).await;
+                    let _ = hub.core_client.rm_terminal(&tid_rm).await;
+                }
+                let _ = hub
+                    .coordinator
+                    .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
+                        Ok((
+                            None,
+                            SessionEvent::Archive {
+                                archived: true,
+                                live_activity: Some(ActivityState::Idle),
+                                has_live_children: false,
+                            },
+                        ))
+                    })
+                    .await;
+            }
+            _ => {
+                // Default: `"settle_unload"` — kill Source A PTY & settle/unload backup card
+                let doc_terms = capture_opt
+                    .as_ref()
+                    .map(|c| c.live_terminal_ids.clone())
+                    .unwrap_or_default();
+                let snap = capture_opt
+                    .as_ref()
+                    .and_then(|c| c.snapshot.clone())
+                    .unwrap_or_else(|| SessionSnapshot {
+                        tab_id: tab_id.clone(),
+                        agent: agent.to_string(),
+                        ..Default::default()
+                    });
+                let snap_val = serde_json::to_value(&snap).unwrap_or(json!({}));
+                let _ = hub
+                    .core_client
+                    .update_herdr_app_doc(|existed, val| {
+                        if !existed {
+                            return Ok(((), false));
+                        }
+                        if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
+                            for sp in spaces.iter_mut() {
+                                if let Some(tabs) =
+                                    sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                                {
+                                    for tb in tabs.iter_mut() {
+                                        if tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                            s == tab_id || normalize_tab_id(s) == tid_bare
+                                        }) {
+                                            // Strip `props.handoff` so keep-dormant renders clean Settled backup card
+                                            let old_r = tb.get("root").cloned();
+                                            tb["root"] = build_keep_dormant_root(
+                                                &tab_id,
+                                                snap_val.clone(),
+                                                old_r.as_ref(),
+                                                None,
+                                            );
+                                            return Ok(((), true));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(((), false))
+                    })
+                    .await;
+                for tid_rm in doc_terms {
+                    let _ = hub.core_client.kill_terminal(&tid_rm).await;
+                    let _ = hub.core_client.rm_terminal(&tid_rm).await;
+                }
+                let _ = hub
+                    .coordinator
+                    .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
+                        Ok((
+                            None,
+                            SessionEvent::Settle {
+                                settled: true,
+                                reason: Some(format!("handed_off:{}", target_machine)),
+                                live_activity: Some(ActivityState::Idle),
+                                live_turn: None,
+                                children_active: false,
+                                child_baseline: BTreeMap::new(),
+                            },
+                        ))
+                    })
+                    .await;
+                let _ = hub
+                    .coordinator
+                    .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
+                        Ok((
+                            None,
+                            SessionEvent::Unload {
+                                snapshot: snap.clone(),
+                                force: true,
+                                live_activity: Some(ActivityState::Idle),
+                                has_live_children: false,
+                            },
+                        ))
+                    })
+                    .await;
+            }
+        }
+
+        // Always update Source A lineage pointing to destination machine/tab
+        let src_cwd = capture_opt
+            .as_ref()
+            .map(|c| c.src_cwd.clone())
+            .unwrap_or_default();
+        let _ = hub
+            .coordinator
+            .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
+                Ok((
+                    None,
+                    SessionEvent::SetHandoffMeta {
+                        handoff_lineage: Some(Some(HandoffLineage {
+                            from_machine: "local".into(),
+                            from_tab_id: tab_id.clone(),
+                            from_worktree: src_cwd.clone(),
+                            to_machine: Some(target_machine.clone()),
+                            to_tab_id: target_tab_id.clone(),
+                            method: method.clone(),
+                            moved_at_ms: now,
+                        })),
+                        handoff_banner: None,
+                    },
+                ))
+            })
+            .await;
+
+        let _ = fs::remove_dir_all(&work_dir);
+        Ok(json!({ "ok": true }))
+    }
+
+    pub async fn handle_peer_rollback(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: String,
+    ) -> Result<Value, RpcErr> {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+
+        // 1. If acting as Target B: clean up spawned terminal, created space/tab, .herdr-handoff dir, and newly created worktree
+        let rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
+        if let Some(ref tid_term) = rb.spawned_terminal {
+            let _ = hub.core_client.kill_terminal(tid_term).await;
+            let _ = hub.core_client.rm_terminal(tid_term).await;
+        }
+        if let Some(ref t_tab) = rb.target_tab_id {
+            let bare = normalize_tab_id(t_tab);
+            let _ = hub
+                .core_client
+                .update_herdr_app_doc(|existed, val| {
+                    if !existed {
+                        return Ok(((), false));
+                    }
+                    let mut changed = false;
+                    let mut removed_sp = None;
+                    if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
+                        spaces.retain_mut(|sp| {
+                            let sid = sp
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                            else {
+                                return true;
+                            };
+                            let before = tabs.len();
+                            tabs.retain(|tb| {
+                                !tb.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s == t_tab || normalize_tab_id(s) == bare)
+                            });
+                            if tabs.len() != before {
+                                changed = true;
+                                if tabs.is_empty() {
+                                    removed_sp = Some(sid);
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if changed {
+                            scrub_doc_after_tab_removed(val, t_tab, removed_sp.as_deref());
+                        }
+                    }
+                    Ok(((), changed))
+                })
+                .await;
+            let guard = hub.tab_locks.lock(t_tab).await;
+            let _ = hub
+                .coordinator
+                .delete_session_locked(&guard, t_tab, false)
+                .await;
+        }
+        if let Some(ref hdir) = rb.handoff_dir {
+            let p = Path::new(hdir);
+            if p.exists() {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+        if let (Some(ref wt), Some(ref repo)) = (&rb.created_worktree, &rb.main_repo) {
+            let _ = git_bundle::remove_worktree_safe(Path::new(repo), Path::new(wt));
+        }
+
+        // 2. If acting as Source A: restore prev_doc_root back into herdr-app doc
+        if let Ok(bytes) = fs::read(work_dir.join("source_capture.json")) {
+            if let Ok(cap) = serde_json::from_slice::<LocalCaptureState>(&bytes) {
+                if let Some(ref prev_root) = cap.prev_doc_root {
+                    let tid_bare = normalize_tab_id(&cap.tab_id);
+                    let guard = hub.tab_locks.lock(&cap.tab_id).await;
+                    let _ = hub
+                        .core_client
+                        .update_herdr_app_doc(|existed, val| {
+                            if !existed {
+                                return Ok(((), false));
+                            }
+                            if let Some(spaces) =
+                                val.get_mut("spaces").and_then(|v| v.as_array_mut())
+                            {
+                                for sp in spaces.iter_mut() {
+                                    if let Some(tabs) =
+                                        sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                                    {
+                                        for tb in tabs.iter_mut() {
+                                            if tb.get("id").and_then(|v| v.as_str()).is_some_and(
+                                                |s| {
+                                                    s == cap.tab_id
+                                                        || normalize_tab_id(s) == tid_bare
+                                                },
+                                            ) {
+                                                tb["root"] = prev_root.clone();
+                                                return Ok(((), true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(((), false))
+                        })
+                        .await;
+                    drop(guard);
+                }
+            }
+        }
+
+        cleanup_staged_transfer_dir(&hub.paths.state_dir, &transfer_id);
+        let _ = fs::remove_dir_all(&work_dir);
+        Ok(json!({ "ok": true }))
+    }
+
+    // ------------------------------------------------------------------
+    // Local Probe Helpers
+    // ------------------------------------------------------------------
+
+    async fn collect_local_source_summary(
+        &self,
+        hub: &Arc<Hub>,
+        tab_id: &str,
+        include_gitignored: bool,
+    ) -> Result<Value, RpcErr> {
+        let snap = hub.core_client.snapshot().await;
+        let sess = hub
+            .store
+            .get_session(tab_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .map(|(agg, _)| agg);
+        let tid_bare = normalize_tab_id(tab_id);
+        let tab_panes: Vec<_> = snap
+            .panes
+            .iter()
+            .filter(|p| normalize_tab_id(&p.tab) == tid_bare)
+            .collect();
+        let lead_pane = tab_panes
+            .iter()
+            .find(|p| p.terminal.is_some())
+            .or_else(|| tab_panes.first())
+            .copied();
+        let lead_term = lead_pane
+            .and_then(|p| p.terminal.as_deref())
+            .and_then(|addr| snap.terminals.get(addr));
+        let space = lead_pane
+            .and_then(|p| snap.spaces.iter().find(|s| s.id == p.space))
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| snap.spaces.iter().find(|sp| sp.id == s.space_id()))
+            });
+        let cwd = lead_term
+            .map(|t| t.cwd.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.cwd.as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| space.map(|s| s.folder.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if cwd.is_empty() && sess.is_none() {
+            return Err(RpcErr::not_found(format!("Unknown session {}", tab_id)));
+        }
+
+        let agent = lead_term
+            .map(|t| detect_terminal_agent_kind(t, lead_pane))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.agent.clone())
+            })
+            .unwrap_or_else(|| "shell".to_string());
+        let mut transcript_file = lead_term
+            .and_then(|t| t.labels.get("keep.transcript").cloned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sess.as_ref()
+                    .and_then(|s| s.snapshot())
+                    .map(|sn| sn.transcript_file.clone())
+            })
+            .unwrap_or_default();
+        if transcript_file.is_empty() || !Path::new(&transcript_file).is_file() {
+            let tid_hint = lead_term
+                .and_then(|t| t.labels.get("keep.session_id").cloned())
+                .or_else(|| {
+                    sess.as_ref()
+                        .and_then(|s| s.snapshot())
+                        .map(|sn| sn.transcript_id.clone())
+                })
+                .unwrap_or_default();
+            if let Some((_, disc_file)) = fallback_discover_transcript(&agent, &cwd, &tid_hint) {
+                transcript_file = disc_file;
+            }
+        }
+        let title = sess
+            .as_ref()
+            .map(|s| s.title().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tab_id.to_string());
+
+        let mut is_busy = lead_term.is_some_and(|t| {
+            matches!(
+                t.status.as_str(),
+                "working" | "pending_approval" | "awaiting_input"
+            )
+        });
+        let lead_term_settled = lead_term
+            .is_some_and(|t| matches!(t.status.as_str(), "idle" | "done" | "finished" | ""));
+        let mut busy_children = 0usize;
+        if let Some(ref s) = sess {
+            let view = hub.coordinator.project_session(s, None, now_ms()).await;
+            if (!lead_term_settled && (view.is_working_effective || view.has_busy_pane))
+                || matches!(
+                    view.own_activity.as_str(),
+                    "working" | "pending_approval" | "awaiting_input"
+                )
+            {
+                is_busy = true;
+            }
+            busy_children = view.children.working + view.children.attention;
+        }
+
+        let cwd_path = PathBuf::from(&cwd);
+        let git_root = detect_git_root(&cwd_path);
+        let branch = lead_pane
+            .and_then(|p| p.branch.clone())
+            .or_else(|| git_stdout(&cwd_path, &["branch", "--show-current"]));
+        let repo_identity = git_root.as_ref().and_then(|r| {
+            let canon = canonicalize_path_or_self(r).to_string_lossy().into_owned();
+            hub.store.list_git_cache().ok().and_then(|m| {
+                m.values()
+                    .find(|gi| gi.root == canon || gi.root == cwd)
+                    .and_then(|gi| gi.repo_identity.clone())
+            })
+        });
+        let candidate_shas = git_root
+            .as_ref()
+            .map(|r| collect_candidate_shas(r))
+            .unwrap_or_default();
+        let gi_cands = if include_gitignored {
+            git_root
+                .as_ref()
+                .map(|r| list_gitignored_candidates(r))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let (_, _, detected_mcps) = build_dual_layer_handoff_docs(
+            &agent,
+            "",
+            &transcript_file,
+            "local",
+            "",
+            &cwd,
+            "",
+            branch.as_deref(),
+            &title,
+            None,
+            &[],
+            &[],
+        );
+
+        let tf_bytes = if !transcript_file.is_empty() {
+            fs::metadata(&transcript_file).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok(json!({
+            "tabId": tab_id,
+            "spaceId": space.map(|s| s.id.as_str()).unwrap_or(""),
+            "cwd": cwd,
+            "os": current_os_name(),
+            "arch": current_arch_name(),
+            "agent": agent,
+            "title": title,
+            "branch": branch,
+            "repoIdentity": repo_identity,
+            "isBusy": is_busy,
+            "busyChildren": busy_children,
+            "usedMcps": detected_mcps,
+            "trackedPathsSample": Vec::<String>::new(),
+            "candidateShas": candidate_shas,
+            "gitignoredCandidates": gi_cands,
+            "estimatedBytes": tf_bytes,
+        }))
+    }
+
+    async fn collect_local_target_probe(
+        &self,
+        hub: &Arc<Hub>,
+        repo_identity: Option<&str>,
+        branch: Option<&str>,
+        src_cwd: &str,
+        cand_shas: &[String],
+    ) -> Value {
+        let local_repo = self.find_local_repo_for_identity(hub, repo_identity);
+        let existing_shas = if let Some(ref repo) = local_repo {
+            if !cand_shas.is_empty() {
+                filter_existing_shas(repo, cand_shas).await
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let reuse_wt = local_repo
+            .as_ref()
+            .and_then(|r| find_clean_reusable_worktree(r, branch));
+        let target_cwd_preview = reuse_wt
+            .as_ref()
+            .or(local_repo.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                default_target_repo_path(hub, "", src_cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+
+        json!({
+            "os": current_os_name(),
+            "arch": current_arch_name(),
+            "installedAgents": probe_installed_agents_fast(),
+            "keepsRunningAfterLogout": check_keeps_running_after_logout(),
+            "ghAuthenticated": check_gh_authenticated_fast(),
+            "existingShas": existing_shas,
+            "reuseWorktree": reuse_wt.is_some(),
+            "targetCwdPreview": target_cwd_preview,
+        })
+    }
+
+    fn find_local_repo_for_identity(
+        &self,
+        hub: &Arc<Hub>,
+        repo_identity: Option<&str>,
+    ) -> Option<PathBuf> {
+        let id = repo_identity.map(str::trim).filter(|s| !s.is_empty())?;
+        let base_dir = canonicalize_path_or_self(&configured_projects_base(hub));
+        if let Ok(map) = hub.store.list_git_cache() {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            for gi in map.values() {
+                if gi.repo_identity.as_deref() != Some(id) {
+                    continue;
+                }
+                let p = PathBuf::from(&gi.root);
+                if !p.exists() || p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    continue;
+                }
+                // `detect_git_common_dir` returns `<main_repo>/.git`; always resolve to the main
+                // worktree root so callers never treat `.git` itself as a working tree.
+                let resolved = if let Some(common) = detect_git_common_dir(&p) {
+                    if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        common.parent().unwrap_or(&p).to_path_buf()
+                    } else {
+                        detect_git_root(&p).unwrap_or(p)
+                    }
+                } else {
+                    detect_git_root(&p).unwrap_or(p)
+                };
+                if resolved.exists()
+                    && resolved.file_name().and_then(|n| n.to_str()) != Some(".git")
+                {
+                    candidates.push(resolved);
+                }
+            }
+            if let Some(in_base) = candidates
+                .iter()
+                .find(|c| canonicalize_path_or_self(c).starts_with(&base_dir))
+            {
+                return Some(in_base.clone());
+            }
+            if let Some(first) = candidates.into_iter().next() {
+                return Some(first);
+            }
+        }
+        None
+    }
+}
+
+pub struct StartParamsInput {
+    pub tab_id: String,
+    pub src_machine: Option<String>,
+    pub target_machine: String,
+    pub mode: Option<String>,
+    pub source_disposition: Option<String>,
+    pub code_scope: Option<String>,
+    pub cross_agent_fallback: Option<bool>,
+    pub target_agent: Option<String>,
+    pub include_gitignored: Vec<String>,
+    pub wait_for_idle: bool,
+    pub clean_handoff: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterializePeerResponse {
+    dest_cwd: String,
+    space_folder: String,
+    is_git: bool,
+    launch_argv: Vec<String>,
+    used_fallback: bool,
+    fallback_reason: Option<String>,
+    handoff_md_path: Option<String>,
+    new_transcript_id: Option<String>,
+}
+
+fn check_not_cancelled(rt: &TransferRuntime) -> Result<(), String> {
+    if rt.cancel_requested.load(Ordering::SeqCst) {
+        Err("Cancelled by user".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn push_log(view: &mut HandoffTransferView, level: &str, text: &str) {
+    view.logs.push(HandoffLogEntry {
+        at_ms: now_ms(),
+        level: level.to_string(),
+        text: text.to_string(),
+    });
+    if view.logs.len() > MAX_LOG_ENTRIES {
+        let drop_n = view.logs.len() - MAX_LOG_ENTRIES;
+        view.logs.drain(0..drop_n);
+    }
+}
+
+async fn emit_transfer_event(hub: &Arc<Hub>, view: &HandoffTransferView) {
+    let cid = hub.local_core_id().await;
+    let _ = hub.events.send(DomainEvent::HandoffUpdated {
+        core_id: cid,
+        machine: None,
+        transfer: Box::new(view.clone()),
+    });
+}
+
+async fn rollback_peer_or_local(
+    hub: &Arc<Hub>,
+    machine: &str,
+    transfer_id: &str,
+) -> Result<(), RpcErr> {
+    if is_machine_local(hub, machine).await {
+        hub.handoff
+            .handle_peer_rollback(hub, transfer_id.to_string())
+            .await?;
+    } else {
+        hub.call_peer_domain_request(
+            machine,
+            DomainRequest::HandoffPeerRollback {
+                target: TargetSpec {
+                    target_core: None,
+                    machine: Some(machine.to_string()),
+                },
+                transfer_id: transfer_id.to_string(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn normalize_machine_arg(hub: &Arc<Hub>, raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed == "local" {
+        return "local".into();
+    }
+    let cid = hub.local_core_id().await;
+    if trimmed == cid {
+        return "local".into();
+    }
+    if let Some(ref cname) = hub.core_client.snapshot().await.core_name {
+        if trimmed == cname {
+            return "local".into();
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn is_machine_local(hub: &Arc<Hub>, machine: &str) -> bool {
+    let m = machine.trim();
+    if m.is_empty() || m == "local" {
+        return true;
+    }
+    if m == hub.local_core_id().await {
+        return true;
+    }
+    if let Some(ref cname) = hub.core_client.snapshot().await.core_name {
+        if m == cname {
+            return true;
+        }
+    }
+    false
+}
+
+pub async fn build_local_peer_status(hub: &Arc<Hub>) -> PeerStatusInfo {
+    let cid = hub.local_core_id().await;
+    let snap = hub.core_client.snapshot().await;
+    PeerStatusInfo {
+        core_id: cid,
+        name: snap.core_name.clone().unwrap_or_else(|| "local".into()),
+        target: "local".into(),
+        via: false,
+        state: "connected".into(),
+        daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        protocol_version: Some(3),
+        protocol_mismatch: false,
+        error_code: None,
+        message: None,
+        head_seq: hub.store.head_seq().unwrap_or(0),
+        os: Some(current_os_name()),
+        arch: Some(current_arch_name()),
+        installed_agents: Some(probe_installed_agents_fast()),
+        keeps_running_after_logout: Some(check_keeps_running_after_logout()),
+        gh_authenticated: Some(check_gh_authenticated_fast()),
+    }
+}
+
+pub fn check_keeps_running_after_logout() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(user) = std::env::var_os("USER").and_then(|s| s.into_string().ok()) {
+            let p = Path::new("/var/lib/systemd/linger").join(user);
+            if p.exists() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn resolve_effective_settings(
+    hub: &Arc<Hub>,
+    repo_identity: Option<&str>,
+    src_cwd: &str,
+    req: &StartParams,
+) -> (String, String, String, bool, Vec<String>) {
+    let settings = hub.store.get_settings_map().unwrap_or_default();
+    let global = settings.get("sessionHandoff").and_then(|v| v.as_object());
+    let overrides = settings
+        .get("projectHandoffOverrides")
+        .and_then(|v| v.as_object());
+
+    let proj_rule = overrides.and_then(|ov| {
+        if let Some(ri) = repo_identity {
+            let rk = format!("remote:{}", ri);
+            if let Some(found) = ov.get(&rk).and_then(|v| v.as_object()) {
+                return Some(found);
+            }
+        }
+        if let Some(canon) = crate::domain::path::canonical_folder_key(src_cwd) {
+            let local_canon = format!("local::{}", canon);
+            if let Some(found) = ov
+                .get(&local_canon)
+                .or_else(|| ov.get(&canon))
+                .and_then(|v| v.as_object())
+            {
+                return Some(found);
+            }
+        }
+        let local_raw = format!("local::{}", src_cwd);
+        ov.get(&local_raw)
+            .or_else(|| ov.get(src_cwd))
+            .and_then(|v| v.as_object())
+    });
+
+    let get_str = |key: &str, def: &str| -> String {
+        proj_rule
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_str())
+            .or_else(|| global.and_then(|m| m.get(key)).and_then(|v| v.as_str()))
+            .unwrap_or(def)
+            .to_string()
+    };
+    let get_bool = |key: &str, def: bool| -> bool {
+        proj_rule
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_bool())
+            .or_else(|| global.and_then(|m| m.get(key)).and_then(|v| v.as_bool()))
+            .unwrap_or(def)
+    };
+    let get_vec = |key: &str| -> Vec<String> {
+        proj_rule
+            .and_then(|m| m.get(key))
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .or_else(|| {
+                global
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            })
+            .unwrap_or_default()
+    };
+
+    let mode = req.mode.clone().unwrap_or_else(|| get_str("mode", "auto"));
+    let disp = req
+        .source_disposition
+        .clone()
+        .unwrap_or_else(|| get_str("sourceDisposition", "settle_unload"));
+    let scope = req
+        .code_scope
+        .clone()
+        .unwrap_or_else(|| get_str("codeScope", "working_tree"));
+    let cross = req
+        .cross_agent_fallback
+        .unwrap_or_else(|| get_bool("crossAgentFallback", true));
+    let mut gi = get_vec("gitignoredPatterns");
+    for extra in &req.include_gitignored {
+        if !gi.contains(extra) {
+            gi.push(extra.clone());
+        }
+    }
+    (mode, disp, scope, cross, gi)
+}
+
+fn infer_target_cwd_preview(
+    peer: &Option<PeerStatusInfo>,
+    src_cwd: &str,
+    _branch: Option<&str>,
+) -> String {
+    let leaf = Path::new(src_cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
+    if peer.as_ref().and_then(|p| p.os.as_deref()) == Some("windows") {
+        format!("C:\\Workspaces\\{}", leaf)
+    } else {
+        format!("~/Workspaces/{}", leaf)
+    }
+}
+
+fn find_clean_reusable_worktree(main_repo: &Path, branch: Option<&str>) -> Option<PathBuf> {
+    let br = branch.map(str::trim).filter(|s| !s.is_empty())?;
+    let out = git_stdout(main_repo, &["worktree", "list", "--porcelain"])?;
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if let (Some(cp), Some(cb)) = (cur_path.take(), cur_branch.take()) {
+                if cb == br && is_clean_existing_worktree(&cp) {
+                    return Some(cp);
+                }
+            }
+            cur_path = Some(PathBuf::from(p.trim()));
+            cur_branch = None;
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            cur_branch = Some(b.trim().to_string());
+        }
+    }
+    if let (Some(cp), Some(cb)) = (cur_path, cur_branch) {
+        if cb == br && is_clean_existing_worktree(&cp) {
+            return Some(cp);
+        }
+    }
+    let _ = list_checked_out_branches;
+    None
+}
+
+fn configured_projects_base(hub: &Arc<Hub>) -> PathBuf {
+    if let Ok(settings) = hub.store.get_settings_map() {
+        if let Some(raw) = settings
+            .get("projectsBaseDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(expanded) = crate::domain::path::expand_tilde_nonempty(raw) {
+                return expanded;
+            }
+        }
+    }
+    home_dir().join("Workspaces")
+}
+
+fn default_target_repo_path(hub: &Arc<Hub>, space_name: &str, space_folder: &str) -> PathBuf {
+    let folder_name = Path::new(space_folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(space_name).filter(|s| !s.is_empty()))
+        .unwrap_or("workspace");
+    configured_projects_base(hub).join(sanitize_filename(folder_name))
+}
+
+fn default_target_non_git_path(hub: &Arc<Hub>, space_name: &str, src_cwd: &str) -> PathBuf {
+    let folder_name = Path::new(src_cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(space_name);
+    configured_projects_base(hub).join(sanitize_filename(folder_name))
+}
+
+fn transfer_work_dir(state_dir: &Path, transfer_id: &str) -> PathBuf {
+    state_dir
+        .join("handoff-transfers")
+        .join(sanitize_filename(transfer_id))
+}
+
+fn load_target_rollback(state_dir: &Path, transfer_id: &str) -> TargetRollbackRecord {
+    let p = transfer_work_dir(state_dir, transfer_id).join("rollback.json");
+    fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| TargetRollbackRecord {
+            transfer_id: transfer_id.to_string(),
+            ..Default::default()
+        })
+}
+
+fn save_target_rollback(state_dir: &Path, transfer_id: &str, rb: &TargetRollbackRecord) {
+    let dir = transfer_work_dir(state_dir, transfer_id);
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(b) = serde_json::to_vec_pretty(rb) {
+        let _ = fs::write(dir.join("rollback.json"), b);
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "item".into()
+    } else {
+        cleaned
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(LUT[(b >> 4) as usize] as char);
+        s.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_remote_artifact_to_local(
+    hub: &Arc<Hub>,
+    src_machine: &str,
+    transfer_id: &str,
+    kind: &str,
+    total_bytes: u64,
+    expected_sha: &str,
+    dst_path: &Path,
+    rt: &Arc<TransferRuntime>,
+    view: &mut HandoffTransferView,
+) -> Result<(), String> {
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    let tmp_path = dst_path.with_extension("part");
+    let mut out = Vec::with_capacity(total_bytes as usize);
+    let mut offset = 0u64;
+    loop {
+        check_not_cancelled(rt)?;
+        let res = hub
+            .call_peer_domain_request(
+                src_machine,
+                DomainRequest::HandoffPeerCapture {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(src_machine.to_string()),
+                    },
+                    payload: json!({
+                        "action": "read_chunk",
+                        "transferId": transfer_id,
+                        "kind": kind,
+                        "offset": offset,
+                        "len": STREAM_CHUNK_SIZE,
+                    }),
+                },
+            )
+            .await
+            .map_err(|e| e.message)?;
+        let hex_data = res.get("dataHex").and_then(|v| v.as_str()).unwrap_or("");
+        let is_last = res.get("isLast").and_then(|v| v.as_bool()).unwrap_or(true);
+        let chunk = decode_hex_str(hex_data)?;
+        offset += chunk.len() as u64;
+        view.bytes_sent = view.bytes_sent.saturating_add(chunk.len() as u64);
+        out.extend_from_slice(&chunk);
+        if is_last || chunk.is_empty() {
+            break;
+        }
+    }
+    let actual_sha = stream::sha256_hex(&out);
+    if !expected_sha.is_empty() && actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 mismatch pulling {}: expected {}, got {}",
+            kind, expected_sha, actual_sha
+        ));
+    }
+    fs::write(&tmp_path, &out).map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
+    fs::rename(&tmp_path, dst_path).map_err(|e| format!("rename {}: {}", dst_path.display(), e))?;
+    Ok(())
+}
+
+async fn send_bytes_via_stage_chunks(
+    hub: &Arc<Hub>,
+    dst_machine: &str,
+    token: &str,
+    bytes: &[u8],
+    rt: &Arc<TransferRuntime>,
+    view: &mut HandoffTransferView,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    while offset < bytes.len() {
+        check_not_cancelled(rt)?;
+        let end = (offset + STREAM_CHUNK_SIZE).min(bytes.len());
+        let chunk = &bytes[offset..end];
+        let is_last = end >= bytes.len();
+        hub.call_peer_domain_request(
+            dst_machine,
+            DomainRequest::HandoffPeerStageChunk {
+                target: TargetSpec {
+                    target_core: None,
+                    machine: Some(dst_machine.to_string()),
+                },
+                token: token.to_string(),
+                offset: offset as u64,
+                data_hex: hex_encode(chunk),
+                is_last,
+            },
+        )
+        .await
+        .map_err(|e| format!("stage_chunk on {}: {}", dst_machine, e.message))?;
+        view.bytes_sent = view.bytes_sent.saturating_add(chunk.len() as u64);
+        offset = end;
+    }
+    Ok(())
+}
+
+fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
+    let b = hex.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = hex_nibble(b[i]).ok_or_else(|| "invalid hex".to_string())?;
+        let lo = hex_nibble(b[i + 1]).ok_or_else(|| "invalid hex".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DaemonPaths;
+    use crate::core_client::CoreClient;
+    use crate::protocol::EventBus;
+    use crate::store::Store;
+    use crate::workers::git_pr::GitPrWorker;
+    use agents::{rewrite_codex_rollout, transform_claude_jsonl};
+    use stream::{pack_tar_gz, unpack_tar_gz_safe, ArchiveEntrySpec};
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Keep Test")
+            .env("GIT_AUTHOR_EMAIL", "test@keep.local")
+            .env("GIT_COMMITTER_NAME", "Keep Test")
+            .env("GIT_COMMITTER_EMAIL", "test@keep.local")
+            .status()
+            .expect("spawn git");
+        assert!(st.success(), "git {:?} failed", args);
+    }
+
+    #[tokio::test]
+    async fn git_bundle_zero_mutation_preserves_index_worktree_untracked_and_reuses_clean_wt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_repo = tmp.path().join("src_repo");
+        let dst_repo = tmp.path().join("dst_repo");
+        fs::create_dir_all(&src_repo).unwrap();
+        run_git(&src_repo, &["init", "--initial-branch=main"]);
+        fs::write(src_repo.join("base.txt"), "v1\n").unwrap();
+        run_git(&src_repo, &["add", "base.txt"]);
+        run_git(&src_repo, &["commit", "-m", "init"]);
+
+        // Dirty tracked + staged index diff + untracked + .env secret
+        fs::write(src_repo.join("base.txt"), "v2-worktree\n").unwrap();
+        fs::write(src_repo.join("staged.txt"), "staged-content\n").unwrap();
+        run_git(&src_repo, &["add", "staged.txt"]);
+        fs::write(src_repo.join("new_untracked.txt"), "hello untracked\n").unwrap();
+        fs::write(src_repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(src_repo.join(".env"), "API_KEY=secret\n").unwrap();
+
+        let status_before = git_stdout(&src_repo, &["status", "--porcelain=v1"]).unwrap();
+
+        let bundle_path = tmp.path().join("cap.bundle");
+        let gi_path = tmp.path().join("gi.tar.gz");
+        let gm = capture_git_bundle_zero_mutation(
+            &src_repo,
+            "hoff_test1",
+            "working_tree",
+            Some("main".into()),
+            Some("github.com/test/repo".into()),
+            &[],
+            &bundle_path,
+        )
+        .expect("capture bundle");
+        assert!(!gm.bundle_skipped);
+        assert!(bundle_path.is_file());
+
+        // Source working tree & index MUST be 100% untouched (Zero-Mutation)
+        let status_after = git_stdout(&src_repo, &["status", "--porcelain=v1"]).unwrap();
+        assert_eq!(status_before, status_after);
+
+        let gi_res = pack_selected_gitignored(&src_repo, &[".env".into()], &gi_path).unwrap();
+        assert!(gi_res.is_some());
+
+        // Restore onto empty target repo
+        fs::create_dir_all(&dst_repo).unwrap();
+        git_bundle::init_empty_repo(&dst_repo).unwrap();
+        let wt_pref = tmp.path().join("dst_wt");
+        let restored = restore_git_bundle_on_target(
+            &dst_repo,
+            &wt_pref,
+            None,
+            &gm,
+            Some(&bundle_path),
+            Some(&gi_path),
+            "macbook",
+        )
+        .expect("restore on target");
+
+        assert_eq!(
+            fs::read_to_string(restored.join("base.txt")).unwrap(),
+            "v2-worktree\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join("staged.txt")).unwrap(),
+            "staged-content\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join("new_untracked.txt")).unwrap(),
+            "hello untracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join(".env")).unwrap(),
+            "API_KEY=secret\n"
+        );
+
+        // Verify 1-RTT filter_existing_shas finds HEAD after restore
+        let cands = collect_candidate_shas(&src_repo);
+        assert!(!cands.is_empty());
+        let have = filter_existing_shas(&restored, &cands).await;
+        assert!(have.contains(&gm.head_sha));
+
+        // Clean round-trip reuse when target worktree is clean
+        run_git(&restored, &["checkout", "--", "base.txt"]);
+        run_git(&restored, &["reset", "HEAD", "staged.txt"]);
+        let _ = fs::remove_file(restored.join("staged.txt"));
+        let _ = fs::remove_file(restored.join("new_untracked.txt"));
+        let reused = find_clean_reusable_worktree(&dst_repo, Some("main"));
+        assert!(reused.is_some());
+    }
+
+    #[tokio::test]
+    async fn git_bundle_incremental_dirty_restore_when_target_already_has_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_repo = tmp.path().join("src");
+        let dst_repo = tmp.path().join("dst");
+        fs::create_dir_all(&src_repo).unwrap();
+        run_git(&src_repo, &["init", "--initial-branch=main"]);
+        run_git(&src_repo, &["config", "user.email", "qa@example.com"]);
+        run_git(&src_repo, &["config", "user.name", "QA"]);
+        run_git(&src_repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(src_repo.join("app.txt"), "base\n").unwrap();
+        run_git(&src_repo, &["add", "app.txt"]);
+        run_git(&src_repo, &["commit", "-m", "init"]);
+
+        // Mirror base commit onto dst_repo so target already holds head_sha
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                src_repo.to_str().unwrap(),
+                dst_repo.to_str().unwrap(),
+            ],
+        );
+        run_git(&src_repo, &["config", "user.email", "qa@example.com"]);
+        fs::write(src_repo.join("app.txt"), "dirty-mod\n").unwrap();
+        fs::write(src_repo.join("fresh.txt"), "untracked\n").unwrap();
+
+        let cands = collect_candidate_shas(&src_repo);
+        let have = filter_existing_shas(&dst_repo, &cands).await;
+        assert!(!have.is_empty());
+
+        let bundle_path = tmp.path().join("inc.bundle");
+        let gm = capture_git_bundle_zero_mutation(
+            &src_repo,
+            "hoff_inc1",
+            "working_tree",
+            Some("main".into()),
+            Some("github.com/test/repo".into()),
+            &have,
+            &bundle_path,
+        )
+        .expect("capture incremental dirty bundle");
+        assert!(!gm.bundle_skipped);
+
+        let wt_pref = tmp.path().join("dst_wt");
+        let restored = restore_git_bundle_on_target(
+            &dst_repo,
+            &wt_pref,
+            None,
+            &gm,
+            Some(&bundle_path),
+            None,
+            "macbook",
+        )
+        .expect("incremental dirty restore must succeed even when ^head_sha omitted refs/.../head");
+        assert_eq!(
+            fs::read_to_string(restored.join("app.txt")).unwrap(),
+            "dirty-mod\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.join("fresh.txt")).unwrap(),
+            "untracked\n"
+        );
+    }
+
+    #[test]
+    fn stream_pack_unpack_and_token_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        let f1 = src_dir.join("session.jsonl");
+        fs::write(&f1, "{\"type\":\"user\",\"content\":\"hi\"}\n").unwrap();
+        let tgz = tmp.path().join("payload.tar.gz");
+        let (sz, sha) = pack_tar_gz(
+            &[ArchiveEntrySpec {
+                rel_path: "sub/session.jsonl".into(),
+                src_path: f1,
+                mode: 0o600,
+            }],
+            &tgz,
+        )
+        .unwrap();
+        assert!(sz > 0);
+
+        let rec = prepare_stream_token(tmp.path(), "hoff_s1", "agent.tar.gz", &sha, sz).unwrap();
+        let raw = fs::read(&tgz).unwrap();
+        let (written, done) =
+            append_stream_chunk(tmp.path(), &rec.token, 0, &hex_encode(&raw), true).unwrap();
+        assert_eq!(written, sz);
+        assert!(done);
+
+        let unpacked =
+            unpack_tar_gz_safe(&PathBuf::from(&rec.staged_path), &dst_dir, Some(0o600)).unwrap();
+        assert_eq!(unpacked.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("sub/session.jsonl")).unwrap(),
+            "{\"type\":\"user\",\"content\":\"hi\"}\n"
+        );
+    }
+
+    #[test]
+    fn claude_jsonl_strips_thinking_on_cross_os_and_codex_uses_fresh_uuidv7() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_c = tmp.path().join("claude.jsonl");
+        let dst_c = tmp.path().join("claude_out.jsonl");
+        fs::write(
+            &src_c,
+            r#"{"type":"assistant","cwd":"/Users/alice/repo","slug":"my-plan","message":{"content":[{"type":"thinking","thinking":"secret"},{"type":"tool_use","name":"mcp__linear__list"},{"type":"text","text":"done"}]}}
+"#,
+        )
+        .unwrap();
+        let (slugs, mcps) = transform_claude_jsonl(
+            &src_c,
+            &dst_c,
+            "/Users/alice/repo",
+            "/home/alice/repo",
+            true,
+        )
+        .unwrap();
+        assert_eq!(slugs, vec!["my-plan".to_string()]);
+        assert_eq!(mcps, vec!["linear".to_string()]);
+        let out_c = fs::read_to_string(&dst_c).unwrap();
+        assert!(!out_c.contains("\"thinking\""));
+        assert!(out_c.contains("/home/alice/repo"));
+
+        let src_x = tmp.path().join("rollout.jsonl");
+        let dst_x = tmp.path().join("rollout_out.jsonl");
+        fs::write(
+            &src_x,
+            r#"{"type":"session_meta","payload":{"id":"old-id","cwd":"/Users/alice/repo"}}
+{"type":"event_msg","payload":{"cwd":"/Users/alice/repo"}}
+"#,
+        )
+        .unwrap();
+        let new_uuid = uuid::Uuid::now_v7().to_string();
+        rewrite_codex_rollout(&src_x, &dst_x, &new_uuid, "/Users/alice/repo", "/srv/repo").unwrap();
+        let out_x = fs::read_to_string(&dst_x).unwrap();
+        assert!(out_x.contains(&new_uuid));
+        assert!(!out_x.contains("old-id"));
+        assert!(out_x.contains("/srv/repo"));
+    }
+
+    #[test]
+    fn preflight_detects_offline_busy_and_windows_path_hazards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rep = evaluate_preflight(
+            "tb1",
+            "local",
+            "gpu-box",
+            None,
+            "macos",
+            tmp.path(),
+            "claude",
+            "auto",
+            "settle_unload",
+            "working_tree",
+            true,
+            None,
+            true,
+            1,
+            &["figma".into()],
+            "~/Workspaces/app".into(),
+            false,
+            None,
+            &["docs/report:2026.md".into()],
+            &[],
+        );
+        assert!(!rep.can_move);
+        assert!(rep.issues.iter().any(|i| i.code == "target_offline"));
+        assert!(rep.issues.iter().any(|i| i.code == "session_busy"));
+        assert!(rep
+            .issues
+            .iter()
+            .any(|i| i.code == "session_busy" && i.detail.contains("working child subagents")));
+    }
+
+    fn make_handoff_test_hub(tmp: &tempfile::TempDir) -> Arc<Hub> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let core_client = CoreClient::new(PathBuf::from("/nonexistent/core.sock"));
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("test-hoff"), Some(0));
+        paths.state_dir = tmp.path().join("state");
+        paths.app_home = tmp.path().to_path_buf();
+        fs::create_dir_all(&paths.state_dir).unwrap();
+
+        Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
+    }
+
+    #[tokio::test]
+    async fn handoff_manager_cancel_locked_at_stage_4_and_banner_dismiss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let store = Arc::clone(&hub.store);
+
+        // Insert a Stage 4 commit-locked transfer -> cancel MUST fail with commit_boundary_locked
+        let tr_locked = HandoffTransferView {
+            id: "hoff_locked_1".into(),
+            src_tab_id: "tb1".into(),
+            src_space_id: "sp1".into(),
+            src_machine: "local".into(),
+            target_machine: "srv".into(),
+            agent: "claude".into(),
+            target_agent: "claude".into(),
+            title: "Test".into(),
+            mode: "auto".into(),
+            method: "native".into(),
+            status: "running".into(),
+            stage_idx: 3,
+            stage_pct: 50,
+            commit_locked: true,
+            started_at_ms: 1000,
+            updated_at_ms: 1000,
+            ..Default::default()
+        };
+        store.upsert_handoff_transfer(&tr_locked).unwrap();
+        let err = hub
+            .handoff
+            .cancel(&hub, "hoff_locked_1")
+            .await
+            .expect_err("Stage 4 cancel must be rejected");
+        assert_eq!(err.code, "commit_boundary_locked");
+
+        // Stage < 3 transfer -> cancel marks cancelled cleanly
+        let tr_early = HandoffTransferView {
+            id: "hoff_early_1".into(),
+            stage_idx: 1,
+            commit_locked: false,
+            ..tr_locked
+        };
+        store.upsert_handoff_transfer(&tr_early).unwrap();
+        let ok_res = hub.handoff.cancel(&hub, "hoff_early_1").await.unwrap();
+        assert_eq!(ok_res["transfer"]["status"], "cancelled");
+
+        // Seed a session with Option A handoffBanner and dismiss it cleanly
+        let agg = SessionAggregate::new_default("tb_ban", 1000);
+        store.upsert_session(&agg).unwrap();
+        let guard = hub.tab_locks.lock("tb_ban").await;
+        let ctx = TransitionCtx {
+            now_ms: 1001,
+            working_hysteresis_ms: crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+            snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::Never,
+        };
+        hub.coordinator
+            .apply_locked(&guard, "tb_ban", MutationPolicy::ExistingOnly, &ctx, |_| {
+                Ok((
+                    None,
+                    SessionEvent::SetHandoffMeta {
+                        handoff_lineage: None,
+                        handoff_banner: Some(Some(HandoffBanner {
+                            tone: "info".into(),
+                            method: "handoff_md".into(),
+                            from_machine: "mac".into(),
+                            to_machine: "local".into(),
+                            fallback_reason: Some("cross_agent:agy->claude".into()),
+                            dismissed: false,
+                        })),
+                    },
+                ))
+            })
+            .await
+            .unwrap();
+        drop(guard);
+
+        let dis = hub.handoff.dismiss_banner(&hub, "tb_ban").await.unwrap();
+        assert_eq!(dis["changed"], true);
+        assert_eq!(dis["session"]["handoffBanner"]["dismissed"], true);
+
+        // Regression check: resolve_effective_settings honors `local::<path>` override keys saved by Settings UI
+        let ov_path = tmp.path().join("proj-ov");
+        fs::create_dir_all(&ov_path).unwrap();
+        let canon = canonicalize_path_or_self(&ov_path)
+            .to_string_lossy()
+            .into_owned();
+        hub.store
+            .update_settings_patch(
+                serde_json::json!({
+                    "projectHandoffOverrides": {
+                        format!("local::{}", canon): {
+                            "mode": "handoff_only",
+                            "codeScope": "committed_only"
+                        }
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let (eff_mode, _disp, eff_scope, _cross, _gi) = resolve_effective_settings(
+            &hub,
+            None,
+            &ov_path.to_string_lossy(),
+            &StartParams::default(),
+        );
+        assert_eq!(eff_mode, "handoff_only");
+        assert_eq!(eff_scope, "committed_only");
+    }
+
+    #[tokio::test]
+    async fn filter_existing_shas_excludes_detached_head_unreferenced_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        run_git(&repo, &["add", "base.txt"]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let main_sha = git_bundle::collect_candidate_shas(&repo)
+            .into_iter()
+            .next()
+            .unwrap();
+
+        // Create a detached commit with no ref in refs/* pointing to it
+        run_git(&repo, &["checkout", "--orphan", "temp-orphan"]);
+        fs::write(repo.join("base.txt"), "orphan\n").unwrap();
+        run_git(&repo, &["add", "base.txt"]);
+        run_git(&repo, &["commit", "-m", "orphan"]);
+        run_git(&repo, &["checkout", "--detach"]);
+        run_git(&repo, &["branch", "-D", "temp-orphan"]);
+        let detached_sha = git_bundle::collect_candidate_shas(&repo)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_ne!(detached_sha, main_sha);
+
+        let have =
+            git_bundle::filter_existing_shas(&repo, &[main_sha.clone(), detached_sha.clone()])
+                .await;
+        assert!(have.contains(&main_sha));
+        assert!(
+            !have.contains(&detached_sha),
+            "detached-HEAD commit without any ref in refs/* must be excluded so git fetch never rejects incremental bundles"
+        );
+    }
+
+    #[test]
+    fn omp_fallback_discover_finds_both_relative_and_abs_buckets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = home.join("work/qa-repo");
+        fs::create_dir_all(&work).unwrap();
+        let canon = canonicalize_path_or_self(&work)
+            .to_string_lossy()
+            .into_owned();
+        let abs_bucket = agents::encode_omo_bucket(&canon);
+        let sess_dir = home.join(".omp/agent/sessions").join(abs_bucket);
+        fs::create_dir_all(&sess_dir).unwrap();
+        let transcript = sess_dir.join("2026-12-11T00-00-00-000Z_test-omp-sid.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"session\",\"id\":\"test-omp-sid\"}\n",
+        )
+        .unwrap();
+
+        let (sid, path) =
+            agents::find_omp_transcript_in_home(&home, &canon, "").expect("discover omp");
+        assert_eq!(sid, "test-omp-sid");
+        assert!(path.ends_with("2026-12-11T00-00-00-000Z_test-omp-sid.jsonl"));
+    }
+
+    #[tokio::test]
+    async fn find_local_repo_for_identity_returns_main_worktree_root_never_dot_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_handoff_test_hub(&tmp);
+        let base = tmp.path().join("work");
+        let main_repo = base.join("demo-repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        run_git(&main_repo, &["init", "-b", "main"]);
+        fs::write(main_repo.join("a.txt"), "hi\n").unwrap();
+        run_git(&main_repo, &["add", "a.txt"]);
+        run_git(&main_repo, &["commit", "-m", "init"]);
+
+        let wt_dir = base.join(".herdr-worktrees/demo-wt");
+        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+
+        let canon_main = canonicalize_path_or_self(&main_repo);
+        let canon_wt = canonicalize_path_or_self(&wt_dir);
+        hub.store
+            .upsert_git_cache(&crate::protocol::domain::GitInfoRecord {
+                cwd: canon_wt.to_string_lossy().into_owned(),
+                is_git: true,
+                root: canon_wt.to_string_lossy().into_owned(),
+                repo_identity: Some("github.com/test/demo-repo".into()),
+                is_worktree: true,
+                ..Default::default()
+            })
+            .unwrap();
+        // Also seed an accidental `.git` cache entry to verify it is always ignored
+        let dot_git = main_repo.join(".git");
+        hub.store
+            .upsert_git_cache(&crate::protocol::domain::GitInfoRecord {
+                cwd: dot_git.to_string_lossy().into_owned(),
+                is_git: true,
+                root: dot_git.to_string_lossy().into_owned(),
+                repo_identity: Some("github.com/test/demo-repo".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let resolved = hub
+            .handoff
+            .find_local_repo_for_identity(&hub, Some("github.com/test/demo-repo"))
+            .expect("resolve main worktree root");
+        assert_eq!(canonicalize_path_or_self(&resolved), canon_main);
+        assert_ne!(resolved.file_name().and_then(|n| n.to_str()), Some(".git"));
+    }
+}

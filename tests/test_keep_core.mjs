@@ -9562,6 +9562,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "palette.newProject": "mod.open:keep-new-project",
     "palette.settings": "mod.open:keep-settings",
     "palette.pullRequests": "mod.open:keep-prs",
+    "palette.handoffSession": "mod.open:keep-handoff",
   };
   assert.deepEqual(Object.keys(expectedAction).sort(), [...paletteKeys].sort(), "every palette.* key has an action");
 
@@ -9604,7 +9605,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.ok(p.words.includes(koWords), `${label}: words must include the KO title "${koWords}"`);
     }
   }
-  assert.equal(entryCount, 4, "manifest.json declares the 4 layout-independent palette entries");
+  assert.equal(entryCount, 5, "manifest.json declares the 5 layout-independent palette entries");
   assert.deepEqual([...usedKeys].sort(), [...paletteKeys].sort(), "every palette.* message backs exactly one entry");
   assert.ok(!paletteCommands.has("keep-header.toggle_sidebar"), "keep-header commands stay out of global palette");
 
@@ -10216,7 +10217,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
 
     // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
-    assert.equal(core.FLEET_SYNCED_KEYS.length, 17, "FLEET_SYNCED_KEYS has exact 17 daemon keys");
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 18, "FLEET_SYNCED_KEYS has exact 18 daemon keys");
+    assert.ok(core.FLEET_SYNCED_KEYS.includes("sessionHandoff"), "sessionHandoff belongs to FLEET_SYNCED_KEYS");
     assert.equal(core.DEFAULT_SETTINGS.snoozeWakePolicy, "never", "default snoozeWakePolicy is never");
     assert.ok(
       core.FLEET_SYNCED_KEYS.includes("snoozeWakePolicy") && core.MACHINE_OVERRIDE_KEYS.includes("snoozeWakePolicy"),
@@ -10861,6 +10863,105 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       console.log(
         "PASS Part V-W: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo, O(P+S) getAllProjects & live seq gap resync"
       );
+    }
+
+    // Part X: Cross-machine Session Handoff SDK contracts
+    {
+      assert.equal(core.DEFAULT_SESSION_HANDOFF.mode, "auto");
+      assert.equal(core.DEFAULT_SESSION_HANDOFF.sourceDisposition, "settle_unload");
+      assert.equal(core.DEFAULT_SESSION_HANDOFF.codeScope, "working_tree");
+      assert.equal(core.DEFAULT_SESSION_HANDOFF.crossAgentFallback, true);
+      assert.equal(core.DEFAULT_SESSION_HANDOFF.gitignoredPolicy, "prompt");
+
+      const savedSpacesX = host.spaces;
+      const savedFocusedX = host.focused;
+      const savedPanesX = host.panes;
+      const savedStateX = JSON.parse(JSON.stringify(core.getState()));
+
+      host.spaces = [
+        { id: "sp-ho", folder: "/tmp/ho", name: "ho", machine: "gpu-box", tabs: [{ id: "tb-ho", name: "Handoff" }] },
+      ];
+      host.focused = { tab: "tb-ho", space: "sp-ho", pane: "p-ho" };
+      host.panes = [{ pane: "p-ho", tab: "tb-ho", terminal: "term-ho" }];
+      core.mutateState((d) => {
+        d.activeHandoffs = {
+          "ho-1": {
+            id: "ho-1",
+            srcTabId: "tb-ho",
+            srcSpaceId: "sp-ho",
+            srcMachine: "local",
+            targetMachine: "gpu-box",
+            agent: "claude",
+            targetAgent: "codex",
+            title: "Handoff",
+            mode: "auto",
+            method: "handoff_md",
+            status: "running",
+            stageIdx: 1,
+            stagePct: 45,
+            usedFallback: true,
+            commitLocked: false,
+            bytesSent: 1024,
+            bytesTotal: 2048,
+            startedAtMs: Date.now() - 1000,
+            updatedAtMs: Date.now(),
+            logs: [],
+          },
+        };
+        d.sessions["tb-ho"] = mkSessionView({
+          id: "tb-ho",
+          spaceId: "sp-ho",
+          machine: "gpu-box",
+          title: "Handoff",
+          shelf: "active",
+          residency: "live",
+          handoffBanner: {
+            tone: "info",
+            method: "handoff_md",
+            fromMachine: "macbook",
+            toMachine: "gpu-box",
+            fallbackReason: "cross_agent",
+            dismissed: false,
+          },
+        });
+      });
+
+      assert.equal(core.getActiveHandoffForTab("tb-ho")?.id, "ho-1", "Part X: finds active handoff by srcTabId");
+      assert.equal(core.getHandoffTransfer("ho-1")?.targetMachine, "gpu-box", "Part X: lookup transfer by id");
+
+      // Normal terminal pane + Option A info handoffBanner -> kind === "handoff_info"
+      const mInfo = core.resolveBannerViewModel();
+      assert.equal(mInfo.kind, "handoff_info", "Part X: resolveBannerViewModel exposes Option A handoff_info banner");
+
+      // Frozen Viewport active -> single dormant action bar suppresses handoff banner over dormant pane
+      host.panes = [{ pane: "p-ho", tab: "tb-ho", mod: "keep-dormant" }];
+      const mFrozen = core.resolveBannerViewModel();
+      assert.equal(mFrozen.visible, false, "Part X: active handoff over dormant pane suppresses banner");
+
+      // Native handoff -> handoff_done banner
+      host.panes = [{ pane: "p-ho", tab: "tb-ho", terminal: "term-ho" }];
+      core.mutateState((d) => {
+        d.sessions["tb-ho"] = mkSessionView({
+          ...d.sessions["tb-ho"],
+          handoffBanner: {
+            tone: "done",
+            method: "native",
+            fromMachine: "macbook",
+            toMachine: "gpu-box",
+            dismissed: false,
+          },
+        });
+      });
+      const mDone = core.resolveBannerViewModel();
+      assert.equal(mDone.kind, "handoff_done", "Part X: native handoff resolves to handoff_done");
+
+      host.spaces = savedSpacesX;
+      host.focused = savedFocusedX;
+      host.panes = savedPanesX;
+      core.mutateState((d) => {
+        Object.assign(d, savedStateX);
+      });
+      console.log("PASS Part X: Cross-machine Session Handoff SDK & banner resolution contracts");
     }
   } finally {
     core.closeProjectHome();

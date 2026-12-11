@@ -57,6 +57,20 @@
     "git.refresh",
     "pr.list",
     "cleanup.run",
+    "session.handoff.preflight",
+    "session.handoff.start",
+    "session.handoff.cancel",
+    "session.handoff.retry",
+    "session.handoff.status",
+    "session.handoff.dismiss_banner",
+    "handoff.peer.probe",
+    "handoff.peer.capture",
+    "handoff.peer.prepare_stream",
+    "handoff.peer.stage_chunk",
+    "handoff.peer.materialize",
+    "handoff.peer.activate",
+    "handoff.peer.finalize_source",
+    "handoff.peer.rollback",
     "peer.refresh"
   ],
   "errors": [
@@ -182,7 +196,9 @@
         "transcriptId": { "type": ["string", "null"] },
         "transcriptFile": { "type": ["string", "null"] },
         "agentStartedAtMs": { "type": ["integer", "null"] },
-        "trackedPrs": { "type": ["array", "null"] }
+        "trackedPrs": { "type": ["array", "null"] },
+        "handoffLineage": { "type": ["object", "null"] },
+        "handoffBanner": { "type": ["object", "null"] }
       }
     },
     "MachineStateSnapshot": {
@@ -214,7 +230,8 @@
         "git_cache": { "type": "object" },
         "pr_cache": { "type": "object" },
         "machines": { "type": "array" },
-        "cleanup": { "type": "object" }
+        "cleanup": { "type": "object" },
+        "active_handoffs": { "type": "array" }
       }
     },
     "EventEnvelope": {
@@ -234,7 +251,8 @@
             "machines.updated",
             "doc.synced",
             "core.disconnected",
-            "sync.reset_required"
+            "sync.reset_required",
+            "handoff.updated"
           ]
         },
         "core_id": { "type": "string" },

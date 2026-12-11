@@ -1,0 +1,299 @@
+use crate::protocol::domain::{
+    AgentRuntimeInfo, HandoffGitignoredCandidate, HandoffIssue, HandoffPreflightReport,
+    PeerStatusInfo,
+};
+use crate::workers::handoff::git_bundle::{
+    check_in_progress_git_state, detect_git_root, list_gitignored_candidates,
+};
+use std::path::Path;
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+pub fn check_windows_path_hazards(paths: &[String]) -> Option<String> {
+    for raw in paths {
+        for seg in raw.split(['/', '\\']) {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            {
+                return Some(format!("illegal Windows path character in {:?}", raw));
+            }
+            let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+            if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+                return Some(format!(
+                    "Windows reserved device name {:?} in {:?}",
+                    stem, raw
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_preflight(
+    src_tab_id: &str,
+    src_machine: &str,
+    target_machine: &str,
+    target_peer: Option<&PeerStatusInfo>,
+    src_os: &str,
+    src_cwd: &Path,
+    agent: &str,
+    mode: &str,
+    source_disposition: &str,
+    code_scope: &str,
+    cross_agent_fallback: bool,
+    requested_target_agent: Option<&str>,
+    is_busy: bool,
+    busy_children: usize,
+    used_mcps: &[String],
+    target_cwd_preview: String,
+    reuse_worktree: bool,
+    src_provider: Option<&str>,
+    tracked_paths_sample: &[String],
+    include_gitignored: &[String],
+) -> HandoffPreflightReport {
+    let mut issues: Vec<HandoffIssue> = Vec::new();
+    let target_online =
+        target_machine == "local" || target_peer.is_some_and(|p| p.state == "connected");
+    if !target_online {
+        issues.push(HandoffIssue {
+            severity: "block".into(),
+            code: "target_offline".into(),
+            title: "Target machine offline".into(),
+            detail: format!("@{} is not connected.", target_machine),
+        });
+    }
+
+    let git_root = detect_git_root(src_cwd);
+    if let Some(ref root) = git_root {
+        if let Some(git_err) = check_in_progress_git_state(root) {
+            issues.push(HandoffIssue {
+                severity: "block".into(),
+                code: "git_in_progress".into(),
+                title: "Unresolved Git merge/rebase state".into(),
+                detail: git_err,
+            });
+        }
+    }
+
+    let target_os = if target_machine == "local" {
+        crate::workers::handoff::agents::current_os_name()
+    } else {
+        target_peer
+            .and_then(|p| p.os.clone())
+            .unwrap_or_else(|| "linux".into())
+    };
+    if target_os == "windows" {
+        if let Some(hz) = check_windows_path_hazards(tracked_paths_sample) {
+            issues.push(HandoffIssue {
+                severity: "block".into(),
+                code: "windows_path_hazard".into(),
+                title: "Incompatible path for Windows target".into(),
+                detail: hz,
+            });
+        }
+    }
+
+    let target_agents: Vec<AgentRuntimeInfo> = target_peer
+        .and_then(|p| p.installed_agents.clone())
+        .unwrap_or_default();
+
+    let requested = requested_target_agent
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(agent);
+    let mut target_agent = requested.to_string();
+    let mut will_fallback = mode == "handoff_only" || mode == "offline_summary" || agent == "agy";
+    let mut fallback_reason: Option<String> = if agent == "agy" {
+        Some("Antigravity continues cleanly via HANDOFF.md".into())
+    } else if mode == "handoff_only" {
+        Some("Clean HANDOFF.md mode".into())
+    } else if mode == "offline_summary" {
+        Some("Offline summary mode (Zero-LLM)".into())
+    } else {
+        None
+    };
+
+    if agent != "shell" && !target_agents.is_empty() {
+        let same_installed = target_agents
+            .iter()
+            .any(|a| a.agent == target_agent && a.installed);
+        if !same_installed {
+            if cross_agent_fallback {
+                if let Some(alt) = target_agents.iter().find(|a| a.installed) {
+                    target_agent = alt.agent.clone();
+                    will_fallback = true;
+                    fallback_reason = Some(format!(
+                        "{} not installed on target → switching to {} via HANDOFF.md",
+                        agent, alt.agent
+                    ));
+                    issues.push(HandoffIssue {
+                        severity: "info".into(),
+                        code: "cross_agent_fallback".into(),
+                        title: format!("Using {} on target via HANDOFF.md", alt.agent),
+                        detail: format!(
+                            "{} is unavailable on @{}; context will continue cleanly via HANDOFF.md.",
+                            agent, target_machine
+                        ),
+                    });
+                } else {
+                    target_agent = "shell".into();
+                    will_fallback = true;
+                    fallback_reason = Some(
+                        "No coding agent installed on target → continuing with shell + context"
+                            .into(),
+                    );
+                }
+            } else {
+                issues.push(HandoffIssue {
+                    severity: "block".into(),
+                    code: "target_agent_missing".into(),
+                    title: format!("{} is not installed on target", agent),
+                    detail:
+                        "Enable cross-agent fallback in Settings or install the CLI on the target."
+                            .into(),
+                });
+            }
+        }
+    }
+
+    // Check used MCP servers only (avoid alert fatigue for unused MCPs)
+    if !used_mcps.is_empty() {
+        if let Some(t_info) = target_agents.iter().find(|a| a.agent == target_agent) {
+            let missing: Vec<String> = used_mcps
+                .iter()
+                .filter(|m| !t_info.mcp_servers.iter().any(|tm| tm == *m))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                issues.push(HandoffIssue {
+                    severity: "warn".into(),
+                    code: "used_mcp_missing".into(),
+                    title: format!("Used MCP server missing: {}", missing.join(", ")),
+                    detail: format!(
+                        "This session called MCP tool(s) ({}) not configured in {} on @{}.",
+                        missing.join(", "),
+                        target_agent,
+                        target_machine
+                    ),
+                });
+            }
+        }
+    }
+
+    // Codex provider mismatch guard
+    if agent == "codex" && !will_fallback {
+        if let (Some(sp), Some(t_info)) = (
+            src_provider,
+            target_agents.iter().find(|a| a.agent == "codex"),
+        ) {
+            if !t_info.providers.is_empty() && !t_info.providers.iter().any(|p| p == sp) {
+                if mode == "native_only" {
+                    issues.push(HandoffIssue {
+                        severity: "block".into(),
+                        code: "codex_provider_mismatch".into(),
+                        title: format!("Codex model_provider '{}' missing on target", sp),
+                        detail:
+                            "Cross-provider encrypted reasoning tokens will fail on native resume."
+                                .into(),
+                    });
+                } else {
+                    will_fallback = true;
+                    fallback_reason = Some(format!(
+                        "Codex model_provider '{}' differs on target → continuing via HANDOFF.md",
+                        sp
+                    ));
+                }
+            }
+        }
+    }
+
+    // Linux linger warning
+    if target_os == "linux" {
+        if let Some(peer) = target_peer {
+            if peer.keeps_running_after_logout == Some(false) {
+                issues.push(HandoffIssue {
+                    severity: "warn".into(),
+                    code: "linux_linger_disabled".into(),
+                    title: "Target user linger is disabled".into(),
+                    detail: "loginctl enable-linger is off on Linux target; SSH logout may terminate background agent processes.".into(),
+                });
+            }
+            if peer.gh_authenticated == Some(false) {
+                issues.push(HandoffIssue {
+                    severity: "info".into(),
+                    code: "gh_auth_missing".into(),
+                    title: "GitHub CLI (gh) not authenticated on target".into(),
+                    detail:
+                        "PR tracking badges and auto-settle on merge will be paused on the target."
+                            .into(),
+                });
+            }
+        }
+    }
+
+    if src_os != target_os && agent == "claude" && !will_fallback {
+        issues.push(HandoffIssue {
+            severity: "info".into(),
+            code: "claude_cross_os_strip".into(),
+            title: "Cross-OS Claude resume".to_string(),
+            detail:
+                "Cached thinking signatures will be sanitized safely at turn boundaries if needed."
+                    .into(),
+        });
+    }
+
+    if is_busy || busy_children > 0 {
+        issues.push(HandoffIssue {
+            severity: "warn".into(),
+            code: "session_busy".into(),
+            title: "Agent turn currently running".into(),
+            detail: if busy_children > 0 {
+                format!("Main pane busy={} ({} working child subagents). Waiting for turn completion avoids split-brain.", is_busy, busy_children)
+            } else {
+                "Waiting for the current turn to flush avoids torn JSONL state.".into()
+            },
+        });
+    }
+
+    let mut gitignored_candidates: Vec<HandoffGitignoredCandidate> =
+        if let Some(ref root) = git_root {
+            list_gitignored_candidates(root)
+        } else {
+            Vec::new()
+        };
+    for cand in &mut gitignored_candidates {
+        if include_gitignored.iter().any(|p| p == &cand.path) {
+            cand.selected = true;
+        }
+    }
+
+    let can_move = !issues.iter().any(|i| i.severity == "block");
+    HandoffPreflightReport {
+        src_tab_id: src_tab_id.to_string(),
+        src_machine: src_machine.to_string(),
+        target_machine: target_machine.to_string(),
+        target_online,
+        agent: agent.to_string(),
+        target_agent,
+        is_busy,
+        busy_children,
+        can_move,
+        will_fallback,
+        fallback_reason,
+        estimated_bytes: 0,
+        mode: mode.to_string(),
+        source_disposition: source_disposition.to_string(),
+        code_scope: code_scope.to_string(),
+        target_cwd_preview,
+        reuse_worktree,
+        issues,
+        gitignored_candidates,
+    }
+}

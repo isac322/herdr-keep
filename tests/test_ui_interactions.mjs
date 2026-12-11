@@ -16,7 +16,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 23, "Expected exactly 23 mods");
+assert.equal(manifest.mods.length, 24, "Expected exactly 24 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
 assert.ok(
   manifest.mods.some((m) => m.name === "keep-subtabs"),
@@ -101,6 +101,7 @@ for (const [modName, expected] of [
   ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
   ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
   ["keep-snooze", { kind: "popup", frame: "none", width: 264 }],
+  ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
   ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
   ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
 ]) {
@@ -156,7 +157,7 @@ assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-nati
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
 console.log(
-  "PASS UI-Struct: manifest (23 mods, alert modal only on keep-confirm, frameless popups), layout (work-stage split, 0px pane radius, keep-pane, sub-tabs, file-stage/bottom, work-content/project-home), 5 harness assets"
+  "PASS UI-Struct: manifest (24 mods, alert modal only on keep-confirm, frameless popups), layout (work-stage split, 0px pane radius, keep-pane, sub-tabs, file-stage/bottom, work-content/project-home), 5 harness assets"
 );
 
 // ---------------------------------------------------------------------------
@@ -1164,6 +1165,8 @@ function mkSessionView(overrides = {}) {
     liveAgent: overrides.liveAgent ?? null,
     transcriptId: overrides.transcriptId ?? overrides.snapshot?.transcriptId ?? null,
     transcriptFile: overrides.transcriptFile ?? overrides.snapshot?.transcriptFile ?? null,
+    handoffLineage: overrides.handoffLineage ?? null,
+    handoffBanner: overrides.handoffBanner ?? null,
     agentStartedAtMs: overrides.agentStartedAtMs ?? null,
     createdAt: overrides.createdAt ?? now,
     updatedAt: overrides.updatedAt ?? now,
@@ -12003,6 +12006,7 @@ console.log(
     for (const [modName, frameId, viewProps] of [
       ["keep-project-filter", "keep-project-filter-popup", {}],
       ["keep-snooze", "keep-snooze-popup", { tabId: "t1" }],
+      ["keep-handoff", "keep-handoff-popup", { tabId: "t1" }],
       ["keep-context-menu", "keep-context-menu-popup", { tabId: "t1" }],
     ]) {
       const { view, cx } = mountView(modName, viewProps);
@@ -15506,6 +15510,409 @@ assert.equal(
     host.rpcHandler = savedRpc28;
     host.layout = savedLayout28;
     core.updateSettings({ uxGroupAttention: false });
+  }
+}
+
+// =========================================================================
+// (29) Cross-Machine Session Handoff UI/UX Contracts (frozen viewport, Option A banner, header chip, settings)
+// =========================================================================
+{
+  const savedSpaces29 = host.spaces;
+  const savedFocused29 = host.focused;
+  const savedPanes29 = host.panes;
+  const savedState29 = JSON.parse(JSON.stringify(core.getState()));
+  const savedRpc29 = host.rpcHandler;
+  const savedWs29 = host.wsMockActive;
+  const savedPeers29 = host.shared.get("keep.daemonPeers");
+  const views29 = [];
+  const hoRpcCalls = [];
+
+  try {
+    host.spaces = [{ id: "sp1", folder: "/tmp/p1", name: "p1", tabs: [{ id: "tb1", name: "Work Tab", active: true }] }];
+    host.focused = { tab: "tb1", space: "sp1", pane: "p1" };
+    host.panes = [{ pane: "p1", tab: "tb1", terminal: "term-1" }];
+    core.mutateState((d) => {
+      d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
+    });
+    host.shared.set("keep.daemonPeers", [
+      { name: "server-b", core_id: "c-b", state: "connected", os: "linux", arch: "aarch64" },
+    ]);
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      hoRpcCalls.push({ method, params });
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: {} } },
+          peers: [{ name: "server-b", core_id: "c-b", state: "connected", os: "linux", arch: "aarch64" }],
+        };
+      }
+      if (method === "session.handoff.preflight") {
+        return {
+          srcTabId: "tb1",
+          srcMachine: "local",
+          targetMachine: "server-b",
+          targetOnline: true,
+          agent: "claude",
+          targetAgent: "claude",
+          isBusy: true,
+          busyChildren: 0,
+          canMove: true,
+          willFallback: false,
+          estimatedBytes: 4096,
+          mode: "auto",
+          sourceDisposition: "settle_unload",
+          codeScope: "working_tree",
+          targetCwdPreview: "/srv/p1",
+          reuseWorktree: true,
+          issues: [],
+          gitignoredCandidates: [{ path: ".env.local", sizeBytes: 120, sensitive: true, selected: false }],
+        };
+      }
+      if (
+        method === "session.handoff.start" ||
+        method === "session.handoff.cancel" ||
+        method === "session.handoff.retry"
+      ) {
+        return {
+          transfer: {
+            id: "tr-28",
+            srcTabId: "tb1",
+            srcSpaceId: "sp1",
+            srcMachine: "local",
+            targetMachine: "server-b",
+            agent: "claude",
+            targetAgent: "claude",
+            title: "Work Tab",
+            mode: "auto",
+            method: "native",
+            status: method === "session.handoff.cancel" ? "cancelled" : "running",
+            stageIdx: 1,
+            stagePct: 40,
+            usedFallback: false,
+            commitLocked: false,
+            bytesSent: 512,
+            bytesTotal: 4096,
+            startedAtMs: Date.now() - 500,
+            updatedAtMs: Date.now(),
+            logs: [],
+          },
+        };
+      }
+      return { ok: true };
+    };
+    core.startDaemonSync(makeCx());
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    core.mutateState((d) => {
+      d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
+    });
+    host.shared.set("keep.daemonPeers", [
+      { name: "server-b", core_id: "c-b", state: "connected", os: "linux", arch: "aarch64" },
+    ]);
+
+    // 28a) keep-handoff popup renders peer list, Busy selector, collapsed Options -> expands, binds ScrollHandle
+    const preHoScrollCreated = stats.scrollCreated;
+    const kh28 = mountView("keep-handoff", { tabId: "tb1", triggerId: "hdr-handoff-btn", overlay: "ov-ho-28" });
+    views29.push(kh28.view);
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    const khTree1 = kh28.view.render(kh28.cx);
+    assert.ok(collectIds(khTree1).includes("ho-peer-server-b"), "28a: lists remote peer server-b");
+    assert.ok(collectIds(khTree1).includes("ho-busy-wait"), "28a: renders Busy wait selector");
+    assert.ok(collectIds(khTree1).includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
+    assert.ok(!collectIds(khTree1).includes("ho-opt-clean"), "28a: Options drawer starts collapsed");
+    clickElement(khTree1, "ho-opt-toggle");
+    const khTree2 = kh28.view.render(kh28.cx);
+    assert.ok(collectIds(khTree2).includes("ho-opt-clean"), "28a: clicking ho-opt-toggle reveals options");
+    assert.ok(collectIds(khTree2).includes("ho-gi-0"), "28a: shows opt-in .env.local checkbox");
+    assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");
+    kh28.view.close();
+    assert.equal(stats.scrollReleased, stats.scrollCreated, "28a: closing keep-handoff releases ScrollHandle cleanly");
+
+    // 28b) keep-header hdr-handoff-btn normal -> active -> Stage 4 commitLocked hides cancel X
+    const hd28 = mountView("keep-header");
+    views29.push(hd28.view);
+    const hdTreeNormal = hd28.view.render(hd28.cx);
+    assert.ok(collectIds(hdTreeNormal).includes("hdr-handoff-btn"), "28b: keep-header renders hdr-handoff-btn");
+    assert.equal(
+      findById(hdTreeNormal, "hdr-handoff-btn")?.node?._meta?.props?.h,
+      28,
+      "28b: hdr-handoff-btn height is 28px"
+    );
+
+    core.mutateState((d) => {
+      d.activeHandoffs = {
+        "tr-28": {
+          id: "tr-28",
+          srcTabId: "tb1",
+          srcSpaceId: "sp1",
+          srcMachine: "local",
+          targetMachine: "server-b",
+          agent: "claude",
+          targetAgent: "claude",
+          title: "Work Tab",
+          mode: "auto",
+          method: "handoff_md",
+          status: "running",
+          stageIdx: 1,
+          stagePct: 48,
+          usedFallback: true,
+          commitLocked: false,
+          bytesSent: 1024,
+          bytesTotal: 2048,
+          startedAtMs: Date.now() - 3000,
+          updatedAtMs: Date.now(),
+          logs: [
+            { atMs: Date.now() - 2000, level: "info", text: "Creating git bundle" },
+            { atMs: Date.now() - 1000, level: "info", text: "Streaming payload" },
+          ],
+        },
+      };
+    });
+    assert.ok(
+      collectIds(hd28.view.render(hd28.cx)).includes("hdr-handoff-cancel"),
+      "28b: cancel button visible before stage 4"
+    );
+    core.mutateState((d) => {
+      d.activeHandoffs["tr-28"].stageIdx = 3;
+      d.activeHandoffs["tr-28"].commitLocked = true;
+    });
+    assert.ok(
+      !collectIds(hd28.view.render(hd28.cx)).includes("hdr-handoff-cancel"),
+      "28b: Stage 4 commitLocked hides hdr-handoff-cancel"
+    );
+
+    // 28c) keep-dormant Frozen Viewport (>2.5s auto-expands log drawer, scroll_to_item, Stage 4 lock, Failed Retry, Settled backup)
+    core.mutateState((d) => {
+      d.activeHandoffs["tr-28"].stageIdx = 1;
+      d.activeHandoffs["tr-28"].commitLocked = false;
+    });
+    const dm28 = mountView("keep-dormant", { tabId: "tb1" });
+    views29.push(dm28.view);
+    const dmTreeFrozen = dm28.view.render(dm28.cx);
+    assert.ok(
+      collectIds(dmTreeFrozen).includes("dormant-frozen-strip"),
+      "28c: keep-dormant renders Frozen Viewport strip"
+    );
+    assert.ok(collectIds(dmTreeFrozen).includes("handoff-log-scroll"), "28c: >2.5s elapsed auto-expands log drawer");
+    assert.ok(collectIds(dmTreeFrozen).includes("dormant-handoff-cancel"), "28c: Stage < 4 shows cancel button");
+
+    core.mutateState((d) => {
+      d.activeHandoffs["tr-28"].commitLocked = true;
+      d.activeHandoffs["tr-28"].stageIdx = 3;
+    });
+    const dmTreeLocked = dm28.view.render(dm28.cx);
+    assert.ok(
+      !collectIds(dmTreeLocked).includes("dormant-handoff-cancel"),
+      "28c: Stage 4 hides dormant-handoff-cancel"
+    );
+    assert.ok(
+      collectIds(dmTreeLocked).includes("dormant-commit-locked"),
+      "28c: Stage 4 renders dormant-commit-locked pill"
+    );
+
+    core.mutateState((d) => {
+      d.activeHandoffs["tr-28"].status = "failed";
+      d.activeHandoffs["tr-28"].failReason = "SSH EOF";
+    });
+    assert.ok(
+      collectIds(dm28.view.render(dm28.cx)).includes("dormant-handoff-retry"),
+      "28c: failed handoff offers Retry"
+    );
+
+    core.mutateState((d) => {
+      d.activeHandoffs = {};
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        shelf: "settled",
+        residency: "unloaded",
+        handoffLineage: {
+          fromMachine: "local",
+          fromTabId: "tb1",
+          fromWorktree: "/tmp/p1",
+          toMachine: "server-b",
+          toTabId: "tb-remote-1",
+          method: "native",
+          movedAtMs: Date.now(),
+        },
+      });
+    });
+    const dmTreeBackup = dm28.view.render(dm28.cx);
+    assert.ok(
+      collectIds(dmTreeBackup).includes("dormant-open-target"),
+      "28c: settled backup renders Open on @server-b"
+    );
+    assert.ok(
+      collectIds(dmTreeBackup).includes("dormant-resume-primary"),
+      "28c: settled backup renders Resume local copy"
+    );
+    const dmStaleProp = mountView("keep-dormant", {
+      tabId: "tb1",
+      handoff: {
+        id: "tr-28",
+        srcTabId: "tb1",
+        targetMachine: "server-b",
+        agent: "claude",
+        targetAgent: "claude",
+        title: "UI Thread",
+        mode: "auto",
+        method: "native",
+        status: "running",
+        stageIdx: 3,
+        stagePct: 95,
+        commitLocked: true,
+      },
+    });
+    core.mutateState((d) => {
+      d.activeHandoffs = {
+        "tr-28": {
+          id: "tr-28",
+          srcTabId: "tb1",
+          srcSpaceId: "sp1",
+          srcMachine: "local",
+          targetMachine: "server-b",
+          agent: "claude",
+          targetAgent: "claude",
+          title: "UI Thread",
+          mode: "auto",
+          method: "native",
+          status: "completed",
+          stageIdx: 4,
+          stagePct: 100,
+          usedFallback: false,
+          commitLocked: true,
+          startedAtMs: Date.now() - 4000,
+          updatedAtMs: Date.now(),
+          logs: [],
+        },
+      };
+    });
+    const dmStaleIds = collectIds(dmStaleProp.view.render(dmStaleProp.cx));
+    assert.ok(
+      !dmStaleIds.includes("dormant-frozen-strip"),
+      "28c: completed live transfer overrides stale props.handoff"
+    );
+    assert.ok(
+      dmStaleIds.includes("dormant-open-target"),
+      "28c: stale props.handoff transitions immediately to settled backup card"
+    );
+    dmStaleProp.view.close();
+    dm28.view.close();
+    assert.equal(
+      stats.scrollReleased,
+      stats.scrollCreated,
+      "28c: closing keep-dormant releases log ScrollHandle cleanly"
+    );
+
+    // 28d) keep-banner Option A blue handoff_info + neutral HANDOFF.md pill vs green handoff_done
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        shelf: "active",
+        residency: "live",
+        handoffBanner: {
+          tone: "info",
+          method: "handoff_md",
+          fromMachine: "macbook",
+          toMachine: "server-b",
+          dismissed: false,
+        },
+      });
+    });
+    const bn28 = mountView("keep-banner");
+    views29.push(bn28.view);
+    const bnInfoTree = bn28.view.render(bn28.cx);
+    const bnInfoNode = findById(bnInfoTree, "banner-anim")?.node;
+    assert.equal(
+      bnInfoNode?._meta?.props?.bg,
+      core.C().accentSurface,
+      "28d: Option A handoff_info uses blue accentSurface"
+    );
+    assert.ok(
+      collectIds(bnInfoTree).includes("banner-handoff-pill"),
+      "28d: handoff_info renders neutral HANDOFF.md pill"
+    );
+    assert.ok(collectText(findById(bnInfoTree, "banner-handoff-pill")?.node).join("").includes("HANDOFF.md"));
+
+    // 28e) keep-sidebar renders 2px progress hairline during handoff; keep-settings renders set-card-handoff & pc-handoff-mode-0
+    core.mutateState((d) => {
+      d.activeHandoffs = {
+        "tr-28": {
+          id: "tr-28",
+          srcTabId: "tb1",
+          srcSpaceId: "sp1",
+          srcMachine: "local",
+          targetMachine: "server-b",
+          agent: "claude",
+          targetAgent: "claude",
+          title: "Work Tab",
+          mode: "auto",
+          method: "native",
+          status: "running",
+          stageIdx: 2,
+          stagePct: 68,
+          usedFallback: false,
+          commitLocked: false,
+          bytesSent: 100,
+          bytesTotal: 100,
+          startedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+          logs: [],
+        },
+      };
+    });
+    const sb28 = mountView("keep-sidebar");
+    views29.push(sb28.view);
+    assert.ok(
+      collectIds(sb28.view.render(sb28.cx)).includes("th-item-ho-bar-tb1"),
+      "28e: sidebar renders in-place 2px hairline"
+    );
+
+    const st28 = mountView("keep-settings");
+    views29.push(st28.view);
+    assert.ok(
+      collectIds(st28.view.renderAutomationTab(core.C(), core.getSettings())).includes("set-card-handoff"),
+      "28e: keep-settings Automation renders set-card-handoff"
+    );
+    assert.ok(
+      collectIds(st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx)).includes(
+        "pc-handoff-mode-0-inherit"
+      ),
+      "28e: keep-settings Storage Project Rules renders per-project handoff override"
+    );
+
+    // 28f) keep-toast handoff_info uses c.accent dot (Option A) and handoff_done uses c.done dot
+    const originalProps = host.props;
+    const tst28 = mountView("keep-toast");
+    views29.push(tst28.view);
+    host.props = {
+      title: "Continued",
+      body: "macbook -> server-b",
+      level: "warning",
+      keep: { handoffStatus: "handoff_info" },
+    };
+    const tstInfoDots = [];
+    walkTree(tst28.view.render(tst28.cx), (n) => {
+      if ("rounded_full" in (n._meta?.props || {}) && n._meta?.props?.bg) tstInfoDots.push(n._meta.props.bg);
+    });
+    assert.ok(tstInfoDots.includes(core.C().accent), "28f: handoff_info toast renders Option A blue c.accent dot");
+    host.props = originalProps;
+
+    console.log("PASS (29): Cross-Machine Session Handoff UI/UX & 0-leak ScrollHandle contracts");
+  } finally {
+    for (const v of views29) v?.close?.();
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = savedWs29;
+    host.rpcHandler = savedRpc29;
+    host.spaces = savedSpaces29;
+    host.focused = savedFocused29;
+    host.panes = savedPanes29;
+    if (savedPeers29 === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers29);
+    core.mutateState((d) => {
+      Object.assign(d, savedState29);
+    });
   }
 }
 

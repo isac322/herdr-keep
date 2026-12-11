@@ -41,6 +41,7 @@ import {
   renderAgentIcon,
   renderProjectIcon,
   DEFAULT_SETTINGS,
+  DEFAULT_SESSION_HANDOFF,
   DEFAULT_WORKTREE_CLEANUP,
   OFF_WORKTREE_CLEANUP_DEFAULTS,
   LOCAL_SCOPE_ID,
@@ -167,6 +168,7 @@ const AUTOMATION_OVERRIDE_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "sessionHandoff",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -2789,9 +2791,122 @@ export default class KeepSettings extends View {
           })
         : null;
 
+    const hoCfg = { ...DEFAULT_SESSION_HANDOFF, ...(ms.sessionHandoff || {}) };
+    const updateHo = (patch: Record<string, any>) =>
+      updateScopeSettings(this._targetScope, { sessionHandoff: { ...hoCfg, ...patch } });
+    const hoCard = showKey("sessionHandoff")
+      ? this.bentoCard(c, {
+          id: "set-card-handoff",
+          icon: "arrow-up-right",
+          tone: "blue",
+          title: t("settings.cardHandoffTitle"),
+          subtitle: t("settings.cardHandoffSub"),
+          bodyEl: v_flex()
+            .w_full()
+            .gap(0)
+            .child(
+              this.row(
+                c,
+                "set-ho-mode",
+                t("settings.handoffMode"),
+                null,
+                zedSeg(
+                  c,
+                  "set-ho-mode",
+                  [
+                    { value: "auto", label: t("settings.handoffModeAutoShort") },
+                    { value: "native_only", label: t("settings.handoffModeNativeShort") },
+                    { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
+                    { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
+                  ],
+                  hoCfg.mode || "auto",
+                  (v) => updateHo({ mode: v })
+                ),
+                {
+                  scopeKey: "sessionHandoff",
+                  modified: isScopedMod("sessionHandoff"),
+                  highlightNeeds: hl,
+                  resetAction: isScopedMod("sessionHandoff")
+                    ? () => resetScopeSettings(this._targetScope, "sessionHandoff")
+                    : null,
+                }
+              )
+            )
+            .child(
+              this.row(
+                c,
+                "set-ho-disp",
+                t("settings.handoffDisposition"),
+                null,
+                zedSeg(
+                  c,
+                  "set-ho-disp",
+                  [
+                    { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
+                    { value: "archive", label: t("settings.handoffDispArchiveShort") },
+                    { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
+                  ],
+                  hoCfg.sourceDisposition || "settle_unload",
+                  (v) => updateHo({ sourceDisposition: v })
+                )
+              )
+            )
+            .child(
+              this.row(
+                c,
+                "set-ho-scope",
+                t("settings.handoffCodeScope"),
+                null,
+                zedSeg(
+                  c,
+                  "set-ho-scope",
+                  [
+                    { value: "working_tree", label: t("settings.handoffScopeWorkingTreeShort") },
+                    { value: "committed_only", label: t("settings.handoffScopeCommittedShort") },
+                  ],
+                  hoCfg.codeScope || "working_tree",
+                  (v) => updateHo({ codeScope: v })
+                )
+              )
+            )
+            .child(
+              this.row(
+                c,
+                "set-ho-cross-agent",
+                t("settings.handoffCrossAgent"),
+                t("settings.handoffCrossAgentDesc"),
+                zedSwitch(c, "set-ho-cross-agent", hoCfg.crossAgentFallback !== false, () =>
+                  updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) })
+                ),
+                { dimOff: hoCfg.crossAgentFallback === false }
+              )
+            )
+            .child(
+              this.row(
+                c,
+                "set-ho-gitignored",
+                t("settings.handoffGitignoredPolicy"),
+                null,
+                zedSeg(
+                  c,
+                  "set-ho-gitignored",
+                  [
+                    { value: "prompt", label: t("settings.handoffGitignoredPromptShort") },
+                    { value: "exclude", label: t("settings.handoffGitignoredExcludeShort") },
+                  ],
+                  hoCfg.gitignoredPolicy || "prompt",
+                  (v) => updateHo({ gitignoredPolicy: v })
+                )
+              )
+            ),
+        })
+      : null;
+
     if (autoCard && memCard) out.child(this.bentoPair(autoCard, memCard));
     else if (autoCard) out.child(autoCard);
     else if (memCard) out.child(memCard);
+
+    if (hoCard) out.child(hoCard);
 
     const showSnoozeCard = snzPresetsVisible || snzWakeVisible;
     if (showSnoozeCard) out.child(snoozeCard);
@@ -3562,7 +3677,11 @@ export default class KeepSettings extends View {
     for (const sc of scopesForOrphans) {
       const pMs = this.getScopeSettingsCached(sc);
       const mkPrefix = sc === LOCAL_SCOPE_ID ? "local::" : `${sc}::`;
-      for (const mapObj of [pMs.projectCleanupOverrides || {}, pMs.projectGitAutoFetchOverrides || {}]) {
+      for (const mapObj of [
+        pMs.projectCleanupOverrides || {},
+        pMs.projectGitAutoFetchOverrides || {},
+        pMs.projectHandoffOverrides || {},
+      ]) {
         for (const [k, rule] of Object.entries(mapObj)) {
           if (seenOv.has(k) || !rule || typeof rule !== "object" || !k.startsWith(mkPrefix)) continue;
           seenOv.add(k);
@@ -3581,7 +3700,11 @@ export default class KeepSettings extends View {
 
     const customProjCount = projList.filter((p) => {
       const pMs = this.getScopeSettingsCached(p.scope);
-      return Boolean(pMs.projectCleanupOverrides?.[p.ovKey] || pMs.projectGitAutoFetchOverrides?.[p.ovKey]);
+      return Boolean(
+        pMs.projectCleanupOverrides?.[p.ovKey] ||
+          pMs.projectGitAutoFetchOverrides?.[p.ovKey] ||
+          pMs.projectHandoffOverrides?.[p.ovKey]
+      );
     }).length;
 
     const pcInheritLabel = t("settings.pcInherit");
@@ -3599,6 +3722,10 @@ export default class KeepSettings extends View {
     const fetchModeOpts = [
       { value: "inherit", label: pcFetchInheritLabel },
       { value: "off", label: pcFetchOffLabel },
+      { value: "custom", label: pcCustomLabel },
+    ];
+    const hoProjModeOpts = [
+      { value: "inherit", label: pcInheritLabel },
       { value: "custom", label: pcCustomLabel },
     ];
 
@@ -3636,6 +3763,13 @@ export default class KeepSettings extends View {
                   const rawF = pMs.projectGitAutoFetchOverrides?.[proj.ovKey];
                   const fMode = rawF?.mode ?? "inherit";
                   const fMin = rawF?.mode === "custom" ? rawF.minutes : pFetchDefault || 15;
+                  const rawHo = pMs.projectHandoffOverrides?.[proj.ovKey];
+                  const hoProjMode = rawHo && typeof rawHo === "object" ? "custom" : "inherit";
+                  const effHo = {
+                    ...DEFAULT_SESSION_HANDOFF,
+                    ...(pMs.sessionHandoff || {}),
+                    ...(hoProjMode === "custom" ? rawHo : {}),
+                  };
                   const isNever = cMode === "custom" && effC.worktreeKeepWhen === "never";
 
                   const setPcRule = (nextRule: Record<string, any> | null) =>
@@ -3643,6 +3777,10 @@ export default class KeepSettings extends View {
                   const patchPc = (patch: Record<string, any>) => setPcRule(projectCleanupFieldPatch(patch));
                   const setPfRule = (nextRule: { mode: "off" } | { mode: "custom"; minutes: number } | null) =>
                     updateScopeSettings(proj.scope, { projectGitAutoFetchOverrides: { [proj.ovKey]: nextRule } });
+                  const setPhoRule = (nextRule: Record<string, any> | null) =>
+                    updateScopeSettings(proj.scope, { projectHandoffOverrides: { [proj.ovKey]: nextRule } });
+                  const patchPho = (patch: Record<string, any>) =>
+                    setPhoRule({ ...(rawHo && typeof rawHo === "object" ? rawHo : {}), ...patch });
 
                   return v_flex()
                     .id(`pc-proj-${idx}`)
@@ -3742,7 +3880,20 @@ export default class KeepSettings extends View {
                                 { h: 28 }
                               )
                             )
-                            .when(cMode !== "inherit" || fMode !== "inherit", (el) =>
+                            .child(
+                              zedSeg(
+                                c,
+                                `pc-handoff-mode-${idx}`,
+                                hoProjModeOpts,
+                                hoProjMode,
+                                (v) => {
+                                  if (v === "inherit") setPhoRule(null);
+                                  else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
+                                },
+                                { h: 28 }
+                              )
+                            )
+                            .when(cMode !== "inherit" || fMode !== "inherit" || hoProjMode !== "inherit", (el) =>
                               el.child(
                                 zedIconBtn(c, {
                                   id: `pc-reset-${idx}`,
@@ -3753,6 +3904,7 @@ export default class KeepSettings extends View {
                                   onClick: () => {
                                     setPcRule(null);
                                     setPfRule(null);
+                                    setPhoRule(null);
                                   },
                                 })
                               )
@@ -3918,6 +4070,60 @@ export default class KeepSettings extends View {
                               ),
                               { bg: c.chrome }
                             )
+                          : div(),
+                        { duration: 200, opacityDuration: 150 }
+                      )
+                    )
+                    .child(
+                      this.animatedReveal(
+                        `set-pho-reveal-${proj.ovKey}`,
+                        hoProjMode === "custom",
+                        hoProjMode === "custom"
+                          ? v_flex()
+                              .w_full()
+                              .bg(c.chrome)
+                              .pl(12)
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-ho-mode-${idx}`,
+                                  `${t("settings.pcHandoffLabel")} · ${t("settings.handoffMode")}`,
+                                  null,
+                                  zedSeg(
+                                    c,
+                                    `pc-ho-mode-${idx}`,
+                                    [
+                                      { value: "auto", label: t("settings.handoffModeAutoShort") },
+                                      { value: "native_only", label: t("settings.handoffModeNativeShort") },
+                                      { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
+                                      { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
+                                    ],
+                                    effHo.mode || "auto",
+                                    (v) => patchPho({ mode: v })
+                                  ),
+                                  { bg: c.chrome }
+                                )
+                              )
+                              .child(
+                                this.row(
+                                  c,
+                                  `pc-ho-disp-${idx}`,
+                                  `${t("settings.pcHandoffLabel")} · ${t("settings.handoffDisposition")}`,
+                                  null,
+                                  zedSeg(
+                                    c,
+                                    `pc-ho-disp-${idx}`,
+                                    [
+                                      { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
+                                      { value: "archive", label: t("settings.handoffDispArchiveShort") },
+                                      { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
+                                    ],
+                                    effHo.sourceDisposition || "settle_unload",
+                                    (v) => patchPho({ sourceDisposition: v })
+                                  ),
+                                  { bg: c.chrome }
+                                )
+                              )
                           : div(),
                         { duration: 200, opacityDuration: 150 }
                       )

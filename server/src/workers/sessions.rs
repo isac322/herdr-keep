@@ -1225,16 +1225,47 @@ pub fn discover_session_filtered(
         }
     } else if agent == "omp" || agent == "omo" {
         let clean = clean_display_path(&target_cwd);
-        let trimmed = clean.trim_matches(['/', '\\']).replace(
-            |c| matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'),
-            "-",
-        );
-        let enc = format!("--{}--", trimmed);
-        let base = home
-            .join(format!(".{}", agent))
-            .join("agent/sessions")
-            .join(enc);
-        for cand in list_sorted_by_mtime(&base, "jsonl") {
+        let encode_seg = |p: &str| {
+            p.trim_matches(['/', '\\']).replace(
+                |c| matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'),
+                "-",
+            )
+        };
+        let mut bucket_names: Vec<String> = Vec::new();
+        if agent == "omp" {
+            let tmp_canon = clean_display_path(
+                &env::temp_dir()
+                    .canonicalize()
+                    .unwrap_or_else(|_| env::temp_dir()),
+            );
+            let home_clean = clean_display_path(&home);
+            if let Some(rel) = clean.strip_prefix(&tmp_canon) {
+                let r = encode_seg(rel);
+                bucket_names.push(if r.is_empty() {
+                    "-tmp".into()
+                } else {
+                    format!("-tmp-{}", r)
+                });
+            } else if let Some(rel) = clean.strip_prefix(&home_clean) {
+                let r = encode_seg(rel);
+                bucket_names.push(if r.is_empty() {
+                    "-".into()
+                } else {
+                    format!("-{}", r)
+                });
+            }
+        }
+        let trimmed = encode_seg(&clean);
+        let abs_bucket = format!("--{}--", trimmed);
+        if !bucket_names.contains(&abs_bucket) {
+            bucket_names.push(abs_bucket);
+        }
+        let sessions_root = home.join(format!(".{}", agent)).join("agent/sessions");
+        let mut cands: Vec<PathBuf> = Vec::new();
+        for enc in bucket_names {
+            cands.extend(list_sorted_by_mtime(&sessions_root.join(enc), "jsonl"));
+        }
+        for cand in cands {
             if !passes_filter("", &cand, filter) {
                 continue;
             }

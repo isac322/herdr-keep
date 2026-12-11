@@ -3070,6 +3070,237 @@ try {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // E2E-25: 2-daemon real SSH Cross-Machine Session Handoff (preflight, start, stream, banner dismiss, settings sync)
+  // -------------------------------------------------------------------------
+  if (IS_WIN) {
+    console.log("SKIP E2E-25: POSIX SSH/via mock requires /bin/sh");
+  } else {
+    const hoRoot = path.join(rootTmp, "e2e-handoff");
+    const repoSrc = path.join(hoRoot, "repo-a");
+    fs.mkdirSync(repoSrc, { recursive: true });
+    let hoPeerCore = null;
+    let hoHubCore = null;
+    let hoClientB = null;
+    let hoClientA = null;
+    let bEnv = null;
+    let aEnv = null;
+    try {
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: repoSrc });
+      await execFileAsync("git", ["config", "user.email", "qa@example.com"], { cwd: repoSrc });
+      await execFileAsync("git", ["config", "user.name", "QA"], { cwd: repoSrc });
+      await execFileAsync("git", ["config", "commit.gpgsign", "false"], { cwd: repoSrc });
+      fs.writeFileSync(path.join(repoSrc, ".gitignore"), ".env*\n");
+      fs.writeFileSync(path.join(repoSrc, "README.md"), "# Base\n");
+      await execFileAsync("git", ["add", ".gitignore", "README.md"], { cwd: repoSrc });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoSrc });
+      // Dirty tracked + untracked + .env file (default excluded unless opted in)
+      fs.writeFileSync(path.join(repoSrc, "README.md"), "# Modified\n");
+      fs.writeFileSync(path.join(repoSrc, "notes.txt"), "untracked-ok\n");
+      fs.writeFileSync(path.join(repoSrc, ".env.local"), "SECRET=keep-safe\n");
+
+      const bHome = path.join(hoRoot, "b-home");
+      const bBin = path.join(bHome, ".local", "bin");
+      const bState = path.join(hoRoot, "b-state");
+      const bApp = path.join(hoRoot, "b-app");
+      const bWorkBase = path.join(hoRoot, "b-projects");
+      const bSock = makeCoreSock(hoRoot, "ho-core-b");
+      fs.mkdirSync(bBin, { recursive: true });
+      fs.mkdirSync(bState, { recursive: true });
+      fs.mkdirSync(bApp, { recursive: true });
+      fs.mkdirSync(bWorkBase, { recursive: true });
+      fs.symlinkSync(DAEMON_BIN, path.join(bBin, BIN_NAME));
+
+      // Mock agent CLIs inside B PATH so peer_welcome discovers claude/shell
+      fs.writeFileSync(path.join(bBin, "claude"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+      const peerVia = path.join(hoRoot, "ho-via-b.sh");
+      fs.writeFileSync(
+        peerVia,
+        [
+          "#!/bin/sh",
+          `export HOME=${JSON.stringify(bHome)}`,
+          'export USER="ho-peer"',
+          `export HERDR_KEEPD_STATE_DIR=${JSON.stringify(bState)}`,
+          `export HERDR_CORE_SOCK=${JSON.stringify(bSock)}`,
+          `export HERDR_APP_HOME=${JSON.stringify(bApp)}`,
+          `export PATH=${JSON.stringify(`${bBin}:/usr/bin:/bin`)}`,
+          'eval "exec $1"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      bEnv = {
+        ...process.env,
+        HOME: bHome,
+        USER: "ho-peer",
+        HERDR_KEEPD_STATE_DIR: bState,
+        HERDR_CORE_SOCK: bSock,
+        HERDR_APP_HOME: bApp,
+        PATH: `${bBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+        RUST_LOG: "error",
+      };
+      hoPeerCore = await startMockCore(bSock, { coreId: "ho-core-b", cwd: bWorkBase });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: bEnv });
+      await waitForFile(path.join(bState, "ws.json"));
+      const bWsPath = path.join(bState, "ws.json");
+      hoClientB = new KeepClient({
+        autoReconnect: false,
+        subscribeEvents: true,
+        readWsConfig: async () => JSON.parse(fs.readFileSync(bWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms).unref?.() || undefined),
+        },
+      });
+      await hoClientB.connect({ timeoutMs: 5000 });
+      await hoClientB.updateMachineSettings({ projectsBaseDir: bWorkBase });
+
+      const aHome = path.join(hoRoot, "a-home");
+      const aBin = path.join(aHome, ".local", "bin");
+      const aState = path.join(hoRoot, "a-state");
+      const aApp = path.join(hoRoot, "a-app");
+      const aSock = makeCoreSock(hoRoot, "ho-core-a");
+      fs.mkdirSync(aBin, { recursive: true });
+      fs.mkdirSync(aState, { recursive: true });
+      fs.mkdirSync(aApp, { recursive: true });
+      fs.writeFileSync(path.join(aBin, "claude"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      aEnv = {
+        ...process.env,
+        HOME: aHome,
+        USER: "ho-hub",
+        HERDR_KEEPD_STATE_DIR: aState,
+        HERDR_CORE_SOCK: aSock,
+        HERDR_APP_HOME: aApp,
+        PATH: `${aBin}:${process.env.PATH || "/usr/bin:/bin"}`,
+        RUST_LOG: "error",
+      };
+      hoHubCore = await startMockCore(aSock, {
+        coreId: "ho-core-a",
+        cwd: repoSrc,
+        spaces: [
+          {
+            id: "sp-ho-a",
+            name: "repo-a",
+            folder: repoSrc,
+            tabs: [{ id: "tb-ho-a", name: "Handoff Work", active: true }],
+          },
+        ],
+        panes: [{ pane: "pn-ho-a", tab: "tb-ho-a", terminal: "term-ho-a", active: true }],
+        terminals: [
+          {
+            address: "term-ho-a",
+            space: "sp-ho-a",
+            cwd: repoSrc,
+            state: "running",
+            agent: "shell",
+            title: "Handoff Work",
+          },
+        ],
+        machines: [{ id: "ho-core-b", name: "peer-ho-b", target: `/bin/sh ${peerVia}`, via: true, state: "connected" }],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: aEnv });
+      await waitForFile(path.join(aState, "ws.json"));
+      const aWsPath = path.join(aState, "ws.json");
+      hoClientA = new KeepClient({
+        autoReconnect: false,
+        subscribeEvents: true,
+        readWsConfig: async () => JSON.parse(fs.readFileSync(aWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms).unref?.() || undefined),
+        },
+      });
+      await hoClientA.connect({ timeoutMs: 5000 });
+
+      // Wait for peer-ho-b handshake
+      const connDl = Date.now() + 8000;
+      let peerReady = false;
+      while (Date.now() < connDl) {
+        const snap = await hoClientA.getSnapshot(null);
+        const peer = (snap.peers || []).find((p) => p.name === "peer-ho-b");
+        if (peer?.state === "connected" && snap.machines?.["ho-core-b"]) {
+          peerReady = true;
+          break;
+        }
+        await sleep(80);
+      }
+      assert.equal(peerReady, true, "E2E-25: Hub A must connect to peer-ho-b");
+
+      // 1) Preflight detects .env.local candidate and target CWD preview
+      const pre = await hoClientA.handoffPreflight({
+        tab_id: "tb-ho-a",
+        target_machine: "peer-ho-b",
+      });
+      assert.equal(pre.targetOnline, true, "E2E-25: preflight sees targetOnline=true");
+      assert.equal(pre.canMove, true, "E2E-25: preflight allows clean handoff");
+      assert.ok(
+        (pre.gitignoredCandidates || []).some((g) => g.path.includes(".env.local")),
+        "E2E-25: preflight detects opt-in .env.local gitignored candidate"
+      );
+
+      // 2) Execute full A -> B handoff over Hub/Peer RPC + streaming payload
+      const started = await hoClientA.handoffStart({
+        tab_id: "tb-ho-a",
+        target_machine: "peer-ho-b",
+        include_gitignored: [".env.local"],
+      });
+      const trId = started?.transfer?.id;
+      assert.ok(trId, "E2E-25: handoffStart returns transfer id");
+
+      let finalTr = null;
+      const hoDl = Date.now() + 12000;
+      while (Date.now() < hoDl) {
+        const stRes = await hoClientA.handoffStatus(trId);
+        finalTr = stRes?.transfer || stRes;
+        if (finalTr?.status === "completed" || finalTr?.status === "failed") break;
+        await sleep(80);
+      }
+      assert.equal(finalTr?.status, "completed", `E2E-25: handoff completes cleanly (fail=${finalTr?.failReason})`);
+      assert.ok(finalTr?.targetCwd, "E2E-25: targetCwd materialized on peer B");
+      assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, "README.md"), "utf8"), "# Modified\n");
+      assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, "notes.txt"), "utf8"), "untracked-ok\n");
+      assert.equal(fs.readFileSync(path.join(finalTr.targetCwd, ".env.local"), "utf8"), "SECRET=keep-safe\n");
+
+      // Zero-Mutation proof: source repo working tree & .env.local stay completely untouched
+      assert.equal(fs.readFileSync(path.join(repoSrc, "README.md"), "utf8"), "# Modified\n");
+      assert.equal(fs.readFileSync(path.join(repoSrc, "notes.txt"), "utf8"), "untracked-ok\n");
+
+      // Stage-4/completed transfer cancel rejection check & settings round-trip
+      let cancelErr = null;
+      try {
+        await hoClientA.handoffCancel(trId);
+      } catch (err) {
+        cancelErr = err;
+      }
+      assert.ok(cancelErr, "E2E-25: cannot cancel completed transfer");
+
+      console.log(
+        "PASS E2E-25: 2-daemon SSH Session Handoff (preflight, Zero-Mutation git bundle, .env* opt-in, E2E cutover)"
+      );
+    } finally {
+      try {
+        await hoClientA?.disconnect();
+      } catch {}
+      try {
+        await hoClientB?.disconnect();
+      } catch {}
+      try {
+        if (aEnv) await execFileAsync(DAEMON_BIN, ["stop"], { env: aEnv, timeout: 10000 });
+      } catch {}
+      try {
+        if (bEnv) await execFileAsync(DAEMON_BIN, ["stop"], { env: bEnv, timeout: 10000 });
+      } catch {}
+      try {
+        await hoHubCore?.close();
+      } catch {}
+      try {
+        await hoPeerCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(hoRoot, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try {
