@@ -29,7 +29,7 @@ manifest = json.loads(pathlib.Path("manifest.json").read_text())
 cargo = pathlib.Path("server/Cargo.toml").read_text()
 ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
 js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
-v1_schema = json.loads(pathlib.Path("protocol/v1.schema.json").read_text())
+v3_schema = json.loads(pathlib.Path("protocol/v3.schema.json").read_text())
 install_py = pathlib.Path("scripts/install.py").read_text()
 rel = schema["client"]["release_version"]
 assert rel == schema["server"]["release_version"], "client/server release_version mismatch"
@@ -40,7 +40,7 @@ assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml vers
 for src in (ts_ver, js_ver):
     assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
     assert f'CLIENT_RELEASE_VERSION = "{rel}"' in src
-assert v1_schema.get("$schema"), "protocol/v1.schema.json missing $schema"
+assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
 assert install_py.count(f'"{rel}"') >= 3, "scripts/install.py missing updated fallback version"
 print("Version & schema parity OK:", schema)
 PY

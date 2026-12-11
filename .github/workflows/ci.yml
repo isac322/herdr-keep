@@ -166,8 +166,13 @@ jobs:
               env["HERDR_APP_HOME"] = str(pathlib.Path(tmp) / "app")
               env["HERDR_CORE_SOCK"] = r"\\.\pipe\herdr-core-ci-missing-" + str(os.getpid())
 
+              schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
+              expected_range = {
+                  "min": schema["server"]["min_schema_version"],
+                  "max": schema["server"]["max_schema_version"],
+              }
               ver = json.loads(subprocess.check_output([bin_path, "version", "--json"], env=env, text=True))
-              assert ver["schema_range"]["min"] == 1, ver
+              assert ver["schema_range"] == expected_range, ver
 
               subprocess.check_call([bin_path, "serve", "--daemon"], env=env)
               st = json.loads(subprocess.check_output([bin_path, "status", "--json"], env=env, text=True))
@@ -179,7 +184,7 @@ jobs:
                   "id": "ci-win",
                   "peer_core_id": "peer-test",
                   "peer_version": "0.1.4",
-                  "schema_range": {"min": 1, "max": 1},
+                  "schema_range": expected_range,
               }) + "\n"
               proc = subprocess.Popen(
                   [bin_path, "connect", "--no-autostart"],

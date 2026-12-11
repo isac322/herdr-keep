@@ -1,8 +1,14 @@
 use crate::config::DaemonPaths;
+use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
 use crate::domain::project::{
     apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
+};
+use crate::domain::session::{
+    sanitize_preview_lines, validate_compound_resume_flags, SessionAggregate, SessionEffect,
+    SessionEvent, SnoozeWakePolicy, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    WORKING_HYSTERESIS_MAX_MS,
 };
 use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
@@ -10,24 +16,21 @@ use crate::domain::settings::{
     FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
 };
 use crate::domain::terminal_tree::{
-    detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
-    LiveTerminalForest,
-};
-use crate::domain::thread::{
-    apply_event, sanitize_preview_lines, validate_compound_resume_flags, SnoozeWakePolicy,
-    ThreadEffect, ThreadEvent, ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
     DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PeerStatusInfo,
-    PrInfoRecord, ProjectRecord, ResolvedTarget, SchemaRange, SecondaryPaneSnapshot, TargetSpec,
-    ThreadRecord, ThreadSnapshot,
+    PrInfoRecord, ProjectRecord, ResolvedTarget, SchemaRange, SecondaryPaneSnapshot,
+    SessionSnapshot, SessionView, TargetSpec,
 };
 use crate::protocol::{
     codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
 };
-use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutationError};
-use crate::tab_locks::TabLockRegistry;
+use crate::store::{
+    now_ms, CachedSyncOutcome, MutationPolicy, SessionEventLogPayload, Store, StoreMutationError,
+};
+use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
     git_fetch_prune, list_branches, list_dirs_with_options, list_files, prepare_thread_workspace,
@@ -36,10 +39,10 @@ use crate::workers::fs_api::{
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
+    delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_thread_locked, sync_tab_name_in_doc_value, unload_local_thread_locked,
-    CompoundResumeSpec, DeleteThreadError, ResumeError, TabLiveSummary,
+    resume_local_session_locked, sync_tab_name_in_doc_value, unload_local_session_locked,
+    CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
     maybe_remove_worktree, run_storage_cleanup, spawn_background_loop,
@@ -107,7 +110,7 @@ struct LocalSnapshotBorrowed<'a> {
     machine: Option<&'a str>,
     head_seq: i64,
     projects: &'a BTreeMap<String, ProjectRecord>,
-    threads: &'a BTreeMap<String, ThreadRecord>,
+    sessions: &'a BTreeMap<String, SessionView>,
     settings: &'a Value,
     settings_overrides: &'a Map<String, Value>,
     fleet_settings: &'a Map<String, Value>,
@@ -119,8 +122,6 @@ struct LocalSnapshotBorrowed<'a> {
     deleted_tabs: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     deleted_projects: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none", rename = "liveViews")]
-    live_views: Option<&'a BTreeMap<String, EffectiveThreadView>>,
 }
 
 #[derive(Serialize)]
@@ -150,8 +151,7 @@ struct SyncDeltaResp<'a> {
     head_seq: i64,
     events: &'a [EventLogEntry],
     machines: &'a [Value],
-    #[serde(rename = "liveViews", skip_serializing_if = "Option::is_none")]
-    live_views: Option<BTreeMap<String, EffectiveThreadView>>,
+    sessions: BTreeMap<String, SessionView>,
 }
 
 #[derive(Serialize)]
@@ -162,11 +162,9 @@ struct SyncSnapshotResp<'a> {
     snapshot: LocalSnapshotBorrowed<'a>,
 }
 
-fn encode_direct_result<T: Serialize>(codec: &dyn WireCodec, payload: &T) -> RpcResult {
-    if codec.schema_version() <= 2 {
-        if let Ok(raw) = serde_json::value::to_raw_value(payload) {
-            return RpcResult::Raw(raw);
-        }
+fn encode_direct_result<T: Serialize>(_codec: &dyn WireCodec, payload: &T) -> RpcResult {
+    if let Ok(raw) = serde_json::value::to_raw_value(payload) {
+        return RpcResult::Raw(raw);
     }
     RpcResult::Json(serde_json::to_value(payload).unwrap_or(Value::Null))
 }
@@ -317,6 +315,7 @@ pub struct Hub {
     pub git_pr: Arc<GitPrWorker>,
     pub events: EventBus,
     pub tab_locks: Arc<TabLockRegistry>,
+    pub coordinator: SessionCoordinator,
     local_core_id: RwLock<String>,
     local_core_id_tx: watch::Sender<String>,
     cid_holder: Arc<std::sync::RwLock<String>>,
@@ -358,19 +357,25 @@ impl Hub {
         let events = EventBus::new(2048);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tab_locks = Arc::new(TabLockRegistry::new());
-        let mut forest = LiveTerminalForest::default();
-        forest.import_settled_children(store.load_shelved_child_snapshots());
-        let live_forest = Arc::new(RwLock::new(forest));
+        let live_forest = Arc::new(RwLock::new(LiveTerminalForest::default()));
 
         let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
         let cid_holder_git = Arc::clone(&cid_holder);
-        let cid_holder_bg = Arc::clone(&cid_holder);
+        let cid_holder_coord = Arc::clone(&cid_holder);
         let scheduler_notify = Arc::new(Notify::new());
         let git_pr = GitPrWorker::new(
             Arc::clone(&store),
             events.clone(),
             Arc::new(move || cid_holder_git.read().unwrap().clone()),
         );
+        let coordinator = SessionCoordinator::new(
+            initial_cid.clone(),
+            Arc::clone(&store),
+            Arc::clone(&tab_locks),
+            Arc::clone(&live_forest),
+            Some(events.clone()),
+        )
+        .with_core_id_resolver(Arc::new(move || cid_holder_coord.read().unwrap().clone()));
 
         let (local_core_id_tx, _) = watch::channel(initial_cid.clone());
 
@@ -381,6 +386,7 @@ impl Hub {
             git_pr: Arc::clone(&git_pr),
             events: events.clone(),
             tab_locks: Arc::clone(&tab_locks),
+            coordinator: coordinator.clone(),
             local_core_id: RwLock::new(initial_cid.clone()),
             local_core_id_tx,
             cid_holder: Arc::clone(&cid_holder),
@@ -406,18 +412,11 @@ impl Hub {
 
         let hub_bg_cid = Arc::clone(&hub);
         spawn_background_loop(
-            store,
+            coordinator,
             Arc::clone(&core_client),
             git_pr,
-            events,
-            Arc::new(move || {
-                // Fast sync lookup from std lock kept updated by hub
-                cid_holder_bg.read().unwrap().clone()
-            }),
             paths.app_home.clone(),
-            tab_locks,
             Arc::clone(&scheduler_notify),
-            live_forest,
             shutdown_rx.clone(),
         );
 
@@ -904,7 +903,7 @@ impl Hub {
                 DomainRequest::StateSnapshot { target } => {
                     let snap_span = tracing::info_span!(
                         "hub.state_snapshot",
-                        threads = tracing::field::Empty,
+                        sessions = tracing::field::Empty,
                         projects = tracing::field::Empty,
                         remotes = tracing::field::Empty
                     );
@@ -916,28 +915,27 @@ impl Hub {
                             .cached_tables_for_snapshot()
                             .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
 
-                        let local_live_views = if codec.schema_version() >= 2 {
+                        let local_sessions = {
+                            let now = now_ms();
                             let mut f = self.live_forest.write().await;
                             f.rebuild(
                                 &cs,
-                                &tables.threads,
+                                &tables.sessions,
                                 &tables.projects,
                                 &tables.git_cache,
-                                now_ms(),
+                                now,
                             );
-                            Some(f.build_all_views(&tables.threads, &tables.settings, now_ms()))
-                        } else {
-                            None
+                            f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now)
                         };
 
-                        let mut total_threads = tables.threads.len() as i64;
+                        let mut total_sessions = local_sessions.len() as i64;
                         let mut total_projects = tables.projects.len() as i64;
                         let local_borrowed = LocalSnapshotBorrowed {
                             core_id: &core_id,
                             machine: None,
                             head_seq: tables.head_seq,
                             projects: &tables.projects,
-                            threads: &tables.threads,
+                            sessions: &local_sessions,
                             settings: &tables.settings,
                             settings_overrides: &tables.settings_overrides,
                             fleet_settings: &tables.fleet_settings,
@@ -947,7 +945,6 @@ impl Hub {
                             cleanup: &cleanup,
                             deleted_tabs: &tables.deleted_tabs,
                             deleted_projects: &tables.deleted_projects,
-                            live_views: local_live_views.as_ref(),
                         };
 
                         if target.target_core.as_deref().map(str::trim) == Some("all")
@@ -978,30 +975,13 @@ impl Hub {
                                 .insert(core_id.as_str(), MachineEntry::Local(local_borrowed));
 
                             for (rcid, rsnap) in &remotes {
-                                total_threads += rsnap.threads.len() as i64;
+                                total_sessions += rsnap.sessions.len() as i64;
                                 total_projects += rsnap.projects.len() as i64;
-                                let need_synth =
-                                    codec.schema_version() >= 2 && rsnap.live_views.is_empty();
-                                let need_strip =
-                                    codec.schema_version() < 2 && !rsnap.live_views.is_empty();
                                 let alias_opt = aliases.get(rcid);
                                 let need_alias = alias_opt
                                     .is_some_and(|a| rsnap.machine.as_deref() != Some(a.as_str()));
-                                let entry = if need_synth || need_strip || need_alias {
+                                let entry = if need_alias {
                                     let mut cloned = rsnap.as_ref().clone();
-                                    if need_strip {
-                                        cloned.live_views.clear();
-                                    } else if need_synth {
-                                        for (tid, tr) in &cloned.threads {
-                                            cloned.live_views.insert(
-                                                tid.clone(),
-                                                LiveTerminalForest::synthesize_from_thread_record(
-                                                    tr,
-                                                    &cloned.settings,
-                                                ),
-                                            );
-                                        }
-                                    }
                                     if let Some(alias) = alias_opt {
                                         stamp_machine_alias(&mut cloned, alias);
                                     }
@@ -1012,7 +992,7 @@ impl Hub {
                                 machines_map
                                     .insert(rcid.as_str(), MachineEntry::Remote(Box::new(entry)));
                             }
-                            tracing::Span::current().record("threads", total_threads);
+                            tracing::Span::current().record("sessions", total_sessions);
                             tracing::Span::current().record("projects", total_projects);
                             tracing::Span::current().record("remotes", remote_count);
                             Ok(encode_direct_result(
@@ -1024,7 +1004,7 @@ impl Hub {
                                 },
                             ))
                         } else {
-                            tracing::Span::current().record("threads", total_threads);
+                            tracing::Span::current().record("sessions", total_sessions);
                             tracing::Span::current().record("projects", total_projects);
                             tracing::Span::current().record("remotes", 0_i64);
                             Ok(encode_direct_result(
@@ -1045,13 +1025,33 @@ impl Hub {
                         .sync_since_cached(after_seq)
                         .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
                     {
-                        CachedSyncOutcome::Delta { head_seq, events } => {
+                        CachedSyncOutcome::Delta {
+                            head_seq,
+                            mut events,
+                        } => {
                             let cs = self.core_client.snapshot().await;
-                            let live_views = if codec.schema_version() >= 2 {
-                                Some(self.refresh_live_forest().await)
-                            } else {
-                                None
-                            };
+                            let sessions = self.refresh_live_sessions().await;
+                            let now = now_ms();
+                            for ev in &mut events {
+                                if ev.kind == "upsert_session" {
+                                    if let Some(view) = sessions.get(&ev.entity_id) {
+                                        ev.payload =
+                                            serde_json::to_value(view).unwrap_or(Value::Null);
+                                    } else if let Ok(logged) =
+                                        serde_json::from_value::<SessionEventLogPayload>(
+                                            ev.payload.clone(),
+                                        )
+                                    {
+                                        let agg = SessionAggregate::from_persisted_row(logged.row);
+                                        let view = self
+                                            .coordinator
+                                            .project_session(&agg, Some(logged.tracked_prs), now)
+                                            .await;
+                                        ev.payload =
+                                            serde_json::to_value(&view).unwrap_or(Value::Null);
+                                    }
+                                }
+                            }
                             Ok(encode_direct_result(
                                 codec,
                                 &SyncDeltaResp {
@@ -1060,32 +1060,31 @@ impl Hub {
                                     head_seq,
                                     events: &events,
                                     machines: &cs.machines,
-                                    live_views,
+                                    sessions,
                                 },
                             ))
                         }
                         CachedSyncOutcome::FullSnapshotRequired { tables } => {
                             let cs = self.core_client.snapshot().await;
                             let cleanup = self.last_cleanup.read().await.clone();
-                            let local_live_views = if codec.schema_version() >= 2 {
+                            let local_sessions = {
+                                let now = now_ms();
                                 let mut f = self.live_forest.write().await;
                                 f.rebuild(
                                     &cs,
-                                    &tables.threads,
+                                    &tables.sessions,
                                     &tables.projects,
                                     &tables.git_cache,
-                                    now_ms(),
+                                    now,
                                 );
-                                Some(f.build_all_views(&tables.threads, &tables.settings, now_ms()))
-                            } else {
-                                None
+                                f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now)
                             };
                             let local_borrowed = LocalSnapshotBorrowed {
                                 core_id: &core_id,
                                 machine: None,
                                 head_seq: tables.head_seq,
                                 projects: &tables.projects,
-                                threads: &tables.threads,
+                                sessions: &local_sessions,
                                 settings: &tables.settings,
                                 settings_overrides: &tables.settings_overrides,
                                 fleet_settings: &tables.fleet_settings,
@@ -1095,7 +1094,6 @@ impl Hub {
                                 cleanup: &cleanup,
                                 deleted_tabs: &tables.deleted_tabs,
                                 deleted_projects: &tables.deleted_projects,
-                                live_views: local_live_views.as_ref(),
                             };
                             Ok(encode_direct_result(
                                 codec,
@@ -1157,10 +1155,10 @@ impl Hub {
             .unwrap_or_default()
             .contains(tab_id)
         {
-            return Err(RpcErr::new("thread_deleted", "Thread was deleted"));
+            return Err(RpcErr::new("session_deleted", "Session was deleted"));
         }
-        if let Ok(Some(ex)) = self.store.get_thread(tab_id) {
-            return Ok(Some((ex.space_id, ex.title)));
+        if let Ok(Some((ex, _))) = self.store.get_session(tab_id) {
+            return Ok(Some((ex.space_id().to_string(), ex.title().to_string())));
         }
         Ok(self.lookup_tab_in_core_doc(tab_id).await)
     }
@@ -1171,7 +1169,36 @@ impl Hub {
     ) -> Result<(String, String), RpcErr> {
         self.verify_tab_exists_for_upsert(tab_id)
             .await?
-            .ok_or_else(|| RpcErr::new("not_found", format!("Thread not found: {}", tab_id)))
+            .ok_or_else(|| RpcErr::new("not_found", format!("Session not found: {}", tab_id)))
+    }
+
+    async fn ensure_session_from_doc_locked(
+        &self,
+        guard: &TabLockGuard,
+        tab_id: &str,
+        space_id: &str,
+        tab_title: &str,
+    ) -> Result<(), RpcErr> {
+        if self.store.get_session(tab_id).ok().flatten().is_some() {
+            return Ok(());
+        }
+        let tctx = self.coordinator.transition_ctx(now_ms());
+        self.coordinator
+            .apply_locked(
+                guard,
+                tab_id,
+                MutationPolicy::UpsertIfNotDeleted,
+                &tctx,
+                |opt| {
+                    let st = opt.cloned().unwrap_or_else(|| {
+                        init_session_from_doc(tab_id, space_id, tab_title, tctx.now_ms)
+                    });
+                    Ok((Some(st), SessionEvent::MarkSeen { seen_turn: 0 }))
+                },
+            )
+            .await
+            .map_err(map_mutation_err)?;
+        Ok(())
     }
 
     async fn execute_local_json(
@@ -1203,7 +1230,7 @@ impl Hub {
             DomainRequest::StateSnapshot { .. } | DomainRequest::SyncSince { .. } => {
                 unreachable!("handled in execute_local")
             }
-            DomainRequest::ThreadPin {
+            DomainRequest::SessionPin {
                 tab_id,
                 pinned,
                 resume_if_unloaded,
@@ -1214,33 +1241,17 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 if pinned && resume_if_unloaded == Some(true) {
-                    self.clear_tab_shelved_children(&tab_id).await;
-                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
-                        let tctx = self.transition_ctx_from_store(&[]);
-                        let _ = self.store.transition_thread(
-                            &core_id,
-                            &tab_id,
-                            MutationPolicy::UpsertIfNotDeleted,
-                            Some(&self.events),
-                            |opt| {
-                                let st = opt.unwrap_or_else(|| {
-                                    init_thread_from_doc(
-                                        &tab_id,
-                                        &doc_space_id,
-                                        &doc_title,
-                                        tctx.now_ms,
-                                    )
-                                });
-                                Ok((st, true))
-                            },
-                        );
-                    }
-                    let out = resume_local_thread_locked(
+                    self.ensure_session_from_doc_locked(
                         &_tab_guard,
-                        &self.store,
+                        &tab_id,
+                        &doc_space_id,
+                        &doc_title,
+                    )
+                    .await?;
+                    let out = resume_local_session_locked(
+                        &_tab_guard,
+                        &self.coordinator,
                         &self.core_client,
-                        &self.events,
-                        &core_id,
                         &self.paths.app_home,
                         &tab_id,
                         CompoundResumeSpec {
@@ -1255,42 +1266,35 @@ impl Hub {
                         .seq
                         .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                     self.scheduler_notify.notify_one();
-                    return Ok(json!({ "seq": seq, "thread": out.thread, "resumed": out.resumed }));
+                    return Ok(json!({ "seq": seq, "session": out.view, "resumed": out.resumed }));
                 }
 
                 let tctx = self.transition_ctx_from_store(&[]);
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(&st, ThreadEvent::Pin { pinned }, &tctx)?;
-                            Ok((out.next, out.changed || is_new))
+                            Ok((init, SessionEvent::Pin { pinned }))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                if pinned {
-                    self.clear_tab_shelved_children(&tab_id).await;
-                }
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": seq, "thread": rec }))
+                Ok(json!({ "seq": seq, "session": applied.view }))
             }
-            DomainRequest::ThreadSettle {
+            DomainRequest::SessionSettle {
                 tab_id,
                 settled,
                 reason,
@@ -1310,33 +1314,18 @@ impl Hub {
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
 
                 if !settled && resume_if_unloaded == Some(true) {
-                    self.clear_tab_shelved_children(&tab_id).await;
-                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
-                        let tctx = self.transition_ctx_from_store(&[]);
-                        let _ = self.store.transition_thread(
-                            &core_id,
-                            &tab_id,
-                            MutationPolicy::UpsertIfNotDeleted,
-                            Some(&self.events),
-                            |opt| {
-                                let st = opt.unwrap_or_else(|| {
-                                    init_thread_from_doc(
-                                        &tab_id,
-                                        &doc_space_id,
-                                        &doc_title,
-                                        tctx.now_ms,
-                                    )
-                                });
-                                Ok((st, true))
-                            },
-                        );
-                    }
-                    let out = resume_local_thread_locked(
+                    self.live_forest.write().await.clear_recent_failed(&tab_id);
+                    self.ensure_session_from_doc_locked(
                         &_tab_guard,
-                        &self.store,
+                        &tab_id,
+                        &doc_space_id,
+                        &doc_title,
+                    )
+                    .await?;
+                    let out = resume_local_session_locked(
+                        &_tab_guard,
+                        &self.coordinator,
                         &self.core_client,
-                        &self.events,
-                        &core_id,
                         &self.paths.app_home,
                         &tab_id,
                         CompoundResumeSpec {
@@ -1350,11 +1339,10 @@ impl Hub {
                     let seq = out
                         .seq
                         .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                    self.publish_local_live_views(&core_id).await;
                     self.scheduler_notify.notify_one();
                     return Ok(json!({
                         "seq": seq,
-                        "thread": out.thread,
+                        "session": out.view,
                         "resumed": out.resumed,
                         "autoResume": false
                     }));
@@ -1362,7 +1350,7 @@ impl Hub {
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let mut cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
-                let (live_activity, live_turn, children_active) = if settled {
+                let (live_activity, live_turn, children_active, child_baseline) = if settled {
                     let mut sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
                     let tables = self.store.cached_tables_for_snapshot().ok();
                     let mut active_addrs = {
@@ -1370,7 +1358,7 @@ impl Hub {
                         if let Some(ref tbl) = tables {
                             f.rebuild(
                                 &cs,
-                                &tbl.threads,
+                                &tbl.sessions,
                                 &tbl.projects,
                                 &tbl.git_cache,
                                 tctx.now_ms,
@@ -1390,7 +1378,7 @@ impl Hub {
                         if let Some(ref tbl) = tables {
                             f.rebuild(
                                 &cs,
-                                &tbl.threads,
+                                &tbl.sessions,
                                 &tbl.projects,
                                 &tbl.git_cache,
                                 tctx.now_ms,
@@ -1403,81 +1391,82 @@ impl Hub {
                             let _ = self.core_client.kill_terminal(&addr).await;
                             let _ = self.core_client.rm_terminal(&addr).await;
                         }
-                        self.clear_tab_shelved_children(&tab_id).await;
-                        (Some(sum.activity), Some(sum.max_turn), false)
-                    } else {
-                        let has_kids = !active_addrs.is_empty();
-                        if has_kids {
-                            let mut f = self.live_forest.write().await;
-                            f.record_settled_children(&tab_id);
-                            self.store.sync_tab_shelved_children(
-                                &tab_id,
-                                f.settled_children_for_tab(&tab_id),
+                        let _ = self.core_client.refresh_all().await;
+                        let fresh_cs = self.core_client.snapshot().await;
+                        let mut f = self.live_forest.write().await;
+                        if let Some(ref tbl) = tables {
+                            f.rebuild(
+                                &fresh_cs,
+                                &tbl.sessions,
+                                &tbl.projects,
+                                &tbl.git_cache,
+                                tctx.now_ms,
                             );
-                        } else {
-                            self.clear_tab_shelved_children(&tab_id).await;
                         }
-                        (Some(sum.activity), Some(sum.max_turn), has_kids)
+                        (
+                            Some(sum.activity),
+                            Some(sum.max_turn),
+                            false,
+                            BTreeMap::new(),
+                        )
+                    } else {
+                        let baseline = self
+                            .live_forest
+                            .read()
+                            .await
+                            .capture_active_child_baseline(&tab_id);
+                        let has_kids = !baseline.is_empty();
+                        (Some(sum.activity), Some(sum.max_turn), has_kids, baseline)
                     }
                 } else {
-                    {
-                        let mut f = self.live_forest.write().await;
-                        f.clear_settled_children(&tab_id);
-                        f.clear_recent_failed(&tab_id);
-                    }
-                    self.store.sync_tab_shelved_children(&tab_id, None);
-                    (None, None, false)
+                    self.live_forest.write().await.clear_recent_failed(&tab_id);
+                    (None, None, false, BTreeMap::new())
                 };
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(
-                                &st,
-                                ThreadEvent::Settle {
+                            Ok((
+                                init,
+                                SessionEvent::Settle {
                                     settled,
                                     reason: reason.clone(),
                                     live_activity: live_activity.clone(),
                                     live_turn,
                                     children_active,
+                                    child_baseline,
                                 },
-                                &tctx,
-                            )?;
-                            Ok((out.next, out.changed || is_new))
+                            ))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 let auto_resume = !settled
-                    && rec.unloaded
+                    && applied.aggregate.is_dormant()
                     && settings
                         .get("autoResumeOnUnsettle")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
+                Ok(json!({ "seq": seq, "session": applied.view, "autoResume": auto_resume }))
             }
-            DomainRequest::ThreadKillChild {
+            DomainRequest::SessionKillChild {
                 tab_id, address, ..
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                self.refresh_live_forest().await;
+                self.refresh_live_sessions().await;
                 let belongs = self
                     .live_forest
                     .read()
@@ -1486,7 +1475,7 @@ impl Hub {
                 if !belongs {
                     return Err(RpcErr::new(
                         "not_found",
-                        format!("Child terminal {} not found on thread {}", address, tab_id),
+                        format!("Child terminal {} not found on session {}", address, tab_id),
                     ));
                 }
                 self.core_client
@@ -1494,18 +1483,22 @@ impl Hub {
                     .await
                     .map_err(|e| RpcErr::new("internal_error", e))?;
                 let _ = self.core_client.rm_terminal(&address).await;
-                self.publish_local_live_views(&core_id).await;
+                let updated = self.refresh_live_sessions().await;
+                let session_view = updated.get(&tab_id).cloned();
+                if let Some(ref view) = session_view {
+                    self.coordinator.emit_upserted(None, view.clone());
+                }
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "killed": true, "address": address }))
+                Ok(json!({ "killed": true, "address": address, "session": session_view }))
             }
-            DomainRequest::ThreadDetachChild {
+            DomainRequest::SessionDetachChild {
                 tab_id,
                 address,
                 space_id,
                 ..
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                self.refresh_live_forest().await;
+                self.refresh_live_sessions().await;
                 let belongs = self
                     .live_forest
                     .read()
@@ -1514,15 +1507,15 @@ impl Hub {
                 if !belongs {
                     return Err(RpcErr::new(
                         "not_found",
-                        format!("Child terminal {} not found on thread {}", address, tab_id),
+                        format!("Child terminal {} not found on session {}", address, tab_id),
                     ));
                 }
                 let parent_space_id = self
                     .store
-                    .get_thread(&tab_id)
+                    .get_session(&tab_id)
                     .ok()
                     .flatten()
-                    .map(|r| r.space_id)
+                    .map(|(r, _)| r.space_id().to_string())
                     .unwrap_or_default();
                 if let Some(ref target_sp) = space_id {
                     let bare_target = strip_bare_space_id(target_sp);
@@ -1538,13 +1531,17 @@ impl Hub {
                     .terminal_keep(&address, true)
                     .await
                     .map_err(|e| RpcErr::new("internal_error", e))?;
-                self.publish_local_live_views(&core_id).await;
+                let updated = self.refresh_live_sessions().await;
+                let session_view = updated.get(&tab_id).cloned();
+                if let Some(ref view) = session_view {
+                    self.coordinator.emit_upserted(None, view.clone());
+                }
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "detached": true, "address": address }))
+                Ok(json!({ "detached": true, "address": address, "session": session_view }))
             }
-            DomainRequest::ThreadReattachChild { tab_id, .. } => {
+            DomainRequest::SessionReattachChild { tab_id, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                self.refresh_live_forest().await;
+                self.refresh_live_sessions().await;
                 let cs = self.core_client.snapshot().await;
                 if !cs.connected {
                     return Err(RpcErr::new(
@@ -1560,14 +1557,17 @@ impl Hub {
                     .ok_or_else(|| {
                         RpcErr::new(
                             "invalid_params",
-                            format!("Thread {} has no live terminal to reattach", tab_id),
+                            format!("Session {} has no live terminal to reattach", tab_id),
                         )
                     })?;
                 let parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
                     .ok_or_else(|| {
                         RpcErr::new(
                             "invalid_params",
-                            format!("Thread {} has no live parent thread to reattach to", tab_id),
+                            format!(
+                                "Session {} has no live parent session to reattach to",
+                                tab_id
+                            ),
                         )
                     })?;
                 let tid_bare = normalize_tab_id(&tab_id);
@@ -1576,14 +1576,14 @@ impl Hub {
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
                             return Err(format!(
-                                "Cannot reattach thread {}: herdr-app layout document is absent",
+                                "Cannot reattach session {}: herdr-app layout document is absent",
                                 tab_id
                             ));
                         }
                         let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut())
                         else {
                             return Err(format!(
-                                "Cannot reattach thread {}: herdr-app layout document has no spaces array",
+                                "Cannot reattach session {}: herdr-app layout document has no spaces array",
                                 tab_id
                             ));
                         };
@@ -1600,7 +1600,7 @@ impl Hub {
                         });
                         if !parent_still_exists {
                             return Err(format!(
-                                "Thread {} parent {} is no longer open; cannot reattach child terminal",
+                                "Session {} parent {} is no longer open; cannot reattach child terminal",
                                 tab_id, parent_tab
                             ));
                         }
@@ -1652,16 +1652,22 @@ impl Hub {
                     .label_terminal(&lead_term_id, clear_labels)
                     .await;
                 let _ = self.core_client.terminal_keep(&lead_term_id, false).await;
-                self.live_forest.write().await.remove_tab_state(&tab_id);
-                self.store.sync_tab_shelved_children(&tab_id, None);
-                self.store
-                    .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events))
+                self.coordinator
+                    .delete_session_locked(&_tab_guard, &tab_id, false)
+                    .await
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                self.publish_local_live_views(&core_id).await;
+                drop(_tab_guard);
+                {
+                    let _parent_guard = self.tab_locks.lock(&parent_tab).await;
+                    let updated = self.refresh_live_sessions().await;
+                    if let Some(parent_view) = updated.get(&parent_tab) {
+                        self.coordinator.emit_upserted(None, parent_view.clone());
+                    }
+                }
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "reattached": true, "terminal": lead_term_id }))
             }
-            DomainRequest::ThreadSnooze {
+            DomainRequest::SessionSnooze {
                 tab_id,
                 until_ms,
                 resume_if_unloaded,
@@ -1675,100 +1681,81 @@ impl Hub {
                 let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                 let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
                 let tables = self.store.cached_tables_for_snapshot().ok();
-                let children_active = {
+                let child_baseline = {
                     let mut f = self.live_forest.write().await;
                     if let Some(ref tbl) = tables {
                         f.rebuild(
                             &cs,
-                            &tbl.threads,
+                            &tbl.sessions,
                             &tbl.projects,
                             &tbl.git_cache,
                             tctx.now_ms,
                         );
                     }
                     f.clear_recent_failed(&tab_id);
-                    let active_addrs = f.active_child_addresses(&tab_id);
-                    let has_kids = !active_addrs.is_empty();
-                    if has_kids {
-                        f.record_settled_children(&tab_id);
-                        self.store.sync_tab_shelved_children(
-                            &tab_id,
-                            f.settled_children_for_tab(&tab_id),
-                        );
-                    } else {
-                        f.clear_settled_children(&tab_id);
-                        self.store.sync_tab_shelved_children(&tab_id, None);
-                    }
-                    has_kids
+                    f.capture_active_child_baseline(&tab_id)
                 };
+                let children_active = !child_baseline.is_empty();
                 let unload_snoozed = settings
                     .get("unloadSnoozedWhenIdle")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let mut should_unload = false;
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(
-                                &st,
-                                ThreadEvent::Snooze {
+                            Ok((
+                                init,
+                                SessionEvent::Snooze {
                                     until_ms,
                                     auto_unload_if_idle: unload_snoozed,
                                     live_activity: Some(sum.activity.clone()),
                                     live_turn: Some(sum.max_turn),
                                     children_active,
+                                    child_baseline,
                                 },
-                                &tctx,
-                            )?;
-                            should_unload = out
-                                .effects
-                                .iter()
-                                .any(|ef| matches!(ef, ThreadEffect::AutoUnload { .. }));
-                            Ok((out.next, out.changed || is_new))
+                            ))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let mut latest = rec;
-                let mut seq = ev_opt
-                    .map(|e| e.seq)
+                let should_unload = applied
+                    .effects
+                    .iter()
+                    .any(|ef| matches!(ef, SessionEffect::AutoUnload { .. }));
+                let mut latest_view = applied.view;
+                let mut seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if should_unload {
-                    if let Ok(Some(unload_ev)) = unload_local_thread_locked(
+                    if let Ok(Some(unload_applied)) = unload_local_session_locked(
                         &_tab_guard,
-                        &self.store,
+                        &self.coordinator,
                         &self.core_client,
-                        &self.events,
-                        &core_id,
                         &tab_id,
                         false,
                     )
                     .await
                     {
-                        seq = seq.max(unload_ev.seq);
-                    }
-                    if let Ok(Some(fresh)) = self.store.get_thread(&tab_id) {
-                        latest = fresh;
+                        if let Some(useq) = unload_applied.seq {
+                            seq = seq.max(useq);
+                        }
+                        latest_view = unload_applied.view;
                     }
                 }
-                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": seq, "thread": latest }))
+                Ok(json!({ "seq": seq, "session": latest_view }))
             }
-            DomainRequest::ThreadWake {
+            DomainRequest::SessionWake {
                 tab_id,
                 resume_if_unloaded,
                 ..
@@ -1777,39 +1764,19 @@ impl Hub {
                     .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                self.live_forest.write().await.clear_recent_failed(&tab_id);
                 if resume_if_unloaded == Some(true) {
-                    {
-                        let mut f = self.live_forest.write().await;
-                        f.clear_settled_children(&tab_id);
-                        f.clear_recent_failed(&tab_id);
-                    }
-                    self.store.sync_tab_shelved_children(&tab_id, None);
-                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
-                        let tctx = self.transition_ctx_from_store(&[]);
-                        let _ = self.store.transition_thread(
-                            &core_id,
-                            &tab_id,
-                            MutationPolicy::UpsertIfNotDeleted,
-                            Some(&self.events),
-                            |opt| {
-                                let st = opt.unwrap_or_else(|| {
-                                    init_thread_from_doc(
-                                        &tab_id,
-                                        &doc_space_id,
-                                        &doc_title,
-                                        tctx.now_ms,
-                                    )
-                                });
-                                Ok((st, true))
-                            },
-                        );
-                    }
-                    let out = resume_local_thread_locked(
+                    self.ensure_session_from_doc_locked(
                         &_tab_guard,
-                        &self.store,
+                        &tab_id,
+                        &doc_space_id,
+                        &doc_title,
+                    )
+                    .await?;
+                    let out = resume_local_session_locked(
+                        &_tab_guard,
+                        &self.coordinator,
                         &self.core_client,
-                        &self.events,
-                        &core_id,
                         &self.paths.app_home,
                         &tab_id,
                         CompoundResumeSpec {
@@ -1823,128 +1790,171 @@ impl Hub {
                     let seq = out
                         .seq
                         .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                    self.publish_local_live_views(&core_id).await;
                     self.scheduler_notify.notify_one();
                     return Ok(json!({
                         "seq": seq,
-                        "thread": out.thread,
+                        "session": out.view,
                         "resumed": out.resumed,
                         "autoResume": false
                     }));
                 }
 
-                {
-                    let mut f = self.live_forest.write().await;
-                    f.clear_settled_children(&tab_id);
-                    f.clear_recent_failed(&tab_id);
-                }
-                self.store.sync_tab_shelved_children(&tab_id, None);
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(&st, ThreadEvent::Wake, &tctx)?;
-                            Ok((out.next, out.changed || is_new))
+                            Ok((init, SessionEvent::Wake))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                let auto_resume = rec.unloaded
+                let auto_resume = applied.aggregate.is_dormant()
                     && settings
                         .get("autoResumeOnUnsettle")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
+                Ok(json!({ "seq": seq, "session": applied.view, "autoResume": auto_resume }))
             }
-            DomainRequest::ThreadDismissWoke { tab_id, .. } => {
+            DomainRequest::SessionDismissWoke { tab_id, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let Some((doc_space_id, doc_title)) =
                     self.verify_tab_exists_for_upsert(&tab_id).await?
                 else {
                     let seq = self.store.head_seq().unwrap_or(0);
-                    return Ok(json!({ "seq": seq, "thread": Value::Null }));
+                    return Ok(json!({ "seq": seq, "session": Value::Null }));
                 };
                 let tctx = self.transition_ctx_from_store(&[]);
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(&st, ThreadEvent::DismissWoke, &tctx)?;
-                            Ok((out.next, out.changed))
+                            Ok((init, SessionEvent::DismissWoke))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .as_ref()
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if ev_opt.is_some() {
-                    self.publish_local_live_views(&core_id).await;
-                }
-                Ok(json!({ "seq": seq, "thread": rec }))
+                Ok(json!({ "seq": seq, "session": applied.view }))
             }
-            DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
+            DomainRequest::SessionAwaitChildren {
+                tab_id, awaiting, ..
+            } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 let tctx = self.transition_ctx_from_store(&[]);
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let (live_activity, has_working_children, has_attention_or_failed_children) =
+                    if awaiting {
+                        let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
+                        let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                        let tables = self.store.cached_tables_for_snapshot().ok();
+                        let rt = {
+                            let mut f = self.live_forest.write().await;
+                            if let Some(ref tbl) = tables {
+                                f.rebuild(
+                                    &cs,
+                                    &tbl.sessions,
+                                    &tbl.projects,
+                                    &tbl.git_cache,
+                                    tctx.now_ms,
+                                );
+                            }
+                            f.live_runtime_for_tab(&tab_id)
+                        };
+                        (
+                            Some(sum.activity),
+                            rt.children.working > 0,
+                            rt.children.attention > 0
+                                || rt.children.failed > 0
+                                || rt.has_pending_child_failure,
+                        )
+                    } else {
+                        (None, false, false)
+                    };
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(&st, ThreadEvent::MarkUnread { unread }, &tctx)?;
-                            Ok((out.next, out.changed || is_new))
+                            Ok((
+                                init,
+                                SessionEvent::AwaitChildren {
+                                    awaiting,
+                                    live_activity: live_activity.clone(),
+                                    has_working_children,
+                                    has_attention_or_failed_children,
+                                },
+                            ))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                Ok(json!({ "seq": seq, "thread": rec }))
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "seq": seq, "session": applied.view }))
             }
-            DomainRequest::ThreadMarkSeen {
+            DomainRequest::SessionMarkUnread { tab_id, unread, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                let tctx = self.transition_ctx_from_store(&[]);
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        &tctx,
+                        |opt| {
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
+                            });
+                            Ok((init, SessionEvent::MarkUnread { unread }))
+                        },
+                    )
+                    .await
+                    .map_err(map_mutation_err)?;
+                let seq = applied
+                    .seq
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "session": applied.view }))
+            }
+            DomainRequest::SessionMarkSeen {
                 tab_id, seen_turn, ..
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
@@ -1953,47 +1963,47 @@ impl Hub {
                     Some(m) => m,
                     None if seen_turn == 0 => {
                         let seq = self.store.head_seq().unwrap_or(0);
-                        return Ok(json!({ "seq": seq, "thread": Value::Null }));
+                        return Ok(json!({ "seq": seq, "session": Value::Null }));
                     }
                     None => {
                         return Err(RpcErr::new(
                             "not_found",
-                            format!("Thread not found: {}", tab_id),
+                            format!("Session not found: {}", tab_id),
                         ));
                     }
                 };
+                let cleared_fail = self.live_forest.write().await.clear_recent_failed(&tab_id);
                 let tctx = self.transition_ctx_from_store(&[]);
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(&st, ThreadEvent::MarkSeen { seen_turn }, &tctx)?;
-                            Ok((out.next, out.changed))
+                            Ok((init, SessionEvent::MarkSeen { seen_turn }))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
+                if cleared_fail {
+                    if applied.seq.is_none() {
+                        self.coordinator.emit_upserted(None, applied.view.clone());
+                    }
                     self.scheduler_notify.notify_one();
                 }
-                Ok(json!({ "seq": seq, "thread": rec }))
+                Ok(json!({ "seq": seq, "session": applied.view }))
             }
-            DomainRequest::ThreadRename { tab_id, title, .. } => {
+            DomainRequest::SessionRename { tab_id, title, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 let clean_opt = title
@@ -2021,41 +2031,36 @@ impl Hub {
                     }
                 }
                 let tctx = self.transition_ctx_from_store(&[]);
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
                         &tab_id,
                         MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
+                        &tctx,
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt.unwrap_or_else(|| {
-                                init_thread_from_doc(
-                                    &tab_id,
-                                    &doc_space_id,
-                                    &doc_title,
-                                    tctx.now_ms,
-                                )
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
                             });
-                            let out = apply_event(
-                                &st,
-                                ThreadEvent::Rename {
+                            Ok((
+                                init,
+                                SessionEvent::Rename {
                                     title: clean_opt.clone(),
                                     synced_tab_name: synced_doc.then(|| doc_name_str.clone()),
                                 },
-                                &tctx,
-                            )?;
-                            Ok((out.next, out.changed || is_new))
+                            ))
                         },
                     )
+                    .await
                     .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                Ok(json!({ "seq": seq, "thread": rec }))
+                Ok(json!({ "seq": seq, "session": applied.view }))
             }
-            DomainRequest::ThreadArchive {
+            DomainRequest::SessionArchive {
                 tab_id,
                 archived,
                 resume_if_unloaded,
@@ -2074,32 +2079,17 @@ impl Hub {
 
                 if !archived {
                     if resume_if_unloaded == Some(true) {
-                        if self.store.get_thread(&tab_id).ok().flatten().is_none() {
-                            let tctx = self.transition_ctx_from_store(&[]);
-                            let _ = self.store.transition_thread(
-                                &core_id,
-                                &tab_id,
-                                MutationPolicy::UpsertIfNotDeleted,
-                                Some(&self.events),
-                                |opt| {
-                                    let st = opt.unwrap_or_else(|| {
-                                        init_thread_from_doc(
-                                            &tab_id,
-                                            &doc_space_id,
-                                            &doc_title,
-                                            tctx.now_ms,
-                                        )
-                                    });
-                                    Ok((st, true))
-                                },
-                            );
-                        }
-                        let out = resume_local_thread_locked(
+                        self.ensure_session_from_doc_locked(
                             &_tab_guard,
-                            &self.store,
+                            &tab_id,
+                            &doc_space_id,
+                            &doc_title,
+                        )
+                        .await?;
+                        let out = resume_local_session_locked(
+                            &_tab_guard,
+                            &self.coordinator,
                             &self.core_client,
-                            &self.events,
-                            &core_id,
                             &self.paths.app_home,
                             &tab_id,
                             CompoundResumeSpec {
@@ -2116,23 +2106,21 @@ impl Hub {
                         self.scheduler_notify.notify_one();
                         return Ok(json!({
                             "seq": seq,
-                            "thread": out.thread,
+                            "session": out.view,
                             "resumed": out.resumed,
                             "autoResume": false
                         }));
                     }
 
-                    // Closed archived tab unarchived with autoResumeOnUnsettle == false (F-06):
+                    // Closed archived session unarchived with autoResumeOnUnsettle == false (F-06):
                     // restore tab+space with keep-dormant atomically if absent from live docs.json.
                     let cs = self.core_client.snapshot().await;
                     let tab_in_doc = self.lookup_tab_in_core_doc(&tab_id).await.is_some();
                     if !tab_in_doc && cs.connected {
-                        let (rec, seq_opt) = restore_closed_tab_dormant_locked(
+                        let (_agg, view, seq_opt) = restore_closed_tab_dormant_locked(
                             &_tab_guard,
-                            &self.store,
+                            &self.coordinator,
                             &self.core_client,
-                            &self.events,
-                            &core_id,
                             &tab_id,
                         )
                         .await
@@ -2141,7 +2129,7 @@ impl Hub {
                         self.scheduler_notify.notify_one();
                         return Ok(json!({
                             "seq": seq,
-                            "thread": rec,
+                            "session": view,
                             "autoResume": false
                         }));
                     }
@@ -2165,63 +2153,59 @@ impl Hub {
                 } else {
                     (None, false)
                 };
-                let mut should_unload = false;
-                let mut was_unloaded = false;
-                let (rec, ev_opt) =
-                    self.store
-                        .transition_thread(
-                            &core_id,
-                            &tab_id,
-                            MutationPolicy::UpsertIfNotDeleted,
-                            Some(&self.events),
-                            |opt| {
-                                let is_new = opt.is_none();
-                                let st = opt.unwrap_or_else(|| {
-                                    init_thread_from_doc(
-                                        &tab_id,
-                                        &doc_space_id,
-                                        &doc_title,
-                                        tctx.now_ms,
-                                    )
-                                });
-                                was_unloaded = st.dormant.is_unloaded();
-                                let out = apply_event(
-                                    &st,
-                                    ThreadEvent::Archive {
-                                        archived,
-                                        live_activity: live_activity.clone(),
-                                        has_live_children,
-                                    },
-                                    &tctx,
-                                )?;
-                                should_unload = out.effects.iter().any(|ef| {
-                                    matches!(ef, ThreadEffect::AutoUnload { force: true })
-                                });
-                                Ok((out.next, out.changed || is_new))
-                            },
-                        )
-                        .map_err(map_mutation_err)?;
-                self.clear_tab_shelved_children(&tab_id).await;
-                let mut latest = rec;
-                let mut seq = ev_opt
-                    .map(|e| e.seq)
+                let was_unloaded = self
+                    .store
+                    .get_session(&tab_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(s, _)| s.is_dormant());
+                let doc_sp = doc_space_id.clone();
+                let doc_ti = doc_title.clone();
+                let applied = self
+                    .coordinator
+                    .apply_locked(
+                        &_tab_guard,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        &tctx,
+                        |opt| {
+                            let init = opt.is_none().then(|| {
+                                init_session_from_doc(&tab_id, &doc_sp, &doc_ti, tctx.now_ms)
+                            });
+                            Ok((
+                                init,
+                                SessionEvent::Archive {
+                                    archived,
+                                    live_activity: live_activity.clone(),
+                                    has_live_children,
+                                },
+                            ))
+                        },
+                    )
+                    .await
+                    .map_err(map_mutation_err)?;
+                let should_unload = applied
+                    .effects
+                    .iter()
+                    .any(|ef| matches!(ef, SessionEffect::AutoUnload { force: true }));
+                let mut latest_view = applied.view;
+                let mut seq = applied
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if should_unload {
-                    if let Ok(Some(unload_ev)) = unload_local_thread_locked(
+                    if let Ok(Some(unload_applied)) = unload_local_session_locked(
                         &_tab_guard,
-                        &self.store,
+                        &self.coordinator,
                         &self.core_client,
-                        &self.events,
-                        &core_id,
                         &tab_id,
                         true,
                     )
                     .await
                     {
-                        seq = seq.max(unload_ev.seq);
-                    }
-                    if let Ok(Some(fresh)) = self.store.get_thread(&tab_id) {
-                        latest = fresh;
+                        if let Some(useq) = unload_applied.seq {
+                            seq = seq.max(useq);
+                        }
+                        latest_view = unload_applied.view;
                     }
                 }
                 let auto_resume = !archived
@@ -2231,16 +2215,16 @@ impl Hub {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": seq, "thread": latest, "autoResume": auto_resume }))
+                Ok(json!({ "seq": seq, "session": latest_view, "autoResume": auto_resume }))
             }
-            DomainRequest::ThreadDelete { tab_id, .. } => {
+            DomainRequest::SessionDelete { tab_id, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                let existing_meta = self.store.get_thread(&tab_id).ok().flatten();
+                let existing_meta = self.store.get_session(&tab_id).ok().flatten();
                 let cs = self.core_client.snapshot().await;
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let mut folder = existing_meta
                     .as_ref()
-                    .and_then(|m| m.snapshot.as_ref())
+                    .and_then(|(m, _)| m.snapshot())
                     .map(|s| s.cwd.clone())
                     .filter(|s| !s.is_empty());
                 if folder.is_none() {
@@ -2274,19 +2258,15 @@ impl Hub {
                         })
                 });
 
-                let outcome = delete_local_thread_locked(
+                let outcome = delete_local_session_locked(
                     &_tab_guard,
-                    &self.store,
+                    &self.coordinator,
                     &self.core_client,
-                    &self.events,
-                    &core_id,
                     &tab_id,
                     true,
                 )
                 .await
                 .map_err(map_delete_err)?;
-                self.live_forest.write().await.remove_tab_state(&tab_id);
-                self.store.sync_tab_shelved_children(&tab_id, None);
 
                 let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
@@ -2348,47 +2328,53 @@ impl Hub {
                     }))
                 }
             }
-            DomainRequest::ThreadUnload { tab_id, force, .. } => {
+            DomainRequest::SessionUnload { tab_id, force, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                let unloaded_ev = unload_local_thread_locked(
+                let unloaded_opt = unload_local_session_locked(
                     &_tab_guard,
-                    &self.store,
+                    &self.coordinator,
                     &self.core_client,
-                    &self.events,
-                    &core_id,
                     &tab_id,
                     force,
                 )
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e))?;
-                Ok(json!({
-                    "unloaded": unloaded_ev.is_some(),
-                    "seq": unloaded_ev.as_ref().map(|e| e.seq),
-                    "thread": self.store.get_thread(&tab_id).ok().flatten(),
-                }))
+                if let Some(applied) = unloaded_opt {
+                    Ok(json!({
+                        "unloaded": true,
+                        "seq": applied.seq,
+                        "session": applied.view,
+                    }))
+                } else {
+                    let view = match self.store.get_session(&tab_id).ok().flatten() {
+                        Some((sess, prs)) => Some(
+                            self.coordinator
+                                .project_session(&sess, Some(prs), now_ms())
+                                .await,
+                        ),
+                        None => None,
+                    };
+                    Ok(json!({
+                        "unloaded": false,
+                        "seq": Value::Null,
+                        "session": view,
+                    }))
+                }
             }
-            DomainRequest::ThreadAckDormantPane { tab_id, .. } => {
+            DomainRequest::SessionAckDormantPane { tab_id, .. } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
-                let (rec_opt, _) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
-                        &tab_id,
-                        MutationPolicy::ExistingOnly,
-                        Some(&self.events),
-                        |opt| {
-                            let st = opt.ok_or_else(|| DomainError::NotFound(tab_id.clone()))?;
-                            Ok((st, false))
-                        },
-                    )
-                    .map_or_else(
-                        |_| (self.store.get_thread(&tab_id).ok().flatten(), None),
-                        |(r, e)| (Some(r), e),
-                    );
+                let view = match self.store.get_session(&tab_id).ok().flatten() {
+                    Some((sess, prs)) => Some(
+                        self.coordinator
+                            .project_session(&sess, Some(prs), now_ms())
+                            .await,
+                    ),
+                    None => None,
+                };
                 let seq = self.store.head_seq().unwrap_or(0);
-                Ok(json!({ "seq": seq, "thread": rec_opt }))
+                Ok(json!({ "seq": seq, "session": view }))
             }
-            DomainRequest::ThreadResume {
+            DomainRequest::SessionResume {
                 tab_id,
                 unsettle,
                 unarchive,
@@ -2399,12 +2385,10 @@ impl Hub {
             } => {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let fb_snap = fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
-                let out = resume_local_thread_locked(
+                let out = resume_local_session_locked(
                     &_tab_guard,
-                    &self.store,
+                    &self.coordinator,
                     &self.core_client,
-                    &self.events,
-                    &core_id,
                     &self.paths.app_home,
                     &tab_id,
                     CompoundResumeSpec {
@@ -2426,7 +2410,7 @@ impl Hub {
                 Ok(json!({
                     "resumed": out.resumed,
                     "seq": seq,
-                    "thread": out.thread,
+                    "session": out.view,
                 }))
             }
             DomainRequest::ProjectUpsert {
@@ -3113,15 +3097,7 @@ impl Hub {
             }
             DomainRequest::PrList { folders, .. } => Ok(self.git_pr.list_prs(folders).await),
             DomainRequest::CleanupRun { force, .. } => {
-                let res = run_storage_cleanup(
-                    &self.store,
-                    &self.core_client,
-                    &self.events,
-                    &core_id,
-                    &self.tab_locks,
-                    force,
-                )
-                .await;
+                let res = run_storage_cleanup(&self.coordinator, &self.core_client, force).await;
                 *self.last_cleanup.write().await = res.clone();
                 Ok(res)
             }
@@ -3142,38 +3118,21 @@ impl Hub {
         }
     }
 
-    async fn refresh_live_forest(&self) -> BTreeMap<String, EffectiveThreadView> {
+    async fn refresh_live_sessions(&self) -> BTreeMap<String, SessionView> {
         let cs = self.core_client.snapshot().await;
         let now = now_ms();
         if let Ok(tables) = self.store.cached_tables_for_snapshot() {
             let mut f = self.live_forest.write().await;
             f.rebuild(
                 &cs,
-                &tables.threads,
+                &tables.sessions,
                 &tables.projects,
                 &tables.git_cache,
                 now,
             );
-            return f.build_all_views(&tables.threads, &tables.settings, now);
+            return f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now);
         }
         BTreeMap::new()
-    }
-
-    async fn publish_local_live_views(&self, core_id: &str) {
-        let threads = self.refresh_live_forest().await;
-        let _ = self.events.send(DomainEvent::LiveUpdated {
-            core_id: core_id.to_string(),
-            machine: None,
-            threads,
-        });
-    }
-
-    async fn clear_tab_shelved_children(&self, tab_id: &str) {
-        self.live_forest
-            .write()
-            .await
-            .clear_settled_children(tab_id);
-        self.store.sync_tab_shelved_children(tab_id, None);
     }
 
     fn transition_ctx_and_settings(&self) -> (TransitionCtx, Map<String, Value>) {
@@ -3194,7 +3153,7 @@ impl Hub {
             .get("workingHysteresisMs")
             .and_then(|v| v.as_i64())
             .unwrap_or(2000)
-            .max(0);
+            .clamp(0, WORKING_HYSTERESIS_MAX_MS);
         let snooze_wake_policy =
             SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
         TransitionCtx {
@@ -3359,32 +3318,37 @@ impl Hub {
     }
 }
 
-fn init_thread_from_doc(tab_id: &str, space_id: &str, tab_title: &str, now_ms: i64) -> ThreadState {
-    let mut st = ThreadState::new_default(tab_id, now_ms);
-    if !space_id.trim().is_empty() {
-        st.space_id = space_id.trim().to_string();
-    }
+fn init_session_from_doc(
+    tab_id: &str,
+    space_id: &str,
+    tab_title: &str,
+    now_ms: i64,
+) -> SessionAggregate {
     let trimmed = tab_title.trim();
-    if !trimmed.is_empty() && !trimmed.chars().all(|c| c.is_ascii_digit()) {
-        st.title = trimmed.to_string();
+    let mut row = SessionAggregate::new_default(tab_id, now_ms).to_persisted_row();
+    if !space_id.trim().is_empty() {
+        row.space_id = space_id.trim().to_string();
     }
-    st
+    if !trimmed.is_empty() && !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        row.title = trimmed.to_string();
+    }
+    SessionAggregate::from_persisted_row(row)
 }
 
 fn map_resume_err(e: ResumeError) -> RpcErr {
     match e {
         ResumeError::InvalidInput(msg) => RpcErr::new("invalid_params", msg),
         ResumeError::NotFound(msg) => RpcErr::new("not_found", msg),
-        ResumeError::Deleted => RpcErr::new("thread_deleted", "Thread was deleted"),
+        ResumeError::Deleted => RpcErr::new("session_deleted", "Session was deleted"),
         ResumeError::CoreDisconnected(msg) => RpcErr::new("core_disconnected", msg),
         ResumeError::Internal(msg) => RpcErr::new("internal_error", msg),
     }
 }
 
-fn map_delete_err(e: DeleteThreadError) -> RpcErr {
+fn map_delete_err(e: DeleteSessionError) -> RpcErr {
     match e {
-        DeleteThreadError::CoreDisconnected(msg) => RpcErr::new("core_disconnected", msg),
-        DeleteThreadError::Internal(msg) => RpcErr::new("internal_error", msg),
+        DeleteSessionError::CoreDisconnected(msg) => RpcErr::new("core_disconnected", msg),
+        DeleteSessionError::Internal(msg) => RpcErr::new("internal_error", msg),
     }
 }
 
@@ -3392,16 +3356,16 @@ fn map_mutation_err(e: StoreMutationError) -> RpcErr {
     match e {
         StoreMutationError::Store(se) => RpcErr::new("internal_error", se.to_string()),
         StoreMutationError::Domain(de) => match de {
-            DomainError::ThreadBusy => RpcErr::new(
+            DomainError::SessionBusy => RpcErr::new(
                 de.code(),
-                "Thread is actively working or waiting for approval",
+                "Session is actively working or waiting for approval",
             ),
-            DomainError::ThreadDeleted => RpcErr::new(de.code(), "Thread was deleted"),
+            DomainError::SessionDeleted => RpcErr::new(de.code(), "Session was deleted"),
             DomainError::ProjectDeleted(ref k) => {
                 RpcErr::new(de.code(), format!("Project was deleted: {}", k))
             }
             DomainError::NotFound(ref id) => {
-                RpcErr::new(de.code(), format!("Thread not found: {}", id))
+                RpcErr::new(de.code(), format!("Session not found: {}", id))
             }
             DomainError::ProjectNotFound(ref k) => {
                 RpcErr::new(de.code(), format!("Project not found: {}", k))
@@ -3426,13 +3390,22 @@ fn live_summary_for_tab(cs: &CoreSnapshot, tab_id: &str, now: i64) -> TabLiveSum
     evaluate_tab_live(&tab_panes, &cs.terminals, tab_ref, now)
 }
 
-fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
+fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<SessionSnapshot> {
     let obj = val.as_object()?;
     let get_s = |camel: &str, snake: &str| {
         obj.get(camel)
             .or_else(|| obj.get(snake))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let get_first = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+            })
             .unwrap_or_default()
     };
     let raw_preview = obj
@@ -3456,7 +3429,7 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
         .get("paneLayout")
         .or_else(|| obj.get("pane_layout"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    Some(ThreadSnapshot {
+    Some(SessionSnapshot {
         tab_id: {
             let t = get_s("tabId", "tab_id");
             if t.is_empty() {
@@ -3467,14 +3440,26 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
         },
         agent: get_s("agent", "agent"),
         machine: None,
-        session_id: get_s("sessionId", "session_id"),
-        pending_session_id: {
-            let p = get_s("pendingSessionId", "pending_session_id");
+        transcript_id: get_first(&["transcriptId", "transcript_id", "sessionId", "session_id"]),
+        pending_transcript_id: {
+            let p = get_first(&[
+                "pendingTranscriptId",
+                "pending_transcript_id",
+                "pendingSessionId",
+                "pending_session_id",
+            ]);
             (!p.is_empty()).then_some(p)
         },
-        session_file: get_s("sessionFile", "session_file"),
-        session_file_exists: obj
-            .get("sessionFileExists")
+        transcript_file: get_first(&[
+            "transcriptFile",
+            "transcript_file",
+            "sessionFile",
+            "session_file",
+        ]),
+        transcript_file_exists: obj
+            .get("transcriptFileExists")
+            .or_else(|| obj.get("transcript_file_exists"))
+            .or_else(|| obj.get("sessionFileExists"))
             .or_else(|| obj.get("session_file_exists"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
@@ -3528,6 +3513,47 @@ fn alias_project_keys_in_settings_obj(obj: &mut Map<String, Value>, alias: &str)
     }
 }
 
+fn stamp_session_view_machine(view: &mut SessionView, alias: &str) {
+    view.machine = Some(alias.to_string());
+    if let Some(ref mut sn) = view.snapshot {
+        sn.machine = Some(alias.to_string());
+    }
+    for c in &mut view.children.items {
+        c.machine = Some(alias.to_string());
+    }
+    for c in &mut view.recent_failed_children {
+        c.machine = Some(alias.to_string());
+    }
+}
+
+fn stamp_session_view_json_obj(view_obj: &mut Map<String, Value>, alias: &str) {
+    view_obj.insert("machine".into(), Value::String(alias.to_string()));
+    if let Some(snap_obj) = view_obj.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
+        snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+    }
+    if let Some(items) = view_obj
+        .get_mut("children")
+        .and_then(|c| c.as_object_mut())
+        .and_then(|c| c.get_mut("items"))
+        .and_then(|i| i.as_array_mut())
+    {
+        for child in items {
+            if let Some(co) = child.as_object_mut() {
+                co.insert("machine".into(), Value::String(alias.to_string()));
+            }
+        }
+    }
+    for rkey in ["recentFailedChildren", "recent_failed_children"] {
+        if let Some(arr) = view_obj.get_mut(rkey).and_then(|v| v.as_array_mut()) {
+            for child in arr {
+                if let Some(co) = child.as_object_mut() {
+                    co.insert("machine".into(), Value::String(alias.to_string()));
+                }
+            }
+        }
+    }
+}
+
 fn stamp_forwarded_response(res: &mut Value, alias: &str) {
     let Some(obj) = res.as_object_mut() else {
         return;
@@ -3556,13 +3582,15 @@ fn stamp_forwarded_response(res: &mut Value, alias: &str) {
             alias_project_keys_in_settings_obj(ov_obj, alias);
         }
     }
-    if let Some(snap_obj) = obj
-        .get_mut("thread")
-        .and_then(|t| t.as_object_mut())
-        .and_then(|t| t.get_mut("snapshot"))
-        .and_then(|s| s.as_object_mut())
-    {
-        snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+    if let Some(sess_obj) = obj.get_mut("session").and_then(|s| s.as_object_mut()) {
+        stamp_session_view_json_obj(sess_obj, alias);
+    }
+    if let Some(sessions_obj) = obj.get_mut("sessions").and_then(|s| s.as_object_mut()) {
+        for view_val in sessions_obj.values_mut() {
+            if let Some(view_obj) = view_val.as_object_mut() {
+                stamp_session_view_json_obj(view_obj, alias);
+            }
+        }
     }
     if let Some(proj_obj) = obj.get_mut("project").and_then(|p| p.as_object_mut()) {
         proj_obj.insert("machine".into(), Value::String(alias.to_string()));
@@ -3606,35 +3634,6 @@ fn stamp_forwarded_response(res: &mut Value, alias: &str) {
             }
         }
     }
-    for lv_key in ["liveViews", "live_views"] {
-        if let Some(lv_obj) = obj.get_mut(lv_key).and_then(|v| v.as_object_mut()) {
-            for view_val in lv_obj.values_mut() {
-                if let Some(view_obj) = view_val.as_object_mut() {
-                    if let Some(items) = view_obj
-                        .get_mut("children")
-                        .and_then(|c| c.as_object_mut())
-                        .and_then(|c| c.get_mut("items"))
-                        .and_then(|i| i.as_array_mut())
-                    {
-                        for child in items {
-                            if let Some(co) = child.as_object_mut() {
-                                co.insert("machine".into(), Value::String(alias.to_string()));
-                            }
-                        }
-                    }
-                    for rkey in ["recentFailedChildren", "recent_failed_children"] {
-                        if let Some(arr) = view_obj.get_mut(rkey).and_then(|v| v.as_array_mut()) {
-                            for child in arr {
-                                if let Some(co) = child.as_object_mut() {
-                                    co.insert("machine".into(), Value::String(alias.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
@@ -3646,24 +3645,14 @@ fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
     for proj in snap.projects.values_mut() {
         proj.machine = Some(alias.to_string());
     }
-    for tr in snap.threads.values_mut() {
-        if let Some(ref mut sn) = tr.snapshot {
-            sn.machine = Some(alias.to_string());
-        }
+    for view in snap.sessions.values_mut() {
+        stamp_session_view_machine(view, alias);
     }
     for gi in snap.git_cache.values_mut() {
         gi.machine = Some(alias.to_string());
     }
     for pr in snap.pr_cache.values_mut() {
         pr.machine = Some(alias.to_string());
-    }
-    for view in snap.live_views.values_mut() {
-        for c in &mut view.children.items {
-            c.machine = Some(alias.to_string());
-        }
-        for c in &mut view.recent_failed_children {
-            c.machine = Some(alias.to_string());
-        }
     }
 }
 
@@ -3679,6 +3668,9 @@ fn stamp_patch_payload_machine(kind: &str, payload: &mut Value, alias: &str) {
     if let Some(obj) = payload.as_object_mut() {
         if kind == "upsert_project" || kind == "upsert_git_cache" || kind == "upsert_pr_cache" {
             obj.insert("machine".into(), Value::String(alias.to_string()));
+        }
+        if kind == "upsert_session" {
+            stamp_session_view_json_obj(obj, alias);
         }
         if kind == "update_settings" {
             alias_project_keys_in_settings_obj(obj, alias);
@@ -3729,22 +3721,20 @@ fn apply_remote_patch_to_snapshot(
                 snap.projects.retain(|_, v| v.folder != rest);
             }
         }
-        "upsert_thread" => {
-            if let Ok(mut rec) = serde_json::from_value::<ThreadRecord>(payload.clone()) {
-                if let Some(ref mut ts) = rec.snapshot {
-                    ts.machine = Some(alias.to_string());
-                }
-                let key = if !rec.id.is_empty() {
-                    rec.id.clone()
+        "upsert_session" => {
+            if let Ok(mut view) = serde_json::from_value::<SessionView>(payload.clone()) {
+                stamp_session_view_machine(&mut view, alias);
+                let key = if !view.id.is_empty() {
+                    view.id.clone()
                 } else {
                     entity_id.to_string()
                 };
                 snap.deleted_tabs.retain(|id| id != &key);
-                snap.threads.insert(key, rec);
+                snap.sessions.insert(key, view);
             }
         }
-        "delete_thread" => {
-            snap.threads.remove(entity_id);
+        "remove_session" => {
+            snap.sessions.remove(entity_id);
             if !entity_id.is_empty() && !snap.deleted_tabs.iter().any(|id| id == entity_id) {
                 snap.deleted_tabs.push(entity_id.to_string());
             }
@@ -3792,6 +3782,81 @@ fn apply_remote_patch_to_snapshot(
     }
 }
 
+async fn emit_remote_session_upserted(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    seq: Option<i64>,
+    mut view: SessionView,
+) {
+    stamp_session_view_machine(&mut view, local_alias);
+    {
+        let mut pstate = hub.peers_state.write().await;
+        if let Some(entry) = pstate.get_mut(core_id) {
+            if entry.generation <= generation {
+                if let Some(snap_arc) = entry.snapshot.as_mut() {
+                    let snap = Arc::make_mut(snap_arc);
+                    if let Some(s) = seq {
+                        if s > snap.head_seq {
+                            snap.head_seq = s;
+                        }
+                    }
+                    snap.deleted_tabs.retain(|id| id != &view.id);
+                    snap.sessions.insert(view.id.clone(), view.clone());
+                }
+                if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
+                    st.head_seq = st.head_seq.max(s);
+                }
+            }
+        }
+    }
+    let _ = hub.events.send(DomainEvent::SessionUpserted {
+        core_id: core_id.to_string(),
+        machine: Some(local_alias.to_string()),
+        seq,
+        session: Box::new(view),
+    });
+}
+
+async fn emit_remote_session_removed(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    local_alias: &str,
+    seq: Option<i64>,
+    tab_id: String,
+) {
+    {
+        let mut pstate = hub.peers_state.write().await;
+        if let Some(entry) = pstate.get_mut(core_id) {
+            if entry.generation <= generation {
+                if let Some(snap_arc) = entry.snapshot.as_mut() {
+                    let snap = Arc::make_mut(snap_arc);
+                    if let Some(s) = seq {
+                        if s > snap.head_seq {
+                            snap.head_seq = s;
+                        }
+                    }
+                    snap.sessions.remove(&tab_id);
+                    if !tab_id.is_empty() && !snap.deleted_tabs.iter().any(|id| id == &tab_id) {
+                        snap.deleted_tabs.push(tab_id.clone());
+                    }
+                }
+                if let (Some(s), Some(ref mut st)) = (seq, entry.status.as_mut()) {
+                    st.head_seq = st.head_seq.max(s);
+                }
+            }
+        }
+    }
+    let _ = hub.events.send(DomainEvent::SessionRemoved {
+        core_id: core_id.to_string(),
+        machine: Some(local_alias.to_string()),
+        seq,
+        tab_id,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn emit_remote_patch(
     hub: &Hub,
@@ -3803,17 +3868,23 @@ async fn emit_remote_patch(
     entity_id: String,
     mut payload: Value,
 ) {
+    if kind == "upsert_session" {
+        if let Ok(view) = serde_json::from_value::<SessionView>(payload) {
+            emit_remote_session_upserted(hub, generation, core_id, local_alias, Some(seq), view)
+                .await;
+        }
+        return;
+    }
+    if kind == "remove_session" {
+        emit_remote_session_removed(hub, generation, core_id, local_alias, Some(seq), entity_id)
+            .await;
+        return;
+    }
     stamp_patch_payload_machine(&kind, &mut payload, local_alias);
-    let mut synth_live_views: Option<BTreeMap<String, EffectiveThreadView>> = None;
     {
         let mut pstate = hub.peers_state.write().await;
         if let Some(entry) = pstate.get_mut(core_id) {
             if entry.generation <= generation {
-                let is_v1_peer = entry
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.protocol_version)
-                    .is_some_and(|v| v < 2);
                 if let Some(snap_arc) = entry.snapshot.as_mut() {
                     let snap = Arc::make_mut(snap_arc);
                     apply_remote_patch_to_snapshot(
@@ -3824,43 +3895,6 @@ async fn emit_remote_patch(
                         &payload,
                         local_alias,
                     );
-                    if is_v1_peer
-                        && matches!(
-                            kind.as_str(),
-                            "upsert_thread" | "delete_thread" | "update_settings"
-                        )
-                    {
-                        if kind == "delete_thread" {
-                            snap.live_views.remove(&entity_id);
-                        } else if kind == "upsert_thread" {
-                            let tid = payload
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(entity_id.as_str());
-                            if let Some(tr) = snap.threads.get(tid) {
-                                snap.live_views.insert(
-                                    tid.to_string(),
-                                    LiveTerminalForest::synthesize_from_thread_record(
-                                        tr,
-                                        &snap.settings,
-                                    ),
-                                );
-                            }
-                        } else if kind == "update_settings" {
-                            snap.live_views.clear();
-                            for (tid, tr) in &snap.threads {
-                                snap.live_views.insert(
-                                    tid.clone(),
-                                    LiveTerminalForest::synthesize_from_thread_record(
-                                        tr,
-                                        &snap.settings,
-                                    ),
-                                );
-                            }
-                        }
-                        synth_live_views = Some(snap.live_views.clone());
-                    }
                 }
                 if let Some(ref mut st) = entry.status {
                     st.head_seq = st.head_seq.max(seq);
@@ -3876,29 +3910,6 @@ async fn emit_remote_patch(
         entity_id,
         payload,
     });
-    if let Some(views) = synth_live_views {
-        let _ = hub.events.send(DomainEvent::LiveUpdated {
-            core_id: core_id.to_string(),
-            machine: Some(local_alias.to_string()),
-            threads: views,
-        });
-    }
-}
-
-async fn update_remote_live_views(
-    hub: &Hub,
-    generation: u64,
-    core_id: &str,
-    views: &BTreeMap<String, EffectiveThreadView>,
-) {
-    let mut pstate = hub.peers_state.write().await;
-    if let Some(entry) = pstate.get_mut(core_id) {
-        if entry.generation <= generation {
-            if let Some(snap_arc) = entry.snapshot.as_mut() {
-                Arc::make_mut(snap_arc).live_views = views.clone();
-            }
-        }
-    }
 }
 
 fn shell_quote_single(s: &str) -> String {
@@ -4728,17 +4739,36 @@ async fn run_ssh_peer_loop(
         init_line.push('\n');
         let _ = out_tx.send(init_line).await;
 
-        const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
         let mut pending: HashMap<String, PeerRpcReply> = HashMap::new();
         let mut synced_initial = false;
         let mut sync_started_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
-        let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
-        let mut pending_live_update: Option<BTreeMap<String, EffectiveThreadView>> = None;
-        let mut last_live_sent_at: Option<tokio::time::Instant> = None;
-        let mut live_flush_armed = false;
-        let live_flush_sleep = tokio::time::sleep(REMOTE_LIVE_THROTTLE);
+        enum BufferedPeerEvent {
+            Patch {
+                seq: i64,
+                kind: String,
+                entity_id: String,
+                payload: Value,
+            },
+            SessionUpserted {
+                seq: i64,
+                view: Box<SessionView>,
+            },
+            SessionRemoved {
+                seq: i64,
+                tab_id: String,
+            },
+        }
+        impl BufferedPeerEvent {
+            fn seq(&self) -> i64 {
+                match self {
+                    Self::Patch { seq, .. }
+                    | Self::SessionUpserted { seq, .. }
+                    | Self::SessionRemoved { seq, .. } => *seq,
+                }
+            }
+        }
+        let mut buffered_events: Vec<BufferedPeerEvent> = Vec::new();
         let sync_timeout_sleep = tokio::time::sleep(PEER_SYNC_TIMEOUT);
-        tokio::pin!(live_flush_sleep);
         tokio::pin!(sync_timeout_sleep);
 
         let mut stop_requested = false;
@@ -4762,20 +4792,6 @@ async fn run_ssh_peer_loop(
                     last_seq = 0;
                     break;
                 }
-                _ = &mut live_flush_sleep, if live_flush_armed => {
-                    live_flush_armed = false;
-                    if synced_initial {
-                        if let Some(views) = pending_live_update.take() {
-                            update_remote_live_views(&hub, generation, &core_id, &views).await;
-                            let _ = hub.events.send(DomainEvent::LiveUpdated {
-                                core_id: core_id.clone(),
-                                machine: Some(local_alias.clone()),
-                                threads: views,
-                            });
-                            last_live_sent_at = Some(tokio::time::Instant::now());
-                        }
-                    }
-                }
                 Some(request) = req_rx.recv() => {
                     if request.reply.is_closed() {
                         continue;
@@ -4783,7 +4799,7 @@ async fn run_ssh_peer_loop(
                     if pending.len() >= 128 {
                         pending.retain(|_, t| !t.is_closed());
                     }
-                    let Some(codec) = codec_for(negotiated).or_else(|| codec_for(1)) else {
+                    let Some(codec) = codec_for(negotiated) else {
                         let _ = request.reply.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
                         continue;
                     };
@@ -4818,17 +4834,6 @@ async fn run_ssh_peer_loop(
                                         Ok(mut ms) => {
                                             let read_from = last_seq;
                                             last_seq = ms.head_seq;
-                                            if ms.live_views.is_empty() && !ms.threads.is_empty() {
-                                                for (tid, tr) in &ms.threads {
-                                                    ms.live_views.insert(
-                                                        tid.clone(),
-                                                        LiveTerminalForest::synthesize_from_thread_record(
-                                                            tr,
-                                                            &ms.settings,
-                                                        ),
-                                                    );
-                                                }
-                                            }
                                             stamp_machine_alias(&mut ms, &local_alias);
                                             // Tag, cache and publish under one generation check: a
                                             // retired worker must not broadcast over its replacement.
@@ -4877,28 +4882,23 @@ async fn run_ssh_peer_loop(
                                             }
                                         }
                                     }
-                                    if let Some(threads_val) = res
-                                        .get("liveViews")
-                                        .or_else(|| res.get("live_views"))
-                                    {
-                                        if let Ok(mut parsed_views) = serde_json::from_value::<
-                                            BTreeMap<String, EffectiveThreadView>,
-                                        >(threads_val.clone())
+                                    if let Some(sess_val) = res.get("sessions") {
+                                        if let Ok(mut parsed_sessions) =
+                                            serde_json::from_value::<BTreeMap<String, SessionView>>(
+                                                sess_val.clone(),
+                                            )
                                         {
-                                            for view in parsed_views.values_mut() {
-                                                for c in &mut view.children.items {
-                                                    c.machine = Some(local_alias.clone());
-                                                }
-                                                for c in &mut view.recent_failed_children {
-                                                    c.machine = Some(local_alias.clone());
+                                            for view in parsed_sessions.values_mut() {
+                                                stamp_session_view_machine(view, &local_alias);
+                                            }
+                                            let mut pstate = hub.peers_state.write().await;
+                                            if let Some(entry) = pstate.get_mut(&core_id) {
+                                                if entry.generation <= generation {
+                                                    if let Some(snap_arc) = entry.snapshot.as_mut() {
+                                                        Arc::make_mut(snap_arc).sessions = parsed_sessions;
+                                                    }
                                                 }
                                             }
-                                            update_remote_live_views(&hub, generation, &core_id, &parsed_views).await;
-                                            let _ = hub.events.send(DomainEvent::LiveUpdated {
-                                                core_id: core_id.clone(),
-                                                machine: Some(local_alias.clone()),
-                                                threads: parsed_views,
-                                            });
                                         }
                                     }
                                 } else if snap_opt.is_none() {
@@ -4908,21 +4908,52 @@ async fn run_ssh_peer_loop(
                                     break;
                                 }
                                 synced_initial = true;
-                                for (seq, kind, eid, payload) in buffered_patches.drain(..) {
-                                    if seq > last_seq {
-                                        last_seq = seq;
-                                        emit_remote_patch(&hub, generation, &core_id, &local_alias, seq, kind, eid, payload).await;
+                                for bev in buffered_events.drain(..) {
+                                    if bev.seq() > last_seq {
+                                        last_seq = bev.seq();
+                                        match bev {
+                                            BufferedPeerEvent::Patch {
+                                                seq,
+                                                kind,
+                                                entity_id,
+                                                payload,
+                                            } => {
+                                                emit_remote_patch(
+                                                    &hub,
+                                                    generation,
+                                                    &core_id,
+                                                    &local_alias,
+                                                    seq,
+                                                    kind,
+                                                    entity_id,
+                                                    payload,
+                                                )
+                                                .await;
+                                            }
+                                            BufferedPeerEvent::SessionUpserted { seq, view } => {
+                                                emit_remote_session_upserted(
+                                                    &hub,
+                                                    generation,
+                                                    &core_id,
+                                                    &local_alias,
+                                                    Some(seq),
+                                                    *view,
+                                                )
+                                                .await;
+                                            }
+                                            BufferedPeerEvent::SessionRemoved { seq, tab_id } => {
+                                                emit_remote_session_removed(
+                                                    &hub,
+                                                    generation,
+                                                    &core_id,
+                                                    &local_alias,
+                                                    Some(seq),
+                                                    tab_id,
+                                                )
+                                                .await;
+                                            }
+                                        }
                                     }
-                                }
-                                if let Some(views) = pending_live_update.take() {
-                                    live_flush_armed = false;
-                                    update_remote_live_views(&hub, generation, &core_id, &views).await;
-                                    let _ = hub.events.send(DomainEvent::LiveUpdated {
-                                        core_id: core_id.clone(),
-                                        machine: Some(local_alias.clone()),
-                                        threads: views,
-                                    });
-                                    last_live_sent_at = Some(tokio::time::Instant::now());
                                 }
                                 update_peer_status_guarded(
                                     &hub,
@@ -4983,18 +5014,28 @@ async fn run_ssh_peer_loop(
                                 let entity_id = data.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let payload = data.get("payload").cloned().unwrap_or(Value::Null);
                                 if !synced_initial {
-                                    if buffered_patches.len() >= MAX_BUFFERED_PATCHES {
-                                        tracing::warn!(peer = %core_id, "buffered_patches limit reached during sync; resetting");
+                                    if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                        tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
                                         history.note_cursor(last_seq);
                                         last_seq = 0;
                                         break;
                                     }
-                                    buffered_patches.push((seq, kind, entity_id, payload));
+                                    buffered_events.push(BufferedPeerEvent::Patch {
+                                        seq,
+                                        kind,
+                                        entity_id,
+                                        payload,
+                                    });
                                 } else if seq <= last_seq {
                                     continue;
                                 } else if seq > last_seq + 1 {
                                     tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap; requesting sync.since catch-up");
-                                    buffered_patches.push((seq, kind, entity_id, payload));
+                                    buffered_events.push(BufferedPeerEvent::Patch {
+                                        seq,
+                                        kind,
+                                        entity_id,
+                                        payload,
+                                    });
                                     synced_initial = false;
                                     sync_req_seq = sync_req_seq.wrapping_add(1);
                                     active_sync_req_id = format!("sync-init-{}", sync_req_seq);
@@ -5027,43 +5068,107 @@ async fn run_ssh_peer_loop(
                                     }
                                 }
                             }
-                        } else if ev_name == "live.updated" {
-                            if let Some(threads_val) = v.pointer("/data/threads") {
-                                if let Ok(mut parsed_views) = serde_json::from_value::<
-                                    BTreeMap<String, EffectiveThreadView>,
-                                >(threads_val.clone())
-                                {
-                                    for view in parsed_views.values_mut() {
-                                        for c in &mut view.children.items {
-                                            c.machine = Some(local_alias.clone());
-                                        }
-                                        for c in &mut view.recent_failed_children {
-                                            c.machine = Some(local_alias.clone());
-                                        }
-                                    }
-                                    pending_live_update = Some(parsed_views);
-                                    if synced_initial && !live_flush_armed {
-                                        let elapsed = last_live_sent_at
-                                            .map(|t| t.elapsed())
-                                            .unwrap_or(REMOTE_LIVE_THROTTLE);
-                                        if elapsed >= REMOTE_LIVE_THROTTLE {
-                                            if let Some(views) = pending_live_update.take() {
-                                                update_remote_live_views(&hub, generation, &core_id, &views).await;
-                                                let _ = hub.events.send(DomainEvent::LiveUpdated {
-                                                    core_id: core_id.clone(),
-                                                    machine: Some(local_alias.clone()),
-                                                    threads: views,
-                                                });
-                                                last_live_sent_at = Some(tokio::time::Instant::now());
+                        } else if ev_name == "session.upserted" {
+                            if let Some(sess_val) = v.pointer("/data/session") {
+                                if let Ok(view) = serde_json::from_value::<SessionView>(sess_val.clone()) {
+                                    let seq_opt = v
+                                        .get("seq")
+                                        .and_then(|x| x.as_i64())
+                                        .or_else(|| v.pointer("/data/seq").and_then(|x| x.as_i64()));
+                                    if let Some(seq) = seq_opt {
+                                        if !synced_initial {
+                                            if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                                tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
+                                                history.note_cursor(last_seq);
+                                                last_seq = 0;
+                                                break;
+                                            }
+                                            buffered_events.push(BufferedPeerEvent::SessionUpserted {
+                                                seq,
+                                                view: Box::new(view),
+                                            });
+                                        } else if seq <= last_seq {
+                                            continue;
+                                        } else if seq > last_seq + 1 {
+                                            tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap on session.upserted; requesting sync.since catch-up");
+                                            buffered_events.push(BufferedPeerEvent::SessionUpserted {
+                                                seq,
+                                                view: Box::new(view),
+                                            });
+                                            synced_initial = false;
+                                            sync_req_seq = sync_req_seq.wrapping_add(1);
+                                            active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                                            sync_acked = peer_acked_seq(&hub, &core_id).await;
+                                            sync_started_at = Some(tokio::time::Instant::now());
+                                            sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
+                                            let catchup_req = json!({
+                                                "type": "req",
+                                                "id": active_sync_req_id,
+                                                "method": "sync.since",
+                                                "params": { "after_seq": last_seq }
+                                            });
+                                            let mut catchup_line = serde_json::to_string(&catchup_req).unwrap_or_default();
+                                            catchup_line.push('\n');
+                                            if out_tx.send(catchup_line).await.is_err() {
+                                                break;
                                             }
                                         } else {
-                                            let rem = REMOTE_LIVE_THROTTLE.saturating_sub(elapsed);
-                                            live_flush_sleep
-                                                .as_mut()
-                                                .reset(tokio::time::Instant::now() + rem);
-                                            live_flush_armed = true;
+                                            last_seq = seq;
+                                            emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, Some(seq), view).await;
                                         }
+                                    } else if synced_initial {
+                                        emit_remote_session_upserted(&hub, generation, &core_id, &local_alias, None, view).await;
                                     }
+                                }
+                            }
+                        } else if ev_name == "session.removed" {
+                            let tab_id = v
+                                .pointer("/data/tab_id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !tab_id.is_empty() {
+                                let seq_opt = v
+                                    .get("seq")
+                                    .and_then(|x| x.as_i64())
+                                    .or_else(|| v.pointer("/data/seq").and_then(|x| x.as_i64()));
+                                if let Some(seq) = seq_opt {
+                                    if !synced_initial {
+                                        if buffered_events.len() >= MAX_BUFFERED_PATCHES {
+                                            tracing::warn!(peer = %core_id, "buffered_events limit reached during sync; resetting");
+                                            history.note_cursor(last_seq);
+                                            last_seq = 0;
+                                            break;
+                                        }
+                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
+                                    } else if seq <= last_seq {
+                                        continue;
+                                    } else if seq > last_seq + 1 {
+                                        tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap on session.removed; requesting sync.since catch-up");
+                                        buffered_events.push(BufferedPeerEvent::SessionRemoved { seq, tab_id });
+                                        synced_initial = false;
+                                        sync_req_seq = sync_req_seq.wrapping_add(1);
+                                        active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                                        sync_acked = peer_acked_seq(&hub, &core_id).await;
+                                        sync_started_at = Some(tokio::time::Instant::now());
+                                        sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
+                                        let catchup_req = json!({
+                                            "type": "req",
+                                            "id": active_sync_req_id,
+                                            "method": "sync.since",
+                                            "params": { "after_seq": last_seq }
+                                        });
+                                        let mut catchup_line = serde_json::to_string(&catchup_req).unwrap_or_default();
+                                        catchup_line.push('\n');
+                                        if out_tx.send(catchup_line).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        last_seq = seq;
+                                        emit_remote_session_removed(&hub, generation, &core_id, &local_alias, Some(seq), tab_id).await;
+                                    }
+                                } else if synced_initial {
+                                    emit_remote_session_removed(&hub, generation, &core_id, &local_alias, None, tab_id).await;
                                 }
                             }
                         } else if ev_name == "doc.synced" {
@@ -5078,9 +5183,7 @@ async fn run_ssh_peer_loop(
                             });
                         } else if ev_name == "sync.reset_required" {
                             synced_initial = false;
-                            buffered_patches.clear();
-                            pending_live_update = None;
-                            live_flush_armed = false;
+                            buffered_events.clear();
                             sync_req_seq = sync_req_seq.wrapping_add(1);
                             active_sync_req_id = format!("sync-init-{}", sync_req_seq);
                             sync_acked = peer_acked_seq(&hub, &core_id).await;
@@ -5274,16 +5377,29 @@ impl Hub {
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         let (local_core_id_tx, _) = watch::channel("core-local".to_string());
+        let tab_locks = Arc::new(TabLockRegistry::new());
+        let cid_holder = Arc::new(std::sync::RwLock::new("core-local".to_string()));
+        let live_forest = Arc::new(RwLock::new(LiveTerminalForest::default()));
+        let cid_fn = Arc::clone(&cid_holder);
+        let coordinator = SessionCoordinator::new(
+            "core-local",
+            Arc::clone(&store),
+            Arc::clone(&tab_locks),
+            Arc::clone(&live_forest),
+            Some(events.clone()),
+        )
+        .with_core_id_resolver(Arc::new(move || cid_fn.read().unwrap().clone()));
         Self {
             paths,
             store,
             core_client,
             git_pr,
             events,
-            tab_locks: Arc::new(TabLockRegistry::new()),
+            tab_locks,
+            coordinator,
             local_core_id: RwLock::new("core-local".into()),
             local_core_id_tx,
-            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
+            cid_holder,
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
             peers_state: RwLock::new(BTreeMap::new()),
@@ -5297,7 +5413,7 @@ impl Hub {
             active_app_clients: AtomicUsize::new(0),
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
-            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
+            live_forest,
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
         }
@@ -5519,7 +5635,7 @@ mod tests {
             machine: Some("devbox".into()),
             head_seq: 1,
             projects: BTreeMap::new(),
-            threads: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             settings: json!({}),
             settings_overrides: Map::new(),
             fleet_settings: Map::new(),
@@ -5529,7 +5645,6 @@ mod tests {
             cleanup: json!({}),
             deleted_tabs: Vec::new(),
             deleted_projects: Vec::new(),
-            live_views: BTreeMap::new(),
             history: None,
         };
 
@@ -5554,13 +5669,20 @@ mod tests {
             Some("devbox")
         );
 
-        let thread_payload = json!({
+        let session_payload = json!({
             "id": "tb-9",
             "spaceId": "sp-1",
             "title": "Fix bug",
+            "titleSource": "manual",
+            "shelf": "active",
+            "residency": "live",
+            "ownActivity": "idle",
+            "effectiveActivity": "idle",
             "createdAt": 20,
             "updatedAt": 20,
             "lastActivityAt": 20,
+            "children": { "total": 0, "working": 0, "attention": 0, "failed": 0, "done": 0, "idle": 0, "highestStatus": "idle", "hasActive": false, "hasCrossProject": false, "items": [] },
+            "guards": { "canArchive": true, "canAutoUnload": false, "canAutoSettle": false, "settleNeedsCascadeConfirm": false, "activeChildCount": 0 },
             "snapshot": {
                 "tabId": "tb-9",
                 "agent": "codex",
@@ -5572,14 +5694,15 @@ mod tests {
         apply_remote_patch_to_snapshot(
             &mut snap,
             3,
-            "upsert_thread",
+            "upsert_session",
             "tb-9",
-            &thread_payload,
+            &session_payload,
             "devbox",
         );
         assert_eq!(snap.head_seq, 3);
+        assert_eq!(snap.sessions["tb-9"].machine.as_deref(), Some("devbox"));
         assert_eq!(
-            snap.threads["tb-9"]
+            snap.sessions["tb-9"]
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.machine.as_deref()),
@@ -5649,8 +5772,15 @@ mod tests {
         );
 
         // Regression test: older seq never lowers head_seq
-        apply_remote_patch_to_snapshot(&mut snap, 2, "delete_thread", "tb-9", &json!({}), "devbox");
-        assert!(!snap.threads.contains_key("tb-9"));
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            2,
+            "remove_session",
+            "tb-9",
+            &json!({}),
+            "devbox",
+        );
+        assert!(!snap.sessions.contains_key("tb-9"));
         assert!(snap.deleted_tabs.contains(&"tb-9".to_string()));
         assert_eq!(snap.head_seq, 6);
 
@@ -5745,86 +5875,25 @@ mod tests {
             .await;
 
         let now = now_ms();
+        let mut row = SessionAggregate::new_default("tb-blk", now - 1000).to_persisted_row();
+        row.space_id = "sp1".into();
+        row.title = "Blocked Thread".into();
+        row.title_source = "manual".into();
+        row.seen_turn = 2;
+        row.last_turn = 4;
+        row.unread = true;
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-blk".into(),
-                space_id: "sp1".into(),
-                title: "Blocked Thread".into(),
-                title_source: "manual".into(),
-                _last_seen_tab_name: String::new(),
-                jsonl_title: String::new(),
-                jsonl_title_checked_at: 0,
-                session_discovery_checked_at: 0,
-                created_at: now - 1000,
-                updated_at: now - 1000,
-                last_activity_at: now - 1000,
-                last_status: "idle".into(),
-                working_since: None,
-                working_left_at: None,
-                settled: false,
-                settled_at: None,
-                settled_reason: None,
-                settled_while_working: false,
-                snoozed_until: None,
-                snoozed_at: None,
-                woke_from_snooze: false,
-                pinned_at: None,
-                archived_at: None,
-                seen_turn: 2,
-                last_turn: 4,
-                unread: true,
-                unloaded: false,
-                unloaded_at: None,
-                dormant_pane_synced: true,
-                pending_close_panes: vec![],
-                snapshot: None,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
             .expect("seed tb-blk");
 
-        let (shutdown_tx, _) = watch::channel(false);
-        let git_pr = GitPrWorker::new(
-            Arc::clone(&store),
-            events.clone(),
-            Arc::new(|| "core-local".into()),
-        );
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
-        paths.app_home = tmp.path().to_path_buf();
-        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
-        let hub = Arc::new(Hub {
-            paths,
-            store: Arc::clone(&store),
-            core_client,
-            git_pr,
-            events,
-            tab_locks: Arc::new(TabLockRegistry::new()),
-            local_core_id: RwLock::new("core-local".into()),
-            local_core_id_tx,
-            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
-            scheduler_notify: Arc::new(Notify::new()),
-            peer_conns: Mutex::new(BTreeMap::new()),
-            peers_state: RwLock::new(BTreeMap::new()),
-            next_peer_gen: AtomicU64::new(0),
-            alias_to_core: RwLock::new(BTreeMap::new()),
-            core_to_alias: RwLock::new(BTreeMap::new()),
-            last_cleanup: RwLock::new(json!({ "running": false })),
-            next_fwd_id: AtomicU64::new(1),
-            shutdown_tx,
-            managed_by_app: AtomicBool::new(false),
-            active_app_clients: AtomicUsize::new(0),
-            saw_app_client: AtomicBool::new(false),
-            app_client_notify: Arc::new(Notify::new()),
-            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
-            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
-            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
-        });
-        let codec = codec_for(1).expect("codec v1");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(3).expect("codec v3");
         let res = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb-blk".into(),
                     settled: true,
@@ -5834,17 +5903,17 @@ mod tests {
                 },
             )
             .await
-            .expect("thread.settle ok");
+            .expect("session.settle ok");
 
-        let stored = store.get_thread("tb-blk").unwrap().unwrap();
-        assert!(stored.settled);
-        assert!(stored.settled_while_working);
-        assert_eq!(stored.last_status, "pending_approval");
-        assert_eq!(stored.last_turn, 7);
-        assert_eq!(stored.seen_turn, 7);
-        assert!(!stored.unread);
-        assert_eq!(res["thread"]["settledWhileWorking"], json!(true));
-        assert_eq!(res["thread"]["unread"], json!(false));
+        let (stored, _) = store.get_session("tb-blk").unwrap().unwrap();
+        assert!(stored.is_settled());
+        assert!(stored.has_shelved_anchor());
+        assert_eq!(stored.activity().as_wire_status(), "pending_approval");
+        assert_eq!(stored.last_turn(), 7);
+        assert_eq!(stored.seen_turn(), 7);
+        assert!(!stored.is_unread());
+        assert_eq!(res["session"]["settledWhileWorking"], json!(true));
+        assert_eq!(res["session"]["unread"], json!(false));
     }
 
     #[tokio::test]
@@ -5855,81 +5924,22 @@ mod tests {
         let created_ts = 1_700_000_000_000i64;
         let orig_updated = 1_700_000_050_000i64;
         let orig_activity = 1_700_000_040_000i64;
+        let mut row = SessionAggregate::new_default("tb-seen", created_ts).to_persisted_row();
+        row.space_id = "sp-1".into();
+        row.title = "Seen Thread".into();
+        row.title_source = "manual".into();
+        row.updated_at = orig_updated;
+        row.last_activity_at = orig_activity;
+        row.seen_turn = 2;
+        row.last_turn = 5;
+        row.unread = true;
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-seen".into(),
-                space_id: "sp-1".into(),
-                title: "Seen Thread".into(),
-                title_source: "manual".into(),
-                _last_seen_tab_name: String::new(),
-                jsonl_title: String::new(),
-                jsonl_title_checked_at: 0,
-                session_discovery_checked_at: 0,
-                created_at: created_ts,
-                updated_at: orig_updated,
-                last_activity_at: orig_activity,
-                last_status: "idle".into(),
-                working_since: None,
-                working_left_at: None,
-                settled: false,
-                settled_at: None,
-                settled_reason: None,
-                settled_while_working: false,
-                snoozed_until: None,
-                snoozed_at: None,
-                woke_from_snooze: false,
-                pinned_at: None,
-                archived_at: None,
-                seen_turn: 2,
-                last_turn: 5,
-                unread: true,
-                unloaded: false,
-                unloaded_at: None,
-                dormant_pane_synced: true,
-                pending_close_panes: vec![],
-                snapshot: None,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
             .expect("seed tb-seen");
 
-        let (shutdown_tx, _) = watch::channel(false);
-        let git_pr = GitPrWorker::new(
-            Arc::clone(&store),
-            events.clone(),
-            Arc::new(|| "core-local".into()),
-        );
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
-        paths.app_home = tmp.path().to_path_buf();
-        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
-        let hub = Arc::new(Hub {
-            paths,
-            store: Arc::clone(&store),
-            core_client,
-            git_pr,
-            events,
-            tab_locks: Arc::new(TabLockRegistry::new()),
-            local_core_id: RwLock::new("core-local".into()),
-            local_core_id_tx,
-            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
-            scheduler_notify: Arc::new(Notify::new()),
-            peer_conns: Mutex::new(BTreeMap::new()),
-            peers_state: RwLock::new(BTreeMap::new()),
-            next_peer_gen: AtomicU64::new(0),
-            alias_to_core: RwLock::new(BTreeMap::new()),
-            core_to_alias: RwLock::new(BTreeMap::new()),
-            last_cleanup: RwLock::new(json!({ "running": false })),
-            next_fwd_id: AtomicU64::new(1),
-            shutdown_tx,
-            managed_by_app: AtomicBool::new(false),
-            active_app_clients: AtomicUsize::new(0),
-            saw_app_client: AtomicBool::new(false),
-            app_client_notify: Arc::new(Notify::new()),
-            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
-            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
-            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
-        });
-        let codec = codec_for(1).expect("codec v1");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(3).expect("codec v3");
         let seq_before = store.head_seq().unwrap();
 
         // First mark_seen clears unread and advances seen_turn without bumping updated_at/last_activity_at
@@ -5937,7 +5947,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadMarkSeen {
+                DomainRequest::SessionMarkSeen {
                     target: TargetSpec::default(),
                     tab_id: "tb-seen".into(),
                     seen_turn: 3,
@@ -5947,19 +5957,19 @@ mod tests {
             .expect("first mark_seen ok");
         let seq_after_first = store.head_seq().unwrap();
         assert!(seq_after_first > seq_before);
-        let stored1 = store.get_thread("tb-seen").unwrap().unwrap();
-        assert!(!stored1.unread);
-        assert_eq!(stored1.seen_turn, 5);
-        assert_eq!(stored1.updated_at, orig_updated);
-        assert_eq!(stored1.last_activity_at, orig_activity);
-        assert_eq!(res1["thread"]["updatedAt"], json!(orig_updated));
+        let (stored1, _) = store.get_session("tb-seen").unwrap().unwrap();
+        assert!(!stored1.is_unread());
+        assert_eq!(stored1.seen_turn(), 5);
+        assert_eq!(stored1.updated_at(), orig_updated);
+        assert_eq!(stored1.last_activity_at(), orig_activity);
+        assert_eq!(res1["session"]["updatedAt"], json!(orig_updated));
 
         // Second mark_seen when already read is a strict no-op (no event emitted, timestamps untouched)
         let res2 = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadMarkSeen {
+                DomainRequest::SessionMarkSeen {
                     target: TargetSpec::default(),
                     tab_id: "tb-seen".into(),
                     seen_turn: 5,
@@ -5969,16 +5979,16 @@ mod tests {
             .expect("second mark_seen ok");
         assert_eq!(store.head_seq().unwrap(), seq_after_first);
         assert_eq!(res2["seq"], json!(seq_after_first));
-        let stored2 = store.get_thread("tb-seen").unwrap().unwrap();
-        assert_eq!(stored2.updated_at, orig_updated);
-        assert_eq!(stored2.last_activity_at, orig_activity);
+        let (stored2, _) = store.get_session("tb-seen").unwrap().unwrap();
+        assert_eq!(stored2.updated_at(), orig_updated);
+        assert_eq!(stored2.last_activity_at(), orig_activity);
 
         // No-op dismiss_woke and mark_seen on an untracked tab_id must NOT create a synthetic row
         let _ = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadDismissWoke {
+                DomainRequest::SessionDismissWoke {
                     target: TargetSpec::default(),
                     tab_id: "tb-untracked".into(),
                 },
@@ -5989,7 +5999,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadMarkSeen {
+                DomainRequest::SessionMarkSeen {
                     target: TargetSpec::default(),
                     tab_id: "tb-untracked".into(),
                     seen_turn: 0,
@@ -5997,7 +6007,7 @@ mod tests {
             )
             .await
             .expect("mark_seen 0 untracked ok");
-        assert!(store.get_thread("tb-untracked").unwrap().is_none());
+        assert!(store.get_session("tb-untracked").unwrap().is_none());
         assert_eq!(store.head_seq().unwrap(), seq_after_first);
     }
 
@@ -6024,14 +6034,14 @@ mod tests {
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
-        // Deleting an unpersisted thread still persists tombstone via force_tombstone=true
+        // Deleting an unpersisted session still persists tombstone via force_tombstone=true
         let del_res = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadDelete {
+                DomainRequest::SessionDelete {
                     target: TargetSpec::default(),
                     tab_id: "tb-orphan".into(),
                 },
@@ -6108,7 +6118,7 @@ mod tests {
             EventBus::new(64),
             &root,
         );
-        let codec = codec_for(1).unwrap();
+        let codec = codec_for(3).unwrap();
 
         for (case, register_first, create_first, old_client) in [
             ("existing-link", false, false, false),
@@ -6202,7 +6212,7 @@ mod tests {
             EventBus::new(64),
             tmp.path(),
         );
-        let codec = codec_for(1).unwrap();
+        let codec = codec_for(3).unwrap();
         let upsert = |color: &str, custom| {
             hub.execute_local_json(
                 codec.as_ref(),
@@ -6263,13 +6273,13 @@ mod tests {
             events,
             tmp.path(),
         );
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         let err = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
                     archived: true,
@@ -6277,8 +6287,8 @@ mod tests {
                 },
             )
             .await
-            .expect_err("busy thread archive must fail");
-        assert_eq!(err.code, "thread_busy");
+            .expect_err("busy session archive must fail");
+        assert_eq!(err.code, "session_busy");
 
         // Switch live status to completed -> archive unloads cleanly -> compound resume unarchives & spawns
         {
@@ -6301,7 +6311,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
                     archived: true,
@@ -6309,19 +6319,20 @@ mod tests {
                 },
             )
             .await
-            .expect("completed thread archives");
+            .expect("completed session archives");
         assert!(store
-            .get_thread("tb-arch")
+            .get_session("tb-arch")
             .unwrap()
             .unwrap()
-            .archived_at
+            .0
+            .archived_at()
             .is_some());
 
         let resumed = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadResume {
+                DomainRequest::SessionResume {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
                     unsettle: false,
@@ -6337,8 +6348,8 @@ mod tests {
             )
             .await
             .expect("resume unarchives");
-        assert!(resumed["thread"]["archivedAt"].is_null());
-        assert_eq!(resumed["thread"]["unloaded"], json!(false));
+        assert!(resumed["session"]["archivedAt"].is_null());
+        assert_eq!(resumed["session"]["residency"], json!("live"));
         let st = mock.state.lock().unwrap();
         let run_count = st.calls.iter().filter(|(m, _)| m == "terminal.run").count();
         assert!(
@@ -6505,7 +6516,7 @@ mod tests {
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = make_test_hub(store, core_client, events, tmp.path());
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         // target_core="all" + machine="missing-remote" must resolve the machine alias, not return Some("all")
         let err = hub
@@ -6596,13 +6607,13 @@ mod tests {
             events,
             tmp.path(),
         );
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         let err_missing = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadPin {
+                DomainRequest::SessionPin {
                     target: TargetSpec::default(),
                     tab_id: "tb-absent".into(),
                     pinned: true,
@@ -6612,13 +6623,13 @@ mod tests {
             .await
             .expect_err("absent tab must return not_found");
         assert_eq!(err_missing.code, "not_found");
-        assert!(store.get_thread("tb-absent").unwrap().is_none());
+        assert!(store.get_session("tb-absent").unwrap().is_none());
 
         let pinned = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadPin {
+                DomainRequest::SessionPin {
                     target: TargetSpec::default(),
                     tab_id: "tb-doc".into(),
                     pinned: true,
@@ -6627,14 +6638,14 @@ mod tests {
             )
             .await
             .expect("doc tab materializes on pin");
-        assert!(pinned["thread"]["pinnedAt"].as_i64().is_some());
-        assert_eq!(pinned["thread"]["spaceId"], json!("sp-f07"));
+        assert!(pinned["session"]["pinnedAt"].as_i64().is_some());
+        assert_eq!(pinned["session"]["spaceId"], json!("sp-f07"));
 
         let del = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadDelete {
+                DomainRequest::SessionDelete {
                     target: TargetSpec::default(),
                     tab_id: "tb-doc".into(),
                 },
@@ -6647,7 +6658,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadPin {
+                DomainRequest::SessionPin {
                     target: TargetSpec::default(),
                     tab_id: "tb-doc".into(),
                     pinned: false,
@@ -6656,7 +6667,7 @@ mod tests {
             )
             .await
             .expect_err("tombstoned tab must reject");
-        assert_eq!(err_tomb.code, "thread_deleted");
+        assert_eq!(err_tomb.code, "session_deleted");
     }
 
     #[tokio::test]
@@ -6693,26 +6704,24 @@ mod tests {
         );
         core_client.refresh_all().await.unwrap();
 
-        let rec = ThreadRecord {
-            id: "tb-cmp".into(),
-            space_id: "sp1".into(),
-            title: "Compound".into(),
-            title_source: "manual".into(),
-            settled: true,
-            settled_at: Some(1000),
-            snoozed_until: Some(now_ms() + 60_000),
-            archived_at: Some(1000),
-            unloaded: true,
-            dormant_pane_synced: true,
-            updated_at: 1000,
-            snapshot: Some(ThreadSnapshot {
-                agent: "codex".into(),
-                cwd: tmp.path().to_string_lossy().to_string(),
-                ..Default::default()
-            }),
+        let mut row = SessionAggregate::new_default("tb-cmp", 1000).to_persisted_row();
+        row.space_id = "sp1".into();
+        row.title = "Compound".into();
+        row.title_source = "manual".into();
+        row.shelf_state = "archived".into();
+        row.settled_at = Some(1000);
+        row.snoozed_until = Some(now_ms() + 60_000);
+        row.archived_at = Some(1000);
+        row.dormant = true;
+        row.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-cmp".into(),
+            agent: "codex".into(),
+            cwd: tmp.path().to_string_lossy().to_string(),
             ..Default::default()
-        };
-        store.upsert_thread(&rec).unwrap();
+        });
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
 
         let hub = make_test_hub(
             Arc::clone(&store),
@@ -6720,13 +6729,13 @@ mod tests {
             events,
             tmp.path(),
         );
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         let bad_settle = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb-cmp".into(),
                     settled: true,
@@ -6743,7 +6752,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb-cmp".into(),
                     archived: true,
@@ -6758,7 +6767,7 @@ mod tests {
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadResume {
+                DomainRequest::SessionResume {
                     target: TargetSpec::default(),
                     tab_id: "tb-cmp".into(),
                     unsettle: true,
@@ -6775,11 +6784,11 @@ mod tests {
             .await
             .expect("compound resume succeeds");
         assert_eq!(res["resumed"], json!(true));
-        assert_eq!(res["thread"]["settled"], json!(false));
-        assert!(res["thread"]["pinnedAt"].as_i64().is_some());
-        assert_eq!(res["thread"]["unloaded"], json!(false));
-        assert!(res["thread"]["snoozeUntil"].is_null());
-        assert!(res["thread"]["archivedAt"].is_null());
+        assert_eq!(res["session"]["shelf"], json!("pinned"));
+        assert!(res["session"]["pinnedAt"].as_i64().is_some());
+        assert_eq!(res["session"]["residency"], json!("live"));
+        assert!(res["session"]["snoozedUntil"].is_null());
+        assert!(res["session"]["archivedAt"].is_null());
 
         let st = mock.state.lock().unwrap();
         assert!(st.calls.iter().filter(|(m, _)| m == "terminal.run").count() >= 2);
@@ -6792,33 +6801,30 @@ mod tests {
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
+        let mut row_active = SessionAggregate::new_default("tb-active", 1000).to_persisted_row();
+        row_active.space_id = "sp1".into();
+        row_active.title = "Active".into();
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-active".into(),
-                space_id: "sp1".into(),
-                title: "Active".into(),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row_active))
             .unwrap();
+        let mut row_arch =
+            SessionAggregate::new_default("tb-arch-offline", 1000).to_persisted_row();
+        row_arch.space_id = "sp1".into();
+        row_arch.title = "Archived".into();
+        row_arch.shelf_state = "archived".into();
+        row_arch.archived_at = Some(1234);
+        row_arch.dormant = true;
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-arch-offline".into(),
-                space_id: "sp1".into(),
-                title: "Archived".into(),
-                archived_at: Some(1234),
-                unloaded: true,
-                dormant_pane_synced: true,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row_arch))
             .unwrap();
 
         let err = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadDelete {
+                DomainRequest::SessionDelete {
                     target: TargetSpec::default(),
                     tab_id: "tb-active".into(),
                 },
@@ -6826,13 +6832,13 @@ mod tests {
             .await
             .expect_err("unarchived delete while core disconnected must refuse");
         assert_eq!(err.code, "core_disconnected");
-        assert!(store.get_thread("tb-active").unwrap().is_some());
+        assert!(store.get_session("tb-active").unwrap().is_some());
 
         let ok = hub
             .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadDelete {
+                DomainRequest::SessionDelete {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch-offline".into(),
                 },
@@ -6853,7 +6859,7 @@ mod tests {
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         let mut bad_unknown = Map::new();
         bad_unknown.insert("theme".into(), json!("dark"));
@@ -7054,7 +7060,7 @@ mod tests {
             EventBus::new(32),
             tmp_b.path(),
         );
-        let codec = codec_for(2).expect("codec v2");
+        let codec = codec_for(3).expect("codec v3");
 
         // Fleet-scoped update on hub A keeps machine settings_overrides clean and updates fleet_settings
         let mut fleet_patch = Map::new();
@@ -7208,7 +7214,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel::<PeerRpcRequest>(16);
             let (stop_tx, _stop_rx) = watch::channel(false);
             tokio::spawn(async move {
-                let codec = codec_for(2).expect("codec v2");
+                let codec = codec_for(3).expect("codec v3");
                 while let Some(req) = rx.recv().await {
                     let out = peer_hub
                         .execute_local_json(codec.as_ref(), cid.into(), req.req)
@@ -7314,7 +7320,7 @@ mod tests {
         let events = EventBus::new(16);
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let hub = make_test_hub(store, core_client, events, tmp.path());
-        let codec = codec_for(1).expect("codec v1");
+        let codec = codec_for(3).expect("codec v3");
 
         let res = hub
             .execute_local_json(
@@ -7458,23 +7464,18 @@ mod tests {
         );
         core_client.refresh_all().await.expect("refresh mock core");
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let mut row1 = SessionAggregate::new_default("tb1", 1000).to_persisted_row();
+        row1.space_id = "sp1".into();
+        row1.title = "Parent".into();
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                title: "Parent".into(),
-                last_status: "idle".into(),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row1))
             .unwrap();
 
-        let codec1 = codec_for(1).expect("v1");
-        let codec2 = codec_for(2).expect("v2");
+        let codec3 = codec_for(3).expect("v3");
 
-        // v1 StateSnapshot omits liveViews; v2 includes liveViews with child projection
-        let snap_v1 = match hub
+        let snap_v3 = match hub
             .execute_local(
-                codec1.as_ref(),
+                codec3.as_ref(),
                 DomainRequest::StateSnapshot {
                     target: TargetSpec::default(),
                 },
@@ -7485,33 +7486,19 @@ mod tests {
             RpcResult::Raw(r) => serde_json::from_str::<Value>(r.get()).unwrap(),
             RpcResult::Json(v) => v,
         };
-        assert!(snap_v1["machines"]["core-local"].get("liveViews").is_none());
-
-        let snap_v2 = match hub
-            .execute_local(
-                codec2.as_ref(),
-                DomainRequest::StateSnapshot {
-                    target: TargetSpec::default(),
-                },
-            )
-            .await
-            .unwrap()
-        {
-            RpcResult::Raw(r) => serde_json::from_str::<Value>(r.get()).unwrap(),
-            RpcResult::Json(v) => v,
-        };
-        let view = &snap_v2["machines"]["core-local"]["liveViews"]["tb1"];
-        assert_eq!(view["effectiveStatus"], json!("working"));
+        assert!(snap_v3["machines"]["core-local"].get("sessions").is_some());
+        let view = &snap_v3["machines"]["core-local"]["sessions"]["tb1"];
+        assert_eq!(view["effectiveActivity"], json!("working"));
         assert_eq!(view["children"]["total"], json!(1));
         assert_eq!(view["guards"]["canArchive"], json!(false));
         assert_eq!(view["guards"]["settleNeedsCascadeConfirm"], json!(true));
 
-        // Archiving parent while child is working must fail with thread_busy
+        // Archiving parent while child is working must fail with session_busy
         let arch_err = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb1".into(),
                     archived: true,
@@ -7520,13 +7507,13 @@ mod tests {
             )
             .await
             .expect_err("active child must block archive");
-        assert_eq!(arch_err.code, "thread_busy");
+        assert_eq!(arch_err.code, "session_busy");
 
         let arch_err = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb-idle".into(),
                     archived: true,
@@ -7535,14 +7522,14 @@ mod tests {
             )
             .await
             .expect_err("idle live child must block archive");
-        assert_eq!(arch_err.code, "thread_busy");
+        assert_eq!(arch_err.code, "session_busy");
 
         for force in [false, true] {
             let unload = hub
                 .execute_local_json(
-                    codec2.as_ref(),
+                    codec3.as_ref(),
                     "core-local".into(),
-                    DomainRequest::ThreadUnload {
+                    DomainRequest::SessionUnload {
                         target: TargetSpec::default(),
                         tab_id: "tb-idle".into(),
                         force,
@@ -7555,9 +7542,9 @@ mod tests {
 
         let settle_idle = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb-idle".into(),
                     settled: true,
@@ -7568,14 +7555,14 @@ mod tests {
             )
             .await
             .expect("idle live child needs no cascade confirmation");
-        assert_eq!(settle_idle["thread"]["settled"], json!(true));
+        assert_eq!(settle_idle["session"]["shelf"], json!("settled"));
 
         // Cascade kill_children settle stops child terminal and settles parent
         let settle_res = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb1".into(),
                     settled: true,
@@ -7586,7 +7573,7 @@ mod tests {
             )
             .await
             .expect("cascade settle");
-        assert_eq!(settle_res["thread"]["settled"], json!(true));
+        assert_eq!(settle_res["session"]["shelf"], json!("settled"));
         let st = mock.state.lock().unwrap();
         assert!(st.terminals.contains_key("t-idle-child"));
         assert!(!st
@@ -7642,24 +7629,22 @@ mod tests {
             ("tb-orphan", "Orphan Detached"),
             ("tb-det", "Detached Child"),
         ] {
+            let mut row = SessionAggregate::new_default(id, 1000).to_persisted_row();
+            row.space_id = "sp1".into();
+            row.title = title.into();
+            row.last_status = "working".into();
             store
-                .upsert_thread(&ThreadRecord {
-                    id: id.into(),
-                    space_id: "sp1".into(),
-                    title: title.into(),
-                    last_status: "working".into(),
-                    ..Default::default()
-                })
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
                 .unwrap();
         }
-        let codec2 = codec_for(2).expect("v2");
+        let codec3 = codec_for(3).expect("v3");
 
         // Rejects orphaned child whose parent does not resolve to a live tab; SQLite row stays intact.
         let orphan_err = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadReattachChild {
+                DomainRequest::SessionReattachChild {
                     target: TargetSpec::default(),
                     tab_id: "tb-orphan".into(),
                 },
@@ -7667,14 +7652,14 @@ mod tests {
             .await
             .expect_err("reattaching child without live parent must fail");
         assert_eq!(orphan_err.code, "invalid_params");
-        assert!(store.get_thread("tb-orphan").unwrap().is_some());
+        assert!(store.get_session("tb-orphan").unwrap().is_some());
 
-        // Succeeds for detached child with live parent: clears keep=false, removes tab from docs.json & deletes thread row.
+        // Succeeds for detached child with live parent: clears keep=false, removes tab from docs.json & deletes session row.
         let ok_res = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadReattachChild {
+                DomainRequest::SessionReattachChild {
                     target: TargetSpec::default(),
                     tab_id: "tb-det".into(),
                 },
@@ -7682,7 +7667,7 @@ mod tests {
             .await
             .expect("valid reattach succeeds");
         assert_eq!(ok_res["reattached"], json!(true));
-        assert!(store.get_thread("tb-det").unwrap().is_none());
+        assert!(store.get_session("tb-det").unwrap().is_none());
         assert_eq!(
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
             json!(false)
@@ -7732,23 +7717,21 @@ mod tests {
             let mut st = mock.state.lock().unwrap();
             st.doc = json!({ "unexpected": true });
         }
+        let mut row_det = SessionAggregate::new_default("tb-det", 1000).to_persisted_row();
+        row_det.space_id = "sp1".into();
+        row_det.title = "Detached Child".into();
+        row_det.last_status = "working".into();
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-det".into(),
-                space_id: "sp1".into(),
-                title: "Detached Child".into(),
-                last_status: "working".into(),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(row_det))
             .unwrap();
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
-        let codec2 = codec_for(2).expect("v2");
+        let codec3 = codec_for(3).expect("v3");
 
         let err = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-local".into(),
-                DomainRequest::ThreadReattachChild {
+                DomainRequest::SessionReattachChild {
                     target: TargetSpec::default(),
                     tab_id: "tb-det".into(),
                 },
@@ -7756,7 +7739,7 @@ mod tests {
             .await
             .expect_err("malformed layout doc must reject reattach");
         assert_eq!(err.code, "internal_error");
-        assert!(store.get_thread("tb-det").unwrap().is_some());
+        assert!(store.get_session("tb-det").unwrap().is_some());
         assert_eq!(
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
             json!(true)
@@ -7845,24 +7828,24 @@ mod tests {
         );
         core_client.refresh_all().await.unwrap();
         let hub = make_test_hub(Arc::clone(&store), core_client, events.clone(), tmp.path());
-        let codec2 = codec_for(2).expect("v2");
+        let codec3 = codec_for(3).expect("v3");
         let mut rx = events.subscribe();
 
-        let drain_live =
+        let drain_upserted =
             |rx: &mut tokio::sync::broadcast::Receiver<Arc<crate::protocol::BroadcastEnvelope>>| {
                 let mut out = Vec::new();
                 while let Ok(env) = rx.try_recv() {
-                    if let DomainEvent::LiveUpdated { ref threads, .. } = env.event {
-                        out.push(threads.clone());
+                    if let DomainEvent::SessionUpserted { ref session, .. } = env.event {
+                        out.push((**session).clone());
                     }
                 }
                 out
             };
 
         hub.execute_local_json(
-            codec2.as_ref(),
+            codec3.as_ref(),
             "core-local".into(),
-            DomainRequest::ThreadSnooze {
+            DomainRequest::SessionSnooze {
                 target: TargetSpec::default(),
                 tab_id: "tb1".into(),
                 until_ms: now_ms() + 60_000,
@@ -7871,15 +7854,15 @@ mod tests {
         )
         .await
         .expect("snooze ok");
-        let snz_live = drain_live(&mut rx);
-        assert_eq!(snz_live.len(), 1);
-        assert_eq!(snz_live[0]["tb1"].effective_shelf, "snoozed");
+        let snz_ev = drain_upserted(&mut rx);
+        assert_eq!(snz_ev.len(), 1);
+        assert_eq!(snz_ev[0].shelf, "snoozed");
 
-        // Wake via ThreadWake
+        // Wake via SessionWake
         hub.execute_local_json(
-            codec2.as_ref(),
+            codec3.as_ref(),
             "core-local".into(),
-            DomainRequest::ThreadWake {
+            DomainRequest::SessionWake {
                 target: TargetSpec::default(),
                 tab_id: "tb1".into(),
                 resume_if_unloaded: None,
@@ -7887,39 +7870,119 @@ mod tests {
         )
         .await
         .expect("wake ok");
-        let wake_live = drain_live(&mut rx);
-        assert_eq!(wake_live.len(), 1);
-        assert_eq!(wake_live[0]["tb1"].effective_shelf, "active");
+        let wake_ev = drain_upserted(&mut rx);
+        assert_eq!(wake_ev.len(), 1);
+        assert_eq!(wake_ev[0].shelf, "active");
 
-        // Simulate expired snooze -> woke_from_snooze=true, then dismiss_woke -> attention_reason=None
+        // Simulate expired snooze -> WakeSignal::TimerExpired, then dismiss_woke -> primary_attention=None
+        let mut woke_row = SessionAggregate::new_default("tb1", 1000).to_persisted_row();
+        woke_row.space_id = "sp1".into();
+        woke_row.title = "Tab 1".into();
+        woke_row.wake = Some(crate::domain::session::WakeSignal {
+            seq: 1,
+            origin: crate::protocol::domain::WakeOrigin::TimerExpired {
+                snoozed_at: 900,
+                until_ms: 1000,
+            },
+            woke_at_ms: 1000,
+            awaiting_restore_settle: false,
+            restore_grace_until_ms: None,
+        });
+        woke_row.next_wake_seq = 2;
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                title: "Tab 1".into(),
-                woke_from_snooze: true,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(woke_row))
             .unwrap();
-        let _ = drain_live(&mut rx);
+        let _ = drain_upserted(&mut rx);
         hub.execute_local_json(
-            codec2.as_ref(),
+            codec3.as_ref(),
             "core-local".into(),
-            DomainRequest::ThreadDismissWoke {
+            DomainRequest::SessionDismissWoke {
                 target: TargetSpec::default(),
                 tab_id: "tb1".into(),
             },
         )
         .await
         .expect("dismiss_woke ok");
-        let dis_live = drain_live(&mut rx);
-        assert_eq!(dis_live.len(), 1);
-        assert_eq!(dis_live[0]["tb1"].attention_reason, None);
+        let dis_ev = drain_upserted(&mut rx);
+        assert_eq!(dis_ev.len(), 1);
+        assert!(dis_ev[0].wake.is_none());
+        assert!(dis_ev[0].primary_attention.is_none());
         drop(mock);
     }
 
     #[tokio::test]
-    async fn emit_remote_patch_synthesizes_live_views_only_for_v1_peers() {
+    async fn session_await_children_promotes_done_parent_with_working_child_and_clears_manually() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Tab 1",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t1", "status": "done", "state": "live", "app": "claude" }),
+                json!({
+                    "address": "t2",
+                    "parent": "t1",
+                    "status": "working",
+                    "state": "live",
+                    "app": "codex"
+                }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events.clone(), tmp.path());
+        let codec3 = codec_for(3).expect("v3");
+
+        let res_on = hub
+            .execute_local_json(
+                codec3.as_ref(),
+                "core-local".into(),
+                DomainRequest::SessionAwaitChildren {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    awaiting: true,
+                },
+            )
+            .await
+            .expect("await_children on ok");
+        assert!(res_on["session"]["awaitingChildrenSince"]
+            .as_i64()
+            .is_some());
+        assert_eq!(res_on["session"]["isWorkingEffective"], json!(true));
+        assert_eq!(res_on["session"]["ownActivity"], json!("completed"));
+        assert_eq!(res_on["session"]["effectiveActivity"], json!("working"));
+
+        let res_off = hub
+            .execute_local_json(
+                codec3.as_ref(),
+                "core-local".into(),
+                DomainRequest::SessionAwaitChildren {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    awaiting: false,
+                },
+            )
+            .await
+            .expect("await_children off ok");
+        assert!(res_off["session"]["awaitingChildrenSince"].is_null());
+        assert_eq!(res_off["session"]["isWorkingEffective"], json!(false));
+        assert_eq!(res_off["session"]["ownActivity"], json!("completed"));
+        assert_eq!(res_off["session"]["effectiveActivity"], json!("working"));
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn emit_remote_patch_updates_peer_sessions_and_broadcasts_v3_events() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let events = EventBus::new(32);
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
@@ -7929,50 +7992,24 @@ mod tests {
         {
             let mut pstate = hub.peers_state.write().await;
             pstate.insert(
-                "peer-v1".into(),
+                "peer-v3".into(),
                 PeerStateEntry {
                     status: Some(PeerStatusInfo {
-                        core_id: "peer-v1".into(),
-                        name: "legacy".into(),
-                        target: "legacy".into(),
+                        core_id: "peer-v3".into(),
+                        name: "remote".into(),
+                        target: "remote".into(),
                         via: false,
                         state: "connected".into(),
-                        daemon_version: Some("0.1.17".into()),
-                        protocol_version: Some(1),
+                        daemon_version: Some("0.7.1".into()),
+                        protocol_version: Some(3),
                         protocol_mismatch: false,
                         error_code: None,
                         message: None,
                         head_seq: 1,
                     }),
                     snapshot: Some(Arc::new(MachineStateSnapshot {
-                        core_id: "peer-v1".into(),
-                        machine: Some("legacy".into()),
-                        head_seq: 1,
-                        ..Default::default()
-                    })),
-                    generation: 1,
-                    acked_seq: 0,
-                },
-            );
-            pstate.insert(
-                "peer-v2".into(),
-                PeerStateEntry {
-                    status: Some(PeerStatusInfo {
-                        core_id: "peer-v2".into(),
-                        name: "modern".into(),
-                        target: "modern".into(),
-                        via: false,
-                        state: "connected".into(),
-                        daemon_version: Some("0.2.1".into()),
-                        protocol_version: Some(2),
-                        protocol_mismatch: false,
-                        error_code: None,
-                        message: None,
-                        head_seq: 1,
-                    }),
-                    snapshot: Some(Arc::new(MachineStateSnapshot {
-                        core_id: "peer-v2".into(),
-                        machine: Some("modern".into()),
+                        core_id: "peer-v3".into(),
+                        machine: Some("remote".into()),
                         head_seq: 1,
                         ..Default::default()
                     })),
@@ -7983,73 +8020,90 @@ mod tests {
         }
 
         let mut rx = events.subscribe();
-        let thread_payload = json!({
+        let session_payload = json!({
             "id": "tb-woke",
             "spaceId": "sp1",
             "title": "Woken",
-            "wokeFromSnooze": true,
+            "titleSource": "auto",
             "shelf": "active",
-            "lastStatus": "idle"
+            "residency": "live",
+            "ownActivity": "idle",
+            "effectiveActivity": "idle",
+            "wake": {
+                "seq": 1,
+                "origin": { "kind": "timer_expired", "snoozedAt": 900, "untilMs": 1000 },
+                "wokeAtMs": 1000
+            },
+            "primaryAttention": {
+                "kind": "woke",
+                "source": "timer",
+                "urgencyRank": 2,
+                "elevatesInActive": true,
+                "sinceMs": 1000
+            },
+            "children": { "total": 0, "working": 0, "attention": 0, "failed": 0, "done": 0, "idle": 0, "highestStatus": "idle", "hasActive": false, "hasCrossProject": false, "items": [] },
+            "guards": { "canArchive": true, "canAutoUnload": false, "canAutoSettle": false, "settleNeedsCascadeConfirm": false, "activeChildCount": 0 }
         });
 
         emit_remote_patch(
             &hub,
             1,
-            "peer-v1",
-            "legacy",
+            "peer-v3",
+            "remote",
             2,
-            "upsert_thread".into(),
+            "upsert_session".into(),
             "tb-woke".into(),
-            thread_payload.clone(),
-        )
-        .await;
-        emit_remote_patch(
-            &hub,
-            1,
-            "peer-v2",
-            "modern",
-            2,
-            "upsert_thread".into(),
-            "tb-woke".into(),
-            thread_payload,
+            session_payload,
         )
         .await;
 
-        let mut live_machines = Vec::new();
+        let mut upserts = Vec::new();
         while let Ok(env) = rx.try_recv() {
-            if let DomainEvent::LiveUpdated {
+            if let DomainEvent::SessionUpserted {
                 ref machine,
-                ref threads,
+                ref session,
                 ..
             } = env.event
             {
-                live_machines.push((machine.clone(), threads.clone()));
+                upserts.push((machine.clone(), session.clone()));
             }
         }
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0].0.as_deref(), Some("remote"));
+        assert_eq!(upserts[0].1.machine.as_deref(), Some("remote"));
         assert_eq!(
-            live_machines.len(),
-            1,
-            "only v1 peer synthesizes LiveUpdated"
-        );
-        assert_eq!(live_machines[0].0.as_deref(), Some("legacy"));
-        assert_eq!(
-            live_machines[0].1["tb-woke"].attention_reason.as_deref(),
+            upserts[0]
+                .1
+                .primary_attention
+                .as_ref()
+                .map(|a| a.kind.as_str()),
             Some("woke")
         );
 
         let pstate = hub.peers_state.read().await;
-        assert!(pstate["peer-v1"]
+        assert!(pstate["peer-v3"]
             .snapshot
             .as_ref()
             .unwrap()
-            .live_views
+            .sessions
             .contains_key("tb-woke"));
-        assert!(pstate["peer-v2"]
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .live_views
-            .is_empty());
+        drop(pstate);
+
+        emit_remote_patch(
+            &hub,
+            1,
+            "peer-v3",
+            "remote",
+            3,
+            "remove_session".into(),
+            "tb-woke".into(),
+            json!({}),
+        )
+        .await;
+        let pstate = hub.peers_state.read().await;
+        let snap = pstate["peer-v3"].snapshot.as_ref().unwrap();
+        assert!(!snap.sessions.contains_key("tb-woke"));
+        assert!(snap.deleted_tabs.contains(&"tb-woke".to_string()));
     }
 
     #[tokio::test]
@@ -8098,13 +8152,13 @@ mod tests {
             );
         }
 
-        let codec2 = codec_for(2).expect("v2");
-        // Sibling ThreadArchive must refresh stale snapshot and reject with thread_busy.
+        let codec3 = codec_for(3).expect("v3");
+        // Sibling SessionArchive must refresh stale snapshot and reject with session_busy.
         let arch_err = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-test".into(),
-                DomainRequest::ThreadArchive {
+                DomainRequest::SessionArchive {
                     target: TargetSpec::default(),
                     tab_id: "tb1".into(),
                     archived: true,
@@ -8113,11 +8167,11 @@ mod tests {
             )
             .await
             .expect_err(
-                "stale snapshot archive must still see live child and fail with thread_busy",
+                "stale snapshot archive must still see live child and fail with session_busy",
             );
-        assert_eq!(arch_err.code, "thread_busy");
+        assert_eq!(arch_err.code, "session_busy");
 
-        // Now test ThreadSettle with cascade=kill_children when CoreSnapshot has stale spaces/terminals.
+        // Now test SessionSettle with cascade=kill_children when CoreSnapshot has stale spaces/terminals.
         {
             let mut st = mock.state.lock().unwrap();
             st.calls.clear();
@@ -8134,9 +8188,9 @@ mod tests {
 
         let settle_res = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-test".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb1".into(),
                     settled: true,
@@ -8147,7 +8201,7 @@ mod tests {
             )
             .await
             .expect("cascade settle succeeds after refreshing snapshot");
-        assert_eq!(settle_res["thread"]["settled"], json!(true));
+        assert_eq!(settle_res["session"]["shelf"], json!("settled"));
 
         {
             let st = mock.state.lock().unwrap();
@@ -8207,9 +8261,9 @@ mod tests {
         }
         let settle_res2 = hub
             .execute_local_json(
-                codec2.as_ref(),
+                codec3.as_ref(),
                 "core-test".into(),
-                DomainRequest::ThreadSettle {
+                DomainRequest::SessionSettle {
                     target: TargetSpec::default(),
                     tab_id: "tb1".into(),
                     settled: true,
@@ -8220,7 +8274,7 @@ mod tests {
             )
             .await
             .expect("cascade settle succeeds after refreshing stale terminals");
-        assert_eq!(settle_res2["thread"]["settled"], json!(true));
+        assert_eq!(settle_res2["session"]["shelf"], json!("settled"));
         let st2 = mock.state.lock().unwrap();
         assert!(
             st2.calls
@@ -8267,7 +8321,7 @@ mod tests {
             EventBus::new(16),
             tmp.path(),
         );
-        let codec = codec_for(2).unwrap();
+        let codec = codec_for(3).unwrap();
 
         let res = hub
             .execute_local_json(
@@ -8391,7 +8445,7 @@ mod tests {
             EventBus::new(16),
             tmp.path(),
         );
-        let codec = codec_for(2).unwrap();
+        let codec = codec_for(3).unwrap();
 
         for path in [existing_wt, deleted_wt, default_wt] {
             let res = hub
@@ -8433,7 +8487,7 @@ mod tests {
             EventBus::new(16),
             tmp.path(),
         );
-        let codec = codec_for(2).unwrap();
+        let codec = codec_for(3).unwrap();
 
         let upserted = hub
             .execute_local_json(

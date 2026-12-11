@@ -1,4 +1,5 @@
 mod config;
+mod coordinator;
 mod core_client;
 mod domain;
 mod hub;
@@ -988,7 +989,7 @@ async fn run_ui_cli(paths: &DaemonPaths, action: UiAction) -> i32 {
             "kind": "cli",
             "name": "herdr-keepd-ui",
             "version": SERVER_RELEASE_VERSION,
-            "schema_version": 2,
+            "schema_version": server_schema_range().max,
             "subscribe_events": false,
         },
     });

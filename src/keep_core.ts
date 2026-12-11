@@ -15,9 +15,25 @@ import {
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
 } from "./keep_client.ts";
+import {
+  SESSION_SHELVES,
+  ACTIVITY_SEVERITY,
+  ATTENTION_PRIORITY,
+  ELEVATED_ATTENTION_KINDS,
+  ATTENTION_URGENCY_RANKS,
+  WORKING_HYSTERESIS_MAX_MS,
+  DEFAULT_WORKING_HYSTERESIS_MS,
+  RESUME_RESTORE_WOKE_GRACE_MS,
+  normalizeRawHostStatus,
+  activitySeverity,
+  isElevatedAttentionKind,
+} from "./keep_session_semantics.ts";
 import type {
   AgentDef,
-  ClassifiedThread,
+  AttentionKind,
+  AttentionSource,
+  ChildAgentView,
+  ChildrenRollup,
   DaemonPeer,
   DaemonStatus,
   DormantSnapshot,
@@ -28,14 +44,25 @@ import type {
   KeepState,
   KeepTarget,
   KeepUiState,
+  PendingIntent,
   PopupPressState,
   ProjectMeta,
+  ResolvedSession,
+  SessionAttention,
+  SessionGuards,
+  SessionResidency,
+  SessionShelf,
+  SessionSnapshot,
+  SessionView,
   SnoozePreset,
   SnoozeWakePolicy,
   ThemePalette,
-  ThreadMeta,
+  TrackedPr,
+  WakeOrigin,
+  WakeSignalView,
   WorktreeCleanupRule,
 } from "./keep_types.ts";
+export type { TrackedPr };
 import {
   FILE_STAGE_KEY,
   SUBTAB_ORDER_KEY,
@@ -117,6 +144,7 @@ import {
   anyInputFocused,
   C,
   mixHex,
+  withAlpha,
   flexTruncateText,
   flexRowClipped,
   zedIconBtn,
@@ -193,6 +221,17 @@ export type { OpenFileTab, FileStageMode, FileSplitAxis, FileStageFocus, ThreadF
 export {
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
+  SESSION_SHELVES,
+  ACTIVITY_SEVERITY,
+  ATTENTION_PRIORITY,
+  ELEVATED_ATTENTION_KINDS,
+  ATTENTION_URGENCY_RANKS,
+  WORKING_HYSTERESIS_MAX_MS,
+  DEFAULT_WORKING_HYSTERESIS_MS,
+  RESUME_RESTORE_WOKE_GRACE_MS,
+  normalizeRawHostStatus,
+  activitySeverity,
+  isElevatedAttentionKind,
   I,
   hostUiFontSize,
   hostCodeFont,
@@ -249,6 +288,7 @@ export {
   anyInputFocused,
   C,
   mixHex,
+  withAlpha,
   flexTruncateText,
   flexRowClipped,
   zedIconBtn,
@@ -1751,7 +1791,7 @@ export async function refreshLocalHostLabel(): Promise<string> {
   return finalLabel || t("common.thisComputer");
 }
 
-export function isTwoLineCard(item: ClassifiedThread | null | undefined): boolean {
+export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean {
   if (!item) return true;
   const hasBranch = Boolean(item.branch);
   const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
@@ -3065,12 +3105,14 @@ function paneTabHasLiveTerm(allPanes: any[], allTerms: any[], tabId: string | nu
   return allPanes.some((p) => p.tab === tabId && Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
 }
 
-function isRawThreadUnloaded(tabId: string | null | undefined, projectedExisting: ThreadMeta | null = null): boolean {
-  if (!tabId) return Boolean(projectedExisting?.unloaded);
-  const rawMap = rawDomainState().threads;
-  const rawRec = lookupThreadMeta(rawMap, tabId) || rawMap?.[tabId] || null;
-  if (rawRec) return Boolean(rawRec.unloaded);
-  return Boolean(projectedExisting?.unloaded);
+function isRawSessionUnloaded(
+  tabId: string | null | undefined,
+  projectedExisting: Partial<SessionView> | null = null
+): boolean {
+  if (!tabId) return projectedExisting?.residency === "unloaded";
+  const rawRec = lookupSessionView(rawDomainState().sessions, tabId);
+  if (rawRec) return rawRec.residency === "unloaded";
+  return projectedExisting?.residency === "unloaded";
 }
 
 export function armFocusRetain(tabId: string | null | undefined, kind = "unload"): void {
@@ -3134,7 +3176,7 @@ export function trackObservedFocus(
     prevTabHasDormant && prevDormantSince > 0 && now - prevDormantSince < FOCUS_VANISH_HOLD_MS
   );
   const prevTabBecameDormant = Boolean(
-    prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawThreadUnloaded(prevTab))
+    prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawSessionUnloaded(prevTab))
   );
   const prevTabBecameLive = Boolean(prevTab && prevWasDormant && !prevTabHasDormant && prevTabHasLiveTerm);
   const prevTabVanished = Boolean(
@@ -3411,7 +3453,8 @@ interface LifecycleHint {
   startedAt: number;
   checkingResult: boolean;
   dormantPane: string | null;
-  patch?: ThreadMeta;
+  patch?: Partial<SessionView>;
+  intent?: PendingIntent | null;
 }
 
 interface FlightHints {
@@ -3432,7 +3475,13 @@ function derivedFlightMaps(): FlightHints {
     const hints = entry.kind === "unload" ? unloadingByTab : isResumeAction(entry) ? resumingByTab : null;
     if (hints) {
       checkingResult ||= unknown;
-      const hint = { startedAt, checkingResult: unknown, dormantPane: entry.dormantPane ?? null, patch: entry.patch };
+      const hint: LifecycleHint = {
+        startedAt,
+        checkingResult: unknown,
+        dormantPane: entry.dormantPane ?? null,
+        patch: entry.patch,
+        intent: entry.intent ?? null,
+      };
       if (tabId) hints[tabId] = hint;
       if (metaKey && metaKey !== tabId) hints[metaKey] = hint;
     }
@@ -3444,27 +3493,27 @@ function toastNotSent(entries: ActionEntry[]): void {
   if (entries.length && !(typeof checking === "function" && checking())) showToast(t("toast.notSent"));
 }
 
-function snapshotUnloadedMap(threadsMap: Record<string, ThreadMeta> | null | undefined): Map<string, boolean> {
+function snapshotUnloadedMap(sessionsMap: Record<string, SessionView> | null | undefined): Map<string, boolean> {
   const out = new Map<string, boolean>();
-  for (const [k, rec] of Object.entries(threadsMap || {})) {
-    if (rec && typeof rec === "object") out.set(k, Boolean(rec.unloaded));
+  for (const [k, rec] of Object.entries(sessionsMap || {})) {
+    if (rec && typeof rec === "object") out.set(k, rec.residency === "unloaded");
   }
   return out;
 }
 
 function retainFocusForUnloadedTransitions(
   prevUnloadedMap: Map<string, boolean>,
-  nextThreadsMap: Record<string, ThreadMeta>
+  nextSessionsMap: Record<string, SessionView>
 ): void {
-  if (!prevUnloadedMap || !nextThreadsMap) return;
+  if (!prevUnloadedMap || !nextSessionsMap) return;
   const curFocused = typeof focused === "function" ? focused() : null;
   const allSpaces = typeof spaces === "function" ? spaces() : [];
   const allPanes = typeof panes === "function" ? panes() : [];
   const allTerms = typeof terminals === "function" ? terminals() : [];
-  for (const [tabKey, rec] of Object.entries(nextThreadsMap)) {
+  for (const [tabKey, rec] of Object.entries(nextSessionsMap)) {
     if (!rec || !prevUnloadedMap.has(tabKey)) continue;
     const wasUnloaded = Boolean(prevUnloadedMap.get(tabKey));
-    const isUnloaded = Boolean(rec.unloaded);
+    const isUnloaded = rec.residency === "unloaded";
     if (!wasUnloaded && isUnloaded) {
       if (shouldRetainFocusForTransition(tabKey, curFocused, allSpaces, allPanes, allTerms)) {
         armFocusRetain(tabKey, "unload");
@@ -3479,8 +3528,8 @@ function retainFocusForUnloadedTransitions(
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
-const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
-const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
+const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted", "session_deleted"]);
+const SILENT_OUTBOX_METHODS = new Set(["session.mark_seen", "session.ack_dormant_pane"]);
 const MUTATION_RPC_OPTIONS = { timeoutMs: 20000 };
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
@@ -3539,7 +3588,7 @@ function cancelFailedSettings(queue: OutboxEntry[], failed: (entry: OutboxEntry)
       failedTargets.add(outboxScopeCore(entry));
       return false;
     }
-    if (!entry.phase && entry.method === "thread.snooze" && failedTargets.has(outboxScopeCore(entry))) {
+    if (!entry.phase && entry.method === "session.snooze" && failedTargets.has(outboxScopeCore(entry))) {
       cancelledSnooze = true;
       return false;
     }
@@ -3622,6 +3671,7 @@ interface OutboxEntry {
   method: string;
   params: Record<string, any>;
   threadKey: string | null;
+  intent?: PendingIntent | null;
   patch: Record<string, any> | null;
   projectKey: string | null;
   projectPatch: Record<string, any> | null;
@@ -3647,6 +3697,7 @@ function enqueueDaemonMutation({
   method,
   params = {},
   threadKey = null,
+  intent = null,
   patch = null,
   projectKey = null,
   projectPatch = null,
@@ -3657,6 +3708,7 @@ function enqueueDaemonMutation({
   method: string;
   params?: Record<string, any>;
   threadKey?: string | null;
+  intent?: PendingIntent | null;
   patch?: Record<string, any> | null;
   projectKey?: string | null;
   projectPatch?: Record<string, any> | null;
@@ -3675,6 +3727,7 @@ function enqueueDaemonMutation({
     method,
     params,
     threadKey,
+    ...(intent ? { intent } : {}),
     patch,
     projectKey,
     projectPatch,
@@ -3832,17 +3885,18 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
     }
     return true;
   }
-  const mAlias = outboxMachine(entry) ?? rpcRes.thread?.snapshot?.machine ?? rpcRes.project?.machine ?? null;
+  const mAlias =
+    outboxMachine(entry) ??
+    rpcRes.session?.machine ??
+    rpcRes.session?.snapshot?.machine ??
+    rpcRes.project?.machine ??
+    null;
   mutateState((d) => {
-    if (rpcRes.thread && typeof rpcRes.thread === "object") {
-      const rawId = rpcRes.thread.id || entry.threadKey;
-      if (rawId) {
-        const tabKey = mAlias ? remoteScopedTabKey(mAlias, rawId) : rawId;
-        const snapObj = rpcRes.thread.snapshot
-          ? { ...rpcRes.thread.snapshot, machine: mAlias ?? rpcRes.thread.snapshot.machine ?? null }
-          : rpcRes.thread.snapshot;
-        d.threads[tabKey] = { ...rpcRes.thread, id: tabKey, snapshot: snapObj };
-        if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
+    if (rpcRes.session && typeof rpcRes.session === "object") {
+      const norm = normalizeSessionView(rpcRes.session, mAlias == null, mAlias, entry.threadKey);
+      if (norm?.id) {
+        d.sessions[norm.id] = norm;
+        if (_pendingDeletedTabs.delete(norm.id)) publishPendingDeletedTabs();
       }
     } else if (rpcRes.project && typeof rpcRes.project === "object" && rpcRes.project.folder) {
       const pKey = projectStorageKey(mAlias, rpcRes.project.folder);
@@ -3850,7 +3904,7 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
     } else if (rpcRes.removed === true && entry.projectKey) {
       delete d.projects[entry.projectKey];
     } else if (rpcRes.deleted === true && entry.threadKey) {
-      delete d.threads[entry.threadKey];
+      delete d.sessions[entry.threadKey];
     }
   });
   return true;
@@ -3874,7 +3928,7 @@ function outboxResultMatches(
   state: KeepDomainState,
   machine: string | null
 ): boolean {
-  const thread = entry.threadKey ? state.threads[entry.threadKey] : null;
+  const session = entry.threadKey ? state.sessions[entry.threadKey] : null;
   const project = entry.projectKey ? state.projects[entry.projectKey] : null;
   switch (entry.method) {
     case "settings.update": {
@@ -3922,24 +3976,31 @@ function outboxResultMatches(
           )
       );
     }
-    case "thread.delete":
-      return !thread;
-    case "thread.settle":
-      return thread != null && Boolean(thread.settled) === entry.params.settled;
-    case "thread.pin":
-      return thread != null && (thread.pinnedAt != null) === entry.params.pinned;
-    case "thread.archive":
-      return thread != null && (thread.archivedAt != null) === entry.params.archived;
-    case "thread.wake":
-      return thread != null && thread.snoozedUntil == null;
-    case "thread.snooze":
-      return thread != null && thread.snoozedUntil === entry.params.until_ms;
-    case "thread.dismiss_woke":
-      return thread != null && !thread.wokeFromSnooze;
-    case "thread.rename":
-      return thread != null && thread.title === entry.patch?.title;
-    case "thread.mark_unread":
-      return thread != null && Boolean(thread.unread) === entry.params.unread;
+    case "session.delete":
+      return !session;
+    case "session.settle":
+      return session != null && (session.shelf === "settled") === entry.params.settled;
+    case "session.pin":
+      return session != null && (session.shelf === "pinned") === entry.params.pinned;
+    case "session.archive":
+      return session != null && (session.shelf === "archived") === entry.params.archived;
+    case "session.wake":
+      return session != null && session.shelf !== "snoozed" && session.snoozedUntil == null;
+    case "session.snooze":
+      return session != null && session.snoozedUntil === entry.params.until_ms;
+    case "session.dismiss_woke":
+      return session != null && session.wake == null;
+    case "session.await_children":
+      return (
+        session != null &&
+        (entry.params.awaiting ? session.awaitingChildrenSince != null : session.awaitingChildrenSince == null)
+      );
+    case "session.rename":
+      return (
+        session != null && (entry.params.title ? session.title === entry.patch?.title : session.titleSource === "auto")
+      );
+    case "session.mark_unread":
+      return session != null && Boolean(session.unread) === entry.params.unread;
     case "project.remove":
       return !project;
     case "project.set_color":
@@ -3956,8 +4017,8 @@ function outboxResultMatches(
 
 function markOutboxDocWrite({ method, params }: OutboxEntry): void {
   if (
-    method.startsWith("thread.") &&
-    !["thread.mark_seen", "thread.mark_unread", "thread.dismiss_woke"].includes(method)
+    method.startsWith("session.") &&
+    !["session.mark_seen", "session.mark_unread", "session.dismiss_woke", "session.await_children"].includes(method)
   ) {
     markKeepDocWrite({ machine: params.machine ?? null });
   }
@@ -3965,7 +4026,7 @@ function markOutboxDocWrite({ method, params }: OutboxEntry): void {
 
 function reconcileSentUnknown(
   machine: string | null,
-  entity?: { kind: "thread" | "project" | "meta"; key: string },
+  entity?: { kind: "session" | "thread" | "project" | "meta"; key: string },
   awaiting?: ReadonlySet<string>
 ): void {
   const queue = readRpcOutbox();
@@ -3976,7 +4037,7 @@ function reconcileSentUnknown(
   const rest = queue.filter((entry) => {
     if (entry.phase !== "sent-unknown" || outboxMachine(entry) !== machine) return true;
     if (awaiting && !awaiting.has(entry.id)) return true;
-    if (entity?.kind === "thread" && entry.threadKey !== entity.key) return true;
+    if ((entity?.kind === "session" || entity?.kind === "thread") && entry.threadKey !== entity.key) return true;
     if (entity?.kind === "project" && entry.projectKey !== entity.key) return true;
     if (entity?.kind === "meta" && !entry.method.startsWith("settings.")) return true;
     if (!SILENT_OUTBOX_METHODS.has(entry.method) && !outboxResultMatches(entry, state, machine)) {
@@ -3995,8 +4056,8 @@ function reconcileSentUnknown(
     if (entry.phase !== "sent-unknown" || entry.machine !== machine) return true;
     if (awaiting && !awaiting.has(entry.id)) return true;
     const key = actionMetaKey(entry);
-    if (entity && (entity.kind !== "thread" || entity.key !== key)) return true;
-    const thread = state.threads[key];
+    if (entity && ((entity.kind !== "session" && entity.kind !== "thread") || entity.key !== key)) return true;
+    const session = state.sessions[key];
     const matchesShelf =
       !entry.method ||
       outboxResultMatches(
@@ -4009,7 +4070,7 @@ function reconcileSentUnknown(
         state,
         machine
       );
-    if (!thread || Boolean(thread.unloaded) !== (entry.kind === "unload") || !matchesShelf) {
+    if (!session || (session.residency === "unloaded") !== (entry.kind === "unload") || !matchesShelf) {
       if (entity) return true;
       disagree = true;
     }
@@ -4187,7 +4248,7 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
         if (!rawTab) earlierMeta.add(core);
         if (blocked.has(lane)) continue;
         blocked.add(lane);
-        if (entry.phase || (entry.method === "thread.snooze" && earlierMeta.has(core))) continue;
+        if (entry.phase || (entry.method === "session.snooze" && earlierMeta.has(core))) continue;
         inFlight.add(lane);
         void dispatchOutboxEntry(client, entry, token, cx)
           .then((ok) => {
@@ -4307,73 +4368,334 @@ export async function flushDaemonRpcActions(cx: KeepCx | Record<string, any> | n
   return fresh.length;
 }
 
+const EMPTY_CHILDREN_ROLLUP: ChildrenRollup = {
+  total: 0,
+  working: 0,
+  attention: 0,
+  failed: 0,
+  done: 0,
+  idle: 0,
+  highestStatus: "idle",
+  hasActive: false,
+  hasCrossProject: false,
+  items: [],
+};
+
+const EMPTY_SESSION_GUARDS: SessionGuards = {
+  canArchive: true,
+  canAutoUnload: true,
+  canAutoSettle: true,
+  archiveBlockedReason: null,
+  settleNeedsCascadeConfirm: false,
+  activeChildCount: 0,
+};
+
+function computePrimaryAttentionFromView(view: SessionView): SessionAttention | null {
+  if (view.shelf !== "active" && view.shelf !== "pinned") return null;
+  const eff = view.effectiveActivity || "idle";
+  let activityCand: SessionAttention | null = null;
+  if (eff === "pending_approval" || eff === "awaiting_input" || eff === "failed" || eff === "plan_ready") {
+    if (view.primaryAttention && view.primaryAttention.kind === eff) {
+      activityCand = view.primaryAttention;
+    } else {
+      activityCand = {
+        kind: eff,
+        source: "self",
+        urgencyRank: ATTENTION_URGENCY_RANKS[eff] ?? 0,
+        elevatesInActive: true,
+      };
+    }
+  }
+  const wakeCand: SessionAttention | null =
+    view.wake?.origin?.kind === "timer_expired" && !view.isWorkingEffective
+      ? {
+          kind: "woke",
+          source: "snooze",
+          urgencyRank: ATTENTION_URGENCY_RANKS.woke ?? 3,
+          elevatesInActive: true,
+          sinceMs: view.wake.wokeAtMs,
+        }
+      : null;
+  if (activityCand && wakeCand) {
+    return activityCand.urgencyRank >= wakeCand.urgencyRank ? activityCand : wakeCand;
+  }
+  return activityCand || wakeCand || null;
+}
+
+export function applySessionIntentToView(
+  base: SessionView,
+  intent: PendingIntent,
+  nowMs = Date.now(),
+  patchHint?: Record<string, any> | null
+): SessionView {
+  let next: SessionView = { ...base };
+  switch (intent.kind) {
+    case "pin": {
+      if (intent.pinned) {
+        next.shelf = "pinned";
+        next.pinnedAt = base.pinnedAt ?? nowMs;
+        next.snoozedAt = null;
+        next.snoozedUntil = null;
+        next.settledAt = null;
+        next.settledReason = null;
+        next.settledWhileWorking = false;
+        next.archivedAt = null;
+        next.awaitingChildrenSince = null;
+        next.wake = null;
+      } else {
+        next.pinnedAt = null;
+        if (next.shelf === "pinned") next.shelf = "active";
+      }
+      break;
+    }
+    case "settle": {
+      if (intent.settled) {
+        next.shelf = "settled";
+        next.settledAt = base.settledAt ?? nowMs;
+        next.settledReason = intent.reason ?? "manual";
+        next.settledWhileWorking = Boolean(
+          base.isWorkingEffective ||
+            base.effectiveActivity === "pending_approval" ||
+            base.effectiveActivity === "awaiting_input"
+        );
+        next.pinnedAt = null;
+        next.snoozedAt = null;
+        next.snoozedUntil = null;
+        next.archivedAt = null;
+        next.awaitingChildrenSince = null;
+        next.wake = null;
+        next.unread = false;
+        next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
+      } else {
+        if (next.shelf === "settled") next.shelf = "active";
+        next.settledAt = null;
+        next.settledReason = null;
+        next.settledWhileWorking = false;
+        next.wake = null;
+      }
+      break;
+    }
+    case "snooze": {
+      next.shelf = "snoozed";
+      next.snoozedAt = base.snoozedAt ?? nowMs;
+      next.snoozedUntil = intent.untilMs;
+      next.pinnedAt = null;
+      next.settledAt = null;
+      next.settledReason = null;
+      next.settledWhileWorking = false;
+      next.archivedAt = null;
+      next.awaitingChildrenSince = null;
+      next.wake = null;
+      break;
+    }
+    case "wake": {
+      if (next.shelf === "snoozed" || next.shelf === "settled") next.shelf = "active";
+      next.snoozedAt = null;
+      next.snoozedUntil = null;
+      next.settledAt = null;
+      next.settledReason = null;
+      next.settledWhileWorking = false;
+      next.awaitingChildrenSince = null;
+      next.wake = null;
+      break;
+    }
+    case "dismiss_woke": {
+      next.wake = null;
+      break;
+    }
+    case "await_children": {
+      if (intent.awaiting) {
+        next.awaitingChildrenSince = base.awaitingChildrenSince ?? nowMs;
+        next.isWorkingEffective = true;
+        next.effectiveActivity = "working";
+        next.unread = false;
+        next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
+        next.wake = null;
+      } else {
+        next.awaitingChildrenSince = null;
+        const ownBusy = base.ownActivity === "working" || base.workingLeftAt != null;
+        next.isWorkingEffective = ownBusy;
+        if (!ownBusy && (base.children?.working || 0) === 0) {
+          const ownAct = base.ownActivity || "idle";
+          const childHigh = base.children?.highestStatus || "idle";
+          next.effectiveActivity = activitySeverity(childHigh) > activitySeverity(ownAct) ? childHigh : ownAct;
+        }
+      }
+      break;
+    }
+    case "mark_unread": {
+      next.unread = Boolean(intent.unread);
+      if (intent.seenTurn !== undefined) {
+        next.seenTurn = Math.max(base.seenTurn || 0, intent.seenTurn);
+      }
+      break;
+    }
+    case "archive": {
+      if (intent.archived) {
+        next.shelf = "archived";
+        next.archivedAt = base.archivedAt ?? nowMs;
+        next.settledAt = base.settledAt ?? nowMs;
+        next.pinnedAt = null;
+        next.snoozedAt = null;
+        next.snoozedUntil = null;
+        next.awaitingChildrenSince = null;
+        next.wake = null;
+        next.unread = false;
+        next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
+      } else {
+        if (next.shelf === "archived" || next.shelf === "settled") next.shelf = "active";
+        next.archivedAt = null;
+        next.settledAt = null;
+        next.settledReason = null;
+        next.settledWhileWorking = false;
+        next.wake = null;
+      }
+      break;
+    }
+    case "rename": {
+      if (intent.title) {
+        next.title = intent.title;
+        next.titleSource = "manual";
+      } else {
+        next.titleSource = "auto";
+        if (typeof patchHint?.title === "string" && patchHint.title) next.title = patchHint.title;
+      }
+      break;
+    }
+    case "unload": {
+      next.unloading = true;
+      break;
+    }
+    case "resume": {
+      next.residency = "live";
+      break;
+    }
+    default:
+      break;
+  }
+  next.primaryAttention = computePrimaryAttentionFromView(next);
+  next.updatedAt = Math.max(base.updatedAt || 0, nowMs);
+  return next;
+}
+
+function intentFromOutboxEntry(entry: OutboxEntry): PendingIntent | null {
+  if (entry.intent) return entry.intent;
+  const p = entry.params || {};
+  switch (entry.method) {
+    case "session.pin":
+      return { kind: "pin", pinned: Boolean(p.pinned) };
+    case "session.settle":
+      return { kind: "settle", settled: Boolean(p.settled), reason: p.reason ?? null };
+    case "session.snooze":
+      return { kind: "snooze", untilMs: Number(p.until_ms) || 0 };
+    case "session.wake":
+      return { kind: "wake" };
+    case "session.dismiss_woke":
+      return { kind: "dismiss_woke" };
+    case "session.await_children":
+      return { kind: "await_children", awaiting: Boolean(p.awaiting) };
+    case "session.mark_unread":
+      return { kind: "mark_unread", unread: Boolean(p.unread) };
+    case "session.archive":
+      return { kind: "archive", archived: Boolean(p.archived) };
+    case "session.rename":
+      return { kind: "rename", title: p.title ?? null };
+    case "session.delete":
+      return { kind: "delete" };
+    default:
+      return null;
+  }
+}
+
 /**
- * Pure read-time projection of pending RPC outbox mutations + UI flight hints onto daemon state.
+ * Pure read-time projection of pending RPC outbox mutations + UI flight hints onto daemon SessionViews.
  * Never mutates shared("keep.state"); dropping an outbox item automatically rolls back UI state.
  */
-function projectWithOutbox(
-  rawThreads: Record<string, ThreadMeta> | null | undefined,
+export function applyPendingIntents(
+  rawSessions: Record<string, SessionView> | null | undefined,
   rawProjects: Record<string, ProjectMeta> | null | undefined,
   queue: OutboxEntry[] = [],
-  ui: FlightHints
-): { threads: Record<string, ThreadMeta>; projects: Record<string, ProjectMeta> } {
+  ui: FlightHints | null = null
+): { sessions: Record<string, SessionView>; projects: Record<string, ProjectMeta> } {
   const hasQueue = Array.isArray(queue) && queue.length > 0;
   const hasFlight =
-    (ui?.resumingByTab && Object.keys(ui.resumingByTab).length > 0) ||
-    (ui?.unloadingByTab && Object.keys(ui.unloadingByTab).length > 0);
+    Boolean(ui?.resumingByTab && Object.keys(ui.resumingByTab).length > 0) ||
+    Boolean(ui?.unloadingByTab && Object.keys(ui.unloadingByTab).length > 0);
   if (!hasQueue && !hasFlight) {
-    return { threads: rawThreads || {}, projects: rawProjects || {} };
+    return { sessions: rawSessions || {}, projects: rawProjects || {} };
   }
-  const threadsMap: Record<string, any> = cloneThreadsMap(rawThreads);
+  const sessionsMap: Record<string, SessionView> = cloneSessionsMap(rawSessions);
   const projectsMap: Record<string, any> = cloneShallowMap(rawProjects);
 
-  for (const [tabKey, r] of Object.entries(ui.resumingByTab)) {
-    const base = threadsMap[tabKey] || { id: tabKey, createdAt: r.startedAt || Date.now() };
-    threadsMap[tabKey] = {
-      ...base,
-      ...r.patch,
-      resuming: r,
-      checkingResult: r.checkingResult,
-    };
+  for (const [tabKey, r] of Object.entries(ui?.resumingByTab || {})) {
+    const base = sessionsMap[tabKey];
+    if (base) {
+      let next: SessionView = {
+        ...base,
+        ...(r.patch || {}),
+        resuming: r,
+        checkingResult: r.checkingResult,
+      };
+      if (r.intent) next = applySessionIntentToView(next, r.intent, r.startedAt || Date.now());
+      next.resuming = r;
+      next.checkingResult = r.checkingResult;
+      sessionsMap[tabKey] = next;
+    } else if (r.patch) {
+      sessionsMap[tabKey] = {
+        ...(r.patch as SessionView),
+        id: tabKey,
+        resuming: r,
+        checkingResult: r.checkingResult,
+      };
+    }
   }
-  for (const [tabKey, u] of Object.entries(ui.unloadingByTab)) {
-    const base = threadsMap[tabKey] || { id: tabKey, createdAt: u.startedAt || Date.now() };
-    threadsMap[tabKey] = {
-      ...base,
-      unloading: true,
-      checkingResult: u.checkingResult,
-    };
+  for (const [tabKey, u] of Object.entries(ui?.unloadingByTab || {})) {
+    const base = sessionsMap[tabKey];
+    if (base) {
+      sessionsMap[tabKey] = {
+        ...base,
+        unloading: true,
+        checkingResult: u.checkingResult,
+      };
+    }
   }
 
   for (const entry of queue || []) {
     if (!entry) continue;
-    if (entry.method === "thread.delete" && entry.threadKey) {
-      delete threadsMap[entry.threadKey];
+    if ((entry.method === "session.delete" || entry.intent?.kind === "delete") && entry.threadKey) {
+      delete sessionsMap[entry.threadKey];
       continue;
     }
-    if (entry.threadKey && entry.patch && typeof entry.patch === "object") {
-      const existing = threadsMap[entry.threadKey];
-      if (entry.method === "thread.mark_seen") {
+    if (entry.threadKey) {
+      const existing = sessionsMap[entry.threadKey];
+      if (entry.method === "session.mark_seen") {
         if (existing) {
-          const curLast = existing.lastTurn || 0;
-          const pSeen = entry.patch.seenTurn || 0;
-          threadsMap[entry.threadKey] = {
+          const pSeen = Number(entry.params?.seen_turn ?? entry.patch?.seenTurn) || 0;
+          const nextSeen = Math.max(existing.seenTurn || 0, pSeen);
+          sessionsMap[entry.threadKey] = {
             ...existing,
-            seenTurn: Math.max(existing.seenTurn || 0, pSeen),
-            ...(pSeen >= curLast ? { unread: false } : {}),
+            seenTurn: nextSeen,
+            unread: nextSeen >= (existing.lastTurn || 0) ? false : existing.unread,
           };
         }
-      } else if (entry.method === "thread.ack_dormant_pane") {
-        if (existing) {
-          threadsMap[entry.threadKey] = { ...existing, ...entry.patch };
+      } else if (entry.method === "session.ack_dormant_pane") {
+        if (existing && entry.patch) {
+          sessionsMap[entry.threadKey] = { ...existing, ...entry.patch };
         }
-      } else {
-        const base = existing || { id: entry.threadKey, createdAt: entry.createdAt || Date.now() };
-        threadsMap[entry.threadKey] = {
-          ...base,
-          ...entry.patch,
-          updatedAt: Math.max(base.updatedAt || 0, entry.createdAt || 0),
-        };
+      } else if (existing) {
+        const intent = intentFromOutboxEntry(entry);
+        if (intent) {
+          const applied = applySessionIntentToView(existing, intent, entry.createdAt || Date.now(), entry.patch);
+          sessionsMap[entry.threadKey] = entry.patch
+            ? { ...applied, ...(entry.patch.title !== undefined ? { title: applied.title } : {}) }
+            : applied;
+        } else if (entry.patch) {
+          sessionsMap[entry.threadKey] = {
+            ...existing,
+            ...entry.patch,
+            updatedAt: Math.max(existing.updatedAt || 0, entry.createdAt || 0),
+          };
+        }
       }
     }
     if (entry.projectKey) {
@@ -4387,7 +4709,7 @@ function projectWithOutbox(
       }
     }
   }
-  return { threads: threadsMap, projects: projectsMap };
+  return { sessions: sessionsMap, projects: projectsMap };
 }
 
 function resolveDaemonTarget(machine: string | null = null): { machine: string } | null {
@@ -4832,8 +5154,12 @@ function mergeDormantSnapshots(
   const fLines = Array.isArray(f.previewLines) ? f.previewLines : [];
   const pTitle = isNonEmptySnapStr(p.title) ? p.title : "";
   const fTitle = isNonEmptySnapStr(f.title) ? f.title : "";
-  const pIsDowngradedShell = (!isNonEmptySnapStr(p.agent) || p.agent === "shell") && !isNonEmptySnapStr(p.sessionId);
-  const fIsRichAgent = (isNonEmptySnapStr(f.agent) && f.agent !== "shell") || isNonEmptySnapStr(f.sessionId);
+  const pTranscriptId = isNonEmptySnapStr(p.transcriptId) ? p.transcriptId : "";
+  const fTranscriptId = isNonEmptySnapStr(f.transcriptId) ? f.transcriptId : "";
+  const pTranscriptFile = isNonEmptySnapStr(p.transcriptFile) ? p.transcriptFile : "";
+  const fTranscriptFile = isNonEmptySnapStr(f.transcriptFile) ? f.transcriptFile : "";
+  const pIsDowngradedShell = (!isNonEmptySnapStr(p.agent) || p.agent === "shell") && !pTranscriptId;
+  const fIsRichAgent = (isNonEmptySnapStr(f.agent) && f.agent !== "shell") || Boolean(fTranscriptId);
   const effectiveSpace = isNonEmptySnapStr(spaceName)
     ? spaceName
     : pIsDowngradedShell && fIsRichAgent && isNonEmptySnapStr(fallbackTitle)
@@ -4850,18 +5176,14 @@ function mergeDormantSnapshots(
     ...p,
     agent,
     machine: p.machine ?? f.machine ?? null,
-    sessionId: isNonEmptySnapStr(p.sessionId) ? p.sessionId : isNonEmptySnapStr(f.sessionId) ? f.sessionId : "",
-    sessionFile: isNonEmptySnapStr(p.sessionFile)
-      ? p.sessionFile
-      : isNonEmptySnapStr(f.sessionFile)
-        ? f.sessionFile
-        : "",
-    sessionFileExists: Boolean(
-      isNonEmptySnapStr(p.sessionFile)
-        ? p.sessionFileExists
-        : isNonEmptySnapStr(f.sessionFile)
-          ? f.sessionFileExists
-          : p.sessionFileExists || f.sessionFileExists
+    transcriptId: pTranscriptId || fTranscriptId || "",
+    transcriptFile: pTranscriptFile || fTranscriptFile || "",
+    transcriptFileExists: Boolean(
+      pTranscriptFile
+        ? p.transcriptFileExists
+        : fTranscriptFile
+          ? f.transcriptFileExists
+          : p.transcriptFileExists || f.transcriptFileExists
     ),
     cwd: isNonEmptySnapStr(p.cwd) ? p.cwd : isNonEmptySnapStr(f.cwd) ? f.cwd : "",
     branch: isNonEmptySnapStr(p.branch) ? p.branch : isNonEmptySnapStr(f.branch) ? f.branch : null,
@@ -4880,80 +5202,101 @@ function normalizeDeletedProjectKey(rawKey: unknown, mAlias: string | null): str
   return mAlias && s.startsWith("local::") ? `${mAlias}::${s.slice(7)}` : s;
 }
 
-function compactThreadSnapshot(snap: any): any {
-  if (!snap || typeof snap !== "object") return snap;
+function compactSessionSnapshot(snap: any): SessionSnapshot | null {
+  if (!snap || typeof snap !== "object") return snap ?? null;
   if (!("secondaryPanes" in snap) && !("paneLayout" in snap)) return snap;
   const { secondaryPanes: _sp, paneLayout: _pl, ...rest } = snap;
-  return rest;
+  return rest as SessionSnapshot;
 }
 
-function isSparseLiveViewWorthKeeping(view: any): boolean {
-  if (!view || typeof view !== "object") return false;
-  if (Number(view.children?.total) > 0) return true;
-  if (Array.isArray(view.recentFailedChildren) && view.recentFailedChildren.length > 0) return true;
-  if (view.detachedFromTab) return true;
-  if (view.ownStatus && view.ownStatus !== "idle") return true;
-  if (view.effectiveStatus && view.effectiveStatus !== "idle") return true;
-  if (view.effectiveShelf && view.effectiveShelf !== "active" && view.effectiveShelf !== "") return true;
-  if (view.attentionReason) return true;
-  if (view.attentionSource && view.attentionSource !== "none") return true;
-  if (Number(view.urgency) > 0) return true;
-  const g = view.guards;
-  if (
-    g &&
-    (g.canArchive === false ||
-      g.canAutoUnload === false ||
-      g.canAutoSettle === false ||
-      Boolean(g.settleNeedsCascadeConfirm) ||
-      Number(g.activeChildCount) > 0)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function normalizeLiveViewChild(child: ChildAgentRef, machine: string | null): ChildAgentRef {
+function normalizeChildAgentView(child: ChildAgentView, machine: string | null): ChildAgentView {
   if (!child) return child;
   const address = child.address;
+  const wireAddress = child.wireAddress ?? address;
+  const rootTabId =
+    machine && typeof child.rootTabId === "string" && child.rootTabId && !child.rootTabId.includes("/")
+      ? remoteScopedTabKey(machine, child.rootTabId)
+      : child.rootTabId;
   if (machine && typeof address === "string" && address) {
-    return { ...child, machine, address: remoteScopedTabKey(machine, address), wireAddress: address };
-  }
-  return child.machine === machine ? child : { ...child, machine };
-}
-
-function normalizeLiveViewsMap(
-  rawMap: Record<string, any> | null | undefined,
-  isLocal: boolean,
-  mAlias: string | null
-): Record<string, any> {
-  const out: Record<string, any> = {};
-  if (!rawMap || typeof rawMap !== "object") return out;
-  const childMachine = isLocal ? null : mAlias;
-  for (const [rawId, view] of Object.entries(rawMap)) {
-    if (!view || typeof view !== "object") continue;
-    if (!isSparseLiveViewWorthKeeping(view)) continue;
-    const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, view.tabId || rawId);
-    out[tabKey] = {
-      ...view,
-      tabId: tabKey,
-      machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
-      ...(view.children?.items && {
-        children: {
-          ...view.children,
-          items: view.children.items.map((child: ChildAgentRef) => normalizeLiveViewChild(child, childMachine)),
-        },
-      }),
-      ...(view.recentFailedChildren && {
-        recentFailedChildren: view.recentFailedChildren.map((child: ChildAgentRef) =>
-          normalizeLiveViewChild(child, childMachine)
-        ),
-      }),
+    return {
+      ...child,
+      machine,
+      address: remoteScopedTabKey(machine, address),
+      wireAddress,
+      rootTabId,
     };
   }
-  return out;
+  return child.machine === machine && child.rootTabId === rootTabId ? child : { ...child, machine, rootTabId };
 }
 
-function applyLiveUpdatedEvent(ev: Record<string, any>): void {
+function normalizeSessionView(
+  raw: any,
+  isLocal: boolean,
+  mAlias: string | null,
+  fallbackId?: string | null
+): SessionView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rawId = String(raw.id || fallbackId || "").trim();
+  if (!rawId) return null;
+  const childMachine = isLocal ? null : mAlias;
+  const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, rawId);
+  const baseSnap = compactSessionSnapshot(raw.snapshot);
+  const snapObj = baseSnap
+    ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : (baseSnap.machine ?? mAlias) }
+    : (baseSnap ?? null);
+  const childrenSrc = raw.children && typeof raw.children === "object" ? raw.children : EMPTY_CHILDREN_ROLLUP;
+  const normItems = Array.isArray(childrenSrc.items)
+    ? childrenSrc.items.map((child: ChildAgentView) => normalizeChildAgentView(child, childMachine))
+    : [];
+  const normFailed = Array.isArray(raw.recentFailedChildren)
+    ? raw.recentFailedChildren.map((child: ChildAgentView) => normalizeChildAgentView(child, childMachine))
+    : [];
+  const rawAttn = raw.primaryAttention && typeof raw.primaryAttention === "object" ? raw.primaryAttention : null;
+  const normAttn: SessionAttention | null = rawAttn
+    ? {
+        ...rawAttn,
+        ...(rawAttn.childAddress && childMachine
+          ? { childAddress: remoteScopedTabKey(childMachine, rawAttn.childAddress) }
+          : {}),
+      }
+    : null;
+  return {
+    ...raw,
+    id: tabKey,
+    spaceId: raw.spaceId || "",
+    machine: isLocal ? (raw.machine ?? null) : (raw.machine ?? mAlias),
+    title: raw.title || "",
+    titleSource: raw.titleSource === "manual" ? "manual" : "auto",
+    jsonlTitle: raw.jsonlTitle || "",
+    shelf: raw.shelf || "active",
+    residency: raw.residency === "unloaded" ? "unloaded" : "live",
+    settledWhileWorking: Boolean(raw.settledWhileWorking),
+    ownActivity: raw.ownActivity || "idle",
+    effectiveActivity: raw.effectiveActivity || "idle",
+    isWorkingEffective: Boolean(raw.isWorkingEffective),
+    hasBusyPane: Boolean(raw.hasBusyPane),
+    awaitingChildrenSince: raw.awaitingChildrenSince ?? null,
+    wake: raw.wake ?? null,
+    unread: Boolean(raw.unread),
+    seenTurn: Number(raw.seenTurn) || 0,
+    lastTurn: Number(raw.lastTurn) || 0,
+    turnStarts: Number(raw.turnStarts) || 0,
+    primaryAttention: normAttn,
+    createdAt: Number(raw.createdAt) || 0,
+    updatedAt: Number(raw.updatedAt) || 0,
+    lastActivityAt: Number(raw.lastActivityAt) || 0,
+    snapshot: snapObj,
+    children: { ...EMPTY_CHILDREN_ROLLUP, ...childrenSrc, items: normItems },
+    recentFailedChildren: normFailed,
+    guards:
+      raw.guards && typeof raw.guards === "object" ? { ...EMPTY_SESSION_GUARDS, ...raw.guards } : EMPTY_SESSION_GUARDS,
+    ...(raw.detachedTerminal && childMachine
+      ? { detachedTerminal: remoteScopedTabKey(childMachine, raw.detachedTerminal) }
+      : {}),
+  };
+}
+
+function resolveEventHost(ev: Record<string, any>): { isLocal: boolean; mAlias: string | null } {
   const data = ev?.data || {};
   const knownLocalIds = new Set([_lastSyncedLocalCoreId, _daemonClient?.statusInfo?.localCoreId].filter(Boolean));
   const peerAlias =
@@ -4967,21 +5310,81 @@ function applyLiveUpdatedEvent(ev: Record<string, any>): void {
   const mAlias: string | null = isLocal
     ? null
     : (typeof data.machine === "string" && data.machine.trim() ? data.machine.trim() : peerAlias) || null;
+  return { isLocal, mAlias };
+}
+
+function applySessionUpsertedEvent(ev: Record<string, any>): void {
+  const data = ev?.data || {};
+  const { isLocal, mAlias } = resolveEventHost(ev);
   if (!isLocal && !mAlias) return;
-  const nextForHost = normalizeLiveViewsMap(data.threads || {}, isLocal, mAlias);
+  const norm = normalizeSessionView(data.session, isLocal, mAlias);
+  if (!norm?.id) return;
+  const cid = ev?.core_id || data.core_id || null;
+  const seq = Number.isFinite(ev?.seq) ? ev.seq : Number.isFinite(data.seq) ? data.seq : null;
+  if (cid && Number.isFinite(seq)) _lastSeqByCore.set(cid, seq);
+  _syncedMachines.add(mAlias || "local");
+
+  const tabKey = norm.id;
+  const prevSession = rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] || null;
+  if (
+    seq == null &&
+    Number.isFinite(prevSession?.revision) &&
+    Number.isFinite(norm.revision) &&
+    norm.revision < prevSession.revision
+  ) {
+    return;
+  }
+  if (norm.residency === "unloaded" || norm.shelf === "settled") {
+    markKeepDocWrite({ machine: mAlias });
+  }
   mutateState((d) => {
-    const liveViews = { ...(d.liveViews || {}) } as Record<string, any>;
-    if (isLocal) {
-      for (const k of Object.keys(liveViews)) {
-        if (!k.includes("/")) delete liveViews[k];
-      }
-    } else if (mAlias) {
-      for (const k of Object.keys(liveViews)) {
-        if (k.startsWith(`${mAlias}/`)) delete liveViews[k];
-      }
-    }
-    d.liveViews = { ...liveViews, ...nextForHost };
+    d.sessions[tabKey] = norm;
+    if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
   });
+
+  const wasUnloaded = prevSession?.residency === "unloaded";
+  const isUnloaded = norm.residency === "unloaded";
+  const curSpaces = typeof spaces === "function" ? spaces() : [];
+  const curPanes = typeof panes === "function" ? panes() : [];
+  const curTerms = typeof terminals === "function" ? terminals() : [];
+  const curFocused = typeof focused === "function" ? focused() : null;
+  if (!wasUnloaded && isUnloaded) {
+    if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
+      armFocusRetain(tabKey, "unload");
+    }
+  } else if (wasUnloaded && !isUnloaded) {
+    if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
+      armFocusRetain(tabKey, "resume");
+    }
+  }
+  reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
+}
+
+function applySessionRemovedEvent(ev: Record<string, any>): void {
+  const data = ev?.data || {};
+  const { isLocal, mAlias } = resolveEventHost(ev);
+  if (!isLocal && !mAlias) return;
+  const rawTabId = String(data.tab_id || data.tabId || "").trim();
+  if (!rawTabId) return;
+  const cid = ev?.core_id || data.core_id || null;
+  const seq = Number.isFinite(ev?.seq) ? ev.seq : Number.isFinite(data.seq) ? data.seq : null;
+  if (cid && Number.isFinite(seq)) _lastSeqByCore.set(cid, seq);
+  _syncedMachines.add(mAlias || "local");
+
+  const tabKey = isLocal ? rawTabId : remoteScopedTabKey(mAlias, rawTabId);
+  markKeepDocWrite({ machine: mAlias });
+  mutateState((d) => {
+    delete d.sessions[tabKey];
+    _pendingDeletedTabs.add(tabKey);
+    publishPendingDeletedTabs();
+  });
+  clearFocusRetain(tabKey);
+  if (getUi().viewingSettledTab === tabKey) {
+    mutateUi((u) => {
+      if (u.viewingSettledTab === tabKey) u.viewingSettledTab = null;
+    });
+  }
+  reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
 }
 
 function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
@@ -4994,8 +5397,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   if (localCoreId) _lastSyncedLocalCoreId = localCoreId;
   const machinesMap = (snapRes.machines || {}) as Record<string, any>;
   const mergedProjects: Record<string, ProjectMeta> = {};
-  const mergedThreads: Record<string, ThreadMeta> = {};
-  const mergedLiveViews: Record<string, any> = {};
+  const mergedSessions: Record<string, SessionView> = {};
   const mergedGit: Record<string, any> = {};
   const mergedPr: Record<string, any> = {};
   const deletedProjectKeys = new Set<string>();
@@ -5032,19 +5434,14 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
       mergedProjects[pKey] = { ...pRec, key: pKey, machine: pm };
     }
 
-    const hostThreadKeys = new Set<string>();
-    for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
-      if (!tRec) continue;
-      const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
-      const baseSnap = compactThreadSnapshot(tRec.snapshot);
-      const snapObj = baseSnap
-        ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : (baseSnap.machine ?? mAlias) }
-        : baseSnap;
-      mergedThreads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
-      hostThreadKeys.add(tabKey);
+    const hostSessionKeys = new Set<string>();
+    for (const [rawId, rawView] of Object.entries((mSnap.sessions || {}) as Record<string, any>)) {
+      const norm = normalizeSessionView(rawView, isLocal, mAlias, rawId);
+      if (!norm) continue;
+      mergedSessions[norm.id] = norm;
+      hostSessionKeys.add(norm.id);
     }
-    Object.assign(mergedLiveViews, normalizeLiveViewsMap(mSnap.liveViews || mSnap.live_views, isLocal, mAlias));
-    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
+    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostSessionKeys);
 
     for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
       if (!gRec?.cwd) continue;
@@ -5114,7 +5511,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     }
   }
 
-  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().threads);
+  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().sessions);
   mutateState((d) => {
     if (pendingRemoteAliases.size > 0) {
       for (const [k, v] of Object.entries(d.projects || {})) {
@@ -5122,20 +5519,12 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
           mergedProjects[k] = { ...v };
         }
       }
-      for (const [k, v] of Object.entries(d.threads || {})) {
+      for (const [k, v] of Object.entries(d.sessions || {})) {
         const slashIdx = k.indexOf("/");
         const aliasFromKey = slashIdx > 0 ? k.slice(0, slashIdx) : null;
-        const alias = v?.snapshot?.machine || aliasFromKey;
-        if (alias && pendingRemoteAliases.has(alias) && !mergedThreads[k] && !_pendingDeletedTabs.has(k)) {
-          mergedThreads[k] = v.snapshot ? { ...v, snapshot: { ...v.snapshot } } : { ...v };
-        }
-      }
-      for (const [k, v] of Object.entries(d.liveViews || {})) {
-        const slashIdx = k.indexOf("/");
-        const aliasFromKey = slashIdx > 0 ? k.slice(0, slashIdx) : null;
-        const alias = v?.machine || aliasFromKey;
-        if (alias && pendingRemoteAliases.has(alias) && !mergedLiveViews[k] && !_pendingDeletedTabs.has(k)) {
-          mergedLiveViews[k] = { ...v };
+        const alias = v?.machine || v?.snapshot?.machine || aliasFromKey;
+        if (alias && pendingRemoteAliases.has(alias) && !mergedSessions[k] && !_pendingDeletedTabs.has(k)) {
+          mergedSessions[k] = v.snapshot ? { ...v, snapshot: { ...v.snapshot } } : { ...v };
         }
       }
       for (const [k, v] of Object.entries(d.gitCache || {})) {
@@ -5156,15 +5545,14 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
       }
     }
     d.projects = mergedProjects;
-    d.threads = mergedThreads;
-    d.liveViews = mergedLiveViews;
+    d.sessions = mergedSessions;
     d.gitCache = mergedGit;
     d.prCache = mergedPr;
     if (mergedMachines) d.machines = mergedMachines;
     if (mergedCleanup) d.cleanup = { ...d.cleanup, ...mergedCleanup };
     d.cleanupByMachine = { ...(d.cleanupByMachine || {}), ...mergedCleanupByMachine };
   });
-  retainFocusForUnloadedTransitions(prevUnloadedMap, mergedThreads);
+  retainFocusForUnloadedTransitions(prevUnloadedMap, mergedSessions);
 
   const hasLocalEntry = Boolean(
     (localCoreId && machinesMap[localCoreId]) || Object.values(machinesMap).some((m) => m && m.machine == null)
@@ -5211,8 +5599,8 @@ function applySingleMachineSnapshot(
     if (k) deletedProjectKeys.add(k);
   }
 
-  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().threads);
-  const updatedHostThreads: Record<string, ThreadMeta> = {};
+  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().sessions);
+  const updatedHostSessions: Record<string, SessionView> = {};
   mutateState((d) => {
     for (const [k, v] of Object.entries(d.projects)) {
       if ((v?.machine ?? null) === mAlias || deletedProjectKeys.has(k)) delete d.projects[k];
@@ -5224,18 +5612,12 @@ function applySingleMachineSnapshot(
       if ((v?.machine ?? null) === mAlias) delete d.prCache[k];
     }
     if (isLocal) {
-      for (const k of Object.keys(d.threads)) {
-        if (!k.includes("/")) delete d.threads[k];
-      }
-      for (const k of Object.keys(d.liveViews || {})) {
-        if (!k.includes("/")) delete d.liveViews![k];
+      for (const k of Object.keys(d.sessions)) {
+        if (!k.includes("/")) delete d.sessions[k];
       }
     } else if (mAlias) {
-      for (const k of Object.keys(d.threads)) {
-        if (k.startsWith(`${mAlias}/`)) delete d.threads[k];
-      }
-      for (const k of Object.keys(d.liveViews || {})) {
-        if (k.startsWith(`${mAlias}/`)) delete d.liveViews![k];
+      for (const k of Object.keys(d.sessions)) {
+        if (k.startsWith(`${mAlias}/`)) delete d.sessions[k];
       }
     }
 
@@ -5244,22 +5626,15 @@ function applySingleMachineSnapshot(
       const pKey = projectStorageKey(mAlias, pRec.folder);
       d.projects[pKey] = { ...pRec, key: pKey, machine: mAlias };
     }
-    const hostThreadKeys = new Set<string>();
-    for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
-      if (!tRec) continue;
-      const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
-      const baseSnap = compactThreadSnapshot(tRec.snapshot);
-      const snapObj = baseSnap ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : mAlias } : baseSnap;
-      const mergedRec = { ...tRec, id: tabKey, snapshot: snapObj };
-      d.threads[tabKey] = mergedRec;
-      updatedHostThreads[tabKey] = mergedRec;
-      hostThreadKeys.add(tabKey);
+    const hostSessionKeys = new Set<string>();
+    for (const [rawId, rawView] of Object.entries((mSnap.sessions || {}) as Record<string, any>)) {
+      const norm = normalizeSessionView(rawView, isLocal, mAlias, rawId);
+      if (!norm) continue;
+      d.sessions[norm.id] = norm;
+      updatedHostSessions[norm.id] = norm;
+      hostSessionKeys.add(norm.id);
     }
-    d.liveViews = {
-      ...(d.liveViews || {}),
-      ...normalizeLiveViewsMap(mSnap.liveViews || mSnap.live_views, isLocal, mAlias),
-    };
-    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
+    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostSessionKeys);
     for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
       if (!gRec?.cwd) continue;
       d.gitCache[locKey(mAlias, gRec.cwd)] = { ...gRec, machine: mAlias };
@@ -5278,7 +5653,7 @@ function applySingleMachineSnapshot(
       if (isLocal) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
     }
   });
-  retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostThreads);
+  retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostSessions);
 
   if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)) {
     const snapFleet = isLocal
@@ -5296,6 +5671,7 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
   const data = ev?.data || {};
   const cid = ev?.core_id || data.core_id || null;
   const mAlias: string | null = data.machine ?? null;
+  const isLocal = !mAlias;
   const kind = data.kind;
   const entityId = data.entity_id || "";
   const payload = data.payload;
@@ -5321,17 +5697,19 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     return;
   }
 
+  const normSession =
+    kind === "upsert_session" && payload && typeof payload === "object"
+      ? normalizeSessionView(payload, isLocal, mAlias, entityId)
+      : null;
   const tabKey =
-    kind === "upsert_thread" && payload
-      ? mAlias
-        ? remoteScopedTabKey(mAlias, payload.id || entityId)
-        : payload.id || entityId
-      : kind === "delete_thread"
+    kind === "upsert_session"
+      ? normSession?.id || (mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId)
+      : kind === "delete_session"
         ? mAlias
           ? remoteScopedTabKey(mAlias, entityId)
           : entityId
         : null;
-  const prevThreadMeta = tabKey ? rawDomainState().threads?.[tabKey] || getState().threads?.[tabKey] : null;
+  const prevSession = tabKey ? rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] : null;
 
   mutateState((d) => {
     if (kind === "upsert_project" && payload?.folder) {
@@ -5341,14 +5719,11 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
       const remKey = normalizeDeletedProjectKey(entityId, mAlias);
       delete d.projects[remKey];
       delete d.projects[entityId];
-    } else if (kind === "upsert_thread" && payload && tabKey) {
-      const baseSnap = compactThreadSnapshot(payload.snapshot);
-      const snapObj = baseSnap ? { ...baseSnap, machine: mAlias ?? baseSnap.machine ?? null } : baseSnap;
-      d.threads[tabKey] = { ...payload, id: tabKey, snapshot: snapObj };
+    } else if (kind === "upsert_session" && normSession && tabKey) {
+      d.sessions[tabKey] = normSession;
       if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
-    } else if (kind === "delete_thread" && tabKey) {
-      delete d.threads[tabKey];
-      if (d.liveViews) delete d.liveViews[tabKey];
+    } else if (kind === "delete_session" && tabKey) {
+      delete d.sessions[tabKey];
       _pendingDeletedTabs.add(tabKey);
       publishPendingDeletedTabs();
     } else if (kind === "upsert_git_cache" && payload?.cwd) {
@@ -5358,11 +5733,11 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     }
   });
 
-  if (kind === "delete_thread" && tabKey) {
+  if (kind === "delete_session" && tabKey) {
     clearFocusRetain(tabKey);
-  } else if (kind === "upsert_thread" && payload && tabKey) {
-    const wasUnloaded = Boolean(prevThreadMeta?.unloaded);
-    const isUnloaded = Boolean(payload.unloaded);
+  } else if (kind === "upsert_session" && normSession && tabKey) {
+    const wasUnloaded = prevSession?.residency === "unloaded";
+    const isUnloaded = normSession.residency === "unloaded";
     const curSpaces = typeof spaces === "function" ? spaces() : [];
     const curPanes = typeof panes === "function" ? panes() : [];
     const curTerms = typeof terminals === "function" ? terminals() : [];
@@ -5378,12 +5753,12 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
     }
   }
 
-  if (kind === "delete_thread" && tabKey && getUi().viewingSettledTab === tabKey) {
+  if (kind === "delete_session" && tabKey && getUi().viewingSettledTab === tabKey) {
     mutateUi((u) => {
       if (u.viewingSettledTab === tabKey) u.viewingSettledTab = null;
     });
   }
-  if (tabKey) reconcileSentUnknown(mAlias, { kind: "thread", key: tabKey });
+  if (tabKey) reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
   else if (kind === "upsert_project" && payload?.folder) {
     reconcileSentUnknown(mAlias, { kind: "project", key: projectStorageKey(mAlias, payload.folder) });
   } else if (kind === "remove_project") {
@@ -5434,14 +5809,17 @@ async function syncSnapshotFromDaemon(
               if (Number.isFinite(deltaRes.head_seq)) {
                 _lastSeqByCore.set(evCid, deltaRes.head_seq);
               }
-              const deltaLiveViews = deltaRes.liveViews || deltaRes.live_views;
-              if (deltaLiveViews && typeof deltaLiveViews === "object") {
+              if (deltaRes.sessions && typeof deltaRes.sessions === "object") {
                 mutateState((d) => {
-                  const nextLv = { ...(d.liveViews || {}) };
-                  for (const k of Object.keys(nextLv)) {
-                    if (!k.includes("/")) delete nextLv[k];
+                  const nextLocal: Record<string, SessionView> = {};
+                  for (const [k, v] of Object.entries(d.sessions || {})) {
+                    if (k.includes("/")) nextLocal[k] = v;
                   }
-                  d.liveViews = { ...nextLv, ...normalizeLiveViewsMap(deltaLiveViews, true, null) };
+                  for (const [rawId, rawView] of Object.entries(deltaRes.sessions as Record<string, any>)) {
+                    const norm = normalizeSessionView(rawView, true, null, rawId);
+                    if (norm) nextLocal[norm.id] = norm;
+                  }
+                  d.sessions = nextLocal;
                 });
               }
               if (Array.isArray(deltaRes.machines)) {
@@ -5511,10 +5889,6 @@ async function syncSnapshotFromDaemon(
             applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
             continue;
           }
-          if (ev.event === "live.updated") {
-            applyLiveUpdatedEvent(ev);
-            continue;
-          }
           if (ev.event === "cleanup.status" && ev.data?.cleanup) {
             mutateState((d) => {
               const evMachine = ev.data?.machine ?? ev.machine ?? null;
@@ -5531,10 +5905,17 @@ async function syncSnapshotFromDaemon(
             });
             continue;
           }
-          if (ev.event !== "state.patch") continue;
+          if (ev.event !== "state.patch" && ev.event !== "session.upserted" && ev.event !== "session.removed") {
+            continue;
+          }
           if (
-            ev.data?.kind === "delete_thread" ||
-            (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
+            ev.event === "session.removed" ||
+            (ev.event === "session.upserted" &&
+              (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
+            (ev.event === "state.patch" &&
+              (ev.data?.kind === "delete_session" ||
+                (ev.data?.kind === "upsert_session" &&
+                  (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
           ) {
             markKeepDocWrite({ machine: ev.data?.machine ?? null });
           }
@@ -5548,7 +5929,9 @@ async function syncSnapshotFromDaemon(
               break;
             }
           }
-          applyStatePatchEvent(ev);
+          if (ev.event === "session.upserted") applySessionUpsertedEvent(ev);
+          else if (ev.event === "session.removed") applySessionRemovedEvent(ev);
+          else applyStatePatchEvent(ev);
         }
       });
       if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
@@ -5581,21 +5964,22 @@ async function syncSnapshotFromDaemon(
 export function markTabSeen(tabId: string | null | undefined, seenTurn = 0): void {
   if (!tabId || (typeof checking === "function" && checking())) return;
   const st = getState();
-  const meta = st.threads?.[tabId];
-  const nextSeen = Math.max(Number(seenTurn) || 0, meta?.lastTurn || 0);
-  const hasFailedChild = (getEffectiveThreadView(tabId, st)?.children?.failed || 0) > 0;
-  if (!hasFailedChild && !meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
-  const m = getTabMachine(tabId);
+  const view = lookupSessionView(st.sessions, tabId);
+  const nextSeen = Math.max(Number(seenTurn) || 0, view?.lastTurn || 0);
+  const hasFailedChild = (view?.children?.failed || 0) > 0;
+  if (!hasFailedChild && !view?.unread && (view?.seenTurn || 0) >= nextSeen) return;
+  const metaKey = view?.id || tabId;
+  const m = getTabMachine(metaKey);
   enqueueDaemonMutation({
-    method: "thread.mark_seen",
+    method: "session.mark_seen",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(m)),
-      tab_id: wireTabIdForMachine(tabId, m),
+      tab_id: wireTabIdForMachine(metaKey, m),
       seen_turn: nextSeen,
     },
-    threadKey: tabId,
+    threadKey: metaKey,
     patch: { unread: false, seenTurn: nextSeen },
-    dedupeKey: `mark_seen:${tabId}`,
+    dedupeKey: `mark_seen:${metaKey}`,
   });
 }
 
@@ -5680,11 +6064,39 @@ export async function maybeAutoStartLocalDaemon({
   return await _localStartPromise;
 }
 
+function checkLiveSeqGap(ev: Record<string, any>): "apply" | "skip" | "gap" {
+  const cid = ev?.core_id || ev?.data?.core_id || null;
+  const rawSeq = ev?.seq ?? ev?.data?.seq;
+  const seq = typeof rawSeq === "number" && Number.isFinite(rawSeq) ? rawSeq : null;
+  if (!cid || seq == null) return "apply";
+  const prevSeq = _lastSeqByCore.get(cid);
+  if (prevSeq == null || !Number.isFinite(prevSeq)) return "apply";
+  if (seq <= prevSeq) return "skip";
+  if (seq > prevSeq + 1) return "gap";
+  return "apply";
+}
+
+function triggerLiveGapResync(cx: KeepCx | Record<string, any> | null): void {
+  if (_liveCoalesceCancel) {
+    _liveCoalesceCancel();
+    _liveCoalesceCancel = null;
+  }
+  _livePendingEvents = [];
+  _livePendingCx = null;
+  if (_daemonSnapshotPromise) {
+    _pendingForceFullResync = true;
+    return;
+  }
+  syncSnapshotFromDaemon(cx, { forceFull: true }).catch(() => {});
+}
+
 function applySingleLiveBurstEvent(ev: KeepRpcEvent, cx: KeepCx | Record<string, any> | null): void {
-  if (ev.event === "state.patch") {
+  if (ev.event === "session.upserted") {
+    applySessionUpsertedEvent(ev);
+  } else if (ev.event === "session.removed") {
+    applySessionRemovedEvent(ev);
+  } else if (ev.event === "state.patch") {
     applyStatePatchEvent(ev);
-  } else if (ev.event === "live.updated") {
-    applyLiveUpdatedEvent(ev);
   }
   void cx;
 }
@@ -5696,29 +6108,63 @@ function flushLiveCoalesceQueue(): void {
   const cx = _livePendingCx;
   _livePendingEvents = [];
   _livePendingCx = null;
-  // Keep only latest live.updated per (core_id, machine), preserving relative order with state.patch.
+  // Keep only the latest unsequenced `session.upserted` per (core_id, machine, tab_id),
+  // stopping if `session.removed` or a sequenced mutation intervenes.
   const compacted: KeepRpcEvent[] = [];
   for (const ev of queued) {
-    if (ev.event === "live.updated") {
+    let dropEv = false;
+    if (ev.event === "session.upserted" && ev.seq == null) {
       const kCore = ev.core_id || "";
       const kMach = ev.data?.machine ?? "";
-      for (let i = compacted.length - 1; i >= 0; i--) {
-        if (
-          compacted[i].event === "live.updated" &&
-          (compacted[i].core_id || "") === kCore &&
-          (compacted[i].data?.machine ?? "") === kMach
-        ) {
-          compacted.splice(i, 1);
+      const kTab = ev.data?.session?.id || "";
+      if (kTab) {
+        for (let i = compacted.length - 1; i >= 0; i--) {
+          const prev = compacted[i];
+          if (
+            prev.event === "session.removed" &&
+            (prev.core_id || "") === kCore &&
+            (prev.data?.machine ?? "") === kMach &&
+            (prev.data?.tab_id || prev.data?.tabId || "") === kTab
+          ) {
+            break;
+          }
+          if (
+            prev.event === "session.upserted" &&
+            prev.seq == null &&
+            (prev.core_id || "") === kCore &&
+            (prev.data?.machine ?? "") === kMach &&
+            (prev.data?.session?.id || "") === kTab
+          ) {
+            const prevRev = prev.data?.session?.revision;
+            const nextRev = ev.data?.session?.revision;
+            if (Number.isFinite(prevRev) && Number.isFinite(nextRev) && nextRev < prevRev) {
+              dropEv = true;
+            } else {
+              compacted.splice(i, 1);
+            }
+            break;
+          }
         }
       }
     }
-    compacted.push(ev);
+    if (!dropEv) compacted.push(ev);
   }
+  let gapDetected = false;
   withStateBatch(() => {
     for (const ev of compacted) {
+      const seqStatus = checkLiveSeqGap(ev);
+      if (seqStatus === "skip") continue;
+      if (seqStatus === "gap") {
+        gapDetected = true;
+        break;
+      }
       applySingleLiveBurstEvent(ev, cx);
     }
   });
+  if (gapDetected) {
+    triggerLiveGapResync(cx);
+    return;
+  }
   _liveCoalesceWindowUntil = Date.now() + LIVE_COALESCE_WINDOW_MS;
   sweepUiFlightHints();
   syncHostChrome();
@@ -5801,14 +6247,19 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       if (
         ev.event === "state.snapshot" ||
         ev.event === "state.patch" ||
-        ev.event === "live.updated" ||
+        ev.event === "session.upserted" ||
+        ev.event === "session.removed" ||
         (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) ||
         (ev.event === "cleanup.status" && ev.data?.cleanup)
       ) {
         if (
-          ev.event === "state.patch" &&
-          (ev.data?.kind === "delete_thread" ||
-            (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled)))
+          ev.event === "session.removed" ||
+          (ev.event === "session.upserted" &&
+            (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
+          (ev.event === "state.patch" &&
+            (ev.data?.kind === "delete_session" ||
+              (ev.data?.kind === "upsert_session" &&
+                (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
         ) {
           markKeepDocWrite({ machine: ev.data?.machine ?? null });
         }
@@ -5830,11 +6281,15 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
       warmConnectedPeerHomes(cx);
       flushDaemonRpcOutbox(cx).catch(() => {});
-    } else if (ev.event === "state.patch" || ev.event === "live.updated") {
+    } else if (ev.event === "state.patch" || ev.event === "session.upserted" || ev.event === "session.removed") {
       if (
-        ev.event === "state.patch" &&
-        (ev.data?.kind === "delete_thread" ||
-          (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled)))
+        ev.event === "session.removed" ||
+        (ev.event === "session.upserted" &&
+          (ev.data?.session?.residency === "unloaded" || ev.data?.session?.shelf === "settled")) ||
+        (ev.event === "state.patch" &&
+          (ev.data?.kind === "delete_session" ||
+            (ev.data?.kind === "upsert_session" &&
+              (ev.data?.payload?.residency === "unloaded" || ev.data?.payload?.shelf === "settled"))))
       ) {
         markKeepDocWrite({ machine: ev.data?.machine ?? null });
       }
@@ -5856,6 +6311,12 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
           _liveCoalesceCancel = null;
         }
         flushLiveCoalesceQueue();
+        return;
+      }
+      const seqStatus = checkLiveSeqGap(ev);
+      if (seqStatus === "skip") return;
+      if (seqStatus === "gap") {
+        triggerLiveGapResync(cx);
         return;
       }
       _liveCoalesceWindowUntil = now + LIVE_COALESCE_WINDOW_MS;
@@ -5969,7 +6430,11 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   publishPendingDeletedTabs();
   _syncedMachines.clear();
   _daemonHomePending.clear();
-  if (disconnect) _daemonHomeCache.clear();
+  if (disconnect) {
+    _lastSeqByCore.clear();
+    _lastSyncedLocalCoreId = null;
+    _daemonHomeCache.clear();
+  }
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
@@ -6299,8 +6764,7 @@ export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUi
 }
 
 type KeepDomainState = {
-  threads: Record<string, ThreadMeta>;
-  liveViews: Record<string, any>;
+  sessions: Record<string, SessionView>;
   projects: Record<string, ProjectMeta>;
   cleanup: KeepState["cleanup"];
   cleanupByMachine: Record<string, any>;
@@ -6312,8 +6776,7 @@ type KeepDomainState = {
 function sanitizeDomainStateShape(raw: any): KeepDomainState {
   if (raw && typeof raw === "object") {
     return {
-      threads: raw.threads && typeof raw.threads === "object" ? raw.threads : {},
-      liveViews: raw.liveViews && typeof raw.liveViews === "object" ? raw.liveViews : {},
+      sessions: raw.sessions && typeof raw.sessions === "object" ? raw.sessions : {},
       projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
       cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
       cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
@@ -6323,8 +6786,7 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
     };
   }
   return {
-    threads: {},
-    liveViews: {},
+    sessions: {},
     projects: {},
     cleanup: { lastRun: null, running: false },
     cleanupByMachine: {},
@@ -6370,8 +6832,7 @@ function withStateBatch(fn: () => void): void {
   if (_stateBatchDepth === 0) {
     const raw = rawDomainState();
     _stateBatchDraft = {
-      threads: cloneThreadsMap(raw.threads),
-      liveViews: cloneShallowMap(raw.liveViews),
+      sessions: cloneSessionsMap(raw.sessions),
       projects: cloneShallowMap(raw.projects),
       cleanup: { ...(raw.cleanup || {}) },
       cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
@@ -6402,10 +6863,9 @@ export function getState(): KeepState {
   const ui = getUi();
   const flightUi = derivedFlightMaps();
   const queue = readRpcOutbox();
-  const { threads, projects } = projectWithOutbox(raw.threads, raw.projects, queue, flightUi);
+  const { sessions, projects } = applyPendingIntents(raw.sessions, raw.projects, queue, flightUi);
   const res: KeepState = {
-    threads,
-    liveViews: raw.liveViews,
+    sessions,
     projects,
     ui: {
       ...ui,
@@ -6425,8 +6885,8 @@ export function getState(): KeepState {
   return res;
 }
 
-function cloneThreadsMap(raw: Record<string, ThreadMeta> | null | undefined): Record<string, ThreadMeta> {
-  const out: Record<string, ThreadMeta> = {};
+function cloneSessionsMap(raw: Record<string, SessionView> | null | undefined): Record<string, SessionView> {
+  const out: Record<string, SessionView> = {};
   if (!raw || typeof raw !== "object") return out;
   for (const k of Object.keys(raw)) {
     const v = raw[k];
@@ -6454,8 +6914,7 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
   const startUi = getUi();
   const uiSnapshot = JSON.stringify(startUi);
   const draft: KeepState = {
-    threads: cloneThreadsMap(raw.threads),
-    liveViews: cloneShallowMap(raw.liveViews),
+    sessions: cloneSessionsMap(raw.sessions),
     projects: cloneShallowMap(raw.projects),
     ui: normalizeUiState(startUi),
     cleanup: { ...(raw.cleanup || {}) },
@@ -6588,24 +7047,7 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
   plan_ready: true,
 };
 
-type ChildAgentRef =
-  | {
-      address?: string;
-      name?: string;
-      title?: string;
-      agent?: string;
-      projectName?: string;
-      isCrossProject?: boolean;
-      isCrossWorktree?: boolean;
-      branch?: string | null;
-      cwd?: string;
-      machine?: string | null;
-      status?: string;
-      termState?: string;
-      wireAddress?: string;
-    }
-  | null
-  | undefined;
+type ChildAgentRef = ChildAgentView | null | undefined;
 
 const SESSION_TOAST_KEY: Record<SessionToastStatus, string> = {
   approve: "toast.status.approve",
@@ -6681,11 +7123,11 @@ export function hostAlertStatus(
   return { status: "approve", settled };
 }
 
-function findChildInLiveView(view: any, address: string): ChildAgentRef {
+function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
   if (!view || !address) return null;
   return (
-    view?.children?.items?.find((c: ChildAgentRef) => c?.address === address) ||
-    view?.recentFailedChildren?.find((c: ChildAgentRef) => c?.address === address) ||
+    view?.children?.items?.find((c: ChildAgentView) => c?.address === address) ||
+    view?.recentFailedChildren?.find((c: ChildAgentView) => c?.address === address) ||
     null
   );
 }
@@ -6693,8 +7135,8 @@ function findChildInLiveView(view: any, address: string): ChildAgentRef {
 function findTabForTerminal(address: string): string | null {
   const pane = panes().find((p) => p.terminal === address);
   if (pane?.tab) return pane.tab;
-  for (const view of Object.values(rawDomainState().liveViews)) {
-    if (findChildInLiveView(view, address)) return view.tabId || null;
+  for (const view of Object.values(rawDomainState().sessions)) {
+    if (findChildInSession(view, address)) return view.id || null;
   }
   return null;
 }
@@ -6707,14 +7149,14 @@ function resolveChildToastIdentity({
   childName,
   childAgent,
 }: {
-  view: any;
+  view: SessionView | null | undefined;
   terminal: string | null;
   termMap: Map<string, any>;
   agentMap: Map<string, any>;
   childName: string | null;
   childAgent: string | null;
-}): { child: ChildAgentRef; name: string; agent: AgentDef } | null {
-  const child = terminal ? findChildInLiveView(view, terminal) : null;
+}): { child: ChildAgentView | null; name: string; agent: AgentDef } | null {
+  const child = terminal ? findChildInSession(view, terminal) : null;
   const term = terminal ? termMap.get(terminal) : null;
   const agentRec = terminal ? agentMap.get(terminal) : null;
   const tProg = readProgramMeta(term?.program);
@@ -6795,8 +7237,8 @@ export function describeSessionToast({
   const tabPanes = panes().filter((p) => p.tab === id);
   const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
-  const meta = lookupThreadMeta(st.threads, id);
-  const info = classifyThread(tab, sp, meta, s, st, tabPanes, termMap, Date.now(), agentMap);
+  const view = lookupSessionView(st.sessions, id);
+  const info = resolveSessionView(tab, sp, view, s, st, tabPanes, termMap, agentMap);
   const proj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
   const projectName = proj.isScratch ? t("common.noProject") : String(proj.name || sp.name || "");
   const genericTitle =
@@ -6806,17 +7248,17 @@ export function describeSessionToast({
     info.title === sp.name ||
     /^Thread \d+$/.test(info.title);
   const parentTitle = genericTitle ? t("toast.newSession", { agent: info.agent.name }) : info.title;
-  const view = rawDomainState().liveViews?.[id];
+  const rawView = lookupSessionView(rawDomainState().sessions, id) || view;
   const isChild =
     Boolean(subAgent) ||
     (Boolean(terminal) &&
       !tabPanes.some((p) => p.terminal === terminal) &&
-      Boolean(findChildInLiveView(view, terminal!)));
+      Boolean(findChildInSession(rawView, terminal!)));
   const statusKey = isChild ? SUBAGENT_TOAST_KEY[status] || SESSION_TOAST_KEY[status] : SESSION_TOAST_KEY[status];
 
   if (isChild) {
     const childIdentity = resolveChildToastIdentity({
-      view,
+      view: rawView,
       terminal,
       termMap,
       agentMap,
@@ -6863,71 +7305,92 @@ export interface SessionNotice {
   terminal: string | null;
 }
 
-function parseNoticeSig(raw: string | undefined): { baseSig: string; woke: boolean; snoozed: boolean } {
-  if (!raw) return { baseSig: "", woke: false, snoozed: false };
-  if (raw === "snoozed") return { baseSig: "", woke: false, snoozed: true };
-  if (raw === "woke" || raw.startsWith("woke:")) return { baseSig: "woke", woke: true, snoozed: false };
-  if (raw.startsWith("woke|")) return { baseSig: raw.slice(5), woke: true, snoozed: false };
-  return { baseSig: raw, woke: false, snoozed: false };
+function parseNoticeSig(raw: string | undefined): {
+  baseSig: string;
+  woke: boolean;
+  wokeSeq: number;
+  snoozed: boolean;
+} {
+  if (!raw) return { baseSig: "", woke: false, wokeSeq: 0, snoozed: false };
+  if (raw === "snoozed") return { baseSig: "", woke: false, wokeSeq: 0, snoozed: true };
+  if (raw === "woke") return { baseSig: "woke", woke: true, wokeSeq: 0, snoozed: false };
+  if (raw.startsWith("woke:")) {
+    const pipeIdx = raw.indexOf("|");
+    const seqStr = pipeIdx >= 0 ? raw.slice(5, pipeIdx) : raw.slice(5);
+    const baseSig = pipeIdx >= 0 ? raw.slice(pipeIdx + 1) : "woke";
+    return { baseSig, woke: true, wokeSeq: Number(seqStr) || 0, snoozed: false };
+  }
+  if (raw.startsWith("woke|")) return { baseSig: raw.slice(5), woke: true, wokeSeq: 0, snoozed: false };
+  return { baseSig: raw, woke: false, wokeSeq: 0, snoozed: false };
 }
 
-function formatNoticeSig(baseSig: string, woke: boolean): string {
-  if (baseSig) return woke ? `woke|${baseSig}` : baseSig;
-  return woke ? "woke" : "";
+function formatNoticeSig(baseSig: string, wakeSeq: number | null): string {
+  const wokePrefix = wakeSeq != null ? (wakeSeq > 0 ? `woke:${wakeSeq}` : "woke") : "";
+  if (baseSig) return wokePrefix ? `${wokePrefix}|${baseSig}` : baseSig;
+  return wokePrefix;
 }
 
 /**
  * Finds session changes the host does not announce itself: a sub-agent needing the person
  * (the host stays quiet for sub-agents) and a snooze running out. `prev` maps every known
- * tab to its last signature, encoding remembered wake state (`woke|` prefix) separately from
- * the active notice identity so `EffectiveThreadView` remains the single atomic truth source
+ * tab to its last signature, encoding remembered wake state (`woke:<seq>` prefix) separately from
+ * the active notice identity so `SessionView` remains the single atomic truth source
  * and clearing an alert never emits a delayed `"woke"` toast. Tabs seen for the first time
  * only set a baseline, so a restart, a newly connected machine, or a fresh sync never replays
  * old news.
  */
 export function diffSessionNotices(
   prev: Record<string, string> | null,
-  views: Record<string, any>,
-  threads: Record<string, ThreadMeta>
+  sessions: Record<string, SessionView>
 ): { next: Record<string, string>; notices: SessionNotice[] } {
   const next: Record<string, string> = {};
   const notices: SessionNotice[] = [];
-  for (const tabId of new Set([...Object.keys(views || {}), ...Object.keys(threads || {})])) {
-    const view = views?.[tabId] && typeof views[tabId] === "object" ? views[tabId] : null;
-    const meta = threads?.[tabId];
+  for (const [tabId, view] of Object.entries(sessions || {})) {
+    if (!view || typeof view !== "object") continue;
     const known = Boolean(prev && tabId in prev);
     const prevState = parseNoticeSig(prev?.[tabId]);
-    const childStatus = view?.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
-    const selfAttention = !childStatus && Boolean(ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? ""]);
+    const attn = view.primaryAttention;
+    const eff = view.effectiveActivity;
+    const childStatus = attn?.source === "child" ? sessionStatusFromLive(attn.kind || eff) : null;
+    const selfAttention = Boolean(attn && attn.source === "self" && ATTENTION_LIVE_STATUSES[attn.kind || eff || ""]);
+    const timerWakeSeq = view.wake?.origin?.kind === "timer_expired" ? Number(view.wake.seq) || 0 : null;
     let sig = "";
     let notice: SessionNotice | null = null;
-    if (meta?.archivedAt != null || view?.effectiveShelf === "archived") {
+    if (view.shelf === "archived" || view.shelf === "settled") {
       sig = "";
     } else if (childStatus) {
-      const ended = view.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view.effectiveStatus);
+      const ended = view.recentFailedChildren?.find((c: ChildAgentView) => c?.status === (attn?.kind || eff));
       const live = view.children?.items?.find(
-        (c: ChildAgentRef) => c?.status === view.effectiveStatus && c?.termState !== "finished"
+        (c: ChildAgentView) => c?.status === (attn?.kind || eff) && c?.termState !== "finished"
       );
       const child = ended || live;
-      const childSig = `child:${view.effectiveStatus}:${child?.address || ""}`;
-      // Remember wake while view already carries active attention; safe against torn reads.
-      const woke = prevState.woke || prevState.snoozed || Boolean(meta?.wokeFromSnooze);
-      sig = formatNoticeSig(childSig, woke);
+      const childSig = `child:${attn?.kind || eff}:${attn?.childAddress || child?.address || ""}`;
+      const rememberedSeq = timerWakeSeq ?? (prevState.woke ? prevState.wokeSeq : prevState.snoozed ? 0 : null);
+      sig = formatNoticeSig(childSig, rememberedSeq);
       if (known && prevState.baseSig !== childSig) {
-        notice = { tabId, status: childStatus, subAgent: true, terminal: ended ? null : live?.address || null };
+        notice = {
+          tabId,
+          status: childStatus,
+          subAgent: true,
+          terminal: ended ? null : attn?.childAddress || live?.address || null,
+        };
       }
     } else if (selfAttention) {
-      const woke = prevState.woke || prevState.snoozed || Boolean(meta?.wokeFromSnooze);
-      sig = formatNoticeSig("", woke);
-    } else if (view?.attentionReason === "woke") {
-      sig = "woke";
-      if (known && !prevState.woke) {
+      const rememberedSeq = timerWakeSeq ?? (prevState.woke ? prevState.wokeSeq : prevState.snoozed ? 0 : null);
+      sig = formatNoticeSig("", rememberedSeq);
+    } else if (
+      attn?.kind === "woke" ||
+      (timerWakeSeq !== null && !view.isWorkingEffective && view.shelf !== "snoozed")
+    ) {
+      const wSeq = timerWakeSeq ?? prevState.wokeSeq;
+      sig = formatNoticeSig("", wSeq);
+      if (known && (!prevState.woke || (wSeq > 0 && prevState.wokeSeq !== wSeq))) {
         notice = { tabId, status: "woke", subAgent: false, terminal: null };
       }
-    } else if (view?.effectiveShelf === "snoozed") {
+    } else if (view.shelf === "snoozed") {
       sig = "snoozed";
-    } else if (prevState.woke && meta?.wokeFromSnooze) {
-      sig = "woke";
+    } else if (prevState.woke && timerWakeSeq !== null) {
+      sig = formatNoticeSig("", timerWakeSeq);
     }
     next[tabId] = sig;
     if (notice) notices.push(notice);
@@ -6948,19 +7411,20 @@ export function syncSessionNotices(): void {
   const raw = rawDomainState();
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
   // Nothing synced yet: no baseline to take.
-  if (!prev && Object.keys(raw.liveViews).length === 0 && Object.keys(raw.threads).length === 0) return;
-  const { next, notices } = diffSessionNotices(prev, raw.liveViews, raw.threads);
+  if (!prev && Object.keys(raw.sessions).length === 0) return;
+  const { next, notices } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
   if (!prev || notices.length === 0) return;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
     if (looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
-    const view = raw.liveViews?.[n.tabId];
+    const view = raw.sessions?.[n.tabId];
     const childAddr =
       n.terminal ||
       (n.subAgent
-        ? view?.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view?.effectiveStatus)?.address || null
+        ? view?.recentFailedChildren?.find((c: ChildAgentView) => c?.status === view?.effectiveActivity)?.address ||
+          null
         : null);
     // The daemon's child rollup says "pending_approval" for any blocked child; the host record knows the kind.
     // Until that record says blocked, leave "approve" so the toast keeps reading it.
@@ -7014,6 +7478,7 @@ export function formatReasonCode(code: string | null | undefined): string {
     protocol_mismatch: "reason.protocolMismatch",
     ssh_failed: "reason.sshFailed",
     timeout: "reason.timeout",
+    session_busy: "reason.threadBusy",
     thread_busy: "reason.threadBusy",
   };
   const key = map[s];
@@ -7031,7 +7496,7 @@ export function formatDaemonError(
   const code = typeof err?.code === "string" ? err.code : "";
   const host = machine || formatLocalMachineScope();
   if (code === "unauthorized") return t("banner.unauthorizedMsg");
-  if (code === "thread_busy") return t("error.threadBusy");
+  if (code === "session_busy" || code === "thread_busy") return t("error.threadBusy");
   if (code === "server_too_old" || code === "client_too_old") {
     return t("banner.versionMismatchMsg", {
       host: machine || t("common.thisComputer"),
@@ -7052,7 +7517,7 @@ export function formatDaemonError(
 
 export interface TabContext {
   tabId: string;
-  meta: ThreadMeta | null;
+  session: SessionView | null;
   space: any | null;
   tab: any | null;
   machine: string | null;
@@ -7067,7 +7532,7 @@ export function resolveTabContext(
   const allSpaces = spaces();
   const allPanes = panes();
   const sId = String(tabId || "").trim();
-  if (!sId) return { tabId: "", meta: null, space: null, tab: null, machine: machine || null, panes: [] };
+  if (!sId) return { tabId: "", session: null, space: null, tab: null, machine: machine || null, panes: [] };
   const norm = normalizeTabId(sId);
 
   let space: any | null = null;
@@ -7097,23 +7562,23 @@ export function resolveTabContext(
   const effMachine: string | null = space
     ? (space.machine ?? null)
     : machine || (sId.includes("/") ? sId.slice(0, sId.indexOf("/")) : null);
-  let meta = st.threads?.[sId] || null;
-  if (!meta && effMachine) {
-    meta = st.threads?.[remoteScopedTabKey(effMachine, norm)] || null;
+  let session = st.sessions?.[sId] || null;
+  if (!session && effMachine) {
+    session = st.sessions?.[remoteScopedTabKey(effMachine, norm)] || null;
   }
-  if (!meta && !effMachine) {
-    meta = st.threads?.[norm] || null;
+  if (!session && !effMachine) {
+    session = st.sessions?.[norm] || null;
   }
-  if (!meta) {
-    for (const [k, v] of Object.entries(st.threads || {})) {
+  if (!session) {
+    for (const [k, v] of Object.entries(st.sessions || {})) {
       if (normalizeTabId(k) !== norm) continue;
-      const vm = v?.snapshot?.machine ?? (k.includes("/") ? k.slice(0, k.indexOf("/")) : null);
+      const vm = v?.machine ?? v?.snapshot?.machine ?? (k.includes("/") ? k.slice(0, k.indexOf("/")) : null);
       if (effMachine ? vm !== effMachine : Boolean(vm)) continue;
-      meta = v;
+      session = v;
       break;
     }
   }
-  const tabKey = tab?.id || meta?.id || sId;
+  const tabKey = tab?.id || session?.id || sId;
   const termByAddr = new Map<string, any>();
   for (const tm of terminals()) {
     if (tm?.address) termByAddr.set(tm.address, tm);
@@ -7126,10 +7591,10 @@ export function resolveTabContext(
   );
   return {
     tabId: tabKey,
-    meta,
+    session,
     space,
     tab,
-    machine: effMachine ?? meta?.snapshot?.machine ?? null,
+    machine: effMachine ?? session?.machine ?? session?.snapshot?.machine ?? null,
     panes: tabPanes,
   };
 }
@@ -7140,10 +7605,10 @@ export interface BannerModel {
   daemonStatus: KeepClientStatusInfo;
   problemPeer: DaemonPeer | null;
   problemPeerAlertKey: string | null;
-  threadBanner: { kind: string; tabId: string; meta: ThreadMeta; isUnloaded?: boolean; until?: number } | null;
+  sessionBanner: { kind: string; tabId: string; session: SessionView; isUnloaded?: boolean; until?: number } | null;
 }
 
-export function computeBannerModel(
+export function resolveBannerViewModel(
   stArg: KeepState | null = null,
   focusArg: Record<string, any> | null = null,
   spacesArg: any[] | null = null,
@@ -7153,7 +7618,6 @@ export function computeBannerModel(
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
   const allPanes = Array.isArray(panesArg) ? panesArg : typeof panes === "function" ? panes() : [];
-  const now = Date.now();
   const dStatus = getDaemonStatus();
   const dPeers = getDaemonPeers();
   const dismissed = new Set(Array.isArray(nextState.ui?.dismissedPeerAlerts) ? nextState.ui.dismissedPeerAlerts : []);
@@ -7167,13 +7631,14 @@ export function computeBannerModel(
       ? homeProj.bindings.find((b) => b.bindingKey === nextState.ui?.projectHomeBindingKey) || homeProj.bindings[0]
       : homeProj?.bindings[0] || null;
   const ctx = activeFocused?.tab ? resolveTabContext(activeFocused.tab, { exactFirst: true }) : null;
-  const curMeta = ctx?.meta || (activeFocused?.tab ? nextState.threads?.[activeFocused.tab] : null);
+  const curSession =
+    ctx?.session || (activeFocused?.tab ? lookupSessionView(nextState.sessions, activeFocused.tab) : null);
   const activeSpace =
     ctx?.space ||
     (activeFocused?.tab ? allSpaces.find((sp) => sp.tabs?.some((tb: any) => tb.id === activeFocused.tab)) : null);
   const activeMachine: string | null = homeOpen
     ? (homeBinding?.machine ?? null)
-    : (activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null);
+    : (activeSpace?.machine ?? curSession?.machine ?? curSession?.snapshot?.machine ?? null);
 
   const isUnauthorized = dStatus.status === "error" && dStatus.errorCode === "unauthorized";
   const isIncompatible = dStatus.status === "incompatible";
@@ -7211,25 +7676,32 @@ export function computeBannerModel(
     }) || null;
 
   const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
-  let tabLiveWorking = curMeta?.lastStatus === "working";
-  if (!tabLiveWorking && activeFocused?.tab) {
-    const curTabPanes = allPanes.filter((p) => p?.tab === activeFocused.tab);
-    if (curTabPanes.length > 0) {
-      const curTerms = typeof terminals === "function" ? terminals() : [];
-      const curAgents = typeof agents === "function" ? agents() : [];
-      const curTermMap = new Map(curTerms.map((tm: any) => [tm.address, tm]));
-      const curAgentMap = new Map(curAgents.map((a: any) => [a.address, a]));
-      tabLiveWorking = pickHighestStatus(curTabPanes, curTermMap, curAgentMap, null).status === "working";
-    }
-  }
-  let threadBanner: BannerModel["threadBanner"] = null;
-  if (!homeOpen && curMeta && activeFocused?.tab) {
-    if (curMeta.wokeFromSnooze && !tabLiveWorking) {
-      threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
-    } else if (!tabHasDormantPane && !curMeta.wokeFromSnooze && curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
-      threadBanner = { kind: "snoozed", tabId: activeFocused.tab, meta: curMeta, until: curMeta.snoozedUntil };
-    } else if (!tabHasDormantPane && curMeta.settled) {
-      threadBanner = { kind: "settled", tabId: activeFocused.tab, meta: curMeta };
+  let sessionBanner: BannerModel["sessionBanner"] = null;
+  if (!homeOpen && curSession && activeFocused?.tab) {
+    const isWorkingEff = Boolean(curSession.isWorkingEffective);
+    const hasTimerWake =
+      curSession.wake != null &&
+      curSession.wake.origin?.kind === "timer_expired" &&
+      !isWorkingEff &&
+      curSession.shelf !== "snoozed" &&
+      curSession.shelf !== "settled" &&
+      curSession.shelf !== "archived";
+    if (hasTimerWake) {
+      sessionBanner = {
+        kind: "woke",
+        tabId: activeFocused.tab,
+        session: curSession,
+        isUnloaded: curSession.residency === "unloaded",
+      };
+    } else if (!tabHasDormantPane && curSession.shelf === "snoozed" && curSession.snoozedUntil) {
+      sessionBanner = {
+        kind: "snoozed",
+        tabId: activeFocused.tab,
+        session: curSession,
+        until: curSession.snoozedUntil,
+      };
+    } else if (!tabHasDormantPane && curSession.shelf === "settled") {
+      sessionBanner = { kind: "settled", tabId: activeFocused.tab, session: curSession };
     }
   }
 
@@ -7238,7 +7710,7 @@ export function computeBannerModel(
   else if (isIncompatible) kind = "incompatible";
   else if (isDaemonDisconnected) kind = "disconnected";
   else if (problemPeer) kind = "peer_problem";
-  else if (threadBanner) kind = threadBanner.kind;
+  else if (sessionBanner) kind = sessionBanner.kind;
 
   return {
     visible: Boolean(kind),
@@ -7246,7 +7718,7 @@ export function computeBannerModel(
     daemonStatus: dStatus,
     problemPeer,
     problemPeerAlertKey: problemPeer ? peerAlertKey(problemPeer) : null,
-    threadBanner,
+    sessionBanner,
   };
 }
 
@@ -7420,11 +7892,11 @@ export function datedStatusSince(
 
 /** When the thread entered the state its badge shows: the run start while working, else the deciding
  *  agent's AgentInfo.since. Null when unknown (herdr-app before 0.1.19, sleeping or tab-only status). */
-export function threadStateSince(item: ClassifiedThread | null | undefined): number | null {
+export function threadStateSince(item: ResolvedSession | null | undefined): number | null {
   if (!item?.badge) return null;
-  if (item.badge.id === "working") return item.workingSince || null;
+  if (item.badge.id === "working" || item.badge.id === "awaiting_children") return item.workingSince || null;
   // An unread mark can show Completed over an idle agent; that time dates the idle state, not a completion.
-  if (item.badge.id === "completed" && item.liveStatus !== "completed") return null;
+  if (item.badge.id === "completed" && item.ownActivity !== "completed") return null;
   return item.statusSince || null;
 }
 
@@ -7636,20 +8108,6 @@ export function prCacheKey(
 }
 
 /** A branch a thread pushed and the PR it resolved to (`thread_pending_prs`, sent on the thread record). */
-export interface TrackedPr {
-  repo: string;
-  branch: string;
-  number?: number | null;
-  state?: "OPEN" | "MERGED" | "CLOSED" | null;
-  url?: string | null;
-  title?: string;
-  isDraft?: boolean;
-  additions?: number;
-  deletions?: number;
-  /** The `settledAt` of the settle this PR caused; absent if it caused none. */
-  causedSettleAt?: number | null;
-}
-
 /** Open PRs first, then pushes still waiting for a PR, then finished ones. */
 function trackedPrRank(pr: TrackedPr): number {
   if (!pr.number) return 2;
@@ -9980,18 +10438,29 @@ function paneBelongsToMachine(
   return !pTab.includes("/") && !pPane.includes("/") && !pTerm.includes("/");
 }
 
-export function lookupThreadMeta(
-  threadsMap: Record<string, ThreadMeta> | null | undefined,
+export function lookupSessionView(
+  sessionsMap: Record<string, SessionView> | null | undefined,
   tabId: string | null | undefined
-): ThreadMeta | null {
-  if (!threadsMap || !tabId) return null;
-  if (threadsMap[tabId]) return threadsMap[tabId];
-  const norm = normalizeTabId(tabId);
-  if (norm && threadsMap[norm]) return threadsMap[norm];
-  for (const [k, v] of Object.entries(threadsMap)) {
-    if (normalizeTabId(k) === norm) return v;
+): SessionView | null {
+  if (!sessionsMap || !tabId) return null;
+  if (sessionsMap[tabId]) return sessionsMap[tabId];
+  const slashIdx = tabId.indexOf("/");
+  if (slashIdx > 0) {
+    const reqMachine = tabId.slice(0, slashIdx);
+    const norm = tabId.slice(slashIdx + 1);
+    const bare = sessionsMap[norm];
+    if (bare && bare.machine === reqMachine) return bare;
+    for (const v of Object.values(sessionsMap)) {
+      if (v && v.machine === reqMachine && normalizeTabId(v.id) === norm) return v;
+    }
   }
   return null;
+}
+
+export function getSessionView(tabId: string | null | undefined, st: KeepState | null = null): SessionView | null {
+  if (!tabId) return null;
+  const sessions = (st || rawDomainState()).sessions;
+  return lookupSessionView(sessions, tabId);
 }
 
 const GENERIC_SHELL_OR_AGENT_TITLE_RE =
@@ -10127,17 +10596,17 @@ function extractTitleFromJsonlLines(lines: string[]): string {
 
 export async function readSessionJsonlTitle(
   agentKind: string | null | undefined,
-  sessionFile: string | null | undefined,
+  transcriptFile: string | null | undefined,
   machine: string | null = null
 ): Promise<string> {
-  if (!sessionFile || agentKind === "shell") return "";
+  if (!transcriptFile || agentKind === "shell") return "";
   try {
     let raw = "";
     if (!machine) {
-      const txt = await fs.readFile(sessionFile, "utf8");
+      const txt = await fs.readFile(transcriptFile, "utf8");
       raw = txt.slice(-65536);
     } else {
-      const r = await exec("sh", ["-c", 'tail -n 60 -- "$1" 2>/dev/null', "sh", sessionFile], {
+      const r = await exec("sh", ["-c", 'tail -n 60 -- "$1" 2>/dev/null', "sh", transcriptFile], {
         on: machine,
         timeout: 3500,
       } as any).catch(() => null);
@@ -10150,9 +10619,10 @@ export async function readSessionJsonlTitle(
   }
 }
 
-export function resetAutoTitle(tabId: string | null | undefined): ThreadMeta | null {
+export function resetAutoTitle(tabId: string | null | undefined): SessionView | null {
   if (!tabId) return null;
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
   const tab = sp?.tabs?.find((tb) => tb.id === tabId);
   const tabPanes = panes().filter((p) => p.tab === tabId);
@@ -10167,19 +10637,20 @@ export function resetAutoTitle(tabId: string | null | undefined): ThreadMeta | n
     existing?.jsonlTitle ||
     (sp?.name && sp.name !== "No project" ? sp.name : null) ||
     (tabNameUsable ? tab.name : `Thread ${(tab as any)?.index || 1}`);
-  const machine = getTabMachine(tabId);
+  const machine = getTabMachine(metaKey);
   if (!isDaemonConnected()) {
     run("tab.rename", { id: tabId, name: "" });
   }
   enqueueDaemonMutation({
-    method: "thread.rename",
+    method: "session.rename",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
-      tab_id: wireTabIdForMachine(tabId, machine),
+      tab_id: wireTabIdForMachine(metaKey, machine),
       title: null,
     },
-    threadKey: tabId,
-    dedupeKey: `rename:${tabId}`,
+    threadKey: metaKey,
+    intent: { kind: "rename", title: null },
+    dedupeKey: `rename:${metaKey}`,
     patch: {
       titleSource: "auto",
       lastSeenTabName: tab?.name || "",
@@ -10187,30 +10658,37 @@ export function resetAutoTitle(tabId: string | null | undefined): ThreadMeta | n
     },
   });
   showToast(t("toast.titleAutoRestored"));
-  return getState().threads[tabId] || null;
+  return lookupSessionView(getState().sessions, metaKey);
 }
 
 export async function renameThread(
   tabId: string | null | undefined,
   rawTitle: string | null | undefined
-): Promise<ThreadMeta | null> {
+): Promise<SessionView | null> {
   if (!tabId) return null;
   const clean = String(rawTitle || "").trim();
   if (!clean) {
     return resetAutoTitle(tabId);
   }
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
   const title =
     cleanHarnessTitle(clean, { cwd: sp?.folder || "", spaceFolder: sp?.folder || "" }) || codePointSlice(clean, 0, 84);
-  const machine = getTabMachine(tabId);
+  const machine = getTabMachine(metaKey);
   if (!isDaemonConnected()) {
     run("tab.rename", { id: tabId, name: title });
   }
   enqueueDaemonMutation({
-    method: "thread.rename",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title },
-    threadKey: tabId,
-    dedupeKey: `rename:${tabId}`,
+    method: "session.rename",
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(metaKey, machine),
+      title,
+    },
+    threadKey: metaKey,
+    intent: { kind: "rename", title },
+    dedupeKey: `rename:${metaKey}`,
     patch: {
       titleSource: "manual",
       lastSeenTabName: title,
@@ -10218,19 +10696,7 @@ export async function renameThread(
     },
   });
   showToast(t("toast.threadRenamed", { title }));
-  return getState().threads[tabId] || null;
-}
-
-export function getEffectiveThreadView(tabId: string | null | undefined, st: KeepState | null = null): any {
-  if (!tabId) return null;
-  const views = (st || rawDomainState()).liveViews;
-  if (!views || typeof views !== "object") return null;
-  if (views[tabId]) return views[tabId];
-  if (!String(tabId).includes("/")) {
-    const norm = normalizeTabId(tabId);
-    if (norm && views[norm]) return views[norm];
-  }
-  return null;
+  return lookupSessionView(getState().sessions, metaKey);
 }
 
 export function resolveSubtabChildren(
@@ -10254,7 +10720,7 @@ export function resolveSubtabChildren(
 
   const out: any[] = [];
   const seen = new Set<string>();
-  const view = getEffectiveThreadView(sTabId, st);
+  const view = getSessionView(sTabId, st);
   const rawItems: any[] = Array.isArray(view?.children?.items) ? view.children.items : [];
   for (const raw of rawItems) {
     if (!raw || typeof raw !== "object") continue;
@@ -10559,110 +11025,198 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   return true;
 }
 
-export function classifyThread(
+function buildOfflineSyntheticSessionView(
   tab: any,
   space: any,
-  meta: ThreadMeta | null | undefined,
+  panesOfTab: any[],
+  termMap: Map<string, any>,
+  agentMap: Map<string, any> | null
+): SessionView {
+  const { status: hostStatus, agentKind, since } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
+  const effActivity = normalizeRawHostStatus(hostStatus, null);
+  const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
+  const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+  const isUnloaded = !hasLiveTermPane && hasDormantPane;
+  const shelf: SessionShelf = tab?.settled ? "settled" : "active";
+  const primaryAttention: SessionAttention | null =
+    shelf === "active" &&
+    (effActivity === "pending_approval" ||
+      effActivity === "awaiting_input" ||
+      effActivity === "failed" ||
+      effActivity === "plan_ready")
+      ? {
+          kind: effActivity,
+          source: "self",
+          urgencyRank: ATTENTION_URGENCY_RANKS[effActivity] ?? 0,
+          elevatesInActive: true,
+          sinceMs: since ?? null,
+        }
+      : null;
+  return {
+    id: tab?.id || "",
+    spaceId: space?.id || "",
+    machine: space?.machine ?? null,
+    revision: 0,
+    liveEpoch: 0,
+    title: String(tab?.name || ""),
+    titleSource: "auto",
+    jsonlTitle: "",
+    shelf,
+    residency: isUnloaded ? "unloaded" : "live",
+    pinnedAt: null,
+    settledAt: tab?.settled ? 0 : null,
+    settledReason: null,
+    settledWhileWorking: false,
+    snoozedAt: null,
+    snoozedUntil: null,
+    archivedAt: null,
+    unloadedAt: null,
+    snapshot: null,
+    ownActivity: effActivity,
+    effectiveActivity: effActivity,
+    isWorkingEffective: effActivity === "working",
+    hasBusyPane: effActivity === "working" || effActivity === "pending_approval" || effActivity === "awaiting_input",
+    statusKind: null,
+    statusMsg: null,
+    statusProgress: null,
+    workingSince: tab?.working_since || (effActivity === "working" ? (since ?? null) : null),
+    workingLeftAt: null,
+    awaitingChildrenSince: null,
+    wake: null,
+    unread: false,
+    seenTurn: 0,
+    lastTurn: 0,
+    turnStarts: 0,
+    primaryAttention,
+    lastKnownAgent: agentKind || null,
+    liveAgent: agentKind || null,
+    transcriptId: null,
+    transcriptFile: null,
+    agentStartedAtMs: null,
+    createdAt: 0,
+    updatedAt: 0,
+    lastActivityAt: 0,
+    children: EMPTY_CHILDREN_ROLLUP,
+    recentFailedChildren: [],
+    detachedFromTab: null,
+    detachedTerminal: null,
+    guards: EMPTY_SESSION_GUARDS,
+    trackedPrs: null,
+  };
+}
+
+export function isSessionAwaitingChildren(session: SessionView | null | undefined): boolean {
+  return Boolean(session && session.awaitingChildrenSince != null && session.isWorkingEffective);
+}
+
+export function canSessionAwaitChildren(session: SessionView | null | undefined): boolean {
+  if (!session) return false;
+  const ownActivity = session.ownActivity || "idle";
+  const isUnloaded = session.residency === "unloaded";
+  const isWorkingNow = Boolean(session.isWorkingEffective);
+  const isOwnBlocked = ownActivity === "pending_approval" || ownActivity === "awaiting_input";
+  const shelf = session.shelf || "active";
+  return Boolean(
+    shelf === "active" &&
+      !isUnloaded &&
+      !isWorkingNow &&
+      !isOwnBlocked &&
+      ownActivity !== "working" &&
+      ownActivity !== "failed" &&
+      ownActivity !== "plan_ready" &&
+      session.workingLeftAt == null &&
+      (session.children?.working || 0) > 0 &&
+      (session.children?.attention || 0) === 0 &&
+      (session.children?.failed || 0) === 0 &&
+      (session.recentFailedChildren?.length || 0) === 0
+  );
+}
+
+export function resolveSessionView(
+  tab: any,
+  space: any,
+  sessionArg: SessionView | null | undefined,
   settings: KeepSettings,
   st: KeepState,
   panesOfTab: any[],
   termMap: Map<string, any>,
-  nowMs = Date.now(),
   agentMap: Map<string, any> | null = null,
   cArg: ThemePalette | null = null
-): ClassifiedThread {
+): ResolvedSession {
   const c = cArg || C();
-  const liveView = getEffectiveThreadView(tab?.id || meta?.id, st);
-  const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
-  const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
-  const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
-  let {
-    status: liveStatus,
-    agentKind: liveAgent,
-    maxTurn,
-    since: statusSince,
-  } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
-  const statusKind = meta?.statusKind || null;
-  if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
-    liveStatus = "awaiting_input";
-    // keepd says question while no pane reports one: the agent's time dates the approval, not this question.
-    statusSince = null;
-  } else if (!liveStatus && meta?.lastStatus && meta.lastStatus !== "idle" && hasLiveTermPane) {
-    liveStatus =
-      meta.lastStatus === "blocked"
-        ? statusKind === "question" || statusKind === "awaiting_input"
-          ? "awaiting_input"
-          : "pending_approval"
-        : meta.lastStatus;
-  }
+  const session =
+    sessionArg ||
+    lookupSessionView(st.sessions, tab?.id) ||
+    buildOfflineSyntheticSessionView(tab, space, panesOfTab, termMap, agentMap);
 
-  const snapValidAgent = meta?.snapshot?.agent && meta.snapshot.agent !== "shell" ? meta.snapshot.agent : null;
-  const liveValidAgent = liveAgent && liveAgent !== "shell" ? liveAgent : null;
-  const storedValidAgent = meta?.lastKnownAgent && meta.lastKnownAgent !== "shell" ? meta.lastKnownAgent : null;
+  const isUnloaded = session.residency === "unloaded";
+  const ownActivity = session.ownActivity || "idle";
+  const effectiveActivity = session.effectiveActivity || ownActivity;
+  const isWorkingNow = Boolean(session.isWorkingEffective);
+  const isOwnBlocked = ownActivity === "pending_approval" || ownActivity === "awaiting_input";
+  const isBlocked = effectiveActivity === "pending_approval" || effectiveActivity === "awaiting_input";
+  const shelf = session.shelf || "active";
+  const pinned = shelf === "pinned";
+  const settled = shelf === "settled";
+  const archived = shelf === "archived";
+  const snoozedActive = shelf === "snoozed";
+  const sidebarShelf =
+    shelf === "active" && !settings.boringSidebarEnabled && settings.sidebarWorkingShelfEnabled && isWorkingNow
+      ? "working"
+      : shelf;
+  const unread = Boolean(session.unread);
+
+  const snapValidAgent = session.snapshot?.agent && session.snapshot.agent !== "shell" ? session.snapshot.agent : null;
+  const liveValidAgent = session.liveAgent && session.liveAgent !== "shell" ? session.liveAgent : null;
+  const storedValidAgent = session.lastKnownAgent && session.lastKnownAgent !== "shell" ? session.lastKnownAgent : null;
+  const { agentKind: hostAgent, since: hostStatusSince } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
+  const hostValidAgent = hostAgent && hostAgent !== "shell" ? hostAgent : null;
   const progMeta = readProgramMeta(panesOfTab[0]?.program);
   const progAgent = progMeta.agent ? detectAgentKind(progMeta.name || progMeta.key) : progMeta.shell ? "shell" : null;
   const agentKind = isUnloaded
     ? snapValidAgent ||
       storedValidAgent ||
       liveValidAgent ||
-      liveAgent ||
+      hostValidAgent ||
       progAgent ||
-      meta?.snapshot?.agent ||
-      meta?.lastKnownAgent ||
+      session.snapshot?.agent ||
+      session.lastKnownAgent ||
       "shell"
     : liveValidAgent ||
-      (liveAgent === "shell"
+      hostValidAgent ||
+      (hostAgent === "shell"
         ? "shell"
-        : progAgent || snapValidAgent || storedValidAgent || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell");
+        : progAgent ||
+          snapValidAgent ||
+          storedValidAgent ||
+          session.snapshot?.agent ||
+          session.lastKnownAgent ||
+          "shell");
   const agent = agentMeta(agentKind, c);
-  const machine = space?.machine ?? meta?.snapshot?.machine ?? null;
+
+  const machine = space?.machine ?? session.machine ?? session.snapshot?.machine ?? null;
   const leadPane = panesOfTab[0] || null;
-  const cwd = meta?.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
+  const cwd = session.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
   const gitInfo =
     st.gitCache?.[locKey(machine, cwd)] ||
     st.gitCache?.[locKey(machine, space?.folder)] ||
     st.gitCache?.[cwd] ||
     st.gitCache?.[space?.folder] ||
     null;
-  const branch = meta?.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
+  const branch = session.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
   const pr = branch
     ? st.prCache?.[prCacheKey(machine, gitInfo?.root || cwd, branch)] ||
       st.prCache?.[`${gitInfo?.root || cwd}:${branch}`] ||
       null
     : null;
 
-  const settled = Boolean(meta?.settled);
-  const pinned = meta?.pinnedAt != null;
-  const archived = meta?.archivedAt != null;
-  const snoozedActive = meta?.snoozedUntil != null && meta.snoozedUntil > nowMs && !meta?.wokeFromSnooze;
-  const wokeFromSnooze = Boolean(meta?.wokeFromSnooze);
-
-  const isBlocked = liveStatus === "pending_approval" || liveStatus === "awaiting_input";
-  const isWorkingNow = liveStatus === "working";
-
-  // Server shelf transitions (plus optimistic outbox patches) are authoritative; the client never
-  // overrides Settled or Snoozed using level-triggered live pane status guesses.
-  const effectiveSettled = settled;
-  const effectiveSnoozed = snoozedActive;
-  const effectiveWoke = wokeFromSnooze;
-
-  // Asymmetric hysteresis: 0ms entering working, workingHysteresisMs when leaving working -> idle/completed
-  const justLeftWorking = meta?.lastStatus === "working" && !isWorkingNow;
-  const withinHysteresis =
-    !isWorkingNow &&
-    !isBlocked &&
-    liveStatus !== "failed" &&
-    liveStatus !== "plan_ready" &&
-    !effectiveSettled &&
-    !pinned &&
-    !effectiveSnoozed &&
-    (justLeftWorking || (meta?.workingLeftAt != null && nowMs - meta.workingLeftAt < settings.workingHysteresisMs));
-
-  const unread =
-    !effectiveSettled && (Boolean(meta?.unread) || (maxTurn > (meta?.seenTurn ?? 0) && !tab?.active && !isWorkingNow));
-
+  const isAwaitingChildren = isSessionAwaitingChildren(session);
+  const canAwaitChildren = canSessionAwaitChildren(session);
+  const isOwnWorkingBadge =
+    ownActivity === "working" ||
+    (!isAwaitingChildren && isWorkingNow && ownActivity === "idle" && (session.children?.working || 0) === 0);
   let badge: Record<string, any> | null = null;
-  if (liveStatus === "pending_approval") {
+  if (ownActivity === "pending_approval") {
     badge = {
       id: "pending_approval",
       label: t("badge.pendingApproval"),
@@ -10670,9 +11224,9 @@ export function classifyThread(
       bg: c.blockedSurface,
       dot: true,
     };
-  } else if (liveStatus === "awaiting_input") {
+  } else if (ownActivity === "awaiting_input") {
     badge = { id: "awaiting_input", label: t("badge.awaitingInput"), color: c.indigo, bg: c.indigoSurface, dot: true };
-  } else if (isWorkingNow) {
+  } else if (isOwnWorkingBadge) {
     badge = {
       id: "working",
       label: t("badge.working"),
@@ -10681,23 +11235,24 @@ export function classifyThread(
       dot: true,
       pulse: true,
     };
-  } else if (liveStatus === "failed") {
+  } else if (isAwaitingChildren) {
+    badge = {
+      id: "awaiting_children",
+      label: t("badge.awaitingSub"),
+      color: c.working,
+      bg: c.workingSurface,
+      dot: true,
+      pulse: true,
+    };
+  } else if (ownActivity === "failed") {
     badge = { id: "failed", label: t("badge.failed"), color: c.error, bg: c.errorSurface, dot: true };
-  } else if (liveStatus === "plan_ready") {
+  } else if (ownActivity === "plan_ready") {
     badge = { id: "plan_ready", label: t("badge.planReady"), color: c.violet, bg: c.violetSurface, dot: true };
-  } else if (liveStatus === "completed" || unread) {
+  } else if (ownActivity === "completed" || unread) {
     badge = { id: "completed", label: t("badge.completed"), color: c.done, bg: c.doneSurface, dot: true };
   } else if (isUnloaded) {
     badge = { id: "sleeping", label: t("badge.sleeping"), color: c.dim, bg: c.sleepingSurface, dot: false };
   }
-
-  let shelf = "active";
-  if (archived) shelf = "archived";
-  else if (effectiveSnoozed) shelf = "snoozed";
-  else if (effectiveSettled) shelf = "settled";
-  else if (pinned) shelf = "pinned";
-  else if (!settings.boringSidebarEnabled && settings.sidebarWorkingShelfEnabled && (isWorkingNow || withinHysteresis))
-    shelf = "working";
 
   const isScratch = Boolean(
     isScratchFolder(cwd, settings, machine) ||
@@ -10705,40 +11260,47 @@ export function classifyThread(
       (isHomeFolder(cwd) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
       (isHomeFolder(space?.folder) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
       space?.name === "No project" ||
-      meta?.snapshot?.isScratch
+      session.snapshot?.isScratch
   );
   const isWorktree = Boolean(gitInfo?.isWorktree);
   const machineLabel = machine || getLocalHostLabel();
-  // The daemon's run start survives reloads and spans brief idle gaps, so it leads; the host's own
-  // per-agent time (0.1.19+) covers a disconnected daemon on hosts whose tab lacks working_since.
-  const workingSince = meta?.workingSince || tab?.working_since || (isWorkingNow ? statusSince : null) || null;
+  const workingSince =
+    session.workingSince ||
+    session.awaitingChildrenSince ||
+    tab?.working_since ||
+    (isWorkingNow ? hostStatusSince : null) ||
+    null;
+  const statusSince =
+    (session.primaryAttention?.source === "self" && session.primaryAttention.kind === ownActivity
+      ? session.primaryAttention.sinceMs
+      : null) ??
+    (ownActivity !== "idle" ? hostStatusSince : null) ??
+    null;
 
-  const isManualTitle = meta?.titleSource === "manual";
+  const isManualTitle = session.titleSource === "manual";
   const cleanOpts = { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" };
   const rawTabName = String(tab?.name || "").trim();
-  const prevLastSeen = String(meta?.lastSeenTabName ?? meta?._lastSeenTabName ?? "").trim();
   const tabNameUsable = Boolean(rawTabName && !isAutoTabPlaceholder(rawTabName, space?.name));
-  const tabNameChangedFromHost = Boolean(tabNameUsable && rawTabName !== prevLastSeen);
   const liveSessionTitle = isManualTitle ? "" : extractSessionTitleFromPane(panesOfTab, agentMap, cleanOpts, termMap);
   const cleanedJsonlTitle =
-    meta?.jsonlTitle && !isManualTitle ? cleanHarnessTitle(meta.jsonlTitle, cleanOpts) : meta?.jsonlTitle || "";
-  const cleanedMetaTitle = meta?.title && !isManualTitle ? cleanHarnessTitle(meta.title, cleanOpts) : meta?.title || "";
+    session.jsonlTitle && !isManualTitle ? cleanHarnessTitle(session.jsonlTitle, cleanOpts) : session.jsonlTitle || "";
+  const cleanedMetaTitle =
+    session.title && !isManualTitle ? cleanHarnessTitle(session.title, cleanOpts) : session.title || "";
   const metaTitleUsable =
     cleanedMetaTitle && !isAutoTabPlaceholder(cleanedMetaTitle, space?.name) ? cleanedMetaTitle : "";
   const cleanedSnapTitle =
-    isUnloaded && meta?.snapshot?.title
+    isUnloaded && session.snapshot?.title
       ? isManualTitle
-        ? String(meta.snapshot.title).trim()
-        : cleanHarnessTitle(meta.snapshot.title, cleanOpts)
+        ? String(session.snapshot.title).trim()
+        : cleanHarnessTitle(session.snapshot.title, cleanOpts)
       : "";
   const snapTitleUsable =
     cleanedSnapTitle && !isAutoTabPlaceholder(cleanedSnapTitle, space?.name) ? cleanedSnapTitle : "";
 
   const resolvedTitle = isManualTitle
-    ? (tabNameChangedFromHost ? rawTabName : "") ||
-      (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
+    ? (session.title && !isAutoTabPlaceholder(session.title, space?.name) ? session.title : "") ||
       (tabNameUsable ? rawTabName : "") ||
-      meta?.title ||
+      session.title ||
       ""
     : agentKind === "agy"
       ? cleanedJsonlTitle ||
@@ -10776,14 +11338,14 @@ export function classifyThread(
     }
   }
 
-  const baseItem: ClassifiedThread = {
-    tabId: tab?.id || meta?.id,
-    spaceId: space?.id || meta?.spaceId,
+  const baseItem: ResolvedSession = {
+    tabId: tab?.id || session.id,
+    spaceId: space?.id || session.spaceId,
     machine,
     machineLabel,
     space,
     tab,
-    meta: meta || {},
+    session,
     title,
     isUntitled,
     promotedBranchTitle,
@@ -10796,42 +11358,61 @@ export function classifyThread(
     isScratch,
     isWorktree,
     pr,
-    // `null` when the daemon predates tracked PRs: ownership unknown, not "no PRs".
-    trackedPrs: Array.isArray(meta?.trackedPrs) ? meta.trackedPrs : null,
+    trackedPrs: Array.isArray(session.trackedPrs) ? session.trackedPrs : null,
     panes: panesOfTab,
+    shelf,
+    sidebarShelf,
+    residency: session.residency,
     isUnloaded,
-    settled: effectiveSettled,
-    settledAt: effectiveSettled ? meta?.settledAt || null : null,
+    settled,
+    settledAt: settled ? (session.settledAt ?? null) : null,
     pinned,
-    pinnedAt: meta?.pinnedAt || null,
+    pinnedAt: session.pinnedAt ?? null,
     archived,
-    archivedAt: meta?.archivedAt || null,
-    snoozedActive: effectiveSnoozed,
-    snoozedUntil: effectiveSnoozed ? meta?.snoozedUntil || null : null,
-    wokeFromSnooze: effectiveWoke,
+    archivedAt: session.archivedAt ?? null,
+    snoozedActive,
+    snoozedUntil: snoozedActive ? (session.snoozedUntil ?? null) : null,
+    wake: session.wake ?? null,
+    primaryAttention: session.primaryAttention ?? null,
+    isWokeAttention: session.primaryAttention?.kind === "woke",
     isWorkingNow,
-    withinHysteresis,
+    isAwaitingChildren,
+    canAwaitChildren,
+    withinHysteresis: Boolean(isWorkingNow && session.workingLeftAt != null),
     workingSince,
     statusSince,
+    isOwnBlocked,
     isBlocked,
     unread,
-    liveStatus,
-    statusKind,
-    statusMsg: meta?.statusMsg || null,
-    statusProgress: meta?.statusProgress ?? null,
+    ownActivity,
+    effectiveActivity,
+    statusKind: session.statusKind ?? null,
+    statusMsg: session.statusMsg ?? null,
+    statusProgress: session.statusProgress ?? null,
     badge,
-    shelf,
-    createdAt: meta?.createdAt || nowMs,
-    updatedAt: meta?.updatedAt || meta?.lastActivityAt || nowMs,
-    lastActivityAt: meta?.lastActivityAt || nowMs,
-    liveView,
-    children: liveView?.children || null,
-    guards: liveView?.guards || null,
-    attentionSource: liveView?.attentionSource || "none",
-    detachedFromTab: liveView?.detachedFromTab || null,
+    createdAt: session.createdAt || 0,
+    updatedAt: session.updatedAt || session.lastActivityAt || 0,
+    lastActivityAt: session.lastActivityAt || 0,
+    children: session.children || EMPTY_CHILDREN_ROLLUP,
+    recentFailedChildren: session.recentFailedChildren || [],
+    guards: session.guards || EMPTY_SESSION_GUARDS,
+    attentionSource: session.primaryAttention?.source || "none",
+    detachedFromTab: session.detachedFromTab ?? null,
   };
   baseItem.twoLine = isTwoLineCard(baseItem);
   return baseItem;
+}
+
+export function formatSessionClock(
+  item: ResolvedSession,
+  timestampFormat: string,
+  nowMs = Date.now()
+): { age: string; workDur: string; waitAge: string; snoozedLeft: string } {
+  const age = item.lastActivityAt ? formatRelativeAge(item.lastActivityAt, timestampFormat, nowMs) : "";
+  const workDur = item.workingSince ? formatDurationCompact(Math.max(0, nowMs - item.workingSince)) : "";
+  const waitAge = item.statusSince ? formatStatusAge(item.statusSince, nowMs) : "";
+  const snoozedLeft = item.snoozedUntil ? formatTimeLeft(item.snoozedUntil - nowMs) : "";
+  return { age, workDur, waitAge, snoozedLeft };
 }
 
 // =========================================================================
@@ -10884,9 +11465,8 @@ function getTabMachine(tabId: string): string | null {
   const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId)) as any;
   if (sp?.machine) return sp.machine;
   const st = getState();
-  const fromMeta = lookupThreadMeta(st.threads, tabId)?.snapshot?.machine ?? sp?.machine ?? null;
-  if (fromMeta) return fromMeta;
-  return null;
+  const sess = lookupSessionView(st.sessions, tabId);
+  return sess?.machine ?? sess?.snapshot?.machine ?? null;
 }
 
 function clearResumingEntry(tabId: string | null | undefined, metaKey: string): void {
@@ -10953,6 +11533,7 @@ function dispatchCompoundShelfTransition({
   shouldResume = false,
   outboxMethod,
   outboxParams,
+  intent,
   patch,
   dedupeKey,
   actionName = null,
@@ -10962,12 +11543,13 @@ function dispatchCompoundShelfTransition({
   shouldResume?: boolean;
   outboxMethod: string;
   outboxParams: Record<string, any>;
+  intent?: PendingIntent | null;
   patch: Record<string, any>;
   dedupeKey: string;
   actionName?: string | null;
   delegatedFromUi?: boolean;
 }): boolean | Promise<boolean> {
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   if (!shouldResume) {
@@ -10976,6 +11558,7 @@ function dispatchCompoundShelfTransition({
       method: outboxMethod,
       params: outboxParams,
       threadKey: metaKey,
+      intent,
       dedupeKey,
       patch,
     });
@@ -10987,6 +11570,7 @@ function dispatchCompoundShelfTransition({
       method: outboxMethod,
       params: outboxParams,
       threadKey: metaKey,
+      intent,
       dedupeKey,
       patch,
     });
@@ -11012,6 +11596,7 @@ function dispatchCompoundShelfTransition({
     tabId,
     metaKey,
     machine,
+    intent,
     patch,
     dormantPane: dormant?.pane ?? null,
   };
@@ -11026,8 +11611,8 @@ function dispatchCompoundShelfTransition({
     if (res && typeof res === "object") {
       markKeepDocWrite({ machine });
     }
-    if (res?.thread && typeof res.thread === "object") {
-      applyLifecycleThread(metaKey, machine, res.thread as ThreadMeta);
+    if (res?.session && typeof res.session === "object") {
+      applyLifecycleSession(metaKey, machine, res.session as SessionView);
     }
     if (!res || res.resumed === false) {
       clearFocusRetain(tabId);
@@ -11036,12 +11621,11 @@ function dispatchCompoundShelfTransition({
   });
 }
 
-function applyLifecycleThread(metaKey: string, machine: string | null, thread: ThreadMeta): void {
+function applyLifecycleSession(metaKey: string, machine: string | null, session: SessionView): void {
+  const norm = normalizeSessionView(session, machine == null, machine, metaKey);
+  if (!norm) return;
   mutateState((d) => {
-    const snapshot = thread.snapshot
-      ? { ...thread.snapshot, machine: machine ?? thread.snapshot.machine ?? null }
-      : null;
-    d.threads[metaKey] = { ...thread, id: metaKey, snapshot };
+    d.sessions[metaKey] = { ...norm, id: metaKey };
   });
 }
 
@@ -11075,11 +11659,11 @@ export function pinThread(
   noteUserShelfMove(tabId, ["pinned", "attn"]);
   const now = Date.now();
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const shouldResume = Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  const shouldResume = Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
   if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
@@ -11088,15 +11672,16 @@ export function pinThread(
     shouldResume,
     actionName: "pin",
     delegatedFromUi,
-    outboxMethod: "thread.pin",
+    outboxMethod: "session.pin",
     outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, pinned: true },
+    intent: { kind: "pin", pinned: true },
     dedupeKey: `pin:${metaKey}`,
     patch: {
+      shelf: "pinned",
       pinnedAt: now,
       snoozedUntil: null,
       snoozedAt: null,
-      wokeFromSnooze: false,
-      settled: false,
+      wake: null,
       settledAt: null,
       settledReason: null,
       settledWhileWorking: false,
@@ -11116,31 +11701,39 @@ export function unpinThread(tabId: string, skipConfirm = false): void {
     return;
   }
   noteUserShelfMove(tabId, ["active", "working"], ["pinned"]);
-  const machine = getTabMachine(tabId);
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   enqueueDaemonMutation({
-    method: "thread.pin",
+    method: "session.pin",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
-      tab_id: wireTabIdForMachine(tabId, machine),
+      tab_id: wireTabIdForMachine(metaKey, machine),
       pinned: false,
     },
-    threadKey: tabId,
-    dedupeKey: `pin:${tabId}`,
-    patch: { pinnedAt: null },
+    threadKey: metaKey,
+    intent: { kind: "pin", pinned: false },
+    dedupeKey: `pin:${metaKey}`,
+    patch: { shelf: "active", pinnedAt: null },
   });
 }
 
 export function settleThread(tabId: string, reason = "manual", opts: { cascade?: string | null } | null = null): void {
   noteUserShelfMove(tabId, ["settled"]);
   const now = Date.now();
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
   const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, null);
-  const isCurrentlyActive = status === "working" || status === "pending_approval" || status === "awaiting_input";
+  const effAct = existing?.effectiveActivity || status;
+  const isCurrentlyActive =
+    Boolean(existing?.isWorkingEffective) ||
+    effAct === "working" ||
+    effAct === "pending_approval" ||
+    effAct === "awaiting_input";
   const nextLastTurn = Math.max(existing?.lastTurn || 0, maxTurn || 0);
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, nextLastTurn);
   const activeTab = focused()?.tab;
@@ -11150,7 +11743,7 @@ export function settleThread(tabId: string, reason = "manual", opts: { cascade?:
   const extraParams: Record<string, any> = {};
   if (opts && typeof opts.cascade === "string" && opts.cascade) extraParams.cascade = opts.cascade;
   enqueueDaemonMutation({
-    method: "thread.settle",
+    method: "session.settle",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
       tab_id: wireTabIdForMachine(metaKey, machine),
@@ -11159,19 +11752,19 @@ export function settleThread(tabId: string, reason = "manual", opts: { cascade?:
       ...extraParams,
     },
     threadKey: metaKey,
+    intent: { kind: "settle", settled: true, reason },
     dedupeKey: `settle:${metaKey}`,
     patch: {
-      settled: true,
+      shelf: "settled",
       settledAt: now,
       settledReason: reason,
       settledWhileWorking: isCurrentlyActive,
-      ...(status && status !== "idle" ? { lastStatus: status } : {}),
       lastTurn: nextLastTurn,
       seenTurn: nextSeenTurn,
       unread: false,
       snoozedUntil: null,
       snoozedAt: null,
-      wokeFromSnooze: false,
+      wake: null,
       pinnedAt: null,
     },
   });
@@ -11182,11 +11775,11 @@ export function unsettleThread(
   { skipAutoResume = false, _delegatedFromUi = false }: { skipAutoResume?: boolean; _delegatedFromUi?: boolean } = {}
 ): boolean | Promise<boolean> {
   noteUserShelfMove(tabId, LIVE_SECS, ["settled"]);
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const shouldResume = !skipAutoResume && Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  const shouldResume = !skipAutoResume && Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
   if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
@@ -11195,15 +11788,16 @@ export function unsettleThread(
     shouldResume,
     actionName: "unsettle",
     delegatedFromUi: Boolean(_delegatedFromUi),
-    outboxMethod: "thread.settle",
+    outboxMethod: "session.settle",
     outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, settled: false, reason: null },
+    intent: { kind: "settle", settled: false },
     dedupeKey: `settle:${metaKey}`,
     patch: {
-      settled: false,
+      shelf: "active",
       settledAt: null,
       settledReason: null,
       settledWhileWorking: false,
-      wokeFromSnooze: false,
+      wake: null,
     },
   });
 }
@@ -11323,7 +11917,7 @@ export function requestSettleThread(
   reason = "manual"
 ): string | boolean | Promise<boolean> | void {
   if (!settled) return unsettleThread(tabId);
-  const view = getEffectiveThreadView(tabId);
+  const view = getSessionView(tabId);
   const viewActiveCount = view?.guards?.settleNeedsCascadeConfirm
     ? Number(view?.guards?.activeChildCount || 0) || (view?.children?.working || 0) + (view?.children?.attention || 0)
     : 0;
@@ -11352,9 +11946,9 @@ function resolveChildRpcTarget(tabId: string): { machine: string | null; rpcTabI
     };
   }
   const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId)) as any;
-  const exactMeta = getState().threads[tabId];
-  const machine = sp?.machine ?? exactMeta?.snapshot?.machine ?? null;
-  const targetKey = exactMeta?.id || tabId;
+  const exactSession = lookupSessionView(getState().sessions, tabId);
+  const machine = sp?.machine ?? exactSession?.machine ?? exactSession?.snapshot?.machine ?? null;
+  const targetKey = exactSession?.id || tabId;
   return {
     machine,
     rpcTabId: wireTabIdForMachine(targetKey, machine),
@@ -11432,13 +12026,13 @@ export async function reattachThread(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId) return false;
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   // herdr-app keeps the selected tab in memory, not in its layout doc. If the child tab is
   // still selected when the daemon drops it from the doc, herdr-app falls back to another tab.
   // Selecting the parent first leaves nothing to fall back from.
-  const rawParent = getEffectiveThreadView(tabId)?.detachedFromTab;
+  const rawParent = existing?.detachedFromTab;
   const parentKey = typeof rawParent === "string" && rawParent ? remoteScopedTabKey(machine, rawParent) : null;
   if (!internalOpts?._delegatedFromUi && parentKey) selectThread(parentKey);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
@@ -11467,22 +12061,25 @@ export async function reattachThread(
 export function snoozeThread(tabId: string, untilMs: number): void {
   noteUserShelfMove(tabId, ["snoozed"]);
   const now = Date.now();
-  const machine = getTabMachine(tabId);
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   if (!isDaemonConnected()) run("tab.settle", { id: tabId });
   enqueueDaemonMutation({
-    method: "thread.snooze",
+    method: "session.snooze",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
-      tab_id: wireTabIdForMachine(tabId, machine),
+      tab_id: wireTabIdForMachine(metaKey, machine),
       until_ms: untilMs,
     },
-    threadKey: tabId,
-    dedupeKey: `snooze:${tabId}`,
+    threadKey: metaKey,
+    intent: { kind: "snooze", untilMs },
+    dedupeKey: `snooze:${metaKey}`,
     patch: {
+      shelf: "snoozed",
       snoozedUntil: untilMs,
       snoozedAt: now,
-      wokeFromSnooze: false,
-      settled: false,
+      wake: null,
       settledAt: null,
       settledWhileWorking: false,
       pinnedAt: null,
@@ -11496,11 +12093,11 @@ export function wakeThread(
 ): boolean | Promise<boolean> {
   noteUserShelfMove(tabId, LIVE_SECS, ["snoozed"]);
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const shouldResume = Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  const shouldResume = Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
   if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
@@ -11509,14 +12106,15 @@ export function wakeThread(
     shouldResume,
     actionName: "wake",
     delegatedFromUi,
-    outboxMethod: "thread.wake",
+    outboxMethod: "session.wake",
     outboxParams: { ...toRpcTargetParams(target), tab_id: wireId },
+    intent: { kind: "wake" },
     dedupeKey: `snooze:${metaKey}`,
     patch: {
+      shelf: "active",
       snoozedUntil: null,
       snoozedAt: null,
-      wokeFromSnooze: false,
-      settled: false,
+      wake: null,
       settledAt: null,
       settledReason: null,
       settledWhileWorking: false,
@@ -11526,55 +12124,56 @@ export function wakeThread(
 
 export function dismissWoke(tabId: string): void {
   noteUserShelfMove(tabId, ["pinned", "active", "working"], ["attn"]);
-  const machine = getTabMachine(tabId);
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   enqueueDaemonMutation({
-    method: "thread.dismiss_woke",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
-    threadKey: tabId,
-    dedupeKey: `dismiss_woke:${tabId}`,
-    patch: { wokeFromSnooze: false },
+    method: "session.dismiss_woke",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(metaKey, machine) },
+    threadKey: metaKey,
+    intent: { kind: "dismiss_woke" },
+    dedupeKey: `dismiss_woke:${metaKey}`,
+    patch: { wake: null },
   });
 }
 
-// Legacy fallback for older peer daemons (<= v0.7.0) where RuntimeTick did not clear
-// `woke_from_snooze` on a new turn or working transition. Current daemons dismiss server-side.
-// Per woken tab: the thread's `turnStarts` when the tab was last seen without focus (or when the
-// alert first appeared while focused). A higher count while focused means the user started a new
-// turn in front of the alert, so the alert has served its purpose.
-const _wokeTurnBaseline = new Map<string, number>();
-
-export function dismissWokeOnNewTurn(focusedTabId: string | null): void {
-  const threads = getState().threads || {};
-  for (const id of _wokeTurnBaseline.keys()) {
-    if (!threads[id]?.wokeFromSnooze) _wokeTurnBaseline.delete(id);
-  }
-  for (const [id, meta] of Object.entries(threads)) {
-    if (!meta?.wokeFromSnooze) continue;
-    const starts = Number(meta.turnStarts) || 0;
-    const base = _wokeTurnBaseline.get(id);
-    if (id === focusedTabId && base !== undefined) {
-      if (starts > base) {
-        _wokeTurnBaseline.delete(id);
-        dismissWoke(id);
-      }
-      continue;
-    }
-    _wokeTurnBaseline.set(id, starts);
-  }
+export function awaitChildrenThread(tabId: string, awaiting = true): void {
+  noteUserShelfMove(tabId, awaiting ? ["working"] : ["active"], awaiting ? ["active", "attn"] : ["working"]);
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  enqueueDaemonMutation({
+    method: "session.await_children",
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(metaKey, machine),
+      awaiting,
+    },
+    threadKey: metaKey,
+    intent: { kind: "await_children", awaiting },
+    dedupeKey: `await_children:${metaKey}`,
+    patch: { awaitingChildrenSince: awaiting ? Date.now() : null, isWorkingEffective: awaiting },
+  });
 }
 
 export function markUnread(tabId: string, unread = true): void {
   // Mark unread moves a row into Needs attention only from a live section, not out of a snooze.
   if (unread) noteUserShelfMove(tabId, ["attn"], ["pinned", "active", "working"]);
   else noteUserShelfMove(tabId, ["pinned", "active", "working"], ["attn"]);
-  const machine = getTabMachine(tabId);
-  const existing = getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const nextSeenTurn = !unread ? existing?.lastTurn || 0 : undefined;
   enqueueDaemonMutation({
-    method: "thread.mark_unread",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), unread },
-    threadKey: tabId,
-    dedupeKey: `mark_unread:${tabId}`,
+    method: "session.mark_unread",
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(metaKey, machine),
+      unread,
+    },
+    threadKey: metaKey,
+    intent: { kind: "mark_unread", unread, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
+    dedupeKey: `mark_unread:${metaKey}`,
     patch: unread
       ? { unread: true }
       : { unread: false, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
@@ -11588,8 +12187,8 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
     notify({ title: t("notify.cannotArchiveTitle"), body: t("notify.cannotArchiveBody"), level: "warning" });
     return;
   }
-  const liveView = getEffectiveThreadView(tabId);
-  if (liveView?.guards?.canArchive === false || countLiveDescendantsFromCore(tabId, { busyOnly: false }) > 0) {
+  const existing = lookupSessionView(getState().sessions, tabId);
+  if (existing?.guards?.canArchive === false || countLiveDescendantsFromCore(tabId, { busyOnly: false }) > 0) {
     notify({ title: t("notify.cannotArchiveTitle"), body: t("notify.cannotArchiveChildrenBody"), level: "warning" });
     return;
   }
@@ -11602,28 +12201,30 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
     });
     return;
   }
-  const machine = getTabMachine(tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const now = Date.now();
-  const existing = getState().threads[tabId];
   const nextSettledAt = existing?.settledAt || now;
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, existing?.lastTurn || 0);
   enqueueDaemonMutation({
-    method: "thread.archive",
+    method: "session.archive",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
-      tab_id: wireTabIdForMachine(tabId, machine),
+      tab_id: wireTabIdForMachine(metaKey, machine),
       archived: true,
     },
-    threadKey: tabId,
-    dedupeKey: `archive:${tabId}`,
+    threadKey: metaKey,
+    intent: { kind: "archive", archived: true },
+    dedupeKey: `archive:${metaKey}`,
     patch: {
+      shelf: "archived",
       archivedAt: now,
-      settled: true,
       settledAt: nextSettledAt,
       unread: false,
       seenTurn: nextSeenTurn,
       pinnedAt: null,
       snoozedUntil: null,
+      wake: null,
     },
   });
 }
@@ -11633,12 +12234,12 @@ export function unarchiveThread(
   opts: { _delegatedFromUi?: boolean } | null = null
 ): boolean | Promise<boolean> {
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
   const tabInSpaces = spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
-  const shouldResume = Boolean((isRawThreadUnloaded(metaKey, existing) || !tabInSpaces) && ms.autoResumeOnUnsettle);
+  const shouldResume = Boolean((isRawSessionUnloaded(metaKey, existing) || !tabInSpaces) && ms.autoResumeOnUnsettle);
   if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
@@ -11647,10 +12248,11 @@ export function unarchiveThread(
     shouldResume,
     actionName: "unarchive",
     delegatedFromUi,
-    outboxMethod: "thread.archive",
+    outboxMethod: "session.archive",
     outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, archived: false },
+    intent: { kind: "archive", archived: false },
     dedupeKey: `archive:${metaKey}`,
-    patch: { archivedAt: null, settled: false, settledAt: null },
+    patch: { shelf: "active", archivedAt: null, settledAt: null },
   });
 }
 
@@ -11671,9 +12273,9 @@ export async function deleteThread(
     return false;
   }
   const st = getState();
-  const m = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
+  const m = lookupSessionView(st.sessions, tabId);
   const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId)) as any;
-  const machine: string | null = spaceObj?.machine ?? m?.snapshot?.machine ?? null;
+  const machine: string | null = spaceObj?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
   const termIds = panes()
     .filter((p) => p.tab === tabId && p.terminal)
     .map((p) => p.terminal)
@@ -11689,7 +12291,7 @@ export async function deleteThread(
   markKeepDocWrite({ machine });
   try {
     const res = (await sendDaemonRpc(
-      (c) => c.deleteThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)),
+      (c) => c.deleteSession(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)),
       { directAsync: true } as any
     )) as Record<string, any> | null;
     if (res && typeof res === "object") {
@@ -11725,8 +12327,8 @@ export async function deleteThread(
     if (u.viewingSettledTab === tabId) u.viewingSettledTab = null;
   });
   mutateState((draft) => {
-    delete draft.threads[tabId];
-    if (m?.id && m.id !== tabId) delete draft.threads[m.id];
+    delete draft.sessions[tabId];
+    if (m?.id && m.id !== tabId) delete draft.sessions[m.id];
   });
   _pendingDeletedTabs.add(tabId);
   if (m?.id && m.id !== tabId) _pendingDeletedTabs.add(m.id);
@@ -11745,8 +12347,8 @@ export function selectThread(tabId: string): void {
       run("layout.show", { id: "panel" });
     }
   }
-  const meta = lookupThreadMeta(st.threads, tabId);
-  const nextViewing = meta?.settled ? tabId : null;
+  const sess = lookupSessionView(st.sessions, tabId);
+  const nextViewing = sess?.shelf === "settled" ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
     setUi({ viewingSettledTab: nextViewing });
   }
@@ -11772,8 +12374,8 @@ export async function unloadThread(
 ): Promise<boolean> {
   const delegatedFromUi = Boolean(internalOpts?._delegatedFromUi);
   const st = getState();
-  const meta = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
-  const metaKey = meta?.id || tabId;
+  const sess = lookupSessionView(st.sessions, tabId);
+  const metaKey = sess?.id || tabId;
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termPanes = tabPanes.filter((p) => p.terminal);
   const endUnloadFlight = (): void => {
@@ -11797,7 +12399,7 @@ export async function unloadThread(
   }
 
   const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId)) as any;
-  const machine: string | null = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
+  const machine: string | null = spaceObj?.machine ?? sess?.machine ?? sess?.snapshot?.machine ?? null;
   if (typeof checking === "function" && checking()) {
     if (delegatedFromUi) endUnloadFlight();
     return false;
@@ -11817,7 +12419,7 @@ export async function unloadThread(
 
   const res = await callLifecycleMutation(
     entry,
-    "thread.unload",
+    "session.unload",
     {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
       tab_id: wireTabIdForMachine(metaKey, machine),
@@ -11827,10 +12429,11 @@ export async function unloadThread(
   );
   if (res && typeof res === "object" && "unloaded" in res) {
     markKeepDocWrite({ machine });
-    if (res.thread && typeof res.thread === "object") applyLifecycleThread(metaKey, machine, res.thread as ThreadMeta);
+    if (res.session && typeof res.session === "object")
+      applyLifecycleSession(metaKey, machine, res.session as SessionView);
     if (!res.unloaded) {
       clearFocusRetain(tabId);
-      const view = getEffectiveThreadView(tabId);
+      const view = getSessionView(tabId);
       const hasLiveChildren =
         view?.guards?.archiveBlockedReason === "children_active" ||
         view?.children?.items?.some((child: ChildAgentRef) => child && child.termState !== "finished");
@@ -11859,8 +12462,8 @@ export async function resumeThread(
     if (typeof opts?.[key] === "boolean") cleanWireOpts[key] = opts[key];
   }
   const st = getState();
-  const meta = lookupThreadMeta(st.threads, tabId);
-  const metaKey = meta?.id || tabId;
+  const sess = lookupSessionView(st.sessions, tabId);
+  const metaKey = sess?.id || tabId;
   const tabPanes = panes().filter((p) => p.tab === tabId || normalizeTabId(p.tab) === normalizeTabId(tabId));
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const hasLiveTerm = tabPanes.some((p) => p.terminal && termMap.get(p.terminal)?.state !== "finished");
@@ -11879,14 +12482,15 @@ export async function resumeThread(
   const spFallback = spaces().find((sp) =>
     sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId))
   ) as any;
-  const machine: string | null = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
+  const machine: string | null =
+    sess?.machine ?? sess?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
   const mergedSnapshot = {
     ...(fallbackSnapshot || {}),
-    ...(meta?.snapshot || {}),
-    cwd: meta?.snapshot?.cwd || fallbackSnapshot?.cwd || spFallback?.folder || "",
+    ...(sess?.snapshot || {}),
+    cwd: sess?.snapshot?.cwd || fallbackSnapshot?.cwd || spFallback?.folder || "",
     machine,
-    branch: meta?.snapshot?.branch || fallbackSnapshot?.branch || spFallback?.branch || null,
-    title: meta?.snapshot?.title || meta?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
+    branch: sess?.snapshot?.branch || fallbackSnapshot?.branch || spFallback?.branch || null,
+    title: sess?.snapshot?.title || sess?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
   };
   const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0] || null;
 
@@ -11915,7 +12519,7 @@ export async function resumeThread(
 
   const res = await callLifecycleMutation(
     entry,
-    "thread.resume",
+    "session.resume",
     {
       ...toRpcTargetParams(resolveDaemonTarget(machine)),
       tab_id: wireTabIdForMachine(metaKey, machine),
@@ -11924,8 +12528,8 @@ export async function resumeThread(
     },
     delegatedFromUi
   );
-  if (res?.thread && typeof res.thread === "object") {
-    applyLifecycleThread(metaKey, machine, res.thread as ThreadMeta);
+  if (res?.session && typeof res.session === "object") {
+    applyLifecycleSession(metaKey, machine, res.session as SessionView);
   }
   if (!res || res.resumed === false) {
     clearFocusRetain(tabId);
@@ -12044,7 +12648,7 @@ export function syncHostChrome(
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
   const focusRes = reconcileFocusRetain(nextState, activeFocused, allSpaces, panesArg, termsArg);
-  const bannerModel = computeBannerModel(nextState, activeFocused, allSpaces, panesArg);
+  const bannerModel = resolveBannerViewModel(nextState, activeFocused, allSpaces, panesArg);
   const bannerNeeded = Boolean(bannerModel.visible);
   const lTree = layout() as Record<string, any> | null | undefined;
   const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
@@ -12136,15 +12740,14 @@ export function syncHostChrome(
   }
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
-  const allThreadEntries = Object.entries(nextState.threads || {});
-  const workingCount = allThreadEntries.filter(([id, m]) => {
-    const ch = nextState.liveViews?.[id]?.children;
-    return m?.lastStatus === "working" || (ch?.working || 0) > 0;
-  }).length;
-  const blockedCount = allThreadEntries.filter(([id, m]) => {
-    const ch = nextState.liveViews?.[id]?.children;
-    return m?.lastStatus === "pending_approval" || m?.lastStatus === "awaiting_input" || (ch?.attention || 0) > 0;
-  }).length;
+  const allSessions = Object.values(nextState.sessions || {});
+  const workingCount = allSessions.filter((sess) => Boolean(sess?.isWorkingEffective)).length;
+  const blockedCount = allSessions.filter(
+    (sess) =>
+      sess?.effectiveActivity === "pending_approval" ||
+      sess?.effectiveActivity === "awaiting_input" ||
+      (sess?.children?.attention || 0) > 0
+  ).length;
   const nextBadge = blockedCount > 0 ? `${blockedCount}` : workingCount > 0 ? `${workingCount}` : null;
   const g = globalThis as Record<string, any>;
   if (nextBadge !== g.__keepLastBadge) {
@@ -12153,16 +12756,16 @@ export function syncHostChrome(
   }
 
   const ctx = activeTabId ? resolveTabContext(activeTabId, { exactFirst: true }) : null;
-  const curMeta = ctx?.meta || (activeTabId ? nextState.threads?.[activeTabId] : null);
+  const curSession = ctx?.session || (activeTabId ? lookupSessionView(nextState.sessions, activeTabId) : null);
   let nextTitle = "Herdr Keep";
   if (homeOpen) {
     const homeProj = findUnifiedProjectByKey(nextState.ui?.projectHomeKey, nextState, allSpaces, getSettings());
     if (homeProj) {
       nextTitle = `${homeProj.name} — Herdr Keep`;
     }
-  } else if (curMeta) {
-    const spObj = ctx?.space || allSpaces.find((x) => x.id === curMeta.spaceId);
-    nextTitle = `${curMeta.title} — ${spObj?.name || "Herdr Keep"}`;
+  } else if (curSession) {
+    const spObj = ctx?.space || allSpaces.find((x) => x.id === curSession.spaceId);
+    nextTitle = `${curSession.title} — ${spObj?.name || "Herdr Keep"}`;
   }
   if (nextTitle !== g.__keepLastWinTitle) {
     g.__keepLastWinTitle = nextTitle;
@@ -12729,19 +13332,21 @@ export function handleUndoToast(): void {
   clearToast();
   if (act.type === "restore_thread_meta" && act.prev) {
     const machine = getTabMachine(act.tabId);
-    if (!isDaemonConnected() && !act.prev.settled) run("tab.unsettle", { id: act.tabId });
+    const wasSettled = Boolean(act.prev.settled ?? act.prev.shelf === "settled");
+    if (!isDaemonConnected() && !wasSettled) run("tab.unsettle", { id: act.tabId });
     enqueueDaemonMutation({
-      method: "thread.settle",
+      method: "session.settle",
       params: {
         ...toRpcTargetParams(resolveDaemonTarget(machine)),
         tab_id: wireTabIdForMachine(act.tabId, machine),
-        settled: Boolean(act.prev.settled),
+        settled: wasSettled,
         reason: act.prev.settledReason || null,
       },
       threadKey: act.tabId,
+      intent: { kind: "settle", settled: wasSettled, reason: act.prev.settledReason || null },
       dedupeKey: `settle:${act.tabId}`,
       patch: {
-        settled: Boolean(act.prev.settled),
+        shelf: wasSettled ? "settled" : "active",
         settledAt: act.prev.settledAt ?? null,
         settledReason: act.prev.settledReason ?? null,
         settledWhileWorking: Boolean(act.prev.settledWhileWorking),

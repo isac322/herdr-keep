@@ -14,7 +14,7 @@ import {
   flexTruncateText,
   getState,
   isProjectHomeOpen,
-  getEffectiveThreadView,
+  getSessionView,
   resolveFocusedTab,
   resolveSubtabChildren,
   showSubAgent,
@@ -195,7 +195,7 @@ export default class KeepSubtabs extends View {
         return div().id("keep-subtabs-empty").w_full().h(0);
       }
 
-      const view = getEffectiveThreadView(tab.id, st);
+      const view = getSessionView(tab.id, st);
       const children: SubtabChild[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
       const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
       const fileStage = getThreadFileStage(tab.id);

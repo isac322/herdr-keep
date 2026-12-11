@@ -312,11 +312,12 @@ export default class KeepPullRequests extends View {
                         return true;
                       };
                       let matchTabId: string | null = null;
-                      const bySnap = Object.values(st.threads || {}).find(
+                      const bySnap = Object.values(st.sessions || {}).find(
                         (m) =>
-                          !m.settled &&
+                          m.shelf !== "settled" &&
+                          m.shelf !== "archived" &&
                           (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName) &&
-                          matchesRepo(m.snapshot?.machine ?? null, m.snapshot?.cwd)
+                          matchesRepo(m.machine ?? m.snapshot?.machine ?? null, m.snapshot?.cwd)
                       );
                       if (bySnap?.id) {
                         matchTabId = bySnap.id;
@@ -327,7 +328,10 @@ export default class KeepPullRequests extends View {
                           const branch = gi?.branch || sp.branch || null;
                           if (branch !== pr.headRefName) continue;
                           if (!matchesRepo(m, gi?.root || sp.folder)) continue;
-                          const liveTab = (sp.tabs || []).find((tb) => !st.threads?.[tb.id]?.settled);
+                          const liveTab = (sp.tabs || []).find((tb) => {
+                            const sObj = st.sessions?.[tb.id];
+                            return sObj?.shelf !== "settled" && sObj?.shelf !== "archived";
+                          });
                           if (liveTab?.id) {
                             matchTabId = liveTab.id;
                             break;

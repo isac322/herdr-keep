@@ -1,23 +1,19 @@
+use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
 use crate::domain::path::{
     canonical_existing_path_for_compare, canonical_folder_key, normalize_folder,
+};
+use crate::domain::session::{
+    SessionAggregate, SessionAutomationPolicy, SessionEvent, SnoozeWakePolicy, TransitionCtx,
+    UnloadEligibility, WORKING_HYSTERESIS_MAX_MS,
 };
 pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::terminal_tree::{
-    descendant_tabs_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
-    LiveTerminalForest,
-};
-use crate::domain::thread::{
-    apply_event, ShelfState, SnoozeWakePolicy, ThreadEvent, ThreadState, TransitionCtx,
-};
-use crate::domain::DomainError;
-use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
-use crate::protocol::EventBus;
+use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
+use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
 use crate::store::{now_ms, MutationPolicy, Store};
-use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
@@ -26,9 +22,10 @@ use crate::workers::pending_prs::{
     PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
 };
 use crate::workers::reconciler::{
-    delete_local_thread_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
-    reconcile_local_with_forest, resume_local_thread_locked, unload_local_thread_locked,
-    CompoundResumeSpec, OrphanFlushOutcome, ReconcileState, ORPHAN_CLEANUP_BATCH_LIMIT,
+    delete_local_session_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
+    reconcile_local_with_coordinator, resume_local_session_locked,
+    session_views_equal_ignoring_epoch, unload_local_session_locked, CompoundResumeSpec,
+    OrphanFlushOutcome, ReconcileState, ORPHAN_CLEANUP_BATCH_LIMIT,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -41,7 +38,7 @@ use tracing::Instrument;
 pub struct DeadlineEvalCtx {
     pub snap: Arc<CoreSnapshot>,
     pub settings: Map<String, Value>,
-    pub threads: BTreeMap<String, ThreadRecord>,
+    pub sessions: BTreeMap<String, SessionAggregate>,
     pub evaluated_at_ms: i64,
 }
 
@@ -72,13 +69,12 @@ fn pr_settle_reason_of(p: &TabPendingSummary) -> Option<&'static str> {
         "pr_closed"
     })
 }
-pub(crate) fn resolve_thread_cwd(
-    meta: &ThreadRecord,
+pub(crate) fn resolve_session_cwd(
+    meta: &SessionAggregate,
     tab_panes: &[&CorePane],
     space_folder: &str,
 ) -> String {
-    meta.snapshot
-        .as_ref()
+    meta.snapshot()
         .map(|s| s.cwd.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -90,7 +86,7 @@ pub(crate) fn resolve_thread_cwd(
         .unwrap_or_else(|| space_folder.to_string())
 }
 
-pub(crate) fn resolve_thread_workspace_root(
+pub(crate) fn resolve_session_workspace_root(
     thread_cwd: &str,
     gi: Option<&GitInfoRecord>,
 ) -> String {
@@ -139,13 +135,12 @@ async fn git_common_dir(cwd: &str) -> Option<String> {
 /// Pushes a managed tab's `pre-push` hook claimed (exactly, by terminal) are skipped, whether its label is
 /// already ingested or still on the terminal. Pushes that could not be judged yet are retried briefly.
 async fn attribute_observed_pushes(
-    store: &Store,
+    coordinator: &SessionCoordinator,
     core_client: &CoreClient,
     git_pr: &GitPrWorker,
-    tab_locks: &TabLockRegistry,
-    events: Option<&EventBus>,
-    core_id: &str,
 ) {
+    let store = coordinator.store();
+    let tab_locks = coordinator.tab_locks();
     let now = now_ms();
     let pushes: Vec<ObservedPush> = git_pr
         .take_observed_pushes()
@@ -171,7 +166,7 @@ async fn attribute_observed_pushes(
         );
         return;
     }
-    let threads = store.list_threads().unwrap_or_default();
+    let sessions = store.list_sessions().unwrap_or_default();
     let recorded = store.list_pending_prs().unwrap_or_default();
     // Per tab, its panes with a live terminal: (directory, busy since, push-command window). A pane without a
     // running terminal (dormant) cannot have pushed. A busy pane whose start the core did not report gives no
@@ -181,7 +176,7 @@ async fn attribute_observed_pushes(
     let mut managed_terms = Vec::new();
     for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
         for tab in &sp.tabs {
-            let Some(thread) = threads.get(&tab.id) else {
+            let Some(sess) = sessions.get(&tab.id) else {
                 continue;
             };
             let mut panes = Vec::new();
@@ -218,7 +213,7 @@ async fn attribute_observed_pushes(
                 panes.push((cwd, busy_since, window));
             }
             if !panes.is_empty() {
-                tabs.push((tab.id.clone(), thread.created_at, panes));
+                tabs.push((tab.id.clone(), sess.created_at(), panes));
             }
         }
     }
@@ -325,16 +320,14 @@ async fn attribute_observed_pushes(
             retry.push(push);
             continue;
         };
-        if let Err(e) = store.record_pending_push(
-            &tab_id,
-            &push.repo,
-            &push.branch,
-            &push.sha,
-            push.at,
-            core_id,
-            events,
-        ) {
-            tracing::warn!(error = %e, tab_id, "failed to record observed push");
+        match store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at) {
+            Ok(Some((agg, prs, _ev, ticket))) => {
+                coordinator.publish_session_refresh(&agg, prs, ticket).await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, tab_id, "failed to record observed push");
+            }
         }
     }
     git_pr.requeue_observed_pushes(retry);
@@ -494,13 +487,13 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
 }
 
 pub async fn run_storage_cleanup(
-    store: &Store,
+    coordinator: &SessionCoordinator,
     core_client: &CoreClient,
-    events: &EventBus,
-    core_id: &str,
-    tab_locks: &TabLockRegistry,
     force: bool,
 ) -> Value {
+    let store = coordinator.store();
+    let tab_locks = coordinator.tab_locks();
+    let core_id = coordinator.current_core_id();
     let span = tracing::info_span!("worker.scheduler.cleanup", force = force);
     async move {
     let settings = store.get_settings_map().unwrap_or_default();
@@ -514,7 +507,7 @@ pub async fn run_storage_cleanup(
     }
 
     let snap = core_client.snapshot().await;
-    let threads = store.list_threads().unwrap_or_default();
+    let sessions = store.list_sessions().unwrap_or_default();
     let git_cache = store.list_git_cache().unwrap_or_default();
     let pr_cache = store.list_pr_cache().unwrap_or_default();
     let now = now_ms();
@@ -535,23 +528,23 @@ pub async fn run_storage_cleanup(
         }
         let norm_sp = normalize_folder(&sp.folder);
         for tab in &sp.tabs {
-            let Some(meta) = threads.get(&tab.id).cloned() else {
+            let Some(meta) = sessions.get(&tab.id).cloned() else {
                 continue;
             };
             let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
             let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
-            if has_busy_pane || meta.pinned_at.is_some() || descendant_tabs.live.contains(&tab.id) {
+            if has_busy_pane || meta.is_pinned() || descendant_tabs.live.contains(&tab.id) {
                 kept += 1;
                 continue;
             }
 
-            let folder = resolve_thread_cwd(&meta, &tab_panes, &sp.folder);
+            let folder = resolve_session_cwd(&meta, &tab_panes, &sp.folder);
             let norm_folder = normalize_folder(&folder);
             let gi = git_cache
                 .get(&format!("local::{}", norm_folder))
                 .or_else(|| git_cache.get(&format!("local::{}", folder)))
                 .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
-            let ws_root = resolve_thread_workspace_root(&folder, gi);
+            let ws_root = resolve_session_workspace_root(&folder, gi);
             let main_root = gi.and_then(|g| {
                 main_repo_root_from_common_dir(&g.root, g.common_dir.as_deref())
             });
@@ -586,20 +579,19 @@ pub async fn run_storage_cleanup(
                 .and_then(|v| v.as_str())
                 .unwrap_or("uncommitted-changes");
 
-            let inactive_days = (now - meta.last_activity_at.max(meta.updated_at)) as f64 / 86_400_000.0;
-            let settled_days = if meta.settled {
-                meta.settled_at.map(|sa| (now - sa) as f64 / 86_400_000.0).unwrap_or(-1.0)
-            } else {
-                -1.0
-            };
+            let inactive_days = (now - meta.last_activity_at().max(meta.updated_at())) as f64 / 86_400_000.0;
+            let settled_days = meta
+                .settled_at()
+                .map(|sa| (now - sa) as f64 / 86_400_000.0)
+                .unwrap_or(-1.0);
 
-            let is_settled_or_archived = meta.settled || meta.archived_at.is_some();
+            let is_settled_or_archived = meta.is_settled() || meta.is_archived();
             let settled_grace_days = eff_rule
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
                 .filter(|&d| d > 0.0);
             let unchanged_grace_ok = settled_grace_days
-                .map(|d| settled_days >= d || meta.archived_at.is_some())
+                .map(|d| settled_days >= d || meta.is_archived())
                 .unwrap_or(true);
 
             let mut reason: Option<&str> = None;
@@ -607,7 +599,7 @@ pub async fn run_storage_cleanup(
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
             {
-                if meta.settled && settled_days >= d {
+                if is_settled_or_archived && settled_days >= d {
                     reason = Some("settled-days");
                 }
             }
@@ -644,25 +636,25 @@ pub async fn run_storage_cleanup(
 
             let Some(match_reason) = reason else { continue };
             let tab_guard = tab_locks.lock(&tab.id).await;
-            let Some(cur_meta) = store.get_thread(&tab.id).ok().flatten() else {
+            let Some((cur_meta, _)) = store.get_session(&tab.id).ok().flatten() else {
                 continue;
             };
-            if cur_meta.pinned_at.is_some()
+            if cur_meta.is_pinned()
                 || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &tab.id)
             {
                 kept += 1;
                 continue;
             }
-            let cur_settled_or_archived = cur_meta.settled || cur_meta.archived_at.is_some();
+            let cur_settled_or_archived = cur_meta.is_settled() || cur_meta.is_archived();
 
-            // `CleanupArchive` only archives settled threads. Skip before touching the
-            // worktree on disk so an active/snoozed thread matching `worktreeAfterDays`
+            // `CleanupArchive` only archives settled sessions. Skip before touching the
+            // worktree on disk so an active/snoozed session matching `worktreeAfterDays`
             // never loses its workspace while staying unarchived.
             if action == "archive_thread" && !cur_settled_or_archived {
                 kept += 1;
                 entries.push(json!({
                     "tabId": tab.id,
-                    "title": cur_meta.title,
+                    "title": cur_meta.title(),
                     "outcome": "kept",
                     "reason": "not-settled",
                 }));
@@ -675,7 +667,7 @@ pub async fn run_storage_cleanup(
                         let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
                         if !rm_ok {
                             kept += 1;
-                            entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": wt_reason }));
+                            entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": wt_reason }));
                             continue;
                         }
                         removed_worktree = true;
@@ -689,7 +681,7 @@ pub async fn run_storage_cleanup(
                         kept += 1;
                         entries.push(json!({
                             "tabId": tab.id,
-                            "title": cur_meta.title,
+                            "title": cur_meta.title(),
                             "outcome": "kept",
                             "reason": "workspace-inaccessible",
                         }));
@@ -701,12 +693,10 @@ pub async fn run_storage_cleanup(
             }
 
             if action == "delete_thread" {
-                if delete_local_thread_locked(
+                if delete_local_session_locked(
                     &tab_guard,
-                    store,
+                    coordinator,
                     core_client,
-                    events,
-                    core_id,
                     &tab.id,
                     true,
                 )
@@ -714,27 +704,25 @@ pub async fn run_storage_cleanup(
                 .is_ok()
                 {
                     removed += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "delete_thread", "reason": match_reason }));
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "delete_thread", "reason": match_reason }));
                 }
             } else if action == "archive_thread" {
-                if cur_meta.archived_at.is_some() {
+                if cur_meta.is_archived() {
                     if !removed_worktree {
                         continue;
                     }
-                    if !cur_meta.unloaded {
-                        let _ = unload_local_thread_locked(
+                    if !cur_meta.is_dormant() {
+                        let _ = unload_local_session_locked(
                             &tab_guard,
-                            store,
+                            coordinator,
                             core_client,
-                            events,
-                            core_id,
                             &tab.id,
                             true,
                         )
                         .await;
                     }
                     removed += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
                 } else {
                     let ctx = TransitionCtx {
                         now_ms: now,
@@ -742,55 +730,50 @@ pub async fn run_storage_cleanup(
                         snooze_wake_policy: SnoozeWakePolicy::default(),
                     };
                     let mut archived_now = false;
-                    let _ = store.transition_thread(
-                        core_id,
-                        &tab.id,
-                        MutationPolicy::ExistingOnly,
-                        Some(events),
-                        |opt| {
-                            let st = opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                            let out = apply_event(&st, ThreadEvent::CleanupArchive, &ctx)?;
-                            archived_now =
-                                out.changed && matches!(out.next.shelf, ShelfState::Archived { .. });
-                            Ok((out.next, out.changed))
-                        },
-                    );
-                    if archived_now {
-                        let _ = unload_local_thread_locked(
+                    if let Ok(applied) = coordinator
+                        .apply_locked(
                             &tab_guard,
-                            store,
+                            &tab.id,
+                            MutationPolicy::ExistingOnly,
+                            &ctx,
+                            |_| Ok((None, SessionEvent::CleanupArchive)),
+                        )
+                        .await
+                    {
+                        archived_now = applied.changed && applied.aggregate.is_archived();
+                    }
+                    if archived_now {
+                        let _ = unload_local_session_locked(
+                            &tab_guard,
+                            coordinator,
                             core_client,
-                            events,
-                            core_id,
                             &tab.id,
                             true,
                         )
                         .await;
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "archive_thread", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "archive_thread", "reason": match_reason }));
                     } else if removed_worktree {
-                        if !cur_meta.unloaded {
-                            let _ = unload_local_thread_locked(
+                        if !cur_meta.is_dormant() {
+                            let _ = unload_local_session_locked(
                                 &tab_guard,
-                                store,
+                                coordinator,
                                 core_client,
-                                events,
-                                core_id,
                                 &tab.id,
                                 true,
                             )
                             .await;
                         }
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
                     } else {
                         kept += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": "archive-skipped" }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": "archive-skipped" }));
                     }
                 }
             } else {
                 removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
             }
         }
     }
@@ -803,10 +786,12 @@ pub async fn run_storage_cleanup(
             "entries": entries.into_iter().take(30).collect::<Vec<_>>()
         }
     });
-    let _ = events.send(DomainEvent::CleanupStatus {
-        core_id: core_id.to_string(),
-        cleanup: cleanup_val.clone(),
-    });
+    if let Some(events) = coordinator.events() {
+        let _ = events.send(DomainEvent::CleanupStatus {
+            core_id,
+            cleanup: cleanup_val.clone(),
+        });
+    }
     cleanup_val
     }
     .instrument(span)
@@ -814,26 +799,17 @@ pub async fn run_storage_cleanup(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_deadlines_with_ctx(
-    store: &Store,
+    coordinator: &SessionCoordinator,
     core_client: &CoreClient,
-    events: &EventBus,
-    core_id: &str,
     app_home: &Path,
-    tab_locks: &TabLockRegistry,
-    forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
     let evaluated_at_ms = shared_ctx.as_ref().map(|c| c.evaluated_at_ms);
     evaluate_deadlines_inner(
-        store,
+        coordinator,
         core_client,
-        events,
-        core_id,
         app_home,
-        tab_locks,
-        forest,
         shared_ctx,
         evaluated_at_ms,
         None,
@@ -841,19 +817,17 @@ pub async fn evaluate_deadlines_with_ctx(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn evaluate_deadlines_inner(
-    store: &Store,
+    coordinator: &SessionCoordinator,
     core_client: &CoreClient,
-    events: &EventBus,
-    core_id: &str,
     app_home: &Path,
-    tab_locks: &TabLockRegistry,
-    forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
     reconcile_evaluated_at_ms: Option<i64>,
-    mut last_live_views: Option<&mut BTreeMap<String, EffectiveThreadView>>,
+    mut last_live_views: Option<&mut BTreeMap<String, SessionView>>,
 ) -> Option<i64> {
+    let store = coordinator.store();
+    let tab_locks = coordinator.tab_locks();
+    let forest = coordinator.forest();
     let span = tracing::info_span!(
         "worker.scheduler.evaluate_deadlines",
         woken = tracing::field::Empty,
@@ -865,17 +839,18 @@ async fn evaluate_deadlines_inner(
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
-        let (settings, snap, threads, shared_evaluated_at) = match shared_ctx {
+        let needs_forest_rebuild = shared_ctx.is_none();
+        let (settings, snap, sessions, shared_evaluated_at) = match shared_ctx {
             Some(ctx) => (
                 ctx.settings,
                 ctx.snap,
-                ctx.threads,
+                ctx.sessions,
                 reconcile_evaluated_at_ms.or(Some(ctx.evaluated_at_ms)),
             ),
             None => (
                 store.get_settings_map().unwrap_or_default(),
                 core_client.snapshot().await,
-                store.list_threads().unwrap_or_default(),
+                store.list_sessions().unwrap_or_default(),
                 reconcile_evaluated_at_ms,
             ),
         };
@@ -909,14 +884,27 @@ async fn evaluate_deadlines_inner(
             Some(v) => v.as_i64().filter(|&d| d > 0),
             None => Some(7),
         };
-        let hysteresis_ms = settings
-            .get("workingHysteresisMs")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(2000)
-            .clamp(0, 60_000);
-        let snooze_wake_policy =
-            SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
-        let keep_prs = keep_open_prs_setting(&settings);
+        let tctx = TransitionCtx {
+            now_ms: now,
+            working_hysteresis_ms: settings
+                .get("workingHysteresisMs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(2000)
+                .clamp(0, WORKING_HYSTERESIS_MAX_MS),
+            snooze_wake_policy: SnoozeWakePolicy::from_wire(
+                settings.get("snoozeWakePolicy").and_then(|v| v.as_str()),
+            ),
+        };
+        let policy = SessionAutomationPolicy {
+            working_hysteresis_ms: tctx.working_hysteresis_ms,
+            auto_settle_on_merge,
+            auto_settle_days,
+            keep_open_prs: keep_open_prs_setting(&settings),
+            unload_settled,
+            unload_snoozed,
+            unload_grace_ms: grace_ms,
+            auto_resume_on_unsettle,
+        };
 
         let mut next_deadline: Option<i64> = None;
         let mut push_dl = |ts: i64| {
@@ -925,93 +913,58 @@ async fn evaluate_deadlines_inner(
             }
         };
 
-        let descendant_tabs = descendant_tabs_in_snapshot(&snap);
+        let runtimes = if needs_forest_rebuild {
+            let projects = store.list_projects().unwrap_or_default();
+            let git_cache = store.list_git_cache().unwrap_or_default();
+            let mut f = forest.write().await;
+            f.rebuild(&snap, &sessions, &projects, &git_cache, now);
+            snap.spaces
+                .iter()
+                .filter(|sp| sp.machine.is_none())
+                .flat_map(|sp| sp.tabs.iter())
+                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
+                .collect::<std::collections::HashMap<_, _>>()
+        } else {
+            let f = forest.read().await;
+            snap.spaces
+                .iter()
+                .filter(|sp| sp.machine.is_none())
+                .flat_map(|sp| sp.tabs.iter())
+                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
             }
             for tab in &sp.tabs {
-                let Some(m) = threads.get(&tab.id).cloned() else {
+                let Some(m) = sessions.get(&tab.id).cloned() else {
                     continue;
                 };
-                let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-                let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
-                let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
-                let has_live_children = descendant_tabs.live.contains(&tab.id);
-                let is_busy = has_busy_pane || descendant_tabs.active.contains(&tab.id);
-                let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
-                if m.last_status == "working" && m.archived_at.is_none() && has_term_pane {
-                    if let Some(left_at) = m.working_left_at {
-                        let due = left_at + hysteresis_ms;
-                        if due > now {
-                            push_dl(due);
-                        } else if shared_evaluated_at.is_some_and(|r| due > r) && !is_busy {
-                            push_dl(now + 50);
-                        }
-                    }
-                }
+                let rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
+                let is_busy = rt.has_busy_pane || rt.children.has_active;
                 let pending = pending_prs.get(&tab.id);
-                let tctx = TransitionCtx {
-                    now_ms: now,
-                    working_hysteresis_ms: hysteresis_ms,
-                    snooze_wake_policy,
-                };
-
-                let wake_due = m
-                    .snoozed_until
-                    .filter(|&u| !m.woke_from_snooze && u <= now)
-                    .is_some();
-                if let Some(until) = m.snoozed_until {
-                    if !m.woke_from_snooze && until > now {
-                        push_dl(until);
-                    }
-                }
-                // Settle only on PRs this thread pushed itself, and only once it is idle: a busy thread keeps
-                // its pending list and settles on the first tick after it goes idle.
-                let pr_settle_reason = if auto_settle_on_merge && !is_busy {
+                let pr_settle_reason = if policy.auto_settle_on_merge && !is_busy {
                     pending.and_then(pr_settle_reason_of)
                 } else {
                     None
                 };
-                let mut days_settle_due = false;
-                if pr_settle_reason.is_none()
-                    && !m.settled
-                    && m.pinned_at.is_none()
-                    && m.archived_at.is_none()
-                    && !is_busy
-                    && !is_snoozed
-                {
-                    if let Some(days) = auto_settle_days {
-                        let due = m.last_activity_at + days * 86_400_000;
-                        if due <= now {
-                            let has_open_pr = keep_prs && pending.is_some_and(|p| p.open);
-                            days_settle_due = !has_open_pr;
-                        } else {
-                            push_dl(due);
-                        }
-                    }
+                let pending_open_pr = pending.is_some_and(|p| p.open);
+                let dl = m.next_deadlines(
+                    &rt,
+                    pending_open_pr,
+                    pr_settle_reason.is_some(),
+                    &policy,
+                    shared_evaluated_at,
+                    now,
+                );
+                if let Some(ts) = dl.next_deadline_ms {
+                    push_dl(ts);
                 }
-                let can_unload = !has_busy_pane && !has_live_children && has_term_pane;
-                let unload_eligible_pre = !m.unloaded
-                    && can_unload
-                    && ((m.settled && unload_settled)
-                        || (m.snoozed_until.is_some() && !m.woke_from_snooze && unload_snoozed));
-                let unload_due = if unload_eligible_pre {
-                    let state_ts = if m.settled {
-                        m.settled_at.unwrap_or(m.updated_at)
-                    } else {
-                        m.snoozed_at.unwrap_or(m.updated_at)
-                    };
-                    let due = state_ts.max(m.last_activity_at) + grace_ms;
-                    if due <= now {
-                        true
-                    } else {
-                        push_dl(due);
-                        false
-                    }
-                } else {
-                    false
-                };
+                let wake_due = dl.wake_due;
+                let days_settle_due = dl.days_settle_due;
+                let unload_due = matches!(dl.unload, Some(UnloadEligibility::Due));
 
                 if !wake_due && pr_settle_reason.is_none() && !days_settle_due && !unload_due {
                     continue;
@@ -1019,26 +972,27 @@ async fn evaluate_deadlines_inner(
 
                 // Serialize steps 1-4 per tab cleanly under one TabLockGuard.
                 let tab_guard = tab_locks.lock(&tab.id).await;
-                let Some(mut cur_m) = store.get_thread(&tab.id).ok().flatten() else {
+                let Some((mut cur_m, _)) = store.get_session(&tab.id).ok().flatten() else {
                     continue;
                 };
                 // The pre-lock summary can predate a push the reconciler recorded since (ingest takes this
                 // lock) or a PR the poller saw reopen (its writes take it too), so decide on PRs only from the
                 // tab's rows re-read under the lock: a PR settle needs them all still finished, and an inactive
-                // settle that keeps threads with an open PR needs none open.
+                // settle that keeps sessions with an open PR needs none open.
                 let can_auto_settle = (pr_settle_reason.is_some() || days_settle_due)
                     && !forest.read().await.has_pending_child_failure(&tab.id);
-                let tab_summary = if can_auto_settle && (pr_settle_reason.is_some() || keep_prs) {
-                    let rows: Vec<_> = store
-                        .list_pending_prs()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|r| r.tab_id == tab.id)
-                        .collect();
-                    summarize_pending(&rows, now).remove(&tab.id)
-                } else {
-                    None
-                };
+                let tab_summary =
+                    if can_auto_settle && (pr_settle_reason.is_some() || policy.keep_open_prs) {
+                        let rows: Vec<_> = store
+                            .list_pending_prs()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|r| r.tab_id == tab.id)
+                            .collect();
+                        summarize_pending(&rows, now).remove(&tab.id)
+                    } else {
+                        None
+                    };
                 let pr_settle_reason = if pr_settle_reason.is_some() {
                     tab_summary.as_ref().and_then(pr_settle_reason_of)
                 } else {
@@ -1046,44 +1000,55 @@ async fn evaluate_deadlines_inner(
                 };
                 let days_settle_due = can_auto_settle
                     && days_settle_due
-                    && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
+                    && !(policy.keep_open_prs && tab_summary.as_ref().is_some_and(|p| p.open));
 
-                // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
-                if let Some(until) = cur_m.snoozed_until {
-                    if !cur_m.woke_from_snooze && until <= now {
-                        if cur_m.unloaded && auto_resume_on_unsettle {
-                            if resume_local_thread_locked(
-                                &tab_guard,
-                                store,
-                                core_client,
-                                events,
-                                core_id,
-                                app_home,
-                                &tab.id,
-                                CompoundResumeSpec {
-                                    snooze_expired: true,
-                                    resume_if_unloaded: Some(true),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .is_ok()
-                            {
-                                woken_count += 1;
-                                continue;
+                // 1. Wake snoozed sessions (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
+                if cur_m.is_snooze_expired(now) {
+                    let will_auto_resume = cur_m.is_dormant() && policy.auto_resume_on_unsettle;
+                    if will_auto_resume {
+                        if let Ok(out) = resume_local_session_locked(
+                            &tab_guard,
+                            coordinator,
+                            core_client,
+                            app_home,
+                            &tab.id,
+                            CompoundResumeSpec {
+                                snooze_expired: true,
+                                resume_if_unloaded: Some(true),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        {
+                            if out.seq.is_some() {
+                                if let Some(ref mut lv) = last_live_views {
+                                    lv.insert(tab.id.clone(), out.view);
+                                }
                             }
-                        } else if let Ok((_, Some(_))) = store.transition_thread(
-                            core_id,
+                            woken_count += 1;
+                            continue;
+                        }
+                    } else if let Ok(applied) = coordinator
+                        .apply_locked(
+                            &tab_guard,
                             &tab.id,
                             MutationPolicy::ExistingOnly,
-                            Some(events),
-                            |opt| {
-                                let st =
-                                    opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                                let out = apply_event(&st, ThreadEvent::SnoozeExpired, &tctx)?;
-                                Ok((out.next, out.changed))
+                            &tctx,
+                            |_| {
+                                Ok((
+                                    None,
+                                    SessionEvent::SnoozeExpired {
+                                        will_auto_resume: false,
+                                    },
+                                ))
                             },
-                        ) {
+                        )
+                        .await
+                    {
+                        if applied.seq.is_some() {
+                            if let Some(ref mut lv) = last_live_views {
+                                lv.insert(tab.id.clone(), applied.view);
+                            }
                             woken_count += 1;
                             continue;
                         }
@@ -1097,86 +1062,76 @@ async fn evaluate_deadlines_inner(
                 let stale_before = now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS;
                 let mut settled_by_prs = false;
                 if let Some(reason) = settle_reason {
-                    let settleable = !cur_m.settled
-                        && cur_m.pinned_at.is_none()
-                        && cur_m.archived_at.is_none()
-                        && !(cur_m.snoozed_until.is_some() && !cur_m.woke_from_snooze);
+                    let settleable = cur_m.is_auto_settle_eligible();
                     if settleable {
-                        let settle = |opt: Option<ThreadState>| {
-                            let st = opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                            let out = apply_event(&st, ThreadEvent::AutoSettle { reason }, &tctx)?;
-                            Ok((out.next, out.changed))
-                        };
-                        // A PR settle consumes its PRs, marked as its cause, in the settle's own transaction.
                         let settled = if pr_settle_reason.is_some() {
-                            store.settle_thread_from_prs(
-                                core_id,
-                                &tab.id,
-                                stale_before,
-                                Some(events),
-                                settle,
-                            )
+                            coordinator
+                                .settle_from_prs_locked(
+                                    &tab_guard,
+                                    &tab.id,
+                                    stale_before,
+                                    &tctx,
+                                    |_| Ok(SessionEvent::AutoSettle { reason }),
+                                )
+                                .await
                         } else {
-                            store.transition_thread(
-                                core_id,
-                                &tab.id,
-                                MutationPolicy::ExistingOnly,
-                                Some(events),
-                                settle,
-                            )
+                            coordinator
+                                .apply_locked(
+                                    &tab_guard,
+                                    &tab.id,
+                                    MutationPolicy::ExistingOnly,
+                                    &tctx,
+                                    |_| Ok((None, SessionEvent::AutoSettle { reason })),
+                                )
+                                .await
                         };
-                        if let Ok((updated_rec, Some(_))) = settled {
-                            cur_m = updated_rec;
-                            settled_by_prs = pr_settle_reason.is_some();
+                        if let Ok(applied) = settled {
+                            if applied.seq.is_some() {
+                                settled_by_prs = pr_settle_reason.is_some();
+                                if let Some(ref mut lv) = last_live_views {
+                                    lv.insert(tab.id.clone(), applied.view);
+                                }
+                            }
+                            cur_m = applied.aggregate;
                         }
                     }
                 }
-                // Finished PRs are consumed once: whether they settled the thread (consumed above) or the user
+                // Finished PRs are consumed once: whether they settled the session (consumed above) or the user
                 // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
-                // is never undone. They stay listed so the thread still shows what it shipped.
+                // is never undone. They stay listed so the session still shows what it shipped.
                 if pr_settle_reason.is_some() && !settled_by_prs {
-                    let _ = store.consume_finished_pending_prs(
-                        &tab.id,
-                        stale_before,
-                        core_id,
-                        Some(events),
-                    );
+                    if let Ok((_, Some((agg, prs, _ev, ticket)))) =
+                        store.consume_finished_pending_prs(&tab.id, stale_before)
+                    {
+                        let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
+                        if let Some(ref mut lv) = last_live_views {
+                            lv.insert(tab.id.clone(), view);
+                        }
+                    }
                 }
 
                 // 4. Headless idle unload
-                let unload_eligible_now = !cur_m.unloaded
-                    && can_unload
-                    && ((cur_m.settled && unload_settled)
-                        || (cur_m.snoozed_until.is_some()
-                            && !cur_m.woke_from_snooze
-                            && unload_snoozed));
-                if unload_eligible_now {
-                    let state_ts = if cur_m.settled {
-                        cur_m.settled_at.unwrap_or(cur_m.updated_at)
-                    } else {
-                        cur_m.snoozed_at.unwrap_or(cur_m.updated_at)
-                    };
-                    let base_ts = state_ts.max(cur_m.last_activity_at);
-                    let due = base_ts + grace_ms;
-                    if due <= now {
-                        if matches!(
-                            unload_local_thread_locked(
-                                &tab_guard,
-                                store,
-                                core_client,
-                                events,
-                                core_id,
-                                &tab.id,
-                                false
-                            )
-                            .await,
-                            Ok(Some(_))
-                        ) {
+                match cur_m.unload_eligibility(&rt, &policy, now) {
+                    UnloadEligibility::Due => {
+                        if let Ok(Some(applied)) = unload_local_session_locked(
+                            &tab_guard,
+                            coordinator,
+                            core_client,
+                            &tab.id,
+                            false,
+                        )
+                        .await
+                        {
+                            if let Some(ref mut lv) = last_live_views {
+                                lv.insert(tab.id.clone(), applied.view);
+                            }
                             unloaded_count += 1;
                         }
-                    } else {
+                    }
+                    UnloadEligibility::DeferredUntil(due) => {
                         push_dl(due);
                     }
+                    UnloadEligibility::Ineligible => {}
                 }
             }
         }
@@ -1189,29 +1144,45 @@ async fn evaluate_deadlines_inner(
                     let mut f = forest.write().await;
                     f.rebuild(
                         &fresh_snap,
-                        &tables.threads,
+                        &tables.sessions,
                         &tables.projects,
                         &tables.git_cache,
                         fresh_now,
                     );
-                    crate::workers::reconciler::sync_and_prune_shelved_child_baselines(
-                        &mut f, store, tab_locks,
-                    );
-                    f.build_all_views(&tables.threads, &tables.settings, fresh_now)
+                    f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), fresh_now)
                 };
-                let changed = match last_live_views.as_deref() {
-                    Some(prev) => *prev != next_live_views,
-                    None => true,
+                let is_stale_rev = |tid: &str, rev: i64| {
+                    store
+                        .cached_tables_for_snapshot()
+                        .ok()
+                        .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
+                        .is_some_and(|r| r > rev)
                 };
-                if changed {
-                    if let Some(prev) = last_live_views.take() {
-                        *prev = next_live_views.clone();
+                if let Some(prev_map) = last_live_views.take() {
+                    for (tid, next_v) in &next_live_views {
+                        if is_stale_rev(tid, next_v.revision) {
+                            continue;
+                        }
+                        let changed = !prev_map
+                            .get(tid)
+                            .is_some_and(|p| session_views_equal_ignoring_epoch(p, next_v));
+                        if changed {
+                            coordinator.emit_upserted(None, next_v.clone());
+                        }
                     }
-                    let _ = events.send(DomainEvent::LiveUpdated {
-                        core_id: core_id.to_string(),
-                        machine: None,
-                        threads: next_live_views,
-                    });
+                    for old_tid in prev_map.keys() {
+                        if !next_live_views.contains_key(old_tid) {
+                            coordinator.emit_removed(None, old_tid);
+                        }
+                    }
+                    *prev_map = next_live_views;
+                } else {
+                    for (tid, next_v) in &next_live_views {
+                        if is_stale_rev(tid, next_v.revision) {
+                            continue;
+                        }
+                        coordinator.emit_upserted(None, next_v.clone());
+                    }
                 }
             }
         }
@@ -1224,18 +1195,17 @@ async fn evaluate_deadlines_inner(
     .await
 }
 
-/// Polls GitHub only for PRs that threads pushed themselves (`thread_pending_prs`), every `prPollSeconds`.
+/// Polls GitHub only for PRs that sessions pushed themselves (`thread_pending_prs`), every `prPollSeconds`.
 /// With no tracked pushes this is a single `SELECT ... LIMIT 1` per interval and no `gh` calls. A status change
-/// wakes the scheduler, which settles threads whose tracked PRs all finished.
+/// wakes the scheduler, which settles sessions whose tracked PRs all finished.
 fn spawn_pending_pr_poller(
-    store: Arc<Store>,
-    tab_locks: Arc<TabLockRegistry>,
-    events: EventBus,
-    core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
+    coordinator: SessionCoordinator,
     wake_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let store = coordinator.store();
+        let tab_locks = coordinator.tab_locks();
         let mut closed_pr_checked_at: std::collections::HashMap<(String, String), i64> =
             std::collections::HashMap::new();
         loop {
@@ -1243,10 +1213,9 @@ fn spawn_pending_pr_poller(
             let poll_ms = pr_poll_interval_ms(&settings);
             if store.has_pending_prs().unwrap_or(false) {
                 crate::workers::pending_prs::refresh_pending_prs_throttled(
-                    &store,
-                    &tab_locks,
-                    &core_id_fn(),
-                    Some(&events),
+                    store,
+                    tab_locks,
+                    Some(&coordinator),
                     &wake_notify,
                     &mut closed_pr_checked_at,
                     crate::workers::pending_prs::CLOSED_PR_RECHECK_INTERVAL_MS,
@@ -1272,7 +1241,7 @@ async fn run_periodic_store_maintenance(
 ) {
     let snap = core_client.snapshot().await;
     let projects = store.list_projects().unwrap_or_default();
-    let threads = store.list_threads().unwrap_or_default();
+    let sessions = store.list_sessions().unwrap_or_default();
     let mut raw_folders = Vec::new();
     let mut push_raw = |raw: &str| {
         let tr = raw.trim();
@@ -1286,8 +1255,8 @@ async fn run_periodic_store_maintenance(
     for sp in snap.spaces.iter().filter(|s| s.machine.is_none()) {
         push_raw(&sp.folder);
     }
-    for tr in threads.values() {
-        if let Some(ref s) = tr.snapshot {
+    for sess in sessions.values() {
+        if let Some(s) = sess.snapshot() {
             push_raw(&s.cwd);
         }
     }
@@ -1503,24 +1472,17 @@ fn update_past_due_backoff(
         .unwrap_or(3_600_000)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
-    store: Arc<Store>,
+    coordinator: SessionCoordinator,
     core_client: Arc<CoreClient>,
     git_pr: Arc<GitPrWorker>,
-    events: EventBus,
-    core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
     app_home: PathBuf,
-    tab_locks: Arc<TabLockRegistry>,
     wake_notify: Arc<Notify>,
-    forest: Arc<tokio::sync::RwLock<LiveTerminalForest>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let store = Arc::clone(coordinator.store());
     spawn_pending_pr_poller(
-        Arc::clone(&store),
-        Arc::clone(&tab_locks),
-        events.clone(),
-        Arc::clone(&core_id_fn),
+        coordinator.clone(),
         Arc::clone(&wake_notify),
         shutdown.clone(),
     );
@@ -1555,24 +1517,19 @@ pub fn spawn_background_loop(
                 let has_local_git = store.has_any_git_repo().unwrap_or(false);
                 should_force_git_poll(has_local_git, now_ms(), last_pr_poll_ms, pr_poll_ms)
             };
-            let cid = core_id_fn();
             let cycle_span = tracing::info_span!(
                 "worker.scheduler.cycle",
                 trigger = trigger,
                 force_git = force_git
             );
             let (shell_due, missing_due, live_claim_due, title_settle_due, next_dl) = async {
-                let outcome = reconcile_local_with_forest(
-                    &store,
+                let outcome = reconcile_local_with_coordinator(
+                    &coordinator,
                     &core_client,
                     &git_pr,
-                    &events,
-                    &cid,
                     &app_home,
                     force_git,
-                    &tab_locks,
                     &mut rec_state,
-                    &forest,
                 )
                 .await;
                 let s_due = outcome.shell_cleanup_due_at;
@@ -1580,23 +1537,11 @@ pub fn spawn_background_loop(
                 let lc_due = outcome.live_claim_due_at;
                 let ts_due = outcome.title_settle_due_at;
                 // After the reconcile ingested `pre-push` hook labels, so hook-recorded pushes are skipped.
-                attribute_observed_pushes(
-                    &store,
-                    &core_client,
-                    &git_pr,
-                    &tab_locks,
-                    Some(&events),
-                    &cid,
-                )
-                .await;
+                attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
                 let dl = evaluate_deadlines_inner(
-                    &store,
+                    &coordinator,
                     &core_client,
-                    &events,
-                    &cid,
                     &app_home,
-                    &tab_locks,
-                    &forest,
                     outcome.shared_ctx,
                     Some(outcome.evaluated_at_ms),
                     Some(&mut rec_state.last_live_views),
@@ -1614,8 +1559,7 @@ pub fn spawn_background_loop(
             let cleanup_active = any_cleanup_rule_active(&settings);
             let now = now_ms();
             if cleanup_active && now - last_cleanup_ms >= 900_000 {
-                let _ = run_storage_cleanup(&store, &core_client, &events, &cid, &tab_locks, false)
-                    .await;
+                let _ = run_storage_cleanup(&coordinator, &core_client, false).await;
                 last_cleanup_ms = now_ms();
             }
 
@@ -1688,8 +1632,32 @@ pub fn spawn_background_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::session::StoredSessionRow;
+    use crate::domain::terminal_tree::LiveTerminalForest;
+    use crate::protocol::domain::SessionSnapshot;
+    use crate::protocol::EventBus;
+    use crate::tab_locks::TabLockRegistry;
     use std::fs;
+    use std::sync::Arc;
     use tempfile::TempDir;
+
+    fn make_coord(store: Arc<Store>, events: Option<EventBus>) -> SessionCoordinator {
+        SessionCoordinator::new(
+            "core-test",
+            store,
+            Arc::new(TabLockRegistry::new()),
+            Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default())),
+            events,
+        )
+    }
+
+    fn seed_row(id: &str, now_ms: i64) -> StoredSessionRow {
+        let mut r = SessionAggregate::new_default(id, now_ms).to_persisted_row();
+        r.space_id = "sp1".into();
+        r.title = id.into();
+        r.title_source = "manual".into();
+        r
+    }
 
     #[tokio::test]
     async fn maybe_remove_worktree_distinguishes_main_dirty_and_clean_worktrees() {
@@ -1783,10 +1751,8 @@ mod tests {
 
     #[tokio::test]
     async fn evaluate_deadlines_respects_busy_settled_and_finished_terminal_unload() {
-        use crate::protocol::domain::ThreadRecord;
-
         let dir = TempDir::new().unwrap();
-        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let mut patch = Map::new();
         patch.insert("unloadSettledWhenIdle".into(), Value::Bool(true));
         patch.insert("unloadGraceSeconds".into(), json!(10));
@@ -1815,66 +1781,65 @@ mod tests {
             ],
         );
         core_client.refresh_all().await.unwrap();
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let now = now_ms();
 
-        let mk_settled = |id: &str, settled_at: i64, last_activity_at: i64| ThreadRecord {
-            id: id.into(),
-            space_id: "sp1".into(),
-            title: id.into(),
-            title_source: "manual".into(),
-            created_at: settled_at,
-            updated_at: last_activity_at,
-            last_activity_at,
-            last_status: "idle".into(),
-            settled: true,
-            settled_at: Some(settled_at),
-            settled_reason: Some("manual".into()),
-            settled_while_working: true,
-            dormant_pane_synced: true,
-            ..Default::default()
+        let mk_settled = |id: &str, settled_at: i64, last_activity_at: i64| {
+            let mut r = seed_row(id, settled_at);
+            r.updated_at = last_activity_at;
+            r.last_activity_at = last_activity_at;
+            r.shelf_state = "settled".into();
+            r.settled_at = Some(settled_at);
+            r.settled_reason = Some("manual".into());
+            r.settled_active_anchor = Some("working".into());
+            SessionAggregate::from_persisted_row(r)
         };
         let post_activity = now - 2_000;
         store
-            .upsert_thread(&mk_settled("tb-busy", now - 60_000, now - 60_000))
+            .upsert_session(&mk_settled("tb-busy", now - 60_000, now - 60_000))
             .unwrap();
         store
-            .upsert_thread(&mk_settled("tb-post", now - 60_000, post_activity))
+            .upsert_session(&mk_settled("tb-post", now - 60_000, post_activity))
             .unwrap();
         store
-            .upsert_thread(&mk_settled("tb-fin", now - 20_000, now - 20_000))
+            .upsert_session(&mk_settled("tb-fin", now - 20_000, now - 20_000))
             .unwrap();
         store
-            .upsert_thread(&mk_settled("tb-blocked", now - 60_000, now - 60_000))
+            .upsert_session(&mk_settled("tb-blocked", now - 60_000, now - 60_000))
             .unwrap();
 
-        let next_dl = evaluate_deadlines_with_ctx(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            dir.path(),
-            &tab_locks,
-            &Default::default(),
-            None,
-        )
-        .await;
+        let next_dl =
+            evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
 
         assert!(
-            !store.get_thread("tb-busy").unwrap().unwrap().unloaded,
+            !store
+                .get_session("tb-busy")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_dormant(),
             "busy settled thread must not unload while working"
         );
         assert!(
-            !store.get_thread("tb-blocked").unwrap().unwrap().unloaded,
+            !store
+                .get_session("tb-blocked")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_dormant(),
             "blocked settled thread must not unload while awaiting approval/input"
         );
         assert!(
-            !store.get_thread("tb-post").unwrap().unwrap().unloaded,
+            !store
+                .get_session("tb-post")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_dormant(),
             "recently finished thread must wait full grace_ms after last_activity_at"
         );
         assert!(
-            store.get_thread("tb-fin").unwrap().unwrap().unloaded,
+            store.get_session("tb-fin").unwrap().unwrap().0.is_dormant(),
             "idle settled thread with finished terminal pane unloads past grace"
         );
         assert_eq!(
@@ -1891,10 +1856,8 @@ mod tests {
 
     #[tokio::test]
     async fn auto_settle_defers_unload_until_idle_child_finishes() {
-        use crate::protocol::domain::ThreadRecord;
-
         let dir = TempDir::new().unwrap();
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .update_settings_patch(&Map::from_iter([
                 ("unloadSettledWhenIdle".into(), json!(true)),
@@ -1913,45 +1876,29 @@ mod tests {
             ],
         );
         core_client.refresh_all().await.unwrap();
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
-        let forest = Default::default();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let last_activity_at = now_ms() - 2 * 86_400_000;
+        let mut r = seed_row("tb", last_activity_at);
+        r.title = "Parent".into();
+        r.title_source = "auto".into();
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb".into(),
-                space_id: "sp1".into(),
-                title: "Parent".into(),
-                created_at: last_activity_at,
-                updated_at: last_activity_at,
-                last_activity_at,
-                last_status: "idle".into(),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
 
-        let tick = || {
-            evaluate_deadlines_with_ctx(
-                &store,
-                &core_client,
-                &events,
-                "core-test",
-                dir.path(),
-                &tab_locks,
-                &forest,
-                None,
-            )
-        };
+        let tick = || evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None);
         tick().await;
-        let mut settled = store.get_thread("tb").unwrap().unwrap();
+        let (settled_agg, _) = store.get_session("tb").unwrap().unwrap();
+        let mut settled = settled_agg.to_persisted_row();
         assert_eq!(settled.settled_reason.as_deref(), Some("inactive"));
-        assert!(!settled.unloaded);
+        assert!(!settled.dormant);
 
         // Move the settle timestamp past the grace period without sleeping.
         settled.settled_at = Some(now_ms() - 20_000);
-        store.upsert_thread(&settled).unwrap();
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(settled))
+            .unwrap();
         tick().await;
-        assert!(!store.get_thread("tb").unwrap().unwrap().unloaded);
+        assert!(!store.get_session("tb").unwrap().unwrap().0.is_dormant());
         {
             let st = mock.state.lock().unwrap();
             assert_eq!(st.terminals["child"]["state"], "live");
@@ -1966,17 +1913,16 @@ mod tests {
             .unwrap()["state"] = json!("finished");
         core_client.refresh_all().await.unwrap();
         tick().await;
-        assert!(store.get_thread("tb").unwrap().unwrap().unloaded);
+        assert!(store.get_session("tb").unwrap().unwrap().0.is_dormant());
     }
 
     #[tokio::test]
     async fn run_storage_cleanup_protects_unsettled_pinned_and_grace_period_worktrees() {
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
 
         let dir = TempDir::new().unwrap();
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let now = now_ms();
 
         let mut patch = Map::new();
@@ -2055,45 +2001,42 @@ mod tests {
                       settled: bool,
                       settled_at: Option<i64>,
                       pinned_at: Option<i64>| {
-            ThreadRecord {
-                id: id.into(),
-                space_id: "sp1".into(),
+            let mut r = seed_row(id, now);
+            r.created_at = now - 3 * 86_400_000;
+            r.shelf_state = if pinned_at.is_some() {
+                "pinned".into()
+            } else if settled {
+                "settled".into()
+            } else {
+                "active".into()
+            };
+            r.settled_at = settled_at;
+            r.settled_reason = settled.then_some("manual".into());
+            r.pinned_at = pinned_at;
+            r.dormant = true;
+            r.unloaded_at = settled_at.or(pinned_at);
+            r.snapshot = Some(SessionSnapshot {
+                tab_id: id.into(),
+                agent: "shell".into(),
+                cwd: cwd.to_string_lossy().into(),
+                branch: Some("t3/test".into()),
                 title: id.into(),
-                title_source: "manual".into(),
-                created_at: now - 3 * 86_400_000,
-                updated_at: now,
-                last_activity_at: now,
-                last_status: "idle".into(),
-                settled,
-                settled_at,
-                settled_reason: settled.then_some("manual".into()),
-                pinned_at,
-                unloaded: true,
-                unloaded_at: settled_at.or(pinned_at),
-                dormant_pane_synced: true,
-                snapshot: Some(ThreadSnapshot {
-                    tab_id: id.into(),
-                    agent: "shell".into(),
-                    cwd: cwd.to_string_lossy().into(),
-                    branch: Some("t3/test".into()),
-                    title: id.into(),
-                    captured_at: now,
-                    ..Default::default()
-                }),
+                captured_at: now,
                 ..Default::default()
-            }
+            });
+            SessionAggregate::from_persisted_row(r)
         };
 
         let one_hour_ago = now - 3_600_000;
         let two_days_ago = now - 2 * 86_400_000;
         store
-            .upsert_thread(&mk_rec("tb-unsettled", &wt_unsettled, false, None, None))
+            .upsert_session(&mk_rec("tb-unsettled", &wt_unsettled, false, None, None))
             .unwrap();
         store
-            .upsert_thread(&mk_rec("tb-pinned", &wt_pinned, false, None, Some(now)))
+            .upsert_session(&mk_rec("tb-pinned", &wt_pinned, false, None, Some(now)))
             .unwrap();
         store
-            .upsert_thread(&mk_rec(
+            .upsert_session(&mk_rec(
                 "tb-recent",
                 &wt_recent,
                 true,
@@ -2102,7 +2045,7 @@ mod tests {
             ))
             .unwrap();
         store
-            .upsert_thread(&mk_rec("tb-old", &wt_old, true, Some(two_days_ago), None))
+            .upsert_session(&mk_rec("tb-old", &wt_old, true, Some(two_days_ago), None))
             .unwrap();
 
         for cwd in [&wt_unsettled, &wt_pinned, &wt_recent, &wt_old] {
@@ -2125,20 +2068,12 @@ mod tests {
                 .unwrap();
         }
 
-        let summary = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let summary = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(1));
-        assert!(store.get_thread("tb-unsettled").unwrap().is_some());
-        assert!(store.get_thread("tb-pinned").unwrap().is_some());
-        assert!(store.get_thread("tb-recent").unwrap().is_some());
-        assert!(store.get_thread("tb-old").unwrap().is_none());
+        assert!(store.get_session("tb-unsettled").unwrap().is_some());
+        assert!(store.get_session("tb-pinned").unwrap().is_some());
+        assert!(store.get_session("tb-recent").unwrap().is_some());
+        assert!(store.get_session("tb-old").unwrap().is_none());
         assert!(store.list_deleted_tabs().unwrap().contains("tb-old"));
         assert_eq!(
             mock.state.lock().unwrap().doc["spaces"][0]["tabs"]
@@ -2218,17 +2153,17 @@ mod tests {
     #[tokio::test]
     async fn run_storage_cleanup_skips_active_thread_when_action_is_archive_thread() {
         use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
 
         let dir = TempDir::new().unwrap();
         let wt_active = dir.path().join(".keep-worktrees/repo/wt-active");
         let sp_dir = dir.path().join("repo");
-        std::fs::create_dir_all(&wt_active).unwrap();
-        std::fs::create_dir_all(sp_dir.join(".git")).unwrap();
+        fs::create_dir_all(&wt_active).unwrap();
+        fs::create_dir_all(sp_dir.join(".git")).unwrap();
 
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let events = EventBus::new(16);
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
+        let core_client = CoreClient::new(PathBuf::from("/nonexistent/core.sock"));
         let now = now_ms();
         let old_ts = now - 5 * 86_400_000;
 
@@ -2264,30 +2199,20 @@ mod tests {
             })
             .await;
 
+        let mut r = seed_row("tb-active-old", old_ts);
+        r.title = "Active Old".into();
+        r.dormant = true;
+        r.unloaded_at = Some(old_ts);
+        r.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-active-old".into(),
+            agent: "shell".into(),
+            cwd: wt_active.to_string_lossy().into(),
+            title: "Active Old".into(),
+            captured_at: old_ts,
+            ..Default::default()
+        });
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-active-old".into(),
-                space_id: "sp1".into(),
-                title: "Active Old".into(),
-                title_source: "manual".into(),
-                created_at: old_ts,
-                updated_at: old_ts,
-                last_activity_at: old_ts,
-                last_status: "idle".into(),
-                settled: false,
-                unloaded: true,
-                unloaded_at: Some(old_ts),
-                dormant_pane_synced: true,
-                snapshot: Some(ThreadSnapshot {
-                    tab_id: "tb-active-old".into(),
-                    agent: "shell".into(),
-                    cwd: wt_active.to_string_lossy().into(),
-                    title: "Active Old".into(),
-                    captured_at: old_ts,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
         store
             .upsert_git_cache_if_changed(&GitInfoRecord {
@@ -2307,16 +2232,7 @@ mod tests {
             })
             .unwrap();
 
-        let tab_locks = TabLockRegistry::new();
-        let summary = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let summary = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
         assert_eq!(summary["lastRun"]["counts"]["kept"], json!(1));
         assert!(
@@ -2331,16 +2247,15 @@ mod tests {
     #[tokio::test]
     async fn run_storage_cleanup_does_not_rearchive_or_recount_already_archived_thread() {
         use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
 
         let dir = TempDir::new().unwrap();
         let sp_dir = dir.path().join("repo");
-        std::fs::create_dir_all(sp_dir.join(".git")).unwrap();
+        fs::create_dir_all(sp_dir.join(".git")).unwrap();
 
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let events = EventBus::new(16);
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
-        let tab_locks = TabLockRegistry::new();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
+        let core_client = CoreClient::new(PathBuf::from("/nonexistent/core.sock"));
         let now = now_ms();
         let old_ts = now - 5 * 86_400_000;
 
@@ -2376,33 +2291,24 @@ mod tests {
             })
             .await;
 
+        let mut r = seed_row("tb-arch-nonwt", old_ts);
+        r.title = "Archived Non-Worktree".into();
+        r.shelf_state = "archived".into();
+        r.settled_at = Some(old_ts);
+        r.settled_reason = Some("manual".into());
+        r.archived_at = Some(old_ts);
+        r.dormant = true;
+        r.unloaded_at = Some(old_ts);
+        r.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-arch-nonwt".into(),
+            agent: "shell".into(),
+            cwd: sp_dir.to_string_lossy().into(),
+            title: "Archived Non-Worktree".into(),
+            captured_at: old_ts,
+            ..Default::default()
+        });
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-arch-nonwt".into(),
-                space_id: "sp1".into(),
-                title: "Archived Non-Worktree".into(),
-                title_source: "manual".into(),
-                created_at: old_ts,
-                updated_at: old_ts,
-                last_activity_at: old_ts,
-                last_status: "idle".into(),
-                settled: true,
-                settled_at: Some(old_ts),
-                settled_reason: Some("manual".into()),
-                archived_at: Some(old_ts),
-                unloaded: true,
-                unloaded_at: Some(old_ts),
-                dormant_pane_synced: true,
-                snapshot: Some(ThreadSnapshot {
-                    tab_id: "tb-arch-nonwt".into(),
-                    agent: "shell".into(),
-                    cwd: sp_dir.to_string_lossy().into(),
-                    title: "Archived Non-Worktree".into(),
-                    captured_at: old_ts,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
         store
             .upsert_git_cache_if_changed(&GitInfoRecord {
@@ -2422,29 +2328,18 @@ mod tests {
             })
             .unwrap();
 
-        let summary = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let summary = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
         assert!(summary["lastRun"]["entries"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn f05_snooze_expired_unloaded_thread_auto_resumes_and_preserves_woke_from_snooze() {
-        use crate::protocol::domain::{ThreadRecord, ThreadSnapshot};
-
         let dir = TempDir::new().unwrap();
         let repo_dir = dir.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let mut patch = Map::new();
         patch.insert("autoResumeOnUnsettle".into(), json!(true));
         store.update_settings_patch(&patch).unwrap();
@@ -2479,48 +2374,34 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let now = now_ms();
+        let mut r = seed_row("tb-snz", now - 10_000);
+        r.title = "Snoozed".into();
+        r.title_source = "auto".into();
+        r.updated_at = now - 5_000;
+        r.last_activity_at = now - 5_000;
+        r.shelf_state = "snoozed".into();
+        r.snoozed_at = Some(now - 5_000);
+        r.snoozed_until = Some(now - 500);
+        r.dormant = true;
+        r.unloaded_at = Some(now - 4_000);
+        r.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-snz".into(),
+            agent: "shell".into(),
+            cwd: repo_dir.to_string_lossy().into(),
+            title: "Snoozed".into(),
+            captured_at: now - 4_000,
+            ..Default::default()
+        });
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-snz".into(),
-                space_id: "sp1".into(),
-                title: "Snoozed".into(),
-                created_at: now - 10_000,
-                updated_at: now - 5_000,
-                last_activity_at: now - 5_000,
-                snoozed_at: Some(now - 5_000),
-                snoozed_until: Some(now - 500),
-                woke_from_snooze: false,
-                unloaded: true,
-                unloaded_at: Some(now - 4_000),
-                dormant_pane_synced: true,
-                snapshot: Some(ThreadSnapshot {
-                    tab_id: "tb-snz".into(),
-                    agent: "shell".into(),
-                    cwd: repo_dir.to_string_lossy().into(),
-                    title: "Snoozed".into(),
-                    captured_at: now - 4_000,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
 
-        evaluate_deadlines_with_ctx(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            dir.path(),
-            &tab_locks,
-            &Default::default(),
-            None,
-        )
-        .await;
+        evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
 
-        let rec = store.get_thread("tb-snz").unwrap().unwrap();
-        assert!(!rec.unloaded);
-        assert!(rec.woke_from_snooze);
-        assert!(rec.snoozed_until.is_none());
+        let (rec, _) = store.get_session("tb-snz").unwrap().unwrap();
+        assert!(!rec.is_dormant());
+        assert!(rec.wake().is_some());
+        assert!(rec.snoozed_until().is_none());
         let st = mock.state.lock().unwrap();
         assert!(
             st.doc["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["terminal"]
@@ -2531,19 +2412,18 @@ mod tests {
     #[tokio::test]
     async fn f20_f21_unchanged_safety_force_respects_mode_off_and_override_isolation() {
         use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
 
         let dir = TempDir::new().unwrap();
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+        let core_client = CoreClient::new(PathBuf::from("/nonexistent/core.sock"));
         let now = now_ms();
         let old = now - 5 * 86_400_000;
 
         let sp_dir = dir.path().join("repo");
         let wt_dirty_main = dir.path().join("wt-override-dirty");
-        std::fs::create_dir_all(&sp_dir).unwrap();
+        fs::create_dir_all(&sp_dir).unwrap();
         let git_in_sp = |args: &[&str]| {
             let mut full_args = vec!["-c", "commit.gpgsign=false"];
             full_args.extend_from_slice(args);
@@ -2557,7 +2437,7 @@ mod tests {
         git_in_sp(&["init", "-q"]);
         git_in_sp(&["config", "user.email", "t@e.c"]);
         git_in_sp(&["config", "user.name", "T"]);
-        std::fs::write(sp_dir.join("a.txt"), "1\n").unwrap();
+        fs::write(sp_dir.join("a.txt"), "1\n").unwrap();
         git_in_sp(&["add", "."]);
         git_in_sp(&["commit", "-q", "-m", "init"]);
         git_in_sp(&[
@@ -2567,7 +2447,7 @@ mod tests {
             "br-ov",
             wt_dirty_main.to_str().unwrap(),
         ]);
-        std::fs::write(wt_dirty_main.join("dirty.txt"), "unsaved\n").unwrap();
+        fs::write(wt_dirty_main.join("dirty.txt"), "unsaved\n").unwrap();
 
         // F-21: Global mode is "off" even with stale thresholds + "never": force=true MUST NOT delete!
         let mut p1 = Map::new();
@@ -2628,28 +2508,21 @@ mod tests {
             } else {
                 dir.path().join(format!("wt-{}", idx))
             };
-            std::fs::create_dir_all(&cwd_p).unwrap();
+            fs::create_dir_all(&cwd_p).unwrap();
+            let mut r = seed_row(tid, old);
+            r.shelf_state = "settled".into();
+            r.settled_at = Some(old);
+            r.dormant = true;
+            r.unloaded_at = Some(old);
+            r.snapshot = Some(SessionSnapshot {
+                tab_id: (*tid).into(),
+                agent: "shell".into(),
+                cwd: cwd_p.to_string_lossy().into(),
+                captured_at: old,
+                ..Default::default()
+            });
             store
-                .upsert_thread(&ThreadRecord {
-                    id: (*tid).into(),
-                    space_id: "sp1".into(),
-                    title: (*tid).into(),
-                    created_at: old,
-                    updated_at: old,
-                    last_activity_at: old,
-                    settled: true,
-                    settled_at: Some(old),
-                    unloaded: true,
-                    unloaded_at: Some(old),
-                    snapshot: Some(ThreadSnapshot {
-                        tab_id: (*tid).into(),
-                        agent: "shell".into(),
-                        cwd: cwd_p.to_string_lossy().into(),
-                        captured_at: old,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
                 .unwrap();
             store
                 .upsert_git_cache_if_changed(&GitInfoRecord {
@@ -2670,10 +2543,9 @@ mod tests {
                 .unwrap();
         }
 
-        let off_sum =
-            run_storage_cleanup(&store, &core_client, &events, "core-test", &tab_locks, true).await;
+        let off_sum = run_storage_cleanup(&coordinator, &core_client, true).await;
         assert_eq!(off_sum["lastRun"]["counts"]["removed"], json!(0));
-        assert!(store.get_thread("tb-dirty").unwrap().is_some());
+        assert!(store.get_session("tb-dirty").unwrap().is_some());
 
         // F-21 override isolation + F-20 unchanged checks: custom project override without worktreeKeepWhen
         // MUST default to "uncommitted-changes" (not global "never"!), AND F-20 skips unknown/ahead/dirty.
@@ -2690,18 +2562,17 @@ mod tests {
         );
         store.update_settings_patch(&p2).unwrap();
 
-        let ov_sum =
-            run_storage_cleanup(&store, &core_client, &events, "core-test", &tab_locks, true).await;
+        let ov_sum = run_storage_cleanup(&coordinator, &core_client, true).await;
         assert_eq!(ov_sum["lastRun"]["counts"]["removed"], json!(0));
         assert!(wt_dirty_main.exists());
-        assert!(store.get_thread("tb-unknown").unwrap().is_some());
-        assert!(store.get_thread("tb-ahead").unwrap().is_some());
-        assert!(store.get_thread("tb-dirty").unwrap().is_some());
+        assert!(store.get_session("tb-unknown").unwrap().is_some());
+        assert!(store.get_session("tb-ahead").unwrap().is_some());
+        assert!(store.get_session("tb-dirty").unwrap().is_some());
     }
 
     #[tokio::test]
     async fn pending_prs_settle_only_own_finished_prs_when_idle_and_unsettle_sticks() {
-        use crate::protocol::domain::{GitInfoRecord, PrInfoRecord, ThreadRecord};
+        use crate::protocol::domain::{GitInfoRecord, PrInfoRecord};
         use crate::workers::pending_prs::ingest_push_labels;
 
         let dir = TempDir::new().unwrap();
@@ -2731,23 +2602,10 @@ mod tests {
             ],
         );
         core_client.refresh_all().await.unwrap();
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
         let now = now_ms();
-        let active = |id: &str| ThreadRecord {
-            id: id.into(),
-            space_id: "sp1".into(),
-            title: id.into(),
-            title_source: "manual".into(),
-            created_at: now,
-            updated_at: now,
-            last_activity_at: now,
-            last_status: "idle".into(),
-            dormant_pane_synced: true,
-            ..Default::default()
-        };
+        let active = |id: &str| SessionAggregate::from_persisted_row(seed_row(id, now));
         for id in ["tb-guess", "tb-own", "tb-busy", "tb-mixed"] {
-            store.upsert_thread(&active(id)).unwrap();
+            store.upsert_session(&active(id)).unwrap();
         }
 
         // Reported bug: the folder's branch already has a merged PR the thread never pushed. Must not settle.
@@ -2791,16 +2649,7 @@ mod tests {
         let snap = core_client.snapshot().await;
         let own_panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == "tb-own").collect();
         assert_eq!(
-            ingest_push_labels(
-                &store,
-                &core_client,
-                &snap,
-                "tb-own",
-                &own_panes,
-                None,
-                "core-test"
-            )
-            .await,
+            ingest_push_labels(&store, &core_client, &snap, "tb-own", &own_panes, None).await,
             1
         );
         let labels = mock.state.lock().unwrap().terminals["t-own"]["labels"].clone();
@@ -2809,7 +2658,7 @@ mod tests {
 
         let resolve = |tab: &str, branch: &str, number: i64, state: &str| {
             store
-                .record_pending_push(tab, "github.com/o/r", branch, "s", now, "", None)
+                .record_pending_push(tab, "github.com/o/r", branch, "s", now)
                 .unwrap();
             let row = store
                 .list_pending_prs()
@@ -2826,10 +2675,9 @@ mod tests {
                         ..Default::default()
                     },
                     now,
-                    "",
-                    None,
                 )
-                .unwrap());
+                .unwrap()
+                .is_some());
         };
         let own = store.list_pending_prs().unwrap();
         assert_eq!(own.len(), 1);
@@ -2843,35 +2691,30 @@ mod tests {
                     ..Default::default()
                 },
                 now,
-                "",
-                None,
             )
-            .unwrap());
+            .unwrap()
+            .is_some());
         resolve("tb-busy", "feat-busy", 8, "MERGED");
         resolve("tb-mixed", "feat-a", 9, "MERGED");
         resolve("tb-mixed", "feat-b", 10, "OPEN");
         let mut pending_forest = LiveTerminalForest::default();
         pending_forest.rebuild(
             &snap,
-            &store.list_threads().unwrap(),
+            &store.list_sessions().unwrap(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             now,
         );
-        let forest = tokio::sync::RwLock::new(pending_forest);
+        let forest = Arc::new(tokio::sync::RwLock::new(pending_forest));
+        let coordinator = SessionCoordinator::new(
+            "core-test",
+            Arc::clone(&store),
+            Arc::new(TabLockRegistry::new()),
+            Arc::clone(&forest),
+            Some(EventBus::new(32)),
+        );
 
-        let eval = || {
-            evaluate_deadlines_with_ctx(
-                &store,
-                &core_client,
-                &events,
-                "core-test",
-                dir.path(),
-                &tab_locks,
-                &forest,
-                None,
-            )
-        };
+        let eval = || evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None);
         let pending_of = |tab: &str| {
             store
                 .list_pending_prs()
@@ -2881,7 +2724,7 @@ mod tests {
                 .count()
         };
         eval().await;
-        assert!(!store.get_thread("tb-own").unwrap().unwrap().settled);
+        assert!(!store.get_session("tb-own").unwrap().unwrap().0.is_settled());
         assert_eq!(
             pending_of("tb-own"),
             1,
@@ -2890,22 +2733,24 @@ mod tests {
         assert!(forest.write().await.clear_recent_failed("tb-own"));
         eval().await;
 
-        assert!(!store.get_thread("tb-guess").unwrap().unwrap().settled);
-        let own_t = store.get_thread("tb-own").unwrap().unwrap();
-        assert!(own_t.settled);
-        assert_eq!(own_t.settled_reason.as_deref(), Some("pr_merged"));
+        assert!(!store
+            .get_session("tb-guess")
+            .unwrap()
+            .unwrap()
+            .0
+            .is_settled());
+        let (own_t, own_prs) = store.get_session("tb-own").unwrap().unwrap();
+        assert!(own_t.is_settled());
+        assert_eq!(
+            own_t.to_persisted_row().settled_reason.as_deref(),
+            Some("pr_merged")
+        );
         assert_eq!(
             pending_of("tb-own"),
             0,
             "settling consumes the pending list"
         );
-        // The consumed PR stays on the thread record, so the settled row still shows what it shipped.
-        let own_prs = store
-            .get_thread("tb-own")
-            .unwrap()
-            .unwrap()
-            .tracked_prs
-            .unwrap();
+        // The consumed PR stays tracked for the session, so the settled row still shows what it shipped.
         assert_eq!(own_prs.len(), 1);
         assert_eq!(
             (
@@ -2915,15 +2760,25 @@ mod tests {
             ),
             (Some(7), Some("MERGED"), "own work")
         );
-        assert!(!store.get_thread("tb-busy").unwrap().unwrap().settled);
+        assert!(!store
+            .get_session("tb-busy")
+            .unwrap()
+            .unwrap()
+            .0
+            .is_settled());
         assert_eq!(pending_of("tb-busy"), 1, "busy thread keeps its list");
-        assert!(!store.get_thread("tb-mixed").unwrap().unwrap().settled);
+        assert!(!store
+            .get_session("tb-mixed")
+            .unwrap()
+            .unwrap()
+            .0
+            .is_settled());
         assert_eq!(pending_of("tb-mixed"), 2);
 
         // User unsettles: nothing re-settles it on later ticks.
-        store.upsert_thread(&active("tb-own")).unwrap();
+        store.upsert_session(&active("tb-own")).unwrap();
         eval().await;
-        assert!(!store.get_thread("tb-own").unwrap().unwrap().settled);
+        assert!(!store.get_session("tb-own").unwrap().unwrap().0.is_settled());
 
         // The busy thread settles on the first tick after it goes idle.
         mock.state
@@ -2934,17 +2789,16 @@ mod tests {
             .unwrap()["status"] = json!("idle");
         core_client.refresh_all().await.unwrap();
         eval().await;
-        let busy_t = store.get_thread("tb-busy").unwrap().unwrap();
-        assert!(busy_t.settled);
+        let (busy_t, _) = store.get_session("tb-busy").unwrap().unwrap();
+        assert!(busy_t.is_settled());
         assert_eq!(pending_of("tb-busy"), 0);
     }
 
     #[tokio::test]
     async fn keep_open_prs_guards_inactive_settle_with_merge_settle_off() {
-        use crate::protocol::domain::ThreadRecord;
-
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let mut patch = Map::new();
         patch.insert("unloadSettledWhenIdle".into(), Value::Bool(false));
         patch.insert("sidebarAutoSettleOnMerge".into(), Value::Bool(false));
@@ -2969,29 +2823,20 @@ mod tests {
         );
         core_client.refresh_all().await.unwrap();
         let now = now_ms();
-        let thread = |id: &str, last_activity_at: i64| ThreadRecord {
-            id: id.into(),
-            space_id: "sp1".into(),
-            title: id.into(),
-            title_source: "manual".into(),
-            created_at: last_activity_at,
-            updated_at: last_activity_at,
-            last_activity_at,
-            last_status: "idle".into(),
-            dormant_pane_synced: true,
-            ..Default::default()
+        let mk_sess = |id: &str, last_activity_at: i64| {
+            SessionAggregate::from_persisted_row(seed_row(id, last_activity_at))
         };
         let two_days_ago = now - 2 * 86_400_000;
         store
-            .upsert_thread(&thread("tb-open", two_days_ago))
+            .upsert_session(&mk_sess("tb-open", two_days_ago))
             .unwrap();
         store
-            .upsert_thread(&thread("tb-plain", two_days_ago))
+            .upsert_session(&mk_sess("tb-plain", two_days_ago))
             .unwrap();
-        store.upsert_thread(&thread("tb-done", now)).unwrap();
+        store.upsert_session(&mk_sess("tb-done", now)).unwrap();
         for (tab, number, state) in [("tb-open", 1, "OPEN"), ("tb-done", 2, "MERGED")] {
             store
-                .record_pending_push(tab, "github.com/o/r", "b", "s", now, "", None)
+                .record_pending_push(tab, "github.com/o/r", "b", "s", now)
                 .unwrap();
             let row = store
                 .list_pending_prs()
@@ -3008,59 +2853,60 @@ mod tests {
                         ..Default::default()
                     },
                     now,
-                    "",
-                    None,
                 )
                 .unwrap();
         }
 
-        evaluate_deadlines_with_ctx(
-            &store,
-            &core_client,
-            &EventBus::new(32),
-            "core-test",
-            dir.path(),
-            &TabLockRegistry::new(),
-            &Default::default(),
-            None,
-        )
-        .await;
+        evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
 
         assert!(
-            !store.get_thread("tb-open").unwrap().unwrap().settled,
+            !store
+                .get_session("tb-open")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_settled(),
             "an open tracked PR keeps an inactive thread even with merge settle off"
         );
-        let plain = store.get_thread("tb-plain").unwrap().unwrap();
-        assert!(plain.settled);
-        assert_eq!(plain.settled_reason.as_deref(), Some("inactive"));
+        let (plain, _) = store.get_session("tb-plain").unwrap().unwrap();
+        assert!(plain.is_settled());
+        assert_eq!(
+            plain.to_persisted_row().settled_reason.as_deref(),
+            Some("inactive")
+        );
         assert!(
-            !store.get_thread("tb-done").unwrap().unwrap().settled,
+            !store
+                .get_session("tb-done")
+                .unwrap()
+                .unwrap()
+                .0
+                .is_settled(),
             "merge settle is off"
         );
     }
 
     #[test]
     fn pending_push_rows_require_thread_reset_after_finish_and_cascade() {
-        use crate::protocol::domain::ThreadRecord;
         let store = Store::open_in_memory().unwrap();
-        assert!(!store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10, "", None)
-            .unwrap());
+        assert!(store
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .unwrap()
+            .is_none());
+        let mut r = seed_row("tb-x", 10);
+        r.space_id.clear();
+        r.title = "x".into();
+        r.title_source = "auto".into();
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-x".into(),
-                title: "x".into(),
-                last_status: "idle".into(),
-                dormant_pane_synced: true,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
         assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10, "", None)
-            .unwrap());
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .unwrap()
+            .is_some());
         assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20, "", None)
-            .unwrap());
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20)
+            .unwrap()
+            .is_some());
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows[0].shas, vec!["s1", "s2"]);
         assert_eq!((rows[0].first_pushed_at, rows[0].last_pushed_at), (10, 20));
@@ -3073,37 +2919,32 @@ mod tests {
         // Lookup that raced with a newer push is discarded.
         let mut stale = rows[0].clone();
         stale.last_pushed_at = 10;
-        assert!(!store
-            .update_pending_pr_lookup(&stale, &merged_1, 30, "", None)
-            .unwrap());
         assert!(store
-            .update_pending_pr_lookup(&rows[0], &merged_1, 30, "", None)
-            .unwrap());
+            .update_pending_pr_lookup(&stale, &merged_1, 30)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .update_pending_pr_lookup(&rows[0], &merged_1, 30)
+            .unwrap()
+            .is_some());
 
         // Pushing again after the PR finished starts a new tracking cycle.
         store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40, "", None)
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40)
             .unwrap();
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows[0].shas, vec!["s3"]);
         assert_eq!(rows[0].pr_number, None);
         assert_eq!(rows[0].first_pushed_at, 40);
 
-        // A fresh push survives clearing finished rows; deleting the thread drops everything.
-        assert_eq!(
-            store
-                .consume_finished_pending_prs("tb-x", 0, "", None)
-                .unwrap(),
-            0
-        );
-        store.delete_thread("tb-x").unwrap();
+        // A fresh push survives clearing finished rows; deleting the session drops everything.
+        assert_eq!(store.consume_finished_pending_prs("tb-x", 0).unwrap().0, 0);
+        store.delete_session("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn reflog_push_goes_to_the_worktree_tab_unless_the_hook_already_named_another() {
-        use crate::protocol::domain::ThreadRecord;
-
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -3153,18 +2994,11 @@ mod tests {
         core_client.refresh_all().await.unwrap();
         let now = now_ms();
         for id in ["tb-wt", "tb-hook"] {
+            let mut r = seed_row(id, now);
+            r.created_at = now - 60_000;
+            r.title_source = "auto".into();
             store
-                .upsert_thread(&ThreadRecord {
-                    id: id.into(),
-                    space_id: "sp1".into(),
-                    title: id.into(),
-                    created_at: now - 60_000,
-                    updated_at: now,
-                    last_activity_at: now,
-                    last_status: "idle".into(),
-                    dormant_pane_synced: true,
-                    ..Default::default()
-                })
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
                 .unwrap();
         }
         let git_pr = GitPrWorker::new(
@@ -3182,17 +3016,17 @@ mod tests {
             owner: None,
             deferred: false,
         };
-        let tab_locks = TabLockRegistry::new();
+        let coordinator = make_coord(Arc::clone(&store), None);
 
         // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the lone tab in
         // the pushed worktree must not be credited as well.
         git_pr.requeue_observed_pushes(vec![push("feat")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
+        attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
         assert!(store.list_pending_prs().unwrap().is_empty());
 
         // Without a hook record, the push goes to the tab working in the worktree at the pushed commit.
         git_pr.requeue_observed_pushes(vec![push("feat-2")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
+        attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -3209,12 +3043,10 @@ mod tests {
                 "feat-3",
                 &sha,
                 now - 10 * 60_000,
-                "",
-                None,
             )
             .unwrap();
         git_pr.requeue_observed_pushes(vec![push("feat-3")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
+        attribute_observed_pushes(&coordinator, &core_client, &git_pr).await;
         let tabs: Vec<String> = store
             .list_pending_prs()
             .unwrap()
@@ -3227,14 +3059,12 @@ mod tests {
 
     #[tokio::test]
     async fn snooze_expired_publishes_live_updated_and_noop_cycle_publishes_none() {
-        use crate::protocol::domain::ThreadRecord;
-
         let dir = TempDir::new().unwrap();
         let repo_dir = dir.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        fs::create_dir_all(&repo_dir).unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
         let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::new();
+        let coordinator = make_coord(Arc::clone(&store), Some(events.clone()));
         let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
             dir.path(),
             json!({
@@ -3260,33 +3090,24 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let now = now_ms();
+        let mut r = seed_row("tb-snz-live", now - 5_000);
+        r.created_at = now - 10_000;
+        r.title = "Live Snoozed".into();
+        r.title_source = "auto".into();
+        r.shelf_state = "snoozed".into();
+        r.snoozed_at = Some(now - 5_000);
+        r.snoozed_until = Some(now - 100);
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-snz-live".into(),
-                space_id: "sp1".into(),
-                title: "Live Snoozed".into(),
-                created_at: now - 10_000,
-                updated_at: now - 5_000,
-                last_activity_at: now - 5_000,
-                snoozed_at: Some(now - 5_000),
-                snoozed_until: Some(now - 100),
-                woke_from_snooze: false,
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
 
-        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
         let mut last_views = BTreeMap::new();
         let mut rx = events.subscribe();
 
         evaluate_deadlines_inner(
-            &store,
+            &coordinator,
             &core_client,
-            &events,
-            "core-test",
             dir.path(),
-            &tab_locks,
-            &forest,
             None,
             None,
             Some(&mut last_views),
@@ -3295,31 +3116,34 @@ mod tests {
 
         let mut woke_views = Vec::new();
         while let Ok(env) = rx.try_recv() {
-            if let DomainEvent::LiveUpdated { ref threads, .. } = env.event {
-                woke_views.push(threads.clone());
+            if let DomainEvent::SessionUpserted { ref session, .. } = env.event {
+                woke_views.push((**session).clone());
             }
         }
         assert_eq!(
             woke_views.len(),
             1,
-            "SnoozeExpired must publish LiveUpdated"
+            "SnoozeExpired must publish SessionUpserted"
         );
-        let v = woke_views[0]
-            .get("tb-snz-live")
+        let v = woke_views
+            .iter()
+            .find(|s| s.id == "tb-snz-live")
             .expect("view for tb-snz-live");
-        assert_eq!(v.effective_shelf, "active");
-        assert_eq!(v.attention_reason.as_deref(), Some("woke"));
-        assert_eq!(last_views.get("tb-snz-live"), Some(v));
+        assert_eq!(v.shelf, "active");
+        assert_eq!(
+            v.primary_attention.as_ref().map(|a| a.kind.as_str()),
+            Some("woke")
+        );
+        assert!(
+            session_views_equal_ignoring_epoch(last_views.get("tb-snz-live").unwrap(), v),
+            "last_views must track latest SessionView for tb-snz-live"
+        );
 
-        // Second cycle with no deadline mutations must emit 0 LiveUpdated events.
+        // Second cycle with no deadline mutations must emit 0 SessionUpserted events.
         evaluate_deadlines_inner(
-            &store,
+            &coordinator,
             &core_client,
-            &events,
-            "core-test",
             dir.path(),
-            &tab_locks,
-            &forest,
             None,
             None,
             Some(&mut last_views),
@@ -3327,19 +3151,19 @@ mod tests {
         .await;
         let mut noop_live = 0usize;
         while let Ok(env) = rx.try_recv() {
-            if matches!(env.event, DomainEvent::LiveUpdated { .. }) {
+            if matches!(env.event, DomainEvent::SessionUpserted { .. }) {
                 noop_live += 1;
             }
         }
         assert_eq!(
             noop_live, 0,
-            "no-op deadline cycle must not emit LiveUpdated"
+            "no-op deadline cycle must not emit SessionUpserted"
         );
     }
 
     #[tokio::test]
     async fn run_storage_cleanup_handles_already_deleted_worktree_dirs() {
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
 
         let dir = tempfile::tempdir().unwrap();
         let gone_wt_del = dir.path().join("gone-wt-del");
@@ -3378,8 +3202,7 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::default();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let now = now_ms();
         let old_ts = now - 5 * 86_400_000;
 
@@ -3389,26 +3212,19 @@ mod tests {
             ("tb-only", &gone_wt_only),
         ] {
             let wt_str = wt_path.to_string_lossy().into_owned();
+            let mut r = seed_row(tid, old_ts);
+            r.shelf_state = "settled".into();
+            r.settled_at = Some(old_ts);
+            r.dormant = true;
+            r.unloaded_at = Some(old_ts);
+            r.snapshot = Some(SessionSnapshot {
+                tab_id: tid.into(),
+                agent: "claude".into(),
+                cwd: wt_str.clone(),
+                ..Default::default()
+            });
             store
-                .upsert_thread(&ThreadRecord {
-                    id: tid.into(),
-                    space_id: "sp1".into(),
-                    title: tid.into(),
-                    settled: true,
-                    settled_at: Some(old_ts),
-                    unloaded: true,
-                    unloaded_at: Some(old_ts),
-                    created_at: old_ts,
-                    updated_at: old_ts,
-                    last_activity_at: old_ts,
-                    snapshot: Some(ThreadSnapshot {
-                        tab_id: tid.into(),
-                        agent: "claude".into(),
-                        cwd: wt_str.clone(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
                 .unwrap();
             store
                 .upsert_git_cache_if_changed_with_bus(
@@ -3447,60 +3263,37 @@ mod tests {
         store
             .update_settings_patch(&rule_settings("worktree_only"))
             .unwrap();
-        let res_only = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let res_only = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert_eq!(res_only["lastRun"]["counts"]["removed"], json!(0));
-        assert!(store.get_thread("tb-only").unwrap().is_some());
+        assert!(store.get_session("tb-only").unwrap().is_some());
 
         // 2. archive_thread archives tb-arch instead of getting stuck on missing worktree dir.
         store
             .update_settings_patch(&rule_settings("archive_thread"))
             .unwrap();
-        let res_arch = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let res_arch = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert!(res_arch["lastRun"]["counts"]["removed"].as_i64().unwrap() >= 1);
         assert!(store
-            .get_thread("tb-arch")
+            .get_session("tb-arch")
             .unwrap()
             .unwrap()
-            .archived_at
+            .0
+            .archived_at()
             .is_some());
 
         // 3. delete_thread deletes tb-del even though its worktree directory was already gone.
         store
             .update_settings_patch(&rule_settings("delete_thread"))
             .unwrap();
-        let res_del = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let res_del = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert!(res_del["lastRun"]["counts"]["removed"].as_i64().unwrap() >= 1);
-        assert!(store.get_thread("tb-del").unwrap().is_none());
+        assert!(store.get_session("tb-del").unwrap().is_none());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn run_storage_cleanup_preserves_thread_when_workspace_inaccessible() {
-        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use crate::protocol::domain::GitInfoRecord;
         use std::os::unix::fs::PermissionsExt;
 
         struct RestorePerms(PathBuf, u32);
@@ -3545,31 +3338,24 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let events = EventBus::new(32);
-        let tab_locks = TabLockRegistry::default();
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let now = now_ms();
         let old_ts = now - 5 * 86_400_000;
         let wt_str = wt_dir.to_string_lossy().into_owned();
+        let mut r = seed_row("tb-locked", old_ts);
+        r.title = "Locked WT".into();
+        r.shelf_state = "settled".into();
+        r.settled_at = Some(old_ts);
+        r.dormant = true;
+        r.unloaded_at = Some(old_ts);
+        r.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-locked".into(),
+            agent: "claude".into(),
+            cwd: wt_str.clone(),
+            ..Default::default()
+        });
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-locked".into(),
-                space_id: "sp1".into(),
-                title: "Locked WT".into(),
-                settled: true,
-                settled_at: Some(old_ts),
-                unloaded: true,
-                unloaded_at: Some(old_ts),
-                created_at: old_ts,
-                updated_at: old_ts,
-                last_activity_at: old_ts,
-                snapshot: Some(ThreadSnapshot {
-                    tab_id: "tb-locked".into(),
-                    agent: "claude".into(),
-                    cwd: wt_str.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
+            .upsert_session(&SessionAggregate::from_persisted_row(r))
             .unwrap();
         store
             .upsert_git_cache_if_changed_with_bus(
@@ -3600,15 +3386,7 @@ mod tests {
         settings.insert("settledThreadCleanupAction".into(), json!("delete_thread"));
         store.update_settings_patch(&settings).unwrap();
 
-        let res = run_storage_cleanup(
-            &store,
-            &core_client,
-            &events,
-            "core-test",
-            &tab_locks,
-            false,
-        )
-        .await;
+        let res = run_storage_cleanup(&coordinator, &core_client, false).await;
         assert_eq!(res["lastRun"]["counts"]["removed"], json!(0));
         assert!(
             res["lastRun"]["counts"]["kept"].as_i64().unwrap() >= 1,
@@ -3623,7 +3401,7 @@ mod tests {
         assert_eq!(entry["outcome"], json!("kept"));
         assert_eq!(entry["reason"], json!("workspace-inaccessible"));
         assert!(
-            store.get_thread("tb-locked").unwrap().is_some(),
+            store.get_session("tb-locked").unwrap().is_some(),
             "thread must not be deleted when workspace accessibility cannot be verified"
         );
     }
@@ -3705,29 +3483,22 @@ mod tests {
         settings.insert("prPollSeconds".into(), json!(60));
         store.update_settings_patch(&settings).unwrap();
 
-        let events = EventBus::new(64);
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(64)));
         let git_pr = Arc::new(GitPrWorker::new(
             Arc::clone(&store),
-            events.clone(),
+            EventBus::new(64),
             Arc::new(|| "core-test".into()),
         ));
-        let tab_locks = Arc::new(TabLockRegistry::default());
-        let wake_notify = Arc::new(Notify::new());
-        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
 
         let loop_started_ms = now_ms();
         spawn_background_loop(
-            Arc::clone(&store),
+            coordinator,
             Arc::clone(&core_client),
             Arc::clone(&git_pr),
-            events,
-            Arc::new(|| "core-test".into()),
             dir.path().to_path_buf(),
-            tab_locks,
-            wake_notify,
-            forest,
+            Arc::new(Notify::new()),
             shutdown_rx,
         );
 
@@ -3863,28 +3634,22 @@ mod tests {
         initial_settings.insert("prPollSeconds".into(), json!(60));
         store.update_settings_patch(&initial_settings).unwrap();
 
-        let events = EventBus::new(64);
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(64)));
         let git_pr = Arc::new(GitPrWorker::new(
             Arc::clone(&store),
-            events.clone(),
+            EventBus::new(64),
             Arc::new(|| "core-test".into()),
         ));
-        let tab_locks = Arc::new(TabLockRegistry::default());
         let wake_notify = Arc::new(Notify::new());
-        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
 
         spawn_background_loop(
-            Arc::clone(&store),
+            coordinator,
             Arc::clone(&core_client),
             Arc::clone(&git_pr),
-            events,
-            Arc::new(|| "core-test".into()),
             dir.path().to_path_buf(),
-            tab_locks,
             Arc::clone(&wake_notify),
-            forest,
             shutdown_rx,
         );
 
@@ -4101,28 +3866,21 @@ mod tests {
         settings.insert("prPollSeconds".into(), json!(5));
         store.update_settings_patch(&settings).unwrap();
 
-        let events = EventBus::new(32);
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
         let git_pr = Arc::new(GitPrWorker::new(
             Arc::clone(&store),
-            events.clone(),
+            EventBus::new(32),
             Arc::new(|| "core-test".into()),
         ));
-        let tab_locks = Arc::new(TabLockRegistry::default());
-        let wake_notify = Arc::new(Notify::new());
-        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
 
         spawn_background_loop(
-            Arc::clone(&store),
+            coordinator,
             Arc::clone(&core_client),
             Arc::clone(&git_pr),
-            events,
-            Arc::new(|| "core-test".into()),
             dir.path().to_path_buf(),
-            tab_locks,
-            wake_notify,
-            forest,
+            Arc::new(Notify::new()),
             shutdown_rx,
         );
 
@@ -4166,7 +3924,7 @@ mod tests {
     #[tokio::test]
     async fn evaluate_deadlines_skips_past_due_and_archived_working_left_at() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let now = now_ms();
 
         // Past-due working_left_at on an archived thread and a live non-busy thread whose
@@ -4176,17 +3934,18 @@ mod tests {
             ("tb-stale", None, Some(now - 60_000)),
             ("tb-future", None, Some(now + 3_000)),
         ] {
+            let mut r = seed_row(tid, now - 70_000);
+            r.title_source = "auto".into();
+            r.last_status = "working".into();
+            r.working_since = Some(now - 70_000);
+            r.working_left_at = left_at;
+            if let Some(arch) = archived_at {
+                r.shelf_state = "archived".into();
+                r.settled_at = Some(arch);
+                r.archived_at = Some(arch);
+            }
             store
-                .upsert_thread(&ThreadRecord {
-                    id: tid.into(),
-                    space_id: "sp1".into(),
-                    title: tid.into(),
-                    last_status: "working".into(),
-                    working_since: Some(now - 70_000),
-                    working_left_at: left_at,
-                    archived_at,
-                    ..Default::default()
-                })
+                .upsert_session(&SessionAggregate::from_persisted_row(r))
                 .unwrap();
         }
 
@@ -4213,24 +3972,18 @@ mod tests {
         core_client.refresh_all().await.unwrap();
 
         let snap = core_client.snapshot().await;
-        let threads = store.list_threads().unwrap();
+        let sessions = store.list_sessions().unwrap();
         let settings = store.get_settings_map().unwrap();
-        let events = EventBus::new(16);
-        let tab_locks = TabLockRegistry::default();
-        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
 
         let dl = evaluate_deadlines_with_ctx(
-            &store,
+            &coordinator,
             &core_client,
-            &events,
-            "core-test",
             dir.path(),
-            &tab_locks,
-            &forest,
             Some(DeadlineEvalCtx {
                 snap,
                 settings,
-                threads,
+                sessions,
                 evaluated_at_ms: now,
             }),
         )

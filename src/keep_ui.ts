@@ -394,6 +394,7 @@ export function zedScrollRegion(
   opts?: {
     qaId?: string | null;
     onScrollTo?: (offset: number, cx: any) => void;
+    onScrollWheel?: ((ev: any, cx: any) => void) | null;
     trackScroll?: boolean;
     label?: string | null;
     meta?: Record<string, unknown>;
@@ -402,6 +403,9 @@ export function zedScrollRegion(
   let out = el.id(id);
   if (opts?.trackScroll && scrollHandle && typeof (out as any).track_scroll === "function") {
     out = (out as any).track_scroll(scrollHandle);
+  }
+  if (opts?.onScrollWheel && typeof (out as any).on_scroll_wheel === "function") {
+    out = (out as any).on_scroll_wheel(opts.onScrollWheel);
   }
   const onScrollTo =
     opts?.onScrollTo ||
@@ -1256,7 +1260,7 @@ function toHex6(r: number, g: number, b: number): Color {
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
-function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
+export function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
   const p = parseHexRgba(hex) || parseHexRgba(fallback) || { r: 255, g: 255, b: 255, a: 1 };
   const a = Math.max(0, Math.min(1, alpha));
   return `${toHex6(p.r, p.g, p.b)}${toHexByte(a * 255)}`;
@@ -1409,6 +1413,7 @@ export function C(): ThemePalette {
     popover,
     raised,
     hover,
+    hdrHover: mixHex(chrome, hover, isDark ? 0.5 : 0.45),
     selected,
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -1635,6 +1640,8 @@ export interface ZedInteractiveSpec {
   onMiddleClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
   onMouseDownLeft?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
   onMouseDownOut?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+  onWindowMouseMove?: ((ev: any, cx: Context) => void) | null;
+  onWindowMouseUp?: ((ev: any, cx: Context) => void) | null;
   onHover?: ((hovered: boolean, cx: Context) => void) | null;
   onFocus?: ((cx: Context) => void) | null;
   onBlur?: ((cx: Context) => void) | null;
@@ -1683,6 +1690,8 @@ export function zedInteractive(el: Element, spec: ZedInteractiveSpec): Element {
     });
   }
   if (spec.onMouseDownOut) out = out.on_mouse_down_out(spec.onMouseDownOut);
+  if (spec.onWindowMouseMove) out = out.on_window_mouse_move(spec.onWindowMouseMove);
+  if (spec.onWindowMouseUp) out = out.on_window_mouse_up("left", spec.onWindowMouseUp);
   if (spec.onHover) out = out.on_hover(spec.onHover);
   if (spec.onKeyDown) out = out.on_key_down(spec.onKeyDown);
 
@@ -1762,12 +1771,14 @@ export function zedDisclosureHeader(
     stopProp?: boolean;
     meta?: Record<string, unknown>;
     allow?: UiAllowFn<any>;
+    onHover?: ((hovered: boolean, cx: Context) => void) | null;
     onToggle: (cx: Context) => void;
   }
 ): Element {
   const enabled = spec.enabled !== false;
   let out = el.id(spec.id).role("button").aria_selected(spec.expanded);
   if (spec.label) out = out.accessibility_label(spec.label);
+  if (spec.onHover) out = out.on_hover(spec.onHover);
   if (enabled) {
     if (spec.stopProp) {
       out = out.on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
@@ -2075,6 +2086,10 @@ export function zedIconBtn(
     bordered = false,
     flush = false,
     bg = null,
+    hoverBg = null,
+    color = null,
+    activeBg = null,
+    activeUnderline = null,
     onClick,
     onMouseDown = null,
     activeColor = null,
@@ -2091,6 +2106,10 @@ export function zedIconBtn(
     bordered?: boolean;
     flush?: boolean;
     bg?: Color | null;
+    hoverBg?: Color | null;
+    color?: Color | null;
+    activeBg?: Color | null;
+    activeUnderline?: Color | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
@@ -2101,12 +2120,14 @@ export function zedIconBtn(
     confirmRequired?: boolean;
   }
 ): Element {
-  const fg = disabled ? c.dim : active ? activeColor || c.fg : c.muted;
-  const idleBg: Color = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
+  const fg = disabled ? c.dim : active ? activeColor || c.fg : color || c.muted;
+  const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
+  const hovBg: Color = active ? activeBg || c.selected : hoverBg || c.hover;
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
+    .when(active && Boolean(activeUnderline), (x) => x.border_b(2).border_color(activeUnderline!))
     .opacity(disabled ? 0.42 : quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
@@ -2116,7 +2137,7 @@ export function zedIconBtn(
     .when(!disabled, (x) =>
       x
         .cursor_pointer()
-        .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
+        .hover((sh) => sh.bg(hovBg).opacity(1))
         .on_mouse_down("left", (ev, cx) => {
           cx.stop_propagation();
           onMouseDown?.(ev, cx);
@@ -3200,6 +3221,12 @@ export const SIDEBAR_MOTION = {
   tintDelayMs: 150,
   landTintDelayMs: 240,
   shelfResizeMs: 200,
+  shelfOpenMs: 260,
+  shelfCloseMs: 200,
+  shelfContentFadeInMs: 220,
+  shelfContentFadeOutMs: 130,
+  shelfChevMs: 150,
+  shelfShadowMs: 160,
   userMoveWindowMs: 4000,
   maxMovesPerFrame: 8,
 } as const;

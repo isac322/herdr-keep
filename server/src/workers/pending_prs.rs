@@ -17,8 +17,8 @@
 //! Only threads with pending rows are polled; once every tracked PR is merged or closed the scheduler settles
 //! the idle thread and clears its list, so a later manual unsettle/resume sticks.
 
+use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
-use crate::protocol::EventBus;
 use crate::store::{now_ms, PendingPrRow, PrLookup, Store};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
@@ -171,14 +171,15 @@ pub fn run_git_hook_cli(event: &str, args: &[String]) -> i32 {
 
 /// Moves `keep.push.*` labels from the tab's live terminals into `thread_pending_prs`, then removes the labels.
 /// Labels stay in place when the thread row does not exist yet, so the next reconcile retries them.
+/// Reads `keep.push.*` labels on panes in `tab_id`, records pending PR pushes, and clears the consumed labels.
+/// Must be called under `TabLock` (or single-owner reconciler per tab) so the push + event commit safely.
 pub async fn ingest_push_labels(
     store: &Store,
     core_client: &CoreClient,
     snap: &CoreSnapshot,
     tab_id: &str,
     tab_panes: &[&CorePane],
-    events: Option<&EventBus>,
-    core_id: &str,
+    coordinator: Option<&SessionCoordinator>,
 ) -> usize {
     let mut ingested = 0;
     for addr in tab_panes.iter().filter_map(|p| p.terminal.as_deref()) {
@@ -197,14 +198,15 @@ pub async fn ingest_push_labels(
                     &rec.branch,
                     &rec.sha,
                     rec.at,
-                    core_id,
-                    events,
                 ) {
-                    Ok(true) => {
+                    Ok(Some((agg, prs, _ev, ticket))) => {
+                        if let Some(coord) = coordinator {
+                            coord.publish_session_refresh(&agg, prs, ticket).await;
+                        }
                         ingested += 1;
                         true
                     }
-                    Ok(false) => false,
+                    Ok(None) => false,
                     Err(e) => {
                         tracing::warn!(error = %e, tab_id, "failed to record pending PR push");
                         false
@@ -388,8 +390,7 @@ fn select_pending_pr_rows<'a>(
 pub async fn refresh_pending_prs_throttled(
     store: &Store,
     tab_locks: &TabLockRegistry,
-    core_id: &str,
-    events: Option<&EventBus>,
+    coordinator: Option<&SessionCoordinator>,
     wake: &Notify,
     closed_checked_at: &mut HashMap<(String, String), i64>,
     closed_recheck_interval_ms: i64,
@@ -415,10 +416,10 @@ pub async fn refresh_pending_prs_throttled(
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
-        if store
-            .delete_pending_prs_for_tab(tab, tab_rows, core_id, events)
-            .unwrap_or(false)
-        {
+        if let Ok(Some((agg, prs, _ev, ticket))) = store.delete_pending_prs_for_tab(tab, tab_rows) {
+            if let Some(coord) = coordinator {
+                coord.publish_session_refresh(&agg, prs, ticket).await;
+            }
             changed = true;
             wake.notify_one();
         }
@@ -460,7 +461,7 @@ pub async fn refresh_pending_prs_throttled(
             };
             *left -= 1;
             if *left == 0
-                && apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, core_id, events)
+                && apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, coordinator).await
             {
                 changed = true;
                 wake.notify_one();
@@ -471,14 +472,13 @@ pub async fn refresh_pending_prs_throttled(
 }
 
 /// Writes one tab's lookup results together under its tab lock. Returns whether any row changed.
-fn apply_tab_lookups(
+async fn apply_tab_lookups(
     store: &Store,
     tab_locks: &TabLockRegistry,
     tab: &str,
     rows: &[&PendingPrRow],
     found: &BTreeMap<(String, String), Option<Vec<PrCandidate>>>,
-    core_id: &str,
-    events: Option<&EventBus>,
+    coordinator: Option<&SessionCoordinator>,
 ) -> bool {
     let updates: Vec<(&PendingPrRow, PrLookup)> = rows
         .iter()
@@ -516,9 +516,15 @@ fn apply_tab_lookups(
         return false;
     };
     let refs: Vec<(&PendingPrRow, &PrLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
-    store
-        .update_pending_pr_lookups_for_tab(tab, &refs, now_ms(), core_id, events)
-        .unwrap_or(false)
+    match store.update_pending_pr_lookups_for_tab(tab, &refs, now_ms()) {
+        Ok(Some((agg, prs, _ev, ticket))) => {
+            if let Some(coord) = coordinator {
+                coord.publish_session_refresh(&agg, prs, ticket).await;
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -23,8 +23,8 @@ import {
   getState,
   getSettings,
   getAllProjects,
-  lookupThreadMeta,
-  classifyThread,
+  lookupSessionView,
+  resolveSessionView,
   threadStateSince,
   formatTimeClock,
   resolveEffectiveProject,
@@ -39,6 +39,7 @@ import {
   requestSettleThread,
   reattachThread,
   wakeThread,
+  awaitChildrenThread,
   renameThread,
   titlebarLeftPadding,
   buildShortcutMap,
@@ -85,7 +86,6 @@ import {
   resolveFocusedTab,
   sweepUiFlightHints,
   markTabSeen,
-  dismissWokeOnNewTurn,
   getDaemonStatus,
   getDaemonPeers,
   sortTrackedPrs,
@@ -209,21 +209,21 @@ export default class KeepHeader extends View {
             if (cmd === "rename_thread") {
               this.startRename(curTab, cCmd);
             } else if (cmd === "toggle_settle") {
-              const meta = getState().threads[curTab];
-              requestSettleThread(curTab, !meta?.settled, "shortcut");
+              const sess = lookupSessionView(getState().sessions, curTab);
+              requestSettleThread(curTab, sess?.shelf !== "settled", "shortcut");
               cCmd.notify();
             } else if (cmd === "open_snooze") {
-              const meta = getState().threads[curTab];
+              const sess = lookupSessionView(getState().sessions, curTab);
               toggleAnchoredPopup({
                 triggerId: `cmd-snz-${curTab}`,
                 mod: "keep-snooze",
                 width: UI.popupSnoozeW,
-                props: { tabId: curTab, title: meta?.title || "" },
+                props: { tabId: curTab, title: sess?.title || "" },
               });
               cCmd.notify();
             } else if (cmd === "toggle_pin") {
-              const meta = getState().threads[curTab];
-              if (meta?.pinnedAt != null) unpinThread(curTab);
+              const sess = lookupSessionView(getState().sessions, curTab);
+              if (sess?.shelf === "pinned" || sess?.pinnedAt != null) unpinThread(curTab);
               else pinThread(curTab);
               cCmd.notify();
             }
@@ -238,7 +238,8 @@ export default class KeepHeader extends View {
     const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId)) || null;
     const tab = sp?.tabs?.find((tb) => tb.id === tabId) || null;
     const st = getState();
-    const curTitle = st.threads?.[tabId]?.title || (tab?.name && tab.name !== String(tab?.index) ? tab.name : "") || "";
+    const sess = lookupSessionView(st.sessions, tabId);
+    const curTitle = sess?.title || (tab?.name && tab.name !== String(tab?.index) ? tab.name : "") || "";
     closeActivePopup("action");
     if (!this._renameInput) {
       this._renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }), {
@@ -419,21 +420,13 @@ export default class KeepHeader extends View {
           allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
           allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}:${t.parent || ""}`).join(";"),
           useDetailedDomainSig
-            ? Object.entries(st.threads || {})
+            ? Object.entries(st.sessions || {})
                 .map(
-                  ([id, m]) =>
-                    `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}:${m.archivedAt ?? ""}`
+                  ([id, sObj]) =>
+                    `${id}:${sObj.revision || 0}:${sObj.shelf || ""}:${sObj.residency || ""}:${sObj.effectiveActivity || ""}:${sObj.isWorkingEffective ? 1 : 0}:${sObj.awaitingChildrenSince ? 1 : 0}:${sObj.primaryAttention?.kind || ""}:${sObj.primaryAttention?.source || ""}:${sObj.wake?.seq || 0}:${sObj.turnStarts || 0}:${sObj.unread ? 1 : 0}:${sObj.children?.total || 0}:${sObj.children?.working || 0}:${sObj.children?.attention || 0}:${sObj.children?.failed || 0}:${(sObj.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(sObj.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${sObj.detachedFromTab || ""}`
                 )
                 .join(";")
             : `rev:${stateRev}`,
-          useDetailedDomainSig
-            ? Object.entries(st.liveViews || {})
-                .map(
-                  ([id, v]) =>
-                    `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
-                )
-                .join(";")
-            : "",
         ].join("||");
         if (syncSig !== this._lastSyncSig) {
           this._lastSyncSig = syncSig;
@@ -475,10 +468,6 @@ export default class KeepHeader extends View {
             ) {
               markTabSeen(currentTab);
             }
-            // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
-            // workspace's selected tab is not being looked at. While focus is in transition,
-            // treat every tab as unfocused so baselines keep up.
-            dismissWokeOnNewTurn(homeOpenNow || chromeRes?.suppressMarkSeen ? null : f?.tab || null);
             const nextRev = Number(shared("keep.stateRev")) || 0;
             const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
             const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
@@ -544,7 +533,7 @@ export default class KeepHeader extends View {
       if (isProjectHomeOpen(st)) {
         const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces);
         const prevTabId = st.ui.projectHomePrevTabId || null;
-        const prevMeta = prevTabId ? st.threads?.[prevTabId] : null;
+        const prevMeta = prevTabId ? lookupSessionView(st.sessions, prevTabId) : null;
         const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
         const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
         const hasBackTarget = Boolean(prevTabId && prevTabObj);
@@ -686,15 +675,14 @@ export default class KeepHeader extends View {
       }
 
       const tabPanes = allPanes.filter((p) => p.tab === tab.id);
-      const info = classifyThread(
+      const info = resolveSessionView(
         tab,
         sp,
-        lookupThreadMeta(st.threads, tab.id),
+        lookupSessionView(st.sessions, tab.id),
         s,
         st,
         tabPanes,
         termMap,
-        Date.now(),
         agentMap,
         c
       );
@@ -705,7 +693,7 @@ export default class KeepHeader extends View {
       let badgeTone = "neutral";
       if (info.badge?.id === "pending_approval") badgeTone = "blocked";
       else if (info.badge?.id === "awaiting_input") badgeTone = "indigo";
-      else if (info.badge?.id === "working") badgeTone = "working";
+      else if (info.badge?.id === "working" || info.badge?.id === "awaiting_children") badgeTone = "working";
       else if (info.badge?.id === "failed") badgeTone = "error";
       else if (info.badge?.id === "plan_ready") badgeTone = "violet";
       else if (info.badge?.id === "completed") badgeTone = "done";
@@ -989,7 +977,7 @@ export default class KeepHeader extends View {
                     : null,
                 };
                 return el.child(
-                  info.badge.id === "working"
+                  info.badge.id === "working" || info.badge.id === "awaiting_children"
                     ? zedPill(c, { ...pill, icon: "spinner", spin: true })
                     : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
                       ? zedPill(c, { ...pill, dot: true, pulseDot: true })
@@ -1003,6 +991,28 @@ export default class KeepHeader extends View {
               .flex_none()
               .gap(3)
               .items_center()
+              .when(Boolean(info.canAwaitChildren || info.isAwaitingChildren), (el) =>
+                el.child(
+                  div()
+                    .id("hdr-await-wrap")
+                    .mr(4)
+                    .child(
+                      zedIconBtn(c, {
+                        id: "hdr-await-children",
+                        icon: "hourglass",
+                        tip: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+                        bg: c.raised,
+                        color: c.working,
+                        hoverBg: c.workingSurface,
+                        active: Boolean(info.isAwaitingChildren),
+                        activeBg: c.workingSurface,
+                        activeColor: c.working,
+                        activeUnderline: c.working,
+                        onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
+                      })
+                    )
+                )
+              )
               .child(
                 h_flex()
                   .id("hdr-state-track")

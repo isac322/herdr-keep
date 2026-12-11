@@ -1,31 +1,173 @@
 use crate::domain::path::verified_folder_key;
+use crate::domain::session::{LiveRuntime, SessionAggregate, StoredSessionRow, WakeSignal};
 use crate::domain::settings::{
     compare_hlc, compute_effective_settings, normalize_stored_setting_entry, parse_hlc_timestamp,
     FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
 };
-use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode,
-    PendingClosePane, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SyncSinceOutcome,
-    ThreadRecord, ThreadSnapshot, TrackedPr,
+    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode, PrInfoRecord,
+    ProjectRecord, SecondaryPaneSnapshot, SessionSnapshot, SessionView, SyncSinceOutcome,
+    TrackedPr, WakeOrigin,
 };
 use crate::protocol::EventBus;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uhlc::{HLCBuilder, HLC};
 
+pub type SessionPrCommit = (
+    SessionAggregate,
+    Vec<TrackedPr>,
+    EventLogEntry,
+    PublishTicket,
+);
+pub type SessionTransitionCommit = (
+    SessionAggregate,
+    Vec<TrackedPr>,
+    Option<(EventLogEntry, PublishTicket)>,
+);
+
+#[derive(Default)]
+struct PublishQueueState {
+    in_flight: BTreeMap<i64, Option<(EventBus, DomainEvent)>>,
+}
+
+fn drain_ready_publish_queue(state: &mut PublishQueueState) {
+    // Keep the publish_queue lock across every bus.send(ev) so commits drain and
+    // hit the broadcast channel strictly in ascending SQLite commit sequence order.
+    while let Some(entry) = state.in_flight.first_entry() {
+        if entry.get().is_none() {
+            break;
+        }
+        if let Some((bus, event)) = entry.remove() {
+            let _ = bus.send(event);
+        }
+    }
+}
+
+/// Reservation token for a committed `event_log` sequence entry awaiting post-commit
+/// view projection before publication onto [`EventBus`].
+#[must_use = "publish or cancel the ticket, or dropping it releases the commit-order queue"]
+pub struct PublishTicket {
+    queue: Arc<Mutex<PublishQueueState>>,
+    seq: i64,
+    completed: bool,
+    cancel_reset: Option<(EventBus, String)>,
+}
+
+impl PublishTicket {
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// Configures a `SyncResetRequired` fallback if the async caller is dropped or cancelled
+    /// between SQLite commit and `EventBus` publication.
+    pub fn arm_cancel_reset(&mut self, bus: EventBus, core_id: String) {
+        self.cancel_reset = Some((bus, core_id));
+    }
+
+    pub fn publish(mut self, bus: &EventBus, event: DomainEvent) {
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.insert(self.seq, Some((bus.clone(), event)));
+        self.completed = true;
+        drain_ready_publish_queue(&mut state);
+    }
+
+    pub fn cancel(mut self) {
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.remove(&self.seq);
+        self.completed = true;
+        drain_ready_publish_queue(&mut state);
+    }
+}
+
+impl Drop for PublishTicket {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((bus, core_id)) = self.cancel_reset.take() {
+            state.in_flight.insert(
+                self.seq,
+                Some((
+                    bus,
+                    DomainEvent::SyncResetRequired {
+                        core_id,
+                        reason: "session_publish_cancelled".into(),
+                    },
+                )),
+            );
+        } else {
+            state.in_flight.remove(&self.seq);
+        }
+        drain_ready_publish_queue(&mut state);
+    }
+}
+
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
 const DEFERRED_ORPHAN_CLEANUPS_META_KEY: &str = "deferred_orphan_cleanups";
-const SHELVED_CHILD_SNAPSHOTS_META_KEY: &str = "shelved_child_snapshots";
+const LEGACY_SHELVED_CHILD_SNAPSHOTS_META_KEY: &str = "shelved_child_snapshots";
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventLogPayload {
+    pub row: StoredSessionRow,
+    #[serde(default)]
+    pub tracked_prs: Vec<TrackedPr>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPendingClosePane {
+    terminal: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacySecondaryPaneSnapshot {
+    #[serde(default)]
+    agent: String,
+    #[serde(default, alias = "sessionId")]
+    transcript_id: String,
+    #[serde(default, alias = "pendingSessionId")]
+    pending_transcript_id: Option<String>,
+    #[serde(default, alias = "sessionFile")]
+    transcript_file: String,
+    #[serde(default, alias = "sessionFileExists")]
+    transcript_file_exists: bool,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    title: String,
+}
+
+impl From<LegacySecondaryPaneSnapshot> for SecondaryPaneSnapshot {
+    fn from(v: LegacySecondaryPaneSnapshot) -> Self {
+        Self {
+            agent: v.agent,
+            transcript_id: v.transcript_id,
+            pending_transcript_id: v.pending_transcript_id,
+            transcript_file: v.transcript_file,
+            transcript_file_exists: v.transcript_file_exists,
+            cwd: v.cwd,
+            branch: v.branch,
+            title: v.title,
+        }
+    }
+}
 
 type FleetSettingsLoadResult = (Map<String, Value>, BTreeMap<String, FleetSettingEntry>);
 
@@ -46,9 +188,9 @@ const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
     tombstone  INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
  );";
-/// Additive table (no `user_version` bump): branches each thread pushed and the PRs they resolved to.
-const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_prs (
-    tab_id          TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
+/// Additive table (no `user_version` bump): branches each session pushed and the PRs they resolved to.
+const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
+    tab_id          TEXT NOT NULL REFERENCES sessions(tab_id) ON DELETE CASCADE,
     repo            TEXT NOT NULL,
     branch          TEXT NOT NULL,
     shas_json       TEXT NOT NULL DEFAULT '[]',
@@ -141,8 +283,12 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("foreign key integrity error: {0}")]
     Integrity(String),
+    #[error("unsupported database schema version {0} (max supported: 3)")]
+    UnsupportedSchemaVersion(i64),
 }
 
 #[derive(Debug, Error)]
@@ -229,7 +375,8 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
 pub struct CachedTables {
     pub head_seq: i64,
     pub projects: BTreeMap<String, ProjectRecord>,
-    pub threads: BTreeMap<String, ThreadRecord>,
+    pub sessions: BTreeMap<String, SessionAggregate>,
+    pub tracked_prs: BTreeMap<String, Vec<TrackedPr>>,
     pub settings: Value,
     pub settings_overrides: Map<String, Value>,
     pub fleet_settings: Map<String, Value>,
@@ -258,7 +405,6 @@ struct StoreReadCache {
     git_checked_at: HashMap<String, i64>,
     pr_checked_at: HashMap<String, i64>,
     write_epoch: u64,
-    shelved_child_snapshots: Option<HashMap<String, HashMap<String, String>>>,
 }
 
 impl StoreReadCache {
@@ -328,6 +474,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
     hlc: HLC,
+    publish_queue: Arc<Mutex<PublishQueueState>>,
     startup_reclaim_terminals: Mutex<Vec<String>>,
     has_deferred_orphan_cleanups: AtomicBool,
 }
@@ -385,8 +532,8 @@ impl Store {
         if av_mode == 0 {
             let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
         }
-        // Disable foreign_keys during schema migration so dropping/rebuilding `threads`
-        // NEVER cascades deletions onto `thread_snapshots`. Re-enabled + checked immediately below.
+        // Disable foreign_keys during schema migration so dropping/rebuilding legacy tables
+        // NEVER cascades deletions onto snapshots or pending PRs. Re-enabled + checked immediately below.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 256;
@@ -401,10 +548,11 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             hlc: build_fleet_hlc(),
+            publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
-        store.init_schema()?;
+        store.init_schema(Some(db_path))?;
         store.seed_hlc_from_fleet()?;
         {
             let c = store.conn_lock();
@@ -424,10 +572,11 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             hlc: build_fleet_hlc(),
+            publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
-        store.init_schema()?;
+        store.init_schema(None)?;
         store.seed_hlc_from_fleet()?;
         {
             let c = store.conn_lock();
@@ -486,8 +635,30 @@ impl Store {
         Ok(())
     }
 
+    fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
-        let sql = format!("PRAGMA table_info({})", table);
+        if !Self::table_exists(conn, table)? {
+            return Ok(false);
+        }
+        if !table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(StoreError::Integrity(format!(
+                "invalid SQLite table identifier: {table}"
+            )));
+        }
+        let sql = format!("PRAGMA table_info(\"{table}\")");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
         for row in rows {
@@ -498,11 +669,50 @@ impl Store {
         Ok(false)
     }
 
+    fn backup_v2_db_before_upgrade(db_path: Option<&Path>) -> Result<(), StoreError> {
+        let Some(src) = db_path else {
+            return Ok(());
+        };
+        if !src.is_file() {
+            return Ok(());
+        }
+        let bak_path = PathBuf::from(format!("{}.v2.bak", src.display()));
+        if bak_path.exists() {
+            return Ok(());
+        }
+        let pid = std::process::id();
+        let tmp_path = PathBuf::from(format!("{}.v2.bak.tmp.{pid}", src.display()));
+        let bytes = fs::read(src)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        match fs::hard_link(&tmp_path, &bak_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(StoreError::Io(e));
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        Ok(())
+    }
+
     fn collect_pending_close_terminal_ids(
         conn: &Connection,
         reclaim_tids: &mut Vec<String>,
     ) -> Result<(), StoreError> {
-        if !Self::table_has_column(conn, "threads", "pending_close_panes_json")? {
+        if !Self::table_exists(conn, "threads")?
+            || !Self::table_has_column(conn, "threads", "pending_close_panes_json")?
+        {
             return Ok(());
         }
         let mut stmt = conn.prepare(
@@ -514,7 +724,7 @@ impl Store {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for raw_res in rows {
             let raw = raw_res?;
-            let panes: Vec<PendingClosePane> = parse_json_vec_or_empty(&raw);
+            let panes: Vec<LegacyPendingClosePane> = parse_json_vec_or_empty(&raw);
             for p in panes {
                 let tid = p.terminal.as_deref().unwrap_or("").trim();
                 if !tid.is_empty() && !reclaim_tids.iter().any(|x| x == tid) {
@@ -525,9 +735,254 @@ impl Store {
         Ok(())
     }
 
-    fn init_schema(&self) -> Result<(), StoreError> {
-        const THREADS_V2_DDL: &str = "
-            CREATE TABLE IF NOT EXISTS {TABLE} (
+    fn read_legacy_threads_for_v3_upgrade(
+        tx: &rusqlite::Transaction<'_>,
+        baselines: &HashMap<String, BTreeMap<String, String>>,
+    ) -> Result<(Vec<SessionAggregate>, Vec<SessionSnapshot>), StoreError> {
+        let has_v1_cols = Self::table_has_column(tx, "threads", "shelf_state")?;
+        let has_live_cols = Self::table_has_column(tx, "threads", "live_agent")?;
+        let has_turn_starts = Self::table_has_column(tx, "threads", "turn_starts")?;
+
+        let select_threads = match (has_v1_cols, has_live_cols, has_turn_starts) {
+            (true, true, true) => {
+                "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                        session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                        working_since, working_left_at, settled, settled_at, settled_reason,
+                        snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                        seen_turn, last_turn, unread, unloaded, unloaded_at,
+                        settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                        live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
+                 FROM threads"
+            }
+            (true, true, false) => {
+                "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                        session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                        working_since, working_left_at, settled, settled_at, settled_reason,
+                        snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                        seen_turn, last_turn, unread, unloaded, unloaded_at,
+                        settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                        live_agent, live_session_id, live_session_file, agent_started_at_ms, 0
+                 FROM threads"
+            }
+            (true, false, _) => {
+                "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                        session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                        working_since, working_left_at, settled, settled_at, settled_reason,
+                        snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                        seen_turn, last_turn, unread, unloaded, unloaded_at,
+                        settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                        NULL, NULL, NULL, NULL, 0
+                 FROM threads"
+            }
+            (false, _, _) => {
+                "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                        session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                        working_since, working_left_at, settled, settled_at, settled_reason,
+                        snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                        seen_turn, last_turn, unread, unloaded, unloaded_at,
+                        NULL, NULL, NULL, NULL, NULL, 0,
+                        NULL, NULL, NULL, NULL, 0
+                 FROM threads"
+            }
+        };
+
+        let mut snapshots = Vec::new();
+        if Self::table_exists(tx, "thread_snapshots")? {
+            let has_secondary =
+                Self::table_has_column(tx, "thread_snapshots", "secondary_panes_json")?;
+            let has_layout = Self::table_has_column(tx, "thread_snapshots", "pane_layout_json")?;
+            let has_pending = Self::table_has_column(tx, "thread_snapshots", "pending_session_id")?;
+            let snap_sql = format!(
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, {}, {}, {} FROM thread_snapshots",
+                if has_secondary {
+                    "secondary_panes_json"
+                } else {
+                    "'[]'"
+                },
+                if has_layout {
+                    "pane_layout_json"
+                } else {
+                    "NULL"
+                },
+                if has_pending {
+                    "pending_session_id"
+                } else {
+                    "NULL"
+                },
+            );
+            let mut sstmt = tx.prepare(&snap_sql)?;
+            let srows = sstmt.query_map([], Self::row_to_legacy_session_snapshot)?;
+            for sr in srows {
+                snapshots.push(sr?);
+            }
+        }
+        let mut snap_by_tab: HashMap<String, SessionSnapshot> = snapshots
+            .iter()
+            .map(|s| (s.tab_id.clone(), s.clone()))
+            .collect();
+
+        let mut sessions = Vec::new();
+        let mut tstmt = tx.prepare(select_threads)?;
+        let rows = tstmt.query_map([], |r| {
+            let tab_id: String = r.get(0)?;
+            let updated_at: i64 = r.get(9)?;
+            let settled_int: i64 = r.get(14)?;
+            let settled_at: Option<i64> = r.get(15)?;
+            let settled_reason: Option<String> = r.get(16)?;
+            let snoozed_until: Option<i64> = r.get(17)?;
+            let snoozed_at: Option<i64> = r.get(18)?;
+            let woke_int: i64 = r.get(19)?;
+            let pinned_at: Option<i64> = r.get(20)?;
+            let archived_at: Option<i64> = r.get(21)?;
+            let seen_turn: i64 = r.get(22)?;
+            let last_turn: i64 = r.get(23)?;
+            let unread_int: i64 = r.get(24)?;
+            let unloaded_int: i64 = r.get(25)?;
+            let unloaded_at: Option<i64> = r.get(26)?;
+            let settled_active_anchor: Option<String> = r.get(27)?;
+            let progress_raw: Option<i64> = r.get(30)?;
+
+            let shelf_state = if archived_at.is_some() {
+                "archived"
+            } else if snoozed_until.is_some() {
+                "snoozed"
+            } else if settled_int != 0 {
+                "settled"
+            } else if pinned_at.is_some() {
+                "pinned"
+            } else {
+                "active"
+            };
+
+            let (
+                norm_pinned,
+                norm_settled_at,
+                norm_settled_reason,
+                norm_anchor,
+                norm_snoozed_at,
+                norm_snoozed_until,
+                norm_archived_at,
+                child_baseline,
+            ) = match shelf_state {
+                "archived" => (
+                    None,
+                    settled_at.or(archived_at).or(Some(updated_at)),
+                    settled_reason
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some("manual".to_string())),
+                    None,
+                    None,
+                    None,
+                    archived_at.or(Some(updated_at)),
+                    None,
+                ),
+                "snoozed" => (
+                    None,
+                    None,
+                    None,
+                    settled_active_anchor,
+                    snoozed_at.or(Some(updated_at)),
+                    snoozed_until,
+                    None,
+                    baselines.get(&tab_id).filter(|m| !m.is_empty()).cloned(),
+                ),
+                "settled" => (
+                    None,
+                    settled_at.or(Some(updated_at)),
+                    settled_reason
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some("manual".to_string())),
+                    settled_active_anchor,
+                    None,
+                    None,
+                    None,
+                    baselines.get(&tab_id).filter(|m| !m.is_empty()).cloned(),
+                ),
+                "pinned" => (pinned_at, None, None, None, None, None, None, None),
+                _ => (None, None, None, None, None, None, None, None),
+            };
+
+            let wake = if shelf_state == "active" && woke_int != 0 {
+                Some(WakeSignal {
+                    seq: 1,
+                    origin: WakeOrigin::TimerExpired {
+                        snoozed_at: snoozed_at.unwrap_or(updated_at),
+                        until_ms: snoozed_until.unwrap_or(updated_at),
+                    },
+                    woke_at_ms: updated_at,
+                    awaiting_restore_settle: false,
+                    restore_grace_until_ms: None,
+                })
+            } else {
+                None
+            };
+            let next_wake_seq = if wake.is_some() { 2 } else { 1 };
+
+            let (unread, adj_seen_turn) = match shelf_state {
+                "settled" | "archived" => (false, seen_turn.max(last_turn)),
+                _ => (unread_int != 0, seen_turn),
+            };
+
+            Ok(StoredSessionRow {
+                id: tab_id,
+                space_id: r.get(1)?,
+                title: r.get(2)?,
+                title_source: r.get(3)?,
+                last_seen_tab_name: r.get(4)?,
+                jsonl_title: r.get(5)?,
+                jsonl_title_checked_at: r.get(6)?,
+                session_discovery_checked_at: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at,
+                last_activity_at: r.get(10)?,
+                shelf_state: shelf_state.to_string(),
+                pinned_at: norm_pinned,
+                settled_at: norm_settled_at,
+                settled_reason: norm_settled_reason,
+                settled_active_anchor: norm_anchor,
+                snoozed_at: norm_snoozed_at,
+                snoozed_until: norm_snoozed_until,
+                archived_at: norm_archived_at,
+                child_baseline,
+                dormant: unloaded_int != 0,
+                unloaded_at: if unloaded_int != 0 {
+                    unloaded_at.or(Some(updated_at))
+                } else {
+                    None
+                },
+                last_status: r.get(11)?,
+                working_since: r.get(12)?,
+                working_left_at: r.get(13)?,
+                awaiting_children_since: None,
+                status_kind: r.get(28)?,
+                status_msg: r.get(29)?,
+                status_progress: progress_raw.and_then(|v| u8::try_from(v.clamp(0, 100)).ok()),
+                wake,
+                next_wake_seq,
+                unread,
+                seen_turn: adj_seen_turn,
+                last_turn,
+                turn_starts: r.get(37)?,
+                snapshot: None,
+                last_known_agent: r.get(31)?,
+                live_agent: r.get(33)?,
+                transcript_id: r.get(34)?,
+                transcript_file: r.get(35)?,
+                agent_started_at_ms: r.get(36)?,
+                revision: r.get(32)?,
+            })
+        })?;
+        for row_res in rows {
+            let mut row = row_res?;
+            row.snapshot = snap_by_tab.remove(&row.id);
+            sessions.push(SessionAggregate::from_persisted_row(row));
+        }
+        Ok((sessions, snapshots))
+    }
+
+    fn init_schema(&self, db_path: Option<&Path>) -> Result<(), StoreError> {
+        const SESSIONS_V3_DDL: &str = "
+            CREATE TABLE IF NOT EXISTS sessions (
                 tab_id                        TEXT PRIMARY KEY,
                 space_id                      TEXT NOT NULL DEFAULT '',
                 title                         TEXT NOT NULL,
@@ -539,60 +994,81 @@ impl Store {
                 created_at                    INTEGER NOT NULL,
                 updated_at                    INTEGER NOT NULL,
                 last_activity_at              INTEGER NOT NULL,
+                shelf_state                   TEXT NOT NULL DEFAULT 'active'
+                    CHECK (shelf_state IN ('active', 'pinned', 'snoozed', 'settled', 'archived')),
+                pinned_at                     INTEGER,
+                settled_at                    INTEGER,
+                settled_reason                TEXT,
+                settled_active_anchor         TEXT,
+                snoozed_at                    INTEGER,
+                snoozed_until                 INTEGER,
+                archived_at                   INTEGER,
+                child_baseline_json           TEXT,
+                dormant                       INTEGER NOT NULL DEFAULT 0 CHECK (dormant IN (0, 1)),
+                unloaded_at                   INTEGER,
                 last_status                   TEXT NOT NULL DEFAULT 'idle',
                 working_since                 INTEGER,
                 working_left_at               INTEGER,
-                settled                       INTEGER NOT NULL DEFAULT 0,
-                settled_at                    INTEGER,
-                settled_reason                TEXT,
-                settled_while_working         INTEGER NOT NULL DEFAULT 0,
-                snoozed_until                 INTEGER,
-                snoozed_at                    INTEGER,
-                woke_from_snooze              INTEGER NOT NULL DEFAULT 0,
-                pinned_at                     INTEGER,
-                archived_at                   INTEGER,
-                seen_turn                     INTEGER NOT NULL DEFAULT 0,
-                last_turn                     INTEGER NOT NULL DEFAULT 0,
-                unread                        INTEGER NOT NULL DEFAULT 0,
-                unloaded                      INTEGER NOT NULL DEFAULT 0,
-                unloaded_at                   INTEGER,
-                dormant_pane_synced           INTEGER NOT NULL DEFAULT 1,
-                pending_close_panes_json      TEXT NOT NULL DEFAULT '[]',
-                shelf_state                   TEXT NOT NULL DEFAULT 'active'
-                    CHECK (shelf_state IN ('active', 'pinned', 'settled', 'snoozed', 'archived')),
-                settled_active_anchor         TEXT,
+                awaiting_children_since       INTEGER,
                 status_kind                   TEXT,
                 status_msg                    TEXT,
                 status_progress               INTEGER,
-                last_known_agent              TEXT,
-                revision                      INTEGER NOT NULL DEFAULT 0,
-                live_agent                    TEXT,
-                live_session_id               TEXT,
-                live_session_file             TEXT,
-                agent_started_at_ms           INTEGER,
+                wake_seq                      INTEGER,
+                wake_origin_json              TEXT,
+                wake_at_ms                    INTEGER,
+                wake_awaiting_restore_settle  INTEGER NOT NULL DEFAULT 0 CHECK (wake_awaiting_restore_settle IN (0, 1)),
+                wake_restore_grace_until_ms   INTEGER,
+                next_wake_seq                 INTEGER NOT NULL DEFAULT 1,
+                unread                        INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
+                seen_turn                     INTEGER NOT NULL DEFAULT 0,
+                last_turn                     INTEGER NOT NULL DEFAULT 0,
                 turn_starts                   INTEGER NOT NULL DEFAULT 0,
+                last_known_agent              TEXT,
+                live_agent                    TEXT,
+                transcript_id                 TEXT,
+                transcript_file               TEXT,
+                agent_started_at_ms           INTEGER,
+                revision                      INTEGER NOT NULL DEFAULT 0,
                 CHECK (
-                    (shelf_state = 'active'   AND pinned_at IS NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL) OR
-                    (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
-                    (shelf_state = 'settled'  AND settled = 1 AND pinned_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
-                    (shelf_state = 'snoozed'  AND snoozed_until IS NOT NULL AND pinned_at IS NULL AND settled = 0 AND archived_at IS NULL AND woke_from_snooze = 0) OR
-                    (shelf_state = 'archived' AND archived_at IS NOT NULL AND settled = 1 AND pinned_at IS NULL AND snoozed_until IS NULL AND woke_from_snooze = 0)
+                    (shelf_state = 'active'   AND pinned_at IS NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL) OR
+                    (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL AND wake_seq IS NULL) OR
+                    (shelf_state = 'settled'  AND settled_at IS NOT NULL AND pinned_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND wake_seq IS NULL) OR
+                    (shelf_state = 'snoozed'  AND snoozed_until IS NOT NULL AND pinned_at IS NULL AND settled_at IS NULL AND archived_at IS NULL AND wake_seq IS NULL) OR
+                    (shelf_state = 'archived' AND archived_at IS NOT NULL AND settled_at IS NOT NULL AND pinned_at IS NULL AND snoozed_until IS NULL AND wake_seq IS NULL AND child_baseline_json IS NULL)
+                ),
+                CHECK (
+                    (wake_seq IS NULL AND wake_origin_json IS NULL AND wake_at_ms IS NULL AND wake_awaiting_restore_settle = 0 AND wake_restore_grace_until_ms IS NULL) OR
+                    (wake_seq IS NOT NULL AND wake_origin_json IS NOT NULL AND wake_at_ms IS NOT NULL)
                 )
+            );
+            CREATE TABLE IF NOT EXISTS session_snapshots (
+                tab_id                   TEXT PRIMARY KEY REFERENCES sessions(tab_id) ON DELETE CASCADE,
+                agent                    TEXT NOT NULL,
+                transcript_id            TEXT NOT NULL DEFAULT '',
+                pending_transcript_id    TEXT,
+                transcript_file          TEXT NOT NULL DEFAULT '',
+                transcript_file_exists   INTEGER NOT NULL DEFAULT 0,
+                cwd                      TEXT NOT NULL DEFAULT '',
+                branch                   TEXT,
+                is_scratch               INTEGER NOT NULL DEFAULT 0,
+                title                    TEXT NOT NULL DEFAULT '',
+                preview_lines_json       TEXT NOT NULL DEFAULT '[]',
+                captured_at              INTEGER NOT NULL,
+                secondary_panes_json     TEXT NOT NULL DEFAULT '[]',
+                pane_layout_json         TEXT
             );";
 
         let mut conn = self.conn_lock();
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let threads_exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
+        if user_version > SUPPORTED_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion(user_version));
+        }
 
-        if !threads_exists {
-            let create_threads = THREADS_V2_DDL.replace("{TABLE}", "threads");
+        let sessions_exists = Self::table_exists(&conn, "sessions")?;
+        let threads_exists = Self::table_exists(&conn, "threads")?;
+        let pending_prs_ddl = THREAD_PENDING_PRS_DDL.replace("{TABLE}", "thread_pending_prs");
+
+        if !sessions_exists && !threads_exists {
             conn.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS meta (
                     key   TEXT PRIMARY KEY,
@@ -615,24 +1091,7 @@ impl Store {
                     archived_at        INTEGER
                  );
 
-                 {create_threads}
-
-                 CREATE TABLE IF NOT EXISTS thread_snapshots (
-                    tab_id               TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
-                    agent                TEXT NOT NULL,
-                    session_id           TEXT NOT NULL DEFAULT '',
-                    session_file         TEXT NOT NULL DEFAULT '',
-                    session_file_exists  INTEGER NOT NULL DEFAULT 0,
-                    cwd                  TEXT NOT NULL DEFAULT '',
-                    branch               TEXT,
-                    is_scratch           INTEGER NOT NULL DEFAULT 0,
-                    title                TEXT NOT NULL DEFAULT '',
-                    preview_lines_json   TEXT NOT NULL DEFAULT '[]',
-                    captured_at          INTEGER NOT NULL,
-                    secondary_panes_json TEXT NOT NULL DEFAULT '[]',
-                    pane_layout_json     TEXT,
-                    pending_session_id   TEXT
-                 );
+                 {SESSIONS_V3_DDL}
 
                  CREATE TABLE IF NOT EXISTS machine_settings (
                     key        TEXT PRIMARY KEY,
@@ -641,21 +1100,21 @@ impl Store {
                  );
 
                  CREATE TABLE IF NOT EXISTS git_cache (
-                    cwd           TEXT PRIMARY KEY,
-                    checked_at    INTEGER NOT NULL,
-                    is_git        INTEGER NOT NULL DEFAULT 0,
-                    root          TEXT NOT NULL DEFAULT '',
-                    common_dir    TEXT,
-                    branch        TEXT,
-                    is_worktree   INTEGER NOT NULL DEFAULT 0,
-                    dirty         INTEGER NOT NULL DEFAULT 0,
-                    ahead_count   INTEGER NOT NULL DEFAULT 0,
-                    ahead_known   INTEGER NOT NULL DEFAULT 0,
-                    canonical_cwd TEXT,
-                    repo_identity TEXT,
-                    remote_url    TEXT,
-                    remote_forge  TEXT,
-                    remote_slug   TEXT,
+                    cwd            TEXT PRIMARY KEY,
+                    checked_at     INTEGER NOT NULL,
+                    is_git         INTEGER NOT NULL DEFAULT 0,
+                    root           TEXT NOT NULL DEFAULT '',
+                    common_dir     TEXT,
+                    branch         TEXT,
+                    is_worktree    INTEGER NOT NULL DEFAULT 0,
+                    dirty          INTEGER NOT NULL DEFAULT 0,
+                    ahead_count    INTEGER NOT NULL DEFAULT 0,
+                    ahead_known    INTEGER NOT NULL DEFAULT 0,
+                    canonical_cwd  TEXT,
+                    repo_identity  TEXT,
+                    remote_url     TEXT,
+                    remote_forge   TEXT,
+                    remote_slug    TEXT,
                     default_branch TEXT
                  );
 
@@ -692,28 +1151,25 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS deleted_projects (
                     key        TEXT PRIMARY KEY,
                     deleted_at INTEGER NOT NULL
-                 );"
+                 );
+
+                 {pending_prs_ddl}
+                 {FLEET_SETTINGS_DDL}
+
+                 INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
+                 PRAGMA user_version = 3;"
             ))?;
-            conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
-            conn.execute_batch(FLEET_SETTINGS_DDL)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
-                [],
-            )?;
-            conn.execute_batch("PRAGMA user_version = 2;")?;
             return Ok(());
         }
 
         let mut reclaim_tids: Vec<String> = Vec::new();
         Self::collect_pending_close_terminal_ids(&conn, &mut reclaim_tids)?;
 
-        if user_version < 1 {
-            let has_secondary =
-                Self::table_has_column(&conn, "thread_snapshots", "secondary_panes_json")?;
-            let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
-            let has_v1_cols = Self::table_has_column(&conn, "threads", "shelf_state")?;
-            let has_live_cols = Self::table_has_column(&conn, "threads", "live_agent")?;
+        if user_version < SUPPORTED_SCHEMA_VERSION && threads_exists {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Self::backup_v2_db_before_upgrade(db_path)?;
 
+            let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS deleted_projects (
@@ -721,126 +1177,30 @@ impl Store {
                     deleted_at INTEGER NOT NULL
                  );",
             )?;
-            if !has_secondary {
-                tx.execute_batch(
-                    "ALTER TABLE thread_snapshots ADD COLUMN secondary_panes_json TEXT NOT NULL DEFAULT '[]';",
-                )?;
-            }
             if !has_ahead_known {
                 tx.execute_batch(
                     "ALTER TABLE git_cache ADD COLUMN ahead_known INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
-
-            // Read all existing thread rows (from legacy 30-col or partial table), normalize via
-            // ThreadState::from_record, rebuild `threads` with CHECK constraints (`foreign_keys = OFF`
-            // guarantees zero CASCADE wipes on `thread_snapshots`).
-            let legacy_rows: Vec<ThreadRecord> = {
-                let select_sql = if has_v1_cols && has_live_cols {
-                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                            live_agent, live_session_id, live_session_file, agent_started_at_ms, 0
-                     FROM threads"
-                } else if has_v1_cols {
-                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                            NULL, NULL, NULL, NULL, 0
-                     FROM threads"
-                } else {
-                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                            NULL, NULL, NULL, NULL, NULL, NULL, 0,
-                            NULL, NULL, NULL, NULL, 0
-                     FROM threads"
-                };
-                let mut stmt = tx.prepare(select_sql)?;
-                let mapped = stmt.query_map([], Self::row_to_thread_record)?;
-                let mut list = Vec::new();
-                for row in mapped {
-                    list.push(ThreadState::from_record(&row?).to_record());
+            if !Self::table_has_column(&tx, "git_cache", "canonical_cwd")? {
+                tx.execute_batch("ALTER TABLE git_cache ADD COLUMN canonical_cwd TEXT;")?;
+            }
+            for col in [
+                "repo_identity",
+                "remote_url",
+                "remote_forge",
+                "remote_slug",
+                "default_branch",
+            ] {
+                if !Self::table_has_column(&tx, "git_cache", col)? {
+                    tx.execute_batch(&format!("ALTER TABLE git_cache ADD COLUMN {col} TEXT;"))?;
                 }
-                list
-            };
-
-            let create_new = THREADS_V2_DDL.replace("{TABLE}", "threads_new");
-            tx.execute_batch("DROP TABLE IF EXISTS threads_new;")?;
-            tx.execute_batch(&create_new)?;
-            for rec in &legacy_rows {
-                Self::write_thread_row_tx(&tx, "threads_new", rec)?;
             }
-            tx.execute_batch(
-                "DROP TABLE threads;
-                 ALTER TABLE threads_new RENAME TO threads;
-                 PRAGMA user_version = 1;",
-            )?;
-            tx.commit()?;
-        } else {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS deleted_projects (
-                    key        TEXT PRIMARY KEY,
-                    deleted_at INTEGER NOT NULL
-                 );",
-            )?;
-        }
-
-        if user_version < 2 {
-            let has_secondary =
-                Self::table_has_column(&conn, "thread_snapshots", "secondary_panes_json")?;
-            let has_pane_layout =
-                Self::table_has_column(&conn, "thread_snapshots", "pane_layout_json")?;
-            let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
-            let has_live_agent = Self::table_has_column(&conn, "threads", "live_agent")?;
-            let has_live_sid = Self::table_has_column(&conn, "threads", "live_session_id")?;
-            let has_live_sfile = Self::table_has_column(&conn, "threads", "live_session_file")?;
-            let has_started_at = Self::table_has_column(&conn, "threads", "agent_started_at_ms")?;
-
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !has_secondary {
-                tx.execute_batch(
-                    "ALTER TABLE thread_snapshots ADD COLUMN secondary_panes_json TEXT NOT NULL DEFAULT '[]';",
-                )?;
-            }
-            if !has_pane_layout {
-                tx.execute_batch("ALTER TABLE thread_snapshots ADD COLUMN pane_layout_json TEXT;")?;
-            }
-            if !has_ahead_known {
-                tx.execute_batch(
-                    "ALTER TABLE git_cache ADD COLUMN ahead_known INTEGER NOT NULL DEFAULT 0;",
-                )?;
-            }
-            if !has_live_agent {
-                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_agent TEXT;")?;
-            }
-            if !has_live_sid {
-                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_session_id TEXT;")?;
-            }
-            if !has_live_sfile {
-                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_session_file TEXT;")?;
-            }
-            if !has_started_at {
-                tx.execute_batch("ALTER TABLE threads ADD COLUMN agent_started_at_ms INTEGER;")?;
+            if !Self::table_has_column(&tx, "projects", "icon")? {
+                tx.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
             }
 
-            tx.execute_batch(
-                "UPDATE threads
-                 SET dormant_pane_synced = 1,
-                     pending_close_panes_json = '[]'
-                 WHERE unloaded = 1
-                    OR dormant_pane_synced = 0
-                    OR pending_close_panes_json != '[]';",
-            )?;
-
+            // Normalize legacy machine_settings
             let settings_rows: Vec<(String, String)> = {
                 let mut sstmt = tx.prepare("SELECT key, value_json FROM machine_settings")?;
                 let rows = sstmt
@@ -872,42 +1232,138 @@ impl Store {
                 }
             }
 
+            let raw_baselines: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![LEGACY_SHELVED_CHILD_SNAPSHOTS_META_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let baselines: HashMap<String, BTreeMap<String, String>> = raw_baselines
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+
+            let (migrated_sessions, migrated_snapshots) =
+                Self::read_legacy_threads_for_v3_upgrade(&tx, &baselines)?;
+            let migrated_ids: HashSet<String> = migrated_sessions
+                .iter()
+                .map(|s| s.id().to_string())
+                .collect();
+
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS sessions;
+                 DROP TABLE IF EXISTS session_snapshots;
+                 DROP TABLE IF EXISTS thread_pending_prs_v3;",
+            )?;
+            tx.execute_batch(SESSIONS_V3_DDL)?;
+            for agg in &migrated_sessions {
+                Self::write_session_row_tx(&tx, agg)?;
+            }
+            for snap in &migrated_snapshots {
+                if migrated_ids.contains(&snap.tab_id) {
+                    Self::write_session_snapshot_tx(&tx, &snap.tab_id, snap)?;
+                }
+            }
+
+            let pending_v3_ddl = THREAD_PENDING_PRS_DDL.replace("{TABLE}", "thread_pending_prs_v3");
+            tx.execute_batch(&pending_v3_ddl)?;
+            if Self::table_exists(&tx, "thread_pending_prs")? {
+                for (col, ddl) in [
+                    ("pr_title", "pr_title TEXT NOT NULL DEFAULT ''"),
+                    ("pr_is_draft", "pr_is_draft INTEGER NOT NULL DEFAULT 0"),
+                    ("pr_additions", "pr_additions INTEGER NOT NULL DEFAULT 0"),
+                    ("pr_deletions", "pr_deletions INTEGER NOT NULL DEFAULT 0"),
+                    ("consumed_at", "consumed_at INTEGER NOT NULL DEFAULT 0"),
+                    (
+                        "caused_settle_at",
+                        "caused_settle_at INTEGER NOT NULL DEFAULT 0",
+                    ),
+                ] {
+                    if !Self::table_has_column(&tx, "thread_pending_prs", col)? {
+                        tx.execute_batch(&format!(
+                            "ALTER TABLE thread_pending_prs ADD COLUMN {ddl};"
+                        ))?;
+                    }
+                }
+                tx.execute_batch(
+                    "INSERT INTO thread_pending_prs_v3 (
+                        tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at,
+                        pr_number, pr_state, pr_url, checked_at,
+                        pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at
+                     )
+                     SELECT p.tab_id, p.repo, p.branch, p.shas_json, p.first_pushed_at, p.last_pushed_at,
+                            p.pr_number, p.pr_state, p.pr_url, p.checked_at,
+                            p.pr_title, p.pr_is_draft, p.pr_additions, p.pr_deletions, p.consumed_at, p.caused_settle_at
+                     FROM thread_pending_prs p
+                     WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.tab_id = p.tab_id);
+                     DROP TABLE thread_pending_prs;",
+                )?;
+            }
+            tx.execute_batch(
+                "ALTER TABLE thread_pending_prs_v3 RENAME TO thread_pending_prs;
+                 DROP TABLE IF EXISTS thread_snapshots;
+                 DROP TABLE IF EXISTS threads;",
+            )?;
             tx.execute(
-                "INSERT INTO meta(key, value) VALUES ('schema_version', '2')
-                 ON CONFLICT(key) DO UPDATE SET value = '2'",
+                "DELETE FROM meta WHERE key = ?1",
+                params![LEGACY_SHELVED_CHILD_SNAPSHOTS_META_KEY],
+            )?;
+            tx.execute_batch(
+                "DELETE FROM event_log WHERE kind IN ('upsert_thread', 'delete_thread');
+                 DROP INDEX IF EXISTS idx_event_log_created;
+                 DROP INDEX IF EXISTS idx_threads_space;",
+            )?;
+            tx.execute_batch(FLEET_SETTINGS_DDL)?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '3')
+                 ON CONFLICT(key) DO UPDATE SET value = '3'",
                 [],
             )?;
-            tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.execute_batch("PRAGMA user_version = 3;")?;
             tx.commit()?;
-        }
-
-        if !Self::table_has_column(&conn, "git_cache", "canonical_cwd")? {
-            conn.execute_batch("ALTER TABLE git_cache ADD COLUMN canonical_cwd TEXT;")?;
-        }
-        for col in [
-            "repo_identity",
-            "remote_url",
-            "remote_forge",
-            "remote_slug",
-            "default_branch",
-        ] {
-            if !Self::table_has_column(&conn, "git_cache", col)? {
-                conn.execute_batch(&format!("ALTER TABLE git_cache ADD COLUMN {col} TEXT;"))?;
-            }
-        }
-        // Additive column (no `user_version` bump): per-terminal turn-start counter.
-        if !Self::table_has_column(&conn, "threads", "turn_starts")? {
+        } else {
+            // Existing v3 database: ensure additive helper tables/columns exist.
+            conn.execute_batch(SESSIONS_V3_DDL)?;
+            conn.execute_batch(&pending_prs_ddl)?;
+            conn.execute_batch(FLEET_SETTINGS_DDL)?;
             conn.execute_batch(
-                "ALTER TABLE threads ADD COLUMN turn_starts INTEGER NOT NULL DEFAULT 0;",
+                "CREATE TABLE IF NOT EXISTS deleted_projects (
+                    key        TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                 );
+                 DROP INDEX IF EXISTS idx_event_log_created;
+                 DROP INDEX IF EXISTS idx_threads_space;",
             )?;
-        }
-        // Additive column (no `user_version` bump): custom Lucide project icon slug.
-        if !Self::table_has_column(&conn, "projects", "icon")? {
-            conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
-        }
-        // Additive column (no `user_version` bump): uncommitted pending agy session switch candidate.
-        if !Self::table_has_column(&conn, "thread_snapshots", "pending_session_id")? {
-            conn.execute_batch("ALTER TABLE thread_snapshots ADD COLUMN pending_session_id TEXT;")?;
+            for (col, ddl) in [
+                ("pr_title", "pr_title TEXT NOT NULL DEFAULT ''"),
+                ("pr_is_draft", "pr_is_draft INTEGER NOT NULL DEFAULT 0"),
+                ("pr_additions", "pr_additions INTEGER NOT NULL DEFAULT 0"),
+                ("pr_deletions", "pr_deletions INTEGER NOT NULL DEFAULT 0"),
+                ("consumed_at", "consumed_at INTEGER NOT NULL DEFAULT 0"),
+                (
+                    "caused_settle_at",
+                    "caused_settle_at INTEGER NOT NULL DEFAULT 0",
+                ),
+            ] {
+                if !Self::table_has_column(&conn, "thread_pending_prs", col)? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE thread_pending_prs ADD COLUMN {ddl};"
+                    ))?;
+                }
+            }
+            if !Self::table_has_column(&conn, "projects", "icon")? {
+                conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
+            }
+            if !Self::table_has_column(&conn, "sessions", "awaiting_children_since")? {
+                conn.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN awaiting_children_since INTEGER;",
+                )?;
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3')",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 3;")?;
         }
 
         if !reclaim_tids.is_empty() {
@@ -916,33 +1372,6 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = reclaim_tids;
         }
-        conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
-        conn.execute_batch(FLEET_SETTINGS_DDL)?;
-        // Drop unused secondary indexes that duplicate event_log/threads write I/O without any query consumer.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_event_log_created;
-             DROP INDEX IF EXISTS idx_threads_space;",
-        )?;
-        // Columns added after the table first shipped (v0.1.16).
-        for (col, ddl) in [
-            ("pr_title", "pr_title TEXT NOT NULL DEFAULT ''"),
-            ("pr_is_draft", "pr_is_draft INTEGER NOT NULL DEFAULT 0"),
-            ("pr_additions", "pr_additions INTEGER NOT NULL DEFAULT 0"),
-            ("pr_deletions", "pr_deletions INTEGER NOT NULL DEFAULT 0"),
-            ("consumed_at", "consumed_at INTEGER NOT NULL DEFAULT 0"),
-            (
-                "caused_settle_at",
-                "caused_settle_at INTEGER NOT NULL DEFAULT 0",
-            ),
-        ] {
-            if !Self::table_has_column(&conn, "thread_pending_prs", col)? {
-                conn.execute_batch(&format!("ALTER TABLE thread_pending_prs ADD COLUMN {ddl};"))?;
-            }
-        }
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
-            [],
-        )?;
         Self::migrate_legacy_project_colors(&conn)?;
         Ok(())
     }
@@ -1023,88 +1452,6 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
-    }
-
-    pub fn load_shelved_child_snapshots(&self) -> HashMap<String, HashMap<String, String>> {
-        if let Some(cached) = self.cache_read().shelved_child_snapshots.as_ref() {
-            return cached.clone();
-        }
-        let raw = self
-            .get_meta(SHELVED_CHILD_SNAPSHOTS_META_KEY)
-            .ok()
-            .flatten();
-        let mut parsed: HashMap<String, HashMap<String, String>> = raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        parsed.retain(|_, v| !v.is_empty());
-        self.cache_write().shelved_child_snapshots = Some(parsed.clone());
-        parsed
-    }
-
-    fn write_shelved_child_snapshots_conn(
-        &self,
-        conn: &Connection,
-        map: &HashMap<String, HashMap<String, String>>,
-    ) -> Result<(), StoreError> {
-        if map.is_empty() {
-            conn.execute(
-                "DELETE FROM meta WHERE key = ?1",
-                params![SHELVED_CHILD_SNAPSHOTS_META_KEY],
-            )?;
-        } else {
-            let serialized = serde_json::to_string(map)?;
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![SHELVED_CHILD_SNAPSHOTS_META_KEY, serialized],
-            )?;
-        }
-        self.cache_write().shelved_child_snapshots = Some(map.clone());
-        Ok(())
-    }
-
-    pub fn save_shelved_child_snapshots(&self, map: &HashMap<String, HashMap<String, String>>) {
-        let cur = self.load_shelved_child_snapshots();
-        if &cur == map {
-            return;
-        }
-        let conn = self.conn_lock();
-        let _ = self.write_shelved_child_snapshots_conn(&conn, map);
-    }
-
-    pub fn sync_tab_shelved_children(
-        &self,
-        tab_id: &str,
-        baseline: Option<&HashMap<String, String>>,
-    ) {
-        let conn = self.conn_lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![SHELVED_CHILD_SNAPSHOTS_META_KEY],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let mut map: HashMap<String, HashMap<String, String>> = raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        map.retain(|_, v| !v.is_empty());
-        let next_entry = baseline.filter(|b| !b.is_empty()).cloned();
-        if map.get(tab_id) == next_entry.as_ref() {
-            self.cache_write().shelved_child_snapshots = Some(map);
-            return;
-        }
-        match next_entry {
-            Some(entry) => {
-                map.insert(tab_id.to_string(), entry);
-            }
-            None => {
-                map.remove(tab_id);
-            }
-        }
-        let _ = self.write_shelved_child_snapshots_conn(&conn, &map);
     }
 
     pub fn has_deferred_orphan_cleanups(&self) -> bool {
@@ -1283,16 +1630,41 @@ impl Store {
         Ok(seq)
     }
 
-    fn publish_event_under_lock(events: Option<&EventBus>, core_id: &str, ev: &EventLogEntry) {
+    fn reserve_publish_ticket(&self, seq: i64) -> PublishTicket {
+        let mut state = self.publish_queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.insert(seq, None);
+        PublishTicket {
+            queue: Arc::clone(&self.publish_queue),
+            seq,
+            completed: false,
+            cancel_reset: None,
+        }
+    }
+
+    fn publish_event_under_lock(
+        &self,
+        events: Option<&EventBus>,
+        core_id: &str,
+        ev: &EventLogEntry,
+    ) {
         if let Some(bus) = events {
-            let _ = bus.send(DomainEvent::StatePatch {
+            let domain_ev = DomainEvent::StatePatch {
                 core_id: core_id.to_string(),
                 machine: None,
                 seq: ev.seq,
                 kind: ev.kind.clone(),
                 entity_id: ev.entity_id.clone(),
                 payload: ev.payload.clone(),
-            });
+            };
+            let mut state = self.publish_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_flight.is_empty() {
+                let _ = bus.send(domain_ev);
+            } else {
+                state
+                    .in_flight
+                    .insert(ev.seq, Some((bus.clone(), domain_ev)));
+                drain_ready_publish_queue(&mut state);
+            }
         }
     }
 
@@ -1378,11 +1750,38 @@ impl Store {
         Ok(found)
     }
 
-    pub fn list_threads(&self) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
-        Ok(self.cached_tables_for_snapshot()?.threads.clone())
+    const SESSIONS_SELECT_SQL: &'static str = "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at,
+                    shelf_state, pinned_at, settled_at, settled_reason, settled_active_anchor,
+                    snoozed_at, snoozed_until, archived_at, child_baseline_json,
+                    dormant, unloaded_at,
+                    last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
+                    wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
+                    unread, seen_turn, last_turn, turn_starts,
+                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision,
+                    awaiting_children_since
+             FROM sessions";
+
+    const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
+             FROM session_snapshots";
+
+    pub fn list_sessions(&self) -> Result<BTreeMap<String, SessionAggregate>, StoreError> {
+        Ok(self.cached_tables_for_snapshot()?.sessions.clone())
     }
 
-    fn row_to_thread_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSnapshot> {
+    pub fn list_tracked_prs_by_tab(&self) -> Result<BTreeMap<String, Vec<TrackedPr>>, StoreError> {
+        Ok(self.cached_tables_for_snapshot()?.tracked_prs.clone())
+    }
+
+    fn row_to_legacy_session_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSnapshot> {
+        let mut snap = Self::row_to_session_snapshot(r)?;
+        let sp_json: String = r.get(11)?;
+        let legacy_panes: Vec<LegacySecondaryPaneSnapshot> = parse_json_vec_or_empty(&sp_json);
+        snap.secondary_panes = legacy_panes.into_iter().map(Into::into).collect();
+        Ok(snap)
+    }
+
+    fn row_to_session_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSnapshot> {
         let pjson: String = r.get(9)?;
         let preview_lines: Vec<String> = parse_json_vec_or_empty(&pjson);
         let sp_json: String = r.get(11)?;
@@ -1392,18 +1791,18 @@ impl Store {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| serde_json::from_str(s).ok());
-        let pending_session_id: Option<String> = r
+        let pending_transcript_id: Option<String> = r
             .get::<_, Option<String>>(13)?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        Ok(ThreadSnapshot {
+        Ok(SessionSnapshot {
             tab_id: r.get(0)?,
             agent: r.get(1)?,
             machine: None,
-            session_id: r.get(2)?,
-            pending_session_id,
-            session_file: r.get(3)?,
-            session_file_exists: r.get::<_, i64>(4)? != 0,
+            transcript_id: r.get(2)?,
+            pending_transcript_id,
+            transcript_file: r.get(3)?,
+            transcript_file_exists: r.get::<_, i64>(4)? != 0,
             cwd: r.get(5)?,
             branch: r.get(6)?,
             is_scratch: r.get::<_, i64>(7)? != 0,
@@ -1415,158 +1814,161 @@ impl Store {
         })
     }
 
-    fn row_to_thread_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord> {
-        let tab_id: String = r.get(0)?;
-        let pending_json: String = r.get(29)?;
-        let pending_close_panes: Vec<PendingClosePane> = parse_json_vec_or_empty(&pending_json);
-        let progress_raw: Option<i64> = r.get(34)?;
+    fn row_to_stored_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSessionRow> {
+        let baseline_json: Option<String> = r.get(19)?;
+        let child_baseline: Option<BTreeMap<String, String>> = baseline_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(s).ok());
+
+        let progress_raw: Option<i64> = r.get(27)?;
         let status_progress = progress_raw.and_then(|v| u8::try_from(v.clamp(0, 100)).ok());
-        Ok(ThreadRecord {
-            id: tab_id,
+
+        let wake_seq: Option<i64> = r.get(28)?;
+        let wake_origin_json: Option<String> = r.get(29)?;
+        let wake_at_ms: Option<i64> = r.get(30)?;
+        let wake_awaiting: i64 = r.get(31)?;
+        let wake_grace_until: Option<i64> = r.get(32)?;
+        let wake = match (wake_seq, wake_origin_json, wake_at_ms) {
+            (Some(seq), Some(origin_s), Some(at_ms)) => {
+                serde_json::from_str::<WakeOrigin>(&origin_s)
+                    .ok()
+                    .map(|origin| WakeSignal {
+                        seq: seq.max(1) as u64,
+                        origin,
+                        woke_at_ms: at_ms,
+                        awaiting_restore_settle: wake_awaiting != 0,
+                        restore_grace_until_ms: wake_grace_until,
+                    })
+            }
+            _ => None,
+        };
+
+        Ok(StoredSessionRow {
+            id: r.get(0)?,
             space_id: r.get(1)?,
             title: r.get(2)?,
             title_source: r.get(3)?,
-            _last_seen_tab_name: r.get(4)?,
+            last_seen_tab_name: r.get(4)?,
             jsonl_title: r.get(5)?,
             jsonl_title_checked_at: r.get(6)?,
             session_discovery_checked_at: r.get(7)?,
             created_at: r.get(8)?,
             updated_at: r.get(9)?,
             last_activity_at: r.get(10)?,
-            last_status: r.get(11)?,
-            working_since: r.get(12)?,
-            working_left_at: r.get(13)?,
-            settled: r.get::<_, i64>(14)? != 0,
-            settled_at: r.get(15)?,
-            settled_reason: r.get(16)?,
-            settled_while_working: r.get::<_, i64>(17)? != 0,
-            snoozed_until: r.get(18)?,
-            snoozed_at: r.get(19)?,
-            woke_from_snooze: r.get::<_, i64>(20)? != 0,
-            pinned_at: r.get(21)?,
-            archived_at: r.get(22)?,
-            seen_turn: r.get(23)?,
-            last_turn: r.get(24)?,
-            unread: r.get::<_, i64>(25)? != 0,
-            unloaded: r.get::<_, i64>(26)? != 0,
-            unloaded_at: r.get(27)?,
-            dormant_pane_synced: r.get::<_, i64>(28)? != 0,
-            pending_close_panes,
-            snapshot: None,
-            shelf: r.get(30)?,
-            settled_active_anchor: r.get(31)?,
-            status_kind: r.get(32)?,
-            status_msg: r.get(33)?,
+            shelf_state: r.get(11)?,
+            pinned_at: r.get(12)?,
+            settled_at: r.get(13)?,
+            settled_reason: r.get(14)?,
+            settled_active_anchor: r.get(15)?,
+            snoozed_at: r.get(16)?,
+            snoozed_until: r.get(17)?,
+            archived_at: r.get(18)?,
+            child_baseline,
+            dormant: r.get::<_, i64>(20)? != 0,
+            unloaded_at: r.get(21)?,
+            last_status: r.get(22)?,
+            working_since: r.get(23)?,
+            working_left_at: r.get(24)?,
+            awaiting_children_since: r.get(44)?,
+            status_kind: r.get(25)?,
+            status_msg: r.get(26)?,
             status_progress,
-            last_known_agent: r.get(35)?,
-            live_agent: r.get(37)?,
-            live_session_id: r.get(38)?,
-            live_session_file: r.get(39)?,
-            agent_started_at_ms: r.get(40)?,
-            turn_starts: r.get(41)?,
-            revision: r.get(36)?,
-            tracked_prs: None,
+            wake,
+            next_wake_seq: r.get::<_, i64>(33)?.max(1) as u64,
+            unread: r.get::<_, i64>(34)? != 0,
+            seen_turn: r.get(35)?,
+            last_turn: r.get(36)?,
+            turn_starts: r.get(37)?,
+            snapshot: None,
+            last_known_agent: r.get(38)?,
+            live_agent: r.get(39)?,
+            transcript_id: r.get(40)?,
+            transcript_file: r.get(41)?,
+            agent_started_at_ms: r.get(42)?,
+            revision: r.get(43)?,
         })
     }
 
-    fn list_threads_conn(conn: &Connection) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
-        let mut snap_stmt = conn.prepare_cached(
-            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
-             FROM thread_snapshots",
-        )?;
-        let mut snap_map: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
-        let srows = snap_stmt.query_map([], Self::row_to_thread_snapshot)?;
+    fn list_sessions_conn(
+        conn: &Connection,
+    ) -> Result<BTreeMap<String, SessionAggregate>, StoreError> {
+        let mut snap_stmt = conn.prepare_cached(Self::SESSION_SNAPSHOTS_SELECT_SQL)?;
+        let mut snap_map: BTreeMap<String, SessionSnapshot> = BTreeMap::new();
+        let srows = snap_stmt.query_map([], Self::row_to_session_snapshot)?;
         for s in srows {
             let snap = s?;
             snap_map.insert(snap.tab_id.clone(), snap);
         }
 
-        let mut tracked = Self::tracked_prs_by_tab(conn)?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
-             FROM threads",
-        )?;
+        let mut stmt = conn.prepare_cached(Self::SESSIONS_SELECT_SQL)?;
         let mut out = BTreeMap::new();
-        let rows = stmt.query_map([], Self::row_to_thread_record)?;
+        let rows = stmt.query_map([], Self::row_to_stored_session)?;
         for row in rows {
             let mut rec = row?;
             rec.snapshot = snap_map.remove(&rec.id);
-            rec.tracked_prs = Some(tracked.remove(&rec.id).unwrap_or_default());
-            out.insert(rec.id.clone(), rec);
+            let agg = SessionAggregate::from_persisted_row(rec);
+            out.insert(agg.id().to_string(), agg);
         }
         Ok(out)
     }
 
-    fn get_thread_tx(
+    fn get_session_tx(
         tx: &rusqlite::Transaction<'_>,
         tab_id: &str,
-    ) -> Result<Option<ThreadRecord>, StoreError> {
-        let mut stmt = tx.prepare_cached(
-            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
-             FROM threads WHERE tab_id = ?1",
-        )?;
+    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>)>, StoreError> {
+        let mut stmt =
+            tx.prepare_cached(&format!("{} WHERE tab_id = ?1", Self::SESSIONS_SELECT_SQL))?;
         let mut rec = stmt
-            .query_row(params![tab_id], Self::row_to_thread_record)
+            .query_row(params![tab_id], Self::row_to_stored_session)
             .optional()?;
-        if let Some(ref mut thread) = rec {
-            let mut snap_stmt = tx.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
-                 FROM thread_snapshots WHERE tab_id = ?1",
-            )?;
-            thread.snapshot = snap_stmt
-                .query_row(params![tab_id], Self::row_to_thread_snapshot)
-                .optional()?;
-            thread.tracked_prs = Some(Self::tracked_prs_for_tab(tx, tab_id)?);
-        }
-        Ok(rec)
+        let Some(ref mut row) = rec else {
+            return Ok(None);
+        };
+        let mut snap_stmt = tx.prepare_cached(&format!(
+            "{} WHERE tab_id = ?1",
+            Self::SESSION_SNAPSHOTS_SELECT_SQL
+        ))?;
+        row.snapshot = snap_stmt
+            .query_row(params![tab_id], Self::row_to_session_snapshot)
+            .optional()?;
+        let prs = Self::tracked_prs_for_tab(tx, tab_id)?;
+        let agg = SessionAggregate::from_persisted_row(rec.unwrap());
+        Ok(Some((agg, prs)))
     }
 
-    pub fn get_thread(&self, tab_id: &str) -> Result<Option<ThreadRecord>, StoreError> {
+    pub fn get_session(
+        &self,
+        tab_id: &str,
+    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>)>, StoreError> {
         let span = tracing::info_span!(
-            "store.get_thread",
+            "store.get_session",
             db.lock_wait_us = tracing::field::Empty,
             found = tracing::field::Empty
         );
         let _g = span.enter();
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let mut stmt = conn.prepare_cached(
-            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
-             FROM threads WHERE tab_id = ?1",
-        )?;
+        let mut stmt =
+            conn.prepare_cached(&format!("{} WHERE tab_id = ?1", Self::SESSIONS_SELECT_SQL))?;
         let mut rec = stmt
-            .query_row(params![tab_id], Self::row_to_thread_record)
+            .query_row(params![tab_id], Self::row_to_stored_session)
             .optional()?;
-        if let Some(ref mut thread) = rec {
-            let mut snap_stmt = conn.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
-                 FROM thread_snapshots WHERE tab_id = ?1",
-            )?;
-            thread.snapshot = snap_stmt
-                .query_row(params![tab_id], Self::row_to_thread_snapshot)
+        let out = if let Some(mut row) = rec.take() {
+            let mut snap_stmt = conn.prepare_cached(&format!(
+                "{} WHERE tab_id = ?1",
+                Self::SESSION_SNAPSHOTS_SELECT_SQL
+            ))?;
+            row.snapshot = snap_stmt
+                .query_row(params![tab_id], Self::row_to_session_snapshot)
                 .optional()?;
-            thread.tracked_prs = Some(Self::tracked_prs_for_tab(&conn, tab_id)?);
-        }
-        span.record("found", rec.is_some());
-        Ok(rec)
+            let prs = Self::tracked_prs_for_tab(&conn, tab_id)?;
+            Some((SessionAggregate::from_persisted_row(row), prs))
+        } else {
+            None
+        };
+        span.record("found", out.is_some());
+        Ok(out)
     }
 
     pub fn get_settings_map(&self) -> Result<Map<String, Value>, StoreError> {
@@ -1825,9 +2227,9 @@ impl Store {
     }
 
     /// Records one `git push` of `branch` to `repo` made from inside `tab_id`.
-    /// Returns `false` (nothing written) when the thread row does not exist yet, so callers can retry later.
+    /// Returns `None` (nothing written) when the session row does not exist yet, so callers can retry later.
     /// A push onto a branch whose tracked PR already merged/closed starts a fresh tracking cycle. The row and its
-    /// thread event commit together.
+    /// session event commit together.
     #[allow(clippy::too_many_arguments)]
     pub fn record_pending_push(
         &self,
@@ -1836,18 +2238,16 @@ impl Store {
         branch: &str,
         sha: &str,
         pushed_at: i64,
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let thread_exists = tx
-            .prepare_cached("SELECT 1 FROM threads WHERE tab_id = ?1")?
+        let session_exists = tx
+            .prepare_cached("SELECT 1 FROM sessions WHERE tab_id = ?1")?
             .query_row(params![tab_id], |_| Ok(()))
             .optional()?
             .is_some();
-        if !thread_exists {
-            return Ok(false);
+        if !session_exists {
+            return Ok(None);
         }
         let existing = tx
             .prepare_cached(&format!(
@@ -1913,10 +2313,9 @@ impl Store {
             next.consumed_at,
             next.caused_settle_at,
         ])?;
-        let ev = Self::thread_refresh_event_tx(&tx, tab_id)?;
+        let refresh = Self::session_refresh_event_tx(&tx, tab_id)?;
         tx.commit()?;
-        self.finish_thread_refresh(core_id, events, ev);
-        Ok(true)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     fn row_to_pending_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingPrRow> {
@@ -1973,29 +2372,19 @@ impl Store {
         row: &PendingPrRow,
         pr: &PrLookup,
         checked_at: i64,
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<bool, StoreError> {
-        self.update_pending_pr_lookups_for_tab(
-            &row.tab_id,
-            &[(row, pr)],
-            checked_at,
-            core_id,
-            events,
-        )
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
+        self.update_pending_pr_lookups_for_tab(&row.tab_id, &[(row, pr)], checked_at)
     }
 
-    /// Batches all PR lookup updates for one `tab_id` into a single transaction and at most one thread event.
+    /// Batches all PR lookup updates for one `tab_id` into a single transaction and at most one session event.
     pub fn update_pending_pr_lookups_for_tab(
         &self,
         tab_id: &str,
         updates: &[(&PendingPrRow, &PrLookup)],
         checked_at: i64,
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         if updates.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2025,25 +2414,21 @@ impl Store {
                 ])?;
             }
         }
-        let ev = if total_changed > 0 {
-            Self::thread_refresh_event_tx(&tx, tab_id)?
+        let refresh = if total_changed > 0 {
+            Self::session_refresh_event_tx(&tx, tab_id)?
         } else {
             None
         };
         tx.commit()?;
-        self.finish_thread_refresh(core_id, events, ev);
-        Ok(total_changed > 0)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     #[allow(dead_code)]
     pub fn delete_pending_pr(
         &self,
         row: &PendingPrRow,
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<(), StoreError> {
-        self.delete_pending_prs_for_tab(&row.tab_id, &[row], core_id, events)
-            .map(|_| ())
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
+        self.delete_pending_prs_for_tab(&row.tab_id, &[row])
     }
 
     /// Batches deleting unresolved stale pending PR rows for one `tab_id` into one transaction and one event.
@@ -2051,11 +2436,9 @@ impl Store {
         &self,
         tab_id: &str,
         rows: &[&PendingPrRow],
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         if rows.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2074,65 +2457,63 @@ impl Store {
                 ])?;
             }
         }
-        let ev = if total_deleted > 0 {
-            Self::thread_refresh_event_tx(&tx, tab_id)?
+        let refresh = if total_deleted > 0 {
+            Self::session_refresh_event_tx(&tx, tab_id)?
         } else {
             None
         };
         tx.commit()?;
-        self.finish_thread_refresh(core_id, events, ev);
-        Ok(total_deleted > 0)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     /// Marks the tab's finished PRs consumed (kept for display, never settling it again) and drops pushes that
-    /// never got a PR (`last_pushed_at < stale_before`), for a thread they did not settle: it was already settled,
+    /// never got a PR (`last_pushed_at < stale_before`), for a session they did not settle: it was already settled,
     /// pinned or snoozed, or the settle failed. Pushes that arrived after the decision stay tracked as new work.
-    /// A settle they cause goes through [`Self::settle_thread_from_prs`] instead. Returns how many rows changed.
+    /// A settle they cause goes through [`Self::settle_session_from_prs`] instead. Returns count changed + refresh event.
     pub fn consume_finished_pending_prs(
         &self,
         tab_id: &str,
         stale_before: i64,
-        core_id: &str,
-        events: Option<&EventBus>,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<(usize, Option<SessionPrCommit>), StoreError> {
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = Self::consume_finished_tx(&tx, tab_id, stale_before, None)?;
-        let ev = if n > 0 {
-            Self::thread_refresh_event_tx(&tx, tab_id)?
+        let refresh = if n > 0 {
+            Self::session_refresh_event_tx(&tx, tab_id)?
         } else {
             None
         };
         tx.commit()?;
-        self.finish_thread_refresh(core_id, events, ev);
-        Ok(n)
+        Ok((n, self.finalize_pr_commit_under_lock(refresh)))
     }
 
-    /// Settles the thread through `f` and, in the same transaction, consumes its finished PRs stamped with that
-    /// settle as their cause, so a stop between the two can never leave a settle without its attribution. Its
-    /// `upsert_thread` event already carries the result.
-    pub fn settle_thread_from_prs<F>(
+    fn finalize_pr_commit_under_lock(
         &self,
-        core_id: &str,
+        raw: Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>,
+    ) -> Option<SessionPrCommit> {
+        raw.map(|(agg, prs, ev)| {
+            self.cache_write().push_event(ev.clone());
+            let ticket = self.reserve_publish_ticket(ev.seq);
+            (agg, prs, ev, ticket)
+        })
+    }
+
+    /// Settles the session through `f` and, in the same transaction, consumes its finished PRs stamped with that
+    /// settle as their cause, so a stop between the two can never leave a settle without its attribution. Its
+    /// `upsert_session` event already carries the result.
+    pub fn settle_session_from_prs<F>(
+        &self,
         tab_id: &str,
         stale_before: i64,
-        events: Option<&EventBus>,
         f: F,
-    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    ) -> Result<SessionTransitionCommit, StoreMutationError>
     where
-        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
+        F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
     {
-        self.transition_thread_with(
-            core_id,
-            tab_id,
-            MutationPolicy::ExistingOnly,
-            events,
-            f,
-            |tx, rec| {
-                let cause = rec.settled_at.unwrap_or_else(now_ms);
-                Self::consume_finished_tx(tx, tab_id, stale_before, Some(cause)).map(|_| ())
-            },
-        )
+        self.transition_session_with(tab_id, MutationPolicy::ExistingOnly, f, |tx, agg| {
+            let cause = agg.settled_at().unwrap_or_else(now_ms);
+            Self::consume_finished_tx(tx, tab_id, stale_before, Some(cause)).map(|_| ())
+        })
     }
 
     fn consume_finished_tx(
@@ -2207,39 +2588,33 @@ impl Store {
         Ok(out)
     }
 
-    /// The `upsert_thread` event for a thread whose `thread_pending_prs` rows just changed, appended inside the
-    /// transaction that changed them so the rows and the event commit together. Those rows change outside any
-    /// thread mutation, so without it clients would not see the new list.
-    fn thread_refresh_event_tx(
+    /// The `upsert_session` event for a session whose `thread_pending_prs` rows just changed, appended inside the
+    /// transaction that changed them so the rows and the event commit together.
+    fn session_refresh_event_tx(
         tx: &rusqlite::Transaction<'_>,
         tab_id: &str,
-    ) -> Result<Option<EventLogEntry>, StoreError> {
-        let Some(rec) = Self::get_thread_tx(tx, tab_id)? else {
+    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+        let Some((agg, tracked_prs)) = Self::get_session_tx(tx, tab_id)? else {
             return Ok(None);
         };
-        let payload = serde_json::to_value(&rec)?;
+        let log_payload = SessionEventLogPayload {
+            row: agg.to_persisted_row(),
+            tracked_prs: tracked_prs.clone(),
+        };
+        let payload = serde_json::to_value(&log_payload)?;
         let ts = now_ms();
-        let seq = Self::append_event_tx(tx, "upsert_thread", tab_id, &payload, ts)?;
-        Ok(Some(EventLogEntry {
-            seq,
-            kind: "upsert_thread".to_string(),
-            entity_id: tab_id.to_string(),
-            payload,
-            created_at: ts,
-        }))
-    }
-
-    /// After the commit: caches and broadcasts the event from [`Self::thread_refresh_event_tx`].
-    fn finish_thread_refresh(
-        &self,
-        core_id: &str,
-        events: Option<&EventBus>,
-        ev: Option<EventLogEntry>,
-    ) {
-        if let Some(ev) = ev {
-            self.cache_write().push_event(ev.clone());
-            Self::publish_event_under_lock(events, core_id, &ev);
-        }
+        let seq = Self::append_event_tx(tx, "upsert_session", tab_id, &payload, ts)?;
+        Ok(Some((
+            agg,
+            tracked_prs,
+            EventLogEntry {
+                seq,
+                kind: "upsert_session".to_string(),
+                entity_id: tab_id.to_string(),
+                payload,
+                created_at: ts,
+            },
+        )))
     }
 
     fn list_deleted_tabs_conn(conn: &Connection) -> Result<Vec<String>, StoreError> {
@@ -2367,7 +2742,8 @@ impl Store {
         let epoch_before = self.cache_read().write_epoch;
         let head_seq = Self::head_seq_conn(&conn)?;
         let projects = Self::list_projects_conn(&conn)?;
-        let threads = Self::list_threads_conn(&conn)?;
+        let sessions = Self::list_sessions_conn(&conn)?;
+        let tracked_prs = Self::tracked_prs_by_tab(&conn)?;
         let settings_overrides = Self::get_explicit_settings_map_conn(&conn)?;
         let (fleet_settings, _) = Self::get_fleet_settings_conn(&conn)?;
         let settings = Value::Object(compute_effective_settings(
@@ -2395,7 +2771,8 @@ impl Store {
         let tables = Arc::new(CachedTables {
             head_seq,
             projects,
-            threads,
+            sessions,
+            tracked_prs,
             settings,
             settings_overrides,
             fleet_settings,
@@ -2431,10 +2808,25 @@ impl Store {
         span.record("cache_hit", cache_hit);
         span.record("head_seq", tables.head_seq);
         span.record("projects", tables.projects.len() as i64);
-        span.record("threads", tables.threads.len() as i64);
+        span.record("threads", tables.sessions.len() as i64);
         span.record("git_cache", tables.git_cache.len() as i64);
         span.record("pr_cache", tables.pr_cache.len() as i64);
         Ok(tables)
+    }
+
+    pub fn project_tables_to_sessions(
+        tables: &CachedTables,
+        now: i64,
+    ) -> BTreeMap<String, SessionView> {
+        let rt = LiveRuntime::default();
+        tables
+            .sessions
+            .iter()
+            .map(|(id, agg)| {
+                let prs = tables.tracked_prs.get(id).cloned();
+                (id.clone(), agg.project(&rt, prs, now))
+            })
+            .collect()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2445,12 +2837,13 @@ impl Store {
         cleanup: Value,
     ) -> Result<MachineStateSnapshot, StoreError> {
         let tables = self.cached_tables_for_snapshot()?;
+        let sessions = Self::project_tables_to_sessions(&tables, now_ms());
         Ok(MachineStateSnapshot {
             core_id: core_id.to_string(),
             machine: None,
             head_seq: tables.head_seq,
             projects: tables.projects.clone(),
-            threads: tables.threads.clone(),
+            sessions,
             settings: tables.settings.clone(),
             settings_overrides: tables.settings_overrides.clone(),
             fleet_settings: tables.fleet_settings.clone(),
@@ -2460,7 +2853,6 @@ impl Store {
             cleanup,
             deleted_tabs: tables.deleted_tabs.clone(),
             deleted_projects: tables.deleted_projects.clone(),
-            live_views: BTreeMap::new(),
             history: None,
         })
     }
@@ -2625,7 +3017,7 @@ impl Store {
             }
         }
         for event in &emitted {
-            Self::publish_event_under_lock(events, core_id, event);
+            self.publish_event_under_lock(events, core_id, event);
         }
         Ok(!migrated.is_empty())
     }
@@ -2804,7 +3196,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         Ok(Some(ev))
     }
 
@@ -2909,7 +3301,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok((Some(next_rec), Some(ev)))
     }
@@ -2980,156 +3372,160 @@ impl Store {
             }
         }
         for ev in &emitted {
-            Self::publish_event_under_lock(events, core_id, ev);
+            self.publish_event_under_lock(events, core_id, ev);
         }
         Ok(emitted)
     }
 
-    fn write_thread_row_tx(
+    fn write_session_row_tx(
         tx: &rusqlite::Transaction<'_>,
-        table: &str,
-        rec: &ThreadRecord,
+        agg: &SessionAggregate,
     ) -> Result<(), StoreError> {
-        let pending_json = serde_json::to_string(&rec.pending_close_panes)?;
-        let shelf_str = rec
-            .shelf
-            .clone()
-            .unwrap_or_else(|| ThreadState::from_record(rec).shelf.as_wire().to_string());
-        let sql_owned;
-        let mut cached_stmt;
-        let mut ad_hoc_stmt;
-        let stmt = if table == "threads" {
-            cached_stmt = tx.prepare_cached(
-                "INSERT INTO threads(
-                    tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                    ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                    ?38, ?39, ?40, ?41, ?42
-                 )
-                 ON CONFLICT(tab_id) DO UPDATE SET
-                    space_id = excluded.space_id,
-                    title = excluded.title,
-                    title_source = excluded.title_source,
-                    last_seen_tab_name = excluded.last_seen_tab_name,
-                    jsonl_title = excluded.jsonl_title,
-                    jsonl_title_checked_at = excluded.jsonl_title_checked_at,
-                    session_discovery_checked_at = excluded.session_discovery_checked_at,
-                    updated_at = excluded.updated_at,
-                    last_activity_at = excluded.last_activity_at,
-                    last_status = excluded.last_status,
-                    working_since = excluded.working_since,
-                    working_left_at = excluded.working_left_at,
-                    settled = excluded.settled,
-                    settled_at = excluded.settled_at,
-                    settled_reason = excluded.settled_reason,
-                    settled_while_working = excluded.settled_while_working,
-                    snoozed_until = excluded.snoozed_until,
-                    snoozed_at = excluded.snoozed_at,
-                    woke_from_snooze = excluded.woke_from_snooze,
-                    pinned_at = excluded.pinned_at,
-                    archived_at = excluded.archived_at,
-                    seen_turn = excluded.seen_turn,
-                    last_turn = excluded.last_turn,
-                    unread = excluded.unread,
-                    unloaded = excluded.unloaded,
-                    unloaded_at = excluded.unloaded_at,
-                    dormant_pane_synced = excluded.dormant_pane_synced,
-                    pending_close_panes_json = excluded.pending_close_panes_json,
-                    shelf_state = excluded.shelf_state,
-                    settled_active_anchor = excluded.settled_active_anchor,
-                    status_kind = excluded.status_kind,
-                    status_msg = excluded.status_msg,
-                    status_progress = excluded.status_progress,
-                    last_known_agent = excluded.last_known_agent,
-                    revision = excluded.revision,
-                    live_agent = excluded.live_agent,
-                    live_session_id = excluded.live_session_id,
-                    live_session_file = excluded.live_session_file,
-                    agent_started_at_ms = excluded.agent_started_at_ms,
-                    turn_starts = excluded.turn_starts",
-            )?;
-            &mut *cached_stmt
-        } else {
-            sql_owned = format!(
-                "INSERT INTO {table}(
-                    tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
-                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
-                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
-                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                    ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                    ?38, ?39, ?40, ?41, ?42
-                 )"
-            );
-            ad_hoc_stmt = tx.prepare(&sql_owned)?;
-            &mut ad_hoc_stmt
-        };
+        let row = agg.to_persisted_row();
+        let child_baseline_json = row
+            .child_baseline
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
+        let wake_seq = row.wake.as_ref().map(|w| w.seq as i64);
+        let wake_origin_json = row
+            .wake
+            .as_ref()
+            .map(|w| serde_json::to_string(&w.origin))
+            .transpose()?;
+        let wake_at_ms = row.wake.as_ref().map(|w| w.woke_at_ms);
+        let wake_awaiting_restore_settle =
+            if row.wake.as_ref().is_some_and(|w| w.awaiting_restore_settle) {
+                1_i64
+            } else {
+                0_i64
+            };
+        let wake_restore_grace_until_ms = row.wake.as_ref().and_then(|w| w.restore_grace_until_ms);
+
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO sessions(
+                tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                session_discovery_checked_at, created_at, updated_at, last_activity_at,
+                shelf_state, pinned_at, settled_at, settled_reason, settled_active_anchor,
+                snoozed_at, snoozed_until, archived_at, child_baseline_json,
+                dormant, unloaded_at,
+                last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
+                wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
+                unread, seen_turn, last_turn, turn_starts,
+                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision,
+                awaiting_children_since
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32, ?33, ?34,
+                ?35, ?36, ?37, ?38,
+                ?39, ?40, ?41, ?42, ?43, ?44,
+                ?45
+             )
+             ON CONFLICT(tab_id) DO UPDATE SET
+                space_id = excluded.space_id,
+                title = excluded.title,
+                title_source = excluded.title_source,
+                last_seen_tab_name = excluded.last_seen_tab_name,
+                jsonl_title = excluded.jsonl_title,
+                jsonl_title_checked_at = excluded.jsonl_title_checked_at,
+                session_discovery_checked_at = excluded.session_discovery_checked_at,
+                updated_at = excluded.updated_at,
+                last_activity_at = excluded.last_activity_at,
+                shelf_state = excluded.shelf_state,
+                pinned_at = excluded.pinned_at,
+                settled_at = excluded.settled_at,
+                settled_reason = excluded.settled_reason,
+                settled_active_anchor = excluded.settled_active_anchor,
+                snoozed_at = excluded.snoozed_at,
+                snoozed_until = excluded.snoozed_until,
+                archived_at = excluded.archived_at,
+                child_baseline_json = excluded.child_baseline_json,
+                dormant = excluded.dormant,
+                unloaded_at = excluded.unloaded_at,
+                last_status = excluded.last_status,
+                working_since = excluded.working_since,
+                working_left_at = excluded.working_left_at,
+                status_kind = excluded.status_kind,
+                status_msg = excluded.status_msg,
+                status_progress = excluded.status_progress,
+                wake_seq = excluded.wake_seq,
+                wake_origin_json = excluded.wake_origin_json,
+                wake_at_ms = excluded.wake_at_ms,
+                wake_awaiting_restore_settle = excluded.wake_awaiting_restore_settle,
+                wake_restore_grace_until_ms = excluded.wake_restore_grace_until_ms,
+                next_wake_seq = excluded.next_wake_seq,
+                unread = excluded.unread,
+                seen_turn = excluded.seen_turn,
+                last_turn = excluded.last_turn,
+                turn_starts = excluded.turn_starts,
+                last_known_agent = excluded.last_known_agent,
+                live_agent = excluded.live_agent,
+                transcript_id = excluded.transcript_id,
+                transcript_file = excluded.transcript_file,
+                agent_started_at_ms = excluded.agent_started_at_ms,
+                revision = excluded.revision,
+                awaiting_children_since = excluded.awaiting_children_since",
+        )?;
         stmt.execute(params![
-            rec.id,
-            rec.space_id,
-            rec.title,
-            rec.title_source,
-            rec._last_seen_tab_name,
-            rec.jsonl_title,
-            rec.jsonl_title_checked_at,
-            rec.session_discovery_checked_at,
-            rec.created_at,
-            rec.updated_at,
-            rec.last_activity_at,
-            rec.last_status,
-            rec.working_since,
-            rec.working_left_at,
-            if rec.settled { 1 } else { 0 },
-            rec.settled_at,
-            rec.settled_reason,
-            if rec.settled_while_working { 1 } else { 0 },
-            rec.snoozed_until,
-            rec.snoozed_at,
-            if rec.woke_from_snooze { 1 } else { 0 },
-            rec.pinned_at,
-            rec.archived_at,
-            rec.seen_turn,
-            rec.last_turn,
-            if rec.unread { 1 } else { 0 },
-            if rec.unloaded { 1 } else { 0 },
-            rec.unloaded_at,
-            if rec.dormant_pane_synced { 1 } else { 0 },
-            pending_json,
-            shelf_str,
-            rec.settled_active_anchor,
-            rec.status_kind,
-            rec.status_msg,
-            rec.status_progress.map(i64::from),
-            rec.last_known_agent,
-            rec.revision,
-            rec.live_agent,
-            rec.live_session_id,
-            rec.live_session_file,
-            rec.agent_started_at_ms,
-            rec.turn_starts,
+            row.id,
+            row.space_id,
+            row.title,
+            row.title_source,
+            row.last_seen_tab_name,
+            row.jsonl_title,
+            row.jsonl_title_checked_at,
+            row.session_discovery_checked_at,
+            row.created_at,
+            row.updated_at,
+            row.last_activity_at,
+            row.shelf_state,
+            row.pinned_at,
+            row.settled_at,
+            row.settled_reason,
+            row.settled_active_anchor,
+            row.snoozed_at,
+            row.snoozed_until,
+            row.archived_at,
+            child_baseline_json,
+            if row.dormant { 1_i64 } else { 0_i64 },
+            row.unloaded_at,
+            row.last_status,
+            row.working_since,
+            row.working_left_at,
+            row.status_kind,
+            row.status_msg,
+            row.status_progress.map(i64::from),
+            wake_seq,
+            wake_origin_json,
+            wake_at_ms,
+            wake_awaiting_restore_settle,
+            wake_restore_grace_until_ms,
+            row.next_wake_seq as i64,
+            if row.unread { 1_i64 } else { 0_i64 },
+            row.seen_turn,
+            row.last_turn,
+            row.turn_starts,
+            row.last_known_agent,
+            row.live_agent,
+            row.transcript_id,
+            row.transcript_file,
+            row.agent_started_at_ms,
+            row.revision,
+            row.awaiting_children_since,
         ])?;
         Ok(())
     }
 
-    fn write_thread_snapshot_tx(
+    fn write_session_snapshot_tx(
         tx: &rusqlite::Transaction<'_>,
         tab_id: &str,
-        snap: &ThreadSnapshot,
+        snap: &SessionSnapshot,
     ) -> Result<(), StoreError> {
         let lines_json = serde_json::to_string(&snap.preview_lines)?;
         let secondary_json = serde_json::to_string(&snap.secondary_panes)?;
@@ -3138,20 +3534,20 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let pending_session_id = snap
-            .pending_session_id
+        let pending_transcript_id = snap
+            .pending_transcript_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let mut sstmt = tx.prepare_cached(
-            "INSERT INTO thread_snapshots(
-                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
+            "INSERT INTO session_snapshots(
+                tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(tab_id) DO UPDATE SET
                 agent = excluded.agent,
-                session_id = excluded.session_id,
-                session_file = excluded.session_file,
-                session_file_exists = excluded.session_file_exists,
+                transcript_id = excluded.transcript_id,
+                transcript_file = excluded.transcript_file,
+                transcript_file_exists = excluded.transcript_file_exists,
                 cwd = excluded.cwd,
                 branch = excluded.branch,
                 is_scratch = excluded.is_scratch,
@@ -3160,14 +3556,14 @@ impl Store {
                 captured_at = excluded.captured_at,
                 secondary_panes_json = excluded.secondary_panes_json,
                 pane_layout_json = excluded.pane_layout_json,
-                pending_session_id = excluded.pending_session_id",
+                pending_transcript_id = excluded.pending_transcript_id",
         )?;
         sstmt.execute(params![
             tab_id,
             snap.agent,
-            snap.session_id,
-            snap.session_file,
-            if snap.session_file_exists { 1 } else { 0 },
+            snap.transcript_id,
+            snap.transcript_file,
+            if snap.transcript_file_exists { 1 } else { 0 },
             snap.cwd,
             snap.branch,
             if snap.is_scratch { 1 } else { 0 },
@@ -3176,78 +3572,82 @@ impl Store {
             snap.captured_at,
             secondary_json,
             pane_layout_json,
-            pending_session_id,
+            pending_transcript_id,
         ])?;
         Ok(())
     }
 
-    pub fn upsert_thread(&self, rec: &ThreadRecord) -> Result<EventLogEntry, StoreError> {
+    pub fn upsert_session(
+        &self,
+        agg: &SessionAggregate,
+    ) -> Result<(SessionAggregate, Vec<TrackedPr>, EventLogEntry), StoreError> {
         let span = tracing::info_span!(
-            "store.upsert_thread",
+            "store.upsert_session",
             db.lock_wait_us = tracing::field::Empty,
             seq = tracing::field::Empty
         );
         let _g = span.enter();
-        let mut normalized = ThreadState::from_record(rec).to_record();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::write_thread_row_tx(&tx, "threads", &normalized)?;
-        if let Some(ref snap) = normalized.snapshot {
-            Self::write_thread_snapshot_tx(&tx, &normalized.id, snap)?;
+        Self::write_session_row_tx(&tx, agg)?;
+        if let Some(snap) = agg.snapshot() {
+            Self::write_session_snapshot_tx(&tx, agg.id(), snap)?;
         }
         {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
-            dstmt.execute(params![normalized.id])?;
+            dstmt.execute(params![agg.id()])?;
         }
-        normalized.tracked_prs = Some(Self::tracked_prs_for_tab(&tx, &normalized.id)?);
-        let payload = serde_json::to_value(&normalized)?;
+        let tracked_prs = Self::tracked_prs_for_tab(&tx, agg.id())?;
+        let log_payload = SessionEventLogPayload {
+            row: agg.to_persisted_row(),
+            tracked_prs: tracked_prs.clone(),
+        };
+        let payload = serde_json::to_value(&log_payload)?;
         let ts = now_ms();
-        let seq = Self::append_event_tx(&tx, "upsert_thread", &normalized.id, &payload, ts)?;
+        let seq = Self::append_event_tx(&tx, "upsert_session", agg.id(), &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
             seq,
-            kind: "upsert_thread".to_string(),
-            entity_id: normalized.id,
+            kind: "upsert_session".to_string(),
+            entity_id: agg.id().to_string(),
             payload,
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
         span.record("seq", seq);
-        Ok(ev)
+        Ok((agg.clone(), tracked_prs, ev))
     }
 
-    pub fn transition_thread<F>(
+    #[cfg(test)]
+    pub fn transition_session<F>(
         &self,
-        core_id: &str,
         tab_id: &str,
         policy: MutationPolicy,
-        events: Option<&EventBus>,
         f: F,
-    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    ) -> Result<(SessionAggregate, Vec<TrackedPr>, Option<EventLogEntry>), StoreMutationError>
     where
-        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
+        F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
     {
-        self.transition_thread_with(core_id, tab_id, policy, events, f, |_, _| Ok(()))
+        self.transition_session_with(tab_id, policy, f, |_, _| Ok(()))
+            .map(|(agg, prs, ev_opt)| (agg, prs, ev_opt.map(|(ev, _ticket)| ev)))
     }
 
-    /// [`Self::transition_thread`], plus `after`, run inside the same transaction once a changed record is written
+    /// [`Self::transition_session`], plus `after`, run inside the same transaction once a changed record is written
     /// and before its event is built, for writes that must commit with the transition.
-    fn transition_thread_with<F, G>(
+    pub fn transition_session_with<F, G>(
         &self,
-        core_id: &str,
         tab_id: &str,
         policy: MutationPolicy,
-        events: Option<&EventBus>,
         f: F,
         after: G,
-    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    ) -> Result<SessionTransitionCommit, StoreMutationError>
     where
-        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
-        G: FnOnce(&rusqlite::Transaction<'_>, &ThreadRecord) -> Result<(), StoreError>,
+        F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
+        G: FnOnce(&rusqlite::Transaction<'_>, &SessionAggregate) -> Result<(), StoreError>,
     {
         let span = tracing::info_span!(
-            "store.transition_thread",
+            "store.transition_session",
             db.lock_wait_us = tracing::field::Empty,
             seq = tracing::field::Empty
         );
@@ -3260,11 +3660,11 @@ impl Store {
             .query_row(params![tab_id], |_| Ok(()))
             .optional()?
             .is_some();
-        let existing = Self::get_thread_tx(&tx, tab_id)?;
+        let existing = Self::get_session_tx(&tx, tab_id)?;
         match policy {
             MutationPolicy::ExistingOnly => {
                 if is_deleted {
-                    return Err(StoreMutationError::Domain(DomainError::ThreadDeleted));
+                    return Err(StoreMutationError::Domain(DomainError::SessionDeleted));
                 }
                 if existing.is_none() {
                     return Err(StoreMutationError::Domain(DomainError::NotFound(
@@ -3274,56 +3674,61 @@ impl Store {
             }
             MutationPolicy::UpsertIfNotDeleted => {
                 if is_deleted {
-                    return Err(StoreMutationError::Domain(DomainError::ThreadDeleted));
+                    return Err(StoreMutationError::Domain(DomainError::SessionDeleted));
                 }
             }
             MutationPolicy::CreateForce => {}
         }
 
-        let state_opt = existing.as_ref().map(ThreadState::from_record);
-        let (next_state, changed) = f(state_opt)?;
+        let existing_agg = existing.as_ref().map(|(agg, _)| agg.clone());
+        let (next_agg, changed) = f(existing_agg)?;
         if !changed {
-            return Ok((existing.unwrap_or_else(|| next_state.to_record()), None));
+            if let Some((agg, prs)) = existing {
+                return Ok((agg, prs, None));
+            }
+            return Ok((next_agg, Vec::new(), None));
         }
-        let mut next_rec = next_state.to_record();
-        Self::write_thread_row_tx(&tx, "threads", &next_rec)?;
-        if let Some(ref snap) = next_rec.snapshot {
-            if existing.as_ref().and_then(|e| e.snapshot.as_ref()) != Some(snap) {
-                Self::write_thread_snapshot_tx(&tx, &next_rec.id, snap)?;
+
+        Self::write_session_row_tx(&tx, &next_agg)?;
+        if let Some(snap) = next_agg.snapshot() {
+            if existing.as_ref().and_then(|(e, _)| e.snapshot()) != Some(snap) {
+                Self::write_session_snapshot_tx(&tx, next_agg.id(), snap)?;
             }
         }
         if matches!(policy, MutationPolicy::CreateForce) {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
-            dstmt.execute(params![next_rec.id])?;
+            dstmt.execute(params![next_agg.id()])?;
         }
-        after(&tx, &next_rec)?;
-        next_rec.tracked_prs = Some(Self::tracked_prs_for_tab(&tx, &next_rec.id)?);
-        let payload = serde_json::to_value(&next_rec)?;
+        after(&tx, &next_agg)?;
+        let tracked_prs = Self::tracked_prs_for_tab(&tx, next_agg.id())?;
+        let log_payload = SessionEventLogPayload {
+            row: next_agg.to_persisted_row(),
+            tracked_prs: tracked_prs.clone(),
+        };
+        let payload = serde_json::to_value(&log_payload)?;
         let ts = now_ms();
-        let seq = Self::append_event_tx(&tx, "upsert_thread", &next_rec.id, &payload, ts)?;
+        let seq = Self::append_event_tx(&tx, "upsert_session", next_agg.id(), &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
             seq,
-            kind: "upsert_thread".to_string(),
-            entity_id: next_rec.id.clone(),
+            kind: "upsert_session".to_string(),
+            entity_id: next_agg.id().to_string(),
             payload,
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        let ticket = self.reserve_publish_ticket(seq);
         span.record("seq", seq);
-        Ok((next_rec, Some(ev)))
+        Ok((next_agg, tracked_prs, Some((ev, ticket))))
     }
 
-    pub fn delete_thread_with_bus(
+    pub fn delete_session_tx_and_log(
         &self,
-        core_id: &str,
         tab_id: &str,
         force_tombstone: bool,
-        events: Option<&EventBus>,
-    ) -> Result<Option<EventLogEntry>, StoreError> {
+    ) -> Result<Option<(EventLogEntry, PublishTicket)>, StoreError> {
         let span = tracing::info_span!(
-            "store.delete_thread",
+            "store.delete_session",
             db.lock_wait_us = tracing::field::Empty
         );
         let _g = span.enter();
@@ -3331,7 +3736,7 @@ impl Store {
         span.record("db.lock_wait_us", wait_us);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let affected = {
-            let mut stmt = tx.prepare_cached("DELETE FROM threads WHERE tab_id = ?1")?;
+            let mut stmt = tx.prepare_cached("DELETE FROM sessions WHERE tab_id = ?1")?;
             stmt.execute(params![tab_id])?
         };
         let ts = now_ms();
@@ -3346,23 +3751,24 @@ impl Store {
             return Ok(None);
         }
         let payload = json!({ "id": tab_id });
-        let seq = Self::append_event_tx(&tx, "delete_thread", tab_id, &payload, ts)?;
+        let seq = Self::append_event_tx(&tx, "remove_session", tab_id, &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
             seq,
-            kind: "delete_thread".to_string(),
+            kind: "remove_session".to_string(),
             entity_id: tab_id.to_string(),
             payload,
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
-        Ok(Some(ev))
+        let ticket = self.reserve_publish_ticket(seq);
+        Ok(Some((ev, ticket)))
     }
 
     #[cfg(test)]
-    pub fn delete_thread(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
-        self.delete_thread_with_bus("", tab_id, false, None)
+    pub fn delete_session(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
+        self.delete_session_tx_and_log(tab_id, false)
+            .map(|opt| opt.map(|(ev, _ticket)| ev))
     }
 
     pub fn update_settings_patch_with_bus(
@@ -3410,7 +3816,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3461,7 +3867,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3520,7 +3926,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3576,7 +3982,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3667,7 +4073,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok((true, Some(ev)))
     }
@@ -3808,7 +4214,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
@@ -3954,7 +4360,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
@@ -4195,7 +4601,7 @@ impl Store {
                         machine: None,
                         head_seq: tables.head_seq,
                         projects: tables.projects.clone(),
-                        threads: tables.threads.clone(),
+                        sessions: Self::project_tables_to_sessions(&tables, now_ms()),
                         settings: tables.settings.clone(),
                         settings_overrides: tables.settings_overrides.clone(),
                         fleet_settings: tables.fleet_settings.clone(),
@@ -4205,7 +4611,6 @@ impl Store {
                         cleanup,
                         deleted_tabs: tables.deleted_tabs.clone(),
                         deleted_projects: tables.deleted_projects.clone(),
-                        live_views: BTreeMap::new(),
                         history: None,
                     }),
                 })
@@ -4217,7 +4622,7 @@ impl Store {
         if self.get_meta("legacy_imported")?.as_deref() == Some("1") {
             return Ok(false);
         }
-        let has_existing = !self.list_threads()?.is_empty() || !self.list_projects()?.is_empty();
+        let has_existing = !self.list_sessions()?.is_empty() || !self.list_projects()?.is_empty();
         if has_existing {
             self.set_meta("legacy_imported", "1")?;
             return Ok(false);
@@ -4312,19 +4717,95 @@ impl Store {
                                         continue;
                                     }
                                 }
-                                if let Ok(mut rec) =
-                                    serde_json::from_value::<ThreadRecord>(v.clone())
-                                {
-                                    if rec.id.is_empty() {
-                                        rec.id = tid.clone();
-                                    }
-                                    if let Some(ref mut sn) = rec.snapshot {
-                                        sn.tab_id = rec.id.clone();
-                                        sn.machine = None;
-                                    }
-                                    let _ = self.upsert_thread(&rec);
-                                    imported_any = true;
-                                }
+                                let created_at = v
+                                    .get("createdAt")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or_else(now_ms);
+                                let updated_at = v
+                                    .get("updatedAt")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or(created_at);
+                                let settled =
+                                    v.get("settled").and_then(|x| x.as_bool()).unwrap_or(false);
+                                let id = v
+                                    .get("id")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(tid.as_str())
+                                    .to_string();
+                                let row = StoredSessionRow {
+                                    id: id.clone(),
+                                    space_id: v
+                                        .get("spaceId")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    title: v
+                                        .get("title")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    title_source: v
+                                        .get("titleSource")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("auto")
+                                        .to_string(),
+                                    last_seen_tab_name: String::new(),
+                                    jsonl_title: String::new(),
+                                    jsonl_title_checked_at: 0,
+                                    session_discovery_checked_at: 0,
+                                    created_at,
+                                    updated_at,
+                                    last_activity_at: v
+                                        .get("lastActivityAt")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or(updated_at),
+                                    shelf_state: if settled {
+                                        "settled".into()
+                                    } else {
+                                        "active".into()
+                                    },
+                                    pinned_at: None,
+                                    settled_at: if settled { Some(updated_at) } else { None },
+                                    settled_reason: if settled {
+                                        Some("manual".into())
+                                    } else {
+                                        None
+                                    },
+                                    settled_active_anchor: None,
+                                    snoozed_at: None,
+                                    snoozed_until: None,
+                                    archived_at: None,
+                                    child_baseline: None,
+                                    dormant: v
+                                        .get("unloaded")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false),
+                                    unloaded_at: None,
+                                    last_status: "idle".into(),
+                                    working_since: None,
+                                    working_left_at: None,
+                                    awaiting_children_since: None,
+                                    status_kind: None,
+                                    status_msg: None,
+                                    status_progress: None,
+                                    wake: None,
+                                    next_wake_seq: 1,
+                                    unread: false,
+                                    seen_turn: 0,
+                                    last_turn: 0,
+                                    turn_starts: 0,
+                                    snapshot: None,
+                                    last_known_agent: None,
+                                    live_agent: None,
+                                    transcript_id: None,
+                                    transcript_file: None,
+                                    agent_started_at_ms: None,
+                                    revision: 0,
+                                };
+                                let agg = SessionAggregate::from_persisted_row(row);
+                                let _ = self.upsert_session(&agg);
+                                imported_any = true;
                             }
                         }
                     }
@@ -4543,6 +5024,53 @@ mod tests {
         assert_eq!(store.get_settings_map().unwrap(), before);
     }
 
+    fn mk_session(id: &str, title: &str) -> SessionAggregate {
+        SessionAggregate::from_persisted_row(StoredSessionRow {
+            id: id.into(),
+            space_id: "sp1".into(),
+            title: title.into(),
+            title_source: "auto".into(),
+            last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: 100,
+            updated_at: 100,
+            last_activity_at: 100,
+            shelf_state: "active".into(),
+            pinned_at: None,
+            settled_at: None,
+            settled_reason: None,
+            settled_active_anchor: None,
+            snoozed_at: None,
+            snoozed_until: None,
+            archived_at: None,
+            child_baseline: None,
+            dormant: false,
+            unloaded_at: None,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            awaiting_children_since: None,
+            status_kind: None,
+            status_msg: None,
+            status_progress: None,
+            wake: None,
+            next_wake_seq: 1,
+            unread: false,
+            seen_turn: 0,
+            last_turn: 0,
+            turn_starts: 0,
+            snapshot: None,
+            last_known_agent: None,
+            live_agent: None,
+            transcript_id: None,
+            transcript_file: None,
+            agent_started_at_ms: None,
+            revision: 0,
+        })
+    }
+
     #[test]
     fn sqlite_wal_crud_and_sync_since() {
         let dir = TempDir::new().unwrap();
@@ -4569,29 +5097,48 @@ mod tests {
         let (s1, _) = store.upsert_project(&p).unwrap();
         assert_eq!(s1, 1);
 
-        let tr = ThreadRecord {
+        let agg = SessionAggregate::from_persisted_row(StoredSessionRow {
             id: "tab_1".into(),
             space_id: "sp_1".into(),
             title: "Fix protocol".into(),
             title_source: "manual".into(),
+            last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
             created_at: 100,
             updated_at: 100,
             last_activity_at: 100,
-            last_status: "idle".into(),
-            settled: true,
+            shelf_state: "settled".into(),
+            pinned_at: None,
             settled_at: Some(200),
             settled_reason: Some("manual".into()),
+            settled_active_anchor: None,
+            snoozed_at: None,
+            snoozed_until: None,
+            archived_at: None,
+            child_baseline: None,
+            dormant: true,
+            unloaded_at: Some(250),
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            awaiting_children_since: None,
+            status_kind: None,
+            status_msg: None,
+            status_progress: None,
+            wake: None,
+            next_wake_seq: 1,
+            unread: false,
             seen_turn: 2,
             last_turn: 2,
-            unloaded: true,
-            unloaded_at: Some(250),
-            dormant_pane_synced: false,
-            snapshot: Some(ThreadSnapshot {
+            turn_starts: 0,
+            snapshot: Some(SessionSnapshot {
                 tab_id: "tab_1".into(),
                 agent: "claude".into(),
-                session_id: "sess-abc".into(),
-                session_file: "/tmp/sess.jsonl".into(),
-                session_file_exists: true,
+                transcript_id: "sess-abc".into(),
+                transcript_file: "/tmp/sess.jsonl".into(),
+                transcript_file_exists: true,
                 cwd: "/repo".into(),
                 branch: Some("main".into()),
                 title: "Fix protocol".into(),
@@ -4599,9 +5146,14 @@ mod tests {
                 captured_at: 250,
                 ..Default::default()
             }),
-            ..Default::default()
-        };
-        let ev2 = store.upsert_thread(&tr).unwrap();
+            last_known_agent: None,
+            live_agent: None,
+            transcript_id: None,
+            transcript_file: None,
+            agent_started_at_ms: None,
+            revision: 0,
+        });
+        let (_, _, ev2) = store.upsert_session(&agg).unwrap();
         assert_eq!(ev2.seq, 2);
 
         match store.sync_since("core-1", 1, vec![], json!({})).unwrap() {
@@ -4609,15 +5161,15 @@ mod tests {
                 assert_eq!(head_seq, 2);
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].seq, 2);
-                assert_eq!(events[0].kind, "upsert_thread");
+                assert_eq!(events[0].kind, "upsert_session");
             }
             _ => panic!("Expected Delta"),
         }
 
-        // Deleting thread cascades snapshot
-        let ev3 = store.delete_thread("tab_1").unwrap().unwrap();
+        // Deleting session cascades snapshot
+        let ev3 = store.delete_session("tab_1").unwrap().unwrap();
         assert_eq!(ev3.seq, 3);
-        assert!(store.get_thread("tab_1").unwrap().is_none());
+        assert!(store.get_session("tab_1").unwrap().is_none());
     }
 
     #[test]
@@ -4665,7 +5217,7 @@ mod tests {
             .unwrap()
             .contains_key("local::/tmp/demo"));
         assert_eq!(
-            store.get_thread("tab_x").unwrap().unwrap().title,
+            store.get_session("tab_x").unwrap().unwrap().0.title(),
             "Migrated thread"
         );
         let sm = store.get_settings_map().unwrap();
@@ -4718,19 +5270,8 @@ mod tests {
         {
             let store = Store::open(&db_path).unwrap();
             for i in 1..=total {
-                let tr = ThreadRecord {
-                    id: format!("tab_{i}"),
-                    space_id: "sp".into(),
-                    title: format!("T{i}"),
-                    title_source: "auto".into(),
-                    created_at: i,
-                    updated_at: i,
-                    last_activity_at: i,
-                    last_status: "idle".into(),
-                    dormant_pane_synced: true,
-                    ..Default::default()
-                };
-                store.upsert_thread(&tr).unwrap();
+                let agg = mk_session(&format!("tab_{i}"), &format!("T{i}"));
+                store.upsert_session(&agg).unwrap();
             }
             assert_eq!(store.head_seq().unwrap(), total);
             match store.sync_since("c", 5, vec![], json!({})).unwrap() {
@@ -4744,7 +5285,7 @@ mod tests {
             match store.sync_since("c", 4, vec![], json!({})).unwrap() {
                 SyncSinceOutcome::FullSnapshotRequired { snapshot } => {
                     assert_eq!(snapshot.head_seq, total);
-                    assert_eq!(snapshot.threads.len(), total as usize);
+                    assert_eq!(snapshot.sessions.len(), total as usize);
                 }
                 _ => panic!("expected full snapshot for seq 4"),
             }
@@ -5026,46 +5567,35 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let now = now_ms();
-        let tr = ThreadRecord {
-            id: "tb-del".into(),
-            space_id: "sp1".into(),
-            title: "Delete Me".into(),
-            title_source: "auto".into(),
-            created_at: now,
-            updated_at: now,
-            last_activity_at: now,
-            last_status: "idle".into(),
-            settled: true,
-            settled_at: Some(now),
-            settled_reason: Some("manual".into()),
-            unloaded: true,
-            unloaded_at: Some(now),
-            dormant_pane_synced: true,
-            ..Default::default()
-        };
-        store.upsert_thread(&tr).unwrap();
+        let mut row = mk_session("tb-del", "Delete Me").to_persisted_row();
+        row.created_at = now;
+        row.updated_at = now;
+        row.last_activity_at = now;
+        row.shelf_state = "settled".into();
+        row.settled_at = Some(now);
+        row.settled_reason = Some("manual".into());
+        row.dormant = true;
+        row.unloaded_at = Some(now);
+        let agg = SessionAggregate::from_persisted_row(row);
+        store.upsert_session(&agg).unwrap();
         assert!(store.list_deleted_tabs().unwrap().is_empty());
 
-        assert!(store.delete_thread("tb-del").unwrap().is_some());
+        assert!(store.delete_session("tb-del").unwrap().is_some());
         assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
         assert_eq!(
             store.snapshot("c", vec![], json!({})).unwrap().deleted_tabs,
             vec!["tb-del".to_string()]
         );
 
-        // UpsertIfNotDeleted MUST fail with ThreadDeleted while tombstone exists
+        // UpsertIfNotDeleted MUST fail with SessionDeleted while tombstone exists
         let err = store
-            .transition_thread(
-                "c",
-                "tb-del",
-                MutationPolicy::UpsertIfNotDeleted,
-                None,
-                |_| Ok((ThreadState::new_default("tb-del", now), true)),
-            )
+            .transition_session("tb-del", MutationPolicy::UpsertIfNotDeleted, |_| {
+                Ok((SessionAggregate::new_default("tb-del", now), true))
+            })
             .unwrap_err();
         assert!(matches!(
             err,
-            StoreMutationError::Domain(DomainError::ThreadDeleted)
+            StoreMutationError::Domain(DomainError::SessionDeleted)
         ));
 
         // Grace window (30s) preserves fresh tombstones even if core no longer lists the tab
@@ -5091,12 +5621,12 @@ mod tests {
             .is_empty());
 
         // Deleting again then explicitly re-creating with CreateForce clears the tombstone
-        store.upsert_thread(&tr).unwrap();
-        store.delete_thread("tb-del").unwrap();
+        store.upsert_session(&agg).unwrap();
+        store.delete_session("tb-del").unwrap();
         assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
         store
-            .transition_thread("c", "tb-del", MutationPolicy::CreateForce, None, |_| {
-                Ok((ThreadState::new_default("tb-del", now), true))
+            .transition_session("tb-del", MutationPolicy::CreateForce, |_| {
+                Ok((SessionAggregate::new_default("tb-del", now), true))
             })
             .unwrap();
         assert!(store.list_deleted_tabs().unwrap().is_empty());
@@ -5224,19 +5754,18 @@ mod tests {
             .unwrap();
         }
 
-        // Open with v1 Store: must migrate cleanly WITHOUT CASCADE wiping thread_snapshots!
+        // Open with v3 Store: must migrate cleanly, write `.v2.bak`, and NOT CASCADE wipe snapshots!
         let store = Store::open(&db_path).unwrap();
-        let migrated = store.get_thread("tb-dirty").unwrap().unwrap();
-        assert_eq!(migrated.shelf.as_deref(), Some("archived"));
-        assert_eq!(migrated.pinned_at, None);
-        assert_eq!(migrated.snoozed_until, None);
-        assert!(!migrated.woke_from_snooze);
-        assert!(!migrated.unread);
-        assert_eq!(migrated.archived_at, Some(180));
+        assert!(dir.path().join("legacy_v0.db.v2.bak").is_file());
+        let (migrated, _) = store.get_session("tb-dirty").unwrap().unwrap();
+        assert_eq!(migrated.shelf_wire(), "archived");
+        assert!(migrated.wake().is_none());
+        assert!(!migrated.is_unread());
+        assert_eq!(migrated.archived_at(), Some(180));
         let snap = migrated
-            .snapshot
-            .expect("thread_snapshots must NOT be CASCADE wiped during migration");
-        assert_eq!(snap.session_id, "sid-legacy");
+            .snapshot()
+            .expect("session_snapshots must NOT be CASCADE wiped during migration");
+        assert_eq!(snap.transcript_id, "sid-legacy");
         assert_eq!(snap.preview_lines, vec!["hi".to_string()]);
     }
 
@@ -5331,7 +5860,7 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         assert_eq!(
             store.get_meta("schema_version").unwrap().as_deref(),
-            Some("2")
+            Some("3")
         );
         assert_eq!(
             store.take_startup_reclaim_terminals(),
@@ -5339,11 +5868,9 @@ mod tests {
         );
         assert!(store.take_startup_reclaim_terminals().is_empty());
 
-        let t = store.get_thread("tb-unloading").unwrap().unwrap();
-        assert!(t.unloaded);
-        assert!(t.dormant_pane_synced);
-        assert!(t.pending_close_panes.is_empty());
-        assert_eq!(t.snapshot.unwrap().session_id, "sid-v1");
+        let (t, _) = store.get_session("tb-unloading").unwrap().unwrap();
+        assert!(t.is_dormant());
+        assert_eq!(t.snapshot().unwrap().transcript_id, "sid-v1");
 
         let explicit = store.get_explicit_settings_map().unwrap();
         assert!(!explicit.contains_key("unknownLegacyKey"));
@@ -5369,35 +5896,29 @@ mod tests {
                 },
             ],
         };
-        let mut live_rec = ThreadRecord {
-            id: "tb-layout".into(),
-            space_id: "sp1".into(),
-            title: "Multi-pane".into(),
-            live_agent: Some("codex".into()),
-            live_session_id: Some("sid-live".into()),
-            live_session_file: Some("/tmp/live.jsonl".into()),
-            agent_started_at_ms: Some(123_456),
-            turn_starts: 3,
-            snapshot: Some(ThreadSnapshot {
-                tab_id: "tb-layout".into(),
-                agent: "codex".into(),
-                cwd: "/repo/mp".into(),
-                pane_layout: Some(layout.clone()),
-                ..Default::default()
-            }),
+        let mut live_row = mk_session("tb-layout", "Multi-pane").to_persisted_row();
+        live_row.live_agent = Some("codex".into());
+        live_row.transcript_id = Some("sid-live".into());
+        live_row.transcript_file = Some("/tmp/live.jsonl".into());
+        live_row.agent_started_at_ms = Some(123_456);
+        live_row.turn_starts = 3;
+        live_row.snapshot = Some(SessionSnapshot {
+            tab_id: "tb-layout".into(),
+            agent: "codex".into(),
+            cwd: "/repo/mp".into(),
+            pane_layout: Some(layout.clone()),
             ..Default::default()
-        };
-        store.upsert_thread(&live_rec).unwrap();
-        live_rec = store.get_thread("tb-layout").unwrap().unwrap();
-        assert_eq!(live_rec.live_agent.as_deref(), Some("codex"));
-        assert_eq!(live_rec.live_session_id.as_deref(), Some("sid-live"));
-        assert_eq!(
-            live_rec.live_session_file.as_deref(),
-            Some("/tmp/live.jsonl")
-        );
-        assert_eq!(live_rec.agent_started_at_ms, Some(123_456));
-        assert_eq!(live_rec.turn_starts, 3);
-        assert_eq!(live_rec.snapshot.unwrap().pane_layout, Some(layout));
+        });
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(live_row))
+            .unwrap();
+        let (reloaded, _) = store.get_session("tb-layout").unwrap().unwrap();
+        assert_eq!(reloaded.live_agent(), Some("codex"));
+        assert_eq!(reloaded.transcript_id(), Some("sid-live"));
+        assert_eq!(reloaded.transcript_file(), Some("/tmp/live.jsonl"));
+        assert_eq!(reloaded.agent_started_at_ms(), Some(123_456));
+        assert_eq!(reloaded.turn_starts(), 3);
+        assert_eq!(reloaded.snapshot().unwrap().pane_layout, Some(layout));
     }
 
     fn merged_lookup() -> PrLookup {
@@ -5413,85 +5934,74 @@ mod tests {
     }
 
     #[test]
-    fn tracked_prs_ride_on_every_thread_read_and_event() {
+    fn tracked_prs_ride_on_every_session_read_and_event() {
         let store = Store::open_in_memory().unwrap();
-        store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-1".into(),
-                title: "t".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        // A thread with nothing pushed says so explicitly, which clients tell apart from an older daemon.
-        let empty = store.get_thread("tb-1").unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(&empty).unwrap()["trackedPrs"],
-            json!([])
-        );
+        store.upsert_session(&mk_session("tb-1", "t")).unwrap();
+        let (_, empty_prs) = store.get_session("tb-1").unwrap().unwrap();
+        assert!(empty_prs.is_empty());
         assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "feat", "s1", 10, "", None)
-            .unwrap());
+            .record_pending_push("tb-1", "github.com/o/r", "feat", "s1", 10)
+            .unwrap()
+            .is_some());
         let row = store.list_pending_prs().unwrap().remove(0);
 
-        // The lookup change and its thread event commit together, and the event goes out to clients.
-        let bus = EventBus::new(8);
-        let mut rx = bus.subscribe();
         let head = store.head_seq().unwrap();
-        assert!(store
-            .update_pending_pr_lookup(&row, &merged_lookup(), 20, "core", Some(&bus))
-            .unwrap());
-        let line = rx.try_recv().unwrap().encode_v1_line().to_string();
-        assert!(
-            line.contains("\"trackedPrs\"") && line.contains("Ship it"),
-            "{line}"
-        );
+        let refresh = store
+            .update_pending_pr_lookup(&row, &merged_lookup(), 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(refresh.1[0].title, "Ship it");
         let CachedSyncOutcome::Delta { events: logged, .. } =
             store.sync_since_cached(head).unwrap()
         else {
             panic!("a delta from the event log");
         };
         assert_eq!(logged.len(), 1);
-        assert_eq!(logged[0].kind, "upsert_thread");
+        assert_eq!(logged[0].kind, "upsert_session");
         assert_eq!(logged[0].payload["trackedPrs"][0]["number"], 7);
         assert_eq!(logged[0].payload["trackedPrs"][0]["additions"], 12);
 
-        // Ordinary thread mutations keep the list, so a client never sees it flicker away.
-        let (rec, ev) = store
-            .transition_thread("core", "tb-1", MutationPolicy::ExistingOnly, None, |s| {
+        // Ordinary session mutations keep the list, so a client never sees it flicker away.
+        let (_, prs_after, ev) = store
+            .transition_session("tb-1", MutationPolicy::ExistingOnly, |s| {
                 let mut s = s.unwrap();
-                s.title = "renamed".into();
+                let outcome = crate::domain::session::apply_event(
+                    &s,
+                    crate::domain::session::SessionEvent::Rename {
+                        title: Some("renamed".into()),
+                        synced_tab_name: None,
+                    },
+                    &crate::domain::session::TransitionCtx {
+                        now_ms: 25,
+                        working_hysteresis_ms:
+                            crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
+                        snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::default(),
+                    },
+                )?;
+                s = outcome.next;
                 Ok((s, true))
             })
             .unwrap();
-        assert_eq!(rec.tracked_prs.as_deref().map(<[_]>::len), Some(1));
+        assert_eq!(prs_after.len(), 1);
         assert_eq!(ev.unwrap().payload["trackedPrs"][0]["state"], "MERGED");
-        let listed = store.list_threads().unwrap()["tb-1"]
-            .tracked_prs
-            .clone()
-            .unwrap();
+        let listed = store.list_tracked_prs_by_tab().unwrap()["tb-1"].clone();
         assert_eq!(listed[0].number, Some(7));
 
         // Consuming keeps the finished PR listed, stamped; only pushes that never got a PR are dropped.
         assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "other", "s2", 15, "", None)
-            .unwrap());
+            .record_pending_push("tb-1", "github.com/o/r", "other", "s2", 15)
+            .unwrap()
+            .is_some());
         assert_eq!(
-            store
-                .consume_finished_pending_prs("tb-1", 100, "", None)
-                .unwrap(),
+            store.consume_finished_pending_prs("tb-1", 100).unwrap().0,
             2
         );
-        let kept = store
-            .get_thread("tb-1")
-            .unwrap()
-            .unwrap()
-            .tracked_prs
-            .unwrap();
+        let (_, kept) = store.get_session("tb-1").unwrap().unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].branch, "feat");
         assert_eq!(
             kept[0].caused_settle_at, None,
-            "consumed without settling the thread"
+            "consumed without settling the session"
         );
         let consumed = store.list_pending_prs().unwrap().remove(0);
         assert!(consumed.is_consumed());
@@ -5502,8 +6012,9 @@ mod tests {
             ..merged_lookup()
         };
         assert!(store
-            .update_pending_pr_lookup(&consumed, &reopened, 40, "", None)
-            .unwrap());
+            .update_pending_pr_lookup(&consumed, &reopened, 40)
+            .unwrap()
+            .is_some());
         assert!(!store.list_pending_prs().unwrap()[0].is_consumed());
 
         // Pushing the branch again after it finished starts a fresh cycle with no stale PR details.
@@ -5513,11 +6024,13 @@ mod tests {
         };
         let row = store.list_pending_prs().unwrap().remove(0);
         assert!(store
-            .update_pending_pr_lookup(&row, &closed, 50, "", None)
-            .unwrap());
+            .update_pending_pr_lookup(&row, &closed, 50)
+            .unwrap()
+            .is_some());
         assert!(store
-            .record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 60, "", None)
-            .unwrap());
+            .record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 60)
+            .unwrap()
+            .is_some());
         let fresh = store.list_pending_prs().unwrap().remove(0);
         assert!(!fresh.is_consumed());
         assert_eq!((fresh.pr_number, fresh.pr_title.as_str()), (None, ""));
@@ -5526,17 +6039,12 @@ mod tests {
     #[test]
     fn the_settle_and_the_prs_that_caused_it_commit_together() {
         let store = Store::open_in_memory().unwrap();
-        store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-1".into(),
-                title: "t".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        store.upsert_session(&mk_session("tb-1", "t")).unwrap();
         let finish = |branch: &str, number: i64, state: &str| {
             assert!(store
-                .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10, "", None)
-                .unwrap());
+                .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10)
+                .unwrap()
+                .is_some());
             let row = store
                 .list_pending_prs()
                 .unwrap()
@@ -5549,42 +6057,42 @@ mod tests {
                 ..merged_lookup()
             };
             assert!(store
-                .update_pending_pr_lookup(&row, &lookup, 20, "", None)
-                .unwrap());
+                .update_pending_pr_lookup(&row, &lookup, 20)
+                .unwrap()
+                .is_some());
         };
         let cause_of = |n: i64| {
             store
-                .get_thread("tb-1")
+                .get_session("tb-1")
                 .unwrap()
                 .unwrap()
-                .tracked_prs
-                .unwrap()
+                .1
                 .into_iter()
                 .find(|p| p.number == Some(n))
                 .unwrap()
                 .caused_settle_at
         };
 
-        // #1 settles the thread: the settle's own event already names it as the cause.
+        // #1 settles the session: the settle's own event already names it as the cause.
         finish("a", 1, "MERGED");
-        let (_, ev) = store
-            .settle_thread_from_prs("core", "tb-1", 0, None, |s| {
-                let mut s = s.unwrap();
-                s.title = "settled".into();
-                Ok((s, true))
+        let (_, _, ev) = store
+            .settle_session_from_prs("tb-1", 0, |s| {
+                let mut row = s.unwrap().to_persisted_row();
+                row.shelf_state = "settled".into();
+                row.settled_at = Some(25);
+                row.settled_reason = Some("pr_merged".into());
+                Ok((SessionAggregate::from_persisted_row(row), true))
             })
             .unwrap();
-        assert!(ev.unwrap().payload["trackedPrs"][0]["causedSettleAt"].is_i64());
+        assert!(ev.unwrap().0.payload["trackedPrs"][0]["causedSettleAt"].is_i64());
         assert!(cause_of(1).is_some());
 
-        // #2 finishes while the thread is already settled: consumed, but never named as the cause.
+        // #2 finishes while the session is already settled: consumed, but never named as the cause.
         finish("b", 2, "CLOSED");
-        store
-            .consume_finished_pending_prs("tb-1", 0, "", None)
-            .unwrap();
+        store.consume_finished_pending_prs("tb-1", 0).unwrap();
         assert_eq!(cause_of(2), None);
 
-        // Reopening #1 makes it open work again, yet the thread still names it as what settled it.
+        // Reopening #1 makes it open work again, yet the session still names it as what settled it.
         let row = store
             .list_pending_prs()
             .unwrap()
@@ -5597,8 +6105,9 @@ mod tests {
             ..merged_lookup()
         };
         assert!(store
-            .update_pending_pr_lookup(&row, &reopened, 30, "", None)
-            .unwrap());
+            .update_pending_pr_lookup(&row, &reopened, 30)
+            .unwrap()
+            .is_some());
         assert!(cause_of(1).is_some());
     }
 
@@ -5607,19 +6116,20 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("state.db");
         {
-            let store = Store::open(&db).unwrap();
-            store
-                .upsert_thread(&ThreadRecord {
-                    id: "tb-1".into(),
-                    title: "t".into(),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        {
             let conn = Connection::open(&db).unwrap();
             conn.execute_batch(
-                "DROP TABLE thread_pending_prs;
+                "PRAGMA user_version = 2;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 CREATE TABLE projects (key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, custom_name INTEGER NOT NULL DEFAULT 0, color TEXT, custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '', favicon_checked_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+                 CREATE TABLE threads (tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto', last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '', jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0, session_discovery_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER, settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT, settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER, woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER, seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0, unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1, pending_close_panes_json TEXT NOT NULL DEFAULT '[]', shelf_state TEXT NOT NULL DEFAULT 'active', settled_active_anchor TEXT, status_kind TEXT, status_msg TEXT, status_progress INTEGER, last_known_agent TEXT, revision INTEGER NOT NULL DEFAULT 0, live_agent TEXT, live_session_id TEXT, live_session_file TEXT, agent_started_at_ms INTEGER, turn_starts INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE thread_snapshots (tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE, agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 INSERT INTO threads(tab_id, space_id, title, created_at, updated_at, last_activity_at) VALUES ('tb-1', 'sp1', 't', 1, 1, 1);
                  CREATE TABLE thread_pending_prs (
                     tab_id TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
                     repo TEXT NOT NULL, branch TEXT NOT NULL, shas_json TEXT NOT NULL DEFAULT '[]',
@@ -5637,13 +6147,7 @@ mod tests {
             (Some(5), "", 0)
         );
         assert_eq!(
-            store
-                .get_thread("tb-1")
-                .unwrap()
-                .unwrap()
-                .tracked_prs
-                .unwrap()[0]
-                .number,
+            store.get_session("tb-1").unwrap().unwrap().1[0].number,
             Some(5)
         );
     }
@@ -5698,21 +6202,13 @@ mod tests {
         );
 
         store
-            .upsert_thread(&ThreadRecord {
-                id: "tb-unchanged".into(),
-                space_id: "sp1".into(),
-                title: "Static".into(),
-                last_status: "idle".into(),
-                ..Default::default()
-            })
+            .upsert_session(&mk_session("tb-unchanged", "Static"))
             .unwrap();
         let seq_before_noop = store.head_seq().unwrap();
         store
-            .transition_thread_with(
-                "core-test",
+            .transition_session_with(
                 "tb-unchanged",
                 MutationPolicy::ExistingOnly,
-                Some(&events),
                 |st| Ok((st.unwrap(), false)),
                 |_, _| Ok(()),
             )
@@ -5841,5 +6337,137 @@ mod tests {
             Some("#427300"),
             "user custom_color = 1 must be preserved"
         );
+    }
+
+    #[test]
+    fn v2_to_v3_migration_backups_converts_woke_and_baselines_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("upgrade_v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 2;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 INSERT INTO meta(key, value) VALUES ('shelved_child_snapshots', '{\"tb-settled\":{\"t-child-1\":\"idle\"}}');
+                 CREATE TABLE projects (key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, custom_name INTEGER NOT NULL DEFAULT 0, color TEXT, custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '', favicon_checked_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+                 CREATE TABLE threads (tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto', last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '', jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0, session_discovery_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER, settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT, settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER, woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER, seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0, unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1, pending_close_panes_json TEXT NOT NULL DEFAULT '[]', shelf_state TEXT NOT NULL DEFAULT 'active', settled_active_anchor TEXT, status_kind TEXT, status_msg TEXT, status_progress INTEGER, last_known_agent TEXT, revision INTEGER NOT NULL DEFAULT 0, live_agent TEXT, live_session_id TEXT, live_session_file TEXT, agent_started_at_ms INTEGER, turn_starts INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE thread_snapshots (tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE, agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT, pending_session_id TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 INSERT INTO threads(tab_id, space_id, title, created_at, updated_at, last_activity_at, woke_from_snooze, shelf_state)
+                 VALUES ('tb-woke', 'sp1', 'Woke v2', 100, 5000, 5000, 1, 'active');
+                 INSERT INTO threads(tab_id, space_id, title, created_at, updated_at, last_activity_at, settled, settled_at, settled_reason, shelf_state)
+                 VALUES ('tb-settled', 'sp1', 'Settled v2', 100, 6000, 6000, 1, 6000, 'manual', 'settled');
+                 INSERT INTO thread_snapshots(tab_id, agent, session_id, pending_session_id, cwd, title, captured_at, secondary_panes_json)
+                 VALUES (
+                    'tb-woke', 'claude', 'sid-cur', 'sid-next', '/repo', 'Woke v2', 5000,
+                    '[{\"agent\":\"codex\",\"sessionId\":\"sec-sid-1\",\"pendingSessionId\":\"sec-next-1\",\"sessionFile\":\"/tmp/sec.jsonl\",\"sessionFileExists\":true,\"cwd\":\"/repo/sub\",\"branch\":\"feat\",\"title\":\"Sub pane\"}]'
+                 );",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let bak_path = dir.path().join("upgrade_v2.db.v2.bak");
+        assert!(bak_path.is_file(), "v2 backup must be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "v2 backup must be 0600");
+        }
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("3")
+        );
+        assert!(store.get_meta("shelved_child_snapshots").unwrap().is_none());
+
+        let (woke, _) = store.get_session("tb-woke").unwrap().unwrap();
+        let sig = woke
+            .wake()
+            .expect("woke_from_snooze must migrate to TimerExpired");
+        assert!(matches!(sig.origin, WakeOrigin::TimerExpired { .. }));
+        assert_eq!(woke.snapshot().unwrap().transcript_id, "sid-cur");
+        assert_eq!(
+            woke.snapshot().unwrap().pending_transcript_id.as_deref(),
+            Some("sid-next")
+        );
+        let sec = &woke.snapshot().unwrap().secondary_panes;
+        assert_eq!(sec.len(), 1);
+        assert_eq!(sec[0].transcript_id, "sec-sid-1");
+        assert_eq!(sec[0].pending_transcript_id.as_deref(), Some("sec-next-1"));
+        assert_eq!(sec[0].transcript_file, "/tmp/sec.jsonl");
+        assert!(sec[0].transcript_file_exists);
+
+        let (settled, _) = store.get_session("tb-settled").unwrap().unwrap();
+        assert_eq!(
+            settled
+                .child_baseline()
+                .and_then(|b| b.get("t-child-1"))
+                .map(String::as_str),
+            Some("idle")
+        );
+        drop(store);
+
+        // Second open is idempotent and does not recreate or overwrite .v2.bak.
+        let store2 = Store::open(&db_path).unwrap();
+        assert!(store2.get_session("tb-woke").unwrap().is_some());
+    }
+
+    #[test]
+    fn future_schema_version_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("future.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        }
+        let err = Store::open(&db_path).err().expect("v4 DB must fail closed");
+        assert!(matches!(err, StoreError::UnsupportedSchemaVersion(4)));
+    }
+
+    #[test]
+    fn awaiting_children_since_persists_and_migrates_existing_v3_tables() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("existing_v3_no_await_col.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '3');
+                 CREATE TABLE projects (key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, custom_name INTEGER NOT NULL DEFAULT 0, color TEXT, custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '', favicon_checked_at INTEGER NOT NULL DEFAULT 0, icon TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+                 CREATE TABLE sessions (tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', title_source TEXT NOT NULL DEFAULT 'auto', last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '', jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0, session_discovery_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, shelf_state TEXT NOT NULL DEFAULT 'active', pinned_at INTEGER, settled_at INTEGER, settled_reason TEXT, settled_active_anchor TEXT, snoozed_at INTEGER, snoozed_until INTEGER, archived_at INTEGER, child_baseline_json TEXT, dormant INTEGER NOT NULL DEFAULT 0, unloaded_at INTEGER, last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER, status_kind TEXT, status_msg TEXT, status_progress INTEGER, wake_seq INTEGER, wake_origin_json TEXT, wake_at_ms INTEGER, wake_awaiting_restore_settle INTEGER NOT NULL DEFAULT 0, wake_restore_grace_until_ms INTEGER, next_wake_seq INTEGER NOT NULL DEFAULT 1, unread INTEGER NOT NULL DEFAULT 0, seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, turn_starts INTEGER NOT NULL DEFAULT 0, last_known_agent TEXT, live_agent TEXT, transcript_id TEXT, transcript_file TEXT, agent_started_at_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1);
+                 CREATE TABLE session_snapshots (tab_id TEXT PRIMARY KEY REFERENCES sessions(tab_id) ON DELETE CASCADE, agent TEXT NOT NULL, transcript_id TEXT NOT NULL DEFAULT '', transcript_file TEXT NOT NULL DEFAULT '', transcript_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT, pending_transcript_id TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 INSERT INTO sessions(tab_id, space_id, title, created_at, updated_at, last_activity_at, shelf_state)
+                 VALUES ('tb-old-v3', 'sp1', 'Old v3', 100, 1000, 1000, 'active');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let (old, _) = store.get_session("tb-old-v3").unwrap().unwrap();
+        assert!(old.awaiting_children_since().is_none());
+
+        let mut row = SessionAggregate::new_default("tb-await", 2000).to_persisted_row();
+        row.awaiting_children_since = Some(2500);
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+        drop(store);
+
+        let store2 = Store::open(&db_path).unwrap();
+        let (reloaded, _) = store2.get_session("tb-await").unwrap().unwrap();
+        assert_eq!(reloaded.awaiting_children_since(), Some(2500));
     }
 }

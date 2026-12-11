@@ -108,6 +108,7 @@ export interface ThemePalette {
   popover: Color;
   raised: Color;
   hover: Color;
+  hdrHover: Color;
   selected: Color;
   active: Color;
   btnBg: Color;
@@ -210,7 +211,197 @@ export interface WorktreeCleanupRule {
 }
 
 export type KeepUiState = Record<string, any>;
-export type DormantSnapshot = Record<string, any>;
+
+export type SessionShelf = "active" | "pinned" | "snoozed" | "settled" | "archived";
+export type SessionResidency = "live" | "unloaded";
+export type AttentionKind = "pending_approval" | "awaiting_input" | "failed" | "woke" | "plan_ready";
+export type AttentionSource = "self" | "child" | "snooze";
+
+export type WakeOrigin =
+  | { kind: "timer_expired"; snoozedAt: number; untilMs: number }
+  | { kind: "escalated"; trigger: string };
+
+export interface WakeSignalView {
+  seq: number;
+  origin: WakeOrigin;
+  wokeAtMs: number;
+}
+
+export interface SessionAttention {
+  kind: AttentionKind;
+  source: AttentionSource;
+  urgencyRank: number;
+  elevatesInActive: boolean;
+  sinceMs?: number | null;
+  message?: string | null;
+  childAddress?: string | null;
+}
+
+export interface ChildAgentView {
+  address: string;
+  parent?: string | null;
+  rootTabId: string;
+  wireAddress?: string | null;
+  name: string;
+  agent: string;
+  cwd: string;
+  projectName?: string | null;
+  branch?: string | null;
+  machine?: string | null;
+  isCrossProject?: boolean;
+  isCrossWorktree?: boolean;
+  status: string;
+  statusKind?: string | null;
+  statusMsg?: string | null;
+  termState: string;
+  depth?: number;
+  createdMs?: number | null;
+  isDetached?: boolean;
+  title?: string | null;
+  [key: string]: any;
+}
+
+export interface ChildrenRollup {
+  total: number;
+  working: number;
+  attention: number;
+  failed: number;
+  done: number;
+  idle: number;
+  highestStatus: string;
+  highestStatusKind?: string | null;
+  highestStatusMsg?: string | null;
+  hasActive: boolean;
+  hasCrossProject: boolean;
+  items: ChildAgentView[];
+}
+
+export interface SessionGuards {
+  canArchive: boolean;
+  canAutoUnload: boolean;
+  canAutoSettle: boolean;
+  archiveBlockedReason?: string | null;
+  settleNeedsCascadeConfirm: boolean;
+  activeChildCount: number;
+}
+
+export interface TrackedPr {
+  repo: string;
+  branch: string;
+  number?: number | null;
+  state?: "OPEN" | "MERGED" | "CLOSED" | null;
+  title?: string;
+  url?: string | null;
+  isDraft?: boolean;
+  additions?: number;
+  deletions?: number;
+  causedSettleAt?: number | null;
+}
+
+export interface SecondaryPaneSnapshot {
+  paneId?: string | null;
+  slot?: number;
+  weight?: number;
+  agent: string;
+  cwd: string;
+  shell?: string | null;
+  title?: string | null;
+  transcriptId?: string | null;
+  transcriptFile?: string | null;
+}
+
+export interface SessionSnapshot {
+  tabId?: string;
+  spaceId?: string | null;
+  agent: string;
+  machine?: string | null;
+  transcriptId?: string | null;
+  pendingTranscriptId?: string | null;
+  pendingTranscriptCheckedAt?: number | null;
+  transcriptFile?: string | null;
+  transcriptFileExists?: boolean;
+  cwd: string;
+  branch?: string | null;
+  isScratch?: boolean;
+  title: string;
+  capturedAt?: number;
+  previewLines?: string[];
+  secondaryPanes?: SecondaryPaneSnapshot[];
+  paneLayout?: Record<string, any> | null;
+  [key: string]: any;
+}
+
+export type DormantSnapshot = SessionSnapshot;
+
+export interface SessionView {
+  id: string;
+  spaceId: string;
+  machine?: string | null;
+  revision: number;
+  liveEpoch: number;
+  title: string;
+  titleSource: "auto" | "manual";
+  jsonlTitle: string;
+  shelf: SessionShelf;
+  residency: SessionResidency;
+  pinnedAt?: number | null;
+  settledAt?: number | null;
+  settledReason?: string | null;
+  settledWhileWorking: boolean;
+  snoozedAt?: number | null;
+  snoozedUntil?: number | null;
+  archivedAt?: number | null;
+  unloadedAt?: number | null;
+  snapshot?: SessionSnapshot | null;
+  ownActivity: string;
+  effectiveActivity: string;
+  isWorkingEffective: boolean;
+  hasBusyPane: boolean;
+  statusKind?: string | null;
+  statusMsg?: string | null;
+  statusProgress?: number | null;
+  workingSince?: number | null;
+  workingLeftAt?: number | null;
+  awaitingChildrenSince?: number | null;
+  wake?: WakeSignalView | null;
+  unread: boolean;
+  seenTurn: number;
+  lastTurn: number;
+  turnStarts: number;
+  primaryAttention?: SessionAttention | null;
+  lastKnownAgent?: string | null;
+  liveAgent?: string | null;
+  transcriptId?: string | null;
+  transcriptFile?: string | null;
+  agentStartedAtMs?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  lastActivityAt: number;
+  children: ChildrenRollup;
+  recentFailedChildren: ChildAgentView[];
+  detachedFromTab?: string | null;
+  detachedTerminal?: string | null;
+  guards: SessionGuards;
+  trackedPrs?: TrackedPr[] | null;
+  resuming?: any;
+  unloading?: boolean;
+  checkingResult?: boolean;
+  [key: string]: any;
+}
+
+export type PendingIntent =
+  | { kind: "pin"; pinned: boolean }
+  | { kind: "settle"; settled: boolean; reason?: string | null }
+  | { kind: "snooze"; untilMs: number }
+  | { kind: "wake" }
+  | { kind: "dismiss_woke" }
+  | { kind: "await_children"; awaiting: boolean }
+  | { kind: "mark_unread"; unread: boolean; seenTurn?: number }
+  | { kind: "archive"; archived: boolean }
+  | { kind: "rename"; title: string | null }
+  | { kind: "delete" }
+  | { kind: "unload" }
+  | { kind: "resume" };
 
 export interface SnoozePreset {
   id?: string;
@@ -221,11 +412,9 @@ export interface SnoozePreset {
   [key: string]: any;
 }
 
-export type ThreadMeta = Record<string, any>;
 export type ProjectMeta = Record<string, any>;
 export type KeepState = {
-  threads: Record<string, ThreadMeta>;
-  liveViews?: Record<string, any>;
+  sessions: Record<string, SessionView>;
   projects: Record<string, ProjectMeta>;
   ui: KeepUiState;
   cleanup: Record<string, any>;
@@ -255,7 +444,7 @@ export interface AgentDef {
   tile?: Color;
 }
 
-export type ClassifiedThread = {
+export type ResolvedSession = {
   tabId: string;
   spaceId: string;
   title: string;
@@ -264,6 +453,11 @@ export type ClassifiedThread = {
   isUntitled: boolean;
   promotedBranchTitle?: boolean;
   untitledSubLabel?: string | null;
+  ownActivity: string;
+  isOwnBlocked: boolean;
+  isAwaitingChildren?: boolean;
+  canAwaitChildren?: boolean;
+  session: SessionView;
   [key: string]: any;
 };
 

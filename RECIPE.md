@@ -133,6 +133,6 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Done when
 
 1. `herdr-app check` passes cleanly across all 23 `keep-*` mods.
-2. `herdr-keepd status --json` prints `"running": true` with `"schema_range": {"min": 1, "max": 2}`.
+2. `herdr-keepd status --json` prints `"running": true` with `"schema_range": {"min": 3, "max": 3}`.
 3. Switching layout with `herdr-app do layout.switch --name keep` (or `Ctrl+Shift+L` → `keep`) renders sidebar, header, and terminal panes without errors; `Ctrl+Shift+L` returns cleanly to any prior layout.
 4. Any connected remote hosts appear in **Settings → Machines** with `connected` status (or `keepd not installed` if `--daemon-only` has not been run on that remote yet).

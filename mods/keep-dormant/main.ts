@@ -19,11 +19,10 @@ import {
   formatRelativeAge,
   formatTimeLeft,
   formatTimeClock,
-  unsettleThread,
   resumeThread,
   deleteThread,
   copyToClipboard,
-  lookupThreadMeta,
+  getSessionView,
   normalizeTabId,
   zedBtn,
   zedPill,
@@ -100,15 +99,15 @@ export default class KeepDormant extends View {
       const st = getState();
       const p = props() || {};
       const tabId = this.resolveTabId();
-      const meta = tabId ? lookupThreadMeta(st.threads, tabId) : null;
+      const sess = tabId ? getSessionView(tabId, st) : null;
       const normId = tabId ? normalizeTabId(tabId) : "";
       const allSpaces = spaces();
       const sp =
         allSpaces.find((x) => x.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normId)) || null;
       const tabObj = sp?.tabs?.find((tb) => tb.id === tabId || normalizeTabId(tb.id) === normId) || null;
-      const propSnap = p.snapshot && typeof p.snapshot === "object" ? p.snapshot : {};
-      const metaSnap = meta?.snapshot && typeof meta.snapshot === "object" ? meta.snapshot : {};
-      const effMachine = sp ? (sp.machine ?? null) : (metaSnap.machine ?? propSnap.machine ?? null);
+      const propSnap: Record<string, any> = p.snapshot && typeof p.snapshot === "object" ? p.snapshot : {};
+      const metaSnap: Record<string, any> = sess?.snapshot && typeof sess.snapshot === "object" ? sess.snapshot : {};
+      const effMachine = sp ? (sp.machine ?? null) : (sess?.machine ?? metaSnap.machine ?? propSnap.machine ?? null);
       const effCwd = metaSnap.cwd || propSnap.cwd || sp?.folder || "";
       const spGit = effCwd
         ? st.gitCache?.[`${effMachine || "local"}::${effCwd}`] || st.gitCache?.[effCwd] || null
@@ -131,24 +130,25 @@ export default class KeepDormant extends View {
         candidates.find((v): v is string => typeof v === "string" && Boolean(v.trim())) ||
         t("common.thread");
       const manualMetaTitle =
-        meta?.titleSource === "manual" && typeof meta?.title === "string" && meta.title.trim()
-          ? meta.title.trim()
+        sess?.titleSource === "manual" && typeof sess?.title === "string" && sess.title.trim()
+          ? sess.title.trim()
           : null;
-      const snap = {
+      const snap: Record<string, any> = {
         ...propSnap,
         ...metaSnap,
         machine: effMachine,
         cwd: effCwd,
         branch: metaSnap.branch || propSnap.branch || sp?.branch || spGit?.branch || null,
-        title: manualMetaTitle || pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
+        title: manualMetaTitle || pickTitle(metaSnap.title, sess?.title, propSnap.title, tabObj?.name, sp?.name),
         agent:
           (metaSnap.agent && metaSnap.agent !== "shell" ? metaSnap.agent : null) ||
           (propSnap.agent && propSnap.agent !== "shell" ? propSnap.agent : null) ||
           metaSnap.agent ||
           propSnap.agent ||
           "shell",
-        sessionId: metaSnap.sessionId || propSnap.sessionId || "",
-        sessionFile: metaSnap.sessionFile || propSnap.sessionFile || "",
+        transcriptId: metaSnap.transcriptId || sess?.transcriptId || propSnap.transcriptId || "",
+        transcriptFile: metaSnap.transcriptFile || sess?.transcriptFile || propSnap.transcriptFile || "",
+        capturedAt: metaSnap.capturedAt || propSnap.capturedAt || 0,
         previewLines:
           Array.isArray(metaSnap.previewLines) && metaSnap.previewLines.length > 0
             ? metaSnap.previewLines
@@ -158,37 +158,47 @@ export default class KeepDormant extends View {
       };
       const am = agentMeta(snap.agent);
       const now = Date.now();
-      const settled = Boolean(meta?.settled ?? tabObj?.settled);
-      const snoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;
+      const shelf = sess ? sess.shelf : tabObj?.settled ? "settled" : "active";
+      const settled = shelf === "settled";
+      const snoozed = shelf === "snoozed";
+      const woke = Boolean(sess?.wake?.origin?.kind === "timer_expired" && shelf === "active");
       const isResuming = Boolean(
-        meta?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
+        sess?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
       );
-      const unloadedAge = meta?.unloadedAt
-        ? formatRelativeAge(meta.unloadedAt, s.timestampFormat, now)
+      const unloadedAge = sess?.unloadedAt
+        ? formatRelativeAge(sess.unloadedAt, s.timestampFormat, now)
         : snap.capturedAt
           ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now)
           : t("common.justNow");
       const lines = snap.previewLines.slice(-14);
       const snoozedDetail =
-        snoozed && meta && meta.snoozedUntil > now
+        snoozed && sess?.snoozedUntil && sess.snoozedUntil > now
           ? t("dormant.stripSnoozedUntil", {
-              left: formatTimeLeft(meta.snoozedUntil - now),
-              until: formatTimeClock(meta.snoozedUntil, s.timestampFormat),
+              left: formatTimeLeft(sess.snoozedUntil - now),
+              until: formatTimeClock(sess.snoozedUntil, s.timestampFormat),
             })
           : t("dormant.stripSnoozed");
       const statusLabel = settled
         ? t("dormant.statusSettled")
         : snoozed
           ? t("dormant.statusSnoozed")
-          : t("dormant.statusSleeping");
-      const stripDetail = settled ? t("dormant.stripSettled") : snoozed ? snoozedDetail : t("dormant.stripSuspended");
-      const displayTitle = snap.title || meta?.title || t("common.thread");
+          : woke
+            ? t("dormant.statusWoke")
+            : t("dormant.statusSleeping");
+      const stripDetail = settled
+        ? t("dormant.stripSettled")
+        : snoozed
+          ? snoozedDetail
+          : woke
+            ? t("dormant.stripWoke")
+            : t("dormant.stripSuspended");
+      const displayTitle = snap.title || sess?.title || t("common.thread");
       const cf = hostCodeFont();
       const withMonoFont = (el: Element): Element =>
         el.when(Boolean(cf.family), (e2: Element) => e2.font_family(cf.family!));
       const triggerResume = (keepShelf = false): void => {
         if (!tabId || isResuming) return;
-        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed ? { wake: true } : null) : null;
+        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed || woke ? { wake: true } : null) : null;
         resumeThread(tabId, snap, opts);
       };
       const renderSpecRow = (label: string, valueEl: Element): Element =>
@@ -238,11 +248,11 @@ export default class KeepDormant extends View {
                   .items_center()
                   .gap(8)
                   .child(
-                    svg(I(snoozed ? "alarm-clock" : "moon"))
+                    svg(I(snoozed ? "alarm-clock" : woke ? "bell" : "moon"))
                       .w(14)
                       .h(14)
                       .flex_none()
-                      .text_color(snoozed ? c.blocked : c.dim)
+                      .text_color(snoozed || woke ? c.blocked : c.dim)
                   )
                   .child(div().flex_none().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(statusLabel))
                   .child(flexTruncateText(`· ${stripDetail} · ${unloadedAge}`, { size: UI.fsSub, color: c.dim }))
@@ -483,21 +493,21 @@ export default class KeepDormant extends View {
                               .child(renderAgentIcon(am, 14, { c }))
                               .child(
                                 flexTruncateText(
-                                  snap.sessionId
-                                    ? `${am.name} · ${snap.sessionId}`
-                                    : snap.sessionFile
-                                      ? `${am.name} · ${snap.sessionFile}`
+                                  snap.transcriptId
+                                    ? `${am.name} · ${snap.transcriptId}`
+                                    : snap.transcriptFile
+                                      ? `${am.name} · ${snap.transcriptFile}`
                                       : `${t("dormant.fallbackResume")} (${am.name})`,
                                   {
                                     childEl: withMonoFont(div())
                                       .text_size(UI.fsControl)
-                                      .text_color(snap.sessionId || snap.sessionFile ? c.fg : c.dim)
+                                      .text_color(snap.transcriptId || snap.transcriptFile ? c.fg : c.dim)
                                       .truncate()
                                       .child(
-                                        snap.sessionId
-                                          ? `${am.name} · ${snap.sessionId}`
-                                          : snap.sessionFile
-                                            ? `${am.name} · ${snap.sessionFile}`
+                                        snap.transcriptId
+                                          ? `${am.name} · ${snap.transcriptId}`
+                                          : snap.transcriptFile
+                                            ? `${am.name} · ${snap.transcriptFile}`
                                             : `${t("dormant.fallbackResume")} (${am.name})`
                                       ),
                                   }
@@ -567,14 +577,14 @@ export default class KeepDormant extends View {
                       .text_size(UI.fsMeta)
                       .text_color(c.dim)
                       .child(
-                        snap.sessionId
-                          ? `${am.name} · ${snap.sessionId.slice(0, 8)}…`
-                          : snap.sessionFile
+                        snap.transcriptId
+                          ? `${am.name} · ${snap.transcriptId.slice(0, 8)}…`
+                          : snap.transcriptFile
                             ? am.name
                             : t("dormant.fallbackResume")
                       )
                   )
-                  .when(Boolean(snap.sessionId), (e2) =>
+                  .when(Boolean(snap.transcriptId), (e2) =>
                     e2.child(
                       zedBtn(c, {
                         id: "dormant-copy-sid",
@@ -582,7 +592,7 @@ export default class KeepDormant extends View {
                         size: "xs",
                         minW: 66,
                         onClick: (_e, cx) => {
-                          copyToClipboard(snap.sessionId, cx);
+                          copyToClipboard(snap.transcriptId, cx);
                           this.copied = true;
                           cx.notify();
                         },
