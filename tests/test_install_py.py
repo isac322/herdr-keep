@@ -108,7 +108,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         # Every mod receives keep_ui_sdk.js, keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, keep_session_semantics.js, mod.json, main.js
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui_sdk.js", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "main.js"):
+            for req in ("mod.json", "keep_ui_sdk.js", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "keep_agents.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
             # Default install must NEVER ship keep_ui_bridge.js and must prune stale copies
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install must omit keep_ui_bridge.js in {mod_name}")

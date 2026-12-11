@@ -20,6 +20,7 @@ function resolveJsRoot() {
 const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
 const SEMANTICS_PATH = path.join(JS_ROOT, "src", "keep_session_semantics.js");
+const AGENTS_PATH = path.join(JS_ROOT, "src", "keep_agents.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
 const UI_SDK_PATH = path.join(JS_ROOT, "src", "keep_ui_sdk.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
@@ -375,6 +376,8 @@ const schemaMod = loadEsmInVm(SCHEMA_PATH);
 mockModules["./keep_schema_version.js"] = schemaMod;
 const semanticsMod = loadEsmInVm(SEMANTICS_PATH);
 mockModules["./keep_session_semantics.js"] = semanticsMod;
+const agentsMod = loadEsmInVm(AGENTS_PATH);
+mockModules["./keep_agents.js"] = agentsMod;
 const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
 const uiSdkMod = loadEsmInVm(UI_SDK_PATH);
@@ -1632,6 +1635,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
   assert.equal(core.detectAgentKind("omo"), "omo");
   assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
+  assert.equal(core.detectAgentKind("strategy"), null, "command boundary guard must not misclassify strategy as agy");
+  assert.equal(
+    core.detectAgentKind("promo-tool"),
+    null,
+    "command boundary guard must not misclassify promo-tool as omo"
+  );
+
+  const agentsCatalog = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "protocol", "agents.json"), "utf8"));
+  const programsKeep = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
+  assert.deepEqual(
+    [...core.AGENT_IDS],
+    agentsCatalog.agents.map((a) => a.id),
+    "core.AGENT_IDS must match protocol/agents.json order"
+  );
+  assert.deepEqual(
+    [...core.AGENT_PICKER_CHOICES],
+    [...agentsCatalog.agents.map((a) => a.id), "shell"],
+    "core.AGENT_PICKER_CHOICES must match protocol/agents.json + shell"
+  );
+  assert.equal(
+    JSON.stringify(core.AGENT_SETTINGS_ROWS.map((r) => ({ key: r.key, name: r.name }))),
+    JSON.stringify(
+      [...agentsCatalog.agents]
+        .sort((a, b) => a.settingsOrder - b.settingsOrder)
+        .map((a) => ({ key: a.id, name: a.name }))
+    ),
+    "core.AGENT_SETTINGS_ROWS must match protocol/agents.json settingsOrder"
+  );
+  for (const a of agentsCatalog.agents) {
+    assert.ok(core.AGENT_DEFS[a.id], `AGENT_DEFS missing ${a.id}`);
+    assert.equal(core.AGENT_DEFS[a.id].name, a.name);
+    assert.equal(core.AGENT_DEFS[a.id].tint, a.tint);
+    assert.equal(core.AGENT_DEFS[a.id].color, a.color);
+    const { key, order: _ord, ...expectedProg } = a.program;
+    assert.equal(
+      JSON.stringify(programsKeep.programs[key]),
+      JSON.stringify(expectedProg),
+      `programs.keep.json parity for ${key}`
+    );
+  }
 
   // D5: Fast directory listing over daemon WebSocket RPC on 2,500 files + 10 subdirs
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fast-list-"));

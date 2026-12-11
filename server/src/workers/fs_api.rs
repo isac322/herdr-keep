@@ -1132,10 +1132,10 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
 
 pub fn probe_agents() -> Value {
     let mut found = Vec::new();
-    let names = ["agy", "claude", "codex", "omp", "omo"];
     let path_var = env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
-    for k in names {
+    for entry in crate::domain::agents::all_agents() {
+        let k = entry.bin.as_str();
         #[cfg(unix)]
         let ok = dirs.iter().any(|d| d.join(k).is_file())
             || home_dir().join(".local/bin").join(k).is_file()
@@ -1164,7 +1164,7 @@ pub fn probe_agents() -> Value {
                 || home_dir().join(".local/bin").join(&exe).is_file()
         };
         if ok {
-            found.push(k.to_string());
+            found.push(entry.id.clone());
         }
     }
     json!({
@@ -2024,10 +2024,7 @@ pub fn prepare_thread_workspace(
                 .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
                 .collect(),
         ),
-        "agy" => Some(vec!["agy".into()]),
-        "omp" => Some(vec!["omp".into()]),
-        "omo" => Some(vec!["omo".into()]),
-        _ => None,
+        other => crate::domain::agents::default_launch_args(other),
     };
 
     json!({

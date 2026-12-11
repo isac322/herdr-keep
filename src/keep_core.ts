@@ -28,6 +28,17 @@ import {
   activitySeverity,
   isElevatedAttentionKind,
 } from "./keep_session_semantics.ts";
+import {
+  AGENT_CATALOG,
+  AGENT_IDS,
+  AGENT_PICKER_CHOICES,
+  AGENT_SETTINGS_ROWS,
+  detectAgentKindFromCatalog,
+  getAgentLaunchArgs,
+  type AgentCatalogEntry,
+} from "./keep_agents.ts";
+export { AGENT_CATALOG, AGENT_IDS, AGENT_PICKER_CHOICES, AGENT_SETTINGS_ROWS };
+export type { AgentCatalogEntry };
 import type {
   AgentDef,
   AttentionKind,
@@ -601,13 +612,18 @@ export function copyToClipboard(text: string, cx: KeepCx | Record<string, any> |
 
 export type { AgentDef };
 
-export const AGENT_DEFS: Record<string, AgentDef> = {
-  agy: { id: "agy", name: "Antigravity", icon: I("harness-antigravity.png"), tint: false, color: "#60a5fa" },
-  claude: { id: "claude", name: "Claude Code", icon: I("harness-claude"), tint: true, color: "#d97757" },
-  codex: { id: "codex", name: "Codex", icon: I("harness-codex"), tint: true, color: null },
-  omp: { id: "omp", name: "oh-my-pi", icon: I("harness-omp.png"), tint: false, color: "#9b4dff" },
-  omo: { id: "omo", name: "OmO", icon: I("omo-native"), tint: true, color: null },
-};
+export const AGENT_DEFS: Record<string, AgentDef> = Object.fromEntries(
+  AGENT_CATALOG.map((entry) => [
+    entry.id,
+    {
+      id: entry.id,
+      name: entry.name,
+      icon: I(entry.icon),
+      tint: entry.tint,
+      color: entry.color as Color | null,
+    },
+  ])
+);
 
 // =========================================================================
 // Regular Dialog vs Alert Dialog Openers & Anchored Popup Toggle Machine
@@ -851,27 +867,7 @@ export function toggleAnchoredPopup({
 }
 
 export function detectAgentKind(raw: unknown): string | null {
-  const s = String(raw || "").toLowerCase();
-  if (!s) return null;
-  if (s.includes("antigravity") || s === "agy" || s.startsWith("agy ")) return "agy";
-  if (s.includes("claude")) return "claude";
-  if (s.includes("codex")) return "codex";
-  if (
-    s === "omo" ||
-    s.startsWith("omo ") ||
-    s.includes("/omo") ||
-    s.includes("\\omo") ||
-    s.includes("omo-native") ||
-    s.includes("opencode") ||
-    s.includes("oh-my-opencode") ||
-    s.includes("oh-my-openagent")
-  ) {
-    return "omo";
-  }
-  if (s === "omp" || s.startsWith("omp ") || s.includes("/omp") || s.includes("\\omp") || s.includes("oh-my-pi")) {
-    return "omp";
-  }
-  return null;
+  return detectAgentKindFromCatalog(raw);
 }
 
 export function agentMeta(kind: string | null | undefined, cArg: ThemePalette | null = null): AgentDef {
@@ -13751,14 +13747,8 @@ export async function createNewThread({
       argv = targetMachine
         ? ["sh", "-lc", 'exec claude --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"']
         : ["claude", "--plugin-dir", getClaudePluginDir()];
-    } else if (agentKind === "codex") {
-      argv = ["codex", "--no-daemon"];
-    } else if (agentKind === "agy") {
-      argv = ["agy"];
-    } else if (agentKind === "omp") {
-      argv = ["omp"];
-    } else if (agentKind === "omo") {
-      argv = ["omo"];
+    } else {
+      argv = getAgentLaunchArgs(agentKind);
     }
   }
 

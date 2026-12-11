@@ -3775,15 +3775,12 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
     let has_plugin_dir = plugin_dir_path.is_dir();
     let plugin_dir = clean_display_path(&plugin_dir_path);
 
-    let mut agent_argv: Option<Vec<String>> = None;
-    match agent {
-        "agy" => {
-            agent_argv = Some(if !sid.is_empty() {
-                vec!["agy".into(), "--conversation".into(), sid.into()]
-            } else {
-                vec!["agy".into(), "--continue".into()]
-            });
-        }
+    let agent_argv: Option<Vec<String>> = match agent {
+        "agy" => Some(if !sid.is_empty() {
+            vec!["agy".into(), "--conversation".into(), sid.into()]
+        } else {
+            vec!["agy".into(), "--continue".into()]
+        }),
         "claude" => {
             let mut v = vec!["claude".into()];
             if has_plugin_dir {
@@ -3794,7 +3791,7 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
                 v.push("--resume".into());
                 v.push(sid.into());
             }
-            agent_argv = Some(v);
+            Some(v)
         }
         "codex" => {
             let mut v = vec!["codex".into(), "--no-daemon".into()];
@@ -3803,24 +3800,25 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
                 v.push("resume".into());
                 v.push(sid.into());
             }
-            agent_argv = Some(v);
+            Some(v)
         }
-        "omp" => {
-            agent_argv = Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-                vec!["omp".into(), format!("--resume={}", sfile)]
-            } else {
-                vec!["omp".into()]
-            });
-        }
-        "omo" => {
-            agent_argv = Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-                vec!["omo".into(), "--session".into(), sfile.into()]
-            } else {
-                vec!["omo".into()]
-            });
-        }
-        _ => {}
-    }
+        "omp" => Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
+            vec!["omp".into(), format!("--resume={}", sfile)]
+        } else {
+            vec!["omp".into()]
+        }),
+        "omo" => Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
+            vec!["omo".into(), "--session".into(), sfile.into()]
+        } else {
+            vec!["omo".into()]
+        }),
+        other => crate::domain::agents::default_resume_args(
+            other,
+            sid,
+            sfile,
+            snapshot.transcript_file_exists,
+        ),
+    };
 
     wrap_resume_command(cwd, agent_argv)
 }

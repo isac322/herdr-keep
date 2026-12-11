@@ -12,6 +12,7 @@ import {
   withFrameSnapshot,
   frameShared as shared,
   AGENT_DEFS,
+  AGENT_PICKER_CHOICES,
   agentMeta,
   renderAgentIcon,
   renderProjectIcon,
@@ -67,7 +68,7 @@ import {
   type UnifiedProject,
 } from "../../src/keep_core.ts";
 
-const AGENT_CHOICES = ["claude", "codex", "omp", "omo", "agy", "shell"];
+const AGENT_CHOICES = AGENT_PICKER_CHOICES;
 
 type PopoverKind = "machine" | "agent" | "base" | "worktrees" | "threads" | null;
 

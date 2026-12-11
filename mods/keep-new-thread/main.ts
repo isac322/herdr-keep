@@ -8,6 +8,7 @@ import {
   I,
   UI,
   AGENT_DEFS,
+  AGENT_PICKER_CHOICES,
   SCRATCH_PROJECT_KEY,
   renderAgentIcon,
   renderProjectIcon,
@@ -66,7 +67,7 @@ import {
 } from "../../src/keep_core.ts";
 import type { KeepCx, ProjectMeta, ViewScope } from "../../src/keep_types.ts";
 
-const AGENT_CHOICES = ["claude", "codex", "omp", "omo", "agy", "shell"];
+const AGENT_CHOICES = AGENT_PICKER_CHOICES;
 
 type NewThreadTargetItem = ProjectMeta & {
   key: string;

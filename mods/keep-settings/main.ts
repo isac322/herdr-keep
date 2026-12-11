@@ -38,6 +38,7 @@ import {
   I,
   UI,
   AGENT_DEFS,
+  AGENT_SETTINGS_ROWS,
   renderAgentIcon,
   renderProjectIcon,
   DEFAULT_SETTINGS,
@@ -4866,13 +4867,7 @@ export default class KeepSettings extends View {
         if (!isClosed()) c3.notify();
       });
     }
-    const agentRows = [
-      { key: "agy", name: "Antigravity" },
-      { key: "claude", name: "Claude Code" },
-      { key: "codex", name: "Codex" },
-      { key: "omp", name: "oh-my-pi" },
-      { key: "omo", name: "OmO" },
-    ];
+    const agentRows = AGENT_SETTINGS_ROWS;
 
     const selectAgentHost = (nextScope: string, c2: KeepCx | null) => {
       if (nextScope === activeInspect) return;

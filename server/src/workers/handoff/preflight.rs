@@ -109,9 +109,13 @@ pub fn evaluate_preflight(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(agent);
     let mut target_agent = requested.to_string();
-    let mut will_fallback = mode == "handoff_only" || mode == "offline_summary" || agent == "agy";
+    let non_native =
+        !agent.is_empty() && agent != "shell" && !crate::domain::agents::is_handoff_native(agent);
+    let mut will_fallback = mode == "handoff_only" || mode == "offline_summary" || non_native;
     let mut fallback_reason: Option<String> = if agent == "agy" {
         Some("Antigravity continues cleanly via HANDOFF.md".into())
+    } else if non_native {
+        Some(format!("{} continues cleanly via HANDOFF.md", agent))
     } else if mode == "handoff_only" {
         Some("Clean HANDOFF.md mode".into())
     } else if mode == "offline_summary" {

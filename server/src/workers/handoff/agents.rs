@@ -103,8 +103,9 @@ fn bin_exists_in_path(bin: &str) -> bool {
 pub fn probe_installed_agents_fast() -> Vec<AgentRuntimeInfo> {
     let mut out = Vec::new();
     let home = home_dir();
-    for ag in ["claude", "codex", "omp", "omo", "agy"] {
-        let installed = bin_exists_in_path(ag);
+    for entry in crate::domain::agents::all_agents() {
+        let ag = entry.id.as_str();
+        let installed = bin_exists_in_path(&entry.bin);
         let version: Option<String> = None;
         let mut providers = Vec::new();
         let mut default_model = None;
@@ -219,7 +220,7 @@ pub fn resolve_effective_handoff_agent(
     if !cross_agent_fallback {
         return None;
     }
-    for cand in ["claude", "codex", "omp", "omo", "shell"] {
+    for cand in crate::domain::agents::handoff_fallback_candidates() {
         if cand != preferred && has_installed(cand) {
             return Some((
                 cand.to_string(),
@@ -1394,10 +1395,7 @@ fn build_fallback_launch_argv(
             v.push(short_ptr);
             Some(v)
         }
-        "omp" => Some(vec!["omp".into(), short_ptr]),
-        "omo" => Some(vec!["omo".into(), short_ptr]),
-        "agy" => Some(vec!["agy".into(), "-i".into(), short_ptr]),
-        _ => None,
+        other => crate::domain::agents::handoff_prompt_args(other, &short_ptr),
     };
     wrap_unix_win(dest_cwd, agent_argv)
 }

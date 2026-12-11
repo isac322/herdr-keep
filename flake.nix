@@ -32,6 +32,7 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./LICENSE
+              ./protocol/agents.json
               ./protocol/schema_version.json
               ./protocol/session_semantics.json
               ./protocol/session_transitions.golden.json
