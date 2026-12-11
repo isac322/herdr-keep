@@ -1,8 +1,8 @@
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
 use crate::domain::path::{
-    canonical_existing_path_for_compare, canonical_folder_key, is_managed_worktree_folder,
-    normalize_folder,
+    canonical_existing_path_for_compare, canonical_folder_key, canonical_worktree_key,
+    is_managed_worktree_folder, normalize_folder,
 };
 use crate::domain::session::{
     SessionAggregate, SessionAutomationPolicy, SessionEvent, SnoozeWakePolicy, TransitionCtx,
@@ -348,7 +348,7 @@ fn find_matching_worktree_admin_dir(main_repo: &str, top_path: &str) -> Option<P
     let worktrees_admin = Path::new(main_repo).join(".git").join("worktrees");
     let entries = std::fs::read_dir(&worktrees_admin).ok()?;
     let target_norm = normalize_folder(top_path);
-    let target_canon = canonical_folder_key(top_path);
+    let target_canon = canonical_worktree_key(top_path);
     for ent in entries.flatten() {
         let ent_path = ent.path();
         if !ent_path.is_dir() {
@@ -367,13 +367,16 @@ fn find_matching_worktree_admin_dir(main_repo: &str, top_path: &str) -> Option<P
         if wt_root.is_empty() {
             continue;
         }
-        if normalize_folder(&wt_root) == target_norm {
+        let wt_norm = normalize_folder(&wt_root);
+        let wt_canon = canonical_worktree_key(&wt_root);
+        #[cfg(windows)]
+        let matched = wt_norm.eq_ignore_ascii_case(&target_norm)
+            || (!target_canon.is_empty() && wt_canon.eq_ignore_ascii_case(&target_canon));
+        #[cfg(not(windows))]
+        let matched =
+            wt_norm == target_norm || (!target_canon.is_empty() && wt_canon == target_canon);
+        if matched {
             return Some(ent_path);
-        }
-        if let (Some(ref tc), Some(wc)) = (&target_canon, canonical_folder_key(&wt_root)) {
-            if wc == *tc {
-                return Some(ent_path);
-            }
         }
     }
     None
@@ -400,17 +403,56 @@ pub(crate) async fn worktree_lock_key_for_folder(
     if trimmed.is_empty() {
         return None;
     }
-    let canon = canonical_folder_key(trimmed).unwrap_or_else(|| normalize_folder(trimmed));
+    let canon = canonical_worktree_key(trimmed);
     if let Some(removing_root) = tab_locks.find_removing_worktree_root(&canon) {
         return Some(format!("wt::{removing_root}"));
     }
     if Path::new(trimmed).exists() {
         let (top_path, _) = resolve_worktree_top_and_main(trimmed).await.ok()?;
-        let top_canon =
-            canonical_folder_key(&top_path).unwrap_or_else(|| normalize_folder(&top_path));
+        let top_canon = canonical_worktree_key(&top_path);
         return Some(format!("wt::{top_canon}"));
     }
     Some(format!("wt::{canon}"))
+}
+
+pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
+    tab_locks: &TabLockRegistry,
+    snap: &CoreSnapshot,
+) {
+    let mut local_tab_ids: HashSet<&str> = HashSet::new();
+    let mut live = Vec::new();
+    for sp in &snap.spaces {
+        if sp.machine.is_some() {
+            continue;
+        }
+        for tb in &sp.tabs {
+            local_tab_ids.insert(tb.id.as_str());
+        }
+        if !sp.folder.trim().is_empty() {
+            let k = canonical_worktree_key(&sp.folder);
+            if !k.is_empty() {
+                live.push(k);
+            }
+        }
+    }
+    for pane in &snap.panes {
+        if local_tab_ids.contains(pane.tab.as_str()) && !pane.cwd.trim().is_empty() {
+            let k = canonical_worktree_key(&pane.cwd);
+            if !k.is_empty() {
+                live.push(k);
+            }
+        }
+    }
+    for (addr, term) in &snap.terminals {
+        if addr.contains('/') || term.term_state == "finished" || term.cwd.trim().is_empty() {
+            continue;
+        }
+        let k = canonical_worktree_key(&term.cwd);
+        if !k.is_empty() {
+            live.push(k);
+        }
+    }
+    tab_locks.acknowledge_worktree_reservations_for_paths(&live);
 }
 
 pub(crate) async fn resolve_worktree_top_and_main(
@@ -471,7 +513,7 @@ fn path_in_worktree_root(candidate: &str, wt_root_cmp: &str) -> bool {
     if trimmed.is_empty() || wt_root_cmp.is_empty() {
         return false;
     }
-    let cmp = canonical_folder_key(trimmed).unwrap_or_else(|| normalize_folder(trimmed));
+    let cmp = canonical_worktree_key(trimmed);
     let cmp = cmp.trim_end_matches('/');
     let root = wt_root_cmp.trim_end_matches('/');
     #[cfg(windows)]
@@ -493,8 +535,7 @@ pub(crate) fn is_worktree_in_use_by_other(
     snap: &CoreSnapshot,
     sessions: &BTreeMap<String, SessionAggregate>,
 ) -> bool {
-    let wt_root_cmp =
-        canonical_folder_key(wt_top_path).unwrap_or_else(|| normalize_folder(wt_top_path));
+    let wt_root_cmp = canonical_worktree_key(wt_top_path);
     if wt_root_cmp.trim().is_empty() {
         return false;
     }
@@ -662,8 +703,8 @@ async fn verify_worktree_unused_now(
     let Ok(sessions) = store.list_sessions() else {
         return Err("store-error");
     };
-    let wt_canon = canonical_folder_key(top_path).unwrap_or_else(|| normalize_folder(top_path));
-    if tab_locks.is_worktree_leased(&wt_canon)
+    let wt_canon = canonical_worktree_key(top_path);
+    if tab_locks.is_worktree_reserved(&wt_canon)
         || is_worktree_in_use_by_other(
             top_path,
             excluded_tab_id,
@@ -728,10 +769,16 @@ impl QuarantineRollbackGuard<'_> {
             return;
         }
         self.disarmed = true;
-        if !self.original_path.exists() && self.quarantine_path.exists() {
-            let _ = std::fs::rename(&self.quarantine_path, &self.original_path);
+        let restored_or_gone = if !self.quarantine_path.exists() {
+            true
+        } else if !self.original_path.exists() {
+            std::fs::rename(&self.quarantine_path, &self.original_path).is_ok()
+        } else {
+            false
+        };
+        if restored_or_gone {
+            let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
         }
-        let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
         self.tab_locks.unmark_worktree_removing(&self.wt_lock_key);
     }
 
@@ -747,10 +794,16 @@ impl Drop for QuarantineRollbackGuard<'_> {
             return;
         }
         if !self.deleting {
-            if !self.original_path.exists() && self.quarantine_path.exists() {
-                let _ = std::fs::rename(&self.quarantine_path, &self.original_path);
+            let restored_or_gone = if !self.quarantine_path.exists() {
+                true
+            } else if !self.original_path.exists() {
+                std::fs::rename(&self.quarantine_path, &self.original_path).is_ok()
+            } else {
+                false
+            };
+            if restored_or_gone {
+                let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
             }
-            let _ = self.store.delete_worktree_quarantine(&self.quarantine_str);
         }
         self.tab_locks.unmark_worktree_removing(&self.wt_lock_key);
     }
@@ -878,8 +931,7 @@ where
         Ok(v) => v,
         Err(reason) => return (false, reason),
     };
-    let wt_lock_key =
-        canonical_folder_key(&top_path).unwrap_or_else(|| normalize_folder(&top_path));
+    let wt_lock_key = canonical_worktree_key(&top_path);
     let _wt_guard = tab_locks.lock(&format!("wt::{wt_lock_key}")).await;
 
     if let Err(reason) = verify_worktree_unused_now(
@@ -944,18 +996,6 @@ where
         return (false, "store-error");
     }
     tab_locks.mark_worktree_removing(&wt_lock_key);
-
-    if tokio::fs::rename(top, &quarantine_path).await.is_err() {
-        let _ = store.delete_worktree_quarantine(&quarantine_str);
-        tab_locks.unmark_worktree_removing(&wt_lock_key);
-        if !Path::new(&top_path).exists()
-            && prune_single_prunable_worktree_admin(&main_repo, &top_path)
-        {
-            return (true, "pruned");
-        }
-        return (false, "in-use-or-rename-failed");
-    }
-
     let mut guard = QuarantineRollbackGuard {
         store,
         tab_locks,
@@ -966,6 +1006,20 @@ where
         deleting: false,
         disarmed: false,
     };
+
+    // Synchronous rename ensures task cancellation cannot leave an orphaned rename without the guard.
+    if std::fs::rename(top, &quarantine_path).is_err() {
+        guard.commit_or_leave_deleting_row();
+        if !quarantine_path.exists() {
+            let _ = store.delete_worktree_quarantine(&quarantine_str);
+        }
+        if !Path::new(&top_path).exists()
+            && prune_single_prunable_worktree_admin(&main_repo, &top_path)
+        {
+            return (true, "pruned");
+        }
+        return (false, "in-use-or-rename-failed");
+    }
 
     on_after_quarantine().await;
 
@@ -1113,7 +1167,7 @@ pub(crate) async fn cleanup_closed_session_worktrees(
         if trimmed.is_empty() {
             continue;
         }
-        let dedup_key = canonical_folder_key(trimmed).unwrap_or_else(|| normalize_folder(trimmed));
+        let dedup_key = canonical_worktree_key(trimmed);
         if !seen.insert(dedup_key) {
             continue;
         }
@@ -5141,8 +5195,10 @@ mod tests {
         assert_eq!(res, (false, "in-use-kept"));
         assert!(wt_race.exists(), "quarantined worktree must be rolled back");
         assert_eq!(
-            fs::read_to_string(wt_race.join("README.md")).unwrap(),
-            "hi\n"
+            fs::read_to_string(wt_race.join("README.md"))
+                .unwrap()
+                .trim(),
+            "hi"
         );
         let leftovers: Vec<_> = fs::read_dir(wt_base.join("repo"))
             .unwrap()
@@ -5228,12 +5284,15 @@ mod tests {
         );
         core_client.refresh_all().await.unwrap();
         let tab_locks = TabLockRegistry::new();
-        let wt_canon = canonical_folder_key(&wt_lease.to_string_lossy()).unwrap();
+        let wt_canon = canonical_worktree_key(&wt_lease.to_string_lossy());
 
-        // Active lease protects worktree even before herdr-core creates the tab.
-        tab_locks.lease_worktree(&wt_canon, std::time::Duration::from_secs(30));
+        // Non-expiring owner-scoped reservation protects worktree until acknowledged or disconnected.
+        tab_locks.register_reservation_owner(7);
+        tab_locks
+            .reserve_worktree(&wt_canon, Some(7))
+            .expect("reservation created");
         let empty_terms = HashSet::new();
-        let res_leased = remove_worktree_guarded(
+        let res_reserved = remove_worktree_guarded(
             &store,
             &core_client,
             &tab_locks,
@@ -5243,13 +5302,44 @@ mod tests {
             &empty_terms,
         )
         .await;
-        assert_eq!(res_leased, (false, "in-use-kept"));
+        assert_eq!(res_reserved, (false, "in-use-kept"));
         assert!(wt_lease.exists());
+
+        // Reconciler snapshot acknowledgement clears the reservation once the tab is live in core.
+        acknowledge_worktree_reservations_for_snapshot(
+            &tab_locks,
+            &CoreSnapshot {
+                connected: true,
+                doc_loaded: true,
+                terminals_loaded: true,
+                spaces: vec![crate::core_client::CoreSpace {
+                    id: "sp-ack".into(),
+                    folder: wt_lease.to_string_lossy().into_owned(),
+                    tabs: vec![crate::core_client::CoreTab {
+                        id: "tb-ack".into(),
+                        space_id: "sp-ack".into(),
+                        index: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(!tab_locks.is_worktree_reserved(&wt_canon));
+
+        // Disconnecting the preparing connection also clears unacknowledged reservations.
+        tab_locks
+            .reserve_worktree(&wt_canon, Some(7))
+            .expect("re-reserved before disconnect");
+        assert!(tab_locks.is_worktree_reserved(&wt_canon));
+        tab_locks.release_worktree_reservations_for_owner(7);
+        assert!(!tab_locks.is_worktree_reserved(&wt_canon));
 
         // While removing (original path quarantined away), worktree_lock_key_for_folder
         // resolves both the root and subpaths to the same removing lock key.
         let wt_missing = dir.path().join("quarantined-missing/wt-q");
-        let miss_canon = canonical_folder_key(&wt_missing.to_string_lossy()).unwrap();
+        let miss_canon = canonical_worktree_key(&wt_missing.to_string_lossy());
         tab_locks.mark_worktree_removing(&miss_canon);
         assert_eq!(
             worktree_lock_key_for_folder(&wt_missing.to_string_lossy(), &tab_locks).await,
@@ -5350,10 +5440,66 @@ mod tests {
             "Drop guard must restore original path on abort"
         );
         assert_eq!(
-            fs::read_to_string(wt_cancel.join("README.md")).unwrap(),
-            "hi\n"
+            fs::read_to_string(wt_cancel.join("README.md"))
+                .unwrap()
+                .trim(),
+            "hi"
         );
         assert!(store.list_worktree_quarantines().unwrap().is_empty());
+
+        // If original_path was recreated externally before rollback, WAL row MUST be retained (never dropped).
+        let wt_collide = wt_base.join("repo/wt-collide");
+        fs::create_dir_all(wt_collide.parent().unwrap()).unwrap();
+        run_g(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "br-collide",
+                &wt_collide.to_string_lossy(),
+            ],
+        );
+        let empty_collide = HashSet::new();
+        let wt_collide_clone = wt_collide.clone();
+        let locks_collide = Arc::clone(&tab_locks);
+        let collide_res_id = Arc::new(std::sync::Mutex::new(None));
+        let collide_res_id_c = Arc::clone(&collide_res_id);
+        let res_collide = remove_worktree_guarded_with_hook(
+            &store,
+            &core_client,
+            &tab_locks,
+            &wt_collide.to_string_lossy(),
+            "uncommitted-changes",
+            "tb-collide",
+            &empty_collide,
+            move || async move {
+                fs::create_dir_all(&wt_collide_clone).unwrap();
+                let rid = locks_collide.reserve_worktree(
+                    &canonical_worktree_key(&wt_collide_clone.to_string_lossy()),
+                    None,
+                );
+                *collide_res_id_c.lock().unwrap() = rid;
+            },
+        )
+        .await;
+        if let Some(rid) = *collide_res_id.lock().unwrap() {
+            tab_locks.release_worktree_reservation(rid);
+        }
+        assert_eq!(res_collide, (false, "in-use-kept"));
+        let kept_rows = store.list_worktree_quarantines().unwrap();
+        assert_eq!(
+            kept_rows.len(),
+            1,
+            "WAL row must remain when rollback cannot safely rename over recreated original_path"
+        );
+        let _ = store.delete_worktree_quarantine(&kept_rows[0].quarantine_path);
+        if Path::new(&kept_rows[0].quarantine_path).exists() {
+            fs::remove_dir_all(&kept_rows[0].quarantine_path).unwrap();
+        }
+        fs::remove_dir_all(&wt_collide).unwrap();
+        run_g(&main_repo, &["worktree", "prune"]);
 
         // 2. Startup recovery: "quarantined" restores original; "deleting" finishes deleting & prunes admin only.
         let q_restore = wt_base.join("repo/.keep-deleting-wt-rec-q-test");

@@ -1690,6 +1690,12 @@ pub async fn reconcile_local_with_coordinator(
         let now = now_ms();
         let start_write_epoch = store.write_epoch();
         let snap = core_client.snapshot().await;
+        if snap.connected && snap.doc_loaded && snap.terminals_loaded {
+            crate::workers::scheduler::acknowledge_worktree_reservations_for_snapshot(
+                tab_locks,
+                &snap,
+            );
+        }
         if snap.connected && !state.did_startup_reclaim {
             state.did_startup_reclaim = true;
             let reclaim_tids = store.take_startup_reclaim_terminals();

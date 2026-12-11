@@ -1,7 +1,7 @@
 use crate::config::DaemonPaths;
 use crate::coordinator::SessionCoordinator;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
-use crate::domain::path::{canonical_folder_key, normalize_folder as norm_path_folder};
+use crate::domain::path::canonical_worktree_key;
 use crate::domain::project::{
     apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
@@ -578,10 +578,11 @@ impl Hub {
         }
     }
 
-    pub async fn handle_local_request(
+    pub async fn handle_local_request_for_owner(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         req: DomainRequest,
+        owner_id: Option<u64>,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
         let span = tracing::info_span!(
@@ -600,7 +601,7 @@ impl Hub {
                 }
             }
             tracing::Span::current().record("rpc.routed_remote", false);
-            self.execute_local(codec, req).await
+            self.execute_local_for_owner(codec, req, owner_id).await
         }
         .instrument(span)
         .await
@@ -854,10 +855,20 @@ impl Hub {
         });
     }
 
+    #[cfg(test)]
     async fn execute_local(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         req: DomainRequest,
+    ) -> Result<RpcResult, RpcErr> {
+        self.execute_local_for_owner(codec, req, None).await
+    }
+
+    async fn execute_local_for_owner(
+        self: &Arc<Self>,
+        codec: &dyn WireCodec,
+        req: DomainRequest,
+        owner_id: Option<u64>,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
         let span = tracing::info_span!("hub.execute_local", rpc.method = method);
@@ -1072,7 +1083,7 @@ impl Hub {
                     }
                 }
                 other => self
-                    .execute_local_json(codec, core_id, other)
+                    .execute_local_json_for_owner(codec, core_id, other, owner_id)
                     .await
                     .map(RpcResult::Json),
             }
@@ -1165,11 +1176,23 @@ impl Hub {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn execute_local_json(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         core_id: String,
         req: DomainRequest,
+    ) -> Result<Value, RpcErr> {
+        self.execute_local_json_for_owner(codec, core_id, req, None)
+            .await
+    }
+
+    async fn execute_local_json_for_owner(
+        self: &Arc<Self>,
+        codec: &dyn WireCodec,
+        core_id: String,
+        req: DomainRequest,
+        owner_id: Option<u64>,
     ) -> Result<Value, RpcErr> {
         match req {
             DomainRequest::ProtocolDescribe => Ok(codec.describe()),
@@ -2324,9 +2347,7 @@ impl Hub {
                 let resume_existed_before = resume_folder
                     .as_deref()
                     .is_some_and(|f| std::path::Path::new(f).exists());
-                let resume_canon = resume_folder
-                    .as_deref()
-                    .map(|f| canonical_folder_key(f).unwrap_or_else(|| norm_path_folder(f)));
+                let resume_canon = resume_folder.as_deref().map(canonical_worktree_key);
                 let resume_removing_before = resume_canon
                     .as_deref()
                     .is_some_and(|c| self.tab_locks.find_removing_worktree_root(c).is_some());
@@ -2350,10 +2371,6 @@ impl Hub {
                             "worktree_unavailable",
                             "Worktree is being removed or no longer exists",
                         ));
-                    }
-                    if _wt_guard.is_some() {
-                        self.tab_locks
-                            .lease_worktree(canon, std::time::Duration::from_secs(30));
                     }
                 }
                 let out = resume_local_session_locked(
@@ -3017,8 +3034,7 @@ impl Hub {
             } => {
                 let existed_before =
                     !folder.trim().is_empty() && std::path::Path::new(&folder).exists();
-                let canon_req =
-                    canonical_folder_key(&folder).unwrap_or_else(|| norm_path_folder(&folder));
+                let canon_req = canonical_worktree_key(&folder);
                 let removing_before = self
                     .tab_locks
                     .find_removing_worktree_root(&canon_req)
@@ -3039,7 +3055,6 @@ impl Hub {
                         "error": "Worktree is currently being removed or no longer exists",
                     }));
                 }
-                let req_folder = folder.clone();
                 let wt_guard_held = _wt_guard.is_some();
                 let settings = self.store.get_settings_map().unwrap_or_default();
                 let app_home = self.paths.app_home.clone();
@@ -3066,17 +3081,12 @@ impl Hub {
                         .unwrap_or(false);
                     if let Some(out_folder) = res.get("folder").and_then(|v| v.as_str()) {
                         if is_wt_out || wt_guard_held {
-                            let out_canon = canonical_folder_key(out_folder)
-                                .unwrap_or_else(|| norm_path_folder(out_folder));
-                            self.tab_locks
-                                .lease_worktree(&out_canon, std::time::Duration::from_secs(30));
+                            let out_canon = canonical_worktree_key(out_folder);
+                            self.tab_locks.reserve_worktree(&out_canon, owner_id);
                         }
                     }
-                    if wt_guard_held && !req_folder.trim().is_empty() {
-                        let req_canon = canonical_folder_key(&req_folder)
-                            .unwrap_or_else(|| norm_path_folder(&req_folder));
-                        self.tab_locks
-                            .lease_worktree(&req_canon, std::time::Duration::from_secs(30));
+                    if wt_guard_held && !canon_req.is_empty() {
+                        self.tab_locks.reserve_worktree(&canon_req, owner_id);
                     }
                 }
                 Ok(res)

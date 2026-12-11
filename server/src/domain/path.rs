@@ -75,6 +75,21 @@ pub fn canonical_folder_key(raw: &str) -> Option<String> {
     (!resolved.is_empty()).then_some(resolved)
 }
 
+/// Canonical worktree key that resolves existing ancestor symlinks / Windows 8.3 names
+/// even when the worktree leaf directory has been quarantined or removed.
+pub fn canonical_worktree_key(raw: &str) -> String {
+    let Some(expanded) = expand_tilde_nonempty(raw) else {
+        return String::new();
+    };
+    let norm = normalize_folder(&clean_display_path(&expanded));
+    if norm.is_empty() {
+        return String::new();
+    }
+    canonicalize_existing_ancestor(&norm)
+        .or_else(|| canonical_folder_key(&norm))
+        .unwrap_or(norm)
+}
+
 /// A display key that can safely be used to identify an existing native path.
 pub(crate) fn verified_folder_key(raw: &str) -> Option<String> {
     let native = if raw == "~" {
@@ -442,5 +457,28 @@ mod tests {
             deleted_via_real.to_str().unwrap(),
             &settings
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_worktree_key_resolves_symlink_ancestors_for_missing_leaves() {
+        let tmp = TempDir::new().unwrap();
+        let real_base = tmp.path().join("real-base");
+        fs::create_dir_all(&real_base).unwrap();
+        let link_base = tmp.path().join("link-base");
+        std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
+
+        let existing = link_base.join("repo/wt-1");
+        fs::create_dir_all(&existing).unwrap();
+        let existing_key = canonical_worktree_key(existing.to_str().unwrap());
+        let expected_real_key =
+            canonical_worktree_key(real_base.join("repo/wt-1").to_str().unwrap());
+        assert_eq!(existing_key, expected_real_key);
+
+        fs::remove_dir_all(&existing).unwrap();
+        assert_eq!(
+            canonical_worktree_key(existing.to_str().unwrap()),
+            existing_key
+        );
     }
 }

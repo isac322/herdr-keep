@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 fn norm_worktree_key(raw: &str) -> String {
@@ -29,12 +29,14 @@ fn paths_overlap_or_same(a: &str, b: &str) -> bool {
 
 /// Per-`tab_id` asynchronous mutex registry shared across `Hub`, `scheduler`,
 /// and `reconciler` so compound layout/DB/terminal transitions serialize per tab
-/// without re-entrant deadlocks or cross-tab blocking. Also coordinates short-lived
-/// worktree acquisition leases and in-flight removal roots across `Hub` and `scheduler`.
+/// without re-entrant deadlocks or cross-tab blocking. Also tracks owner-scoped
+/// non-expiring worktree acquisition reservations and in-flight removal roots.
 #[derive(Default)]
 pub struct TabLockRegistry {
     locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    worktree_leases: StdMutex<HashMap<String, Instant>>,
+    next_reservation_id: AtomicU64,
+    active_owners: StdMutex<HashSet<u64>>,
+    worktree_reservations: StdMutex<HashMap<u64, (String, Option<u64>)>>,
     removing_worktrees: StdMutex<HashSet<String>>,
 }
 
@@ -89,31 +91,76 @@ impl TabLockRegistry {
         })
     }
 
-    pub fn lease_worktree(&self, canon_root: &str, ttl: Duration) {
-        let key = norm_worktree_key(canon_root);
-        if key.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let exp = now + ttl;
-        let mut leases = self
-            .worktree_leases
+    pub fn register_reservation_owner(&self, owner_id: u64) {
+        self.active_owners
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        leases.retain(|_, deadline| *deadline > now);
-        leases.insert(key, exp);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(owner_id);
     }
 
-    pub fn is_worktree_leased(&self, canon_root: &str) -> bool {
-        let now = Instant::now();
-        let mut leases = self
-            .worktree_leases
+    pub fn release_worktree_reservations_for_owner(&self, owner_id: u64) {
+        self.active_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&owner_id);
+        let mut reservations = self
+            .worktree_reservations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        leases.retain(|_, deadline| *deadline > now);
-        leases
-            .keys()
-            .any(|leased| paths_overlap_or_same(canon_root, leased))
+        reservations.retain(|_, (_, owner)| *owner != Some(owner_id));
+    }
+
+    pub fn reserve_worktree(&self, canon_root: &str, owner_id: Option<u64>) -> Option<u64> {
+        let key = norm_worktree_key(canon_root);
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(id) = owner_id {
+            let owners = self.active_owners.lock().unwrap_or_else(|e| e.into_inner());
+            if !owners.contains(&id) {
+                return None;
+            }
+        }
+        let id = self.next_reservation_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut reservations = self
+            .worktree_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reservations.insert(id, (key, owner_id));
+        Some(id)
+    }
+
+    #[cfg(test)]
+    pub fn release_worktree_reservation(&self, reservation_id: u64) {
+        self.worktree_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&reservation_id);
+    }
+
+    pub fn is_worktree_reserved(&self, canon_root: &str) -> bool {
+        let reservations = self
+            .worktree_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reservations
+            .values()
+            .any(|(reserved, _)| paths_overlap_or_same(canon_root, reserved))
+    }
+
+    pub fn acknowledge_worktree_reservations_for_paths(&self, live_canon_paths: &[String]) {
+        if live_canon_paths.is_empty() {
+            return;
+        }
+        let mut reservations = self
+            .worktree_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reservations.retain(|_, (reserved, _)| {
+            !live_canon_paths
+                .iter()
+                .any(|live| paths_overlap_or_same(live, reserved))
+        });
     }
 
     pub fn mark_worktree_removing(&self, canon_root: &str) {
@@ -212,15 +259,42 @@ mod tests {
     }
 
     #[test]
-    fn worktree_leases_and_removing_roots_handle_expiry_and_subpaths() {
+    fn worktree_reservations_and_removing_roots_handle_ack_owner_drop_and_subpaths() {
         let reg = TabLockRegistry::new();
-        reg.lease_worktree("/tmp/wts/repo/wt-1", Duration::from_secs(30));
-        assert!(reg.is_worktree_leased("/tmp/wts/repo/wt-1"));
-        assert!(reg.is_worktree_leased("/tmp/wts/repo/wt-1/subdir"));
-        assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-2"));
+        reg.register_reservation_owner(101);
+        reg.register_reservation_owner(202);
+        // Unregistered owner cannot leak a reservation.
+        assert_eq!(
+            reg.reserve_worktree("/tmp/wts/repo/wt-ghost", Some(999)),
+            None
+        );
 
-        reg.lease_worktree("/tmp/wts/repo/wt-exp", Duration::ZERO);
-        assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-exp"));
+        let r1 = reg
+            .reserve_worktree("/tmp/wts/repo/wt-1", Some(101))
+            .expect("registered owner reserves");
+        let r2 = reg
+            .reserve_worktree("/tmp/wts/repo/wt-2", Some(202))
+            .expect("second owner reserves");
+        let r_unowned = reg
+            .reserve_worktree("/tmp/wts/repo/wt-3", None)
+            .expect("unowned reservation");
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-1/subdir"));
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-other"));
+
+        // Owner disconnect releases only that owner's reservations.
+        reg.release_worktree_reservations_for_owner(101);
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-1"));
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-2"));
+        assert_eq!(reg.reserve_worktree("/tmp/wts/repo/wt-1", Some(101)), None);
+
+        // Live path acknowledgement releases matching reservations.
+        reg.acknowledge_worktree_reservations_for_paths(&["/tmp/wts/repo/wt-2".to_string()]);
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-2"));
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
+        reg.release_worktree_reservation(r_unowned);
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-3"));
+        let _ = (r1, r2);
 
         reg.mark_worktree_removing("/tmp/wts/repo/wt-del/");
         assert_eq!(
