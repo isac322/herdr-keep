@@ -332,6 +332,8 @@ pub struct SessionView {
     pub working_since: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_left_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_children_since: Option<i64>,
 
     // Axis 3: AttentionLedger
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -636,6 +638,11 @@ pub enum DomainRequest {
         target: TargetSpec,
         tab_id: String,
     },
+    SessionAwaitChildren {
+        target: TargetSpec,
+        tab_id: String,
+        awaiting: bool,
+    },
     SessionMarkUnread {
         target: TargetSpec,
         tab_id: String,
@@ -831,6 +838,7 @@ impl DomainRequest {
             | Self::SessionSnooze { target, .. }
             | Self::SessionWake { target, .. }
             | Self::SessionDismissWoke { target, .. }
+            | Self::SessionAwaitChildren { target, .. }
             | Self::SessionMarkUnread { target, .. }
             | Self::SessionMarkSeen { target, .. }
             | Self::SessionRename { target, .. }
@@ -879,6 +887,7 @@ impl DomainRequest {
             Self::SessionSnooze { .. } => "session.snooze",
             Self::SessionWake { .. } => "session.wake",
             Self::SessionDismissWoke { .. } => "session.dismiss_woke",
+            Self::SessionAwaitChildren { .. } => "session.await_children",
             Self::SessionMarkUnread { .. } => "session.mark_unread",
             Self::SessionMarkSeen { .. } => "session.mark_seen",
             Self::SessionRename { .. } => "session.rename",
@@ -933,6 +942,7 @@ impl DomainRequest {
             | Self::SessionSnooze { tab_id, .. }
             | Self::SessionWake { tab_id, .. }
             | Self::SessionDismissWoke { tab_id, .. }
+            | Self::SessionAwaitChildren { tab_id, .. }
             | Self::SessionMarkUnread { tab_id, .. }
             | Self::SessionMarkSeen { tab_id, .. }
             | Self::SessionRename { tab_id, .. }
@@ -1047,6 +1057,7 @@ impl DomainRequest {
             | Self::SessionSnooze { target, tab_id, .. }
             | Self::SessionWake { target, tab_id, .. }
             | Self::SessionDismissWoke { target, tab_id }
+            | Self::SessionAwaitChildren { target, tab_id, .. }
             | Self::SessionMarkUnread { target, tab_id, .. }
             | Self::SessionMarkSeen { target, tab_id, .. }
             | Self::SessionRename { target, tab_id, .. }

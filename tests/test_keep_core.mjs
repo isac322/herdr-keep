@@ -1204,6 +1204,80 @@ function resetHost({
   assert.equal(core.getState().sessions.tb1?.wake, null, "dismissWoke optimistically clears wake");
   assert.equal(core.getState().sessions.tb1?.primaryAttention, null);
   assert.equal((host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "session.dismiss_woke").length, 1);
+
+  // awaitChildrenThread optimistic intent + resolveSessionView canAwaitChildren / isAwaitingChildren / badge
+  resetHost({
+    agentStatus: "done",
+    metaOverride: {
+      shelf: "active",
+      residency: "live",
+      ownActivity: "completed",
+      effectiveActivity: "completed",
+      isWorkingEffective: false,
+      workingLeftAt: null,
+      children: {
+        total: 1,
+        working: 1,
+        attention: 0,
+        failed: 0,
+        done: 0,
+        idle: 0,
+        highestStatus: "working",
+        hasActive: true,
+        hasCrossProject: false,
+        items: [],
+      },
+    },
+  });
+  host.shared.set("keep.rpcOutbox", []);
+  const beforeAwait = core.resolveSessionView(
+    { id: "tb1", space: "sp1", active: true },
+    { id: "sp1", folder: "/tmp/p1", name: "p1" },
+    core.getState().sessions.tb1,
+    core.getSettings(),
+    core.getState(),
+    [],
+    new Map(),
+    new Map()
+  );
+  assert.equal(beforeAwait.canAwaitChildren, true, "done parent with working child can await children");
+  assert.equal(beforeAwait.isAwaitingChildren, false);
+
+  core.awaitChildrenThread("tb1", true);
+  const midOutbox = host.shared.get("keep.rpcOutbox") || [];
+  assert.equal(
+    midOutbox.filter((e) => e.method === "session.await_children" && e.params?.awaiting === true).length,
+    1,
+    "awaitChildrenThread(true) enqueues session.await_children"
+  );
+  const duringAwait = core.resolveSessionView(
+    { id: "tb1", space: "sp1", active: true },
+    { id: "sp1", folder: "/tmp/p1", name: "p1" },
+    core.getState().sessions.tb1,
+    core.getSettings(),
+    core.getState(),
+    [],
+    new Map(),
+    new Map()
+  );
+  assert.equal(duringAwait.isAwaitingChildren, true, "optimistic intent marks isAwaitingChildren=true");
+  assert.equal(duringAwait.isWorkingNow, true);
+  assert.equal(duringAwait.badge?.id, "awaiting_children", "header badge becomes awaiting_children");
+  assert.equal(duringAwait.canAwaitChildren, false);
+
+  core.awaitChildrenThread("tb1", false);
+  const afterCancel = core.resolveSessionView(
+    { id: "tb1", space: "sp1", active: true },
+    { id: "sp1", folder: "/tmp/p1", name: "p1" },
+    core.getState().sessions.tb1,
+    core.getSettings(),
+    core.getState(),
+    [],
+    new Map(),
+    new Map()
+  );
+  assert.equal(afterCancel.isAwaitingChildren, false);
+  assert.equal(afterCancel.canAwaitChildren, true);
 }
 
 // B3: syncHostChrome memoizes dock badge & window title (zero duplicate host calls on repeat calls)

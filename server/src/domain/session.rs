@@ -691,6 +691,7 @@ pub struct SessionAggregate {
     last_activity_at: i64,
     shelf: Shelf,
     dormancy: Dormancy,
+    awaiting_children_since: Option<i64>,
     activity: PersistedActivity,
     attention: AttentionLedger,
     snapshot: Option<SessionSnapshot>,
@@ -728,6 +729,8 @@ pub struct StoredSessionRow {
     pub last_status: String,
     pub working_since: Option<i64>,
     pub working_left_at: Option<i64>,
+    #[serde(default)]
+    pub awaiting_children_since: Option<i64>,
     pub status_kind: Option<String>,
     pub status_msg: Option<String>,
     pub status_progress: Option<u8>,
@@ -791,6 +794,7 @@ impl SessionAggregate {
             last_activity_at: now_ms,
             shelf: Shelf::Active,
             dormancy: Dormancy::Live,
+            awaiting_children_since: None,
             activity: PersistedActivity::default(),
             attention: AttentionLedger {
                 next_wake_seq: 1,
@@ -898,6 +902,21 @@ impl SessionAggregate {
             None
         };
 
+        let awaiting_children_since = match (&shelf, &dormancy) {
+            (Shelf::Active, Dormancy::Live)
+                if !matches!(
+                    activity_state,
+                    ActivityState::Working { .. }
+                        | ActivityState::Blocked { .. }
+                        | ActivityState::Failed { .. }
+                        | ActivityState::PlanReady
+                ) && working_left_at.is_none() =>
+            {
+                row.awaiting_children_since
+            }
+            _ => None,
+        };
+
         Self {
             id: row.id,
             space_id: row.space_id,
@@ -918,6 +937,7 @@ impl SessionAggregate {
             last_activity_at: row.last_activity_at,
             shelf,
             dormancy,
+            awaiting_children_since,
             activity: PersistedActivity {
                 state: activity_state,
                 working_since,
@@ -1029,6 +1049,7 @@ impl SessionAggregate {
             last_status: self.activity.state.as_wire_status().to_string(),
             working_since: self.activity.working_since,
             working_left_at: self.activity.working_left_at,
+            awaiting_children_since: self.awaiting_children_since,
             status_kind: self.activity.state.status_kind().map(str::to_string),
             status_msg: self.activity.state.status_msg().map(str::to_string),
             status_progress: self.activity.state.status_progress(),
@@ -1159,6 +1180,9 @@ impl SessionAggregate {
 
 #[cfg(test)]
 impl SessionAggregate {
+    pub fn awaiting_children_since(&self) -> Option<i64> {
+        self.awaiting_children_since
+    }
     pub fn is_unread(&self) -> bool {
         self.attention.unread
     }
@@ -1208,12 +1232,33 @@ impl SessionAggregate {
         matches!(self.shelf, Shelf::Active)
     }
 
-    pub fn is_working_effective(&self, rt: &LiveRuntime, now_ms: i64) -> bool {
-        let _ = now_ms;
+    pub fn is_own_working_effective(&self, rt: &LiveRuntime) -> bool {
         !self.is_dormant()
             && (rt.has_working_pane
                 || self.activity.state.is_working()
                 || self.activity.working_left_at.is_some())
+    }
+
+    pub fn is_awaiting_children_active(&self, rt: &LiveRuntime) -> bool {
+        matches!(self.shelf, Shelf::Active)
+            && !self.is_dormant()
+            && self.awaiting_children_since.is_some()
+            && !self.is_own_working_effective(rt)
+            && !rt.has_busy_pane
+            && !self.activity.state.is_busy_for_archive()
+            && !matches!(
+                self.activity.state,
+                ActivityState::Failed { .. } | ActivityState::PlanReady
+            )
+            && rt.children.working > 0
+            && rt.children.attention == 0
+            && rt.children.failed == 0
+            && !rt.has_pending_child_failure
+    }
+
+    pub fn is_working_effective(&self, rt: &LiveRuntime, now_ms: i64) -> bool {
+        let _ = now_ms;
+        self.is_own_working_effective(rt) || self.is_awaiting_children_active(rt)
     }
 
     pub fn unload_eligibility(
@@ -1363,9 +1408,13 @@ impl SessionAggregate {
 
         // If `Working -> Idle | Completed | PlanReady` hysteresis is still active in persisted state,
         // promote any lower-severity state cleanly to `Working` so `isWorkingEffective` and activity match.
+        // Keep `own_activity` anchored to the parent's own panes while letting `awaiting_children_since`
+        // promote `effective_activity` and `is_working_effective` to the Working shelf.
+        let is_own_working = self.is_own_working_effective(rt);
+        let is_awaiting_children = self.is_awaiting_children_active(rt);
         let is_working_effective = self.is_working_effective(rt, now_ms);
         let resolved_own_kind =
-            if is_working_effective && own_kind.severity() < ActivityKind::Working.severity() {
+            if is_own_working && own_kind.severity() < ActivityKind::Working.severity() {
                 ActivityKind::Working
             } else {
                 own_kind
@@ -1512,10 +1561,12 @@ impl SessionAggregate {
             ),
         };
 
-        let working_since = if is_working_effective {
+        let working_since = if is_own_working {
             self.activity
                 .working_since
                 .or_else(|| rt.highest_working_since())
+        } else if is_awaiting_children {
+            self.awaiting_children_since
         } else {
             None
         };
@@ -1553,6 +1604,9 @@ impl SessionAggregate {
             status_progress,
             working_since,
             working_left_at: self.activity.working_left_at,
+            awaiting_children_since: is_awaiting_children
+                .then_some(self.awaiting_children_since)
+                .flatten(),
             wake: self.attention.wake.as_ref().map(WakeSignal::to_view),
             unread: self.attention.unread,
             seen_turn: self.attention.seen_turn,
@@ -1679,6 +1733,7 @@ pub struct RuntimeTickInput {
     pub live_claim: Option<LiveTranscriptClaim>,
     pub clear_live_claim: bool,
     pub has_active_children: bool,
+    pub has_working_children: bool,
     pub has_attention_children: bool,
     pub has_new_unsettled_child: bool,
     pub child_failed: bool,
@@ -1708,6 +1763,12 @@ pub enum SessionEvent {
     },
     Wake,
     DismissWoke,
+    AwaitChildren {
+        awaiting: bool,
+        live_activity: Option<ActivityState>,
+        has_working_children: bool,
+        has_attention_or_failed_children: bool,
+    },
     MarkUnread {
         unread: bool,
     },
@@ -1814,6 +1875,7 @@ fn fields_semantically_equal(a: &SessionAggregate, b: &SessionAggregate) -> bool
         && a.last_activity_at == b.last_activity_at
         && a.shelf == b.shelf
         && a.dormancy == b.dormancy
+        && a.awaiting_children_since == b.awaiting_children_since
         && a.activity == b.activity
         && a.attention == b.attention
         && a.snapshot == b.snapshot
@@ -1928,6 +1990,7 @@ pub fn apply_event(
         SessionEvent::Pin { pinned } => {
             if pinned {
                 next.shelf = Shelf::Pinned { pinned_at: now };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
             } else if matches!(state.shelf, Shelf::Pinned { .. }) {
                 next.shelf = Shelf::Active;
@@ -1968,6 +2031,7 @@ pub fn apply_event(
                     anchor,
                     child_baseline,
                 };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
                 next.attention.unread = false;
                 next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
@@ -2009,6 +2073,7 @@ pub fn apply_event(
                 anchor,
                 child_baseline,
             };
+            next.awaiting_children_since = None;
             next.attention.clear_wake();
             if auto_unload_if_idle {
                 effects.push(SessionEffect::AutoUnload { force: false });
@@ -2017,6 +2082,7 @@ pub fn apply_event(
         SessionEvent::Wake => match state.shelf {
             Shelf::Snoozed { .. } | Shelf::Settled { .. } => {
                 next.shelf = Shelf::Active;
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
             }
             Shelf::Active if state.attention.wake.is_some() => {
@@ -2026,6 +2092,46 @@ pub fn apply_event(
         },
         SessionEvent::DismissWoke => {
             if matches!(state.shelf, Shelf::Active) && state.attention.wake.is_some() {
+                next.attention.clear_wake();
+            }
+        }
+        SessionEvent::AwaitChildren {
+            awaiting,
+            live_activity,
+            has_working_children,
+            has_attention_or_failed_children,
+        } => {
+            if !awaiting {
+                next.awaiting_children_since = None;
+            } else {
+                let eff_act = live_activity.as_ref().unwrap_or(&state.activity.state);
+                let own_blocked_or_busy = matches!(
+                    eff_act,
+                    ActivityState::Working { .. }
+                        | ActivityState::Blocked { .. }
+                        | ActivityState::Failed { .. }
+                        | ActivityState::PlanReady
+                ) || state.activity.state.is_busy_for_archive()
+                    || matches!(
+                        state.activity.state,
+                        ActivityState::Failed { .. } | ActivityState::PlanReady
+                    )
+                    || state.activity.working_left_at.is_some();
+                if !matches!(state.shelf, Shelf::Active)
+                    || state.dormancy.is_unloaded()
+                    || own_blocked_or_busy
+                    || !has_working_children
+                    || has_attention_or_failed_children
+                {
+                    return Ok(TransitionOutcome {
+                        next: state.clone(),
+                        changed: false,
+                        effects,
+                    });
+                }
+                next.awaiting_children_since = Some(state.awaiting_children_since.unwrap_or(now));
+                next.attention.unread = false;
+                next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
                 next.attention.clear_wake();
             }
         }
@@ -2086,6 +2192,7 @@ pub fn apply_event(
                     archived_at: now,
                     settled_at: preserved_settled,
                 };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
                 next.activity.working_since = None;
                 next.activity.working_left_at = None;
@@ -2122,6 +2229,7 @@ pub fn apply_event(
                 next.last_known_agent = None;
             }
             next.snapshot = Some(snapshot);
+            next.awaiting_children_since = None;
             next.activity.working_since = None;
             next.activity.working_left_at = None;
             next.transcript = AgentTranscript::default();
@@ -2272,6 +2380,7 @@ pub fn apply_event(
             }
             if pin && !matches!(next.shelf, Shelf::Pinned { .. }) {
                 next.shelf = Shelf::Pinned { pinned_at: now };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
             }
             if has_live_term && next.dormancy.is_unloaded() {
@@ -2300,6 +2409,7 @@ pub fn apply_event(
                     next.last_known_agent = None;
                 }
                 next.snapshot = Some(snapshot);
+                next.awaiting_children_since = None;
                 next.activity.working_since = None;
                 next.activity.working_left_at = None;
                 next.transcript = AgentTranscript::default();
@@ -2378,6 +2488,7 @@ pub fn apply_event(
             {
                 if until_ms <= now {
                     next.shelf = Shelf::Active;
+                    next.awaiting_children_since = None;
                     let seq = next.attention.alloc_wake_seq();
                     next.attention.wake = Some(WakeSignal {
                         seq,
@@ -2401,6 +2512,7 @@ pub fn apply_event(
                     anchor: state.activity.state.active_anchor(),
                     child_baseline: BTreeMap::new(),
                 };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
                 next.attention.unread = false;
                 next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
@@ -2412,6 +2524,7 @@ pub fn apply_event(
                     archived_at: now,
                     settled_at,
                 };
+                next.awaiting_children_since = None;
                 next.attention.clear_wake();
                 next.activity.working_since = None;
                 next.activity.working_left_at = None;
@@ -2513,11 +2626,22 @@ pub fn apply_event(
                     next.attention.turn_starts = next.attention.turn_starts.saturating_add(1);
                     // turn_started always consumes wake (even during awaiting_restore_settle)
                     next.attention.clear_wake();
+                    next.awaiting_children_since = None;
                 }
 
                 if let Some(live_act) = tick.live_activity {
                     let any_working_now = tick.has_working_pane || live_act.is_working();
                     let sig_anchor = live_act.active_anchor();
+                    if any_working_now
+                        || matches!(
+                            live_act,
+                            ActivityState::Blocked { .. }
+                                | ActivityState::Failed { .. }
+                                | ActivityState::PlanReady
+                        )
+                    {
+                        next.awaiting_children_since = None;
+                    }
 
                     if let Some(ratchet) = tick.ratcheted_child_baseline {
                         match &mut next.shelf {
@@ -2793,6 +2917,7 @@ pub fn apply_event(
                 if tick.max_turn > next.attention.last_turn {
                     next.attention.last_turn = tick.max_turn;
                     next.last_activity_at = now;
+                    next.awaiting_children_since = None;
                     if tick.tab_active
                         || matches!(next.shelf, Shelf::Settled { .. } | Shelf::Archived { .. })
                     {
@@ -2807,6 +2932,21 @@ pub fn apply_event(
                         next.attention.unread = true;
                     }
                 }
+                if next.awaiting_children_since.is_some() {
+                    if !matches!(next.shelf, Shelf::Active)
+                        || next.dormancy.is_unloaded()
+                        || tick.has_attention_children
+                        || tick.child_failed
+                    {
+                        next.awaiting_children_since = None;
+                    } else if !tick.has_working_children {
+                        next.awaiting_children_since = None;
+                        next.last_activity_at = now;
+                        if !tick.tab_active {
+                            next.attention.unread = true;
+                        }
+                    }
+                }
                 if (tick.tab_active
                     || matches!(next.shelf, Shelf::Settled { .. } | Shelf::Archived { .. }))
                     && next.attention.unread
@@ -2815,6 +2955,8 @@ pub fn apply_event(
                     next.attention.seen_turn =
                         next.attention.seen_turn.max(next.attention.last_turn);
                 }
+            } else {
+                next.awaiting_children_since = None;
             }
         }
     }
@@ -2907,6 +3049,7 @@ fn apply_compound_resume_into(
     }
     next.snapshot = Some(merged);
     next.dormancy = Dormancy::Live;
+    next.awaiting_children_since = None;
     next.activity = PersistedActivity::default();
     next.last_activity_at = now;
     if unsettle || unarchive {
@@ -3667,5 +3810,268 @@ mod tests {
             ),
             "wake: false on Active session must preserve TimerExpired wake"
         );
+    }
+
+    #[test]
+    fn await_children_lifecycle_guards_all_rule_escalation_and_shelf_clears() {
+        let rt_done_with_working_child = LiveRuntime::from_panes_and_children(
+            vec![PaneObservation {
+                pane_id: "p0".into(),
+                terminal: Some("t0".into()),
+                activity: ActivityState::Done,
+                since_ms: Some(1_000),
+                turn: 1,
+                agent: Some("claude".into()),
+                is_bare_shell: false,
+            }],
+            ChildrenRollup {
+                total: 2,
+                working: 2,
+                highest_status: "working".into(),
+                has_active: true,
+                ..Default::default()
+            },
+            vec![],
+            false,
+            None,
+            0,
+        );
+
+        let mut base = SessionAggregate::new_default("t-await", 1_000);
+        base.activity.state = ActivityState::Done;
+        base.attention.unread = true;
+        base.attention.last_turn = 2;
+        base.attention.seen_turn = 1;
+        base.attention.wake = Some(WakeSignal {
+            seq: 1,
+            origin: WakeOrigin::TimerExpired {
+                snoozed_at: 500,
+                until_ms: 900,
+            },
+            woke_at_ms: 900,
+            awaiting_restore_settle: false,
+            restore_grace_until_ms: None,
+        });
+
+        // Ineligible cases must be no-op (`changed == false`)
+        for ev in [
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Done),
+                has_working_children: false,
+                has_attention_or_failed_children: false,
+            },
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Done),
+                has_working_children: true,
+                has_attention_or_failed_children: true,
+            },
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 1_000,
+                    progress: None,
+                    msg: None,
+                }),
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Blocked {
+                    kind: BlockedKind::Question,
+                    progress: None,
+                    msg: None,
+                }),
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+        ] {
+            let no = apply_event(&base, ev, &ctx(2_000)).unwrap();
+            assert!(!no.changed);
+            assert!(no.next.awaiting_children_since().is_none());
+        }
+
+        // Settled session is ineligible
+        let mut settled = base.clone();
+        settled.shelf = Shelf::Settled {
+            settled_at: 1_500,
+            reason: "manual".into(),
+            anchor: None,
+            child_baseline: BTreeMap::new(),
+        };
+        let no_settled = apply_event(
+            &settled,
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Done),
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+            &ctx(2_000),
+        )
+        .unwrap();
+        assert!(!no_settled.changed);
+
+        // Valid transition -> Working shelf via awaiting_children_since while own_activity stays completed
+        let awaiting_out = apply_event(
+            &base,
+            SessionEvent::AwaitChildren {
+                awaiting: true,
+                live_activity: Some(ActivityState::Done),
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+            &ctx(2_000),
+        )
+        .unwrap();
+        assert!(awaiting_out.changed);
+        assert_eq!(awaiting_out.next.awaiting_children_since(), Some(2_000));
+        assert!(!awaiting_out.next.is_unread());
+        assert_eq!(awaiting_out.next.seen_turn(), 2);
+        assert!(awaiting_out.next.wake().is_none());
+
+        let view = awaiting_out
+            .next
+            .project(&rt_done_with_working_child, None, 2_500);
+        assert!(view.is_working_effective);
+        assert_eq!(view.own_activity, "completed");
+        assert_eq!(view.effective_activity, "working");
+        assert_eq!(view.awaiting_children_since, Some(2_000));
+        assert!(view.primary_attention.is_none());
+
+        // Multi-child `all` rule: still 1 child working -> stays awaiting_children
+        let still_working = apply_event(
+            &awaiting_out.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: false,
+                live_activity: Some(ActivityState::Done),
+                has_live_term: true,
+                has_active_children: true,
+                has_working_children: true,
+                ..Default::default()
+            })),
+            &ctx(3_000),
+        )
+        .unwrap();
+        assert_eq!(still_working.next.awaiting_children_since(), Some(2_000));
+
+        // All children finish (`!has_working_children`) while tab inactive -> clears + updates last_activity_at + sets unread
+        let all_done_inactive = apply_event(
+            &still_working.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: false,
+                live_activity: Some(ActivityState::Done),
+                has_live_term: true,
+                has_active_children: false,
+                has_working_children: false,
+                ..Default::default()
+            })),
+            &ctx(4_000),
+        )
+        .unwrap();
+        assert!(all_done_inactive.next.awaiting_children_since().is_none());
+        assert_eq!(all_done_inactive.next.last_activity_at, 4_000);
+        assert!(all_done_inactive.next.is_unread());
+
+        // All children finish while tab active -> clears without setting unread
+        let all_done_active = apply_event(
+            &still_working.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: true,
+                live_activity: Some(ActivityState::Done),
+                has_live_term: true,
+                has_active_children: false,
+                has_working_children: false,
+                ..Default::default()
+            })),
+            &ctx(4_000),
+        )
+        .unwrap();
+        assert!(all_done_active.next.awaiting_children_since().is_none());
+        assert!(!all_done_active.next.is_unread());
+
+        // Child attention escalates and clears immediately
+        let escalated = apply_event(
+            &still_working.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: false,
+                live_activity: Some(ActivityState::Done),
+                has_live_term: true,
+                has_active_children: true,
+                has_working_children: true,
+                has_attention_children: true,
+                ..Default::default()
+            })),
+            &ctx(3_500),
+        )
+        .unwrap();
+        assert!(escalated.next.awaiting_children_since().is_none());
+
+        // Parent own turn starts clears immediately
+        let parent_turn = apply_event(
+            &still_working.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: true,
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 3_600,
+                    progress: None,
+                    msg: None,
+                }),
+                has_working_pane: true,
+                turn_started: true,
+                has_live_term: true,
+                has_active_children: true,
+                has_working_children: true,
+                ..Default::default()
+            })),
+            &ctx(3_600),
+        )
+        .unwrap();
+        assert!(parent_turn.next.awaiting_children_since().is_none());
+
+        // Manual return (`awaiting: false`) clears without setting unread
+        let manual_return = apply_event(
+            &still_working.next,
+            SessionEvent::AwaitChildren {
+                awaiting: false,
+                live_activity: None,
+                has_working_children: true,
+                has_attention_or_failed_children: false,
+            },
+            &ctx(3_700),
+        )
+        .unwrap();
+        assert!(manual_return.next.awaiting_children_since().is_none());
+        assert!(!manual_return.next.is_unread());
+
+        // Shelf transitions clear awaiting_children_since
+        let pinned = apply_event(
+            &still_working.next,
+            SessionEvent::Pin { pinned: true },
+            &ctx(3_800),
+        )
+        .unwrap();
+        assert!(pinned.next.awaiting_children_since().is_none());
+        let settled_out = apply_event(
+            &still_working.next,
+            SessionEvent::Settle {
+                settled: true,
+                reason: Some("manual".into()),
+                live_activity: Some(ActivityState::Done),
+                live_turn: None,
+                children_active: true,
+                child_baseline: BTreeMap::new(),
+            },
+            &ctx(3_800),
+        )
+        .unwrap();
+        assert!(settled_out.next.awaiting_children_since().is_none());
     }
 }

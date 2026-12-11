@@ -66,6 +66,7 @@ import {
   syncAgentOrder,
   wakeThread,
   dismissWoke,
+  awaitChildrenThread,
   handleUndoToast,
   clearToast,
   formatRelativeAge,
@@ -1034,6 +1035,24 @@ export default class KeepSidebar extends View {
         .h(24)
         .gap(2)
         .items_center()
+        .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
+          el.child(
+            zedIconBtn(c, {
+              id: `ra-await-${item.tabId}`,
+              icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
+              tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+              bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
+              color: c.working,
+              hoverBg: c.workingSurface,
+              active: Boolean(item.isAwaitingChildren),
+              activeBg: c.workingSurface,
+              activeColor: c.working,
+              size: 24,
+              iconSize: 13,
+              onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
+            })
+          )
+        )
         .child(
           zedIconBtn(c, {
             id: `ra-pin-${item.tabId}`,
@@ -1472,6 +1491,38 @@ export default class KeepSidebar extends View {
           iconSize: 13,
           onClick: () => requestSettleThread(item.tabId, false, "manual"),
         });
+      } else if (item.isAwaitingChildren) {
+        rightSlot = h_flex()
+          .h(20)
+          .gap(2)
+          .items_center()
+          .child(
+            zedIconBtn(c, {
+              id: `ra-await-s-${item.tabId}`,
+              icon: "rotate-ccw",
+              tip: t("sidebar.stopAwaitChildren"),
+              bg: c.workingSurface,
+              color: c.working,
+              hoverBg: c.workingSurface,
+              active: true,
+              activeBg: c.workingSurface,
+              activeColor: c.working,
+              size: 24,
+              iconSize: 13,
+              onClick: () => awaitChildrenThread(item.tabId, false),
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: `ra-stl-s-${item.tabId}`,
+              icon: "circle-check",
+              tip: t("sidebar.settleThread"),
+              bg: c.raised,
+              size: 24,
+              iconSize: 13,
+              onClick: () => requestSettleThread(item.tabId, true, "manual"),
+            })
+          );
       } else {
         rightSlot = zedIconBtn(c, {
           id: `ra-stl-s-${item.tabId}`,
@@ -1814,7 +1865,7 @@ export default class KeepSidebar extends View {
           ? Object.entries(st.sessions || {})
               .map(
                 ([id, sv]) =>
-                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
               )
               .join(";")
           : `rev:${stateRev}`,

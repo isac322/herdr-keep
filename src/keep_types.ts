@@ -357,6 +357,7 @@ export interface SessionView {
   statusProgress?: number | null;
   workingSince?: number | null;
   workingLeftAt?: number | null;
+  awaitingChildrenSince?: number | null;
   wake?: WakeSignalView | null;
   unread: boolean;
   seenTurn: number;
@@ -389,6 +390,7 @@ export type PendingIntent =
   | { kind: "snooze"; untilMs: number }
   | { kind: "wake" }
   | { kind: "dismiss_woke" }
+  | { kind: "await_children"; awaiting: boolean }
   | { kind: "mark_unread"; unread: boolean; seenTurn?: number }
   | { kind: "archive"; archived: boolean }
   | { kind: "rename"; title: string | null }
@@ -448,6 +450,8 @@ export type ResolvedSession = {
   untitledSubLabel?: string | null;
   ownActivity: string;
   isOwnBlocked: boolean;
+  isAwaitingChildren?: boolean;
+  canAwaitChildren?: boolean;
   session: SessionView;
   [key: string]: any;
 };

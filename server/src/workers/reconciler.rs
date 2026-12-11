@@ -2411,6 +2411,7 @@ pub async fn reconcile_local_with_coordinator(
                             live_claim: None,
                             clear_live_claim,
                             has_active_children: child_sig.has_active_children,
+                            has_working_children: child_sig.has_working_children,
                             has_attention_children: child_sig.has_attention_children,
                             has_new_unsettled_child: child_sig.has_new_unsettled_child,
                             child_failed: child_sig.child_failed,

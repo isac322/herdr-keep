@@ -1108,6 +1108,10 @@ export function zedIconBtn(
     bordered = false,
     flush = false,
     bg = null,
+    hoverBg = null,
+    color = null,
+    activeBg = null,
+    activeUnderline = null,
     onClick,
     onMouseDown = null,
     activeColor = null,
@@ -1123,6 +1127,10 @@ export function zedIconBtn(
     bordered?: boolean;
     flush?: boolean;
     bg?: Color | null;
+    hoverBg?: Color | null;
+    color?: Color | null;
+    activeBg?: Color | null;
+    activeUnderline?: Color | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
@@ -1132,18 +1140,20 @@ export function zedIconBtn(
     disabled?: boolean;
   }
 ): Element {
-  const fg = active ? activeColor || c.fg : c.muted;
-  const idleBg: Color = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
+  const fg = active ? activeColor || c.fg : color || c.muted;
+  const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
+  const hovBg: Color = active ? activeBg || c.selected : hoverBg || c.hover;
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
+    .when(active && Boolean(activeUnderline), (x) => x.border_b(2).border_color(activeUnderline!))
     .opacity(quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
     .cursor_pointer()
-    .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
+    .hover((sh) => sh.bg(hovBg).opacity(1))
     .on_mouse_down("left", (ev, cx) => {
       cx.stop_propagation();
       onMouseDown?.(ev, cx);
