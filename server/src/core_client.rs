@@ -5494,14 +5494,34 @@ mod tests {
         });
 
         let client = CoreClient::new(sock_path);
+        let mut updates = client.updates.subscribe();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
 
-        // Wait until doc subscription loads version 1 while terminal.list still fails.
+        // Wait until doc subscription finishes its initial doc.get (which emits DocChanged)
+        // while terminal.list still fails, so fail_doc_get does not race doc subscription startup.
         let doc_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut doc_sub_synced = false;
         loop {
+            loop {
+                match updates.try_recv() {
+                    Ok(CoreUpdate::DocChanged) => {
+                        doc_sub_synced = true;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(
+                        tokio::sync::broadcast::error::TryRecvError::Empty
+                        | tokio::sync::broadcast::error::TryRecvError::Closed,
+                    ) => break,
+                }
+            }
             let s = client.snapshot().await;
-            if s.connected && s.doc_loaded && s.doc_version == Some(1) && !s.terminals_loaded {
+            if doc_sub_synced
+                && s.connected
+                && s.doc_loaded
+                && s.doc_version == Some(1)
+                && !s.terminals_loaded
+            {
                 break;
             }
             assert!(

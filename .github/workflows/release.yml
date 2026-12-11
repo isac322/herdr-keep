@@ -55,7 +55,7 @@ jobs:
           cargo = pathlib.Path("server/Cargo.toml").read_text()
           ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
           js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
-          v1_schema = json.loads(pathlib.Path("protocol/v1.schema.json").read_text())
+          v3_schema = json.loads(pathlib.Path("protocol/v3.schema.json").read_text())
           assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
           assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
           m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
@@ -63,7 +63,7 @@ jobs:
           for src in (ts_ver, js_ver):
               assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
               assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}"' in src
-          assert v1_schema.get("$schema"), "protocol/v1.schema.json missing $schema"
+          assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
           print("Version & schema parity OK:", schema)
           PY
           cargo test --manifest-path server/Cargo.toml --locked
