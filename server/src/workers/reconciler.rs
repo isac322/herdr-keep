@@ -1814,6 +1814,13 @@ pub async fn reconcile_local_with_coordinator(
         };
         let mut finished_tabs = Vec::new();
         let mut active_tab_ids = HashSet::new();
+        let active_handoff_tabs: HashSet<String> = store
+            .list_active_handoff_transfers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|tr| matches!(tr.status.as_str(), "running" | "staged" | "activated"))
+            .map(|tr| normalize_tab_id(&tr.src_tab_id))
+            .collect();
         let mut pending_enrich = Vec::new();
         let mut shell_cleanup_due_at: Option<i64> = None;
         let mut missing_prune_due_at: Option<i64> = None;
@@ -2025,6 +2032,10 @@ pub async fn reconcile_local_with_coordinator(
                     }
                     continue;
                 };
+                if active_handoff_tabs.contains(&normalize_tab_id(&tab.id)) {
+                    // Preserve Frozen Viewport & live backing PTY while an active handoff owns this tab.
+                    continue;
+                }
                 if !cur_sessions.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
                     continue;
                 }
@@ -3814,7 +3825,7 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
     wrap_resume_command(cwd, agent_argv)
 }
 
-fn random_hex_id(prefix: &str) -> String {
+pub(crate) fn random_hex_id(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
     let mut s = String::with_capacity(prefix.len() + 32);
@@ -3825,7 +3836,7 @@ fn random_hex_id(prefix: &str) -> String {
     s
 }
 
-fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
     let Some(obj) = node.as_object() else {
         return;
     };
@@ -4079,7 +4090,7 @@ pub fn apply_pane_layout_to_tab(layout: Option<&PaneLayoutNode>, tids: &[String]
     }
 }
 
-fn build_keep_dormant_root(
+pub(crate) fn build_keep_dormant_root(
     tab_id: &str,
     snap_val: Value,
     existing_root: Option<&Value>,
@@ -4696,7 +4707,7 @@ fn inspect_doc_tab_panes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_tab_into_doc_or_recreate_space(
+pub(crate) fn insert_tab_into_doc_or_recreate_space(
     val: &mut Value,
     tab_id: &str,
     preferred_space_id: &str,

@@ -27,6 +27,12 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
 tracing = "0.1"
 uhlc = "0.9"
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.11"
+tempfile = "3"
+uuid = { version = "1", features = ["v7"] }
+ruzstd = "0.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
@@ -34,7 +40,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 tracing-opentelemetry = { version = "0.34", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 opt-level = 3

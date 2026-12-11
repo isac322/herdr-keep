@@ -21,9 +21,9 @@ use crate::domain::terminal_tree::{
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PeerStatusInfo,
-    PrInfoRecord, ProjectRecord, ResolvedTarget, SchemaRange, SecondaryPaneSnapshot,
-    SessionSnapshot, SessionView, TargetSpec,
+    AgentRuntimeInfo, DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord,
+    HandoffTransferView, MachineStateSnapshot, PeerStatusInfo, PrInfoRecord, ProjectRecord,
+    ResolvedTarget, SchemaRange, SecondaryPaneSnapshot, SessionSnapshot, SessionView, TargetSpec,
 };
 use crate::protocol::{
     codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
@@ -39,6 +39,7 @@ use crate::workers::fs_api::{
     validate_cached_favicon_rel_path, ListDirsOptions,
 };
 use crate::workers::git_pr::GitPrWorker;
+use crate::workers::handoff::{HandoffManager, StartParamsInput};
 use crate::workers::reconciler::{
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
@@ -70,6 +71,8 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "projectCleanupOverrides",
     "gitAutoFetchMinutes",
     "projectGitAutoFetchOverrides",
+    "sessionHandoff",
+    "projectHandoffOverrides",
     "settledThreadCleanupAction",
     "unloadSettledWhenIdle",
     "unloadGraceSeconds",
@@ -91,6 +94,8 @@ const MACHINE_AND_FLEET_RESET_KEYS: &[&str] = &[
     "projectCleanupOverrides",
     "gitAutoFetchMinutes",
     "projectGitAutoFetchOverrides",
+    "sessionHandoff",
+    "projectHandoffOverrides",
     "settledThreadCleanupAction",
     "unloadSettledWhenIdle",
     "unloadGraceSeconds",
@@ -124,6 +129,8 @@ struct LocalSnapshotBorrowed<'a> {
     deleted_tabs: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     deleted_projects: &'a [String],
+    #[serde(skip_serializing_if = "<[HandoffTransferView]>::is_empty")]
+    active_handoffs: &'a [HandoffTransferView],
 }
 
 #[derive(Serialize)]
@@ -194,6 +201,18 @@ impl RpcErr {
             message: message.into(),
             details: None,
         }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new("invalid_params", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("not_found", message)
+    }
+
+    pub fn internal_error(message: impl Into<String>) -> Self {
+        Self::new("internal_error", message)
     }
 
     fn peer_not_sent(message: impl Into<String>) -> Self {
@@ -318,6 +337,7 @@ pub struct Hub {
     pub events: EventBus,
     pub tab_locks: Arc<TabLockRegistry>,
     pub coordinator: SessionCoordinator,
+    pub handoff: Arc<HandoffManager>,
     local_core_id: RwLock<String>,
     local_core_id_tx: watch::Sender<String>,
     cid_holder: Arc<std::sync::RwLock<String>>,
@@ -389,6 +409,7 @@ impl Hub {
             events: events.clone(),
             tab_locks: Arc::clone(&tab_locks),
             coordinator: coordinator.clone(),
+            handoff: Arc::new(HandoffManager::new()),
             local_core_id: RwLock::new(initial_cid.clone()),
             local_core_id_tx,
             cid_holder: Arc::clone(&cid_holder),
@@ -421,6 +442,7 @@ impl Hub {
             Arc::clone(&scheduler_notify),
             shutdown_rx.clone(),
         );
+        hub.handoff.reconcile_startup(Arc::clone(&hub));
 
         // Watch CoreUpdates for core_id changes and machine list changes -> SSH peer management & client push
         let hub_peer_mgr = Arc::clone(&hub_bg_cid);
@@ -588,6 +610,135 @@ impl Hub {
                     alias
                 )))
             }
+        }
+    }
+
+    pub async fn peer_status(&self, machine: &str) -> Option<PeerStatusInfo> {
+        let cid = if let Some(cid) = self.alias_to_core.read().await.get(machine).cloned() {
+            cid
+        } else {
+            machine.to_string()
+        };
+        let state = self.peers_state.read().await;
+        if let Some(st) = state.get(&cid).and_then(|e| e.status.clone()) {
+            return Some(st);
+        }
+        state
+            .values()
+            .filter_map(|e| e.status.clone())
+            .find(|s| s.name == machine || s.core_id == machine)
+    }
+
+    pub async fn peer_transport_info(
+        &self,
+        machine: &str,
+    ) -> Option<(String, bool, Option<String>)> {
+        let cid = self
+            .alias_to_core
+            .read()
+            .await
+            .get(machine)
+            .cloned()
+            .unwrap_or_else(|| machine.to_string());
+        let conns = self.peer_conns.lock().await;
+        conns
+            .get(&cid)
+            .or_else(|| {
+                conns
+                    .values()
+                    .find(|c| c.local_alias == machine || c.core_id == machine)
+            })
+            .map(|p| (p.target.clone(), p.via, p.session.clone()))
+    }
+
+    pub async fn call_peer_domain_request(
+        self: &Arc<Self>,
+        target_machine: &str,
+        req: DomainRequest,
+    ) -> Result<Value, RpcErr> {
+        let target_spec = TargetSpec {
+            target_core: None,
+            machine: Some(target_machine.to_string()),
+        };
+        if let Some(remote_cid) = self.resolve_target_core(&target_spec).await? {
+            return self.forward_to_peer(&remote_cid, &req).await;
+        }
+        self.execute_local_handoff_peer(req).await
+    }
+
+    async fn execute_local_handoff_peer(
+        self: &Arc<Self>,
+        req: DomainRequest,
+    ) -> Result<Value, RpcErr> {
+        match req {
+            DomainRequest::HandoffPeerProbe { payload, .. } => {
+                self.handoff.handle_peer_probe(self, payload).await
+            }
+            DomainRequest::HandoffPeerCapture { payload, .. } => {
+                self.handoff.handle_peer_capture(self, payload).await
+            }
+            DomainRequest::HandoffPeerPrepareStream {
+                transfer_id,
+                kind,
+                expected_sha256,
+                total_bytes,
+                ..
+            } => {
+                self.handoff
+                    .handle_peer_prepare_stream(
+                        self,
+                        transfer_id,
+                        kind,
+                        expected_sha256,
+                        total_bytes,
+                    )
+                    .await
+            }
+            DomainRequest::HandoffPeerStageChunk {
+                token,
+                offset,
+                data_hex,
+                is_last,
+                ..
+            } => {
+                self.handoff
+                    .handle_peer_stage_chunk(self, token, offset, data_hex, is_last)
+                    .await
+            }
+            DomainRequest::HandoffPeerMaterialize {
+                transfer_id,
+                payload,
+                ..
+            } => {
+                self.handoff
+                    .handle_peer_materialize(self, transfer_id, payload)
+                    .await
+            }
+            DomainRequest::HandoffPeerActivate {
+                transfer_id,
+                payload,
+                ..
+            } => {
+                self.handoff
+                    .handle_peer_activate(self, transfer_id, payload)
+                    .await
+            }
+            DomainRequest::HandoffPeerFinalizeSource {
+                transfer_id,
+                payload,
+                ..
+            } => {
+                self.handoff
+                    .handle_peer_finalize_source(self, transfer_id, payload)
+                    .await
+            }
+            DomainRequest::HandoffPeerRollback { transfer_id, .. } => {
+                self.handoff.handle_peer_rollback(self, transfer_id).await
+            }
+            other => Err(RpcErr::invalid_params(format!(
+                "Unsupported peer handoff request {}",
+                other.method_name()
+            ))),
         }
     }
 
@@ -932,6 +1083,10 @@ impl Hub {
 
                         let mut total_sessions = local_sessions.len() as i64;
                         let mut total_projects = tables.projects.len() as i64;
+                        let active_handoffs = self
+                            .store
+                            .list_active_handoff_transfers()
+                            .unwrap_or_default();
                         let local_borrowed = LocalSnapshotBorrowed {
                             core_id: &core_id,
                             machine: None,
@@ -947,6 +1102,7 @@ impl Hub {
                             cleanup: &cleanup,
                             deleted_tabs: &tables.deleted_tabs,
                             deleted_projects: &tables.deleted_projects,
+                            active_handoffs: &active_handoffs,
                         };
 
                         if target.target_core.as_deref().map(str::trim) == Some("all")
@@ -1081,6 +1237,10 @@ impl Hub {
                                 );
                                 f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), now)
                             };
+                            let active_handoffs = self
+                                .store
+                                .list_active_handoff_transfers()
+                                .unwrap_or_default();
                             let local_borrowed = LocalSnapshotBorrowed {
                                 core_id: &core_id,
                                 machine: None,
@@ -1096,6 +1256,7 @@ impl Hub {
                                 cleanup: &cleanup,
                                 deleted_tabs: &tables.deleted_tabs,
                                 deleted_projects: &tables.deleted_projects,
+                                active_handoffs: &active_handoffs,
                             };
                             Ok(encode_direct_result(
                                 codec,
@@ -3225,6 +3386,86 @@ impl Hub {
                 *self.last_cleanup.write().await = res.clone();
                 Ok(res)
             }
+            DomainRequest::SessionHandoffPreflight {
+                tab_id,
+                src_machine,
+                target_machine,
+                mode,
+                code_scope,
+                cross_agent_fallback,
+                include_gitignored,
+                ..
+            } => {
+                self.handoff
+                    .preflight(
+                        self,
+                        json!({
+                            "tabId": tab_id,
+                            "srcMachine": src_machine,
+                            "targetMachine": target_machine,
+                            "mode": mode,
+                            "codeScope": code_scope,
+                            "crossAgentFallback": cross_agent_fallback,
+                            "includeGitignored": include_gitignored,
+                        }),
+                    )
+                    .await
+            }
+            DomainRequest::SessionHandoffStart {
+                tab_id,
+                src_machine,
+                target_machine,
+                mode,
+                source_disposition,
+                code_scope,
+                cross_agent_fallback,
+                target_agent,
+                include_gitignored,
+                wait_for_idle,
+                clean_handoff,
+                ..
+            } => {
+                self.handoff
+                    .start(
+                        self,
+                        StartParamsInput {
+                            tab_id,
+                            src_machine,
+                            target_machine,
+                            mode,
+                            source_disposition,
+                            code_scope,
+                            cross_agent_fallback,
+                            target_agent,
+                            include_gitignored,
+                            wait_for_idle,
+                            clean_handoff,
+                        },
+                    )
+                    .await
+            }
+            DomainRequest::SessionHandoffCancel { transfer_id, .. } => {
+                self.handoff.cancel(self, &transfer_id).await
+            }
+            DomainRequest::SessionHandoffRetry { transfer_id, .. } => {
+                self.handoff.retry(self, &transfer_id).await
+            }
+            DomainRequest::SessionHandoffStatus { transfer_id, .. } => {
+                self.handoff.status(self, transfer_id).await
+            }
+            DomainRequest::SessionHandoffDismissBanner { tab_id, .. } => {
+                self.handoff.dismiss_banner(self, &tab_id).await
+            }
+            req @ (DomainRequest::HandoffPeerProbe { .. }
+            | DomainRequest::HandoffPeerCapture { .. }
+            | DomainRequest::HandoffPeerPrepareStream { .. }
+            | DomainRequest::HandoffPeerStageChunk { .. }
+            | DomainRequest::HandoffPeerMaterialize { .. }
+            | DomainRequest::HandoffPeerActivate { .. }
+            | DomainRequest::HandoffPeerFinalizeSource { .. }
+            | DomainRequest::HandoffPeerRollback { .. }) => {
+                self.execute_local_handoff_peer(req).await
+            }
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             DomainRequest::UiInstances => Ok(self.ui_bridge.list_instances()),
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
@@ -3388,6 +3629,7 @@ impl Hub {
                             error_code: Some(hc_state),
                             message: None,
                             head_seq: prev_seq,
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -4206,6 +4448,7 @@ async fn run_ssh_peer_loop(
                 error_code: None,
                 message: None,
                 head_seq: last_seq,
+                ..Default::default()
             },
         )
         .await;
@@ -4250,6 +4493,7 @@ async fn run_ssh_peer_loop(
                             "SSH host target cannot begin with '-' or contain whitespace".into(),
                         ),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4299,6 +4543,7 @@ async fn run_ssh_peer_loop(
                         error_code: Some("spawn_failed".into()),
                         message: Some(err_msg),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4413,6 +4658,7 @@ async fn run_ssh_peer_loop(
                     error_code: Some("ssh_failed".into()),
                     message: Some(err_msg),
                     head_seq: last_seq,
+                    ..Default::default()
                 },
             )
             .await;
@@ -4489,6 +4735,7 @@ async fn run_ssh_peer_loop(
                         error_code: Some("ssh_failed".into()),
                         message: Some(err_msg),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4531,6 +4778,7 @@ async fn run_ssh_peer_loop(
                         error_code: Some("handshake_timeout".into()),
                         message: Some(err_msg),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4577,6 +4825,7 @@ async fn run_ssh_peer_loop(
                         error_code: Some("not_installed".into()),
                         message: Some(err_msg),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4617,6 +4866,7 @@ async fn run_ssh_peer_loop(
                     error_code: Some("ssh_failed".into()),
                     message: Some(err_msg),
                     head_seq: last_seq,
+                    ..Default::default()
                 },
             )
             .await;
@@ -4679,6 +4929,7 @@ async fn run_ssh_peer_loop(
                     error_code: Some(code),
                     message: Some(msg),
                     head_seq: last_seq,
+                    ..Default::default()
                 },
             )
             .await;
@@ -4724,6 +4975,7 @@ async fn run_ssh_peer_loop(
                     error_code: Some("peer_version_incompatible".into()),
                     message: Some("Peer omitted valid schema_range".into()),
                     head_seq: last_seq,
+                    ..Default::default()
                 },
             )
             .await;
@@ -4769,6 +5021,7 @@ async fn run_ssh_peer_loop(
                         error_code: Some("peer_version_incompatible".into()),
                         message: Some("Peer schema ranges do not overlap".into()),
                         head_seq: last_seq,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4794,6 +5047,22 @@ async fn run_ssh_peer_loop(
             .get("local_version")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let peer_os = welcome
+            .get("os")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let peer_arch = welcome
+            .get("arch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let peer_agents: Vec<AgentRuntimeInfo> = welcome
+            .get("installed_agents")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let peer_linger = welcome
+            .get("keeps_running_after_logout")
+            .and_then(|v| v.as_bool());
+        let peer_gh_auth = welcome.get("gh_authenticated").and_then(|v| v.as_bool());
         {
             let mut pstate = hub.peers_state.write().await;
             if let Some(entry) = pstate.get_mut(&core_id) {
@@ -5095,6 +5364,11 @@ async fn run_ssh_peer_loop(
                                         error_code: None,
                                         message: None,
                                         head_seq: last_seq,
+                                        os: peer_os.clone(),
+                                        arch: peer_arch.clone(),
+                                        installed_agents: Some(peer_agents.clone()),
+                                        keeps_running_after_logout: peer_linger,
+                                        gh_authenticated: peer_gh_auth,
                                     },
                                 ).await;
                                 {
@@ -5362,6 +5636,7 @@ async fn run_ssh_peer_loop(
                     Some(stderr_msg)
                 },
                 head_seq: last_seq,
+                ..Default::default()
             },
         )
         .await;
@@ -5521,6 +5796,7 @@ impl Hub {
             events,
             tab_locks,
             coordinator,
+            handoff: Arc::new(HandoffManager::new()),
             local_core_id: RwLock::new("core-local".into()),
             local_core_id_tx,
             cid_holder,
@@ -5770,6 +6046,7 @@ mod tests {
             deleted_tabs: Vec::new(),
             deleted_projects: Vec::new(),
             history: None,
+            ..Default::default()
         };
 
         let proj_payload = json!({
@@ -7895,6 +8172,7 @@ mod tests {
                         error_code: None,
                         message: None,
                         head_seq: 1,
+                        ..Default::default()
                     }),
                     snapshot: Some(Arc::new(MachineStateSnapshot {
                         core_id: "peer-1".into(),
@@ -8130,6 +8408,7 @@ mod tests {
                         error_code: None,
                         message: None,
                         head_seq: 1,
+                        ..Default::default()
                     }),
                     snapshot: Some(Arc::new(MachineStateSnapshot {
                         core_id: "peer-v3".into(),
@@ -8521,6 +8800,7 @@ mod tests {
                         error_code: Some("unreachable".into()),
                         message: None,
                         head_seq: 1,
+                        ..Default::default()
                     }),
                     snapshot: Some(Arc::new(peer_snap)),
                     ..Default::default()

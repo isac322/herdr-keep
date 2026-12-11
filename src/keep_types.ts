@@ -337,6 +337,122 @@ export interface SessionSnapshot {
   [key: string]: any;
 }
 
+export interface AgentRuntimeInfo {
+  agent: string;
+  installed: boolean;
+  version?: string | null;
+  providers: string[];
+  defaultModel?: string | null;
+  mcpServers: string[];
+}
+
+export interface HandoffLineage {
+  lineageId?: string | null;
+  fromMachine: string;
+  fromTabId: string;
+  fromWorktree: string;
+  toMachine?: string | null;
+  toTabId?: string | null;
+  method: string;
+  movedAtMs: number;
+}
+
+export interface HandoffBanner {
+  tone: "done" | "info" | string;
+  method: string;
+  fromMachine: string;
+  toMachine: string;
+  fallbackReason?: string | null;
+  dismissed: boolean;
+}
+
+export interface HandoffLogEntry {
+  atMs: number;
+  level: string;
+  text: string;
+}
+
+export interface HandoffIssue {
+  severity: "block" | "warn" | "info" | string;
+  code: string;
+  title: string;
+  detail: string;
+}
+
+export interface HandoffGitignoredCandidate {
+  path: string;
+  sizeBytes: number;
+  sensitive: boolean;
+  selected: boolean;
+}
+
+export interface HandoffPreflightReport {
+  srcTabId: string;
+  srcMachine: string;
+  targetMachine: string;
+  targetOnline: boolean;
+  agent: string;
+  targetAgent: string;
+  isBusy: boolean;
+  busyChildren: number;
+  canMove: boolean;
+  willFallback: boolean;
+  fallbackReason?: string | null;
+  estimatedBytes: number;
+  mode: string;
+  sourceDisposition: string;
+  codeScope: string;
+  targetCwdPreview: string;
+  reuseWorktree: boolean;
+  issues: HandoffIssue[];
+  gitignoredCandidates: HandoffGitignoredCandidate[];
+}
+
+export interface HandoffTransferView {
+  id: string;
+  srcTabId: string;
+  srcSpaceId: string;
+  srcMachine: string;
+  targetMachine: string;
+  targetTabId?: string | null;
+  targetSpaceId?: string | null;
+  targetCwd?: string | null;
+  agent: string;
+  targetAgent: string;
+  title: string;
+  branch?: string | null;
+  mode: string;
+  method: string;
+  status: string;
+  stageIdx: number;
+  stagePct: number;
+  usedFallback: boolean;
+  fallbackReason?: string | null;
+  commitLocked: boolean;
+  targetRollbackUnconfirmed?: boolean;
+  pendingSourceFinalize?: unknown | null;
+  bytesSent: number;
+  bytesTotal: number;
+  startedAtMs: number;
+  updatedAtMs: number;
+  failReason?: string | null;
+  logs: HandoffLogEntry[];
+}
+
+export type SessionHandoffMode = "auto" | "native_only" | "handoff_only" | "offline_summary";
+export type SessionHandoffDisposition = "settle_unload" | "archive" | "keep_live";
+export type SessionHandoffCodeScope = "working_tree" | "committed_only";
+export type SessionHandoffGitignoredPolicy = "prompt" | "exclude";
+
+export interface SessionHandoffSettings {
+  mode: SessionHandoffMode;
+  sourceDisposition: SessionHandoffDisposition;
+  codeScope: SessionHandoffCodeScope;
+  crossAgentFallback: boolean;
+  gitignoredPolicy: SessionHandoffGitignoredPolicy;
+  gitignoredPatterns: string[];
+}
+
 export type DormantSnapshot = SessionSnapshot;
 
 export interface SessionView {
@@ -389,6 +505,8 @@ export interface SessionView {
   detachedTerminal?: string | null;
   guards: SessionGuards;
   trackedPrs?: TrackedPr[] | null;
+  handoffLineage?: HandoffLineage | null;
+  handoffBanner?: HandoffBanner | null;
   resuming?: any;
   unloading?: boolean;
   checkingResult?: boolean;
@@ -428,6 +546,7 @@ export type KeepState = {
   prCache: Record<string, any>;
   gitCache: Record<string, any>;
   machines: any[];
+  activeHandoffs?: Record<string, HandoffTransferView>;
   [key: string]: any;
 };
 
@@ -437,6 +556,8 @@ export type SnoozeWakePolicy = "never" | "on_escalation";
 export type KeepSettings = Record<string, any> & {
   gitAutoFetchMinutes?: number;
   projectGitAutoFetchOverrides?: Record<string, GitAutoFetchOverride | null>;
+  sessionHandoff?: SessionHandoffSettings;
+  projectHandoffOverrides?: Record<string, Partial<SessionHandoffSettings> | null>;
   snoozeWakePolicy?: SnoozeWakePolicy;
 };
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;

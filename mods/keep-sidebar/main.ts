@@ -23,6 +23,7 @@ import {
   withAlpha,
   hostCodeFont,
   lookupSessionView,
+  getActiveHandoffForTab,
   renderAgentIcon,
   renderProjectIcon,
   middleTruncate,
@@ -1467,7 +1468,13 @@ export default class KeepSidebar extends View {
       : null;
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
 
-    return zedRailRow(c, {
+    const activeHandoff = getActiveHandoffForTab(item.tabId);
+    const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
+    const handedOffTarget = item.settled
+      ? lookupSessionView(getState().sessions, item.tabId)?.handoffLineage?.toMachine || null
+      : null;
+
+    const rowEl = zedRailRow(c, {
       id: `${idPrefix}${item.tabId}`,
       railW: 3,
       h: rowH,
@@ -1609,6 +1616,15 @@ export default class KeepSidebar extends View {
                         .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
                         .child(flexTruncateText(item.machineLabel, { size: UI.fsMeta, color: c.dim, flex: false }))
                     )
+                    .when(Boolean(handedOffTarget), (el) =>
+                      el.child(
+                        flexTruncateText(`→ @${handedOffTarget}`, {
+                          size: UI.fsMeta,
+                          color: c.accentText,
+                          flex: false,
+                        })
+                      )
+                    )
                     .when((item.children?.total || 0) > 0, (el) => {
                       const ch = item.children;
                       const parts = [t("sidebar.subCount", { n: ch.total })];
@@ -1666,6 +1682,28 @@ export default class KeepSidebar extends View {
           : []),
       ],
     });
+    if (!hasActiveHandoff || !activeHandoff) return rowEl;
+    const pct = Math.max(8, Math.min(100, Math.round(activeHandoff.stagePct || 0)));
+    return div()
+      .relative()
+      .w_full()
+      .child(rowEl)
+      .child(
+        div()
+          .id(`${idPrefix}ho-bar-${item.tabId}`)
+          .absolute()
+          .left(0)
+          .right(0)
+          .bottom(0)
+          .h(2)
+          .bg(c.borderSubtle)
+          .child(
+            div()
+              .h_full()
+              .w(`${pct}%`)
+              .bg(activeHandoff.status === "failed" ? c.error : c.accent)
+          )
+      );
   }
 
   slimRow(

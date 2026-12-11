@@ -1,14 +1,15 @@
 use crate::domain::path::verified_folder_key;
 use crate::domain::session::{LiveRuntime, SessionAggregate, StoredSessionRow, WakeSignal};
 use crate::domain::settings::{
-    compare_hlc, compute_effective_settings, normalize_stored_setting_entry, parse_hlc_timestamp,
-    FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
+    compare_hlc, compute_effective_settings, default_session_handoff_map,
+    normalize_stored_setting_entry, parse_hlc_timestamp, FleetSettingEntry, FLEET_SYNCED_KEYS,
+    PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode, PrInfoRecord,
-    ProjectRecord, SecondaryPaneSnapshot, SessionSnapshot, SessionView, SyncSinceOutcome,
-    TrackedPr, WakeOrigin,
+    DomainEvent, EventLogEntry, GitInfoRecord, HandoffBanner, HandoffLineage, HandoffTransferView,
+    MachineStateSnapshot, PaneLayoutNode, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot,
+    SessionSnapshot, SessionView, SyncSinceOutcome, TrackedPr, WakeOrigin,
 };
 use crate::protocol::EventBus;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -188,7 +189,6 @@ const FLEET_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS fleet_settings (
     tombstone  INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
  );";
-/// Additive WAL table (no `user_version` bump): crash/cancel recovery state for two-phase worktree removal.
 const WORKTREE_QUARANTINES_DDL: &str = "CREATE TABLE IF NOT EXISTS worktree_quarantines (
     quarantine_path TEXT PRIMARY KEY,
     original_path   TEXT NOT NULL,
@@ -205,6 +205,17 @@ pub struct WorktreeQuarantineRow {
     pub phase: String,
     pub created_at: i64,
 }
+/// Additive table (no `user_version` bump): durable 4-state handoff transfer journal.
+const HANDOFF_TRANSFERS_DDL: &str = "CREATE TABLE IF NOT EXISTS handoff_transfers (
+    id             TEXT PRIMARY KEY,
+    src_tab_id     TEXT NOT NULL,
+    src_machine    TEXT NOT NULL,
+    target_machine TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    stage_idx      INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms  INTEGER NOT NULL,
+    transfer_json  TEXT NOT NULL
+ );";
 /// Additive table (no `user_version` bump): branches each session pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
     tab_id          TEXT NOT NULL REFERENCES sessions(tab_id) ON DELETE CASCADE,
@@ -227,7 +238,7 @@ const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS {TABLE} (
 );";
 
 /// One branch a thread pushed, plus the pull request it resolved to (if any yet).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingPrRow {
     pub tab_id: String,
     /// `gh --repo` spec: `HOST/OWNER/REPO`.
@@ -384,6 +395,11 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
         m.insert("projectsBaseDir".into(), json!(""));
         m.insert("worktreeBaseDir".into(), json!(""));
         m.insert("scratchBaseDir".into(), json!(""));
+        m.insert(
+            "sessionHandoff".into(),
+            Value::Object(default_session_handoff_map()),
+        );
+        m.insert("projectHandoffOverrides".into(), json!({}));
         m
     })
     .clone()
@@ -988,6 +1004,8 @@ impl Store {
                 transcript_id: r.get(34)?,
                 transcript_file: r.get(35)?,
                 agent_started_at_ms: r.get(36)?,
+                handoff_lineage: None,
+                handoff_banner: None,
                 revision: r.get(32)?,
             })
         })?;
@@ -1055,6 +1073,8 @@ impl Store {
                 transcript_id                 TEXT,
                 transcript_file               TEXT,
                 agent_started_at_ms           INTEGER,
+                handoff_lineage_json          TEXT,
+                handoff_banner_json           TEXT,
                 revision                      INTEGER NOT NULL DEFAULT 0,
                 workspace_folder              TEXT NOT NULL DEFAULT '',
                 CHECK (
@@ -1184,6 +1204,7 @@ impl Store {
                  {pending_prs_ddl}
                  {FLEET_SETTINGS_DDL}
                  {WORKTREE_QUARANTINES_DDL}
+                 {HANDOFF_TRANSFERS_DDL}
 
                  INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
                  PRAGMA user_version = 3;"
@@ -1344,6 +1365,7 @@ impl Store {
             )?;
             tx.execute_batch(FLEET_SETTINGS_DDL)?;
             tx.execute_batch(WORKTREE_QUARANTINES_DDL)?;
+            tx.execute_batch(HANDOFF_TRANSFERS_DDL)?;
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', '3')
                  ON CONFLICT(key) DO UPDATE SET value = '3'",
@@ -1357,6 +1379,12 @@ impl Store {
             conn.execute_batch(&pending_prs_ddl)?;
             conn.execute_batch(FLEET_SETTINGS_DDL)?;
             conn.execute_batch(WORKTREE_QUARANTINES_DDL)?;
+            conn.execute_batch(HANDOFF_TRANSFERS_DDL)?;
+            for col in ["handoff_lineage_json", "handoff_banner_json"] {
+                if !Self::table_has_column(&conn, "sessions", col)? {
+                    conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} TEXT;"))?;
+                }
+            }
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS deleted_projects (
                     key        TEXT PRIMARY KEY,
@@ -1794,7 +1822,8 @@ impl Store {
                     last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                     unread, seen_turn, last_turn, turn_starts,
-                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
+                    last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
+                    awaiting_children_since, handoff_lineage_json, handoff_banner_json
              FROM sessions";
 
     const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
@@ -1923,6 +1952,16 @@ impl Store {
             transcript_file: r.get(41)?,
             agent_started_at_ms: r.get(42)?,
             revision: r.get(43)?,
+            handoff_lineage: r
+                .get::<_, Option<String>>(46)?
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<HandoffLineage>(s).ok()),
+            handoff_banner: r
+                .get::<_, Option<String>>(47)?
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<HandoffBanner>(s).ok()),
         })
     }
 
@@ -2959,6 +2998,7 @@ impl Store {
             deleted_tabs: tables.deleted_tabs.clone(),
             deleted_projects: tables.deleted_projects.clone(),
             history: None,
+            active_handoffs: self.list_active_handoff_transfers().unwrap_or_default(),
         })
     }
 
@@ -3508,6 +3548,17 @@ impl Store {
             };
         let wake_restore_grace_until_ms = row.wake.as_ref().and_then(|w| w.restore_grace_until_ms);
 
+        let handoff_lineage_json = row
+            .handoff_lineage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let handoff_banner_json = row
+            .handoff_banner
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
         let mut stmt = tx.prepare_cached(
             "INSERT INTO sessions(
                 tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
@@ -3518,7 +3569,8 @@ impl Store {
                 last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
-                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder, awaiting_children_since
+                last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
+                awaiting_children_since, handoff_lineage_json, handoff_banner_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3528,7 +3580,8 @@ impl Store {
                 ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
-                ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46
+                ?39, ?40, ?41, ?42, ?43, ?44, ?45,
+                ?46, ?47, ?48
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -3574,7 +3627,9 @@ impl Store {
                 transcript_file = excluded.transcript_file,
                 agent_started_at_ms = excluded.agent_started_at_ms,
                 revision = excluded.revision,
-                awaiting_children_since = excluded.awaiting_children_since",
+                awaiting_children_since = excluded.awaiting_children_since,
+                handoff_lineage_json = excluded.handoff_lineage_json,
+                handoff_banner_json = excluded.handoff_banner_json",
         )?;
         stmt.execute(params![
             row.id,
@@ -3623,6 +3678,8 @@ impl Store {
             row.revision,
             row.workspace_folder,
             row.awaiting_children_since,
+            handoff_lineage_json,
+            handoff_banner_json,
         ])?;
         Ok(())
     }
@@ -4717,6 +4774,7 @@ impl Store {
                         deleted_tabs: tables.deleted_tabs.clone(),
                         deleted_projects: tables.deleted_projects.clone(),
                         history: None,
+                        active_handoffs: self.list_active_handoff_transfers().unwrap_or_default(),
                     }),
                 })
             }
@@ -4907,6 +4965,8 @@ impl Store {
                                     transcript_id: None,
                                     transcript_file: None,
                                     agent_started_at_ms: None,
+                                    handoff_lineage: None,
+                                    handoff_banner: None,
                                     revision: 0,
                                 };
                                 let agg = SessionAggregate::from_persisted_row(row);
@@ -4950,6 +5010,79 @@ impl Store {
 
         self.set_meta("legacy_imported", "1")?;
         Ok(imported_any)
+    }
+
+    pub fn upsert_handoff_transfer(
+        &self,
+        transfer: &HandoffTransferView,
+    ) -> Result<(), StoreError> {
+        let json_str = serde_json::to_string(transfer)?;
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO handoff_transfers(
+                id, src_tab_id, src_machine, target_machine, status, stage_idx, updated_at_ms, transfer_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                stage_idx = excluded.stage_idx,
+                updated_at_ms = excluded.updated_at_ms,
+                transfer_json = excluded.transfer_json",
+        )?;
+        stmt.execute(params![
+            transfer.id,
+            transfer.src_tab_id,
+            transfer.src_machine,
+            transfer.target_machine,
+            transfer.status,
+            i64::from(transfer.stage_idx),
+            transfer.updated_at_ms,
+            json_str,
+        ])?;
+        Ok(())
+    }
+
+    pub fn get_handoff_transfer(
+        &self,
+        id: &str,
+    ) -> Result<Option<HandoffTransferView>, StoreError> {
+        let conn = self.conn_lock();
+        let mut stmt =
+            conn.prepare_cached("SELECT transfer_json FROM handoff_transfers WHERE id = ?1")?;
+        let raw: Option<String> = stmt.query_row(params![id], |r| r.get(0)).optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str::<HandoffTransferView>(&s).ok()))
+    }
+
+    pub fn list_active_handoff_transfers(&self) -> Result<Vec<HandoffTransferView>, StoreError> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT transfer_json FROM handoff_transfers
+             WHERE status IN ('queued_busy', 'running', 'staged', 'activated', 'failed')
+             ORDER BY updated_at_ms DESC
+             LIMIT 32",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for res in rows {
+            if let Ok(tr) = serde_json::from_str::<HandoffTransferView>(&res?) {
+                out.push(tr);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_handoff_transfers(&self) -> Result<Vec<HandoffTransferView>, StoreError> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT transfer_json FROM handoff_transfers ORDER BY updated_at_ms DESC LIMIT 64",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for res in rows {
+            if let Ok(tr) = serde_json::from_str::<HandoffTransferView>(&res?) {
+                out.push(tr);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -5174,6 +5307,8 @@ mod tests {
             transcript_id: None,
             transcript_file: None,
             agent_started_at_ms: None,
+            handoff_lineage: None,
+            handoff_banner: None,
             revision: 0,
         })
     }
@@ -5259,6 +5394,8 @@ mod tests {
             transcript_id: None,
             transcript_file: None,
             agent_started_at_ms: None,
+            handoff_lineage: None,
+            handoff_banner: None,
             revision: 0,
         });
         let (_, _, ev2) = store.upsert_session(&agg).unwrap();

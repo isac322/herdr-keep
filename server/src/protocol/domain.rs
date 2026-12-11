@@ -277,6 +277,151 @@ pub struct SessionAttention {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentRuntimeInfo {
+    pub agent: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    pub from_machine: String,
+    pub from_tab_id: String,
+    #[serde(default)]
+    pub from_worktree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_tab_id: Option<String>,
+    pub method: String,
+    #[serde(default)]
+    pub moved_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffBanner {
+    /// `"done"` for native lossless resume; `"info"` (Option A blue) for HANDOFF.md / scrollback handoff.
+    pub tone: String,
+    pub method: String,
+    pub from_machine: String,
+    pub to_machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffLogEntry {
+    pub at_ms: i64,
+    pub level: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffIssue {
+    /// `"block" | "warn" | "info"`
+    pub severity: String,
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffGitignoredCandidate {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sensitive: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPreflightReport {
+    pub src_tab_id: String,
+    pub src_machine: String,
+    pub target_machine: String,
+    pub target_online: bool,
+    pub agent: String,
+    pub target_agent: String,
+    pub is_busy: bool,
+    pub busy_children: usize,
+    pub can_move: bool,
+    pub will_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub estimated_bytes: u64,
+    pub mode: String,
+    pub source_disposition: String,
+    pub code_scope: String,
+    pub target_cwd_preview: String,
+    pub reuse_worktree: bool,
+    #[serde(default)]
+    pub issues: Vec<HandoffIssue>,
+    #[serde(default)]
+    pub gitignored_candidates: Vec<HandoffGitignoredCandidate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffTransferView {
+    pub id: String,
+    pub src_tab_id: String,
+    pub src_space_id: String,
+    pub src_machine: String,
+    pub target_machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cwd: Option<String>,
+    pub agent: String,
+    pub target_agent: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub mode: String,
+    pub method: String,
+    pub status: String,
+    pub stage_idx: u8,
+    pub stage_pct: u8,
+    #[serde(default)]
+    pub used_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub commit_locked: bool,
+    #[serde(default)]
+    pub target_rollback_unconfirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_source_finalize: Option<Value>,
+    pub bytes_sent: u64,
+    pub bytes_total: u64,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_reason: Option<String>,
+    #[serde(default)]
+    pub logs: Vec<HandoffLogEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub id: String,
     #[serde(default)]
@@ -380,6 +525,10 @@ pub struct SessionView {
     pub guards: SessionGuards,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_prs: Option<Vec<TrackedPr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_lineage: Option<HandoffLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_banner: Option<HandoffBanner>,
 }
 
 /// A branch a session pushed, and the pull request it resolved to once one exists.
@@ -511,7 +660,7 @@ impl PrInfoRecord {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PeerStatusInfo {
     pub core_id: String,
     pub name: String,
@@ -530,6 +679,16 @@ pub struct PeerStatusInfo {
     pub message: Option<String>,
     #[serde(default)]
     pub head_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_agents: Option<Vec<AgentRuntimeInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_authenticated: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -555,6 +714,8 @@ pub struct MachineStateSnapshot {
     pub deleted_projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_handoffs: Vec<HandoffTransferView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -821,6 +982,102 @@ pub enum DomainRequest {
         target: TargetSpec,
         force: bool,
     },
+    SessionHandoffPreflight {
+        target: TargetSpec,
+        tab_id: String,
+        #[serde(default)]
+        src_machine: Option<String>,
+        target_machine: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        code_scope: Option<String>,
+        #[serde(default)]
+        cross_agent_fallback: Option<bool>,
+        #[serde(default)]
+        include_gitignored: Vec<String>,
+    },
+    SessionHandoffStart {
+        target: TargetSpec,
+        tab_id: String,
+        #[serde(default)]
+        src_machine: Option<String>,
+        target_machine: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        source_disposition: Option<String>,
+        #[serde(default)]
+        code_scope: Option<String>,
+        #[serde(default)]
+        cross_agent_fallback: Option<bool>,
+        #[serde(default)]
+        target_agent: Option<String>,
+        #[serde(default)]
+        include_gitignored: Vec<String>,
+        #[serde(default)]
+        wait_for_idle: bool,
+        #[serde(default)]
+        clean_handoff: bool,
+    },
+    SessionHandoffCancel {
+        target: TargetSpec,
+        transfer_id: String,
+    },
+    SessionHandoffRetry {
+        target: TargetSpec,
+        transfer_id: String,
+    },
+    SessionHandoffStatus {
+        target: TargetSpec,
+        #[serde(default)]
+        transfer_id: Option<String>,
+    },
+    SessionHandoffDismissBanner {
+        target: TargetSpec,
+        tab_id: String,
+    },
+    HandoffPeerProbe {
+        target: TargetSpec,
+        payload: Value,
+    },
+    HandoffPeerCapture {
+        target: TargetSpec,
+        payload: Value,
+    },
+    HandoffPeerPrepareStream {
+        target: TargetSpec,
+        transfer_id: String,
+        kind: String,
+        expected_sha256: String,
+        total_bytes: u64,
+    },
+    HandoffPeerStageChunk {
+        target: TargetSpec,
+        token: String,
+        offset: u64,
+        data_hex: String,
+        is_last: bool,
+    },
+    HandoffPeerMaterialize {
+        target: TargetSpec,
+        transfer_id: String,
+        payload: Value,
+    },
+    HandoffPeerActivate {
+        target: TargetSpec,
+        transfer_id: String,
+        payload: Value,
+    },
+    HandoffPeerFinalizeSource {
+        target: TargetSpec,
+        transfer_id: String,
+        payload: Value,
+    },
+    HandoffPeerRollback {
+        target: TargetSpec,
+        transfer_id: String,
+    },
     PeerRefresh,
     #[cfg(any(debug_assertions, feature = "ui-bridge"))]
     UiInstances,
@@ -850,7 +1107,14 @@ pub enum DomainRequest {
 impl DomainRequest {
     pub fn target(&self) -> Option<&TargetSpec> {
         match self {
-            Self::ProtocolDescribe | Self::PeerRefresh | Self::ProjectSyncFavicon { .. } => None,
+            Self::ProtocolDescribe
+            | Self::PeerRefresh
+            | Self::ProjectSyncFavicon { .. }
+            | Self::SessionHandoffPreflight { .. }
+            | Self::SessionHandoffStart { .. }
+            | Self::SessionHandoffCancel { .. }
+            | Self::SessionHandoffRetry { .. }
+            | Self::SessionHandoffStatus { .. } => None,
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances
             | Self::UiSnapshot { .. }
@@ -877,6 +1141,15 @@ impl DomainRequest {
             | Self::SessionUnload { target, .. }
             | Self::SessionAckDormantPane { target, .. }
             | Self::SessionResume { target, .. }
+            | Self::SessionHandoffDismissBanner { target, .. }
+            | Self::HandoffPeerProbe { target, .. }
+            | Self::HandoffPeerCapture { target, .. }
+            | Self::HandoffPeerPrepareStream { target, .. }
+            | Self::HandoffPeerStageChunk { target, .. }
+            | Self::HandoffPeerMaterialize { target, .. }
+            | Self::HandoffPeerActivate { target, .. }
+            | Self::HandoffPeerFinalizeSource { target, .. }
+            | Self::HandoffPeerRollback { target, .. }
             | Self::ProjectUpsert { target, .. }
             | Self::ProjectRename { target, .. }
             | Self::ProjectSetColor { target, .. }
@@ -951,6 +1224,20 @@ impl DomainRequest {
             Self::GitRefresh { .. } => "git.refresh",
             Self::PrList { .. } => "pr.list",
             Self::CleanupRun { .. } => "cleanup.run",
+            Self::SessionHandoffPreflight { .. } => "session.handoff.preflight",
+            Self::SessionHandoffStart { .. } => "session.handoff.start",
+            Self::SessionHandoffCancel { .. } => "session.handoff.cancel",
+            Self::SessionHandoffRetry { .. } => "session.handoff.retry",
+            Self::SessionHandoffStatus { .. } => "session.handoff.status",
+            Self::SessionHandoffDismissBanner { .. } => "session.handoff.dismiss_banner",
+            Self::HandoffPeerProbe { .. } => "handoff.peer.probe",
+            Self::HandoffPeerCapture { .. } => "handoff.peer.capture",
+            Self::HandoffPeerPrepareStream { .. } => "handoff.peer.prepare_stream",
+            Self::HandoffPeerStageChunk { .. } => "handoff.peer.stage_chunk",
+            Self::HandoffPeerMaterialize { .. } => "handoff.peer.materialize",
+            Self::HandoffPeerActivate { .. } => "handoff.peer.activate",
+            Self::HandoffPeerFinalizeSource { .. } => "handoff.peer.finalize_source",
+            Self::HandoffPeerRollback { .. } => "handoff.peer.rollback",
             Self::PeerRefresh => "peer.refresh",
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances => "ui.instances",
@@ -992,6 +1279,7 @@ impl DomainRequest {
             | Self::SessionDelete { tab_id, .. }
             | Self::SessionUnload { tab_id, .. }
             | Self::SessionAckDormantPane { tab_id, .. }
+            | Self::SessionHandoffDismissBanner { tab_id, .. }
             | Self::SessionResume { tab_id, .. } => {
                 let (effective_target, raw_tab) =
                     if let Some((alias, rest)) = tab_id.split_once('/') {
@@ -1050,6 +1338,19 @@ impl DomainRequest {
             | Self::PrList { .. }
             | Self::ProjectReadFavicon { .. }
             | Self::ProjectSyncFavicon { .. }
+            | Self::SessionHandoffPreflight { .. }
+            | Self::SessionHandoffStart { .. }
+            | Self::SessionHandoffCancel { .. }
+            | Self::SessionHandoffRetry { .. }
+            | Self::SessionHandoffStatus { .. }
+            | Self::HandoffPeerProbe { .. }
+            | Self::HandoffPeerCapture { .. }
+            | Self::HandoffPeerPrepareStream { .. }
+            | Self::HandoffPeerStageChunk { .. }
+            | Self::HandoffPeerMaterialize { .. }
+            | Self::HandoffPeerActivate { .. }
+            | Self::HandoffPeerFinalizeSource { .. }
+            | Self::HandoffPeerRollback { .. }
             | Self::PeerRefresh => None,
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances
@@ -1173,6 +1474,25 @@ impl DomainRequest {
                     }
                 }
             }
+            Self::SessionHandoffDismissBanner { target, tab_id } => {
+                *target = TargetSpec::default();
+                strip_tab(tab_id);
+            }
+            Self::SessionHandoffPreflight { target, .. }
+            | Self::SessionHandoffStart { target, .. }
+            | Self::SessionHandoffCancel { target, .. }
+            | Self::SessionHandoffRetry { target, .. }
+            | Self::SessionHandoffStatus { target, .. }
+            | Self::HandoffPeerProbe { target, .. }
+            | Self::HandoffPeerCapture { target, .. }
+            | Self::HandoffPeerPrepareStream { target, .. }
+            | Self::HandoffPeerStageChunk { target, .. }
+            | Self::HandoffPeerMaterialize { target, .. }
+            | Self::HandoffPeerActivate { target, .. }
+            | Self::HandoffPeerFinalizeSource { target, .. }
+            | Self::HandoffPeerRollback { target, .. } => {
+                *target = TargetSpec::default();
+            }
             Self::ProtocolDescribe | Self::PeerRefresh => {}
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances
@@ -1248,6 +1568,13 @@ pub enum DomainEvent {
     CoreDisconnected { core_id: String, reason: String },
     #[serde(rename = "sync.reset_required")]
     SyncResetRequired { core_id: String, reason: String },
+    #[serde(rename = "handoff.updated")]
+    HandoffUpdated {
+        core_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        transfer: Box<HandoffTransferView>,
+    },
 }
 
 impl DomainEvent {
@@ -1264,6 +1591,7 @@ impl DomainEvent {
             Self::DocSynced { .. } => "doc.synced",
             Self::CoreDisconnected { .. } => "core.disconnected",
             Self::SyncResetRequired { .. } => "sync.reset_required",
+            Self::HandoffUpdated { .. } => "handoff.updated",
         }
     }
 
@@ -1278,7 +1606,8 @@ impl DomainEvent {
             | Self::MachinesUpdated { core_id, .. }
             | Self::DocSynced { core_id, .. }
             | Self::CoreDisconnected { core_id, .. }
-            | Self::SyncResetRequired { core_id, .. } => core_id,
+            | Self::SyncResetRequired { core_id, .. }
+            | Self::HandoffUpdated { core_id, .. } => core_id,
             Self::PeerStatusChanged(p) => &p.core_id,
         }
     }
@@ -1449,6 +1778,25 @@ impl DomainEvent {
                     reason: &'a str,
                 }
                 Ref { core_id, reason }.serialize(serializer)
+            }
+            Self::HandoffUpdated {
+                core_id,
+                machine,
+                transfer,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    transfer: &'a HandoffTransferView,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    transfer,
+                }
+                .serialize(serializer)
             }
         }
     }
