@@ -41,17 +41,20 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
 2. **Local CLI / Hooks <-> Local Daemon**: `~/.local/state/herdr-keepd/<session>/daemon.sock` (`0600` Unix domain socket) speaking the same NDJSON `hello`/`req`/`res`/`event` protocol (trusted local UID, no token needed).
 3. **Local Hub <-> Remote Daemon**: `ssh -T -o BatchMode=yes <target> herdr-keepd connect` speaking NDJSON over stdin/stdout (0 open remote ports).
 
-## 4. Evolving the Protocol (v1 -> v2)
+## 4. Schema v3: First-Class Session State SSOT
 
-`v2` adds server-derived `LiveTerminalForest` projections (`liveViews` on `MachineStateSnapshot`, `live.updated` push events), cascade `thread.settle` (`keep_children` / `kill_children`), child lifecycle RPCs (`thread.kill_child`, `thread.detach_child`, `thread.reattach_child`), and `uhlc`-backed Fleet Common settings sync while preserving `v1.rs` compatibility (`live.updated` is filtered from `v1` event streams and `settings.sync_fleet` returns `unknown_method` on v1 peers):
+`v3` (`server.min_schema_version = 3`, `server.max_schema_version = 3`, `client.schema_version = 3`) performs a clean cutover replacing `v1`/`v2` codecs, `ThreadRecord`/`LiveUpdated`/`liveViews`, and `thread.*` RPCs with the unified **`Session`** aggregate:
 
-1. **Fleet Common Settings (`uhlc` LWW + Per-Machine Layering)**:
+1. **Unified Session Aggregate (`SessionAggregate` / `SessionView`)**:
+   - Server-owned projection `sessions: Record<tabId, SessionView>` on `MachineStateSnapshot`, updated atomically via `session.upserted` / `session.removed` push events and `sync.since` deltas (`upsert_session` / `delete_session`).
+   - First-class lifecycle & attention state: orthogonal `shelf` (`active | pinned | snoozed | settled | archived`), `residency` (`live | unloaded`), `activity`, `wake` (`WakeOrigin::TimerExpired | WakeOrigin::Escalated`, preserving `TimerExpired` across `blocked`/`failed` masks), `primaryAttention`, `children`, and `guards`.
+   - Agent CLI log identifiers are named **`AgentTranscript`** (`transcriptId`, `transcriptFile`, `transcriptFileExists`, `pendingTranscriptId`) on `SessionSnapshot`, reserving `Session` exclusively for the workspace tab/thread aggregate.
+2. **Session RPCs**:
+   - `session.pin`, `session.settle` (`keep_children` / `kill_children`), `session.kill_child`, `session.detach_child`, `session.reattach_child`, `session.snooze`, `session.wake`, `session.dismiss_woke`, `session.mark_unread`, `session.mark_seen`, `session.rename`, `session.archive`, `session.delete`, `session.unload`, `session.ack_dormant_pane`, `session.resume`.
+3. **Fleet Common Settings (`uhlc` LWW + Per-Machine Layering)**:
    - `settings.update` and `settings.reset_machine` accept an optional `scope` (`"fleet"` or `"machine"`). Fleet-scoped writes/tombstones replicate `FLEET_SYNCED_KEYS` (17 automation, storage, base path, and snooze keys) via `settings.sync_fleet { entries }` using `uhlc` HLC timestamps (`(NTP64, ID)`) and reject peer drift exceeding 1 hour.
    - `MachineStateSnapshot` includes optional `fleet_settings` and sparse `settings_overrides` maps; effective per-machine settings layer `defaults -> fleet_settings -> machine_settings`.
-2. `server/src/protocol/v2.rs` implements `WireCodec` for schema `2` while `v1.rs` stays intact.
-3. `protocol/schema_version.json` sets `server.min_schema_version = 1`, `server.max_schema_version = 2`, and `client.schema_version = 2`.
-4. Rebuild `herdr-keepd` and sync `src/keep_schema_version.ts` (`CLIENT_SCHEMA_VERSION = 2`) via `scripts/install.py`.
-5. To retire v1 later, bump `server.min_schema_version = 2` and drop `v1.rs`.
+4. `server/src/protocol/v3.rs` implements `WireCodec` for schema `3` (`protocol/v3.schema.json`), `protocol/session_semantics.json` defines shared semantics, and `protocol/session_transitions.golden.json` holds cross-language golden cases.
 
 ## 5. Layout-Agnostic SDK (`src/keep_client.ts`)
 

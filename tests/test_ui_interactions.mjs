@@ -835,9 +835,9 @@ function loadModuleFile(filePath, extraImports = {}) {
                       type: "welcome",
                       id: msg.id,
                       ok: true,
-                      negotiated_schema: msg.client?.schema_version ?? 2,
-                      server_schema_range: { min: 1, max: 2 },
-                      server_version: "0.1.0",
+                      negotiated_schema: msg.client?.schema_version ?? 3,
+                      server_schema_range: { min: 3, max: 3 },
+                      server_version: "0.7.1",
                       local_core_id: "local-1",
                       session: "default",
                     };
@@ -916,6 +916,7 @@ const clientMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_client.js"), {
   "./keep_schema_version.js": schemaMod,
 });
 const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
+const semanticsMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_session_semantics.js"));
 const fileStageMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_file_stage.js"));
 const uiMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
   "./keep_i18n.js": i18nMod,
@@ -927,6 +928,7 @@ const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_client.js": clientMod,
   "./keep_ui.js": uiMod,
   "./keep_file_stage.js": fileStageMod,
+  "./keep_session_semantics.js": semanticsMod,
 });
 const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
 const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
@@ -941,6 +943,7 @@ for (const entry of manifest.mods) {
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
     "./keep_ui.js": uiMod,
+    "./keep_session_semantics.js": semanticsMod,
   });
   assert.equal(typeof loaded.default, "function", `${entry.name} must export default View class`);
   modClasses[entry.name] = loaded.default;
@@ -1053,6 +1056,141 @@ async function flushAsync() {
   }
 }
 
+function mkSessionView(overrides = {}) {
+  const now = overrides.now ?? Date.now();
+  const id = overrides.id ?? "tb1";
+  const shelf =
+    overrides.shelf ??
+    (overrides.archivedAt != null
+      ? "archived"
+      : overrides.settled
+        ? "settled"
+        : overrides.snoozedUntil > now
+          ? "snoozed"
+          : overrides.pinnedAt != null
+            ? "pinned"
+            : "active");
+  const residency = overrides.residency ?? (overrides.unloaded ? "unloaded" : "live");
+  const ownActivity = overrides.ownActivity ?? overrides.lastStatus ?? "idle";
+  const effectiveActivity = overrides.effectiveActivity ?? ownActivity;
+  const isWorkingEffective = overrides.isWorkingEffective ?? effectiveActivity === "working";
+  const attentionKind =
+    overrides.attentionKind !== undefined
+      ? overrides.attentionKind
+      : ["pending_approval", "awaiting_input", "failed", "plan_ready"].includes(effectiveActivity)
+        ? effectiveActivity
+        : overrides.wake != null && shelf === "active" && !isWorkingEffective
+          ? "woke"
+          : null;
+  const primaryAttention =
+    overrides.primaryAttention !== undefined
+      ? overrides.primaryAttention
+      : attentionKind
+        ? {
+            kind: attentionKind,
+            source: attentionKind === "woke" ? "system" : "self",
+            urgencyRank:
+              attentionKind === "pending_approval"
+                ? 6
+                : attentionKind === "awaiting_input"
+                  ? 5
+                  : attentionKind === "failed"
+                    ? 4
+                    : attentionKind === "woke"
+                      ? 3
+                      : 2,
+            elevatesInActive: true,
+            childAddress: null,
+            sinceMs: overrides.sinceMs ?? null,
+          }
+        : null;
+  return {
+    id,
+    spaceId: overrides.spaceId ?? "sp1",
+    machine: overrides.machine ?? null,
+    revision: overrides.revision ?? 1,
+    liveEpoch: overrides.liveEpoch ?? 1,
+    title: overrides.title ?? "",
+    titleSource: overrides.titleSource ?? "auto",
+    jsonlTitle: overrides.jsonlTitle ?? "",
+    shelf,
+    residency,
+    pinnedAt: overrides.pinnedAt ?? null,
+    settledAt: overrides.settledAt ?? null,
+    settledReason: overrides.settledReason ?? null,
+    settledWhileWorking: overrides.settledWhileWorking ?? false,
+    snoozedAt: overrides.snoozedAt ?? null,
+    snoozedUntil: overrides.snoozedUntil ?? null,
+    archivedAt: overrides.archivedAt ?? null,
+    unloadedAt: overrides.unloadedAt ?? null,
+    snapshot: overrides.snapshot ?? null,
+    ownActivity,
+    effectiveActivity,
+    isWorkingEffective,
+    hasBusyPane:
+      overrides.hasBusyPane ??
+      (isWorkingEffective || effectiveActivity === "pending_approval" || effectiveActivity === "awaiting_input"),
+    statusKind: overrides.statusKind ?? null,
+    statusMsg: overrides.statusMsg ?? null,
+    statusProgress: overrides.statusProgress ?? null,
+    workingSince: overrides.workingSince ?? null,
+    workingLeftAt: overrides.workingLeftAt ?? null,
+    wake: overrides.wake ?? null,
+    unread: overrides.unread ?? false,
+    seenTurn: overrides.seenTurn ?? 0,
+    lastTurn: overrides.lastTurn ?? 0,
+    turnStarts: overrides.turnStarts ?? 0,
+    primaryAttention,
+    lastKnownAgent: overrides.lastKnownAgent ?? null,
+    liveAgent: overrides.liveAgent ?? null,
+    transcriptId: overrides.transcriptId ?? overrides.snapshot?.transcriptId ?? null,
+    transcriptFile: overrides.transcriptFile ?? overrides.snapshot?.transcriptFile ?? null,
+    agentStartedAtMs: overrides.agentStartedAtMs ?? null,
+    createdAt: overrides.createdAt ?? now,
+    updatedAt: overrides.updatedAt ?? now,
+    lastActivityAt: overrides.lastActivityAt ?? now,
+    children: overrides.children ?? {
+      total: 0,
+      working: 0,
+      attention: 0,
+      failed: 0,
+      done: 0,
+      idle: 0,
+      hasActive: false,
+      hasCrossProject: false,
+      items: [],
+    },
+    recentFailedChildren: overrides.recentFailedChildren ?? [],
+    detachedFromTab: overrides.detachedFromTab ?? null,
+    detachedTerminal: overrides.detachedTerminal ?? null,
+    guards: overrides.guards ?? {
+      canArchive: true,
+      canAutoUnload: true,
+      canAutoSettle: true,
+      settleNeedsCascadeConfirm: false,
+      activeChildCount: 0,
+    },
+    trackedPrs: overrides.trackedPrs ?? null,
+    ...(overrides.fromSnap !== undefined ? { fromSnap: overrides.fromSnap } : {}),
+    ...(overrides.resuming !== undefined ? { resuming: overrides.resuming } : {}),
+    ...(overrides.unloading !== undefined ? { unloading: overrides.unloading } : {}),
+    ...(overrides.checkingResult !== undefined ? { checkingResult: overrides.checkingResult } : {}),
+  };
+}
+
+function patchSessionView(base, patch = {}) {
+  const next = { ...(base || {}) };
+  delete next.primaryAttention;
+  delete next.isWorkingEffective;
+  Object.assign(next, patch);
+  if ("ownActivity" in patch && !("effectiveActivity" in patch)) next.effectiveActivity = patch.ownActivity;
+  if (!("shelf" in patch)) {
+    const s = next.shelf;
+    if (s === "snoozed" && !(next.snoozedUntil > Date.now())) delete next.shelf;
+  }
+  return mkSessionView(next);
+}
+
 // Seed realistic fixture workspace state
 function seedWorkspace() {
   host.shared.clear();
@@ -1139,12 +1277,13 @@ function seedWorkspace() {
         deletions: 2,
       },
     };
-    d.threads = {
-      tb1: {
+    d.sessions = {
+      tb1: mkSessionView({
+        now,
         id: "tb1",
         spaceId: "sp1",
         title: "Active Thread",
-        lastStatus: "idle",
+        ownActivity: "idle",
         lastActivityAt: now,
         createdAt: now - 5000,
         updatedAt: now,
@@ -1160,44 +1299,48 @@ function seedWorkspace() {
             deletions: 2,
           },
         ],
-      },
-      tb2: {
+      }),
+      tb2: mkSessionView({
+        now,
         id: "tb2",
         spaceId: "sp1",
         title: "Working Thread",
-        lastStatus: "working",
+        ownActivity: "working",
         workingSince: now - 2000,
         lastActivityAt: now,
         createdAt: now - 4000,
         updatedAt: now,
-      },
-      tb3: {
+      }),
+      tb3: mkSessionView({
+        now,
         id: "tb3",
         spaceId: "sp1",
         title: "Settled Thread",
-        settled: true,
+        shelf: "settled",
         settledAt: now - 60000,
-        unloaded: true,
+        residency: "unloaded",
         unloadedAt: now - 30000,
         lastActivityAt: now - 60000,
+        transcriptId: "sid-old",
         snapshot: {
           agent: "claude",
           title: "Settled Thread",
           cwd: "/tmp/alpha",
           branch: "old",
-          sessionId: "sid-old",
+          transcriptId: "sid-old",
           previewLines: ["done"],
         },
-      },
-      tb4: {
+      }),
+      tb4: mkSessionView({
+        now,
         id: "tb4",
         spaceId: "sp1",
         title: "Snoozed Thread",
+        shelf: "snoozed",
         snoozedUntil: now + 3600000,
         snoozedAt: now - 1000,
-        wokeFromSnooze: false,
         lastActivityAt: now - 1000,
-      },
+      }),
     };
     d.ui.toast = {
       id: "t1",
@@ -1342,11 +1485,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   view._renameInput.set_value("Renamed Active Thread");
   view._renameInput.emit("submit", {}, cx);
   assert.equal(
-    core.getState().threads.tb1?.title,
+    core.getState().sessions.tb1?.title,
     "Renamed Active Thread",
     "Submitting inline rename updates thread title"
   );
-  assert.equal(core.getState().threads.tb1?.titleSource, "manual");
+  assert.equal(core.getState().sessions.tb1?.titleSource, "manual");
   assert.equal(view._renameInput, null, "Submitting inline rename releases InputState immediately");
 
   // Non-scratch breadcrumb opens Project Home view (instead of keep-new-thread dialog)
@@ -1445,8 +1588,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
 
   // uxGroupAttention must NEVER hoist settled/snoozed threads out of their bottom shelves even when completed/unread
-  const prevSettledMeta = { ...core.getState().threads.tb3 };
-  const prevSnoozedMeta = { ...core.getState().threads.tb4 };
+  const prevSettledMeta = { ...core.getState().sessions.tb3 };
+  const prevSnoozedMeta = { ...core.getState().sessions.tb4 };
   const prevTab3Status = host.spaces[0].tabs[2].status;
   const prevTerm4Status = host.terminals[2].status;
   const prevPane4Status = host.panes[3].status;
@@ -1458,13 +1601,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.panes[3].status = "done";
     host.agents[2].status = "done";
     core.mutateState((d) => {
-      if (d.threads.tb3) {
-        d.threads.tb3.unread = true;
-        d.threads.tb3.lastStatus = "completed";
+      if (d.sessions.tb3) {
+        d.sessions.tb3.unread = true;
+        d.sessions.tb3.ownActivity = "completed";
+        d.sessions.tb3.effectiveActivity = "completed";
       }
-      if (d.threads.tb4) {
-        d.threads.tb4.unread = true;
-        d.threads.tb4.lastStatus = "completed";
+      if (d.sessions.tb4) {
+        d.sessions.tb4.unread = true;
+        d.sessions.tb4.ownActivity = "completed";
+        d.sessions.tb4.effectiveActivity = "completed";
       }
     });
     const attnIds = collectIds(getTree());
@@ -1487,8 +1632,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.panes[3].status = prevPane4Status;
     host.agents[2].status = prevAg4Status;
     core.mutateState((d) => {
-      d.threads.tb3 = prevSettledMeta;
-      d.threads.tb4 = prevSnoozedMeta;
+      d.sessions.tb3 = prevSettledMeta;
+      d.sessions.tb4 = prevSnoozedMeta;
     });
   }
 
@@ -1674,16 +1819,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.terminals.push({ address: termId, status: "working", turn: 1 });
       host.agents.push({ address: termId, status: "working" });
       core.mutateState((d) => {
-        d.threads[tid] = {
+        d.sessions[tid] = mkSessionView({
+          now,
           id: tid,
           spaceId: "sp1",
           title: `Working Thread ${i}`,
-          lastStatus: "working",
+          ownActivity: "working",
           workingSince: now - i * 1000,
           lastActivityAt: now,
           createdAt: now - 2000,
           updatedAt: now,
-        };
+        });
       });
     }
     // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
@@ -1701,17 +1847,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       });
       host.panes.push({ pane: pid, tab: tid, mod: "keep-dormant", cwd: "/tmp/alpha" });
       core.mutateState((d) => {
-        d.threads[tid] = {
+        d.sessions[tid] = mkSessionView({
+          now,
           id: tid,
           spaceId: "sp1",
           title: `Settled Thread ${i}`,
-          settled: true,
+          shelf: "settled",
           settledAt: now - i * 1000,
-          unloaded: true,
+          residency: "unloaded",
           unloadedAt: now - i * 500,
           lastActivityAt: now - i * 1000,
           snapshot: { agent: "claude", title: `Settled Thread ${i}`, cwd: "/tmp/alpha" },
-        };
+        });
       });
     }
 
@@ -1773,15 +1920,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.panes.push({ pane: pid, tab: tid, terminal: termId, status: "idle", cwd: "/tmp/alpha", program: "claude" });
       host.terminals.push({ address: termId, status: "idle", turn: 1 });
       core.mutateState((d) => {
-        d.threads[tid] = {
+        d.sessions[tid] = mkSessionView({
+          now,
           id: tid,
           spaceId: "sp1",
           title: `Active Top ${i}`,
-          lastStatus: "idle",
+          ownActivity: "idle",
           lastActivityAt: now - i * 1000,
           createdAt: now - 2000,
           updatedAt: now,
-        };
+        });
       });
     }
     const fullTopTree = getTree();
@@ -1802,7 +1950,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.terminals = prevTmWork;
     host.agents = prevAgWork;
     core.mutateState((d) => {
-      for (const tid of addedThreadIds) delete d.threads[tid];
+      for (const tid of addedThreadIds) delete d.sessions[tid];
       d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
     });
   }
@@ -1910,13 +2058,23 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     while (pending.length > 0 && pending[0].ms <= ms) pending.shift().fn(motionCx);
   };
   const idsWith = (tree, prefix) => collectIds(tree).filter((id) => id.startsWith(prefix));
-  const prevThreads = JSON.parse(JSON.stringify(core.getState().threads));
+  const prevSessions = JSON.parse(JSON.stringify(core.getState().sessions));
   const prevCollapsed = { ...(core.getState().ui.collapsedSections || {}) };
   try {
     core.mutateState((d) => {
       d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
-      d.threads.tb1 = { ...d.threads.tb1, settled: false, settledAt: null, pinnedAt: null, snoozedUntil: null };
-      d.threads.tb4 = { ...d.threads.tb4, snoozedUntil: Date.now() + 3600000, wokeFromSnooze: false };
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+        shelf: "active",
+        settledAt: null,
+        pinnedAt: null,
+        snoozedUntil: null,
+      });
+      d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+        shelf: "snoozed",
+        snoozedUntil: Date.now() + 3600000,
+        wake: null,
+        primaryAttention: null,
+      });
     });
     getTree();
     getTree();
@@ -1924,7 +2082,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     // Background: the snooze ends on its own -> the row arrives in Needs attention without flying.
     core.mutateState((d) => {
-      d.threads.tb4 = { ...d.threads.tb4, snoozedUntil: null, wokeFromSnooze: true };
+      d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+        shelf: "active",
+        snoozedUntil: null,
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+      });
     });
     let tree = getTree();
     const landingStart = findById(tree, "sb-pos-tb4").node;
@@ -2001,7 +2163,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     // Removal (archived from elsewhere): an inert copy fades out where the row was.
     core.mutateState((d) => {
-      d.threads.tb4 = { ...d.threads.tb4, archivedAt: Date.now() };
+      d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+        shelf: "archived",
+        archivedAt: Date.now(),
+        wake: null,
+        primaryAttention: null,
+      });
     });
     tree = getTree();
     const ghostIds = idsWith(tree, "sb-ghost-tb4-");
@@ -2024,13 +2191,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     // action and a background change reach the same render.
     host.shared.set("keep.userShelfMoves", { tb2: { at: Date.now(), secs: ["attn"] } });
     core.mutateState((d) => {
-      d.threads.tb2 = {
-        ...d.threads.tb2,
-        settled: true,
+      d.sessions.tb2 = mkSessionView({
+        ...d.sessions.tb2,
+        shelf: "settled",
         settledAt: Date.now(),
         settledWhileWorking: true,
-        lastStatus: "working",
-      };
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        primaryAttention: null,
+      });
     });
     tree = getTree();
     assert.ok(view._moves.get("tb2"), "Working row moving to Settled plans a move");
@@ -2045,7 +2215,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     getTree();
     getTree();
     core.mutateState((d) => {
-      d.threads.tb2 = { ...d.threads.tb2, settled: false, settledAt: null, settledWhileWorking: false };
+      d.sessions.tb2 = mkSessionView({
+        ...d.sessions.tb2,
+        shelf: "active",
+        settledAt: null,
+        settledWhileWorking: false,
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+      });
     });
     tree = getTree();
     // The copy sits in a non-scrolling layer over the Settled body, which GPUI clips as the
@@ -2067,13 +2245,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     // in an 82 px body, scrolled 32 px. The copy starts where the row showed (76 - 32 = 44 px),
     // not at its content position, and keeps the old viewport's crop.
     core.mutateState((d) => {
-      d.threads.tb2 = {
-        ...d.threads.tb2,
-        settled: true,
+      d.sessions.tb2 = mkSessionView({
+        ...d.sessions.tb2,
+        shelf: "settled",
         settledAt: Date.now(),
         settledWhileWorking: true,
-        lastStatus: "working",
-      };
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        primaryAttention: null,
+      });
     });
     view.viewH = 200;
     view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
@@ -2089,7 +2270,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         .filter(([, slot]) => slot.container === "shelf:settled")
         .sort((a, b) => b[1].y - a[1].y)[0];
       core.mutateState((d) => {
-        d.threads[bottomId] = { ...d.threads[bottomId], archivedAt: Date.now() };
+        d.sessions[bottomId] = mkSessionView({ ...d.sessions[bottomId], shelf: "archived", archivedAt: Date.now() });
       });
       tree = getTree();
       assert.equal(view._motionGeom.get("shelf:settled")?.scrolls, false, "Two rows fit, so the shelf stops scrolling");
@@ -2140,7 +2321,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   } finally {
     pending.length = 0;
     core.mutateState((d) => {
-      d.threads = prevThreads;
+      d.sessions = prevSessions;
       d.ui.collapsedSections = prevCollapsed;
       d.ui.searchQuery = "";
     });
@@ -2158,7 +2339,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     // 5a) settled + unloaded with keep-dormant mounted suppresses keep-banner (single top bar only)
     host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
     assert.equal(
-      core.computeBannerModel().visible,
+      core.resolveBannerViewModel().visible,
       false,
       "keep-banner suppressed when keep-dormant renders settled thread"
     );
@@ -2190,16 +2371,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     // Reset tb4 snooze for dormant snooze check (clear outbox wake patch first)
     host.shared.set("keep.rpcOutbox", []);
     core.mutateState((d) => {
-      if (d.threads.tb4) {
-        d.threads.tb4.snoozedUntil = Date.now() + 3600000;
-        d.threads.tb4.wokeFromSnooze = false;
-        d.threads.tb4.settled = false;
+      if (d.sessions.tb4) {
+        d.sessions.tb4 = mkSessionView({
+          ...d.sessions.tb4,
+          shelf: "snoozed",
+          snoozedUntil: Date.now() + 3600000,
+          wake: null,
+          primaryAttention: null,
+          settledAt: null,
+        });
       }
     });
     host.panes = host.panes.map((p) =>
       p.tab === "tb4" ? { pane: "p4", tab: "tb4", mod: "keep-dormant", cwd: "/tmp/alpha" } : p
     );
-    assert.equal(core.computeBannerModel().visible, false, "keep-banner suppressed on dormant snoozed thread");
+    assert.equal(core.resolveBannerViewModel().visible, false, "keep-banner suppressed on dormant snoozed thread");
     assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hides while keep-dormant handles snoozed state");
     const { view: dmSnzView, cx: dmSnzCx } = mountView("keep-dormant", {
       overlay: "self-keep-dormant-snoozed",
@@ -2261,12 +2447,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   assert.ok(collectText(dtTree).includes(core.t("details.wtLinked")), "Details shows the parent's linked checkout");
   const previousFocus = host.focused;
-  const previousLiveViews = core.getState().liveViews;
+  const previousTb1Children = core.getState().sessions.tb1?.children;
   core.mutateState((d) => {
-    d.liveViews = {
-      ...d.liveViews,
-      tb1: { children: { items: [{ address: "detail-child", cwd: "/tmp/details-child", machine: null }] } },
-    };
+    if (d.sessions.tb1) {
+      d.sessions.tb1 = {
+        ...d.sessions.tb1,
+        children: {
+          ...d.sessions.tb1.children,
+          items: [{ address: "detail-child", cwd: "/tmp/details-child", machine: null }],
+        },
+      };
+    }
     d.gitCache["local::/tmp/details-child"] = { isGit: true, isWorktree: false };
   });
   host.focused = { ...previousFocus, shown: "detail-child" };
@@ -2279,7 +2470,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.ok(collectIds(childDetails).includes("dt-open-ws"), "Details can open a local child's folder");
   host.focused = previousFocus;
   core.mutateState((d) => {
-    d.liveViews = previousLiveViews;
+    if (d.sessions.tb1 && previousTb1Children) d.sessions.tb1.children = previousTb1Children;
     delete d.gitCache["local::/tmp/details-child"];
   });
   for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
@@ -2292,7 +2483,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
 // --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details "Since" row, header pill tooltip ---
 {
-  const prev = { panes: host.panes, terminals: host.terminals, agents: host.agents };
+  const prev = {
+    panes: host.panes,
+    terminals: host.terminals,
+    agents: host.agents,
+    sessions: JSON.parse(JSON.stringify(core.getState().sessions)),
+  };
   const blockedSince = Date.now() - 5 * 60_000 - 5_000;
   // term1 blocks; with othersIdle the working fixture thread (term2) goes idle so only the wait age ticks.
   const block = (since, { othersIdle = false } = {}) => {
@@ -2304,6 +2500,22 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       status: st(a.address, a.status),
       ...(a.address === "term1" ? { since } : {}),
     }));
+    core.mutateState((d) => {
+      if (d.sessions.tb1) {
+        d.sessions.tb1 = patchSessionView(prev.sessions.tb1, {
+          ownActivity: "pending_approval",
+          isWorkingEffective: false,
+          sinceMs: since ?? null,
+        });
+      }
+      if (d.sessions.tb2) {
+        d.sessions.tb2 = patchSessionView(prev.sessions.tb2, {
+          ownActivity: othersIdle ? "idle" : "working",
+          isWorkingEffective: !othersIdle,
+          workingSince: othersIdle ? null : (prev.sessions.tb2?.workingSince ?? Date.now() - 2000),
+        });
+      }
+    });
   };
   try {
     resetLayout({ panelTab: "details", panelHidden: false });
@@ -2361,6 +2573,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.panes = prev.panes;
     host.terminals = prev.terminals;
     host.agents = prev.agents;
+    core.mutateState((d) => {
+      d.sessions = prev.sessions;
+    });
     resetLayout({ panelTab: "diff", panelHidden: false });
   }
 }
@@ -3991,16 +4206,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           "local-1": {
             head_seq: 1,
             projects: {},
-            threads: { tb1: { id: "tb1", spaceId: "sp1", unloaded: false, settled: false } },
+            sessions: { tb1: mkSessionView({ id: "tb1", spaceId: "sp1", residency: "live", shelf: "active" }) },
             settings: {},
           },
         },
         peers: [],
       };
     }
-    if (method === "thread.unload") {
+    if (method === "session.unload") {
       if (refuseUnload) return { unloaded: false };
-      return { unloaded: true, thread: { id: "tb1", spaceId: "sp1", unloaded: true, settled: false } };
+      return {
+        unloaded: true,
+        session: mkSessionView({ id: "tb1", spaceId: "sp1", residency: "unloaded", shelf: "active" }),
+      };
     }
     return { ok: true };
   };
@@ -4008,10 +4226,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   await flushAsync();
   await new Promise((r) => setTimeout(r, 30));
   core.mutateState((d) => {
-    d.liveViews = {
-      ...d.liveViews,
-      tb1: { children: { items: [{ address: "idle-child", status: "idle", termState: "running" }] } },
-    };
+    if (d.sessions.tb1) {
+      d.sessions.tb1 = {
+        ...d.sessions.tb1,
+        children: {
+          ...d.sessions.tb1.children,
+          items: [{ address: "idle-child", status: "idle", termState: "running" }],
+        },
+      };
+    }
   });
   assert.equal(await core.unloadThread("tb1"), false, "a live idle child can block explicit unload");
   const unloadWarning = host.notifications.at(-1);
@@ -4041,8 +4264,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   await flushAsync();
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(
-    cmUnloadRpc.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb1"),
-    "cm-mem-* dispatches thread.unload RPC"
+    cmUnloadRpc.some((c) => c.method === "session.unload" && c.params?.tab_id === "tb1"),
+    "cm-mem-* dispatches session.unload RPC"
   );
   assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* closes overlay after unloadThread resolves");
   cmMemView.close?.();
@@ -4769,15 +4992,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.terminals.push({ address: "term-del-qa", status: "idle", turn: 1 });
     core.mutateState((d) => {
       const now = Date.now();
-      d.threads["tb-del-qa"] = {
+      d.sessions["tb-del-qa"] = mkSessionView({
+        now,
         id: "tb-del-qa",
         spaceId: "sp1",
         title: "Delete QA",
-        lastStatus: "idle",
+        ownActivity: "idle",
         lastActivityAt: now,
         createdAt: now,
         updatedAt: now,
-      };
+      });
     });
     const {
       view: cfDelView,
@@ -4810,7 +5034,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.panes = prevDelPanes;
     host.terminals = prevDelTerms;
     core.mutateState((d) => {
-      delete d.threads["tb-del-qa"];
+      delete d.sessions["tb-del-qa"];
     });
   }
 
@@ -5224,7 +5448,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // Thread context menu shows cm-reset-title only when titleSource === 'manual'
   core.mutateState((d) => {
-    d.threads.tb1 = { ...(d.threads.tb1 || { id: "tb1" }), titleSource: "manual", title: "Locked" };
+    d.sessions.tb1 = mkSessionView({ ...(d.sessions.tb1 || { id: "tb1" }), titleSource: "manual", title: "Locked" });
   });
   const { view: cmManualView, cx: cmManualCx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1" });
   assert.ok(
@@ -5232,7 +5456,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "Context menu shows Restore auto title when manual"
   );
 
-  // keep-dormant recovers remote cwd/branch/title from props().snapshot & space fallback even when st.threads lacks prefixed key
+  // keep-dormant recovers remote cwd/branch/title from props().snapshot & space fallback even when st.sessions lacks prefixed key
   const { view: dmRemView, cx: dmRemCx } = mountView("keep-dormant", {
     tabId: "devbox/tb-remote-missing",
     snapshot: {
@@ -5251,12 +5475,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // keep-dormant preserves explicit manual title starting with "π"
   core.mutateState((d) => {
-    d.threads["tb-pi-manual"] = {
+    d.sessions["tb-pi-manual"] = mkSessionView({
       id: "tb-pi-manual",
       spaceId: "sp1",
       title: "π calculations",
       titleSource: "manual",
-    };
+    });
   });
   const { view: dmPiView, cx: dmPiCx } = mountView("keep-dormant", {
     tabId: "tb-pi-manual",
@@ -5527,16 +5751,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           snapshot: {
             head_seq: 10,
             projects: {},
-            threads: {
-              "tb-inbox-sleep": {
+            sessions: {
+              "tb-inbox-sleep": mkSessionView({
                 id: "tb-inbox-sleep",
                 spaceId: "sp-sleep-ui",
                 title: "Sleepy Active",
-                settled: false,
-                unloaded: true,
-                dormantPaneSynced: true,
-                lastStatus: "idle",
-              },
+                shelf: "active",
+                residency: "unloaded",
+                ownActivity: "idle",
+              }),
             },
             deleted_tabs: ["tb-deleted-ui"],
             settings: {},
@@ -5567,7 +5790,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.terminals = prevTermsUi;
       host.agents = prevAgentsUi;
       core.mutateState((d) => {
-        delete d.threads["tb-inbox-sleep"];
+        delete d.sessions["tb-inbox-sleep"];
         d.ui.viewingSettledTab = prevActUi;
       });
     }
@@ -5945,21 +6168,22 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           "local-1": {
             head_seq: 1,
             projects: {},
-            threads: {
-              tb3: {
+            sessions: {
+              tb3: mkSessionView({
                 id: "tb3",
                 spaceId: "sp1",
-                settled: true,
-                unloaded: true,
+                shelf: "settled",
+                residency: "unloaded",
                 settledAt: Date.now() - 5000,
+                transcriptId: "sess-tb3",
                 snapshot: {
                   tabId: "tb3",
                   title: "Settled Tab",
                   cwd: "/tmp/alpha",
                   agent: "claude",
-                  sessionId: "sess-tb3",
+                  transcriptId: "sess-tb3",
                 },
-              },
+              }),
             },
             settings: {},
           },
@@ -5967,10 +6191,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         peers: [],
       };
     }
-    if (method === "thread.resume") {
+    if (method === "session.resume") {
       return {
         resumed: true,
-        thread: { id: "tb3", spaceId: "sp1", settled: false, unloaded: false },
+        session: mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" }),
       };
     }
     return { ok: true };
@@ -6008,8 +6232,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   await flushAsync();
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(
-    dmResumeRpc.some((c) => c.method === "thread.resume" && c.params?.tab_id === "tb3" && c.params?.unsettle === true),
-    "dormant-resume-primary dispatches single compound thread.resume { unsettle: true }"
+    dmResumeRpc.some((c) => c.method === "session.resume" && c.params?.tab_id === "tb3" && c.params?.unsettle === true),
+    "dormant-resume-primary dispatches single compound session.resume { unsettle: true }"
   );
   assert.equal(
     host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length,
@@ -6050,30 +6274,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         { address: "t-ord-2", status: "idle", state: "running", turn: 1 },
       ];
       core.mutateState((d) => {
-        d.threads["tb-newer-act"] = {
+        d.sessions["tb-newer-act"] = mkSessionView({
+          now: baseNow,
           id: "tb-newer-act",
           spaceId: "sp-ord",
           title: "Newer Act",
-          lastStatus: "idle",
+          ownActivity: "idle",
           lastTurn: 2,
           seenTurn: 2,
           unread: false,
           lastActivityAt: baseNow - 60_000,
           updatedAt: baseNow - 60_000,
           createdAt: baseNow - 120_000,
-        };
-        d.threads["tb-older-act"] = {
+        });
+        d.sessions["tb-older-act"] = mkSessionView({
+          now: baseNow,
           id: "tb-older-act",
           spaceId: "sp-ord",
           title: "Older Act",
-          lastStatus: "idle",
+          ownActivity: "idle",
           lastTurn: 1,
           seenTurn: 1,
           unread: false,
           lastActivityAt: baseNow - 3_600_000,
           updatedAt: baseNow, // newer updatedAt must NOT override lastActivityAt sort order
           createdAt: baseNow - 180_000,
-        };
+        });
       });
       core.updateSettings({
         uxGroupAttention: false,
@@ -6099,8 +6325,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
       // Mark older thread unread=true + completed: must NOT jump above newer idle thread (#1A)
       core.mutateState((d) => {
-        d.threads["tb-older-act"].unread = true;
-        d.threads["tb-older-act"].lastStatus = "completed";
+        d.sessions["tb-older-act"] = mkSessionView({
+          ...d.sessions["tb-older-act"],
+          unread: true,
+          ownActivity: "completed",
+          effectiveActivity: "completed",
+        });
       });
       sbOrdView._modelCache = null;
       const ordTreeUnread = sbOrdView.render(sbOrdCx);
@@ -6125,6 +6355,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       // pending_approval (herdr terminal status 'blocked') DOES pin older urgent thread above newer idle in By Project
       host.panes[1].status = "blocked";
       host.terminals[1].status = "blocked";
+      core.mutateState((d) => {
+        d.sessions["tb-older-act"] = patchSessionView(d.sessions["tb-older-act"], {
+          ownActivity: "pending_approval",
+        });
+      });
       sbOrdView._modelCache = null;
       const ordTreeUrg = sbOrdView.render(sbOrdCx);
       const topNewUrg = findById(ordTreeUrg, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
@@ -6137,8 +6372,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.panes = prevPanesOrd;
       host.terminals = prevTermsOrd;
       core.mutateState((d) => {
-        delete d.threads["tb-newer-act"];
-        delete d.threads["tb-older-act"];
+        delete d.sessions["tb-newer-act"];
+        delete d.sessions["tb-older-act"];
       });
     }
   }
@@ -6148,13 +6383,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   core.settleThread("tb3", "manual");
   core.mutateState((d) => {
     d.ui.collapsedSections = { ...(d.ui.collapsedSections || {}), settled: false };
-    d.threads["tb3"] = {
-      ...(d.threads["tb3"] || { id: "tb3" }),
-      settled: true,
+    d.sessions["tb3"] = mkSessionView({
+      ...(d.sessions["tb3"] || { id: "tb3" }),
+      shelf: "settled",
       settledAt: Date.now() - 12_000,
-      unloaded: true,
+      residency: "unloaded",
       unloadedAt: Date.now() - 2_000,
-    };
+    });
   });
   host.panes = host.panes.map((p) =>
     p.tab === "tb3" ? { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/tmp/alpha" } : p
@@ -6186,7 +6421,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     if (method === "state.snapshot") {
       return {
         local_core_id: "local-1",
-        machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } },
+        machines: { "local-1": { snapshot: { projects: {}, sessions: {}, settings: {} } } },
         peers: [],
       };
     }
@@ -6269,16 +6504,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "blocked" } : ag
   );
   core.mutateState((d) => {
-    d.threads.tb1 = {
-      ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }),
-      lastStatus: "pending_approval",
-      settled: false,
-    };
-    d.threads.tb2 = {
-      ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }),
-      lastStatus: "pending_approval",
-      settled: false,
-    };
+    d.sessions.tb1 = mkSessionView({
+      ...(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }),
+      ownActivity: "pending_approval",
+      effectiveActivity: "pending_approval",
+      shelf: "active",
+    });
+    d.sessions.tb2 = mkSessionView({
+      ...(d.sessions.tb2 || { id: "tb2", spaceId: "sp1" }),
+      ownActivity: "pending_approval",
+      effectiveActivity: "pending_approval",
+      isWorkingEffective: false,
+      shelf: "active",
+    });
     d.ui.projectFilter = "repo:local:/tmp/alpha/.git";
   });
   sbNarrowView._modelCache = null;
@@ -6444,15 +6682,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         machines: {
           "local-1": {
             projects: {},
-            threads: {
-              tb3: {
+            sessions: {
+              tb3: mkSessionView({
                 id: "tb3",
                 spaceId: "sp1",
                 title: "Settled Thread",
-                settled: true,
-                unloaded: true,
+                shelf: "settled",
+                residency: "unloaded",
                 unloadedAt: Date.now() - 30000,
-              },
+              }),
             },
             settings: {},
           },
@@ -6460,7 +6698,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         peers: [],
       };
     }
-    if (method === "thread.resume") {
+    if (method === "session.resume") {
       signalCtxResumeStarted?.();
       await new Promise((res) => {
         releaseCtxResume = res;
@@ -6512,7 +6750,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     if (method === "state.snapshot")
       return {
         local_core_id: "local-1",
-        machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } },
+        machines: { "local-1": { snapshot: { projects: {}, sessions: {}, settings: {} } } },
         peers: [],
       };
     return {};
@@ -6560,15 +6798,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         machines: {
           "local-1": {
             projects: {},
-            threads: {
-              tb3: {
+            sessions: {
+              tb3: mkSessionView({
                 id: "tb3",
                 spaceId: "sp1",
                 title: "Settled Thread",
-                settled: true,
-                unloaded: true,
+                shelf: "settled",
+                residency: "unloaded",
                 unloadedAt: Date.now() - 30000,
-              },
+              }),
             },
             settings: { autoResumeOnUnsettle: true },
           },
@@ -6576,7 +6814,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         peers: [],
       };
     }
-    if (method === "thread.pin") {
+    if (method === "session.pin") {
       sigPinResume?.();
       await new Promise((res) => {
         releasePinResume = res;
@@ -6584,14 +6822,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       return {
         ok: true,
         resumed: true,
-        thread: {
+        session: mkSessionView({
           id: "tb3",
           spaceId: "sp1",
           title: "Settled Thread",
-          settled: false,
-          unloaded: false,
+          shelf: "pinned",
+          residency: "live",
           pinnedAt: Date.now(),
-        },
+        }),
       };
     }
     return {};
@@ -6737,8 +6975,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // F-10: Settled banner displays live status suffix
   core.mutateState((d) => {
-    d.threads.tb1.settled = true;
-    d.threads.tb1.settledAt = Date.now() - 120_000;
+    d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+      shelf: "settled",
+      settledAt: Date.now() - 120_000,
+      ownActivity: "pending_approval",
+    });
   });
   host.panes[0].status = "blocked";
   host.terminals[0].status = "blocked";
@@ -6748,7 +6989,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.ok(bnTxt.includes("Pending Approval"), `F-10: Settled banner renders live status suffix (got: ${bnTxt})`);
   bnView.close?.();
   core.mutateState((d) => {
-    d.threads.tb1.settled = false;
+    d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+      shelf: "active",
+      settledAt: null,
+      ownActivity: "idle",
+    });
   });
   host.panes[0].status = "idle";
   host.terminals[0].status = "idle";
@@ -6834,13 +7079,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           "local-1": {
             head_seq: 99,
             projects: {},
-            threads: {
-              "tb-arch-keep": {
+            sessions: {
+              "tb-arch-keep": mkSessionView({
                 id: "tb-arch-keep",
                 spaceId: "sp-x",
                 title: "Kept Arch",
+                shelf: "archived",
                 archivedAt: Date.now() - 1000,
-              },
+              }),
             },
             deleted_tabs: ["tb-arch-del"],
             settings: {},
@@ -6852,7 +7098,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     return {};
   };
   core.startDaemonSync(makeCx());
-  for (let i = 0; i < 20 && !core.getState().threads["tb-arch-keep"]; i++) {
+  for (let i = 0; i < 20 && !core.getState().sessions["tb-arch-keep"]; i++) {
     await flushAsync();
     await new Promise((r) => setTimeout(r, 15));
   }
@@ -6862,12 +7108,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "F-26: deleted_tabs mirrored into shared keep.pendingDeletedTabs across isolates"
   );
   core.mutateState((d) => {
-    d.threads["tb-arch-del"] = {
+    d.sessions["tb-arch-del"] = mkSessionView({
       id: "tb-arch-del",
       spaceId: "sp-x",
       title: "Deleted Arch",
+      shelf: "archived",
       archivedAt: Date.now() - 1000,
-    };
+    });
   });
   const { view: setArchView, cx: setArchCx } = mountView("keep-settings", { tab: "archived" });
   const setArchTree = setArchView.render(setArchCx);
@@ -6893,8 +7140,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   sbArchView.close?.();
   setArchView.close?.();
   core.mutateState((d) => {
-    delete d.threads["tb-arch-keep"];
-    delete d.threads["tb-arch-del"];
+    delete d.sessions["tb-arch-keep"];
+    delete d.sessions["tb-arch-del"];
   });
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = prevWsArch;
@@ -7046,7 +7293,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   cmRenView.renameInput.set_value("Inactive Renamed Title");
   cmRenView.renameInput.emit("submit", {}, cmRenCx);
   assert.equal(
-    core.getState().threads.tb3?.title,
+    core.getState().sessions.tb3?.title,
     "Inactive Renamed Title",
     "F-34: context menu inline rename updates inactive thread title"
   );
@@ -7324,134 +7571,174 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     // Session notices the host never posts: sub-agents needing the person, snoozes running out
     {
-      const childView = (status, address = "child-1") => ({
-        tabId: "tb2",
-        effectiveStatus: status,
-        attentionSource: "child",
-        children: { items: [{ address, status }] },
+      const childView = (status, address = "child-1", extra = {}) =>
+        mkSessionView({
+          id: "tb2",
+          ownActivity: "idle",
+          effectiveActivity: status,
+          isWorkingEffective: false,
+          primaryAttention: {
+            kind: status,
+            source: "child",
+            urgencyRank: 6,
+            elevatesInActive: true,
+            childAddress: address,
+            sinceMs: null,
+          },
+          children: {
+            total: 1,
+            working: 0,
+            attention: 1,
+            failed: status === "failed" ? 1 : 0,
+            done: 0,
+            idle: 0,
+            hasActive: true,
+            hasCrossProject: false,
+            items: [{ address, status, termState: "running" }],
+          },
+          ...extra,
+        });
+      const quiet = mkSessionView({
+        id: "tb2",
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        primaryAttention: null,
       });
-      const quiet = { tabId: "tb2", effectiveStatus: "working", attentionSource: "none", children: { items: [] } };
+      const snoozedView = mkSessionView({
+        id: "tb2",
+        shelf: "snoozed",
+        snoozedUntil: Date.now() + 3600000,
+        ownActivity: "idle",
+        effectiveActivity: "idle",
+        primaryAttention: null,
+      });
+      const wokeView = (seq = 1) =>
+        mkSessionView({
+          id: "tb2",
+          shelf: "active",
+          snoozedUntil: null,
+          ownActivity: "idle",
+          effectiveActivity: "idle",
+          wake: { seq, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+          primaryAttention: {
+            kind: "woke",
+            source: "system",
+            urgencyRank: 3,
+            elevatesInActive: true,
+            childAddress: null,
+            sinceMs: null,
+          },
+        });
       // Results come from the module's VM realm: compare as plain JSON.
       const diffSessionNotices = (...args) => JSON.parse(JSON.stringify(core.diffSessionNotices(...args)));
-      let r = diffSessionNotices(null, { tb2: childView("pending_approval") }, {});
+      let r = diffSessionNotices(null, { tb2: childView("pending_approval") });
       assert.deepEqual(r.notices, [], "the first look only sets a baseline");
-      r = diffSessionNotices({ tb2: "" }, { tb2: childView("pending_approval") }, {});
+      r = diffSessionNotices({ tb2: "" }, { tb2: childView("pending_approval") });
       assert.deepEqual(
         r.notices,
         [{ tabId: "tb2", status: "approve", subAgent: true, terminal: "child-1" }],
         "a sub-agent becoming blocked is news"
       );
-      assert.deepEqual(diffSessionNotices(r.next, { tb2: childView("pending_approval") }, {}).notices, []);
+      assert.deepEqual(diffSessionNotices(r.next, { tb2: childView("pending_approval") }).notices, []);
       assert.equal(
-        diffSessionNotices(r.next, { tb2: childView("awaiting_input") }, {}).notices[0]?.status,
+        diffSessionNotices(r.next, { tb2: childView("awaiting_input") }).notices[0]?.status,
         "input",
         "a sub-agent switching to a question is news again"
       );
       assert.deepEqual(
-        diffSessionNotices({}, { tb2: childView("failed") }, {}).notices,
+        diffSessionNotices({}, { tb2: childView("failed") }).notices,
         [],
         "a tab seen for the first time (new machine, new thread) only sets a baseline"
       );
       assert.deepEqual(
-        diffSessionNotices({ tb2: "" }, { tb2: childView("failed") }, { tb2: { archivedAt: 1 } }).notices,
+        diffSessionNotices({ tb2: "" }, { tb2: childView("failed", "child-1", { shelf: "archived", archivedAt: 1 }) })
+          .notices,
         [],
         "archived threads stay quiet"
       );
       assert.deepEqual(
+        diffSessionNotices({ tb2: "snoozed" }, { tb2: wokeView(1) }).notices,
+        [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
+        "a snooze running out is news once SessionView carries TimerExpired wake"
+      );
+      assert.deepEqual(
         diffSessionNotices(
           { tb2: "snoozed" },
-          { tb2: { ...quiet, effectiveStatus: "idle", effectiveShelf: "active", attentionReason: "woke", urgency: 1 } },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        ).notices,
-        [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
-        "a snooze running out is news once liveViews confirms attentionReason=woke"
-      );
-      assert.deepEqual(
-        diffSessionNotices({ tb9: "" }, {}, { tb9: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
-        [],
-        "a wake does not fire from thread metadata before liveViews arrives"
-      );
-      assert.deepEqual(
-        diffSessionNotices(
-          { tb2: "" },
-          { tb2: { ...quiet, effectiveStatus: "pending_approval", attentionSource: "self" } },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+          {
+            tb2: mkSessionView({
+              id: "tb2",
+              shelf: "active",
+              snoozedUntil: null,
+              ownActivity: "pending_approval",
+              effectiveActivity: "pending_approval",
+              wake: { seq: 1, origin: { kind: "escalated" }, wokeAtMs: 100 },
+              primaryAttention: {
+                kind: "pending_approval",
+                source: "self",
+                urgencyRank: 6,
+                elevatesInActive: true,
+                childAddress: null,
+                sinceMs: null,
+              },
+            }),
+          }
         ).notices,
         [],
         "a wake caused by the agent itself needing you is left to the host's own toast"
       );
 
-      // QA-01: torn read on sub-agent wake (state.patch arrives before live.updated) for question & crash
+      // Child masking TimerExpired wake (1A) for question & crash
       {
-        const snoozedView = {
-          tabId: "tb2",
-          effectiveStatus: "idle",
-          effectiveShelf: "snoozed",
-          attentionSource: "none",
-          children: { items: [] },
-        };
-        const base = diffSessionNotices(
-          null,
-          { tb2: snoozedView },
-          { tb2: { wokeFromSnooze: false, snoozedUntil: 5 } }
-        );
-        const torn = diffSessionNotices(
-          base.next,
-          { tb2: snoozedView },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
-        assert.deepEqual(
-          torn.notices,
-          [],
-          "QA-01: torn read with stale snoozed liveView must not emit woke before live.updated arrives"
-        );
-        const arrivedQ = diffSessionNotices(
-          torn.next,
-          { tb2: childView("awaiting_input", "child-q") },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        const base = diffSessionNotices(null, { tb2: snoozedView });
+        const arrivedQ = diffSessionNotices(base.next, {
+          tb2: childView("awaiting_input", "child-q", {
+            wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+          }),
+        });
         assert.deepEqual(
           arrivedQ.notices,
           [{ tabId: "tb2", status: "input", subAgent: true, terminal: "child-q" }],
-          "QA-01: sub-agent question after torn read emits exactly one child notice"
+          "QA-01: sub-agent question while woken emits child notice and remembers timer_expired wake"
         );
-        assert.equal(arrivedQ.next.tb2, "woke|child:awaiting_input:child-q");
+        assert.equal(arrivedQ.next.tb2, "woke:1|child:awaiting_input:child-q");
 
-        const failedView = {
-          tabId: "tb2",
-          effectiveStatus: "failed",
-          effectiveShelf: "active",
-          attentionSource: "child",
-          children: { items: [] },
-          recentFailedChildren: [{ address: "child-f", status: "failed" }],
-        };
-        const arrivedF = diffSessionNotices(
-          torn.next,
-          { tb2: failedView },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        const failedView = mkSessionView({
+          id: "tb2",
+          ownActivity: "idle",
+          effectiveActivity: "failed",
+          wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+          primaryAttention: {
+            kind: "failed",
+            source: "child",
+            urgencyRank: 4,
+            elevatesInActive: true,
+            childAddress: "child-f",
+            sinceMs: null,
+          },
+          children: {
+            total: 0,
+            working: 0,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            hasActive: false,
+            hasCrossProject: false,
+            items: [],
+          },
+          recentFailedChildren: [{ address: "child-f", status: "failed", termState: "finished" }],
+        });
+        const arrivedF = diffSessionNotices(base.next, { tb2: failedView });
         assert.deepEqual(
           arrivedF.notices,
           [{ tabId: "tb2", status: "fail", subAgent: true, terminal: null }],
-          "QA-01: ended failed child (recentFailedChildren) after torn read emits one child fail notice"
+          "QA-01: ended failed child (recentFailedChildren) emits one child fail notice"
         );
-        assert.equal(arrivedF.next.tb2, "woke|child:failed:child-f");
+        assert.equal(arrivedF.next.tb2, "woke:1|child:failed:child-f");
 
-        // QA-02: child clears back to idle while wokeFromSnooze remains true -> no delayed woke toast
-        const wokeAfterClearView = {
-          tabId: "tb2",
-          effectiveStatus: "idle",
-          effectiveShelf: "active",
-          attentionReason: "woke",
-          attentionSource: "none",
-          urgency: 1,
-          children: { items: [] },
-        };
-        const cleared = diffSessionNotices(
-          arrivedQ.next,
-          { tb2: wokeAfterClearView },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        // QA-02: child clears back to idle while TimerExpired remains -> no delayed woke toast
+        const cleared = diffSessionNotices(arrivedQ.next, { tb2: wokeView(1) });
         assert.deepEqual(
           cleared.notices,
           [],
@@ -7459,135 +7746,84 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         );
 
         // QA-02: startup baseline when already woken with blocked child -> clearing emits no delayed woke
-        const startupBase = diffSessionNotices(
-          null,
-          { tb2: childView("awaiting_input", "child-q") },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        const startupBase = diffSessionNotices(null, {
+          tb2: childView("awaiting_input", "child-q", {
+            wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+          }),
+        });
         assert.deepEqual(startupBase.notices, []);
         assert.deepEqual(
-          diffSessionNotices(
-            startupBase.next,
-            { tb2: wokeAfterClearView },
-            { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-          ).notices,
+          diffSessionNotices(startupBase.next, { tb2: wokeView(1) }).notices,
           [],
           "QA-02: startup baseline with blocked woken child remembers wake across clear"
         );
 
-        // QA-03: self-wake torn read -> self attention -> clears to idle -> zero Keep toasts throughout
-        const selfTorn = diffSessionNotices(
-          base.next,
-          { tb2: snoozedView },
-          { tb2: { lastStatus: "pending_approval", wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
-        assert.deepEqual(selfTorn.notices, [], "QA-03: self-wake torn read emits 0 Keep toasts");
-        const selfLive = diffSessionNotices(
-          selfTorn.next,
-          { tb2: { ...quiet, effectiveStatus: "pending_approval", effectiveShelf: "active", attentionSource: "self" } },
-          { tb2: { lastStatus: "pending_approval", wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        // QA-03: self attention while TimerExpired active -> clears to idle -> zero Keep toasts throughout
+        const selfLive = diffSessionNotices(base.next, {
+          tb2: mkSessionView({
+            id: "tb2",
+            ownActivity: "pending_approval",
+            effectiveActivity: "pending_approval",
+            wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "self",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: null,
+              sinceMs: null,
+            },
+          }),
+        });
         assert.deepEqual(selfLive.notices, [], "QA-03: self-wake live view emits 0 Keep toasts");
-        const selfCleared = diffSessionNotices(
-          selfLive.next,
-          { tb2: wokeAfterClearView },
-          { tb2: { lastStatus: "idle", wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        const selfCleared = diffSessionNotices(selfLive.next, { tb2: wokeView(1) });
         assert.deepEqual(selfCleared.notices, [], "QA-03: self-attention clearing emits 0 delayed woke toasts");
 
         // QA-04: dismiss_woke while child stays blocked does NOT re-emit duplicate child toast
-        const dismissedWhileBlocked = diffSessionNotices(
-          arrivedQ.next,
-          { tb2: childView("awaiting_input", "child-q") },
-          { tb2: { wokeFromSnooze: false, snoozedUntil: null } }
-        );
+        const dismissedWhileBlocked = diffSessionNotices(arrivedQ.next, {
+          tb2: childView("awaiting_input", "child-q", { wake: null }),
+        });
         assert.deepEqual(
           dismissedWhileBlocked.notices,
           [],
-          "QA-04: clearing wokeFromSnooze while child remains blocked must not duplicate child toast"
+          "QA-04: clearing wake while child remains blocked must not duplicate child toast"
         );
 
-        // QA-04: reverse-order arrival (live.updated before state.patch) + pure wake -> re-snooze -> expire
-        const reverseLiveFirst = diffSessionNotices(
-          base.next,
-          { tb2: childView("awaiting_input", "child-q") },
-          { tb2: { wokeFromSnooze: false, snoozedUntil: 5 } }
-        );
-        assert.deepEqual(
-          reverseLiveFirst.notices,
-          [{ tabId: "tb2", status: "input", subAgent: true, terminal: "child-q" }],
-          "QA-04: reverse-order live.updated arrival emits one child notice"
-        );
-        const reverseMetaSecond = diffSessionNotices(
-          reverseLiveFirst.next,
-          { tb2: childView("awaiting_input", "child-q") },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
-        assert.deepEqual(reverseMetaSecond.notices, [], "QA-04: trailing state.patch does not re-notify");
-        assert.deepEqual(
-          diffSessionNotices(
-            reverseMetaSecond.next,
-            { tb2: wokeAfterClearView },
-            { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-          ).notices,
-          [],
-          "QA-04: reverse-order arrival still suppresses delayed woke on clear"
-        );
-
-        // Pure wake -> re-snooze -> second timer expiry emits woke both times
-        const wake1 = diffSessionNotices(
-          base.next,
-          { tb2: wokeAfterClearView },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
-        );
+        // Pure wake -> re-snooze -> second timer expiry emits woke both times via wake.seq bump
+        const wake1 = diffSessionNotices(base.next, { tb2: wokeView(1) });
         assert.deepEqual(wake1.notices, [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }]);
-        const reSnoozed = diffSessionNotices(
-          wake1.next,
-          { tb2: snoozedView },
-          { tb2: { wokeFromSnooze: false, snoozedUntil: 99 } }
-        );
+        const reSnoozed = diffSessionNotices(wake1.next, { tb2: snoozedView });
         assert.deepEqual(reSnoozed.notices, []);
-        const wake2 = diffSessionNotices(
-          reSnoozed.next,
-          { tb2: wokeAfterClearView },
-          { tb2: { wokeFromSnooze: true, snoozedUntil: 99 } }
-        );
+        const wake2 = diffSessionNotices(reSnoozed.next, { tb2: wokeView(2) });
         assert.deepEqual(
           wake2.notices,
           [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
           "QA-04: second snooze expiry after re-snooze emits woke again"
         );
 
-        // Brief working pulse during auto-resume restore while wokeFromSnooze stays true
-        // must not re-emit a duplicate woke toast upon returning to idle.
-        const restoringWorking = diffSessionNotices(
-          wake2.next,
-          {
-            tb2: {
-              ...quiet,
-              effectiveStatus: "working",
-              effectiveShelf: "active",
-              attentionReason: null,
-              attentionSource: "none",
-              urgency: 0,
-            },
-          },
-          { tb2: { wokeFromSnooze: true, lastStatus: "working", snoozedUntil: null } }
-        );
+        // Brief working pulse during restore -> returning to idle with same wake.seq must not re-emit
+        const restoringWorking = diffSessionNotices(wake2.next, {
+          tb2: mkSessionView({
+            id: "tb2",
+            shelf: "active",
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+            wake: { seq: 2, origin: { kind: "timer_expired" }, wokeAtMs: 100 },
+            primaryAttention: null,
+          }),
+        });
         assert.deepEqual(restoringWorking.notices, []);
-        assert.equal(restoringWorking.next.tb2, "woke");
-        const backToIdle = diffSessionNotices(
-          restoringWorking.next,
-          { tb2: wokeAfterClearView },
-          { tb2: { wokeFromSnooze: true, lastStatus: "idle", snoozedUntil: null } }
-        );
+        assert.equal(restoringWorking.next.tb2, "woke:2");
+        const backToIdle = diffSessionNotices(restoringWorking.next, { tb2: wokeView(2) });
         assert.deepEqual(backToIdle.notices, [], "woke toast does not fire twice after brief working restore");
       }
 
       const savedFocused = host.focused;
+      const savedSessionsForNotices = JSON.parse(JSON.stringify(core.getState().sessions));
       const setViews = (views) =>
         core.mutateState((d) => {
-          d.liveViews = views;
+          d.sessions = views;
         });
       host.shared.set("keep.sessionNoticeSeen", null);
       host.notifications.length = 0;
@@ -7630,11 +7866,28 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       assert.equal(host.notifications.length, 2, "the session on screen is not announced");
       host.focused = savedFocused;
       setViews({
-        tb2: {
-          ...childView("failed"),
-          children: { items: [] },
+        tb2: patchSessionView(childView("failed"), {
+          primaryAttention: {
+            kind: "failed",
+            source: "child",
+            urgencyRank: 4,
+            elevatesInActive: true,
+            childAddress: "child-ended",
+            sinceMs: null,
+          },
+          children: {
+            total: 0,
+            working: 0,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            hasActive: false,
+            hasCrossProject: false,
+            items: [],
+          },
           recentFailedChildren: [{ address: "child-ended", status: "failed", termState: "finished" }],
-        },
+        }),
       });
       core.syncSessionNotices();
       assert.equal(host.notifications.length, 3);
@@ -7740,59 +7993,79 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           { address: "peer/t-peer", app: "claude", status: "done" },
         ];
         host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
-        core.mutateState((d) => {
-          d.threads = {
-            "tb-parent": { id: "tb-parent", title: "Parent Alpha", lastKnownAgent: "claude" },
-            "peer/tb-peer": { id: "peer/tb-peer", title: "Peer Parent", lastKnownAgent: "claude" },
-            "tb-other": { id: "tb-other", title: "Focused Beta", lastKnownAgent: "shell" },
-          };
-        });
+        const baseSessionsSub = {
+          "tb-parent": mkSessionView({
+            id: "tb-parent",
+            spaceId: "sp-parent",
+            title: "Parent Alpha",
+            lastKnownAgent: "claude",
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+          }),
+          "peer/tb-peer": mkSessionView({
+            id: "peer/tb-peer",
+            spaceId: "sp-peer",
+            machine: "peer",
+            title: "Peer Parent",
+            lastKnownAgent: "claude",
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+          }),
+          "tb-other": mkSessionView({
+            id: "tb-other",
+            spaceId: "sp-other",
+            title: "Focused Beta",
+            lastKnownAgent: "shell",
+          }),
+        };
 
         // Baseline sync
         host.shared.set("keep.sessionNoticeSeen", null);
         host.notifications.length = 0;
-        setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "working",
-            attentionSource: "none",
-            children: { items: [] },
-          },
-          "peer/tb-peer": {
-            tabId: "peer/tb-peer",
-            effectiveStatus: "working",
-            attentionSource: "none",
-            children: { items: [] },
-          },
-        });
+        setViews(baseSessionsSub);
         core.syncSessionNotices();
         assert.equal(host.notifications.length, 0);
 
         // QA-01: Local live sub-agent shows sub-agent name + parent title + sub-agent icon
         setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "pending_approval",
-            attentionSource: "child",
+          ...baseSessionsSub,
+          "tb-parent": mkSessionView({
+            ...baseSessionsSub["tb-parent"],
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "t-child-codex",
+              sinceMs: null,
+            },
             children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
               items: [
                 {
                   address: "t-child-codex",
                   name: "worker-codex",
                   agent: "codex",
                   status: "pending_approval",
+                  termState: "running",
                   projectName: "alpha",
                   machine: null,
                 },
               ],
             },
-          },
-          "peer/tb-peer": {
-            tabId: "peer/tb-peer",
-            effectiveStatus: "working",
-            attentionSource: "none",
-            children: { items: [] },
-          },
+          }),
         });
         core.syncSessionNotices();
         assert.equal(host.notifications.length, 1);
@@ -7827,31 +8100,75 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
         // QA-02: SSH-peer live sub-agent + cross-project place + click focus
         setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "pending_approval",
-            attentionSource: "child",
-            children: {
-              items: [{ address: "t-child-codex", name: "worker-codex", agent: "codex", status: "pending_approval" }],
+          ...baseSessionsSub,
+          "tb-parent": mkSessionView({
+            ...baseSessionsSub["tb-parent"],
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "t-child-codex",
+              sinceMs: null,
             },
-          },
-          "peer/tb-peer": {
-            tabId: "peer/tb-peer",
-            effectiveStatus: "awaiting_input",
-            attentionSource: "child",
             children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
+              items: [
+                {
+                  address: "t-child-codex",
+                  name: "worker-codex",
+                  agent: "codex",
+                  status: "pending_approval",
+                  termState: "running",
+                },
+              ],
+            },
+          }),
+          "peer/tb-peer": mkSessionView({
+            ...baseSessionsSub["peer/tb-peer"],
+            ownActivity: "idle",
+            effectiveActivity: "awaiting_input",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "awaiting_input",
+              source: "child",
+              urgencyRank: 5,
+              elevatesInActive: true,
+              childAddress: "peer/t-peer-codex",
+              sinceMs: null,
+            },
+            children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
               items: [
                 {
                   address: "peer/t-peer-codex",
                   name: "peer-worker",
                   agent: "codex",
                   status: "awaiting_input",
+                  termState: "running",
                   projectName: "alpha",
                   machine: "peer",
                 },
               ],
             },
-          },
+          }),
         });
         core.syncSessionNotices();
         assert.equal(host.notifications.length, 2);
@@ -7871,11 +8188,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
         // QA-03: Ended failed child preserves tab.select action AND names the failed sub-agent
         setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "failed",
-            attentionSource: "child",
-            children: { items: [] },
+          ...baseSessionsSub,
+          "tb-parent": mkSessionView({
+            ...baseSessionsSub["tb-parent"],
+            ownActivity: "idle",
+            effectiveActivity: "failed",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "failed",
+              source: "child",
+              urgencyRank: 4,
+              elevatesInActive: true,
+              childAddress: "t-child-ended-omp",
+              sinceMs: null,
+            },
             recentFailedChildren: [
               {
                 address: "t-child-ended-omp",
@@ -7885,7 +8211,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
                 termState: "finished",
               },
             ],
-          },
+          }),
         });
         core.syncSessionNotices();
         assert.equal(host.notifications.length, 3);
@@ -7911,12 +8237,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
         // QA-04 + QA-05: Delayed host terminal arrival upgrades icon/name, then disappearing state keeps cached identity
         setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "pending_approval",
-            attentionSource: "child",
-            children: { items: [{ address: "t-delayed", status: "pending_approval" }] },
-          },
+          ...baseSessionsSub,
+          "tb-parent": mkSessionView({
+            ...baseSessionsSub["tb-parent"],
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "t-delayed",
+              sinceMs: null,
+            },
+            children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
+              items: [{ address: "t-delayed", status: "pending_approval", termState: "running" }],
+            },
+          }),
         });
         const delayedView = mountView("keep-toast", {
           overlay: "ov-qa05",
@@ -7942,7 +8288,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           `QA-05 upgraded toast: ${upgradedTxt}`
         );
         assert.ok(collectIconSrcs(upgradedTree).some((s) => s.includes("harness-omp.png")));
-        // Now clear both liveViews and terminals while toast stays open (QA-04)
+        // Now clear both sessions and terminals while toast stays open (QA-04)
         setViews({});
         host.terminals = [];
         const survivedTree = delayedView.view.render(delayedView.cx);
@@ -7956,11 +8302,29 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
         // QA-06: Unnamed harness, bare shell (not lowercase "shell", no parent icon leak), same name, and line-1 truncation
         setViews({
-          "tb-parent": {
-            tabId: "tb-parent",
-            effectiveStatus: "plan_ready",
-            attentionSource: "child",
+          ...baseSessionsSub,
+          "tb-parent": mkSessionView({
+            ...baseSessionsSub["tb-parent"],
+            ownActivity: "idle",
+            effectiveActivity: "plan_ready",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "plan_ready",
+              source: "child",
+              urgencyRank: 2,
+              elevatesInActive: true,
+              childAddress: "t-unnamed-codex",
+              sinceMs: null,
+            },
             children: {
+              total: 4,
+              working: 0,
+              attention: 4,
+              failed: 1,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: true,
               items: [
                 { address: "t-unnamed-codex", name: "codex", agent: "codex", status: "plan_ready" },
                 { address: "t-bare-shell", name: "shell", agent: "shell", status: "failed" },
@@ -7975,7 +8339,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
                 },
               ],
             },
-          },
+          }),
         });
         const unnamedDesc = core.describeSessionToast({
           tabId: "tb-parent",
@@ -8052,7 +8416,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         host.terminals = savedTermsForSub;
         host.agents = savedAgentsForSub;
         host.focused = savedFocusedForSub;
-        setViews({});
+        setViews(savedSessionsForNotices);
         host.shared.set("keep.sessionNoticeSeen", null);
         host.notifications.length = 0;
       }
@@ -8224,49 +8588,57 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       const liveAlphaTerm = { address: "t-alpha-unr", status: "done", state: "live" };
 
       core.mutateState((d) => {
-        d.threads["tb-alpha-unr"] = {
+        d.sessions["tb-alpha-unr"] = mkSessionView({
           id: "tb-alpha-unr",
           spaceId: "sp-alpha-unr",
           title: "Alpha Unread",
-          lastStatus: "completed",
+          ownActivity: "completed",
           lastTurn: 1,
           seenTurn: 0,
           unread: true,
-          unloaded: false,
-        };
-        d.threads["qa-peer/tb-r"] = {
+          residency: "live",
+        });
+        d.sessions["qa-peer/tb-r"] = mkSessionView({
           id: "qa-peer/tb-r",
           spaceId: "qa-peer/sp-rem",
+          machine: "qa-peer",
+          revision: 1,
           title: "Beta Peer",
-          lastStatus: "completed",
+          ownActivity: "completed",
           lastTurn: 1,
           seenTurn: 1,
           unread: false,
-          unloaded: false,
-          snapshot: { agent: "codex", machine: "qa-peer", cwd: "/home/qa/work/beta-app", sessionId: "sid-peer-1" },
-        };
+          residency: "live",
+          transcriptId: "sid-peer-1",
+          snapshot: { agent: "codex", machine: "qa-peer", cwd: "/home/qa/work/beta-app", transcriptId: "sid-peer-1" },
+        });
       });
 
       // 1A. Explicit unloadThread retains peer focus & keep-header suppresses markTabSeen during bounce to alpha
       let curPeerUnloaded = false;
-      const peerSnap = { agent: "codex", machine: "qa-peer", cwd: "/home/qa/work/beta-app", sessionId: "sid-peer-1" };
+      const peerSnap = {
+        agent: "codex",
+        machine: "qa-peer",
+        cwd: "/home/qa/work/beta-app",
+        transcriptId: "sid-peer-1",
+      };
       const buildSnapRes = () => ({
         local_core_id: "local-1",
         machines: {
           "local-1": {
             head_seq: 10,
             projects: {},
-            threads: {
-              "tb-alpha-unr": {
+            sessions: {
+              "tb-alpha-unr": mkSessionView({
                 id: "tb-alpha-unr",
                 spaceId: "sp-alpha-unr",
                 title: "Alpha Unread",
-                lastStatus: "completed",
+                ownActivity: "completed",
                 lastTurn: 1,
                 seenTurn: 0,
                 unread: true,
-                unloaded: false,
-              },
+                residency: "live",
+              }),
             },
             deleted_tabs: [],
             settings: {},
@@ -8275,19 +8647,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
             machine: "qa-peer",
             head_seq: 5,
             projects: {},
-            threads: {
-              "tb-r": {
+            sessions: {
+              "tb-r": mkSessionView({
                 id: "tb-r",
                 spaceId: "sp-rem",
+                machine: "qa-peer",
+                revision: 5,
                 title: "Beta Peer",
-                lastStatus: "completed",
+                ownActivity: "completed",
                 lastTurn: 1,
                 seenTurn: 1,
                 unread: false,
-                unloaded: curPeerUnloaded,
-                fromSnap: true,
+                residency: curPeerUnloaded ? "unloaded" : "live",
+                transcriptId: "sid-peer-1",
                 snapshot: peerSnap,
-              },
+              }),
             },
             deleted_tabs: [],
             settings: {},
@@ -8308,18 +8682,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.rpcHandler = async (method) => {
         if (method === "state.snapshot") return buildSnapRes();
         if (method === "peers.list") return { peers: [{ core_id: "peer-1", name: "qa-peer", state: "connected" }] };
-        if (method === "thread.unload") {
+        if (method === "session.unload") {
           curPeerUnloaded = true;
-          return { unloaded: true, thread: { ...core.getState().threads["qa-peer/tb-r"], unloaded: true } };
+          return {
+            unloaded: true,
+            session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
+          };
         }
-        if (method === "thread.delete") return { deleted: true };
+        if (method === "session.delete") return { deleted: true };
         return {};
       };
       core.stopDaemonSync({ disconnect: true });
       const { view: khRetView, cx: khRetCx } = mountView("keep-header");
       for (
         let i = 0;
-        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i < 40 && (!core.isDaemonConnected() || core.getState().sessions["qa-peer/tb-r"]?.revision !== 5);
         i++
       ) {
         await flushAsync();
@@ -8345,7 +8722,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       khRetView.render(khRetCx);
       await flushAsync();
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "keep-header preserves alpha unread during transient unload bounce"
       );
@@ -8362,10 +8739,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       khRetView.render(khRetCx);
       assert.equal(host.shared.get("keep.focusRetain"), null, "focusRetain clears once keep-dormant is focused");
 
-      // 1B-1. Auto-unload Ordering 2A: state.patch arrives BEFORE terminal_ended bounce
+      // 1B-1. Auto-unload Ordering 2A: session.upserted arrives BEFORE terminal_ended bounce
       curPeerUnloaded = false;
       core.mutateState((d) => {
-        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+        d.sessions["qa-peer/tb-r"] = { ...d.sessions["qa-peer/tb-r"], residency: "live" };
       });
       host.spaces = [localAlphaUnread, peerSpace];
       host.panes = [liveAlphaPane, livePeerPane];
@@ -8376,21 +8753,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       khRetView.render(khRetCx);
       host._activeWsPush?.({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "peer-1",
         seq: 6,
         data: {
           machine: "qa-peer",
-          kind: "upsert_thread",
-          entity_id: "tb-r",
-          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+          session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
         },
       });
       await flushAsync();
       assert.equal(
         host.shared.get("keep.focusRetain")?.tabId,
         "qa-peer/tb-r",
-        "Ordering 2A: state.patch arms focusRetain while tab focused"
+        "Ordering 2A: session.upserted arms focusRetain while tab focused"
       );
       host.spaces = [localAlphaUnread];
       host.panes = [liveAlphaPane];
@@ -8398,7 +8773,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       khRetView.render(khRetCx);
       await flushAsync();
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "Ordering 2A preserves alpha unread during bounce"
       );
@@ -8413,10 +8788,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
       khRetView.render(khRetCx);
 
-      // 1B-2. Auto-unload Ordering 2B: bounce to alpha arrives BEFORE state.patch (unloaded: true)
+      // 1B-2. Auto-unload Ordering 2B: bounce to alpha arrives BEFORE session.upserted (residency: unloaded)
       curPeerUnloaded = false;
       core.mutateState((d) => {
-        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+        d.sessions["qa-peer/tb-r"] = { ...d.sessions["qa-peer/tb-r"], residency: "live" };
       });
       host.spaces = [localAlphaUnread, peerSpace];
       host.panes = [liveAlphaPane, livePeerPane];
@@ -8434,27 +8809,25 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       khRetView.render(khRetCx);
       assert.equal(host.shared.get("keep.focusTrack")?.prevTabVanished, true, "Ordering 2B tracks vanished prevTab");
 
-      // Step 2: mirror_sync restores keep-dormant, then state.patch (unloaded: true) arrives via daemon event bus
+      // Step 2: mirror_sync restores keep-dormant, then session.upserted (residency: unloaded) arrives via daemon event bus
       host.spaces = [localAlphaUnread, peerSpace];
       host.panes = [liveAlphaPane, dormantPeerPane];
       host.runs.length = 0;
       host._activeWsPush?.({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "peer-1",
         seq: 7,
         data: {
           machine: "qa-peer",
-          kind: "upsert_thread",
-          entity_id: "tb-r",
-          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+          session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
         },
       });
       await flushAsync();
       khRetView.render(khRetCx);
       assert.ok(
         host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
-        "Ordering 2B: state.patch after bounce arms focusRetain and restores qa-peer/tb-r"
+        "Ordering 2B: session.upserted after bounce arms focusRetain and restores qa-peer/tb-r"
       );
       khRetView.close?.();
 
@@ -8469,7 +8842,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       const { view: khRetryView, cx: khRetryCx } = mountView("keep-header");
       for (
         let i = 0;
-        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i < 40 && (!core.isDaemonConnected() || core.getState().sessions["qa-peer/tb-r"]?.revision !== 5);
         i++
       ) {
         await flushAsync();
@@ -8501,7 +8874,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       // 1B-4. Same-Frame CAS Bounce (prevTabHasDormant): single-step jump to alpha while dormant peer pane already present
       curPeerUnloaded = false;
       core.mutateState((d) => {
-        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+        d.sessions["qa-peer/tb-r"] = { ...d.sessions["qa-peer/tb-r"], residency: "live" };
       });
       host.spaces = [localAlphaUnread, peerSpace];
       host.panes = [liveAlphaPane, livePeerPane];
@@ -8513,7 +8886,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       const { view: khCasView, cx: khCasCx } = mountView("keep-header");
       for (
         let i = 0;
-        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i < 40 && (!core.isDaemonConnected() || core.getState().sessions["qa-peer/tb-r"]?.revision !== 5);
         i++
       ) {
         await flushAsync();
@@ -8535,14 +8908,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.runs.length = 0;
       host._activeWsPush?.({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "peer-1",
         seq: 8,
         data: {
           machine: "qa-peer",
-          kind: "upsert_thread",
-          entity_id: "tb-r",
-          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+          session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
         },
       });
       await flushAsync();
@@ -8577,8 +8948,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.shared.set("keep.lastUserSelect", null);
       host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
       core.mutateState((d) => {
-        delete d.threads["qa-peer/tb-r"];
-        delete d.threads["tb-alpha-unr"];
+        delete d.sessions["qa-peer/tb-r"];
+        delete d.sessions["tb-alpha-unr"];
       });
     }
   }
@@ -8600,31 +8971,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "local-1": {
           machine: null,
           projects: {},
-          threads: {
-            "tb-alpha-unr": {
+          sessions: {
+            "tb-alpha-unr": mkSessionView({
               id: "tb-alpha-unr",
               spaceId: "sp-alpha",
               title: "Alpha Unread",
               unread: alphaUnread,
               lastTurn: 1,
               seenTurn: alphaUnread ? 0 : 1,
-              unloaded: false,
-            },
+              residency: "live",
+            }),
           },
           settings: {},
         },
         "peer-qa": {
           machine: "qa-peer",
           projects: {},
-          threads: {
-            "tb-r": {
+          sessions: {
+            "tb-r": mkSessionView({
               id: "tb-r",
               spaceId: "sp-peer",
+              machine: "qa-peer",
               title: "Remote Peer",
-              unloaded: peerUnloaded,
-              settled: false,
+              residency: peerUnloaded ? "unloaded" : "live",
+              shelf: "active",
               snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
-            },
+            }),
           },
           settings: {},
         },
@@ -8671,28 +9043,26 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       if (method === "state.snapshot") {
         return makeRemoteSnap({ peerUnloaded: mockPeerUnloaded1b, alphaUnread: mockAlphaUnread1b });
       }
-      if (method === "thread.mark_seen") {
+      if (method === "session.mark_seen") {
         markSeenCalls1b.push(params);
         if (params?.tab_id === "tb-alpha-unr") {
           mockAlphaUnread1b = false;
           host.pushWsEvent({
             type: "event",
-            event: "state.patch",
+            event: "session.upserted",
             core_id: "local-1",
             data: {
               core_id: "local-1",
               machine: null,
-              kind: "upsert_thread",
-              entity_id: "tb-alpha-unr",
-              payload: {
+              session: mkSessionView({
                 id: "tb-alpha-unr",
                 spaceId: "sp-alpha",
                 title: "Alpha Unread",
                 unread: false,
                 lastTurn: 1,
                 seenTurn: params.seen_turn || 1,
-                unloaded: false,
-              },
+                residency: "live",
+              }),
             },
           });
         }
@@ -8721,28 +9091,27 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       kh4.render(cx4);
       await flushAsync();
       assert.equal(host.shared.get("keep.focusTrack")?.currentTab, "qa-peer/tb-r");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true);
+      assert.equal(core.getState().sessions["tb-alpha-unr"]?.unread, true);
 
       host.runs.length = 0;
       seedDualFocusSpaces({ peerDormant: true });
       host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
       host.pushWsEvent({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "peer-qa",
         data: {
           core_id: "peer-qa",
           machine: "qa-peer",
-          kind: "upsert_thread",
-          entity_id: "tb-r",
-          payload: {
+          session: mkSessionView({
             id: "tb-r",
             spaceId: "sp-peer",
+            machine: "qa-peer",
             title: "Remote Peer",
-            unloaded: true,
-            settled: false,
+            residency: "unloaded",
+            shelf: "active",
             snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
-          },
+          }),
         },
       });
       await flushAsync();
@@ -8753,13 +9122,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1B-4: focus restored to qa-peer/tb-r"
       );
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "1B-4: alpha.unread stays true across focus bounce"
       );
       kh4.close?.();
 
-      // 1B-5: Cycle 2 race — bounce + state.patch(unloaded: true) arrive BEFORE KeepHeader.render()
+      // 1B-5: Cycle 2 race — bounce + session.upserted(unloaded) arrive BEFORE KeepHeader.render()
       core.stopDaemonSync({ disconnect: true });
       host.shared.set("keep.focusRetain", null);
       host.shared.set("keep.focusTrack", null);
@@ -8776,31 +9145,30 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.runs.length = 0;
       seedDualFocusSpaces({ peerDormant: true });
       host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
-      // Emit state.patch BEFORE render runs: shouldRetainFocusForTransition must trackObservedFocus first!
+      // Emit session.upserted BEFORE render runs: shouldRetainFocusForTransition must trackObservedFocus first!
       host.pushWsEvent({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "peer-qa",
         data: {
           core_id: "peer-qa",
           machine: "qa-peer",
-          kind: "upsert_thread",
-          entity_id: "tb-r",
-          payload: {
+          session: mkSessionView({
             id: "tb-r",
             spaceId: "sp-peer",
+            machine: "qa-peer",
             title: "Remote Peer",
-            unloaded: true,
-            settled: false,
+            residency: "unloaded",
+            shelf: "active",
             snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
-          },
+          }),
         },
       });
       await flushAsync();
       assert.equal(
         host.shared.get("keep.focusRetain")?.tabId,
         "qa-peer/tb-r",
-        "1B-5: applyStatePatchEvent arms focusRetain even when bounce happened before render"
+        "1B-5: applySessionUpsertedEvent arms focusRetain even when bounce happened before render"
       );
       kh5.render(cx5);
       await flushAsync();
@@ -8808,10 +9176,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
         "1B-5: Cycle 2 race restores qa-peer/tb-r"
       );
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-5: Cycle 2 race preserves alpha.unread");
+      assert.equal(core.getState().sessions["tb-alpha-unr"]?.unread, true, "1B-5: Cycle 2 race preserves alpha.unread");
       kh5.close?.();
 
-      // 1B-6A: Pre-state.patch bounce with keep-dormant visible -> auto-arm & preserve alpha.unread
+      // 1B-6A: Pre-session.upserted bounce with keep-dormant visible -> auto-arm & preserve alpha.unread
       core.stopDaemonSync({ disconnect: true });
       host.shared.set("keep.focusRetain", null);
       host.shared.set("keep.focusTrack", null);
@@ -8827,7 +9195,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.runs.length = 0;
       seedDualFocusSpaces({ peerDormant: true });
       host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
-      // NOTE: threads["qa-peer/tb-r"].unloaded is STILL false (state.patch hasn't arrived yet)
+      // NOTE: sessions["qa-peer/tb-r"].residency is STILL live (session.upserted hasn't arrived yet)
       kh6a.render(cx6a);
       await flushAsync();
       assert.ok(
@@ -8835,7 +9203,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1B-6A: pre-patch keep-dormant bounce auto-arms and restores focus"
       );
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "1B-6A: pre-patch bounce protects alpha.unread"
       );
@@ -8875,7 +9243,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       kh6b.render(cx6b);
       await flushAsync();
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "1B-6B: vanish hold suppresses markTabSeen on alpha"
       );
@@ -8932,7 +9300,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1B-6C Part 1: manual switch sent mark_seen RPC"
       );
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         false,
         "1B-6C Part 1: manual switch clears alpha.unread"
       );
@@ -8941,9 +9309,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       mockAlphaUnread1b = true;
       markSeenCalls1b = [];
       core.mutateState((d) => {
-        if (d.threads["tb-alpha-unr"]) {
-          d.threads["tb-alpha-unr"].unread = true;
-          d.threads["tb-alpha-unr"].seenTurn = 0;
+        if (d.sessions["tb-alpha-unr"]) {
+          d.sessions["tb-alpha-unr"].unread = true;
+          d.sessions["tb-alpha-unr"].seenTurn = 0;
         }
       });
       host.shared.set("keep.lastUserSelect", null);
@@ -8969,7 +9337,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1B-6C Part 2: native switch sent mark_seen RPC"
       );
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         false,
         "1B-6C Part 2: native switch clears alpha.unread"
       );
@@ -9017,7 +9385,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1B-7: state.snapshot unload restores focus to qa-peer/tb-r"
       );
       assert.equal(
-        core.getState().threads["tb-alpha-unr"]?.unread,
+        core.getState().sessions["tb-alpha-unr"]?.unread,
         true,
         "1B-7: state.snapshot unload preserves alpha.unread"
       );
@@ -9042,8 +9410,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.shared.set("keep.lastUserSelect", null);
       host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
       core.mutateState((d) => {
-        delete d.threads["qa-peer/tb-r"];
-        delete d.threads["tb-alpha-unr"];
+        delete d.sessions["qa-peer/tb-r"];
+        delete d.sessions["tb-alpha-unr"];
       });
     }
   }
@@ -9059,33 +9427,45 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const savedLayout = host.layout;
     const savedOutbox = host.shared.get("keep.rpcOutbox");
 
-    const seed1eThreads = () => ({
-      "tb-1e-dorm": {
+    const seed1eSessions = () => ({
+      "tb-1e-dorm": mkSessionView({
         id: "tb-1e-dorm",
         spaceId: "sp-1e",
         title: "Dormant",
-        settled: false,
-        unloaded: true,
+        shelf: "active",
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
-      },
-      "tb-1e-stl": {
+      }),
+      "tb-1e-stl": mkSessionView({
         id: "tb-1e-stl",
         spaceId: "sp-1e",
         title: "Settled Unloaded",
-        settled: true,
-        unloaded: true,
+        shelf: "settled",
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Settled Unloaded" },
-      },
-      "tb-1e-live": { id: "tb-1e-live", spaceId: "sp-1e", title: "Live Idle", settled: false, unloaded: false },
-      "tb-1e-del": { id: "tb-1e-del", spaceId: "sp-1e", title: "To Delete", settled: false, unloaded: true },
-      "tb-1e-err": {
+      }),
+      "tb-1e-live": mkSessionView({
+        id: "tb-1e-live",
+        spaceId: "sp-1e",
+        title: "Live Idle",
+        shelf: "active",
+        residency: "live",
+      }),
+      "tb-1e-del": mkSessionView({
+        id: "tb-1e-del",
+        spaceId: "sp-1e",
+        title: "To Delete",
+        shelf: "active",
+        residency: "unloaded",
+      }),
+      "tb-1e-err": mkSessionView({
         id: "tb-1e-err",
         spaceId: "sp-1e",
         title: "Error Rollback",
-        settled: true,
-        unloaded: true,
+        shelf: "settled",
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Error Rollback" },
-      },
+      }),
     });
 
     const reset1eWorkspace = () => {
@@ -9129,7 +9509,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         return {};
       };
       core.mutateState((d) => {
-        d.threads = { ...d.threads, ...seed1eThreads() };
+        d.sessions = { ...d.sessions, ...seed1eSessions() };
         d.settings = { ...core.getSettings(), autoResumeOnUnsettle: true };
       });
       host.shared.set("keep.daemonStatus", { status: "connected" });
@@ -9156,15 +9536,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "1E-a: wakes keep-header.flush_actions"
       );
       assert.equal(
-        core.getState().threads["tb-1e-stl"]?.unloaded,
-        true,
-        "1E-a: in-flight resume does not flip unloaded"
+        core.getState().sessions["tb-1e-stl"]?.residency,
+        "unloaded",
+        "1E-a: in-flight resume does not flip residency"
       );
-      assert.ok(core.getState().threads["tb-1e-stl"]?.resuming, "1E-a: queued compound resume is in flight");
+      assert.ok(core.getState().sessions["tb-1e-stl"]?.resuming, "1E-a: queued compound resume is in flight");
       assert.equal(
-        host.shared.get("keep.state")?.threads["tb-1e-stl"]?.unloaded,
-        true,
-        "1E-a: rawDomainState retains unloaded=true"
+        host.shared.get("keep.state")?.sessions["tb-1e-stl"]?.residency,
+        "unloaded",
+        "1E-a: rawDomainState retains residency=unloaded"
       );
 
       const queuedActions = [...(host.shared.get("keep.rpcActions") || [])];
@@ -9190,17 +9570,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
               "local-1": {
                 machine: null,
                 projects: {},
-                threads: seed1eThreads(),
+                sessions: seed1eSessions(),
                 settings: { autoResumeOnUnsettle: true },
               },
             },
             peers: [],
           };
         }
-        if (method === "thread.resume") {
-          return { resumed: true, thread: { ...seed1eThreads()["tb-1e-dorm"], unloaded: false } };
+        if (method === "session.resume") {
+          return { resumed: true, session: { ...seed1eSessions()["tb-1e-dorm"], residency: "live" } };
         }
-        if (method === "thread.settle") {
+        if (method === "session.settle") {
           if (params?.tab_id === "tb-1e-err") {
             return new Promise((_, reject) => {
               rejectSettle = reject;
@@ -9210,20 +9590,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
             return {
               ok: true,
               resumed: true,
-              thread: { ...seed1eThreads()["tb-1e-stl"], settled: false, unloaded: false },
+              session: { ...seed1eSessions()["tb-1e-stl"], shelf: "active", residency: "live" },
             };
           }
           return {};
         }
-        if (method === "thread.unload") {
+        if (method === "session.unload") {
           if (holdUnload)
             return new Promise((resolve, reject) => {
               finishUnload = resolve;
               failUnload = reject;
             });
-          return { unloaded: true, thread: { ...seed1eThreads()["tb-1e-live"], unloaded: true } };
+          return { unloaded: true, session: { ...seed1eSessions()["tb-1e-live"], residency: "unloaded" } };
         }
-        if (method === "thread.delete") {
+        if (method === "session.delete") {
           return { ok: true, deleted: true };
         }
         return {};
@@ -9234,7 +9614,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       await new Promise((r) => setTimeout(r, 25));
       // Restore delegated queue + optimistic states as written by transient context, then flush via KeepHeader.render()
       assert.equal(
-        Boolean(core.getState().threads["tb-1e-live"]?.unloading),
+        Boolean(core.getState().sessions["tb-1e-live"]?.unloading),
         false,
         "owner restart clears queued unload"
       );
@@ -9244,26 +9624,26 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       await flushAsync();
       await new Promise((r) => setTimeout(r, 25));
 
-      const resumeCall = ownerRpcs.find((c) => c.method === "thread.resume");
-      assert.ok(resumeCall, "1E-b: KeepHeader executed delegated thread.resume");
+      const resumeCall = ownerRpcs.find((c) => c.method === "session.resume");
+      assert.ok(resumeCall, "1E-b: KeepHeader executed delegated session.resume");
       assert.equal(
         "_delegatedFromUi" in (resumeCall.params || {}),
         false,
-        "1E-b: _delegatedFromUi stripped from wire thread.resume params"
+        "1E-b: _delegatedFromUi stripped from wire session.resume params"
       );
       assert.equal(resumeCall.params?.unsettle, true, "1E-b: real opts preserved");
-      const stlCall = ownerRpcs.find((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-1e-stl");
+      const stlCall = ownerRpcs.find((c) => c.method === "session.settle" && c.params?.tab_id === "tb-1e-stl");
       assert.ok(
         stlCall && stlCall.params?.resume_if_unloaded === true,
         "1E-b: KeepHeader read rawDomainState so compound unsettle kept resume_if_unloaded=true"
       );
       assert.ok(
-        ownerRpcs.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb-1e-live"),
-        "1E-b: KeepHeader executed delegated thread.unload"
+        ownerRpcs.some((c) => c.method === "session.unload" && c.params?.tab_id === "tb-1e-live"),
+        "1E-b: KeepHeader executed delegated session.unload"
       );
       assert.ok(
-        ownerRpcs.some((c) => c.method === "thread.delete" && c.params?.tab_id === "tb-1e-del"),
-        "1E-b: KeepHeader executed delegated thread.delete"
+        ownerRpcs.some((c) => c.method === "session.delete" && c.params?.tab_id === "tb-1e-del"),
+        "1E-b: KeepHeader executed delegated session.delete"
       );
       assert.equal(host.shared.get("keep.rpcActions").length, 0, "1E-b: queue drained");
 
@@ -9281,10 +9661,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       ]);
       const settling = core.flushDaemonRpcActions(cx1e);
       await flushAsync();
-      assert.equal(core.getState().threads["tb-1e-err"].settled, false, "pending unsettle is optimistic");
+      assert.equal(core.getState().sessions["tb-1e-err"].shelf, "active", "pending unsettle is optimistic");
       assert.equal(
-        host.shared.get("keep.state").threads["tb-1e-err"].settled,
-        true,
+        host.shared.get("keep.state").sessions["tb-1e-err"].shelf,
+        "settled",
         "pending unsettle leaves raw state alone"
       );
       rejectSettle(Object.assign(new Error("Busy"), { code: "thread_busy" }));
@@ -9292,28 +9672,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       await flushAsync();
       await new Promise((r) => setTimeout(r, 25));
       assert.ok(ownerRpcs.filter((rpc) => rpc.method === "state.snapshot").length > snapshotsBeforeFailure);
-      assert.equal(core.getState().threads["tb-1e-err"].settled, true, "rejected unsettle rolls back the projection");
+      assert.equal(
+        core.getState().sessions["tb-1e-err"].shelf,
+        "settled",
+        "rejected unsettle rolls back the projection"
+      );
       assert.equal(
         Boolean(core.getState().ui?.resumingByTab?.["tb-1e-err"]),
         false,
         "1E-b: error clears resumingByTab"
       );
       assert.equal(
-        host.shared.get("keep.state")?.threads?.["tb-1e-err"]?.settled,
-        true,
-        "1E-b: owner error triggers syncSnapshotFromDaemon rolling back settled:true"
+        host.shared.get("keep.state")?.sessions?.["tb-1e-err"]?.shelf,
+        "settled",
+        "1E-b: owner error triggers syncSnapshotFromDaemon rolling back shelf:settled"
       );
 
       core.mutateState((d) => {
-        d.threads["tb-1e-live"] = seed1eThreads()["tb-1e-live"];
+        d.sessions["tb-1e-live"] = seed1eSessions()["tb-1e-live"];
       });
-      const unloadCalls = () => ownerRpcs.filter((rpc) => rpc.method === "thread.unload").length;
+      const unloadCalls = () => ownerRpcs.filter((rpc) => rpc.method === "session.unload").length;
       const unloadCount = unloadCalls();
       const queuedUnload = queuedActions.find((entry) => entry.kind === "unload");
       host.shared.set("keep.rpcActions", [{ ...queuedUnload, createdAt: Date.now() - 15001 }]);
-      assert.equal(core.getState().threads["tb-1e-live"].unloading, true);
+      assert.equal(core.getState().sessions["tb-1e-live"].unloading, true);
       await core.flushDaemonRpcActions(cx1e);
-      assert.equal(Boolean(core.getState().threads["tb-1e-live"].unloading), false, "expired action clears marker");
+      assert.equal(Boolean(core.getState().sessions["tb-1e-live"].unloading), false, "expired action clears marker");
       assert.equal(core.getState().ui.toast?.message, core.t("toast.notSent"));
       assert.equal(unloadCalls(), unloadCount, "expired action is never sent");
 
@@ -9351,11 +9735,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       clickElement(retryTree, memRow(retryTree)._meta.id);
       await flushAsync();
       assert.equal(unloadCalls(), unloadCount + 2, "one click after rejection sends exactly one request");
-      assert.equal(core.getState().threads["tb-1e-live"].unloaded, true);
+      assert.equal(core.getState().sessions["tb-1e-live"].residency, "unloaded");
 
       core.clearToast();
       core.mutateState((d) => {
-        d.threads["tb-1e-live"] = seed1eThreads()["tb-1e-live"];
+        d.sessions["tb-1e-live"] = seed1eSessions()["tb-1e-live"];
       });
       holdUnload = true;
       const lostReply = core.unloadThread("tb-1e-live");
@@ -9372,10 +9756,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         type: "event",
         event: "state.snapshot",
         core_id: "local-1",
-        data: { snapshot: { threads: { "tb-1e-live": { ...seed1eThreads()["tb-1e-live"], unloaded: true } } } },
+        data: {
+          snapshot: { sessions: { "tb-1e-live": { ...seed1eSessions()["tb-1e-live"], residency: "unloaded" } } },
+        },
       });
       await flushAsync();
-      assert.equal(Boolean(core.getState().threads["tb-1e-live"].unloading), false);
+      assert.equal(Boolean(core.getState().sessions["tb-1e-live"].unloading), false);
       assert.equal(core.getState().ui.toast, null, "matching unload snapshot clears checking without an error");
       assert.equal(unloadCalls(), unloadCount + 3);
       firstMenu.view.close();
@@ -9403,11 +9789,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.shared.set("keep.rpcActions", []);
       host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
       core.mutateState((d) => {
-        delete d.threads["tb-1e-dorm"];
-        delete d.threads["tb-1e-stl"];
-        delete d.threads["tb-1e-live"];
-        delete d.threads["tb-1e-del"];
-        delete d.threads["tb-1e-err"];
+        delete d.sessions["tb-1e-dorm"];
+        delete d.sessions["tb-1e-stl"];
+        delete d.sessions["tb-1e-live"];
+        delete d.sessions["tb-1e-del"];
+        delete d.sessions["tb-1e-err"];
       });
     }
   }
@@ -9633,14 +10019,14 @@ for (const { view, props: p } of activeViews) {
     host.terminals = [];
     host.focused = { space: "sp-1e", tab: "tb-1e-dorm", pane: "p-1e-dorm" };
     core.mutateState((d) => {
-      d.threads["tb-1e-dorm"] = {
+      d.sessions["tb-1e-dorm"] = mkSessionView({
         id: "tb-1e-dorm",
         spaceId: "sp-1e",
         title: "Dormant",
-        settled: false,
-        unloaded: true,
+        shelf: "active",
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
-      };
+      });
     });
     host.shared.set("keep.headerOwnerAlive", null);
     host.shared.set("keep.daemonStatus", { status: "connected" });
@@ -9661,29 +10047,29 @@ for (const { view, props: p } of activeViews) {
         const snapshot = {
           core_id: "local-1",
           machine: null,
-          threads: { "tb-1e-dorm": { id: "tb-1e-dorm", unloaded: false } },
+          sessions: { "tb-1e-dorm": mkSessionView({ id: "tb-1e-dorm", spaceId: "sp-1e", residency: "live" }) },
         };
         return params.machine === "local"
           ? { local_core_id: "local-1", snapshot }
           : { local_core_id: "local-1", machines: { "local-1": snapshot } };
       }
-      if (method === "thread.resume") {
+      if (method === "session.resume") {
         resumeCalls++;
         if (failResume) throw Object.assign(new Error("Reply lost"), { code: "timeout" });
-        const dormThread = {
+        const dormSession = mkSessionView({
           id: "tb-1e-dorm",
           spaceId: "sp-1e",
           title: "Dormant",
-          settled: false,
-          unloaded: false,
+          shelf: "active",
+          residency: "live",
           snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
-        };
+        });
         if (stalledMode) {
           return new Promise((res) => {
-            resolveStalledResume = () => res({ resumed: true, thread: dormThread });
+            resolveStalledResume = () => res({ resumed: true, session: dormSession });
           });
         }
-        return Promise.resolve({ resumed: true, thread: dormThread });
+        return Promise.resolve({ resumed: true, session: dormSession });
       }
       return Promise.resolve({});
     };
@@ -9708,7 +10094,7 @@ for (const { view, props: p } of activeViews) {
     resolveStalledResume?.();
     assert.equal(await pendingP, false, "the old socket was closed before its reply could arrive");
     await flushAsync();
-    assert.equal(core.getState().threads["tb-1e-dorm"].checkingResult, true);
+    assert.equal(core.getState().sessions["tb-1e-dorm"].checkingResult, true);
     assert.equal(resumeCalls, 1, "remount sends no replacement frame");
     const beforeRemountRead = snapshotAttempts;
     snapshotAvailable = true;
@@ -9717,20 +10103,20 @@ for (const { view, props: p } of activeViews) {
     await flushAsync();
     assert.equal(snapshotAttempts, beforeRemountRead + 1, "headerless remount performs one read");
     assert.equal(
-      Boolean(core.getState().threads["tb-1e-dorm"].resuming),
+      Boolean(core.getState().sessions["tb-1e-dorm"].resuming),
       false,
       "matching snapshot releases the action"
     );
     assert.equal(resumeCalls, 1, "headerless remount sends only the read-only recheck");
     host.shared.set("keep.daemonStatus", { status: "connected" });
     core.mutateState((d) => {
-      d.threads["tb-1e-dorm"].unloaded = true;
+      d.sessions["tb-1e-dorm"].residency = "unloaded";
     });
     assert.equal(await core.resumeThread("tb-1e-dorm"), true, "a new explicit resume works after reconciliation");
 
     core.clearToast();
     core.mutateState((d) => {
-      d.threads["tb-1e-dorm"].unloaded = true;
+      d.sessions["tb-1e-dorm"].residency = "unloaded";
     });
     snapshotAvailable = false;
     failResume = true;
@@ -9739,7 +10125,7 @@ for (const { view, props: p } of activeViews) {
     assert.equal(await core.resumeThread("tb-1e-dorm"), false);
     await flushAsync();
     assert.equal(snapshotAttempts, beforeSnapshotAttempts + 1, "transient reconcile attempted to read a snapshot");
-    assert.equal(core.getState().threads["tb-1e-dorm"].checkingResult, true, "failed read preserves the marker");
+    assert.equal(core.getState().sessions["tb-1e-dorm"].checkingResult, true, "failed read preserves the marker");
     assert.equal(core.getState().ui.toast, null, "failed read is not a result disagreement");
     assert.equal(await core.resumeThread("tb-1e-dorm"), false, "pending transient result cannot be resent");
     assert.equal(resumeCalls, beforeFailure + 1);
@@ -9747,8 +10133,8 @@ for (const { view, props: p } of activeViews) {
     scope3.close();
     const scope4 = uiMod.createViewScope({ _closed: false }, makeCx());
     await flushAsync();
-    assert.equal(Boolean(core.getState().threads["tb-1e-dorm"].resuming), false);
-    assert.equal(core.getState().threads["tb-1e-dorm"].unloaded, false);
+    assert.equal(Boolean(core.getState().sessions["tb-1e-dorm"].resuming), false);
+    assert.equal(core.getState().sessions["tb-1e-dorm"].residency, "live");
     assert.equal(core.getState().ui.toast, null, "the matching snapshot clears the marker without a toast");
     assert.equal(resumeCalls, beforeFailure + 1);
     scope4.close();
@@ -9768,7 +10154,7 @@ for (const { view, props: p } of activeViews) {
     host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.shared.set("keep.rpcActions", []);
     core.mutateState((d) => {
-      delete d.threads["tb-1e-dorm"];
+      delete d.sessions["tb-1e-dorm"];
     });
   }
 }
@@ -10077,6 +10463,7 @@ console.log(
   const savedPanes = host.panes.map((p) => ({ ...p }));
   const savedAgents = Array.isArray(host.agents) ? host.agents.map((a) => ({ ...a })) : host.agents;
   const savedFocused = { ...host.focused };
+  const prevTb1Session18 = core.getState().sessions.tb1;
   try {
     host.terminals = [
       { address: "term1", cwd: "/tmp/proj-a", status: "idle", state: "running" },
@@ -10084,65 +10471,70 @@ console.log(
       { address: "sub-b", cwd: "/tmp/proj-a", branch: "wt/fix", state: "finished" },
     ];
     core.mutateState((d) => {
-      d.liveViews = {
-        tb1: {
-          tabId: "tb1",
-          ownStatus: "idle",
-          effectiveStatus: "pending_approval",
-          effectiveShelf: "active",
-          urgency: 0,
-          attentionSource: "child",
-          detachedFromTab: "tb-parent-0",
-          children: {
-            total: 2,
-            working: 1,
-            attention: 1,
-            failed: 0,
-            done: 0,
-            idle: 0,
-            hasActive: true,
-            hasCrossProject: true,
-            items: [
-              {
-                address: "sub-a",
-                rootTabId: "tb1",
-                name: "worker-a",
-                agent: "claude",
-                cwd: "/tmp/proj-b",
-                projectName: "proj-b",
-                branch: "feat/x",
-                status: "pending_approval",
-                termState: "running",
-                isCrossProject: true,
-                isCrossWorktree: true,
-                isDetached: false,
-                depth: 1,
-              },
-              {
-                address: "sub-b",
-                rootTabId: "tb1",
-                name: "helper-b",
-                agent: "codex",
-                cwd: "/tmp/proj-a",
-                branch: "wt/fix",
-                status: "idle",
-                termState: "finished",
-                isCrossProject: false,
-                isCrossWorktree: true,
-                isDetached: false,
-                depth: 1,
-              },
-            ],
-          },
-          guards: {
-            canArchive: false,
-            canAutoUnload: false,
-            canAutoSettle: false,
-            settleNeedsCascadeConfirm: true,
-            activeChildCount: 2,
-          },
+      d.sessions.tb1 = mkSessionView({
+        ...(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }),
+        ownActivity: "idle",
+        effectiveActivity: "pending_approval",
+        isWorkingEffective: false,
+        shelf: "active",
+        primaryAttention: {
+          kind: "pending_approval",
+          source: "child",
+          urgencyRank: 6,
+          elevatesInActive: true,
+          childAddress: "sub-a",
+          sinceMs: null,
         },
-      };
+        detachedFromTab: "tb-parent-0",
+        children: {
+          total: 2,
+          working: 1,
+          attention: 1,
+          failed: 0,
+          done: 0,
+          idle: 0,
+          hasActive: true,
+          hasCrossProject: true,
+          items: [
+            {
+              address: "sub-a",
+              rootTabId: "tb1",
+              name: "worker-a",
+              agent: "claude",
+              cwd: "/tmp/proj-b",
+              projectName: "proj-b",
+              branch: "feat/x",
+              status: "pending_approval",
+              termState: "running",
+              isCrossProject: true,
+              isCrossWorktree: true,
+              isDetached: false,
+              depth: 1,
+            },
+            {
+              address: "sub-b",
+              rootTabId: "tb1",
+              name: "helper-b",
+              agent: "codex",
+              cwd: "/tmp/proj-a",
+              branch: "wt/fix",
+              status: "idle",
+              termState: "finished",
+              isCrossProject: false,
+              isCrossWorktree: true,
+              isDetached: false,
+              depth: 1,
+            },
+          ],
+        },
+        guards: {
+          canArchive: false,
+          canAutoUnload: false,
+          canAutoSettle: false,
+          settleNeedsCascadeConfirm: true,
+          activeChildCount: 2,
+        },
+      });
     });
 
     // A legacy peer can retain finished rows; only the live row gets a tab.
@@ -10229,7 +10621,10 @@ console.log(
       }
     }
     core.mutateState((d) => {
-      if (d.liveViews?.tb1) d.liveViews.tb1.ownStatus = "working";
+      if (d.sessions?.tb1) {
+        d.sessions.tb1.ownActivity = "working";
+        d.sessions.tb1.isWorkingEffective = true;
+      }
     });
     const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
     const sbTree = sbView.render(sbCx);
@@ -10239,15 +10634,60 @@ console.log(
       sbTxt.includes("Sub: Input") || sbTxt.includes("하위: 입력"),
       "working parent with child awaiting approval/input shows child attention badge"
     );
-    const compactWithChild = core.classifyThread(
+
+    // Ended reporting child keeps Sub: Err badge with zero child rows
+    const prevRecentFailTb1 = core.getState().sessions.tb1?.recentFailedChildren;
+    const prevChildrenTb1 = core.getState().sessions.tb1?.children;
+    core.mutateState((d) => {
+      if (d.sessions?.tb1) {
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+          ownActivity: "idle",
+          effectiveActivity: "failed",
+          isWorkingEffective: false,
+          children: {
+            total: 0,
+            working: 0,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            hasActive: false,
+            hasCrossProject: false,
+            items: [],
+          },
+          recentFailedChildren: [{ address: "sub-err", status: "failed", termState: "finished" }],
+        });
+      }
+    });
+    const sbSubErrTree = sbView.render(sbCx);
+    const sbSubErrTxt = collectText(findById(sbSubErrTree, "th-item-tb1").node).join(" ");
+    assert.ok(
+      sbSubErrTxt.includes(core.t("sidebar.childFailedBadge")),
+      "ended reporting failed child shows Sub: Err badge on parent row"
+    );
+    assert.ok(
+      !/\b\d+\s+sub\b/.test(sbSubErrTxt) && !sbSubErrTxt.includes("하위:"),
+      "ended child leaves zero subCount rows"
+    );
+    core.mutateState((d) => {
+      if (d.sessions?.tb1) {
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+          ownActivity: "working",
+          effectiveActivity: "pending_approval",
+          isWorkingEffective: true,
+          children: prevChildrenTb1,
+          recentFailedChildren: prevRecentFailTb1,
+        });
+      }
+    });
+    const compactWithChild = core.resolveSessionView(
       { id: "tb1", name: "Main", active: true },
       host.spaces[0],
-      core.getState().threads.tb1,
+      core.getState().sessions.tb1,
       { ...core.getSettings(), uxCompactRows: true },
       core.getState(),
       host.panes.filter((p) => p.tab === "tb1"),
       new Map(host.terminals.map((t) => [t.address, t])),
-      Date.now(),
       new Map((host.agents || []).map((a) => [a.address, a]))
     );
     assert.equal(compactWithChild.isWorkingNow, true);
@@ -10269,37 +10709,63 @@ console.log(
     assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
     assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
 
-    // Swapping background attention child from one terminal to another with identical effectiveStatus & counts triggers new child notice
+    // Swapping background attention child from one terminal to another with identical effectiveActivity & counts triggers new child notice
     host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
     core.mutateState((d) => {
-      d.liveViews.tb1 = {
-        ...d.liveViews.tb1,
-        effectiveStatus: "pending_approval",
-        attentionSource: "child",
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        ownActivity: "idle",
+        effectiveActivity: "pending_approval",
+        isWorkingEffective: false,
+        primaryAttention: {
+          kind: "pending_approval",
+          source: "child",
+          urgencyRank: 6,
+          elevatesInActive: true,
+          childAddress: "t-child-a",
+          sinceMs: null,
+        },
         children: {
           total: 1,
           working: 0,
           attention: 1,
           failed: 0,
-          items: [{ address: "t-child-a", status: "pending_approval", title: "Child A" }],
+          done: 0,
+          idle: 0,
+          hasActive: true,
+          hasCrossProject: false,
+          items: [{ address: "t-child-a", status: "pending_approval", termState: "running", title: "Child A" }],
         },
-      };
+      });
     });
     hdrView.render(hdrCx);
     host.shared.set("keep.sessionNoticeSeen", { tb1: "child:pending_approval:t-child-a" });
     core.mutateState((d) => {
-      d.liveViews.tb1 = {
-        ...d.liveViews.tb1,
-        effectiveStatus: "pending_approval",
-        attentionSource: "child",
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        ownActivity: "idle",
+        effectiveActivity: "pending_approval",
+        isWorkingEffective: false,
+        primaryAttention: {
+          kind: "pending_approval",
+          source: "child",
+          urgencyRank: 6,
+          elevatesInActive: true,
+          childAddress: "t-child-b",
+          sinceMs: null,
+        },
         children: {
           total: 1,
           working: 0,
           attention: 1,
           failed: 0,
-          items: [{ address: "t-child-b", status: "pending_approval", title: "Child B" }],
+          done: 0,
+          idle: 0,
+          hasActive: true,
+          hasCrossProject: false,
+          items: [{ address: "t-child-b", status: "pending_approval", termState: "running", title: "Child B" }],
         },
-      };
+      });
     });
     const preNotifyCount = host.notifications.length;
     hdrView.render(hdrCx);
@@ -10310,37 +10776,48 @@ console.log(
     assert.equal(host.notifications.at(-1)?.action?.args?.terminal, "t-child-b");
     assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "child:pending_approval:t-child-b");
 
-    // QA-05: keep-header syncSig re-runs syncSessionNotices when only effectiveShelf/attentionReason changes
+    // QA-05: keep-header syncSig re-runs syncSessionNotices when shelf/wake transitions to woke
     core.mutateState((d) => {
-      d.liveViews.tb1 = {
-        tabId: "tb1",
-        effectiveStatus: "idle",
-        effectiveShelf: "snoozed",
-        attentionSource: "none",
-        children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
-      };
+      d.sessions.tb1 = mkSessionView({
+        id: "tb1",
+        spaceId: "sp1",
+        ownActivity: "idle",
+        effectiveActivity: "idle",
+        shelf: "snoozed",
+        snoozedUntil: Date.now() + 60_000,
+        primaryAttention: null,
+        wake: null,
+      });
     });
     hdrView.render(hdrCx);
     host.shared.set("keep.sessionNoticeSeen", { tb1: "snoozed" });
     core.mutateState((d) => {
-      d.liveViews.tb1 = {
-        tabId: "tb1",
-        effectiveStatus: "idle",
-        effectiveShelf: "active",
-        attentionReason: "woke",
-        attentionSource: "none",
-        urgency: 1,
-        children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
-      };
+      d.sessions.tb1 = mkSessionView({
+        id: "tb1",
+        spaceId: "sp1",
+        ownActivity: "idle",
+        effectiveActivity: "idle",
+        shelf: "active",
+        snoozedUntil: null,
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+        primaryAttention: {
+          kind: "woke",
+          source: "system",
+          urgencyRank: 3,
+          elevatesInActive: true,
+          childAddress: null,
+          sinceMs: null,
+        },
+      });
     });
     const preWokeCount = host.notifications.length;
     hdrView.render(hdrCx);
     assert.ok(
       host.notifications.length > preWokeCount,
-      "QA-05: keep-header syncSig changes when effectiveShelf/attentionReason transitions to woke"
+      "QA-05: keep-header syncSig changes when shelf/wake transitions to woke"
     );
     assert.equal(host.notifications.at(-1)?.keep?.status, "woke");
-    assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "woke");
+    assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "woke:1");
 
     subView.close?.();
     cfView.close?.();
@@ -10354,7 +10831,8 @@ console.log(
     host.agents = savedAgents;
     host.focused = savedFocused;
     core.mutateState((d) => {
-      delete d.liveViews;
+      if (prevTb1Session18) d.sessions.tb1 = prevTb1Session18;
+      else delete d.sessions.tb1;
     });
   }
 }
@@ -10982,20 +11460,27 @@ console.log(
       ],
     };
     core.mutateState((d) => {
-      d.liveViews = {
-        "mbp/tb-wt": {
-          tabId: "mbp/tb-wt",
-          ownStatus: "idle",
-          effectiveStatus: "working",
-          effectiveShelf: "active",
+      d.sessions = {
+        "mbp/tb-wt": mkSessionView({
+          id: "mbp/tb-wt",
+          spaceId: "sp1",
+          machine: "mbp",
+          ownActivity: "idle",
+          effectiveActivity: "working",
+          isWorkingEffective: false,
+          shelf: "active",
           children: {
             total: 1,
             working: 1,
             attention: 0,
             failed: 0,
+            done: 0,
+            idle: 0,
+            hasActive: true,
+            hasCrossProject: false,
             items: [{ address: "mbp/t-sub-1", status: "working", termState: "running" }],
           },
-        },
+        }),
       };
     });
     const { view: hdrView, cx: hdrCx } = mountView("keep-header");
@@ -11021,7 +11506,7 @@ console.log(
     hdrView.render(hdrCx);
     host.runs.length = 0;
     core.mutateState((d) => {
-      d.liveViews["mbp/tb-wt"].children.items[0].termState = "finished";
+      d.sessions["mbp/tb-wt"].children.items[0].termState = "finished";
     });
     hdrView.render(hdrCx);
     assert.ok(
@@ -11031,7 +11516,7 @@ console.log(
 
     // Switching spaces with identical bare focused().tab ("tb-wt") & per-space tb.active triggers keep-header syncSig
     core.mutateState((d) => {
-      d.liveViews["mbp/tb-wt"].children.items[0].termState = "running";
+      d.sessions["mbp/tb-wt"].children.items[0].termState = "running";
     });
     host.spaces = [
       {
@@ -11089,7 +11574,7 @@ console.log(
     host.focused = savedFocused;
     host.layout = savedLayout;
     core.mutateState((d) => {
-      delete d.liveViews;
+      delete d.sessions["mbp/tb-wt"];
     });
   }
 }
@@ -11317,21 +11802,19 @@ console.log(
     core.mutateState((d) => {
       d.ui.projectFilter = null;
       d.ui.collapsedSections = {};
-      d.threads.tb1 = {
-        ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }),
-        lastStatus: "idle",
-        settled: false,
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }, {
+        ownActivity: "idle",
+        shelf: "active",
         snoozedUntil: null,
-        wokeFromSnooze: true,
-      };
-      d.threads.tb2 = {
-        ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }),
-        lastStatus: "completed",
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+      });
+      d.sessions.tb2 = patchSessionView(d.sessions.tb2 || { id: "tb2", spaceId: "sp1" }, {
+        ownActivity: "completed",
         unread: true,
-        settled: false,
+        shelf: "active",
         snoozedUntil: null,
-        wokeFromSnooze: false,
-      };
+        wake: null,
+      });
     });
     const { view: sbOptBView, cx: sbOptBCx } = mountView("keep-sidebar");
     sbOptBView._modelCache = null;
@@ -11347,7 +11830,7 @@ console.log(
     );
     sbOptBView.close?.();
 
-    // 5c. Working / urgent threads with stale wokeFromSnooze do not render woke pill or blocked highlight
+    // 5c. Working / urgent threads with preserved TimerExpired wake mask woke pill & blocked highlight (1A)
     const savedFocused5c = host.focused;
     host.focused = { ...savedFocused5c, tab: "tb-other" };
     host.panes = host.panes.map((p) => {
@@ -11366,18 +11849,19 @@ console.log(
       return ag;
     });
     core.mutateState((d) => {
-      d.threads.tb1 = {
-        ...d.threads.tb1,
-        lastStatus: "working",
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+        ownActivity: "working",
+        isWorkingEffective: true,
         workingSince: Date.now() - 5000,
-        wokeFromSnooze: true,
-      };
-      d.threads.tb2 = {
-        ...d.threads.tb2,
-        lastStatus: "pending_approval",
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+        primaryAttention: null,
+      });
+      d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+        ownActivity: "pending_approval",
+        isWorkingEffective: false,
         unread: false,
-        wokeFromSnooze: true,
-      };
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+      });
     });
     const { view: sbPriorityView, cx: sbPriorityCx } = mountView("keep-sidebar");
     sbPriorityView._modelCache = null;
@@ -11385,33 +11869,36 @@ console.log(
     assert.equal(
       findById(sbPriorityTree, "ra-woke-tb1")?.node ?? null,
       null,
-      "working thread with wokeFromSnooze does not show woke pill"
+      "working thread with wake does not show woke pill"
     );
     assert.equal(
       findById(sbPriorityTree, "ra-woke-tb2")?.node ?? null,
       null,
-      "pending_approval thread with wokeFromSnooze shows Approve instead of woke pill"
+      "pending_approval thread with wake shows Approve instead of woke pill"
     );
     const tb1Row = findById(sbPriorityTree, "th-item-tb1")?.node;
     assert.equal(
       tb1Row?._meta?.props?.bg,
       "#00000000",
-      "working thread with wokeFromSnooze does not paint blockedSurface highlight"
+      "working thread with wake does not paint blockedSurface highlight"
     );
     assert.ok(
       collectText(findById(sbPriorityTree, "th-item-tb2")?.node).includes("Approve"),
-      "pending_approval thread with wokeFromSnooze renders Approve badge"
+      "pending_approval thread with wake renders Approve badge"
     );
     sbPriorityView.close?.();
 
-    // Also verify failed thread with stale wokeFromSnooze renders Fail instead of woke pill
+    // Also verify failed thread with preserved TimerExpired wake renders Fail instead of woke pill
     host.panes = host.panes.map((p) => (p.tab === "tb2" ? { ...p, status: "error" } : p));
     host.terminals = host.terminals.map((tm) =>
       tm.address === "term2" ? { ...tm, status: "error", status_kind: null } : tm
     );
     host.agents = host.agents.map((ag) => (ag.address === "term2" ? { ...ag, status: "error" } : ag));
     core.mutateState((d) => {
-      d.threads.tb2 = { ...d.threads.tb2, lastStatus: "failed", wokeFromSnooze: true };
+      d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+        ownActivity: "failed",
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+      });
     });
     const { view: sbFailView, cx: sbFailCx } = mountView("keep-sidebar");
     sbFailView._modelCache = null;
@@ -11419,11 +11906,11 @@ console.log(
     assert.equal(
       findById(sbFailTree, "ra-woke-tb2")?.node ?? null,
       null,
-      "failed thread with wokeFromSnooze shows Fail instead of woke pill"
+      "failed thread with wake shows Fail instead of woke pill"
     );
     assert.ok(
       collectText(findById(sbFailTree, "th-item-tb2")?.node).includes("Fail"),
-      "failed thread with wokeFromSnooze renders Fail badge"
+      "failed thread with wake renders Fail badge"
     );
     sbFailView.close?.();
     host.focused = savedFocused5c;
@@ -12254,13 +12741,15 @@ assert.equal(
           repoIdentity: "github.com/acme/app",
         },
       };
-      d.threads = {
-        "gpu-box/tb-arch": {
+      d.sessions = {
+        "gpu-box/tb-arch": mkSessionView({
           id: "gpu-box/tb-arch",
+          machine: "gpu-box",
           title: "Archived GPU Thread",
+          shelf: "archived",
           archivedAt: Date.now() - 60000,
           snapshot: { machine: "gpu-box", agent: "codex", cwd: "/srv/app" },
-        },
+        }),
       };
     });
     host.spaces = [
@@ -12479,14 +12968,14 @@ assert.equal(
           isWorktree: true,
         },
       };
-      d.threads = {
-        "tb-ph-agy": {
+      d.sessions = {
+        "tb-ph-agy": mkSessionView({
           id: "tb-ph-agy",
           spaceId: "sp-ph-u2",
           jsonlTitle: "Agy Real Session",
           title: "Agy Real Session",
-        },
-        "tb-ph-br": { id: "tb-ph-br", spaceId: "sp-ph-u2", lastKnownAgent: "claude" },
+        }),
+        "tb-ph-br": mkSessionView({ id: "tb-ph-br", spaceId: "sp-ph-u2", lastKnownAgent: "claude" }),
       };
     });
     const phU2Proj = core.findUnifiedProjectByKey("local::/Users/tester/app");
@@ -13400,11 +13889,10 @@ assert.equal(
     const panes100 = [];
     const terms100 = [];
     const agents100 = [];
-    const threads100 = {};
+    const sessions100 = {};
     const projects60 = {};
     const gitCache60 = {};
     const prCache60 = {};
-    const liveViews100 = {};
     const now25 = origDateNow25();
 
     for (let p = 0; p < 60; p++) {
@@ -13454,15 +13942,17 @@ assert.equal(
         });
         terms100.push({ address: termAddr, state: "running", status: { state: status }, turn: 2 });
         agents100.push({ address: termAddr, status, title: `Agent ${idx}`, since: now25 - 5000 });
-        threads100[tabId] = {
+        sessions100[tabId] = mkSessionView({
+          now: now25,
           id: tabId,
           spaceId: spId,
           title: `Task ${idx}`,
-          lastStatus: status,
-          settled,
+          ownActivity: status,
+          effectiveActivity: status,
+          shelf: settled ? "settled" : snoozedUntil ? "snoozed" : idx < 3 ? "pinned" : "active",
           settledAt: settled ? now25 - 60000 : null,
           snoozedUntil,
-          wokeFromSnooze: idx === 1,
+          wake: idx === 1 ? { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: now25 - 1000 } : null,
           pinnedAt: idx < 3 ? now25 - 1000 : null,
           unread: idx % 5 === 0,
           lastTurn: 2,
@@ -13471,12 +13961,7 @@ assert.equal(
           updatedAt: now25 - idx * 5000,
           createdAt: now25 - idx * 10000,
           trackedPrs: idx % 3 === 0 ? [{ number: 100 + p, state: "OPEN", additions: 12, deletions: 4 }] : [],
-        };
-        liveViews100[tabId] = {
-          effectiveStatus: status,
-          effectiveShelf: settled ? "settled" : snoozedUntil ? "snoozed" : "active",
-          children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
-        };
+        });
       }
       spaces60.push({ id: spId, name: `r-${p}`, folder, machine, active: p === 0, tabs: spTabs });
     }
@@ -13512,8 +13997,7 @@ assert.equal(
     };
     core.updateSettings({ sidebarWorkingShelfEnabled: true, uxGroupAttention: true, showRepoFavicons: true });
     core.mutateState((d) => {
-      d.threads = threads100;
-      d.liveViews = liveViews100;
+      d.sessions = sessions100;
       d.projects = projects60;
       d.gitCache = gitCache60;
       d.prCache = prCache60;
@@ -13599,17 +14083,18 @@ assert.equal(
           folder: "/Users/tester/dev/snz-proj",
         },
       };
-      d.threads = {
-        "tab-snz": {
+      d.sessions = {
+        "tab-snz": mkSessionView({
+          now: fakeNow,
           id: "tab-snz",
           spaceId: "sp-snz",
           title: "Snoozed Task",
+          shelf: "snoozed",
           snoozedUntil: fakeNow + 60000,
-          wokeFromSnooze: false,
+          wake: null,
           lastActivityAt: fakeNow,
-        },
+        }),
       };
-      d.liveViews = {};
       d.gitCache = {};
       d.prCache = {};
     });
@@ -13631,10 +14116,18 @@ assert.equal(
     fakeNow += 30000;
     sbSnooze.render(sbSnzM.cx);
     assert.notEqual(sbSnooze._modelCache, cacheT0, "25: _modelCache rebuilds once now reaches snoozedUntil");
+    core.mutateState((d) => {
+      d.sessions["tab-snz"] = patchSessionView(d.sessions["tab-snz"], {
+        shelf: "active",
+        snoozedUntil: null,
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: fakeNow },
+      });
+    });
+    sbSnooze.render(sbSnzM.cx);
     assert.equal(
       sbSnooze._modelCache.snoozedRows.length,
       0,
-      "25: expired snoozed thread leaves snoozedRows immediately"
+      "25: woke session leaves snoozedRows immediately on server SSOT shelf transition"
     );
 
     // Host-field changes (pane.branch / pane.program) invalidate _modelCache without a stateRev bump
@@ -13954,6 +14447,200 @@ assert.equal(
     if (savedHeaderOwner26 === undefined) host.shared.delete("keep.headerOwnerAlive");
     else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner26);
     core.updateSettings(savedSettings26);
+  }
+}
+
+// --- (27) 4-Surface UI/UX Contract Verification for Session SSOT v3 ---
+{
+  seedWorkspace();
+  const savedWs27 = host.wsMockActive;
+  const savedRpc27 = host.rpcHandler;
+  const savedLayout27 = host.layout;
+  const views27 = [];
+  try {
+    core.updateSettings({ uxGroupAttention: true });
+    resetLayout({ sideHidden: false, panelHidden: false, panelTab: "details", bannerHidden: false });
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+
+    // 1. Seed tb1 as active + unloaded with TimerExpired wake + transcriptId/transcriptFile
+    const wokeAt = Date.now() - 10_000;
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        id: "tb1",
+        spaceId: "sp1",
+        title: "Woken Dormant",
+        shelf: "active",
+        residency: "unloaded",
+        ownActivity: "idle",
+        effectiveActivity: "idle",
+        snoozedUntil: null,
+        wake: { seq: 3, origin: { kind: "timer_expired" }, wokeAtMs: wokeAt },
+        transcriptId: "tx-v3-abc",
+        transcriptFile: "/tmp/alpha/.transcripts/tx-v3-abc.jsonl",
+        snapshot: {
+          agent: "claude",
+          title: "Woken Dormant",
+          cwd: "/tmp/alpha",
+          transcriptId: "tx-v3-abc",
+          transcriptFile: "/tmp/alpha/.transcripts/tx-v3-abc.jsonl",
+          previewLines: ["waiting on you"],
+        },
+      });
+    });
+
+    // 27a) keep-header: #hdr-status-pill stays process/agent-status-only (ignores wake) & preserves #hdr-primary-act + #hdr-snooze
+    const hd27 = mountView("keep-header");
+    views27.push(hd27.view);
+    const hdTreeDormantWoke = hd27.view.render(hd27.cx);
+    const dormantPillTxt = collectText(findById(hdTreeDormantWoke, "hdr-status-pill")?.node).join(" ");
+    assert.equal(
+      dormantPillTxt,
+      core.t("badge.sleeping"),
+      "27a: keep-header shows process Sleeping pill (never Woke) when unloaded+woke"
+    );
+    core.mutateState((d) => {
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, { residency: "live" });
+    });
+    assert.equal(
+      findById(hd27.view.render(hd27.cx), "hdr-status-pill")?.node ?? null,
+      null,
+      "27a: keep-header omits #hdr-status-pill when live+idle+woke (process/agent-status-only)"
+    );
+    core.mutateState((d) => {
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, { ownActivity: "working", isWorkingEffective: true });
+    });
+    assert.equal(
+      collectText(findById(hd27.view.render(hd27.cx), "hdr-status-pill")?.node).join(" "),
+      core.t("badge.working"),
+      "27a: keep-header shows Working pill (ignoring wake) while working"
+    );
+    core.mutateState((d) => {
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+        residency: "unloaded",
+        ownActivity: "idle",
+        isWorkingEffective: false,
+      });
+    });
+    const hdIds = collectIds(hd27.view.render(hd27.cx));
+    assert.ok(hdIds.includes("hdr-primary-act"), "27a: #hdr-primary-act remains intact");
+    assert.ok(hdIds.includes("hdr-snooze"), "27a: #hdr-snooze remains intact");
+
+    // 27b) keep-dormant: c.chrome strip bg, bell icon (c.blocked), statusWoke/stripWoke, [Resume Session], NO Dismiss/Resume here, transcriptId/transcriptFile
+    const dm27 = mountView("keep-dormant", { tabId: "tb1" });
+    views27.push(dm27.view);
+    const dmTree = dm27.view.render(dm27.cx);
+    const dmIds = collectIds(dmTree);
+    const dmTxt = collectText(dmTree).join(" ");
+    const dmStrip = findById(dmTree, "dormant-status-strip")?.node;
+    assert.equal(dmStrip?._meta?.props?.bg, core.C().chrome, "27b: keep-dormant strip keeps c.chrome bg");
+    let foundBlockedBell = false;
+    walkTree(dmStrip, (n) => {
+      if (n._meta?.tag === "svg" && String(n._meta?.props?.src || "").includes("bell")) {
+        if (n._meta?.props?.text_color === core.C().blocked) foundBlockedBell = true;
+      }
+    });
+    assert.ok(foundBlockedBell, "27b: keep-dormant strip renders bell icon with c.blocked");
+    assert.ok(dmTxt.includes(core.t("dormant.statusWoke")), "27b: keep-dormant renders dormant.statusWoke");
+    assert.ok(dmTxt.includes(core.t("dormant.stripWoke")), "27b: keep-dormant renders dormant.stripWoke");
+    const dmPrimaryTxt = collectText(findById(dmTree, "dormant-resume-primary")?.node).join(" ");
+    assert.ok(
+      dmPrimaryTxt.includes(core.t("dormant.resumeSession")),
+      "27b: keep-dormant primary button shows Resume Session"
+    );
+    assert.ok(!dmIds.includes("dormant-resume-keep"), "27b: keep-dormant omits Resume here when woke");
+    assert.ok(
+      !dmTxt.includes(core.t("ctx.dismissWoke")) && !dmIds.some((id) => id.includes("dismiss")),
+      "27b: keep-dormant omits Dismiss button"
+    );
+    assert.ok(
+      dmIds.includes("dormant-copy-sid") && dmTxt.includes("tx-v3-ab…"),
+      "27b: keep-dormant displays transcriptId copy button & truncated transcriptId"
+    );
+    clickElement(dmTree, "dormant-copy-sid");
+    assert.equal(host.clipboard.at(-1), "tx-v3-abc", "27b: clicking dormant-copy-sid copies full transcriptId");
+
+    // 27c) keep-details: read-only details.woke / details.wokeTimerExpired KV row (c.blocked, 0 buttons) & transcriptId
+    const dt27 = mountView("keep-details");
+    views27.push(dt27.view);
+    const dtTree = dt27.view.render(dt27.cx);
+    const dtTxt = collectText(dtTree).join(" ");
+    assert.ok(
+      dtTxt.includes(core.t("details.woke")) && dtTxt.includes(core.t("details.wokeTimerExpired")),
+      "27c: keep-details renders read-only woke / wokeTimerExpired KV row"
+    );
+    assert.ok(dtTxt.includes("tx-v3-abc"), "27c: keep-details displays transcriptId");
+    let foundBlockedWokeVal = false;
+    walkTree(dtTree, (n) => {
+      const txt = collectText(n).join(" ");
+      if (txt === core.t("details.wokeTimerExpired") && n._meta?.props?.text_color === core.C().blocked) {
+        foundBlockedWokeVal = true;
+      }
+    });
+    assert.ok(foundBlockedWokeVal, "27c: keep-details styles details.wokeTimerExpired with c.blocked");
+    const dtAllIds = collectIds(dtTree);
+    assert.ok(!dtAllIds.some((id) => id.includes("woke")), "27c: keep-details woke row adds zero inline buttons");
+
+    // 27d) keep-context-menu: 2x2 TRIAGE_IDS untouched; dismiss-woke first in utilityItems when wake!=null; dispatches session.dismiss_woke
+    const dismissRpcs = [];
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      dismissRpcs.push({ method, params });
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: { "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: {} } },
+          peers: [],
+        };
+      }
+      if (method === "session.dismiss_woke") {
+        return { ok: true, session: patchSessionView(core.getState().sessions.tb1, { wake: null }) };
+      }
+      return { ok: true };
+    };
+    const cm27Woke = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", overlay: "ov-cm-woke-27" });
+    views27.push(cm27Woke.view);
+    const cmWokeTree = cm27Woke.view.render(cm27Woke.cx);
+    const cmWokeIds = collectIds(cmWokeTree);
+    for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+      assert.ok(cmWokeIds.includes(tid), `27d: triage button ${tid} preserved`);
+    }
+    const dismissIdx = cmWokeIds.findIndex((id) => id.startsWith("cm-dismiss-woke-"));
+    const unreadIdx = cmWokeIds.findIndex((id) => id.startsWith("cm-unread-"));
+    assert.ok(dismissIdx >= 0, "27d: context menu renders cm-dismiss-woke-* when wake!=null");
+    assert.ok(unreadIdx > dismissIdx, "27d: dismiss-woke sits at top of utilityItems before unread");
+    clickElement(cmWokeTree, cmWokeIds[dismissIdx]);
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      dismissRpcs.some((r) => r.method === "session.dismiss_woke" && r.params?.tab_id === "tb1") ||
+        core.getState().sessions.tb1?.wake == null,
+      "27d: clicking cm-dismiss-woke-* clears wake / dispatches dismissWoke"
+    );
+
+    // Clear wake and confirm context menu hides cm-dismiss-woke-* and details hides details.woke
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({ ...d.sessions.tb1, wake: null, primaryAttention: null });
+    });
+    const cm27Quiet = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", overlay: "ov-cm-quiet-27" });
+    views27.push(cm27Quiet.view);
+    assert.ok(
+      !collectIds(cm27Quiet.view.render(cm27Quiet.cx)).some((id) => id.startsWith("cm-dismiss-woke-")),
+      "27d: context menu hides cm-dismiss-woke-* when wake == null"
+    );
+    assert.ok(
+      !collectText(dt27.view.render(dt27.cx)).join(" ").includes(core.t("details.wokeTimerExpired")),
+      "27c: keep-details hides details.woke row when wake == null"
+    );
+    console.log(
+      "PASS (27): 4-Surface Session SSOT UI/UX contract (keep-header, keep-dormant, keep-details, keep-context-menu)"
+    );
+  } finally {
+    for (const v of views27) v?.close?.();
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = savedWs27;
+    host.rpcHandler = savedRpc27;
+    host.layout = savedLayout27;
+    core.updateSettings({ uxGroupAttention: false });
   }
 }
 

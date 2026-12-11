@@ -17,22 +17,23 @@ paths:
 
 ## 2. Rollback-Free Lifecycle Ordering
 
-- **Unload**: `doc.get` / `doc.set(keep-dormant)` CAS -> synchronous `CoreSnapshot` update -> SQLite `DormantState::Dormant` -> `terminal.kill`. Never kill the terminal before replacing the pane with `keep-dormant` (headless unload or multi-client races will otherwise drop the tab).
-- **Compound Resume (`thread.resume`)**:
-  1. Run read-only pre-validation (always re-`stat` disk for `session_file_exists`, check `cwd` and `space_id`).
+- **Unload**: `doc.get` / `doc.set(keep-dormant)` CAS -> synchronous `CoreSnapshot` update -> SQLite `SessionResidency::Unloaded` -> `terminal.kill`. Never kill the terminal before replacing the pane with `keep-dormant` (headless unload or multi-client races will otherwise drop the tab).
+- **Compound Resume (`session.resume`)**:
+  1. Run read-only pre-validation (always re-`stat` disk for `transcript_file_exists`, check `cwd` and `space_id`).
   2. Spawn terminal (`terminal_run`) -> `doc.set` CAS -> single SQLite transaction.
-  3. Refresh `last_activity_at = now` and clear `working_left_at = None` in the same transaction so resumed threads do not immediately re-enter idle/unload hysteresis.
-  4. When restoring a closed tab with `autoResumeOnUnsettle = false`, re-insert `keep-dormant` and sync `DormantState::Dormant`.
-  5. `ThreadEvent::SnoozeExpired` auto-resume is server-owned.
-- **Delete**: `doc.set` removal (pruning empty spaces and `focused_*` references) -> SQLite `delete_thread_with_bus` (writing tombstone to prevent delayed ghost resurrection) -> `terminal.kill`, shared across `Hub` and `scheduler`.
+  3. Refresh `last_activity_at = now` and clear `working_left_at = None` in the same transaction so resumed sessions do not immediately re-enter idle/unload hysteresis.
+  4. When restoring a closed tab with `autoResumeOnUnsettle = false`, re-insert `keep-dormant` and sync `SessionResidency::Unloaded`.
+  5. `SessionCommand::SnoozeExpired` / `Wake` auto-resume is server-owned via `Coordinator`.
+- **Delete**: `doc.set` removal (pruning empty spaces and `focused_*` references) -> SQLite `delete_session_with_bus` (writing tombstone to prevent delayed ghost resurrection) -> `terminal.kill`, shared across `Hub` and `scheduler`.
 
-## 3. Isolated Domain State Machine (`server/src/domain/`)
+## 3. Isolated Domain State Machine (`server/src/domain/` & `server/src/coordinator.rs`)
 
-- Keep pure transitions and all 19 settings-key validations inside `server/src/domain/{thread,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v1.rs`).
-- Enforce **shelf mutual exclusion** (`active` / `working` / `snoozed` / `settled` / `archived`). `DormantState::Dormant` (`unloaded`) is orthogonal to `settled` and `snoozed`.
-- Never auto-unsettle a `settled` thread on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
+- Keep pure `SessionAggregate` transitions (`reduce`) and all 19 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
+- Execute all cross-cutting session mutations through `Coordinator` (`server/src/coordinator.rs`) so SQLite commit, terminal forest projection, and `session.upserted`/`session.removed` bus emission stay atomic under `TabLockRegistry`.
+- Enforce **shelf mutual exclusion** (`active` / `pinned` / `snoozed` / `settled` / `archived`). `SessionResidency::Unloaded` is orthogonal to `shelf` and `wake` (`WakeOrigin::TimerExpired` is preserved across `blocked`/`failed` masks until consumed by `turn_started`, `Working`, `DismissWoke`, or shelf change; `WakeOrigin::Escalated` auto-clears when its trigger clears).
+- Never auto-unsettle a `settled` session on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
 - **Safe orphan DB cleanup**: Delete missing-tab DB rows only when `snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0`, and require `>= 2` ticks plus `>= 5s` absence.
-- Database schema version is `PRAGMA user_version = 2` (do not reintroduce `DormantState::Unloading`).
+- Database schema version is `PRAGMA user_version = 3` (migrating v2 databases after writing a `0600` backup `<db_path>.v2.bak`).
 
 ## 4. Live Agent vs Shell Identity & Titles
 
