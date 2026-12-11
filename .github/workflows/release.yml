@@ -43,69 +43,14 @@ jobs:
         run: |
           cargo fmt --manifest-path server/Cargo.toml -- --check
           cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path server/Cargo.toml --features ui-bridge --all-targets -- -D warnings
+          cargo clippy --manifest-path server/Cargo.toml --release --no-default-features --all-targets -- -D warnings
           bun run check:biome
           bun check
           bun run build
-          python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
-          for f in bin/*.sh; do sh -n "$f"; done
-          python3 - <<'PY'
-          import json, pathlib, re
-          schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
-          manifest = json.loads(pathlib.Path("manifest.json").read_text())
-          cargo = pathlib.Path("server/Cargo.toml").read_text()
-          ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
-          js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
-          v3_schema = json.loads(pathlib.Path("protocol/v3.schema.json").read_text())
-          assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
-          assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
-          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
-          assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
-          for src in (ts_ver, js_ver):
-              assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
-              assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}"' in src
-          assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
-          print("Version & schema parity OK:", schema)
-          repo_root = pathlib.Path(".").resolve()
-          flake_text = pathlib.Path("flake.nix").read_text()
-          m_block = re.search(r"mkHerdrKeepd\s*=.*?(?=mkClientBundle\s*=|\Z)", flake_text, re.S)
-          assert m_block, "Could not locate mkHerdrKeepd block in flake.nix"
-          m_pkg = re.search(r"fileset\s*=\s*lib\.fileset\.unions\s*\[(.*?)\];", m_block.group(0), re.S)
-          assert m_pkg, "Could not locate mkHerdrKeepd fileset in flake.nix"
-          fileset_entries = []
-          for raw_line in m_pkg.group(1).splitlines():
-              line = raw_line.split("#", 1)[0].strip()
-              if not line:
-                  continue
-              assert line.startswith("./"), f"Unexpected non-relative fileset entry in mkHerdrKeepd: {line!r}"
-              fileset_entries.append(line[2:].rstrip("/"))
-          assert fileset_entries, "mkHerdrKeepd fileset is empty"
-          include_macro_re = re.compile(r'\b(?:include_str|include_bytes|include)!\s*\(([^)]+)\)')
-          single_str_re = re.compile(r'^\s*"([^"]+)"\s*$')
-          build_rel_re = re.compile(r'"(\.\./[^"]+)"')
-          required_paths = set()
-          for rs_path in sorted(pathlib.Path("server").rglob("*.rs")):
-              rs_text = rs_path.read_text()
-              for im in include_macro_re.finditer(rs_text):
-                  arg = im.group(1)
-                  if "OUT_DIR" in arg:
-                      continue
-                  sm = single_str_re.match(arg)
-                  if sm:
-                      resolved = (rs_path.parent / sm.group(1)).resolve()
-                      assert resolved.is_relative_to(repo_root), f"{rs_path}: include escapes repo root: {sm.group(1)}"
-                      assert resolved.exists(), f"{rs_path}: include target missing: {sm.group(1)}"
-                      required_paths.add((rs_path.as_posix(), resolved.relative_to(repo_root).as_posix()))
-              if rs_path.as_posix() == "server/build.rs":
-                  for bm in build_rel_re.finditer(rs_text):
-                      resolved = (rs_path.parent / bm.group(1)).resolve()
-                      assert resolved.is_relative_to(repo_root), f"{rs_path}: path escapes repo root: {bm.group(1)}"
-                      assert resolved.exists(), f"{rs_path}: path target missing: {bm.group(1)}"
-                      required_paths.add((rs_path.as_posix(), resolved.relative_to(repo_root).as_posix()))
-          for src_rs, req_rel in sorted(required_paths):
-              covered = any(req_rel == entry or req_rel.startswith(entry + "/") for entry in fileset_entries)
-              assert covered, f"{src_rs} references {req_rel!r}, which is missing from flake.nix mkHerdrKeepd.src fileset {fileset_entries}"
-          print("Nix mkHerdrKeepd fileset parity OK:", sorted(p for _, p in required_paths))
-          PY
+          python3 scripts/check_parity.py
+          python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py scripts/check_parity.py
+          for f in bin/*.sh scripts/verify.sh .agents/skills/herdr-keep-real-gui-qa/scripts/*.sh; do sh -n "$f"; done
           cargo test --manifest-path server/Cargo.toml --locked
           cargo build --manifest-path server/Cargo.toml --locked
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
@@ -113,6 +58,11 @@ jobs:
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
           python3 -m unittest tests/test_install_py.py
+          cargo build --manifest-path server/Cargo.toml --release --locked --no-default-features
+          if server/target/release/herdr-keepd ui --help >/dev/null 2>&1; then
+            echo "Release binary unexpectedly exposes ui subcommand" >&2
+            exit 1
+          fi
 
   build-daemon:
     name: Build herdr-keepd (${{ matrix.target }})

@@ -1,7 +1,7 @@
 ---
-description: "Invariants for herdr-keepd Rust daemon, SQLite WAL state machine, doc.set CAS, live agent vs shell detection, worktree safety, and @peer isolation"
-globs:
-  - "server/**"
+description: "Invariants for herdr-keepd Rust daemon, SQLite WAL state machine, doc.set CAS, live agent vs shell detection, worktree safety, settings parity, and @peer isolation"
+trigger: glob
+globs: "server/**"
 paths:
   - "server/**"
 ---
@@ -9,42 +9,19 @@ paths:
 # `herdr-keepd` Daemon, CAS & Domain State Rules
 
 ## 1. Single-Writer `docs.json` CAS & `TabLockRegistry`
+- `herdr-keepd` is the sole mutator of `herdr-app` dormant/resume/delete layout state via `CoreClient::update_herdr_app_doc` (`doc.set("herdr-app")` CAS); never rely on client mods (`pane.split`, `pane.close`).
+- Acquire shared `Arc<TabLockRegistry>` (`tab_locks.rs`) across `Hub`, `scheduler`, and `reconciler` (`try_lock` in reconciler ticks); keep non-reentrant `*_locked` helpers strictly separate from public lock-acquiring methods.
+- Update `CoreSnapshot` synchronously on `update_herdr_app_doc` or `terminal_*` success and reset `doc_loaded`/`doc_version` on disconnect.
 
-- **`herdr-keepd` is the sole mutator of `herdr-app` dormant/resume/delete layout state** via `CoreClient::update_herdr_app_doc` (`doc.set("herdr-app")` CAS). Never rely on client mods (`pane.split`, `pane.close`) to reconcile or unload panes.
-- **Acquire shared `Arc<TabLockRegistry>` (`tab_locks.rs`)** across `Hub`, `scheduler`, and `reconciler` (`try_lock` in periodic reconciler ticks so UI RPCs never stall behind background work).
-- **Keep non-reentrant `*_locked` helpers strictly separated** from public lock-acquiring methods to prevent per-tab deadlocks.
-- **Update `CoreSnapshot` synchronously** immediately upon `update_herdr_app_doc` or `terminal_*` success, and reset `doc_loaded` / `doc_version` cleanly on disconnect.
+## 2. Rollback-Free Lifecycle & Domain Isolation
+- **Unload**: `doc.get`/`doc.set(keep-dormant)` CAS -> synchronous `CoreSnapshot` update -> SQLite `SessionResidency::Unloaded` -> `terminal.kill`.
+- **Resume (`session.resume`)**: re-`stat` transcript on disk and validate `cwd`/`space_id` -> `terminal_run` -> `doc.set` CAS -> single SQLite transaction refreshing `last_activity_at` and clearing `working_left_at`; restore closed tabs with `autoResumeOnUnsettle = false` into `keep-dormant` (`Unloaded`).
+- **Delete**: prune `docs.json` + empty spaces -> SQLite `delete_session_with_bus` (tombstone) -> `terminal.kill`. Keep `PRAGMA user_version = 3`.
+- Keep pure `SessionAggregate` transitions (`reduce`) and all 22 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs` separated from `protocol/v3.rs`. Execute cross-cutting mutations atomically through `Coordinator` (`server/src/coordinator.rs`).
+- Enforce orthogonal `shelf` (`active`/`pinned`/`snoozed`/`settled`/`archived`), `residency` (`live`/`unloaded`), and `wake` (`TimerExpired` preserved across `blocked`/`failed`; never auto-unsettle `settled` without explicit user action or new turn). Clean missing-tab DB rows only when `connected && doc_loaded && doc_version > 0` for `>= 2` ticks and `>= 5s`.
 
-## 2. Rollback-Free Lifecycle Ordering
-
-- **Unload**: `doc.get` / `doc.set(keep-dormant)` CAS -> synchronous `CoreSnapshot` update -> SQLite `SessionResidency::Unloaded` -> `terminal.kill`. Never kill the terminal before replacing the pane with `keep-dormant` (headless unload or multi-client races will otherwise drop the tab).
-- **Compound Resume (`session.resume`)**:
-  1. Run read-only pre-validation (always re-`stat` disk for `transcript_file_exists`, check `cwd` and `space_id`).
-  2. Spawn terminal (`terminal_run`) -> `doc.set` CAS -> single SQLite transaction.
-  3. Refresh `last_activity_at = now` and clear `working_left_at = None` in the same transaction so resumed sessions do not immediately re-enter idle/unload hysteresis.
-  4. When restoring a closed tab with `autoResumeOnUnsettle = false`, re-insert `keep-dormant` and sync `SessionResidency::Unloaded`.
-  5. `SessionCommand::SnoozeExpired` / `Wake` auto-resume is server-owned via `Coordinator`.
-- **Delete**: `doc.set` removal (pruning empty spaces and `focused_*` references) -> SQLite `delete_session_with_bus` (writing tombstone to prevent delayed ghost resurrection) -> `terminal.kill`, shared across `Hub` and `scheduler`.
-
-## 3. Isolated Domain State Machine (`server/src/domain/` & `server/src/coordinator.rs`)
-
-- Keep pure `SessionAggregate` transitions (`reduce`) and all 22 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
-- Execute all cross-cutting session mutations through `Coordinator` (`server/src/coordinator.rs`) so SQLite commit, terminal forest projection, and `session.upserted`/`session.removed` bus emission stay atomic under `TabLockRegistry`.
-- Enforce **shelf mutual exclusion** (`active` / `pinned` / `snoozed` / `settled` / `archived`). `SessionResidency::Unloaded` is orthogonal to `shelf` and `wake` (`WakeOrigin::TimerExpired` is preserved across `blocked`/`failed` masks until consumed by `turn_started`, `Working`, `DismissWoke`, or shelf change; `WakeOrigin::Escalated` auto-clears when its trigger clears).
-- Never auto-unsettle a `settled` session on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
-- **Safe orphan DB cleanup**: Delete missing-tab DB rows only when `snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0`, and require `>= 2` ticks plus `>= 5s` absence.
-- Database schema version is `PRAGMA user_version = 3` (migrating v2 databases after writing a `0600` backup `<db_path>.v2.bak`).
-
-## 4. Live Agent vs Shell Identity & Titles
-
-- Keep `fg_argv` and `spawn_argv` distinct on `CoreTerminal`, and parse structured `herdr-core` `program` objects (`{ key, shell, agent }`) directly (never stringify objects, and guard against `kind == "finished"`).
-- When `!dormant.is_unloaded()`, a confirmed live `shell` state overrides stale `last_known_agent`, snapshot agent hints, and `keep.agent` labels.
-- After confirmed idle shell hysteresis (protecting `SessionStart`), emit `RuntimeTick` with `last_known_agent = Some("shell")` to clear stale agent identity in DB and remove stale `keep.*` labels—never guess an agent from historical session files once back at an interactive shell prompt.
-- Persist live session claims separately from manual/OSC tab titles (match with startup timestamps / line-1 metadata so fresh tabs in an existing `cwd` never inherit prior session files or concurrent sessions).
-- Ignore automatic tab placeholders (`"1"`, `"tab 1"`, `"keep-dormant"`, etc.) during title tracking, and sync `DomainRequest::SessionRename` bidirectionally with `docs.json` using `lastSeenTabName`.
-
-## 5. Fail-Closed Worktree Safety & `@peer` Isolation
-
-- In `server/src/workers/git_pr.rs`, **never** insert `--` before `base..HEAD` in `git rev-list --count` (exit code 129 breaks commit counting). Compare against remote and local baselines (`main`/`master`, including detached `HEAD`), and refuse automatic worktree deletion unless `ahead_known && !dirty`.
-- Keep `OFF_WORKTREE_CLEANUP_DEFAULTS` and `merge_custom_rule` aligned 1:1 with TS/JS (`src/keep_core.ts`) so `global.mode == "off"` never leaks into deletions under `force: true` or per-project overrides.
-- Keep `MACHINE_SCOPED_KEYS` (including `projectCleanupOverrides`) synchronized between `server/src/hub.rs` and `src/keep_core.ts`. Never mirror `@peer` settings into local overrides, and always diff `@peer` settings against `DEFAULT_SETTINGS` rather than local machine settings.
+## 3. Live Agent vs Shell Identity, Worktrees & Settings Parity
+- Distinguish `fg_argv` from `spawn_argv` on `CoreTerminal`; parse structured `program` objects directly. Live `shell` on a non-unloaded pane clears stale `last_known_agent` (`Some("shell")`) after idle hysteresis; match live claims by startup timestamp + line-1 metadata and ignore placeholder tab names.
+- In `git_pr.rs`, never put `--` before `base..HEAD` in `git rev-list --count`, compare against remote and local baselines (`main`/`master`), and require `ahead_known && !dirty` before deleting worktrees.
+- Keep `SYNCED_SETTINGS_KEYS`, `FLEET_SYNCED_KEYS`, `MACHINE_SCOPED_KEYS`, `MACHINE_AND_FLEET_RESET_KEYS` (`settings.rs`/`hub.rs`), `store.rs` defaults, and TS `src/keep_core.ts`/`src/keep_types.ts` aligned (`scripts/check_parity.py`); never leak `global.mode == "off"` or `@peer` overrides into local machine overrides.
+- `ui-bridge` compiles in debug builds (`cfg(any(debug_assertions, feature = "ui-bridge"))`), is excluded from `--release` unless `--features ui-bridge`, and activates at runtime only with `--ui-bridge` or `HERDR_KEEP_UI_BRIDGE=1`.
