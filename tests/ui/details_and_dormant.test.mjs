@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, test } from "bun:test";
+import { createUiDriver } from "./driver.mjs";
+
+let activeDrv = null;
+afterEach(() => {
+  activeDrv?.dispose({ checkLeaks: true });
+  activeDrv = null;
+});
+
+describe("Banner, details & AgentInfo.since timing", () => {
+  test("3-(5): keep-banner single-bar suppression, system alerts & snooze countdown", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mkSessionView, mountView, core, collectIds, findById, collectText, clickElement } = drv;
+    drv.seedWorkspace();
+    // --- (5) keep-banner: single-bar dormant suppression, snoozed/settled/woke fallback & system alerts ---
+    {
+      const { view, cx } = mountView("keep-banner");
+      const savedPanes5 = [...host.panes];
+      const savedDaemonSt5 = host.shared.get("keep.daemonStatus");
+      try {
+        // 5a) settled + unloaded with keep-dormant mounted suppresses keep-banner (single top bar only)
+        host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
+        assert.equal(
+          core.resolveBannerViewModel().visible,
+          false,
+          "keep-banner suppressed when keep-dormant renders settled thread"
+        );
+        assert.deepEqual(
+          collectIds(view.render(cx)),
+          [],
+          "keep-banner renders empty div when keep-dormant is active on settled tab"
+        );
+
+        // 5b) system/daemon alert STILL shows over dormant pane
+        host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+        assert.ok(
+          collectIds(view.render(cx)).includes("banner-daemon-reconnect"),
+          "System disconnected alert stays visible over keep-dormant"
+        );
+        host.shared.set("keep.daemonStatus", savedDaemonSt5);
+
+        // 5c) transient fallback when unloaded=true before keep-dormant mounts still shows banner-resume-keep & banner-primary-act
+        host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
+        const tree = view.render(cx);
+        clickElement(tree, "banner-resume-keep");
+        clickElement(tree, "banner-primary-act");
+        host.panes = [...savedPanes5];
+
+        // 5d) live snoozed thread shows keep-banner; dormant snoozed thread suppresses keep-banner & renders countdown + Wake & Resume in keep-dormant
+        host.focused = { space: "sp1", tab: "tb4", pane: "p4" };
+        clickElement(view.render(cx), "banner-primary-act");
+
+        // Reset tb4 snooze for dormant snooze check (clear outbox wake patch first)
+        host.shared.set("keep.rpcOutbox", []);
+        core.mutateState((d) => {
+          if (d.sessions.tb4) {
+            d.sessions.tb4 = mkSessionView({
+              ...d.sessions.tb4,
+              shelf: "snoozed",
+              snoozedUntil: Date.now() + 3600000,
+              wake: null,
+              primaryAttention: null,
+              settledAt: null,
+            });
+          }
+        });
+        host.panes = host.panes.map((p) =>
+          p.tab === "tb4" ? { pane: "p4", tab: "tb4", mod: "keep-dormant", cwd: "/tmp/alpha" } : p
+        );
+        assert.equal(core.resolveBannerViewModel().visible, false, "keep-banner suppressed on dormant snoozed thread");
+        assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hides while keep-dormant handles snoozed state");
+        const { view: dmSnzView, cx: dmSnzCx } = mountView("keep-dormant", {
+          overlay: "self-keep-dormant-snoozed",
+          tabId: "tb4",
+          snapshot: { agent: "codex", title: "Snoozed Thread", cwd: "/tmp/alpha" },
+        });
+        const dmSnzTree = dmSnzView.render(dmSnzCx);
+        const dmSnzIds = collectIds(dmSnzTree);
+        const dmSnzTxt = collectText(dmSnzTree).join(" ");
+        assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar renders Resume here secondary button");
+        assert.ok(
+          collectText(findById(dmSnzTree, "dormant-resume-primary").node)
+            .join(" ")
+            .includes(core.t("dormant.wakeAndResume")),
+          "Dormant snoozed primary button shows Wake & Resume"
+        );
+        assert.ok(
+          dmSnzTxt.includes(core.t("dormant.statusSnoozed")),
+          "Dormant snoozed bar renders Snoozed status label"
+        );
+        assert.ok(
+          dmSnzTxt.includes(core.t("dormant.footerHintSnoozed")),
+          "Dormant snoozed footer shows wake & resume shortcut hint"
+        );
+        dmSnzView.close?.();
+      } finally {
+        host.panes = savedPanes5;
+        host.shared.set("keep.daemonStatus", savedDaemonSt5);
+        host.shared.set("keep.rpcOutbox", []);
+        resetLayout({ bannerHidden: true });
+        assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hidden fast-path");
+        host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+        resetLayout({ bannerHidden: false });
+      }
+    }
+  });
+  test("3-(6): keep-details section collapsibles & inline row actions", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, collectIds, collectText, clickElement } = drv;
+    drv.seedWorkspace();
+    // --- (6) keep-details: section collapsibles & inline row actions (#09 Option A) ---
+    {
+      const { view, cx } = mountView("keep-details");
+      resetLayout({ panelTab: "details" });
+      const getTree = () => view.render(cx);
+      const dtTree = getTree();
+      const dtIds = collectIds(dtTree);
+      assert.ok(
+        !dtIds.includes("dt-status-band") && !dtIds.includes("dt-primary"),
+        "keep-details removes top status header band"
+      );
+      assert.ok(
+        !dtIds.includes("dt-pin") && !dtIds.includes("dt-snz") && !dtIds.includes("dt-cln"),
+        "keep-details removes bottom triage footer and global storage cleanup"
+      );
+      assert.ok(
+        dtIds.includes("dt-mem") &&
+          dtIds.includes("dt-copy-ws") &&
+          dtIds.includes("dt-open-ws") &&
+          dtIds.includes("dt-copy-br"),
+        "keep-details renders inline memory & copy/open buttons"
+      );
+      assert.ok(
+        !collectText(dtTree).some((s) => s.includes("상단 헤더에서 바로 제어")),
+        "keep-details must not render preview hint copy"
+      );
+      assert.ok(collectText(dtTree).includes(core.t("details.wtLinked")), "Details shows the parent's linked checkout");
+      const previousFocus = host.focused;
+      const previousTb1Children = core.getState().sessions.tb1?.children;
+      core.mutateState((d) => {
+        if (d.sessions.tb1) {
+          d.sessions.tb1 = {
+            ...d.sessions.tb1,
+            children: {
+              ...d.sessions.tb1.children,
+              items: [{ address: "detail-child", cwd: "/tmp/details-child", machine: null }],
+            },
+          };
+        }
+        d.gitCache["local::/tmp/details-child"] = { isGit: true, isWorktree: false };
+      });
+      host.focused = { ...previousFocus, shown: "detail-child" };
+      const childDetails = getTree();
+      assert.ok(
+        collectText(childDetails).includes(core.t("details.wtMain")),
+        "Details shows the child's main checkout"
+      );
+      assert.ok(
+        !collectText(childDetails).includes(core.t("details.wtLinked")),
+        "Details does not show the parent's worktree"
+      );
+      assert.ok(collectIds(childDetails).includes("dt-open-ws"), "Details can open a local child's folder");
+      host.focused = previousFocus;
+      core.mutateState((d) => {
+        if (d.sessions.tb1 && previousTb1Children) d.sessions.tb1.children = previousTb1Children;
+        delete d.gitCache["local::/tmp/details-child"];
+      });
+      for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
+        clickElement(getTree(), id);
+      }
+      resetLayout({ panelTab: "diff", panelHidden: true });
+      assert.deepEqual(collectIds(view.render(cx)), [], "keep-details hidden fast-path");
+      resetLayout({ panelHidden: false });
+    }
+  });
+  test("3-(6b): AgentInfo.since minute/1s ticks & legacy fallback", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, clock, resetLayout, patchSessionView, mountView, core, findById, collectTooltips, collectText } = drv;
+    drv.seedWorkspace();
+    // --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details "Since" row, header pill tooltip ---
+    {
+      const prev = {
+        panes: host.panes,
+        terminals: host.terminals,
+        agents: host.agents,
+        sessions: JSON.parse(JSON.stringify(core.getState().sessions)),
+      };
+      const blockedSince = Date.now() - 5 * 60_000 - 5_000;
+      // term1 blocks; with othersIdle the working fixture thread (term2) goes idle so only the wait age ticks.
+      const block = (since, { othersIdle = false } = {}) => {
+        const st = (addr, s) => (addr === "term1" ? "blocked" : othersIdle && addr === "term2" ? "idle" : s);
+        host.panes = prev.panes.map((p) => (p.terminal ? { ...p, status: st(p.terminal, p.status) } : p));
+        host.terminals = prev.terminals.map((tm) => ({ ...tm, status: st(tm.address, tm.status) }));
+        host.agents = prev.agents.map((a) => ({
+          ...a,
+          status: st(a.address, a.status),
+          ...(a.address === "term1" ? { since } : {}),
+        }));
+        core.mutateState((d) => {
+          if (d.sessions.tb1) {
+            d.sessions.tb1 = patchSessionView(prev.sessions.tb1, {
+              ownActivity: "pending_approval",
+              isWorkingEffective: false,
+              sinceMs: since ?? null,
+            });
+          }
+          if (d.sessions.tb2) {
+            d.sessions.tb2 = patchSessionView(prev.sessions.tb2, {
+              ownActivity: othersIdle ? "idle" : "working",
+              isWorkingEffective: !othersIdle,
+              workingSince: othersIdle ? null : (prev.sessions.tb2?.workingSince ?? Date.now() - 2000),
+            });
+          }
+        });
+      };
+      try {
+        resetLayout({ panelTab: "details", panelHidden: false });
+        const sb = mountView("keep-sidebar");
+        const dt = mountView("keep-details");
+        const hd = mountView("keep-header");
+        const sinceRow = core.t("details.since");
+
+        // Only waiting rows: one tick at the next whole minute of the wait age.
+        block(blockedSince, { othersIdle: true });
+        const rowText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+        assert.ok(rowText.includes(core.t("badge.shortApprove")), `blocked row shows Approve: ${rowText}`);
+        assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
+        assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
+        assert.ok(sb.view._workTickAt - Date.now() > 30_000, "a wait age alone ticks at the minute, not every second");
+        // A row that starts working must not wait behind that minute tick.
+        block(blockedSince);
+        sb.view.render(sb.cx);
+        assert.ok(sb.view._workTickAt - Date.now() <= 1_100, "a working row re-arms the tick for its seconds");
+
+        assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
+        assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");
+        assert.equal((dt.view._sinceTickAt - 25 - blockedSince) % 60_000, 0, "the tick lands on the age's next minute");
+        const pendingTick = dt.view._cancelSinceTick;
+        dt.view.render(dt.cx);
+        assert.equal(dt.view._cancelSinceTick, pendingTick, "a re-render for the same minute keeps the pending tick");
+        // A peer clock ahead of ours: the deadline is anchored on since, so renders keep one timer.
+        const aheadSince = Date.now() + 30_000;
+        block(aheadSince);
+        dt.view.render(dt.cx);
+        const aheadTick = dt.view._cancelSinceTick;
+        assert.equal(dt.view._sinceTickAt, aheadSince + 60_025, "a future since ticks one minute after it");
+        dt.view.render(dt.cx);
+        assert.equal(dt.view._cancelSinceTick, aheadTick, "a future since keeps the pending tick across renders");
+        block(blockedSince);
+        const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
+        assert.ok(
+          typeof tip === "string" && tip.startsWith("Since "),
+          `header status pill tooltip dates the state: ${tip}`
+        );
+
+        // herdr-app 0.1.17/0.1.18 send no since: the badge, details and header fall back to undated.
+        block(undefined);
+        const legacyText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+        assert.ok(legacyText.includes(core.t("badge.shortApprove")), "legacy host still shows the badge");
+        assert.ok(!legacyText.includes("5m"), `legacy host shows no wait age: ${legacyText}`);
+        assert.ok(!collectText(dt.view.render(dt.cx)).includes(sinceRow), "legacy host omits the Since row");
+        assert.equal(dt.view._cancelSinceTick, null, "no Since row, no details tick");
+        assert.equal(
+          collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill"),
+          undefined,
+          "legacy host leaves the status pill without a tooltip"
+        );
+      } finally {
+        host.panes = prev.panes;
+        host.terminals = prev.terminals;
+        host.agents = prev.agents;
+        core.mutateState((d) => {
+          d.sessions = prev.sessions;
+        });
+        resetLayout({ panelTab: "diff", panelHidden: false });
+      }
+    }
+  });
+});

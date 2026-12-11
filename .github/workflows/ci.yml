@@ -110,7 +110,7 @@ jobs:
           HERDR_KEEPD_BIN: server/target/debug/herdr-keepd
         run: |
           bun tests/test_keep_core.mjs
-          bun tests/test_ui_interactions.mjs
+          bun test tests/ui
           bun tests/test_e2e_daemon.mjs
           bun tests/test_install_fallback.mjs
           python3 -m unittest tests/test_install_py.py
@@ -150,7 +150,7 @@ jobs:
           HERDR_KEEPD_BIN: server/target/debug/herdr-keepd
         run: |
           bun tests/test_keep_core.mjs
-          bun tests/test_ui_interactions.mjs
+          bun test tests/ui
           bun tests/test_e2e_daemon.mjs
           bun tests/test_install_fallback.mjs
           python3 -m unittest tests/test_install_py.py
@@ -196,9 +196,10 @@ jobs:
           HERDR_KEEPD_BIN: server/target/debug/herdr-keepd.exe
         run: |
           bun tests/test_keep_core.mjs
-          bun tests/test_ui_interactions.mjs
+          bun test tests/ui
           bun tests/test_e2e_daemon.mjs
           bun tests/test_install_fallback.mjs
+          python -m unittest tests/test_install_py.py
 
       - name: Windows Named Pipe daemon lifecycle smoke check
         shell: bash

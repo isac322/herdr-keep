@@ -107,6 +107,7 @@ import {
   zedInertRegion,
   zedScrollRegion,
   setQaScopeMeta,
+  getQaFrameCollector,
   t,
   getActiveLocale,
   withFrameSnapshot,
@@ -1264,8 +1265,8 @@ export default class KeepSidebar extends View {
         );
     };
     let rightSlot: Element | null = null;
-    if (isHov) {
-      rightSlot = zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+    const buildHoverSlot = () =>
+      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
         h_flex()
           .h(24)
           .gap(2)
@@ -1337,6 +1338,8 @@ export default class KeepSidebar extends View {
             })
           )
       );
+    if (isHov) {
+      rightSlot = buildHoverSlot();
     } else if (item.badge?.id === "pending_approval") {
       rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
     } else if (item.badge?.id === "awaiting_input") {
@@ -1448,6 +1451,10 @@ export default class KeepSidebar extends View {
     }
 
     const hasDiff = diffAdds > 0 || diffDels > 0;
+    if (!isHov && !inert && getQaFrameCollector()) {
+      // Register hover-revealed row actions for QA bridge revealHover without altering GPUI unhovered badges.
+      buildHoverSlot();
+    }
     const leadPrEl = leadVis
       ? h_flex()
           .id(innerId(`ra-pr-${item.tabId}`))
@@ -1754,8 +1761,8 @@ export default class KeepSidebar extends View {
       : null;
 
     let rightSlot: Element | null = null;
-    if (isHov) {
-      rightSlot = zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+    const buildSlimHoverSlot = () =>
+      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
         mode === "snoozed"
           ? zedIconBtn(c, {
               id: innerId(`ra-wake-${item.tabId}`),
@@ -1819,6 +1826,8 @@ export default class KeepSidebar extends View {
                   onClick: () => requestSettleThread(item.tabId, true, "manual"),
                 })
       );
+    if (isHov) {
+      rightSlot = buildSlimHoverSlot();
     } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -1886,6 +1895,10 @@ export default class KeepSidebar extends View {
             .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
             .child(ageEl)
         : ageEl;
+    }
+    if (!isHov && !inert && getQaFrameCollector()) {
+      // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
+      buildSlimHoverSlot();
     }
     if (settledBadge && rightSlot) {
       rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);

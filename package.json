@@ -10,7 +10,7 @@
     "format:check": "biome format",
     "check:biome": "biome check",
     "test:core": "bun run build && bun tests/test_keep_core.mjs",
-    "test:ui": "bun run build && bun tests/test_ui_interactions.mjs",
+    "test:ui": "bun run build && bun test tests/ui",
     "test:e2e": "bun run build && bun tests/test_e2e_daemon.mjs",
     "test:install": "bun run build && bun tests/test_install_fallback.mjs"
   },
