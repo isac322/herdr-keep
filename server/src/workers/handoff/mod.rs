@@ -2673,6 +2673,12 @@ impl HandoffManager {
         transfer_id: String,
         payload: Value,
     ) -> Result<Value, RpcErr> {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        let finalized_marker = work_dir.join("source_finalized.json");
+        if finalized_marker.is_file() {
+            return Ok(json!({ "ok": true, "alreadyFinalized": true }));
+        }
+
         let tab_id = payload
             .get("tabId")
             .and_then(|v| v.as_str())
@@ -2709,14 +2715,37 @@ impl HandoffManager {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        finalize_source_agent_state(agent, transcript_file, transcript_id, &target_machine);
-
         let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
         let capture_opt: Option<LocalCaptureState> = fs::read(work_dir.join("source_capture.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
         let guard = hub.tab_locks.lock(&tab_id).await;
+        let existing_agg = hub
+            .store
+            .get_session(&tab_id)
+            .ok()
+            .flatten()
+            .map(|(a, _)| a);
+        if let Some(ref t_id) = target_tab_id {
+            if existing_agg
+                .as_ref()
+                .and_then(|a| a.handoff_lineage())
+                .and_then(|l| l.to_tab_id.as_deref())
+                == Some(t_id.as_str())
+            {
+                let _ = fs::create_dir_all(&work_dir);
+                let marker = json!({ "ok": true, "transferId": transfer_id, "targetTabId": t_id });
+                if let Ok(b) = serde_json::to_vec_pretty(&marker) {
+                    let _ = write_atomic_private(&finalized_marker, &b);
+                }
+                return Ok(json!({ "ok": true, "alreadyFinalized": true }));
+            }
+        }
+        let existing_snap = existing_agg.as_ref().and_then(|a| a.snapshot()).cloned();
+
+        finalize_source_agent_state(agent, transcript_file, transcript_id, &target_machine);
+
         let now = now_ms();
         let ctx = TransitionCtx {
             now_ms: now,
@@ -2847,6 +2876,7 @@ impl HandoffManager {
                 let snap = capture_opt
                     .as_ref()
                     .and_then(|c| c.snapshot.clone())
+                    .or(existing_snap)
                     .unwrap_or_else(|| SessionSnapshot {
                         tab_id: tab_id.clone(),
                         agent: agent.to_string(),
@@ -2948,7 +2978,29 @@ impl HandoffManager {
             })
             .await;
 
-        let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::create_dir_all(&work_dir);
+        let marker = json!({
+            "ok": true,
+            "transferId": transfer_id,
+            "tabId": tab_id,
+            "targetTabId": target_tab_id,
+            "sourceDisposition": source_disposition,
+        });
+        if let Ok(b) = serde_json::to_vec_pretty(&marker) {
+            let _ = write_atomic_private(&finalized_marker, &b);
+        }
+        let _ = fs::remove_file(work_dir.join("source_capture.json"));
+        if let Ok(rd) = fs::read_dir(&work_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("capture_") || n.starts_with("relay_"))
+                {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
         Ok(json!({ "ok": true }))
     }
 
@@ -4982,6 +5034,65 @@ mod tests {
         assert_eq!(recovered["transfer"]["status"], "completed");
         assert_eq!(recovered["transfer"]["targetTabId"], "tb_remote_live");
         assert!(!f7_dir.join("pending_source_finalize.json").is_file());
+
+        // F8: handle_peer_finalize_source is idempotent if ACK is lost and retry/recovery re-invokes it
+        let agg_f8 = SessionAggregate::new_default("tb_f8_src", 1000);
+        hub.store.upsert_session(&agg_f8).unwrap();
+        let f8_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f8");
+        fs::create_dir_all(&f8_dir).unwrap();
+        let f8_snap = SessionSnapshot {
+            tab_id: "tb_f8_src".into(),
+            agent: "claude".into(),
+            cwd: "/captured/rich/repo".into(),
+            title: "Rich Captured Title".into(),
+            transcript_id: "sid-rich-123".into(),
+            ..Default::default()
+        };
+        let f8_cap = LocalCaptureState {
+            transfer_id: "hoff_f8".into(),
+            tab_id: "tb_f8_src".into(),
+            src_cwd: "/captured/rich/repo".into(),
+            title: "Rich Captured Title".into(),
+            agent: "claude".into(),
+            snapshot: Some(f8_snap.clone()),
+            ..Default::default()
+        };
+        fs::write(
+            f8_dir.join("source_capture.json"),
+            serde_json::to_vec(&f8_cap).unwrap(),
+        )
+        .unwrap();
+        let f8_payload = json!({
+            "tabId": "tb_f8_src",
+            "targetMachine": "remote-b",
+            "targetTabId": "tb_f8_dst",
+            "sourceDisposition": "settle_unload",
+            "method": "native",
+            "agent": "claude",
+            "transcriptFile": "",
+            "transcriptId": "sid-rich-123",
+        });
+        let fin1 = hub
+            .handoff
+            .handle_peer_finalize_source(&hub, "hoff_f8".into(), f8_payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(fin1["ok"], true);
+        assert!(f8_dir.join("source_finalized.json").is_file());
+        assert!(!f8_dir.join("source_capture.json").is_file());
+
+        // Second call simulating lost response retry MUST short-circuit idempotently without clobbering snapshot
+        let fin2 = hub
+            .handoff
+            .handle_peer_finalize_source(&hub, "hoff_f8".into(), f8_payload)
+            .await
+            .unwrap();
+        assert_eq!(fin2["alreadyFinalized"], true);
+        let (stored_f8, _) = hub.store.get_session("tb_f8_src").unwrap().unwrap();
+        let stored_snap = stored_f8.snapshot().expect("snapshot preserved");
+        assert_eq!(stored_snap.cwd, "/captured/rich/repo");
+        assert_eq!(stored_snap.title, "Rich Captured Title");
+        assert_eq!(stored_snap.transcript_id, "sid-rich-123");
     }
 
     #[cfg(unix)]
