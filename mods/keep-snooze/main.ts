@@ -42,7 +42,11 @@ export default class KeepSnooze extends View {
   handle!: FocusHandle;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-snooze",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     bindPopupEscapeKey(cx);
     this.customText = getRememberedCustomSnooze();
     this.invalid = false;
@@ -140,6 +144,7 @@ export default class KeepSnooze extends View {
           // Flush Picker Input Bar at top
           .child(
             zedInputBar(c, {
+              id: "snz-custom-bar",
               input: this.input,
               cx,
               h: 34,
@@ -269,6 +274,6 @@ export default class KeepSnooze extends View {
             })
           ),
       });
-    });
+    }, this._scope);
   }
 }

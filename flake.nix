@@ -117,6 +117,7 @@
             mkdir -p "$out/share/herdr-keep/src" "$out/share/herdr-keep/mods" "$out/bin"
             cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE "$out/share/herdr-keep/"
             cp dist/src/*.js "$out/share/herdr-keep/src/"
+            rm -f "$out/share/herdr-keep/src/keep_ui_bridge.js"
             cp -R src/icons "$out/share/herdr-keep/src/"
             for m in dist/mods/*; do
               name=$(basename "$m")

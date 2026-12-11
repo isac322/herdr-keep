@@ -29,6 +29,9 @@ import {
   renderKeepLayoutRequiredDialog,
   getSettings,
   t,
+  zedTab,
+  zedScrollRegion,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -72,16 +75,19 @@ export default class KeepPullRequests extends View {
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-prs",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
-      this._scope = null;
       this.listScroll = null;
       return;
     }
     this._keepLayoutRequired = false;
-    this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
     this.listScroll = ScrollHandle.new();
     this.filter = "OPEN";
@@ -144,6 +150,7 @@ export default class KeepPullRequests extends View {
     return withFrameSnapshot(() => {
       const c = C();
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+        setQaScopeMeta(this._scope, { busy: false });
         return renderKeepLayoutRequiredDialog(c, {
           id: "prs-keep-required",
           title: t("palette.pullRequests"),
@@ -151,6 +158,7 @@ export default class KeepPullRequests extends View {
           onClose: () => closeOverlay(props()?.overlay),
         });
       }
+      setQaScopeMeta(this._scope, { busy: Boolean(this.loading) });
       const st = getState();
       const allSpaces = spaces();
       const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
@@ -220,188 +228,201 @@ export default class KeepPullRequests extends View {
               .children(
                 FILTERS.map((f) => {
                   const on = this.filter === f;
-                  return div()
-                    .id(`prs-flt-${f}`)
-                    .flex_1()
-                    .h_full()
-                    .bg(on ? c.popover : c.chrome)
-                    .border_b(on ? 2 : 0)
-                    .border_color(c.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(UI.fsControl)
-                    .font_medium()
-                    .text_color(on ? c.fg : c.muted)
-                    .hover((sh) => {
-                      if (!on) sh.bg(c.hover).text_color(c.fg);
-                    })
-                    .on_click((_e, cx) => {
-                      this.filter = f;
-                      cx.notify();
-                    })
-                    .child(t(FILTER_LABEL_KEYS[f] || "prs.filterAll"));
+                  const fltLabel = t(FILTER_LABEL_KEYS[f] || "prs.filterAll");
+                  return zedTab(
+                    div()
+                      .flex_1()
+                      .h_full()
+                      .bg(on ? c.popover : c.chrome)
+                      .border_b(on ? 2 : 0)
+                      .border_color(c.accent)
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .text_size(UI.fsControl)
+                      .font_medium()
+                      .text_color(on ? c.fg : c.muted)
+                      .hover((sh) => {
+                        if (!on) sh.bg(c.hover).text_color(c.fg);
+                      })
+                      .child(fltLabel),
+                    {
+                      id: `prs-flt-${f}`,
+                      label: fltLabel,
+                      selected: on,
+                      checked: on,
+                      onClick: (_e, c2) => {
+                        this.filter = f;
+                        c2?.notify?.();
+                      },
+                    }
+                  );
                 })
               )
           )
           // Borderless zebra list body
           .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .bg(c.popover)
-              .overflow_y_scrollbar()
-              .track_scroll(this.listScroll!)
-              .gap(0)
-              .when(this.loading, (el) =>
-                el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading")))
-              )
-              .when(!this.loading && this.prErrors.length > 0, (el) =>
-                el.child(
-                  h_flex()
-                    .w_full()
-                    .px(12)
-                    .py(8)
-                    .gap(8)
-                    .bg(c.errorSurface)
-                    .items_center()
-                    .child(
-                      flexTruncateText(
-                        this.prErrors.map((e) => (e.machine ? `@${e.machine}: ${e.message}` : e.message)).join(" · "),
-                        { size: UI.fsSub, color: c.error }
-                      )
-                    )
+            zedScrollRegion(
+              v_flex()
+                .flex_1()
+                .min_h(0)
+                .bg(c.popover)
+                .overflow_y_scrollbar()
+                .gap(0)
+                .when(this.loading, (el) =>
+                  el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading")))
                 )
-              )
-              .when(!this.loading && this.prErrors.length === 0 && shown.length === 0, (el) =>
-                el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
-              )
-              .children(
-                (() => {
-                  const prNumCounts = new Map<number, number>();
-                  for (const p of shown) {
-                    prNumCounts.set(p.number, (prNumCounts.get(p.number) || 0) + 1);
-                  }
-                  return shown.map((pr, idx) => {
-                    const idSuffix = (prNumCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
-                    const col = pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done;
-                    const prRepoId = typeof pr.repoIdentity === "string" && pr.repoIdentity ? pr.repoIdentity : null;
-                    const matchesRepo = (m: string | null, dir: string | null | undefined): boolean => {
-                      if (!prRepoId) return true;
-                      const gi = dir ? st.gitCache?.[locKey(m, dir)] || st.gitCache?.[dir] : null;
-                      if (gi?.repoIdentity) return gi.repoIdentity === prRepoId;
-                      const up = dir ? findUnifiedProjectByKey(projectStorageKey(m, dir), st, allSpaces) : null;
-                      if (up?.repoIdentity) return up.repoIdentity === prRepoId;
-                      if (pr.repoRoot && dir) return (m ?? null) === (pr.machine ?? null) && dir === pr.repoRoot;
-                      return true;
-                    };
-                    let matchTabId: string | null = null;
-                    const bySnap = Object.values(st.sessions || {}).find(
-                      (m) =>
-                        m.shelf !== "settled" &&
-                        m.shelf !== "archived" &&
-                        (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName) &&
-                        matchesRepo(m.machine ?? m.snapshot?.machine ?? null, m.snapshot?.cwd)
-                    );
-                    if (bySnap?.id) {
-                      matchTabId = bySnap.id;
-                    } else if (pr.headRefName) {
-                      for (const sp of allSpaces) {
-                        const m = sp.machine ?? null;
-                        const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
-                        const branch = gi?.branch || sp.branch || null;
-                        if (branch !== pr.headRefName) continue;
-                        if (!matchesRepo(m, gi?.root || sp.folder)) continue;
-                        const liveTab = (sp.tabs || []).find((tb) => {
-                          const sObj = st.sessions?.[tb.id];
-                          return sObj?.shelf !== "settled" && sObj?.shelf !== "archived";
-                        });
-                        if (liveTab?.id) {
-                          matchTabId = liveTab.id;
-                          break;
+                .when(!this.loading && this.prErrors.length > 0, (el) =>
+                  el.child(
+                    h_flex()
+                      .w_full()
+                      .px(12)
+                      .py(8)
+                      .gap(8)
+                      .bg(c.errorSurface)
+                      .items_center()
+                      .child(
+                        flexTruncateText(
+                          this.prErrors.map((e) => (e.machine ? `@${e.machine}: ${e.message}` : e.message)).join(" · "),
+                          { size: UI.fsSub, color: c.error }
+                        )
+                      )
+                  )
+                )
+                .when(!this.loading && this.prErrors.length === 0 && shown.length === 0, (el) =>
+                  el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
+                )
+                .children(
+                  (() => {
+                    const prNumCounts = new Map<number, number>();
+                    for (const p of shown) {
+                      prNumCounts.set(p.number, (prNumCounts.get(p.number) || 0) + 1);
+                    }
+                    return shown.map((pr, idx) => {
+                      const idSuffix = (prNumCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
+                      const col = pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done;
+                      const prRepoId = typeof pr.repoIdentity === "string" && pr.repoIdentity ? pr.repoIdentity : null;
+                      const matchesRepo = (m: string | null, dir: string | null | undefined): boolean => {
+                        if (!prRepoId) return true;
+                        const gi = dir ? st.gitCache?.[locKey(m, dir)] || st.gitCache?.[dir] : null;
+                        if (gi?.repoIdentity) return gi.repoIdentity === prRepoId;
+                        const up = dir ? findUnifiedProjectByKey(projectStorageKey(m, dir), st, allSpaces) : null;
+                        if (up?.repoIdentity) return up.repoIdentity === prRepoId;
+                        if (pr.repoRoot && dir) return (m ?? null) === (pr.machine ?? null) && dir === pr.repoRoot;
+                        return true;
+                      };
+                      let matchTabId: string | null = null;
+                      const bySnap = Object.values(st.sessions || {}).find(
+                        (m) =>
+                          m.shelf !== "settled" &&
+                          m.shelf !== "archived" &&
+                          (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName) &&
+                          matchesRepo(m.machine ?? m.snapshot?.machine ?? null, m.snapshot?.cwd)
+                      );
+                      if (bySnap?.id) {
+                        matchTabId = bySnap.id;
+                      } else if (pr.headRefName) {
+                        for (const sp of allSpaces) {
+                          const m = sp.machine ?? null;
+                          const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
+                          const branch = gi?.branch || sp.branch || null;
+                          if (branch !== pr.headRefName) continue;
+                          if (!matchesRepo(m, gi?.root || sp.folder)) continue;
+                          const liveTab = (sp.tabs || []).find((tb) => {
+                            const sObj = st.sessions?.[tb.id];
+                            return sObj?.shelf !== "settled" && sObj?.shelf !== "archived";
+                          });
+                          if (liveTab?.id) {
+                            matchTabId = liveTab.id;
+                            break;
+                          }
                         }
                       }
-                    }
-                    const subMeta = [
-                      pr.machine ? `@${pr.machine}` : null,
-                      pr.headRefName,
-                      t("time.updatedAgo", { age: formatRelativeAge(Date.parse(pr.updatedAt)) }),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
-                    const dimRow = pr.state !== "OPEN";
-                    return div()
-                      .opacity(dimRow ? 0.72 : 1)
-                      .child(
-                        h_flex()
-                          .w_full()
-                          .px(12)
-                          .py(9)
-                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                          .items_center()
-                          .justify_between()
-                          .gap(10)
-                          .hover((sh) => sh.bg(c.hover))
-                          .child(
-                            v_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(4)
-                              .child(
-                                h_flex()
-                                  .gap(8)
-                                  .items_center()
-                                  .child(
-                                    div()
-                                      .text_size(UI.fsSub)
-                                      .font_semibold()
-                                      .text_color(col)
-                                      .flex_none()
-                                      .child(`#${pr.number}`)
+                      const subMeta = [
+                        pr.machine ? `@${pr.machine}` : null,
+                        pr.headRefName,
+                        t("time.updatedAgo", { age: formatRelativeAge(Date.parse(pr.updatedAt)) }),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      const dimRow = pr.state !== "OPEN";
+                      return div()
+                        .opacity(dimRow ? 0.72 : 1)
+                        .child(
+                          h_flex()
+                            .w_full()
+                            .px(12)
+                            .py(9)
+                            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                            .items_center()
+                            .justify_between()
+                            .gap(10)
+                            .hover((sh) => sh.bg(c.hover))
+                            .child(
+                              v_flex()
+                                .flex_1()
+                                .min_w(0)
+                                .gap(4)
+                                .child(
+                                  h_flex()
+                                    .gap(8)
+                                    .items_center()
+                                    .child(
+                                      div()
+                                        .text_size(UI.fsSub)
+                                        .font_semibold()
+                                        .text_color(col)
+                                        .flex_none()
+                                        .child(`#${pr.number}`)
+                                    )
+                                    .child(
+                                      flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg })
+                                    )
+                                )
+                                .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
+                            )
+                            .child(
+                              h_flex()
+                                .flex_none()
+                                .gap(6)
+                                .items_center()
+                                .when(Boolean(matchTabId), (el) =>
+                                  el.child(
+                                    zedBtn(c, {
+                                      id: `pr-stl-${idSuffix}`,
+                                      label: t("common.settle"),
+                                      variant: "primary",
+                                      size: "sm",
+                                      minW: 64,
+                                      onClick: (_e, c2) => {
+                                        if (!isKeepLayoutActive()) {
+                                          this._keepLayoutRequired = true;
+                                          c2?.notify?.();
+                                          return;
+                                        }
+                                        if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
+                                      },
+                                    })
                                   )
-                                  .child(flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg }))
-                              )
-                              .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
-                          )
-                          .child(
-                            h_flex()
-                              .flex_none()
-                              .gap(6)
-                              .items_center()
-                              .when(Boolean(matchTabId), (el) =>
-                                el.child(
+                                )
+                                .child(
                                   zedBtn(c, {
-                                    id: `pr-stl-${idSuffix}`,
-                                    label: t("common.settle"),
-                                    variant: "primary",
+                                    id: `pr-open-${idSuffix}`,
+                                    label: t("common.open"),
                                     size: "sm",
-                                    minW: 64,
-                                    onClick: (_e, c2) => {
-                                      if (!isKeepLayoutActive()) {
-                                        this._keepLayoutRequired = true;
-                                        c2?.notify?.();
-                                        return;
-                                      }
-                                      if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
-                                    },
+                                    minW: 60,
+                                    onClick: (_e, c2) => openExternalUrl(pr.url, c2),
                                   })
                                 )
-                              )
-                              .child(
-                                zedBtn(c, {
-                                  id: `pr-open-${idSuffix}`,
-                                  label: t("common.open"),
-                                  size: "sm",
-                                  minW: 60,
-                                  onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-                                })
-                              )
-                          )
-                      );
-                  });
-                })()
-              )
+                            )
+                        );
+                    });
+                  })()
+                ),
+              "prs-list",
+              this.listScroll,
+              { trackScroll: true }
+            )
           )
           .child(
             zedDlgFoot(c, {
@@ -419,6 +440,6 @@ export default class KeepPullRequests extends View {
             })
           ),
       });
-    });
+    }, this._scope);
   }
 }

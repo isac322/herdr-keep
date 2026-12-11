@@ -14,6 +14,8 @@ import {
   showSubAgent,
   closeProjectHome,
   zedBtn,
+  zedInteractive,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
@@ -48,8 +50,13 @@ export default class KeepToast extends View {
   _childIdentity!: { title: string; parentTitle: string | null; agentId: string } | null;
   copied!: boolean;
 
-  init(_props: Record<string, any> | undefined, cx: Context) {
-    this._scope = createViewScope(this, cx);
+  init(propsArg: Record<string, any> | undefined, cx: Context) {
+    const pInit = (propsArg ?? props() ?? {}) as Record<string, any>;
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-toast",
+      overlay: pInit?.overlay ?? null,
+      autoReconnect: !pInit?.overlay,
+    });
     this._suppressed = false;
     this._pendingCheck = false;
     this._alertStatus = null;
@@ -136,34 +143,40 @@ export default class KeepToast extends View {
   }
 
   frame(c: ThemePalette, p: Record<string, any>): Element {
-    return h_flex()
-      .id("keep-toast")
-      .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
-      .when(!p.fitHeight, (el) => el.size_full())
-      .px(18)
-      .gap(12)
-      .items_center()
-      .bg(c.popover)
-      .cursor_pointer()
-      .hover((s) => s.bg(c.hover))
-      .on_click(() => {
-        const terminal = actionTerminal(p);
-        if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
-          if (terminals().some((tm) => tm.address === terminal && tm.state !== "finished")) {
-            closeProjectHome({ restorePrev: false });
-            run("tab.select", { id: p.keep.tabId });
-            showSubAgent(p.keep.tabId, terminal);
-          } else {
-            notify({ title: t("toast.sessionEnded"), body: t("toast.sessionEndedBody"), level: "info" });
-          }
-        } else if (p.action?.name) {
-          if (p.action.name === "tab.select" || p.action.name === "terminal.show") {
-            closeProjectHome({ restorePrev: false });
-          }
-          run(p.action.name, p.action.args ?? {});
+    const onToastClick = () => {
+      const terminal = actionTerminal(p);
+      if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
+        if (terminals().some((tm) => tm.address === terminal && tm.state !== "finished")) {
+          closeProjectHome({ restorePrev: false });
+          run("tab.select", { id: p.keep.tabId });
+          showSubAgent(p.keep.tabId, terminal);
+        } else {
+          notify({ title: t("toast.sessionEnded"), body: t("toast.sessionEndedBody"), level: "info" });
         }
-        if (p?.overlay) closeOverlay(p.overlay);
-      });
+      } else if (p.action?.name) {
+        if (p.action.name === "tab.select" || p.action.name === "terminal.show") {
+          closeProjectHome({ restorePrev: false });
+        }
+        run(p.action.name, p.action.args ?? {});
+      }
+      if (p?.overlay) closeOverlay(p.overlay);
+    };
+    return zedInteractive(
+      h_flex()
+        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
+        .when(!p.fitHeight, (el) => el.size_full())
+        .px(18)
+        .gap(12)
+        .items_center()
+        .bg(c.popover)
+        .hover((s) => s.bg(c.hover)),
+      {
+        id: "keep-toast",
+        role: "button",
+        label: String(p.title || p.keep?.status || "toast"),
+        onClick: () => onToastClick(),
+      }
+    );
   }
 
   renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {
@@ -227,7 +240,11 @@ export default class KeepToast extends View {
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
-      if (this._suppressed || this._pendingCheck) return div();
+      if (this._suppressed || this._pendingCheck) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
+      setQaScopeMeta(this._scope, { visible: true });
       const c = C();
       const p = (props() ?? {}) as Record<string, any>;
       const session = this.sessionToast(p);
@@ -310,6 +327,6 @@ export default class KeepToast extends View {
               )
             )
         );
-    });
+    }, this._scope);
   }
 }

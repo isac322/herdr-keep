@@ -12,11 +12,13 @@ const RUNTIME_SRC_MODULES = [
   "keep_session_semantics",
   "keep_client",
   "keep_i18n",
+  "keep_ui_sdk",
   "keep_ui",
   "keep_file_stage",
   "keep_core",
   "keep_folder_browser",
   "keep_links",
+  "keep_ui_bridge",
 ];
 
 const transpiler = new Bun.Transpiler({
@@ -35,10 +37,14 @@ const jsValidator = new Bun.Transpiler({ loader: "js" });
 
 const FROM_TS_RE = /(\bfrom\s+["'])(?:\.\.\/\.\.\/src\/|\.\/)([a-zA-Z0-9_]+)\.ts(["'])/g;
 const SIDE_EFFECT_TS_RE = /(\bimport\s+["'])(?:\.\.\/\.\.\/src\/|\.\/)([a-zA-Z0-9_]+)\.ts(["'])/g;
+const DYNAMIC_IMPORT_TS_RE = /(\bimport\s*\(\s*["'])(?:\.\.\/\.\.\/src\/|\.\/)([a-zA-Z0-9_]+)\.ts(["']\s*\))/g;
 const LEFTOVER_TS_IMPORT_RE = /\b(?:import|export)\b[^;\n]*["'][^"']+\.ts["']/;
 
 function rewriteModuleSpecifiers(jsCode: string): string {
-  return jsCode.replace(FROM_TS_RE, "$1./$2.js$3").replace(SIDE_EFFECT_TS_RE, "$1./$2.js$3");
+  return jsCode
+    .replace(FROM_TS_RE, "$1./$2.js$3")
+    .replace(SIDE_EFFECT_TS_RE, "$1./$2.js$3")
+    .replace(DYNAMIC_IMPORT_TS_RE, "$1./$2.js$3");
 }
 
 function buildFile(srcPath: string, outPath: string): void {

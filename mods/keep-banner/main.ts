@@ -27,6 +27,7 @@ import {
   openSettingsDialog,
   CLIENT_SCHEMA_VERSION,
   zedBtn,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -34,7 +35,7 @@ export default class KeepBanner extends View {
   _scope!: ViewScope | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-banner" });
   }
 
   close(): void {
@@ -46,7 +47,10 @@ export default class KeepBanner extends View {
     return withFrameSnapshot(() => {
       const lTree = layout() as Record<string, any> | null;
       const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
-      if (bannerNode?.hidden) return div();
+      if (bannerNode?.hidden) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
 
       const c = C();
       const s = getSettings();
@@ -54,7 +58,11 @@ export default class KeepBanner extends View {
       const allSpaces = spaces();
       const f = focused();
       const model = resolveBannerViewModel(st, f, allSpaces, panes());
-      if (!model.visible) return div();
+      if (!model.visible) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
+      setQaScopeMeta(this._scope, { visible: true });
 
       const localHost = formatLocalMachineScope();
       const dStatus = model.daemonStatus || {};
@@ -284,6 +292,6 @@ export default class KeepBanner extends View {
             .when(Boolean(secondaryBtn), (el) => el.child(secondaryBtn!))
             .when(Boolean(primaryBtn), (el) => el.child(primaryBtn!))
         );
-    });
+    }, this._scope);
   }
 }

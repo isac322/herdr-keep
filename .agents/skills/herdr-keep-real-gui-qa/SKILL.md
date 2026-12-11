@@ -14,7 +14,6 @@ All container harness assets live in [scripts/](scripts/):
 - [scripts/Dockerfile](scripts/Dockerfile)
 - [scripts/qa-helper.sh](scripts/qa-helper.sh)
 - [scripts/mock-agent.py](scripts/mock-agent.py)
-- [scripts/qa-instrument-runtime.py](scripts/qa-instrument-runtime.py)
 
 ## 1. Build the QA Image (and Optional Local Rust RC Binary)
 
@@ -28,9 +27,9 @@ Override versions if testing newer releases:
 
 ```bash
 docker build \
-  --build-arg HERDR_APP_VERSION=0.1.18 \
-  --build-arg HERDR_CORE_VERSION=0.1.22 \
-  --build-arg HERDR_KEEPD_VERSION=0.1.17 \
+  --build-arg HERDR_APP_VERSION=0.1.21 \
+  --build-arg HERDR_CORE_VERSION=0.1.23 \
+  --build-arg HERDR_KEEPD_VERSION=0.7.1 \
   -t herdr-keep-qa:latest .agents/skills/herdr-keep-real-gui-qa/scripts
 ```
 
@@ -53,9 +52,10 @@ docker exec herdr-keep-qa-1 bash -lc '
   qa-helper init-repos &&
   qa-helper preseed-welcome &&
   qa-helper start-core &&
-  qa-helper install-keep --activate &&
+  HERDR_KEEP_UI_BRIDGE=1 qa-helper install-keep --activate --qa-bridge &&
   qa-helper start-x11 &&
-  qa-helper start-app
+  qa-helper start-app &&
+  qa-helper wait-ui 20
 '
 ```
 
@@ -72,7 +72,7 @@ docker exec herdr-keep-qa-1 bash -lc '
   python3 /repo/scripts/install.py --app-home "$HOME/.config/herdr-app" \
     --no-native --no-restart-daemon --reset-layout-state --activate
   ```
-  Notice `scripts/install.py` runs `herdr-app check` across all 20 mods automatically whenever `herdr-app` is on `PATH`.
+  Notice `scripts/install.py` runs `herdr-app check` across all 23 mods automatically whenever `herdr-app` is on `PATH`. Pass `--qa-bridge` (with a debug/QA `herdr-keepd` built with `--features ui-bridge` and `HERDR_KEEP_UI_BRIDGE=1`) when driving live UI inspection/interaction.
 - Never put runtime state or logs into `/repo` (mounted `:ro`); write screenshots and temp files inside the container or a dedicated scratch dir.
 
 ## 3. Multi-Machine SSH Peer QA Setup
@@ -96,14 +96,18 @@ To test `@peer` state sync, SSH `herdr-keepd connect`, per-machine settings isol
 
 ## 4. Driving Interactions, Runtime State & Visual Checks
 
-- **Inject optional passive runtime telemetry** (container copy of `~/.config/herdr-app/mods/keep-sidebar/main.js` only, never `/repo`):
+- **Inspect & drive live UI via opt-in UI Bridge** (requires double opt-in: `install.py --qa-bridge` and `herdr-keepd` built with `--features ui-bridge` running with `--ui-bridge` or `HERDR_KEEP_UI_BRIDGE=1`):
   ```bash
-  docker exec herdr-keep-qa-1 python3 /usr/local/lib/qa/qa-instrument-runtime.py
+  docker exec herdr-keep-qa-1 qa-helper wait-ui 20
+  docker exec herdr-keep-qa-1 qa-helper ui instances
+  docker exec herdr-keep-qa-1 qa-helper ui snapshot --instance keep-header
+  docker exec herdr-keep-qa-1 qa-helper ui query --role button
+  docker exec herdr-keep-qa-1 qa-helper ui act --instance keep-header --id hdr-panel-toggle --action click
   ```
-  Reads live `focused`, `spaces`, `panes`, `terminals`, `agents`, and `keep.*` shared state at `/tmp/qa-herdr-runtime.json`.
-- **Driving UI actions under Xvfb**:
+  Destructive (`confirmRequired`) and hover-revealed (`requiresHover`) controls require `--allow-confirm` / `--reveal-hover` (or an explicit preceding `hover` action).
+- **Anti-Circularity pairing**: Pair `qa-helper ui act` with real keyboard/window input (`xdotool key ...`, `herdr-app do ...`) and visual verification (`qa-helper shot`) so GPUI focus/keymap/hit-test regressions are caught alongside programmatic state transitions:
   - `qa-helper start-x11` launches `openbox` so keyboard shortcuts (`xdotool key ...`, `xdotool type ...`) target the active window cleanly (bare `Xvfb` without a window manager lacks `_NET_ACTIVE_WINDOW` and causes `xdotool getactivewindow` to fail).
-  - If GPUI logs `Found no xinput mouse pointers` under `Xvfb` and synthetic X11 clicks do not register, drive UI commands via `herdr-app do ...` (e.g., `herdr-app do mod.open --id keep-settings`, `herdr-app do tab.close --id <tab> --confirmed true`, `herdr-app do pane.close --pane <pane>`), `xdotool key`/`type`, and direct `herdr-keepd` WebSocket RPCs.
+  - Under bare `Xvfb`, GPUI may log `Found no xinput mouse pointers` because virtual X11 lacks a pointer device; use `qa-helper ui act` + `xdotool key`/`type` + `herdr-app do ...` (e.g., `herdr-app do mod.open --id keep-settings`, `herdr-app do tab.close --id <tab> --confirmed true`) alongside screenshot inspection.
 - **Mock agent transitions** (`codex`, `claude`, `omp`, `omo`, `agy` all resolve to `mock-agent.py`):
   - Interactive commands: `work`, `block-perm`, `block-question`, `done`, `idle`, `clear`, `title <text>`, `sleep <secs>`, `exit`, `crash`.
   - Automated scripted steps via `MOCK_AGENT_SCRIPT="work;block-perm;done;exit"`.

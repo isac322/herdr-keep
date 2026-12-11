@@ -21,6 +21,7 @@ const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
 const SEMANTICS_PATH = path.join(JS_ROOT, "src", "keep_session_semantics.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
+const UI_SDK_PATH = path.join(JS_ROOT, "src", "keep_ui_sdk.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
 const FILE_STAGE_PATH = path.join(JS_ROOT, "src", "keep_file_stage.js");
 const CORE_PATH = path.join(JS_ROOT, "src", "keep_core.js");
@@ -290,7 +291,8 @@ function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
     .replace(
       /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
-    );
+    )
+    .replace(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g, (_m, mod) => `__importDynamic(${JSON.stringify(mod)})`);
 
   const exportNames = [];
   src = src
@@ -339,6 +341,8 @@ function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
       if (!(m in imports)) throw new Error(`Unexpected module import: ${m} in ${filePath}`);
       return imports[m];
     },
+    __importDynamic: (m) =>
+      m in imports ? Promise.resolve(imports[m]) : Promise.reject(new Error(`Optional module not loaded: ${m}`)),
     __exports: {},
     globalThis: {},
     Map,
@@ -373,7 +377,13 @@ const semanticsMod = loadEsmInVm(SEMANTICS_PATH);
 mockModules["./keep_session_semantics.js"] = semanticsMod;
 const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
-const uiMod = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18nMod, "./keep_client.js": clientMod });
+const uiSdkMod = loadEsmInVm(UI_SDK_PATH);
+mockModules["./keep_ui_sdk.js"] = uiSdkMod;
+const uiMod = loadEsmInVm(UI_PATH, {
+  "./keep_i18n.js": i18nMod,
+  "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
+});
 mockModules["./keep_ui.js"] = uiMod;
 const fileStageMod = loadEsmInVm(FILE_STAGE_PATH);
 mockModules["./keep_file_stage.js"] = fileStageMod;

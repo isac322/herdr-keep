@@ -1,6 +1,7 @@
-import { View, div, type Context, type Element } from "gpui-kit";
+import { View, div, type AsyncContext, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { run } from "herdr";
+import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   t,
@@ -12,13 +13,30 @@ import {
   titlebarLeftPadding,
   buildShortcutMap,
   zedIconBtn,
+  createViewScope,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
 export default class KeepSideHead extends View {
+  _scope!: ViewScope | null;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    this._scope = createViewScope(this, cx, { modName: "keep-side-head" });
+  }
+
+  close(): void {
+    this._scope?.close();
+    this._scope = null;
+  }
+
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
-      if (isSidebarHidden()) return div();
+      if (isSidebarHidden()) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
+      setQaScopeMeta(this._scope, { visible: true });
 
       const c = C();
       const quiet = Boolean(getSettings().uxQuietChrome);
@@ -85,6 +103,6 @@ export default class KeepSideHead extends View {
               })
             )
         );
-    });
+    }, this._scope);
   }
 }

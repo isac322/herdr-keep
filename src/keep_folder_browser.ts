@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import type { Element } from "gpui-kit";
-import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import type { KeepCx, ThemePalette, ViewScope } from "./keep_types.ts";
 import {
   I,
@@ -14,10 +14,12 @@ import {
   zedInputField,
   zedInputBar,
   zedDlgFoot,
+  zedVirtualList,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
   flexTruncateText,
+  setQaScopeMeta,
   scheduleSafeTimer,
   setRememberedBrowsePath,
 } from "./keep_core.ts";
@@ -636,6 +638,7 @@ export class FolderBrowserController {
             )
             .child(
               zedInputField(c, this.pathInput, cx, {
+                id: "fb-path-input",
                 quiet: true,
                 flex: true,
                 px: 8,
@@ -832,88 +835,88 @@ export class FolderBrowserController {
                   .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
               )
             )
-            .when(showList, (el) =>
-              el
-                .child(
-                  v_virtual_list(
-                    "fb-dir-list",
-                    displayItems.length,
-                    UI.rowH,
-                    (i) => displayItems[i]?.path || String(i),
-                    (range) =>
-                      displayItems.slice(range.start, range.end).map((d, offset) => {
-                        const idx = range.start + offset;
-                        if (d.__loadMore) {
-                          return h_flex()
-                            .w_full()
-                            .h(UI.rowH)
-                            .px(11)
-                            .bg(c.chrome)
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover((sh) => sh.bg(c.hover))
-                            .child(div().text_size(UI.fsControl).font_medium().text_color(c.accentText).child(d.name));
-                        }
+            .when(showList, (el) => {
+              setQaScopeMeta(this._scope, { busy: Boolean(this.showLoading) });
+              return el.child(
+                zedVirtualList({
+                  id: "fb-dir-list",
+                  itemCount: displayItems.length,
+                  rowHeight: UI.rowH,
+                  keyFn: (i) => displayItems[i]?.path || String(i),
+                  items: displayItems.map((d, i) => ({ key: d.path || String(i), id: d.path, label: d.name })),
+                  opacity: this.showLoading ? 0.55 : 1,
+                  scrollbar: true,
+                  onSelect: (key, c2) => {
+                    if (key === "__LOAD_MORE__") {
+                      c2?.spawn?.(async (c3: any) => this.loadMore(c3));
+                    } else if (key) {
+                      this._triggerNavigate(key, c2);
+                    }
+                  },
+                  renderRange: (range) =>
+                    displayItems.slice(range.start, range.end).map((d, offset) => {
+                      const idx = range.start + offset;
+                      if (d.__loadMore) {
                         return h_flex()
                           .w_full()
                           .h(UI.rowH)
                           .px(11)
-                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                          .bg(c.chrome)
                           .items_center()
-                          .justify_between()
-                          .gap(8)
+                          .justify_center()
                           .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(8)
-                              .items_center()
-                              .child(
-                                svg(I("folder"))
-                                  .w(14)
-                                  .h(14)
-                                  .flex_none()
-                                  .text_color(d.isGit ? c.accentText : c.muted)
-                              )
-                              .child(flexTruncateText(d.name, { size: UI.fsBody, color: c.fg }))
-                          )
-                          .child(
-                            h_flex()
-                              .flex_none()
-                              .gap(6)
-                              .items_center()
-                              .when(Boolean(d.isGit), (e2) =>
-                                e2.child(
-                                  div()
-                                    .px(6)
-                                    .h(18)
-                                    .bg(c.raised)
-                                    .flex()
-                                    .items_center()
-                                    .text_size(UI.fsMeta)
-                                    .text_color(c.done)
-                                    .child(t("browser.gitPill"))
-                                )
-                              )
-                              .child(svg(I("chevron-right")).w(13).h(13).text_color(c.dim))
-                          );
-                      })
-                  )
-                    .size_full()
-                    .opacity(this.showLoading ? 0.55 : 1)
-                    .on_item_click((key, c2) => {
-                      if (key === "__LOAD_MORE__") {
-                        c2.spawn(async (c3) => this.loadMore(c3));
-                      } else if (key) {
-                        this._triggerNavigate(key, c2);
+                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accentText).child(d.name));
                       }
-                    })
-                )
-                .child(Scrollbar.vertical("fb-dir-list").viewport_from_layout().absolute().inset_0())
-            )
+                      return h_flex()
+                        .w_full()
+                        .h(UI.rowH)
+                        .px(11)
+                        .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .cursor_pointer()
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(8)
+                            .items_center()
+                            .child(
+                              svg(I("folder"))
+                                .w(14)
+                                .h(14)
+                                .flex_none()
+                                .text_color(d.isGit ? c.accentText : c.muted)
+                            )
+                            .child(flexTruncateText(d.name, { size: UI.fsBody, color: c.fg }))
+                        )
+                        .child(
+                          h_flex()
+                            .flex_none()
+                            .gap(6)
+                            .items_center()
+                            .when(Boolean(d.isGit), (e2) =>
+                              e2.child(
+                                div()
+                                  .px(6)
+                                  .h(18)
+                                  .bg(c.raised)
+                                  .flex()
+                                  .items_center()
+                                  .text_size(UI.fsMeta)
+                                  .text_color(c.done)
+                                  .child(t("browser.gitPill"))
+                              )
+                            )
+                            .child(svg(I("chevron-right")).w(13).h(13).text_color(c.dim))
+                        );
+                    }),
+                })
+              );
+            })
         )
         // Clean Flush Footer
         .child(
