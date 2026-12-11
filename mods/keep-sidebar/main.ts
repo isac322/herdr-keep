@@ -1306,7 +1306,7 @@ export default class KeepSidebar extends View {
               .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
               .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.dim, flex: false }))
           )
-          .child(h_flex().w(76).flex_none().justify_end().items_center().child(rightSlot)),
+          .child(h_flex().min_w(76).flex_none().justify_end().items_center().child(rightSlot)),
         // Line 2: Single-line Title (+ right Device/Agent when in automatic 2-Line mode)
         h_flex()
           .h(24)

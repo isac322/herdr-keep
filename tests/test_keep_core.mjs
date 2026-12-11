@@ -1263,6 +1263,11 @@ function resetHost({
   assert.equal(duringAwait.isAwaitingChildren, true, "optimistic intent marks isAwaitingChildren=true");
   assert.equal(duringAwait.isWorkingNow, true);
   assert.equal(duringAwait.badge?.id, "awaiting_children", "header badge becomes awaiting_children");
+  assert.equal(
+    core.threadStateSince(duringAwait),
+    duringAwait.workingSince,
+    "threadStateSince uses workingSince/awaitingChildrenSince for awaiting_children badge"
+  );
   assert.equal(duringAwait.canAwaitChildren, false);
 
   core.awaitChildrenThread("tb1", false);

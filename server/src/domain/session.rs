@@ -1733,6 +1733,7 @@ pub struct RuntimeTickInput {
     pub live_claim: Option<LiveTranscriptClaim>,
     pub clear_live_claim: bool,
     pub has_active_children: bool,
+    pub terminals_ready: bool,
     pub has_working_children: bool,
     pub has_attention_children: bool,
     pub has_new_unsettled_child: bool,
@@ -2939,7 +2940,7 @@ pub fn apply_event(
                         || tick.child_failed
                     {
                         next.awaiting_children_since = None;
-                    } else if !tick.has_working_children {
+                    } else if tick.terminals_ready && !tick.has_working_children {
                         next.awaiting_children_since = None;
                         next.last_activity_at = now;
                         if !tick.tab_active {
@@ -3941,6 +3942,25 @@ mod tests {
         assert_eq!(view.awaiting_children_since, Some(2_000));
         assert!(view.primary_attention.is_none());
 
+        // When terminals are not yet loaded (`terminals_ready == false`), !has_working_children must NOT auto-release
+        let not_ready = apply_event(
+            &awaiting_out.next,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                space_id: "sp1".into(),
+                tab_active: false,
+                live_activity: Some(ActivityState::Done),
+                has_live_term: true,
+                terminals_ready: false,
+                has_active_children: false,
+                has_working_children: false,
+                ..Default::default()
+            })),
+            &ctx(2_500),
+        )
+        .unwrap();
+        assert_eq!(not_ready.next.awaiting_children_since(), Some(2_000));
+        assert!(!not_ready.next.is_unread());
+
         // Multi-child `all` rule: still 1 child working -> stays awaiting_children
         let still_working = apply_event(
             &awaiting_out.next,
@@ -3949,6 +3969,7 @@ mod tests {
                 tab_active: false,
                 live_activity: Some(ActivityState::Done),
                 has_live_term: true,
+                terminals_ready: true,
                 has_active_children: true,
                 has_working_children: true,
                 ..Default::default()
@@ -3966,6 +3987,7 @@ mod tests {
                 tab_active: false,
                 live_activity: Some(ActivityState::Done),
                 has_live_term: true,
+                terminals_ready: true,
                 has_active_children: false,
                 has_working_children: false,
                 ..Default::default()
@@ -3985,6 +4007,7 @@ mod tests {
                 tab_active: true,
                 live_activity: Some(ActivityState::Done),
                 has_live_term: true,
+                terminals_ready: true,
                 has_active_children: false,
                 has_working_children: false,
                 ..Default::default()

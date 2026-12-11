@@ -4451,7 +4451,9 @@ export function applySessionIntentToView(
         const ownBusy = base.ownActivity === "working" || base.workingLeftAt != null;
         next.isWorkingEffective = ownBusy;
         if (!ownBusy && (base.children?.working || 0) === 0) {
-          next.effectiveActivity = base.ownActivity || "idle";
+          const ownAct = base.ownActivity || "idle";
+          const childHigh = base.children?.highestStatus || "idle";
+          next.effectiveActivity = activitySeverity(childHigh) > activitySeverity(ownAct) ? childHigh : ownAct;
         }
       }
       break;
@@ -7824,7 +7826,7 @@ export function datedStatusSince(
  *  agent's AgentInfo.since. Null when unknown (herdr-app before 0.1.19, sleeping or tab-only status). */
 export function threadStateSince(item: ResolvedSession | null | undefined): number | null {
   if (!item?.badge) return null;
-  if (item.badge.id === "working") return item.workingSince || null;
+  if (item.badge.id === "working" || item.badge.id === "awaiting_children") return item.workingSince || null;
   // An unread mark can show Completed over an idle agent; that time dates the idle state, not a completion.
   if (item.badge.id === "completed" && item.ownActivity !== "completed") return null;
   return item.statusSince || null;
