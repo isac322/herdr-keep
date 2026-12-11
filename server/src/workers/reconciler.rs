@@ -189,11 +189,11 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     match low.as_str() {
         "working" | "running" | "busy" => "working".into(),
         "pending_approval" | "blocked" | "approval" => {
-            if term
-                .map(|t| t.status_kind.trim().eq_ignore_ascii_case("question"))
-                .unwrap_or(false)
-            {
+            let sk = term.map(|t| t.status_kind.trim()).unwrap_or("");
+            if sk.eq_ignore_ascii_case("question") {
                 "awaiting_input".into()
+            } else if sk.eq_ignore_ascii_case("plan") || sk.eq_ignore_ascii_case("plan_ready") {
+                "plan_ready".into()
             } else {
                 "pending_approval".into()
             }

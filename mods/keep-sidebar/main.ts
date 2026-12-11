@@ -121,6 +121,9 @@ import {
   prVisual,
   trackedPrTooltip,
   prRepoName,
+  isSessionInAttentionGroup,
+  resolveSessionAttentionTone,
+  canShowUnreadSettlePill,
   type TrackedPr,
 } from "../../src/keep_core.ts";
 import type {
@@ -794,13 +797,20 @@ export default class KeepSidebar extends View {
     let attnRail: Color = "#00000000";
     let attnBg: Color = "#00000000";
     if (highlight) {
-      if (item.effectiveActivity === "awaiting_input") {
+      const tone = resolveSessionAttentionTone(item);
+      if (tone === "indigo") {
         attnRail = c.indigo;
         attnBg = c.indigoSoft;
-      } else if (item.isBlocked || this.isWokeAttention(item)) {
+      } else if (tone === "blocked") {
         attnRail = c.blocked;
         attnBg = c.blockedSurface;
-      } else if (item.unread || item.effectiveActivity === "completed") {
+      } else if (tone === "error") {
+        attnRail = c.error;
+        attnBg = c.errorSurface;
+      } else if (tone === "violet") {
+        attnRail = c.violet;
+        attnBg = c.violetSurface;
+      } else if (tone === "done") {
         attnRail = c.done;
         attnBg = c.doneSurface;
       }
@@ -889,11 +899,11 @@ export default class KeepSidebar extends View {
 
   motionTintColor(c: ThemePalette, item: ResolvedSession | null, sec: string): Color {
     if (sec === "attn") {
-      if (item?.effectiveActivity === "awaiting_input") return c.indigo;
-      if (item?.effectiveActivity === "pending_approval") return c.blocked;
-      if (item?.effectiveActivity === "failed") return c.error;
-      if (this.isWokeAttention(item)) return c.blocked;
-      if (item?.effectiveActivity === "plan_ready") return c.violet;
+      const tone = resolveSessionAttentionTone(item);
+      if (tone === "indigo") return c.indigo;
+      if (tone === "blocked") return c.blocked;
+      if (tone === "error") return c.error;
+      if (tone === "violet") return c.violet;
       return c.done;
     }
     if (sec === "working") return c.working;
@@ -1402,12 +1412,7 @@ export default class KeepSidebar extends View {
         tooltip: inert ? null : t("sidebar.dismissWokeTip"),
         onClick: inert ? null : () => dismissWoke(item.tabId),
       });
-    } else if (
-      inAttn &&
-      (item.unread || item.effectiveActivity === "completed") &&
-      !item.isBlocked &&
-      !item.isWorkingNow
-    ) {
+    } else if (canShowUnreadSettlePill(item, inAttn)) {
       const settleId = innerId(`ra-attn-stl-${item.tabId}`);
       const onSettlePill = () => requestSettleThread(item.tabId, true, "manual");
       const basePill = h_flex()
@@ -2022,21 +2027,35 @@ export default class KeepSidebar extends View {
                                 .loop("opacity", { from: 0.35, to: 1, period: 1100 })
                             )
                           )
-                          .when(!item.isWorkingNow && (item.isBlocked || this.isWokeAttention(item)), (el) =>
-                            el.child(
-                              div()
-                                .absolute()
-                                .right(-2)
-                                .bottom(-2)
-                                .w(6)
-                                .h(6)
-                                .rounded_full()
-                                .bg(item.effectiveActivity === "awaiting_input" ? c.indigo : c.blocked)
-                                .loop("opacity", { from: 0.45, to: 1, period: 1200 })
-                            )
+                          .when(
+                            !item.isWorkingNow && resolveSessionAttentionTone(item, { includeUnread: false }) != null,
+                            (el) => {
+                              const tone = resolveSessionAttentionTone(item, { includeUnread: false });
+                              const dotColor =
+                                tone === "indigo"
+                                  ? c.indigo
+                                  : tone === "error"
+                                    ? c.error
+                                    : tone === "violet"
+                                      ? c.violet
+                                      : c.blocked;
+                              return el.child(
+                                div()
+                                  .absolute()
+                                  .right(-2)
+                                  .bottom(-2)
+                                  .w(6)
+                                  .h(6)
+                                  .rounded_full()
+                                  .bg(dotColor)
+                                  .loop("opacity", { from: 0.45, to: 1, period: 1200 })
+                              );
+                            }
                           )
                           .when(
-                            !item.isWorkingNow && !item.isBlocked && !this.isWokeAttention(item) && item.isUnloaded,
+                            !item.isWorkingNow &&
+                              resolveSessionAttentionTone(item, { includeUnread: false }) == null &&
+                              item.isUnloaded,
                             (el) =>
                               el.child(
                                 div()
@@ -2374,7 +2393,7 @@ export default class KeepSidebar extends View {
             ) {
               nextTimeTransitionAt = m.snoozedUntil;
             }
-            if (!item.isWorkingNow && m?.workingLeftAt != null && (s.workingHysteresisMs || 0) > 0) {
+            if (item.isWorkingNow && m?.workingLeftAt != null && (s.workingHysteresisMs || 0) > 0) {
               const hystEnd = m.workingLeftAt + (s.workingHysteresisMs || 0);
               if (hystEnd > now && hystEnd < nextTimeTransitionAt) {
                 nextTimeTransitionAt = hystEnd;
@@ -2421,14 +2440,7 @@ export default class KeepSidebar extends View {
 
         const attnSet = new Set<string>();
         const attnRows = s.uxGroupAttention
-          ? visible
-              .filter(
-                (i) =>
-                  !i.settled &&
-                  !i.snoozedActive &&
-                  (i.isBlocked || this.isWokeAttention(i) || i.unread || i.effectiveActivity === "completed")
-              )
-              .sort((a, b) => b[sortBy] - a[sortBy])
+          ? visible.filter((i) => isSessionInAttentionGroup(i)).sort((a, b) => b[sortBy] - a[sortBy])
           : [];
         for (const a of attnRows) attnSet.add(a.tabId);
 

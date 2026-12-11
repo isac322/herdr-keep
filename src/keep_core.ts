@@ -3388,12 +3388,18 @@ export function reconcileFocusRetain(
   const tabInSpaces = allSpaces.some((sp) => sp.tabs?.some((tb: any) => tb.id === retain!.tabId));
   const termMap = new Map(curTerms.map((t) => [t.address, t]));
   const tabPanes = curPanes.filter((p) => p.tab === retain!.tabId);
+  const livePane = tabPanes.find((p) => Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished") || null;
   const targetReady =
     retain.kind === "unload"
       ? tabPanes.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant")
-      : tabPanes.some((p) => Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
+      : Boolean(livePane);
 
   if (targetReady && activeFocused?.tab === retain.tabId) {
+    // Swapping keep-dormant -> terminal on the active tab leaves GPUI focus on the destroyed mod
+    // handle even when tab/pane IDs look valid; explicitly focus the live terminal pane once.
+    if (retain.kind === "resume" && livePane?.pane) {
+      run("pane.focus", { pane: livePane.pane });
+    }
     setShared("keep.focusRetain", null);
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
@@ -11501,6 +11507,94 @@ export function resolveSessionView(
   return baseItem;
 }
 
+export type SessionAttentionTone = "indigo" | "blocked" | "error" | "violet" | "done";
+export type ElevatedAttentionTone = Exclude<SessionAttentionTone, "done">;
+
+export interface SessionAttentionInput {
+  settled?: boolean;
+  snoozedActive?: boolean;
+  archived?: boolean;
+  isWorkingNow?: boolean;
+  unread?: boolean;
+  primaryAttention?: SessionAttention | null;
+}
+
+function resolveElevatedAttentionKind(item: ResolvedSession | SessionAttentionInput | null | undefined): string | null {
+  if (!item || item.settled || item.snoozedActive || item.archived) return null;
+  const attn = item.primaryAttention;
+  if (attn) {
+    if (attn.elevatesInActive === false) return null;
+    if (attn.elevatesInActive || isElevatedAttentionKind(attn.kind)) return attn.kind;
+  }
+  const eff = (item as ResolvedSession).effectiveActivity;
+  return isElevatedAttentionKind(eff) ? eff : null;
+}
+
+/**
+ * SSOT predicate for whether a session belongs in the sidebar's "Needs Attention" shelf.
+ * Mirrors `SessionView.primaryAttention` (elevatesInActive) + explicit `unread` flag so
+ * read `completed` sessions (active, unsettled, unsnoozed, woke-dismissed, pinned, child-done)
+ * never trap or jump to Attention.
+ */
+export function isSessionInAttentionGroup(item: ResolvedSession | SessionAttentionInput | null | undefined): boolean {
+  if (!item || item.settled || item.snoozedActive || item.archived) return false;
+  return resolveElevatedAttentionKind(item) !== null || Boolean(item.unread);
+}
+
+/**
+ * SSOT attention tone resolver aligned with `SessionView.primaryAttention`.
+ * Suppressed cleanly on `settled`, `snoozedActive`, and `archived` shelves.
+ */
+export function resolveSessionAttentionTone(
+  item: ResolvedSession | SessionAttentionInput | null | undefined,
+  opts: { includeUnread: false }
+): ElevatedAttentionTone | null;
+export function resolveSessionAttentionTone(
+  item: ResolvedSession | SessionAttentionInput | null | undefined,
+  opts?: { includeUnread?: boolean }
+): SessionAttentionTone | null;
+export function resolveSessionAttentionTone(
+  item: ResolvedSession | SessionAttentionInput | null | undefined,
+  { includeUnread = true }: { includeUnread?: boolean } = {}
+): SessionAttentionTone | null {
+  if (!item || item.settled || item.snoozedActive || item.archived) return null;
+  const elevated = resolveElevatedAttentionKind(item);
+  if (elevated) {
+    switch (elevated) {
+      case "awaiting_input":
+        return "indigo";
+      case "failed":
+        return "error";
+      case "plan_ready":
+        return "violet";
+      case "pending_approval":
+      case "woke":
+        return "blocked";
+    }
+  }
+  if (includeUnread && item.unread) return "done";
+  return null;
+}
+
+/**
+ * SSOT gate for the inline "Settle" action pill shown on unread rows inside Needs Attention.
+ */
+export function canShowUnreadSettlePill(
+  item: ResolvedSession | SessionAttentionInput | null | undefined,
+  inAttn: boolean
+): boolean {
+  return Boolean(
+    inAttn &&
+      item &&
+      !item.settled &&
+      !item.snoozedActive &&
+      !item.archived &&
+      item.unread &&
+      resolveElevatedAttentionKind(item) === null &&
+      !item.isWorkingNow
+  );
+}
+
 export function formatSessionClock(
   item: ResolvedSession,
   timestampFormat: string,
@@ -12890,13 +12984,32 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
 
 export function focusActiveTerminalPane(tabId: string | null | undefined): void {
   const f = focused();
-  if (f?.shown && f.pane) {
+  const allPanes = panes();
+  const isDormantPane = (paneId: string | null | undefined): boolean => {
+    if (!paneId) return false;
+    const m = allPanes.find((p) => p?.pane === paneId)?.mod;
+    return m === "keep-dormant" || m === "t3-dormant";
+  };
+  if (f?.shown && f.pane && !isDormantPane(f.pane)) {
     run("terminal.show", { terminal: f.shown, pane: f.pane });
-  } else if (f?.pane) {
+    return;
+  }
+  const targetTab = tabId || f?.tab || null;
+  if (f?.pane && !isDormantPane(f.pane) && (!targetTab || f.tab === targetTab)) {
     run("pane.focus", { pane: f.pane });
-  } else if (tabId) {
-    const targetPane = panes().find((p) => p?.tab === tabId && p.terminal);
-    if (targetPane?.pane) run("pane.focus", { pane: targetPane.pane });
+    return;
+  }
+  if (targetTab) {
+    const targetPane = allPanes.find(
+      (p) => (p?.tab === targetTab || normalizeTabId(p?.tab) === normalizeTabId(targetTab)) && Boolean(p?.terminal)
+    );
+    if (targetPane?.pane) {
+      run("pane.focus", { pane: targetPane.pane });
+      return;
+    }
+  }
+  if (f?.pane) {
+    run("pane.focus", { pane: f.pane });
   }
 }
 

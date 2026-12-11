@@ -57,7 +57,7 @@ def parse_args(argv: list[str]) -> tuple[str | None, str | None]:
             m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", p.name)
             sid = m.group(1) if m else p.stem
             i += 1
-        elif a in ("--plugin-dir", "--settings") and i + 1 < len(argv):
+        elif a in ("--plugin-dir", "--settings", "-c") and i + 1 < len(argv):
             i += 1
         elif not a.startswith("-") and prompt is None:
             prompt = a
