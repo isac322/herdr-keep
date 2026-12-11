@@ -199,9 +199,9 @@ pub async fn ingest_push_labels(
                     &rec.sha,
                     rec.at,
                 ) {
-                    Ok(Some((agg, prs, ev))) => {
+                    Ok(Some((agg, prs, _ev, ticket))) => {
                         if let Some(coord) = coordinator {
-                            coord.publish_session_refresh(&agg, prs, Some(ev.seq)).await;
+                            coord.publish_session_refresh(&agg, prs, ticket).await;
                         }
                         ingested += 1;
                         true
@@ -416,9 +416,9 @@ pub async fn refresh_pending_prs_throttled(
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
-        if let Ok(Some((agg, prs, ev))) = store.delete_pending_prs_for_tab(tab, tab_rows) {
+        if let Ok(Some((agg, prs, _ev, ticket))) = store.delete_pending_prs_for_tab(tab, tab_rows) {
             if let Some(coord) = coordinator {
-                coord.publish_session_refresh(&agg, prs, Some(ev.seq)).await;
+                coord.publish_session_refresh(&agg, prs, ticket).await;
             }
             changed = true;
             wake.notify_one();
@@ -517,9 +517,9 @@ async fn apply_tab_lookups(
     };
     let refs: Vec<(&PendingPrRow, &PrLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
     match store.update_pending_pr_lookups_for_tab(tab, &refs, now_ms()) {
-        Ok(Some((agg, prs, ev))) => {
+        Ok(Some((agg, prs, _ev, ticket))) => {
             if let Some(coord) = coordinator {
-                coord.publish_session_refresh(&agg, prs, Some(ev.seq)).await;
+                coord.publish_session_refresh(&agg, prs, ticket).await;
             }
             true
         }

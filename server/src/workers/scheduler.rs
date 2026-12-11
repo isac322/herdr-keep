@@ -321,10 +321,8 @@ async fn attribute_observed_pushes(
             continue;
         };
         match store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at) {
-            Ok(Some((agg, prs, ev))) => {
-                coordinator
-                    .publish_session_refresh(&agg, prs, Some(ev.seq))
-                    .await;
+            Ok(Some((agg, prs, _ev, ticket))) => {
+                coordinator.publish_session_refresh(&agg, prs, ticket).await;
             }
             Ok(None) => {}
             Err(e) => {
@@ -1102,12 +1100,10 @@ async fn evaluate_deadlines_inner(
                 // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
                 // is never undone. They stay listed so the session still shows what it shipped.
                 if pr_settle_reason.is_some() && !settled_by_prs {
-                    if let Ok((_, Some((agg, prs, ev)))) =
+                    if let Ok((_, Some((agg, prs, _ev, ticket)))) =
                         store.consume_finished_pending_prs(&tab.id, stale_before)
                     {
-                        let view = coordinator
-                            .publish_session_refresh(&agg, prs, Some(ev.seq))
-                            .await;
+                        let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
                         if let Some(ref mut lv) = last_live_views {
                             lv.insert(tab.id.clone(), view);
                         }

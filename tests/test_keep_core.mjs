@@ -6036,7 +6036,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       const remoteC = project(machine, "c");
       const off = { mode: "off" };
       const fetchRule = { mode: "custom", minutes: 45 };
-      const peer = { seq: settingsAckSeq + 2, settings: {}, releaseIntervalUpdate: null };
+      const peer = { seq: settingsAckSeq + 1, settings: {}, releaseIntervalUpdate: null };
       autoFetchPeer = peer;
       const pushPeerSnapshot = (patch) => {
         Object.assign(peer.settings, patch);
@@ -10635,12 +10635,129 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         "parent badge statusSince must not use child primaryAttention.sinceMs"
       );
 
+      // Part W: Live WS seq <= prevSeq ignored and seq > prevSeq + 1 triggers full resync in both immediate & coalesced paths
+      {
+        const origWsW = host.wsMockActive;
+        const origRpcW = host.rpcHandler;
+        let snapCallsW = 0;
+        let serverHeadW = 10;
+        let serverTitleW = "Initial Title";
+        host.wsMockActive = true;
+        host.rpcHandler = async (method) => {
+          if (method === "state.snapshot") {
+            snapCallsW++;
+            return {
+              local_core_id: "c-gap",
+              peers: [],
+              machines: {
+                "c-gap": {
+                  core_id: "c-gap",
+                  head_seq: serverHeadW,
+                  projects: {},
+                  sessions: {
+                    "tb-gap": mkSessionView({
+                      id: "tb-gap",
+                      spaceId: "sp-since",
+                      title: serverTitleW,
+                      revision: serverHeadW,
+                    }),
+                  },
+                  settings: {},
+                },
+              },
+            };
+          }
+          return {};
+        };
+        const syncCxW = {
+          timer: {
+            after: (ms, fn) => {
+              const id = setTimeout(fn, ms);
+              return { cancel: () => clearTimeout(id) };
+            },
+          },
+          spawn: () => ({ cancel: () => {} }),
+          notify: () => {},
+        };
+        core.startDaemonSync(syncCxW);
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapCallsW, 1, "Part W: initial snapshot loaded");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Initial Title");
+
+        // Wait past initial burst window so next push takes the immediate path
+        await new Promise((r) => setTimeout(r, 70));
+
+        // 1. Stale seq <= prevSeq must be skipped cleanly without resync
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 10,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Stale 10", revision: 99 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(snapCallsW, 1, "Part W: stale seq does not trigger resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Initial Title", "Part W: stale seq ignored");
+
+        // 2. Immediate path gap (prevSeq=10 -> seq=12) triggers forceFull state.snapshot
+        serverHeadW = 12;
+        serverTitleW = "Resynced At 12";
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 12,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Skipped 11", revision: 12 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapCallsW, 2, "Part W: immediate live seq gap triggers full resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 12");
+
+        // 3. Coalesced path gap (prevSeq=12 -> seq=13 opens window -> seq=15 inside window triggers resync on flush)
+        await new Promise((r) => setTimeout(r, 70));
+        serverHeadW = 15;
+        serverTitleW = "Resynced At 15";
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 13,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Seq 13", revision: 13 }),
+          },
+        });
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 15,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Coalesced Gap 15", revision: 15 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 90));
+        assert.equal(snapCallsW, 3, "Part W: coalesced live seq gap triggers full resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 15");
+
+        core.stopDaemonSync({ disconnect: true });
+        host.wsMockActive = origWsW;
+        host.rpcHandler = origRpcW;
+      }
+
       host.spaces = savedSpacesV;
       core.mutateState((d) => {
         Object.assign(d, savedStateV);
       });
       console.log(
-        "PASS Part V: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo & O(P+S) getAllProjects"
+        "PASS Part V-W: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo, O(P+S) getAllProjects & live seq gap resync"
       );
     }
   } finally {

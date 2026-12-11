@@ -24,7 +24,95 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uhlc::{HLCBuilder, HLC};
 
-pub type SessionPrCommit = (SessionAggregate, Vec<TrackedPr>, EventLogEntry);
+pub type SessionPrCommit = (
+    SessionAggregate,
+    Vec<TrackedPr>,
+    EventLogEntry,
+    PublishTicket,
+);
+pub type SessionTransitionCommit = (
+    SessionAggregate,
+    Vec<TrackedPr>,
+    Option<(EventLogEntry, PublishTicket)>,
+);
+
+#[derive(Default)]
+struct PublishQueueState {
+    in_flight: BTreeMap<i64, Option<(EventBus, DomainEvent)>>,
+}
+
+fn drain_ready_publish_queue(state: &mut PublishQueueState) {
+    // Keep the publish_queue lock across every bus.send(ev) so commits drain and
+    // hit the broadcast channel strictly in ascending SQLite commit sequence order.
+    while let Some(entry) = state.in_flight.first_entry() {
+        if entry.get().is_none() {
+            break;
+        }
+        if let Some((bus, event)) = entry.remove() {
+            let _ = bus.send(event);
+        }
+    }
+}
+
+/// Reservation token for a committed `event_log` sequence entry awaiting post-commit
+/// view projection before publication onto [`EventBus`].
+#[must_use = "publish or cancel the ticket, or dropping it releases the commit-order queue"]
+pub struct PublishTicket {
+    queue: Arc<Mutex<PublishQueueState>>,
+    seq: i64,
+    completed: bool,
+    cancel_reset: Option<(EventBus, String)>,
+}
+
+impl PublishTicket {
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// Configures a `SyncResetRequired` fallback if the async caller is dropped or cancelled
+    /// between SQLite commit and `EventBus` publication.
+    pub fn arm_cancel_reset(&mut self, bus: EventBus, core_id: String) {
+        self.cancel_reset = Some((bus, core_id));
+    }
+
+    pub fn publish(mut self, bus: &EventBus, event: DomainEvent) {
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.insert(self.seq, Some((bus.clone(), event)));
+        self.completed = true;
+        drain_ready_publish_queue(&mut state);
+    }
+
+    pub fn cancel(mut self) {
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.remove(&self.seq);
+        self.completed = true;
+        drain_ready_publish_queue(&mut state);
+    }
+}
+
+impl Drop for PublishTicket {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((bus, core_id)) = self.cancel_reset.take() {
+            state.in_flight.insert(
+                self.seq,
+                Some((
+                    bus,
+                    DomainEvent::SyncResetRequired {
+                        core_id,
+                        reason: "session_publish_cancelled".into(),
+                    },
+                )),
+            );
+        } else {
+            state.in_flight.remove(&self.seq);
+        }
+        drain_ready_publish_queue(&mut state);
+    }
+}
 
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
@@ -386,6 +474,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
     hlc: HLC,
+    publish_queue: Arc<Mutex<PublishQueueState>>,
     startup_reclaim_terminals: Mutex<Vec<String>>,
     has_deferred_orphan_cleanups: AtomicBool,
 }
@@ -459,6 +548,7 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             hlc: build_fleet_hlc(),
+            publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
@@ -482,6 +572,7 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             hlc: build_fleet_hlc(),
+            publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
             has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
@@ -1532,16 +1623,41 @@ impl Store {
         Ok(seq)
     }
 
-    fn publish_event_under_lock(events: Option<&EventBus>, core_id: &str, ev: &EventLogEntry) {
+    fn reserve_publish_ticket(&self, seq: i64) -> PublishTicket {
+        let mut state = self.publish_queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.insert(seq, None);
+        PublishTicket {
+            queue: Arc::clone(&self.publish_queue),
+            seq,
+            completed: false,
+            cancel_reset: None,
+        }
+    }
+
+    fn publish_event_under_lock(
+        &self,
+        events: Option<&EventBus>,
+        core_id: &str,
+        ev: &EventLogEntry,
+    ) {
         if let Some(bus) = events {
-            let _ = bus.send(DomainEvent::StatePatch {
+            let domain_ev = DomainEvent::StatePatch {
                 core_id: core_id.to_string(),
                 machine: None,
                 seq: ev.seq,
                 kind: ev.kind.clone(),
                 entity_id: ev.entity_id.clone(),
                 payload: ev.payload.clone(),
-            });
+            };
+            let mut state = self.publish_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_flight.is_empty() {
+                let _ = bus.send(domain_ev);
+            } else {
+                state
+                    .in_flight
+                    .insert(ev.seq, Some((bus.clone(), domain_ev)));
+                drain_ready_publish_queue(&mut state);
+            }
         }
     }
 
@@ -2113,7 +2229,7 @@ impl Store {
         branch: &str,
         sha: &str,
         pushed_at: i64,
-    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         let mut conn = self.conn_lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session_exists = tx
@@ -2190,10 +2306,7 @@ impl Store {
         ])?;
         let refresh = Self::session_refresh_event_tx(&tx, tab_id)?;
         tx.commit()?;
-        if let Some((_, _, ref ev)) = refresh {
-            self.cache_write().push_event(ev.clone());
-        }
-        Ok(refresh)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     fn row_to_pending_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingPrRow> {
@@ -2250,7 +2363,7 @@ impl Store {
         row: &PendingPrRow,
         pr: &PrLookup,
         checked_at: i64,
-    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         self.update_pending_pr_lookups_for_tab(&row.tab_id, &[(row, pr)], checked_at)
     }
 
@@ -2260,7 +2373,7 @@ impl Store {
         tab_id: &str,
         updates: &[(&PendingPrRow, &PrLookup)],
         checked_at: i64,
-    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         if updates.is_empty() {
             return Ok(None);
         }
@@ -2298,17 +2411,14 @@ impl Store {
             None
         };
         tx.commit()?;
-        if let Some((_, _, ref ev)) = refresh {
-            self.cache_write().push_event(ev.clone());
-        }
-        Ok(refresh)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     #[allow(dead_code)]
     pub fn delete_pending_pr(
         &self,
         row: &PendingPrRow,
-    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         self.delete_pending_prs_for_tab(&row.tab_id, &[row])
     }
 
@@ -2317,7 +2427,7 @@ impl Store {
         &self,
         tab_id: &str,
         rows: &[&PendingPrRow],
-    ) -> Result<Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>, StoreError> {
+    ) -> Result<Option<SessionPrCommit>, StoreError> {
         if rows.is_empty() {
             return Ok(None);
         }
@@ -2344,10 +2454,7 @@ impl Store {
             None
         };
         tx.commit()?;
-        if let Some((_, _, ref ev)) = refresh {
-            self.cache_write().push_event(ev.clone());
-        }
-        Ok(refresh)
+        Ok(self.finalize_pr_commit_under_lock(refresh))
     }
 
     /// Marks the tab's finished PRs consumed (kept for display, never settling it again) and drops pushes that
@@ -2368,10 +2475,18 @@ impl Store {
             None
         };
         tx.commit()?;
-        if let Some((_, _, ref ev)) = refresh {
+        Ok((n, self.finalize_pr_commit_under_lock(refresh)))
+    }
+
+    fn finalize_pr_commit_under_lock(
+        &self,
+        raw: Option<(SessionAggregate, Vec<TrackedPr>, EventLogEntry)>,
+    ) -> Option<SessionPrCommit> {
+        raw.map(|(agg, prs, ev)| {
             self.cache_write().push_event(ev.clone());
-        }
-        Ok((n, refresh))
+            let ticket = self.reserve_publish_ticket(ev.seq);
+            (agg, prs, ev, ticket)
+        })
     }
 
     /// Settles the session through `f` and, in the same transaction, consumes its finished PRs stamped with that
@@ -2382,7 +2497,7 @@ impl Store {
         tab_id: &str,
         stale_before: i64,
         f: F,
-    ) -> Result<(SessionAggregate, Vec<TrackedPr>, Option<EventLogEntry>), StoreMutationError>
+    ) -> Result<SessionTransitionCommit, StoreMutationError>
     where
         F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
     {
@@ -2893,7 +3008,7 @@ impl Store {
             }
         }
         for event in &emitted {
-            Self::publish_event_under_lock(events, core_id, event);
+            self.publish_event_under_lock(events, core_id, event);
         }
         Ok(!migrated.is_empty())
     }
@@ -3072,7 +3187,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         Ok(Some(ev))
     }
 
@@ -3177,7 +3292,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok((Some(next_rec), Some(ev)))
     }
@@ -3248,7 +3363,7 @@ impl Store {
             }
         }
         for ev in &emitted {
-            Self::publish_event_under_lock(events, core_id, ev);
+            self.publish_event_under_lock(events, core_id, ev);
         }
         Ok(emitted)
     }
@@ -3502,6 +3617,7 @@ impl Store {
         F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
     {
         self.transition_session_with(tab_id, policy, f, |_, _| Ok(()))
+            .map(|(agg, prs, ev_opt)| (agg, prs, ev_opt.map(|(ev, _ticket)| ev)))
     }
 
     /// [`Self::transition_session`], plus `after`, run inside the same transaction once a changed record is written
@@ -3512,7 +3628,7 @@ impl Store {
         policy: MutationPolicy,
         f: F,
         after: G,
-    ) -> Result<(SessionAggregate, Vec<TrackedPr>, Option<EventLogEntry>), StoreMutationError>
+    ) -> Result<SessionTransitionCommit, StoreMutationError>
     where
         F: FnOnce(Option<SessionAggregate>) -> Result<(SessionAggregate, bool), DomainError>,
         G: FnOnce(&rusqlite::Transaction<'_>, &SessionAggregate) -> Result<(), StoreError>,
@@ -3588,15 +3704,16 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
+        let ticket = self.reserve_publish_ticket(seq);
         span.record("seq", seq);
-        Ok((next_agg, tracked_prs, Some(ev)))
+        Ok((next_agg, tracked_prs, Some((ev, ticket))))
     }
 
     pub fn delete_session_tx_and_log(
         &self,
         tab_id: &str,
         force_tombstone: bool,
-    ) -> Result<Option<EventLogEntry>, StoreError> {
+    ) -> Result<Option<(EventLogEntry, PublishTicket)>, StoreError> {
         let span = tracing::info_span!(
             "store.delete_session",
             db.lock_wait_us = tracing::field::Empty
@@ -3631,12 +3748,14 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Ok(Some(ev))
+        let ticket = self.reserve_publish_ticket(seq);
+        Ok(Some((ev, ticket)))
     }
 
     #[cfg(test)]
     pub fn delete_session(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
         self.delete_session_tx_and_log(tab_id, false)
+            .map(|opt| opt.map(|(ev, _ticket)| ev))
     }
 
     pub fn update_settings_patch_with_bus(
@@ -3684,7 +3803,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3735,7 +3854,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3794,7 +3913,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3850,7 +3969,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
@@ -3941,7 +4060,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok((true, Some(ev)))
     }
@@ -4082,7 +4201,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
@@ -4228,7 +4347,7 @@ impl Store {
             created_at: ts,
         };
         self.cache_write().push_event(ev.clone());
-        Self::publish_event_under_lock(events, core_id, &ev);
+        self.publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
@@ -5949,7 +6068,7 @@ mod tests {
                 Ok((SessionAggregate::from_persisted_row(row), true))
             })
             .unwrap();
-        assert!(ev.unwrap().payload["trackedPrs"][0]["causedSettleAt"].is_i64());
+        assert!(ev.unwrap().0.payload["trackedPrs"][0]["causedSettleAt"].is_i64());
         assert!(cause_of(1).is_some());
 
         // #2 finishes while the session is already settled: consumed, but never named as the cause.

@@ -5966,6 +5966,32 @@ export async function maybeAutoStartLocalDaemon({
   return await _localStartPromise;
 }
 
+function checkLiveSeqGap(ev: Record<string, any>): "apply" | "skip" | "gap" {
+  const cid = ev?.core_id || ev?.data?.core_id || null;
+  const rawSeq = ev?.seq ?? ev?.data?.seq;
+  const seq = typeof rawSeq === "number" && Number.isFinite(rawSeq) ? rawSeq : null;
+  if (!cid || seq == null) return "apply";
+  const prevSeq = _lastSeqByCore.get(cid);
+  if (prevSeq == null || !Number.isFinite(prevSeq)) return "apply";
+  if (seq <= prevSeq) return "skip";
+  if (seq > prevSeq + 1) return "gap";
+  return "apply";
+}
+
+function triggerLiveGapResync(cx: KeepCx | Record<string, any> | null): void {
+  if (_liveCoalesceCancel) {
+    _liveCoalesceCancel();
+    _liveCoalesceCancel = null;
+  }
+  _livePendingEvents = [];
+  _livePendingCx = null;
+  if (_daemonSnapshotPromise) {
+    _pendingForceFullResync = true;
+    return;
+  }
+  syncSnapshotFromDaemon(cx, { forceFull: true }).catch(() => {});
+}
+
 function applySingleLiveBurstEvent(ev: KeepRpcEvent, cx: KeepCx | Record<string, any> | null): void {
   if (ev.event === "session.upserted") {
     applySessionUpsertedEvent(ev);
@@ -6025,11 +6051,22 @@ function flushLiveCoalesceQueue(): void {
     }
     if (!dropEv) compacted.push(ev);
   }
+  let gapDetected = false;
   withStateBatch(() => {
     for (const ev of compacted) {
+      const seqStatus = checkLiveSeqGap(ev);
+      if (seqStatus === "skip") continue;
+      if (seqStatus === "gap") {
+        gapDetected = true;
+        break;
+      }
       applySingleLiveBurstEvent(ev, cx);
     }
   });
+  if (gapDetected) {
+    triggerLiveGapResync(cx);
+    return;
+  }
   _liveCoalesceWindowUntil = Date.now() + LIVE_COALESCE_WINDOW_MS;
   sweepUiFlightHints();
   syncHostChrome();
@@ -6175,6 +6212,12 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         flushLiveCoalesceQueue();
         return;
       }
+      const seqStatus = checkLiveSeqGap(ev);
+      if (seqStatus === "skip") return;
+      if (seqStatus === "gap") {
+        triggerLiveGapResync(cx);
+        return;
+      }
       _liveCoalesceWindowUntil = now + LIVE_COALESCE_WINDOW_MS;
       applySingleLiveBurstEvent(ev, cx);
     } else if (ev.event === "peer.status" && ev.data) {
@@ -6286,7 +6329,11 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   publishPendingDeletedTabs();
   _syncedMachines.clear();
   _daemonHomePending.clear();
-  if (disconnect) _daemonHomeCache.clear();
+  if (disconnect) {
+    _lastSeqByCore.clear();
+    _lastSyncedLocalCoreId = null;
+    _daemonHomeCache.clear();
+  }
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;

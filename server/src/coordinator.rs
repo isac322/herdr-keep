@@ -8,7 +8,7 @@ use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
 use crate::protocol::EventBus;
 #[cfg(test)]
 use crate::store::CachedTables;
-use crate::store::{now_ms, MutationPolicy, Store, StoreError, StoreMutationError};
+use crate::store::{now_ms, MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -141,10 +141,26 @@ impl SessionCoordinator {
         &self,
         agg: &SessionAggregate,
         tracked_prs: Vec<TrackedPr>,
-        seq: Option<i64>,
+        mut ticket: PublishTicket,
     ) -> SessionView {
+        if let Some(bus) = &self.events {
+            ticket.arm_cancel_reset(bus.clone(), self.current_core_id());
+        }
         let view = self.project_session(agg, Some(tracked_prs), now_ms()).await;
-        self.emit_upserted(seq, view.clone());
+        let seq = ticket.seq();
+        if let Some(bus) = &self.events {
+            ticket.publish(
+                bus,
+                DomainEvent::SessionUpserted {
+                    core_id: self.current_core_id(),
+                    machine: None,
+                    seq: Some(seq),
+                    session: Box::new(view.clone()),
+                },
+            );
+        } else {
+            ticket.cancel();
+        }
         view
     }
 
@@ -225,10 +241,28 @@ impl SessionCoordinator {
             |_, _| Ok(()),
         )?;
 
+        let mut ticket_opt = ev_opt.map(|(ev, mut ticket)| {
+            if let Some(bus) = &self.events {
+                ticket.arm_cancel_reset(bus.clone(), self.current_core_id());
+            }
+            (ev, ticket)
+        });
         let view = self.project_session(&agg, Some(prs), ctx.now_ms).await;
-        let seq = ev_opt.as_ref().map(|e| e.seq);
-        if seq.is_some() {
-            self.emit_upserted(seq, view.clone());
+        let seq = ticket_opt.as_ref().map(|(e, _)| e.seq);
+        if let Some((ev, ticket)) = ticket_opt.take() {
+            if let Some(bus) = &self.events {
+                ticket.publish(
+                    bus,
+                    DomainEvent::SessionUpserted {
+                        core_id: self.current_core_id(),
+                        machine: None,
+                        seq: Some(ev.seq),
+                        session: Box::new(view.clone()),
+                    },
+                );
+            } else {
+                ticket.cancel();
+            }
         }
         Ok(AppliedSession {
             aggregate: agg,
@@ -266,10 +300,28 @@ impl SessionCoordinator {
                     Ok((outcome.next, outcome.changed))
                 })?;
 
+        let mut ticket_opt = ev_opt.map(|(ev, mut ticket)| {
+            if let Some(bus) = &self.events {
+                ticket.arm_cancel_reset(bus.clone(), self.current_core_id());
+            }
+            (ev, ticket)
+        });
         let view = self.project_session(&agg, Some(prs), ctx.now_ms).await;
-        let seq = ev_opt.as_ref().map(|e| e.seq);
-        if seq.is_some() {
-            self.emit_upserted(seq, view.clone());
+        let seq = ticket_opt.as_ref().map(|(e, _)| e.seq);
+        if let Some((ev, ticket)) = ticket_opt.take() {
+            if let Some(bus) = &self.events {
+                ticket.publish(
+                    bus,
+                    DomainEvent::SessionUpserted {
+                        core_id: self.current_core_id(),
+                        machine: None,
+                        seq: Some(ev.seq),
+                        session: Box::new(view.clone()),
+                    },
+                );
+            } else {
+                ticket.cancel();
+            }
         }
         Ok(AppliedSession {
             aggregate: agg,
@@ -293,15 +345,33 @@ impl SessionCoordinator {
                 tab_id
             )));
         }
-        let ev = self
+        let mut ev_opt = self
             .store
-            .delete_session_tx_and_log(tab_id, force_tombstone)?;
+            .delete_session_tx_and_log(tab_id, force_tombstone)?
+            .map(|(entry, mut ticket)| {
+                if let Some(bus) = &self.events {
+                    ticket.arm_cancel_reset(bus.clone(), self.current_core_id());
+                }
+                (entry, ticket)
+            });
         {
             let mut f = self.forest.write().await;
             f.remove_tab_state(tab_id);
         }
-        if let Some(ref entry) = ev {
-            self.emit_removed(Some(entry.seq), tab_id);
+        if let Some((entry, ticket)) = ev_opt.take() {
+            if let Some(bus) = &self.events {
+                ticket.publish(
+                    bus,
+                    DomainEvent::SessionRemoved {
+                        core_id: self.current_core_id(),
+                        machine: None,
+                        seq: Some(entry.seq),
+                        tab_id: tab_id.to_string(),
+                    },
+                );
+            } else {
+                ticket.cancel();
+            }
             return Ok(Some(entry.seq));
         }
         Ok(None)
@@ -471,5 +541,149 @@ mod tests {
             }
             other => panic!("expected SessionRemoved, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn sequenced_events_publish_in_global_commit_order_across_tabs_and_store_patches() {
+        let (coord, mut rx) = make_coordinator();
+        for tid in ["tb-1", "tb-2"] {
+            let mut row = SessionAggregate::new_default(tid, 1_000).to_persisted_row();
+            row.space_id = "sp1".into();
+            row.title = tid.into();
+            coord
+                .store()
+                .upsert_session(&SessionAggregate::from_persisted_row(row))
+                .unwrap();
+        }
+
+        // Hold the forest write lock so session projections stall after SQLite commits.
+        let forest_guard = coord.forest().write().await;
+
+        let c1 = coord.clone();
+        let t1 = tokio::spawn(async move {
+            let ctx = c1.transition_ctx(2_000);
+            c1.apply("tb-1", MutationPolicy::ExistingOnly, &ctx, |_| {
+                Ok((None, SessionEvent::Pin { pinned: true }))
+            })
+            .await
+            .unwrap()
+            .seq
+            .unwrap()
+        });
+
+        let seq_a = loop {
+            let head = coord.store().head_seq().unwrap();
+            if head >= 3 {
+                break head;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("theme".into(), serde_json::json!("dark"));
+        let patch_ev = coord
+            .store()
+            .update_settings_patch_with_bus(&coord.current_core_id(), &patch, coord.events())
+            .unwrap();
+        let seq_b = patch_ev.seq;
+        assert_eq!(seq_b, seq_a + 1);
+
+        let c2 = coord.clone();
+        let t2 = tokio::spawn(async move {
+            let ctx = c2.transition_ctx(2_100);
+            c2.apply("tb-2", MutationPolicy::ExistingOnly, &ctx, |_| {
+                Ok((None, SessionEvent::Pin { pinned: true }))
+            })
+            .await
+            .unwrap()
+            .seq
+            .unwrap()
+        });
+
+        let seq_c = loop {
+            let head = coord.store().head_seq().unwrap();
+            if head > seq_b {
+                break head;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(seq_c, seq_b + 1);
+
+        // Neither StatePatch(seq_b) nor SessionUpserted(seq_c) may leapfrog committed seq_a.
+        assert!(
+            rx.try_recv().is_err(),
+            "later commits must wait behind earlier uncommitted session projection"
+        );
+
+        drop(forest_guard);
+        assert_eq!(t1.await.unwrap(), seq_a);
+        assert_eq!(t2.await.unwrap(), seq_c);
+
+        let mut published_seqs = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            match &env.event {
+                DomainEvent::SessionUpserted { seq: Some(s), .. } => published_seqs.push(*s),
+                DomainEvent::StatePatch { seq, .. } => published_seqs.push(*seq),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(published_seqs, vec![seq_a, seq_b, seq_c]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_publish_emits_sync_reset_and_unblocks_subsequent_events() {
+        let (coord, mut rx) = make_coordinator();
+        let mut row = SessionAggregate::new_default("tb-cancel", 1_000).to_persisted_row();
+        row.space_id = "sp1".into();
+        row.title = "Cancel".into();
+        coord
+            .store()
+            .upsert_session(&SessionAggregate::from_persisted_row(row))
+            .unwrap();
+
+        let forest_guard = coord.forest().write().await;
+
+        let c1 = coord.clone();
+        let t1 = tokio::spawn(async move {
+            let ctx = c1.transition_ctx(2_000);
+            let _ = c1
+                .apply("tb-cancel", MutationPolicy::ExistingOnly, &ctx, |_| {
+                    Ok((None, SessionEvent::Pin { pinned: true }))
+                })
+                .await;
+        });
+
+        let seq_a = loop {
+            let head = coord.store().head_seq().unwrap();
+            if head >= 2 {
+                break head;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("theme".into(), serde_json::json!("light"));
+        let patch_ev = coord
+            .store()
+            .update_settings_patch_with_bus(&coord.current_core_id(), &patch, coord.events())
+            .unwrap();
+        let seq_b = patch_ev.seq;
+        assert_eq!(seq_b, seq_a + 1);
+        assert!(rx.try_recv().is_err());
+
+        t1.abort();
+        let _ = t1.await;
+        drop(forest_guard);
+
+        let first = rx.recv().await.unwrap();
+        assert!(matches!(
+            first.event,
+            DomainEvent::SyncResetRequired { ref reason, .. } if reason == "session_publish_cancelled"
+        ));
+        let second = rx.recv().await.unwrap();
+        assert!(matches!(
+            second.event,
+            DomainEvent::StatePatch { seq, .. } if seq == seq_b
+        ));
     }
 }

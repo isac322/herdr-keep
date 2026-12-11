@@ -8616,6 +8616,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
       // 1A. Explicit unloadThread retains peer focus & keep-header suppresses markTabSeen during bounce to alpha
       let curPeerUnloaded = false;
+      let curPeerHeadSeq = 5;
       const peerSnap = {
         agent: "codex",
         machine: "qa-peer",
@@ -8645,7 +8646,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           },
           "peer-1": {
             machine: "qa-peer",
-            head_seq: 5,
+            head_seq: curPeerHeadSeq,
             projects: {},
             sessions: {
               "tb-r": mkSessionView({
@@ -8755,7 +8756,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         type: "event",
         event: "session.upserted",
         core_id: "peer-1",
-        seq: 6,
+        seq: ++curPeerHeadSeq,
         data: {
           machine: "qa-peer",
           session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
@@ -8817,7 +8818,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         type: "event",
         event: "session.upserted",
         core_id: "peer-1",
-        seq: 7,
+        seq: ++curPeerHeadSeq,
         data: {
           machine: "qa-peer",
           session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
@@ -8910,7 +8911,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         type: "event",
         event: "session.upserted",
         core_id: "peer-1",
-        seq: 8,
+        seq: ++curPeerHeadSeq,
         data: {
           machine: "qa-peer",
           session: { ...core.getState().sessions["qa-peer/tb-r"], id: "tb-r", residency: "unloaded" },
