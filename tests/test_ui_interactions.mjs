@@ -226,6 +226,10 @@ class MockElement {
             m.handlers.size_change = args[0];
           } else if (prop === "on_scroll_wheel") {
             m.handlers.scroll_wheel = args[0];
+          } else if (prop === "on_window_mouse_move") {
+            m.handlers.window_mouse_move = args[0];
+          } else if (prop === "on_window_mouse_up") {
+            m.handlers[`window_mouseup_${args[0]}`] = args[1];
           } else if (prop === "track_focus") {
             m.props.focusHandle = args[0];
           } else if (prop === "transition") {
@@ -1760,12 +1764,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   const defBotTree = getTree();
   const defBot = findById(defBotTree, "sb-bottom-shelves").node;
   const defWorkBody = findById(defBotTree, "sb-shelf-body-working").node;
-  assert.equal(
-    defBot?._meta?.props?.h,
-    182,
-    "Default expanded Working shelf fills exact 182px (2 + 96 + 84) bottom shelf height"
-  );
+  const defSnzBody = findById(defBotTree, "sb-shelf-body-snoozed").node;
+  const defSetBody = findById(defBotTree, "sb-shelf-body-settled").node;
+  assert.equal(defBot?._meta?.props?.h, undefined, "sb-bottom-shelves auto-sizes for 1:1 lockstep motion");
   assert.equal(defWorkBody?._meta?.props?.h, 84, "sb-shelf-body-working hugs exact 84px height");
+  assert.equal(defSnzBody?._meta?.props?.h, 0, "Collapsed sb-shelf-body-snoozed stays mounted at h=0");
+  assert.equal(defSetBody?._meta?.props?.h, 0, "Collapsed sb-shelf-body-settled stays mounted at h=0");
   assert.equal(
     "overflow_y_scrollbar" in (defWorkBody?._meta?.props || {}),
     false,
@@ -1773,18 +1777,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   clickElement(getTree(), "sec-hdr-working");
   const snugTree = getTree();
-  const snugBot = findById(snugTree, "sb-bottom-shelves").node;
-  assert.equal(
-    snugBot?._meta?.props?.h,
-    98,
-    "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no dead void)"
-  );
-  assert.equal(
-    "overflow_y_scrollbar" in (snugBot?._meta?.props || {}),
-    false,
-    "Fitting bottom shelves omit overflow_y_scrollbar"
-  );
-  assert.equal(findById(snugTree, "sb-shelf-body-working").node, null, "Collapsed shelf omits sb-shelf-body-working");
+  const snugWorkBody = findById(snugTree, "sb-shelf-body-working").node;
+  const snugWorkContent = findById(snugTree, "sb-shelf-content-working").node;
+  assert.equal(snugWorkBody?._meta?.props?.h, 0, "Collapsed shelf keeps sb-shelf-body-working mounted at h=0");
+  assert.equal(snugWorkContent?._meta?.props?.opacity, 0, "Collapsed shelf fades content to opacity 0");
 
   // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
   const prevSpWork = [...host.spaces[0].tabs];
@@ -1871,8 +1867,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const expWorkBody = findById(expTree, "sb-shelf-body-working").node;
     const expSnzBody = findById(expTree, "sb-shelf-body-snoozed").node;
     const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
+    const expTotalH =
+      2 +
+      32 * 3 +
+      (expWorkBody?._meta?.props?.h || 0) +
+      (expSnzBody?._meta?.props?.h || 0) +
+      (expSetBody?._meta?.props?.h || 0);
     assert.equal(
-      expBot?._meta?.props?.h,
+      expTotalH,
       732,
       "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)"
     );
@@ -1891,18 +1893,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       false,
       "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
     );
-    assert.equal(expWorkBody?._meta?.props?.h, 298, "Overflowing Working shelf receives fair share (298px)");
+    assert.equal(expWorkBody?._meta?.props?.h, 411, "Weighted water-filling gives 84px Working shelf 411px");
     assert.ok(
       "overflow_y_scrollbar" in (expWorkBody?._meta?.props || {}),
       "sb-shelf-body-working enables independent vertical scrollbar"
     );
-    assert.equal(expSetBody?._meta?.props?.h, 298, "Overflowing Settled shelf receives fair share (298px)");
+    assert.equal(expSetBody?._meta?.props?.h, 185, "Weighted water-filling gives 38px Settled shelf 185px");
     assert.ok(
       "overflow_y_scrollbar" in (expSetBody?._meta?.props || {}),
       "sb-shelf-body-settled enables independent vertical scrollbar"
     );
 
-    // When top area fills the viewport, expanded bottom shelves never steal height from top area
+    // When top area fills the viewport, Adaptive Dock (1-A) grants bottom shelves up to 60% while protecting top 35%/168px
     sbRoot._meta.handlers.size_change({ width: 280, height: 600 }, cx);
     for (let i = 2; i <= 7; i++) {
       const tid = `tb-top-${i}`;
@@ -1933,16 +1935,31 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       });
     }
     const fullTopTree = getTree();
-    const fullTopBot = findById(fullTopTree, "sb-bottom-shelves").node;
-    assert.equal(
-      fullTopBot?._meta?.props?.h,
-      98,
-      "Expanded bottom shelves shrink to header-only 98px rather than shrinking top area"
+    const fullWorkBody = findById(fullTopTree, "sb-shelf-body-working").node;
+    const fullSnzBody = findById(fullTopTree, "sb-shelf-body-snoozed").node;
+    const fullSetBody = findById(fullTopTree, "sb-shelf-body-settled").node;
+    const fullBotTotal =
+      2 +
+      32 * 3 +
+      (fullWorkBody?._meta?.props?.h || 0) +
+      (fullSnzBody?._meta?.props?.h || 0) +
+      (fullSetBody?._meta?.props?.h || 0);
+    const availAt600 = 600 - (46 + 38);
+    assert.ok(fullWorkBody?._meta?.props?.h > 0, "Expanded Working stays visible instead of 0px when top overflows");
+    assert.ok(fullSnzBody?._meta?.props?.h > 0, "Expanded Snoozed stays visible when top overflows");
+    assert.ok(fullSetBody?._meta?.props?.h > 0, "Expanded Settled stays visible when top overflows");
+    assert.ok(
+      fullBotTotal <= Math.floor(availAt600 * 0.6),
+      `Bottom dock (${fullBotTotal}px) respects 60% cap (${Math.floor(availAt600 * 0.6)}px)`
+    );
+    assert.ok(
+      availAt600 - fullBotTotal >= Math.max(168, Math.floor(availAt600 * 0.35)),
+      "Protected top list viewport retains at least max(168px, 35%)"
     );
     assert.equal(
-      findById(fullTopTree, "sb-shelf-body-working").node,
-      null,
-      "Zero free body budget hides expanded shelf bodies instead of shrinking top area"
+      findById(fullTopTree, "sb-top-shadow-bottom").node?._meta?.props?.opacity,
+      1,
+      "Top overflow shows P2-A Physical Ledge bottom scroll shadow"
     );
   } finally {
     host.spaces[0].tabs = prevSpWork;
@@ -1953,6 +1970,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       for (const tid of addedThreadIds) delete d.sessions[tid];
       d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
     });
+    getTree();
+    view.cancelClosingShelves();
   }
 
   // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
@@ -2328,6 +2347,286 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.shared.delete("keep.userShelfMoves");
   }
   console.log("PASS (4b): keep-sidebar row motion (background land, user flight, search stays static)");
+}
+
+// --- (4c) keep-sidebar dock improvements: 1-A Sash, P2-A Physical Ledge shadows, 1안 header/recessive tier, M4 close-linger & Zero-Leak ---
+{
+  const { view, cx } = mountView("keep-sidebar");
+  const pending = [];
+  const timedCx = {
+    ...cx,
+    timer: {
+      after(ms, fn) {
+        pending.push({ ms, fn });
+      },
+    },
+  };
+  const getTree = () => view.render(timedCx);
+  const fireUpTo = (ms) => {
+    pending.sort((a, b) => a.ms - b.ms);
+    while (pending.length > 0 && pending[0].ms <= ms) {
+      const item = pending.shift();
+      item.fn(timedCx);
+    }
+  };
+
+  const prevSp = [...host.spaces[0].tabs];
+  const prevPn = [...host.panes];
+  const prevTm = [...host.terminals];
+  const prevAg = [...host.agents];
+  const prevSessions = JSON.parse(JSON.stringify(core.getState().sessions));
+  const prevCollapsed = { ...(core.getState().ui.collapsedSections || {}) };
+  const added = [];
+  try {
+    const now = Date.now();
+    // Add extra top & working rows so both top list and working shelf can overflow at 600px height
+    for (let i = 2; i <= 7; i++) {
+      const tid = `tb-4c-top-${i}`;
+      added.push(tid);
+      host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Top Focus ${i}`, named: true, active: false });
+      host.panes.push({
+        pane: `p-4c-top-${i}`,
+        tab: tid,
+        terminal: `t-4c-top-${i}`,
+        status: "idle",
+        cwd: "/tmp/alpha",
+        program: "claude",
+      });
+      host.terminals.push({ address: `t-4c-top-${i}`, status: "idle", turn: 1 });
+      core.mutateState((d) => {
+        d.sessions[tid] = mkSessionView({
+          now,
+          id: tid,
+          spaceId: "sp1",
+          title: `Top Focus ${i}`,
+          ownActivity: "idle",
+          lastActivityAt: now - i * 1000,
+          createdAt: now,
+          updatedAt: now,
+        });
+      });
+    }
+    for (let i = 2; i <= 5; i++) {
+      const tid = `tb-4c-work-${i}`;
+      added.push(tid);
+      host.spaces[0].tabs.push({ id: tid, index: 30 + i, name: `BG Worker ${i}`, named: true, active: false });
+      host.panes.push({
+        pane: `p-4c-work-${i}`,
+        tab: tid,
+        terminal: `t-4c-work-${i}`,
+        status: "working",
+        cwd: "/tmp/alpha",
+        program: "claude",
+      });
+      host.terminals.push({ address: `t-4c-work-${i}`, status: "working", turn: 1 });
+      host.agents.push({ address: `t-4c-work-${i}`, status: "working" });
+      core.mutateState((d) => {
+        d.sessions[tid] = mkSessionView({
+          now,
+          id: tid,
+          spaceId: "sp1",
+          title: `BG Worker ${i}`,
+          ownActivity: "working",
+          workingSince: now - i * 5000,
+          lastActivityAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      });
+    }
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
+    });
+
+    const sbRoot = findById(getTree(), "keep-sidebar-root").node;
+    sbRoot._meta.handlers.size_change({ width: 312, height: 600 }, timedCx);
+    let tree = getTree();
+
+    // 1. Original 32px header + inset 1px horizontal rule + Dual-SVG chevrons (0 vertical lines)
+    const hdrWork = findById(tree, "sec-hdr-working").node;
+    assert.equal(hdrWork?._meta?.props?.h, 32, "1안 preserves exact 32px shelfHeader height");
+    assert.equal(
+      findById(tree, "sec-hdr-rule-working").node?._meta?.props?.opacity,
+      1,
+      "Open header shows 12px inset 1px horizontal rule"
+    );
+    assert.equal(
+      findById(tree, "sec-chev-d-working").node?._meta?.props?.opacity,
+      1,
+      "Open shelf shows downward SVG chevron at opacity 1"
+    );
+    assert.equal(
+      findById(tree, "sec-chev-r-working").node?._meta?.props?.opacity,
+      0,
+      "Open shelf hides right SVG chevron at opacity 0"
+    );
+
+    // 2. Recessive working row uses c.muted + restores to c.fg on hover or selection
+    const cPal = core.C();
+    const bgWorkRow = findById(tree, "th-item-tb-4c-work-2").node;
+    const findTextColor = (node, text) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._meta?.children?.includes(text)) return node._meta?.props?.text_color || null;
+      for (const ch of node._meta?.children || []) {
+        const res = findTextColor(ch, text);
+        if (res) return res;
+      }
+      return null;
+    };
+    assert.equal(
+      findTextColor(bgWorkRow, "BG Worker 2"),
+      cPal.muted,
+      "Working shelf card dims unselected/unhovered title to c.muted"
+    );
+    bgWorkRow._meta.handlers.hover(true, timedCx);
+    assert.equal(
+      findTextColor(findById(getTree(), "th-item-tb-4c-work-2").node, "BG Worker 2"),
+      cPal.fg,
+      "Hovering working card restores full c.fg title contrast"
+    );
+    bgWorkRow._meta.handlers.hover(false, timedCx);
+
+    // 3. M4 close-linger keeps inert rows during 200ms close animation, then clears
+    clickElement(getTree(), "sec-hdr-working");
+    tree = getTree();
+    assert.equal(
+      findById(tree, "sec-hdr-rule-working").node?._meta?.props?.opacity,
+      0,
+      "Collapsed header hides inset horizontal rule"
+    );
+    const closedWorkBody = findById(tree, "sb-shelf-body-working").node;
+    assert.equal(closedWorkBody?._meta?.props?.h, 0, "Collapsing sets sb-shelf-body-working target h=0");
+    assert.equal(
+      closedWorkBody?._meta?.props?.transitions?.find((tr) => tr[0] === "height")?.[1]?.duration,
+      core.SIDEBAR_MOTION.shelfCloseMs,
+      "Collapsing uses M4 200ms close duration"
+    );
+    const closingRow = findById(tree, "sb-closing-tb-4c-work-2").node;
+    assert.ok(closingRow, "Close-linger keeps inert closing row mounted during fade-out");
+    assert.equal(closingRow?._meta?.handlers?.click, undefined, "Close-linger row is non-clickable");
+    fireUpTo(core.SIDEBAR_MOTION.shelfCloseMs + 60);
+    tree = getTree();
+    assert.equal(
+      findById(tree, "sb-closing-tb-4c-work-2").node,
+      null,
+      "Close-linger row is cleaned up after fade completes"
+    );
+
+    // Expanding uses M4 260ms open duration
+    clickElement(getTree(), "sec-hdr-working");
+    tree = getTree();
+    const openWorkBody = findById(tree, "sb-shelf-body-working").node;
+    assert.equal(
+      openWorkBody?._meta?.props?.transitions?.find((tr) => tr[0] === "height")?.[1]?.duration,
+      core.SIDEBAR_MOTION.shelfOpenMs,
+      "Expanding uses M4 260ms open duration"
+    );
+
+    // 4. P1-1 Sash z-order, hover reset, missing position guard, drag & double-click auto reset
+    const beforeDragH = openWorkBody?._meta?.props?.h || 0;
+    const dockNode = findById(tree, "sb-bottom-shelves").node;
+    const sash = findById(tree, "sb-dock-sash").node;
+    assert.ok(sash, "sb-dock-sash renders when bottom shelf is expanded");
+    assert.equal(
+      dockNode?._meta?.children?.at(-1)?._meta?.id,
+      "sb-dock-sash",
+      "sb-dock-sash mounts as last child so it paints and hit-tests above first shelf header"
+    );
+    sash._meta.handlers.hover(true, timedCx);
+    assert.equal(view._sashHovered, true, "Hovering sb-dock-sash lights accent bar");
+    sash._meta.handlers.mousedown_left({ click_count: 1 }, timedCx);
+    assert.equal(view._sashDrag, null, "Missing ev.position is safely ignored on Sash mousedown");
+    sash._meta.handlers.mousedown_left({ position: { x: 100, y: 300 }, click_count: 1 }, timedCx);
+    const rootNode = findById(getTree(), "keep-sidebar-root").node;
+    rootNode._meta.handlers.window_mouse_move({ pressed_button: "left" }, timedCx);
+    assert.equal(view._dragPreviewRatio, null, "Missing ev.position is safely ignored on Sash mousemove");
+    rootNode._meta.handlers.window_mouse_move({ position: { x: 100, y: 210 }, pressed_button: "left" }, timedCx);
+    tree = getTree();
+    const draggingWorkBody = findById(tree, "sb-shelf-body-working").node;
+    assert.ok(draggingWorkBody?._meta?.props?.h > beforeDragH, "Dragging Sash upward expands bottom dock immediately");
+    assert.equal(
+      draggingWorkBody?._meta?.props?.transitions?.find((tr) => tr[0] === "height")?.[1]?.duration,
+      0,
+      "Active Sash drag snaps height at 0ms for zero lag"
+    );
+    assert.ok(findById(tree, "sb-dock-sash-pill").node, "Active Sash drag shows % feedback pill");
+    findById(tree, "keep-sidebar-root").node._meta.handlers.window_mouseup_left(
+      { position: { x: 100, y: 210 } },
+      timedCx
+    );
+    tree = getTree();
+    const pinnedAfterDragH = findById(tree, "sb-shelf-body-working").node?._meta?.props?.h;
+    assert.ok(pinnedAfterDragH > beforeDragH, "Releasing Sash persists user dock height ratio");
+    assert.equal(findById(tree, "sb-dock-sash-pill").node, null, "Releasing Sash hides % feedback pill");
+
+    // Double-click Sash resets back to default 60% auto-budget with M4 open animation
+    findById(tree, "sb-dock-sash").node._meta.handlers.mousedown_left(
+      { position: { x: 100, y: 210 }, click_count: 2 },
+      timedCx
+    );
+    tree = getTree();
+    const resetWorkBody = findById(tree, "sb-shelf-body-working").node;
+    assert.equal(
+      resetWorkBody?._meta?.props?.h,
+      beforeDragH,
+      "Double-clicking Sash resets height back to default 60% budget"
+    );
+    assert.equal(
+      resetWorkBody?._meta?.props?.transitions?.find((tr) => tr[0] === "height")?.[1]?.duration,
+      core.SIDEBAR_MOTION.shelfOpenMs,
+      "Double-click Sash reset animates with M4 open duration"
+    );
+
+    // 5. P2-A Physical Ledge scroll-edge shadows respond dynamically to scroll offset + wheel event
+    view.topScroll._mockContentSize = { width: 312, height: 600 };
+    view.topScroll._mockViewportSize = { width: 312, height: 220 };
+    view.topScroll._mockOffset = { x: 0, y: 120 };
+    findById(getTree(), "sb-top-scroll").node._meta.handlers.scroll_wheel({ delta: { x: 0, y: -12 } }, timedCx);
+    fireUpTo(200);
+    tree = getTree();
+    assert.equal(
+      findById(tree, "sb-top-shadow-top").node?._meta?.props?.opacity,
+      1,
+      "Mid-scroll shows top Physical Ledge shadow"
+    );
+    assert.equal(
+      findById(tree, "sb-top-shadow-bottom").node?._meta?.props?.opacity,
+      1,
+      "Mid-scroll shows bottom Physical Ledge shadow"
+    );
+
+    view.topScroll._mockOffset = { x: 0, y: 380 };
+    findById(tree, "sb-top-scroll").node._meta.handlers.scroll_wheel({ delta: { x: 0, y: -12 } }, timedCx);
+    fireUpTo(200);
+    tree = getTree();
+    assert.equal(
+      findById(tree, "sb-top-shadow-top").node?._meta?.props?.opacity,
+      1,
+      "Bottom-of-list keeps top scroll shadow"
+    );
+    assert.equal(
+      findById(tree, "sb-top-shadow-bottom").node?._meta?.props?.opacity,
+      0,
+      "Bottom-of-list hides bottom scroll shadow"
+    );
+  } finally {
+    pending.length = 0;
+    view.close();
+    assert.equal(view._closingShelves.size, 0, "close() cleans up pending close-linger shelves");
+    assert.equal(view._cancelScrollEdgeTimers.length, 0, "close() cleans up scroll-edge timers");
+    host.spaces[0].tabs = prevSp;
+    host.panes = prevPn;
+    host.terminals = prevTm;
+    host.agents = prevAg;
+    core.mutateState((d) => {
+      d.sessions = prevSessions;
+      for (const tid of added) delete d.sessions[tid];
+      d.ui.collapsedSections = prevCollapsed;
+    });
+  }
+  console.log(
+    "PASS (4c): keep-sidebar 1-A Sash, P2-A Physical Ledge shadows, 1안 original header/recessive tier, M4 close-linger & zero-leak"
+  );
 }
 
 // --- (5) keep-banner: single-bar dormant suppression, snoozed/settled/woke fallback & system alerts ---

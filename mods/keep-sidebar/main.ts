@@ -20,6 +20,7 @@ import {
   C,
   I,
   UI,
+  withAlpha,
   hostCodeFont,
   lookupSessionView,
   renderAgentIcon,
@@ -250,6 +251,21 @@ export default class KeepSidebar extends View {
   _moves!: Map<string, SidebarMove>;
   _moveTimers!: Map<string, Array<() => void>>;
   _moveSeq!: number;
+  _hoveredShelfHdr!: string | null;
+  _userDockRatio!: number | null;
+  _dragPreviewRatio!: number | null;
+  _sashHovered!: boolean;
+  _sashDragging!: boolean;
+  _sashResetAnim!: boolean;
+  _sashDrag!: { startY: number; startBotH: number; avail: number; minH: number; maxH: number } | null;
+  _prevViewH!: number;
+  _prevShelfCollapsed!: Record<string, boolean> | null;
+  _prevShelfSnapshots!: Record<string, { rows: any[]; contentH: number; allocH: number; scrollY: number }>;
+  _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
+  _shelfBatchMs!: number;
+  _shelfBatchUntil!: number;
+  _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
+  _cancelScrollEdgeTimers!: Array<() => void>;
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
@@ -325,6 +341,21 @@ export default class KeepSidebar extends View {
     this._moves = new Map();
     this._moveTimers = new Map();
     this._moveSeq = 0;
+    this._hoveredShelfHdr = null;
+    this._userDockRatio = null;
+    this._dragPreviewRatio = null;
+    this._sashHovered = false;
+    this._sashDragging = false;
+    this._sashResetAnim = false;
+    this._sashDrag = null;
+    this._prevViewH = 0;
+    this._prevShelfCollapsed = null;
+    this._prevShelfSnapshots = {};
+    this._closingShelves = new Map();
+    this._shelfBatchMs = 0;
+    this._shelfBatchUntil = 0;
+    this._scrollEdgeState = {};
+    this._cancelScrollEdgeTimers = [];
 
     this.createSearchInput();
 
@@ -444,6 +475,12 @@ export default class KeepSidebar extends View {
 
   close() {
     this.cancelWorkTick();
+    this.cancelClosingShelves();
+    this.cancelScrollEdgeTimers();
+    this._sashDrag = null;
+    this._sashHovered = false;
+    this._sashDragging = false;
+    this._dragPreviewRatio = null;
     this._scope?.close();
     this._scope = null;
     this.search?.release();
@@ -455,6 +492,101 @@ export default class KeepSidebar extends View {
     this.shelfScrolls = {};
     this.clearMoves();
     this._motionPrev = null;
+  }
+
+  cancelClosingShelves(): void {
+    for (const entry of this._closingShelves?.values() || []) {
+      entry?.cancel?.();
+    }
+    this._closingShelves?.clear();
+  }
+
+  cancelScrollEdgeTimers(): void {
+    for (const cancel of this._cancelScrollEdgeTimers || []) {
+      cancel?.();
+    }
+    if (this._cancelScrollEdgeTimers) this._cancelScrollEdgeTimers.length = 0;
+  }
+
+  computeScrollEdge(handle: ScrollHandle | null | undefined, hasOverflow: boolean): { top: boolean; bottom: boolean } {
+    if (!hasOverflow) return { top: false, bottom: false };
+    const y = Number(handle?.offset?.()?.y) || 0;
+    const vh = Number(handle?.viewport_size?.()?.height) || 0;
+    const ch = Number(handle?.content_size?.()?.height) || 0;
+    if (ch > 0 && vh > 0) {
+      return { top: y > 1, bottom: y + vh < ch - 1 };
+    }
+    return { top: false, bottom: true };
+  }
+
+  readCurrentScrollEdges(scrollFlags: Record<string, boolean>): Record<string, { top: boolean; bottom: boolean }> {
+    const out: Record<string, { top: boolean; bottom: boolean }> = {
+      top: this.computeScrollEdge(this.topScroll, Boolean(scrollFlags.top)),
+    };
+    for (const key of BOTTOM_SHELF_KEYS) {
+      out[key] = this.computeScrollEdge(this.shelfScrolls?.[key], Boolean(scrollFlags[key]));
+    }
+    return out;
+  }
+
+  scheduleScrollEdgeSync(cx: Context): void {
+    if (checking() || this._closed || !this._scope) return;
+    this.cancelScrollEdgeTimers();
+    const check = () => {
+      if (checking() || this._closed) return;
+      let changed = false;
+      for (const k of ["top", ...BOTTOM_SHELF_KEYS]) {
+        const handle = k === "top" ? this.topScroll : this.shelfScrolls?.[k];
+        if (!handle || typeof handle.offset !== "function") continue;
+        const y = Number(handle.offset()?.y) || 0;
+        const vh = Number(handle.viewport_size?.()?.height) || 0;
+        const ch = Number(handle.content_size?.()?.height) || 0;
+        if (!(ch > 0 && vh > 0)) continue;
+        const hasOverflow = ch > vh + 1;
+        const nextTop = hasOverflow && y > 1;
+        const nextBottom = hasOverflow && y + vh < ch - 1;
+        const prev = this._scrollEdgeState[k] || { top: false, bottom: false };
+        if (prev.top !== nextTop || prev.bottom !== nextBottom) {
+          this._scrollEdgeState[k] = { top: nextTop, bottom: nextBottom };
+          changed = true;
+        }
+      }
+      if (changed) this._scope?.notify?.();
+    };
+    for (const delay of [45, 160]) {
+      const cancel = this._scope.after(delay, check, cx);
+      if (cancel) this._cancelScrollEdgeTimers.push(cancel);
+    }
+  }
+
+  renderScrollEdgeShadow(
+    c: ThemePalette,
+    id: string,
+    direction: "top" | "bottom",
+    visible: boolean,
+    shadowMs: number
+  ): Element {
+    // 2px discrete translucent slices build a soft Physical Ledge without shadow_* clipping artifacts.
+    const alphas =
+      direction === "bottom"
+        ? c.isDark
+          ? [0.03, 0.07, 0.13, 0.21, 0.31, 0.44]
+          : [0.01, 0.025, 0.045, 0.075, 0.115, 0.165]
+        : c.isDark
+          ? [0.34, 0.21, 0.1, 0.03]
+          : [0.12, 0.075, 0.035, 0.01];
+    const baseHex = c.isDark ? "#000000" : c.fg;
+    let wrap = v_flex()
+      .id(id)
+      .absolute()
+      .left(0)
+      .right(0)
+      .h(alphas.length * 2)
+      .gap(0)
+      .opacity(visible ? 1 : 0)
+      .transition("opacity", { duration: checking() ? 0 : shadowMs, easing: "ease-out" });
+    wrap = direction === "bottom" ? wrap.bottom(0) : wrap.top(0);
+    return wrap.children(alphas.map((a) => div().w_full().h(2).flex_none().bg(withAlpha(baseHex, a))));
   }
 
   cancelMove(tabId: string): void {
@@ -529,10 +661,22 @@ export default class KeepSidebar extends View {
     });
   }
 
-  shelfHeader(c: ThemePalette, key: string, label: string, count: number, telemetryText = ""): Element {
+  shelfHeader(
+    c: ThemePalette,
+    key: string,
+    label: string,
+    count: number,
+    telemetryText = "",
+    topDivider = false
+  ): Element {
     const collapsed = isSectionCollapsed(getState(), key);
+    const isHov = this._hoveredShelfHdr === key;
+    const chevColor = isHov ? c.fg : c.dim;
+    const chevMs = checking() ? 0 : SIDEBAR_MOTION.shelfChevMs;
+    const insetRuleColor = c.isDark ? c.borderSubtle : c.border;
     return h_flex()
       .id(`sec-hdr-${key}`)
+      .relative()
       .w_full()
       .h(32)
       .px(12)
@@ -540,8 +684,27 @@ export default class KeepSidebar extends View {
       .items_center()
       .bg(c.chrome)
       .cursor_pointer()
-      .hover((sh) => sh.bg(c.hover))
+      .hover((sh) => sh.bg(c.hdrHover))
+      .on_hover((hov, c2) => {
+        const next = hov ? key : this._hoveredShelfHdr === key ? null : this._hoveredShelfHdr;
+        if (next !== this._hoveredShelfHdr) {
+          this._hoveredShelfHdr = next;
+          c2.notify();
+        }
+      })
       .on_click(() => this.toggleSection(key))
+      .when(topDivider, (el) =>
+        el.child(
+          div()
+            .id(`sec-hdr-sep-${key}`)
+            .absolute()
+            .left(0)
+            .right(0)
+            .top(0)
+            .h(1)
+            .bg(c.isDark ? c.border : c.borderSubtle)
+        )
+      )
       .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.muted).child(String(label)))
       .when(Boolean(telemetryText), (el) =>
         el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(telemetryText))
@@ -549,11 +712,48 @@ export default class KeepSidebar extends View {
       .child(div().flex_1())
       .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(`${count}`))
       .child(
-        svg(I(collapsed ? "chevron-right" : "chevron-down"))
+        div()
+          .id(`sec-chev-${key}`)
+          .relative()
           .w(13)
           .h(13)
           .flex_none()
-          .text_color(c.dim)
+          .child(
+            svg(I("chevron-right"))
+              .id(`sec-chev-r-${key}`)
+              .absolute()
+              .left(0)
+              .top(0)
+              .w(13)
+              .h(13)
+              .text_color(chevColor)
+              .opacity(collapsed ? 1 : 0)
+              .transition("opacity", { duration: chevMs, easing: "ease-out" })
+          )
+          .child(
+            svg(I("chevron-down"))
+              .id(`sec-chev-d-${key}`)
+              .absolute()
+              .left(0)
+              .top(0)
+              .w(13)
+              .h(13)
+              .text_color(chevColor)
+              .opacity(collapsed ? 0 : 1)
+              .transition("opacity", { duration: chevMs, easing: "ease-out" })
+          )
+      )
+      .child(
+        div()
+          .id(`sec-hdr-rule-${key}`)
+          .absolute()
+          .left(12)
+          .right(12)
+          .bottom(0)
+          .h(1)
+          .bg(insetRuleColor)
+          .opacity(collapsed ? 0 : 1)
+          .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
       );
   }
 
@@ -634,10 +834,14 @@ export default class KeepSidebar extends View {
     s: KeepSettings,
     activeTabId: string | null,
     now: number,
-    inert = false
+    inert = false,
+    idPrefix = "th-item-"
   ): Element {
-    if (sec === "snoozed" || sec === "settled") return this.slimRow(c, item, s, activeTabId, sec, now, inert);
-    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert);
+    const recessive = sec === "working";
+    if (sec === "snoozed" || sec === "settled") {
+      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, recessive, idPrefix);
+    }
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, recessive, idPrefix);
   }
 
   /**
@@ -973,7 +1177,9 @@ export default class KeepSidebar extends View {
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
-    showHostInFolder = false
+    showHostInFolder = false,
+    recessive = false,
+    idPrefix = "th-item-"
   ): Element {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return this.slimRow(
@@ -983,12 +1189,16 @@ export default class KeepSidebar extends View {
         activeTabId,
         item.snoozedActive ? "snoozed" : item.settled ? "settled" : "compact",
         now,
-        inert
+        inert,
+        showHostInFolder,
+        recessive,
+        idPrefix
       );
     }
 
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
+    const isRecessive = recessive && !isSel && !isHov;
     const twoLine = item.twoLine ?? isTwoLineCard(item);
     const rowH = twoLine ? 62 : 84;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
@@ -1011,7 +1221,8 @@ export default class KeepSidebar extends View {
       ? zedPill(c, { label: item.machine, size: "xs" })
       : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
 
-    const snoozeTriggerId = `ra-snz-${item.tabId}`;
+    const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
+    const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
     const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
     const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
     const needsYouSlot = (icon: string, color: Color, label: string) => {
@@ -1036,7 +1247,7 @@ export default class KeepSidebar extends View {
         .items_center()
         .child(
           zedIconBtn(c, {
-            id: `ra-pin-${item.tabId}`,
+            id: innerId(`ra-pin-${item.tabId}`),
             icon: item.pinned ? "pin-off" : "pin",
             tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
             bg: c.raised,
@@ -1073,7 +1284,7 @@ export default class KeepSidebar extends View {
         )
         .child(
           zedIconBtn(c, {
-            id: `ra-stl-${item.tabId}`,
+            id: innerId(`ra-stl-${item.tabId}`),
             icon: item.settled ? "rotate-ccw" : "circle-check",
             tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
             bg: c.raised,
@@ -1118,7 +1329,7 @@ export default class KeepSidebar extends View {
           div()
             .text_size(UI.fsSub)
             .font_medium()
-            .text_color(c.working)
+            .text_color(isRecessive ? c.dim : c.working)
             .child(workDur || t("badge.shortWork"))
         );
     } else if ((item.children?.working || 0) > 0) {
@@ -1136,7 +1347,7 @@ export default class KeepSidebar extends View {
         );
     } else if (this.isWokeAttention(item)) {
       rightSlot = zedPill(c, {
-        id: `ra-woke-${item.tabId}`,
+        id: innerId(`ra-woke-${item.tabId}`),
         label: t("badge.shortWoke"),
         icon: "bell",
         tone: "blocked",
@@ -1151,7 +1362,7 @@ export default class KeepSidebar extends View {
       !item.isWorkingNow
     ) {
       let settlePill = h_flex()
-        .id(`ra-attn-stl-${item.tabId}`)
+        .id(innerId(`ra-attn-stl-${item.tabId}`))
         .h(20)
         .px(7)
         .bg(c.doneSurface)
@@ -1196,7 +1407,7 @@ export default class KeepSidebar extends View {
     const hasDiff = diffAdds > 0 || diffDels > 0;
     const leadPrEl = leadVis
       ? h_flex()
-          .id(`ra-pr-${item.tabId}`)
+          .id(innerId(`ra-pr-${item.tabId}`))
           .flex_none()
           .gap(3)
           .items_center()
@@ -1215,7 +1426,7 @@ export default class KeepSidebar extends View {
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
 
     return zedRailRow(c, {
-      id: `th-item-${item.tabId}`,
+      id: `${idPrefix}${item.tabId}`,
       railW: 3,
       h: rowH,
       px: 12,
@@ -1277,6 +1488,7 @@ export default class KeepSidebar extends View {
                   size: 16,
                   c,
                   showFavicons: s.showRepoFavicons !== false,
+                  opacity: isRecessive ? 0.72 : 1,
                   color: item.projectColor,
                   faviconPath: item.projectFavicon,
                   faviconMachine: item.projectFaviconMachine,
@@ -1297,8 +1509,9 @@ export default class KeepSidebar extends View {
           .child(
             flexTruncateText(item.title, {
               size: UI.fsBody,
-              weight: "medium",
-              color: item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded ? c.muted : c.fg,
+              weight: isRecessive ? null : "medium",
+              color:
+                item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded || isRecessive ? c.muted : c.fg,
               fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
             })
           )
@@ -1309,7 +1522,7 @@ export default class KeepSidebar extends View {
                 .gap(6)
                 .items_center()
                 .child(hostBadge)
-                .child(renderAgentIcon(item.agent, 17, { c }))
+                .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
             )
           ),
         // Line 3 (when branch / scratch machineLabel / PR / diff exists):
@@ -1384,7 +1597,7 @@ export default class KeepSidebar extends View {
                     .when(!leadVis && Boolean(pr), (el) =>
                       el.child(
                         div()
-                          .id(`ra-bpr-${item.tabId}`)
+                          .id(innerId(`ra-bpr-${item.tabId}`))
                           .text_size(UI.fsMeta)
                           // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
                           .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
@@ -1398,7 +1611,7 @@ export default class KeepSidebar extends View {
                       )
                     )
                     .when(!item.isScratch, (el) => el.child(hostBadge))
-                    .child(renderAgentIcon(item.agent, 17, { c }))
+                    .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
                 ),
             ]
           : []),
@@ -1415,10 +1628,14 @@ export default class KeepSidebar extends View {
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
-    showHostInFolder = false
+    showHostInFolder = false,
+    recessive = false,
+    idPrefix = "th-item-"
   ): Element {
+    const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
+    const isRecessive = recessive && !isSel && !isHov;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const projectLabel = item.isScratch
       ? t("common.noProject")
@@ -1432,7 +1649,7 @@ export default class KeepSidebar extends View {
     const settledVis = settledPrs[0] ? prVisual(c, settledPrs[0]) : null;
     const settledBadge = settledVis
       ? h_flex()
-          .id(`ra-spr-${item.tabId}`)
+          .id(innerId(`ra-spr-${item.tabId}`))
           .flex_none()
           .gap(3)
           .items_center()
@@ -1453,7 +1670,7 @@ export default class KeepSidebar extends View {
     if (isHov) {
       if (mode === "snoozed") {
         rightSlot = zedIconBtn(c, {
-          id: `ra-wake-${item.tabId}`,
+          id: innerId(`ra-wake-${item.tabId}`),
           icon: "bell",
           tip: t("sidebar.wakeThread"),
           bg: c.raised,
@@ -1464,7 +1681,7 @@ export default class KeepSidebar extends View {
         });
       } else if (mode === "settled") {
         rightSlot = zedIconBtn(c, {
-          id: `ra-unstl-${item.tabId}`,
+          id: innerId(`ra-unstl-${item.tabId}`),
           icon: "rotate-ccw",
           tip: t("sidebar.unsettleThread"),
           bg: c.raised,
@@ -1474,7 +1691,7 @@ export default class KeepSidebar extends View {
         });
       } else {
         rightSlot = zedIconBtn(c, {
-          id: `ra-stl-s-${item.tabId}`,
+          id: innerId(`ra-stl-s-${item.tabId}`),
           icon: "circle-check",
           tip: t("sidebar.settleThread"),
           bg: c.raised,
@@ -1508,7 +1725,13 @@ export default class KeepSidebar extends View {
         .items_center()
         .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
         .when(Boolean(workDur), (el) =>
-          el.child(div().text_size(UI.fsMeta).font_medium().text_color(c.working).child(workDur))
+          el.child(
+            div()
+              .text_size(UI.fsMeta)
+              .font_medium()
+              .text_color(isRecessive ? c.dim : c.working)
+              .child(workDur)
+          )
         );
     } else if ((item.children?.working || 0) > 0) {
       rightSlot = h_flex()
@@ -1570,7 +1793,7 @@ export default class KeepSidebar extends View {
       .opacity(dimOpacity)
       .child(
         zedRailRow(c, {
-          id: `th-item-${item.tabId}`,
+          id: `${idPrefix}${item.tabId}`,
           railW: 3,
           h: sub.length > 0 ? 58 : 38,
           px: mode === "folder" ? 14 : 12,
@@ -1651,7 +1874,7 @@ export default class KeepSidebar extends View {
                             renderAgentIcon(item.agent, 16, {
                               c,
                               colorOverride: mode === "settled" && !item.agent.tile ? c.dim : null,
-                              opacity: mode === "settled" ? 0.55 : 1,
+                              opacity: mode === "settled" ? 0.55 : isRecessive ? 0.72 : 1,
                             })
                           )
                           .when(item.isWorkingNow, (el) =>
@@ -1700,7 +1923,12 @@ export default class KeepSidebar extends View {
                   .child(
                     flexTruncateText(item.title, {
                       size: UI.fsControl,
-                      color: item.isUntitled && !item.promotedBranchTitle ? c.dim : mode === "settled" ? c.muted : c.fg,
+                      color:
+                        item.isUntitled && !item.promotedBranchTitle
+                          ? c.dim
+                          : mode === "settled" || isRecessive
+                            ? c.muted
+                            : c.fg,
                       fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
                     })
                   )
@@ -1734,6 +1962,12 @@ export default class KeepSidebar extends View {
       const now = Date.now();
       if (isSidebarHidden()) {
         this.syncWorkingTimer([], [], now, cx);
+        this.cancelClosingShelves();
+        this.cancelScrollEdgeTimers();
+        this._sashDrag = null;
+        this._sashHovered = false;
+        this._sashDragging = false;
+        this._dragPreviewRatio = null;
         this._motionPrev = null;
         this.clearMoves();
         return div();
@@ -2620,6 +2854,7 @@ export default class KeepSidebar extends View {
         rows: ShelfRow[];
         extras: Array<{ key: string; y: number; h: number; node: Element }>;
         contentH: number;
+        weight: number;
         allocH: number;
         needsScroll: boolean;
       }
@@ -2640,14 +2875,23 @@ export default class KeepSidebar extends View {
             rows.push({ item, y: contentH, h, drawn: true });
             contentH += h;
           }
+          const workWeight = workingRows[0] ? this.cardRowHeight(workingRows[0], s) : 84;
           bottomShelves.push({
             key: "working",
             hdrH: 32,
-            headerNode: this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry),
+            headerNode: this.shelfHeader(
+              c,
+              "working",
+              t("shelf.titleWorking"),
+              workingRows.length,
+              workTelemetry,
+              bottomShelves.length > 0
+            ),
             collapsed: colWork,
             rows,
             extras: [],
             contentH,
+            weight: workWeight,
             allocH: 0,
             needsScroll: false,
           });
@@ -2670,11 +2914,19 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "snoozed",
             hdrH: 32,
-            headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake),
+            headerNode: this.shelfHeader(
+              c,
+              "snoozed",
+              t("shelf.titleSnoozed"),
+              snoozedRows.length,
+              nextWake,
+              bottomShelves.length > 0
+            ),
             collapsed: colSnz,
             rows,
             extras: [],
             contentH,
+            weight: 38,
             allocH: 0,
             needsScroll: false,
           });
@@ -2748,11 +3000,19 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "settled",
             hdrH: 32,
-            headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length),
+            headerNode: this.shelfHeader(
+              c,
+              "settled",
+              t("shelf.titleSettled"),
+              settledRows.length,
+              "",
+              bottomShelves.length > 0
+            ),
             collapsed: colSet,
             rows,
             extras,
             contentH,
+            weight: 38,
             allocH: 0,
             needsScroll: false,
           });
@@ -2764,23 +3024,48 @@ export default class KeepSidebar extends View {
       const topContentH = topCursorY;
       const sideOut = getSideAnim() !== "open";
       const effViewH = this.viewH > 0 ? this.viewH : 720;
+      const viewHChanged = this._prevViewH > 0 && this._prevViewH !== effViewH;
+      this._prevViewH = effViewH;
       const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
       const availH = Math.max(0, effViewH - chromeH);
       const botPadTop = bottomShelves.length > 0 ? 2 : 0;
       const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
-      const freeBodyBudget = Math.max(0, availH - topContentH - botPadTop - headersTotalH);
+      const fixedHeadersH = botPadTop + headersTotalH;
+      const spareH = Math.max(0, availH - topContentH);
+      const rawTopMinH = Math.min(topContentH, Math.max(168, Math.floor(availH * 0.35)));
+      const topMinH = Math.min(rawTopMinH, Math.max(0, availH - fixedHeadersH));
+
+      let botMaxTotal = fixedHeadersH;
+      const activeDockRatio = this._dragPreviewRatio ?? this._userDockRatio;
+      if (bottomShelves.length > 0) {
+        if (activeDockRatio !== null) {
+          const dragTopMinH = Math.min(topContentH, 120);
+          botMaxTotal = Math.min(availH - dragTopMinH, Math.max(fixedHeadersH, Math.floor(availH * activeDockRatio)));
+        } else {
+          botMaxTotal = Math.min(availH - topMinH, Math.max(Math.floor(availH * 0.6), spareH));
+        }
+      }
+      const freeBodyBudget = Math.max(0, botMaxTotal - fixedHeadersH);
       let pendingShelves = bottomShelves.filter((sh) => !sh.collapsed && sh.contentH > 0);
       let remainingBudget = freeBodyBudget;
       while (pendingShelves.length > 0 && remainingBudget > 0) {
-        const fair = Math.floor(remainingBudget / pendingShelves.length);
-        const fitting = pendingShelves.filter((sh) => sh.contentH <= fair);
+        const sumW = pendingShelves.reduce((a, sh) => a + sh.weight, 0) || 1;
+        const fitting = pendingShelves.filter((sh) => sh.contentH <= Math.floor((remainingBudget * sh.weight) / sumW));
         if (fitting.length === 0) {
-          const base = Math.floor(remainingBudget / pendingShelves.length);
-          const extra = remainingBudget % pendingShelves.length;
-          pendingShelves.forEach((sh, idx) => {
-            sh.allocH = base + (idx < extra ? 1 : 0);
-            sh.needsScroll = sh.contentH > sh.allocH;
+          let used = 0;
+          pendingShelves.forEach((sh) => {
+            sh.allocH = Math.floor((remainingBudget * sh.weight) / sumW);
+            used += sh.allocH;
           });
+          let left = remainingBudget - used;
+          for (let i = 0; i < pendingShelves.length && left > 0; i++) {
+            pendingShelves[i].allocH += 1;
+            left -= 1;
+          }
+          for (const sh of pendingShelves) {
+            sh.allocH = Math.min(sh.contentH, sh.allocH);
+            sh.needsScroll = sh.contentH > sh.allocH;
+          }
           remainingBudget = 0;
           break;
         }
@@ -2789,9 +3074,91 @@ export default class KeepSidebar extends View {
           sh.needsScroll = false;
           remainingBudget -= sh.contentH;
         }
-        pendingShelves = pendingShelves.filter((sh) => sh.contentH > fair);
+        const fitSet = new Set(fitting);
+        pendingShelves = pendingShelves.filter((sh) => !fitSet.has(sh));
       }
-      const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
+      const botBoxH = fixedHeadersH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
+      const hasExpandedShelf = bottomShelves.some((sh) => !sh.collapsed && sh.contentH > 0);
+
+      // Scroll-edge shadow state for top list and scrollable bottom shelves.
+      const topViewportH = Math.max(0, availH - botBoxH);
+      const scrollFlags: Record<string, boolean> = {
+        top: topContentH > topViewportH,
+      };
+      for (const sh of bottomShelves) {
+        scrollFlags[sh.key] = !sh.collapsed && sh.needsScroll;
+      }
+      this._scrollEdgeState = this.readCurrentScrollEdges(scrollFlags);
+
+      // Shelf open/close transitions (M4 Calm Decel: 260ms open, 200ms close, 1:1 batch lockstep).
+      let anyExpanding = false;
+      let anyCollapsing = false;
+      if (q.length === 0 && hasBottomShelves && bottomShelves.length > 0) {
+        const nextCollapsedMap: Record<string, boolean> = {};
+        for (const sh of bottomShelves) {
+          nextCollapsedMap[sh.key] = sh.collapsed;
+          if (this._prevShelfCollapsed && Object.hasOwn(this._prevShelfCollapsed, sh.key)) {
+            const wasCollapsed = this._prevShelfCollapsed[sh.key];
+            if (wasCollapsed && !sh.collapsed && sh.allocH > 0) {
+              anyExpanding = true;
+              const closing = this._closingShelves.get(sh.key);
+              if (closing) {
+                closing.cancel?.();
+                this._closingShelves.delete(sh.key);
+              }
+            } else if (!wasCollapsed && sh.collapsed) {
+              anyCollapsing = true;
+              const prevSnap = this._prevShelfSnapshots[sh.key];
+              if (!checking() && prevSnap && prevSnap.allocH > 0) {
+                const prevClosing = this._closingShelves.get(sh.key);
+                prevClosing?.cancel?.();
+                const sKey = sh.key;
+                const cancel =
+                  this._scope?.after(
+                    SIDEBAR_MOTION.shelfCloseMs + 50,
+                    () => {
+                      if (this._closed) return;
+                      this._closingShelves.delete(sKey);
+                      this._scope?.notify?.();
+                    },
+                    cx
+                  ) ?? null;
+                this._closingShelves.set(sh.key, {
+                  rows: prevSnap.rows,
+                  contentH: prevSnap.contentH,
+                  scrollY: prevSnap.scrollY,
+                  cancel,
+                });
+              }
+            }
+          } else if (!sh.collapsed) {
+            const closing = this._closingShelves.get(sh.key);
+            if (closing) {
+              closing.cancel?.();
+              this._closingShelves.delete(sh.key);
+            }
+          }
+        }
+        this._prevShelfCollapsed = nextCollapsedMap;
+        const nextSnapshots: Record<string, { rows: any[]; contentH: number; allocH: number; scrollY: number }> = {};
+        for (const sh of bottomShelves) {
+          const curScrollY =
+            !sh.collapsed && sh.needsScroll && typeof this.shelfScrolls?.[sh.key]?.offset === "function"
+              ? Number(this.shelfScrolls[sh.key]?.offset?.()?.y) || 0
+              : 0;
+          nextSnapshots[sh.key] =
+            !sh.collapsed && sh.allocH > 0
+              ? { rows: sh.rows, contentH: sh.contentH, allocH: sh.allocH, scrollY: curScrollY }
+              : { rows: [], contentH: 0, allocH: 0, scrollY: 0 };
+        }
+        this._prevShelfSnapshots = nextSnapshots;
+        if (!hasExpandedShelf) this._sashHovered = false;
+      } else {
+        this.cancelClosingShelves();
+        this._sashHovered = false;
+        this._prevShelfCollapsed = null;
+        this._prevShelfSnapshots = {};
+      }
 
       // Row motion (Inbox mode only): diff this frame's row slots against the last frame's.
       const motionCtx = [
@@ -2928,12 +3295,31 @@ export default class KeepSidebar extends View {
         const move = this._moves.get(tabId);
         return move?.to?.container === container ? move : null;
       };
-      // Shelf heights follow row moves but snap on window resize. The transition is always
-      // declared so its state exists before a move changes the height (duration 0 = snap).
+      // Determine synchronized M4 batch duration across all bottom shelves (1:1 lockstep with top flex_1).
+      let batchHMs = 0;
+      if (checking() || this._sashDragging || viewHChanged) {
+        batchHMs = 0;
+        this._shelfBatchUntil = 0;
+        this._sashResetAnim = false;
+      } else if (anyExpanding || this._sashResetAnim) {
+        batchHMs = SIDEBAR_MOTION.shelfOpenMs;
+        this._shelfBatchMs = batchHMs;
+        this._shelfBatchUntil = now + SIDEBAR_MOTION.shelfOpenMs + 40;
+        this._sashResetAnim = false;
+      } else if (anyCollapsing) {
+        batchHMs = SIDEBAR_MOTION.shelfCloseMs;
+        this._shelfBatchMs = batchHMs;
+        this._shelfBatchUntil = now + SIDEBAR_MOTION.shelfCloseMs + 40;
+      } else if (now < this._shelfBatchUntil) {
+        batchHMs = this._shelfBatchMs;
+      } else if (this._moves.size > 0) {
+        batchHMs = SIDEBAR_MOTION.shelfResizeMs;
+      }
       const shelfResize = {
-        duration: this._moves.size > 0 ? SIDEBAR_MOTION.shelfResizeMs : 0,
+        duration: batchHMs,
         easing: "ease-out" as const,
       };
+      const shadowMs = checking() ? 0 : SIDEBAR_MOTION.shelfShadowMs;
 
       const buildHdrNodes = (entries: typeof topHdrEntries) =>
         entries.map((hItem) =>
@@ -2989,6 +3375,28 @@ export default class KeepSidebar extends View {
             })
           );
 
+      const buildClosingShelfBody = (shKey: string, snap: { rows: ShelfRow[]; contentH: number; scrollY: number }) =>
+        div()
+          .relative()
+          .w_full()
+          .flex_none()
+          .h(Math.max(snap.contentH, 1))
+          .children(
+            snap.rows
+              .filter((r) => r.drawn)
+              .map((r) =>
+                div()
+                  .id(`sb-closing-wrap-${shKey}-${r.item.tabId}`)
+                  .absolute()
+                  .left(0)
+                  .right(0)
+                  .top(r.y - (snap.scrollY || 0))
+                  .h(r.h)
+                  .overflow_hidden()
+                  .child(this.rowNodeFor(c, r.item, shKey, s, activeTabId, now, true, "sb-closing-"))
+              )
+          );
+
       const topListNode = useFlowTop
         ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
         : div()
@@ -3015,6 +3423,39 @@ export default class KeepSidebar extends View {
         .track_focus(this.handle!)
         .bg(c.chrome)
         .overflow_hidden()
+        .on_window_mouse_move((ev, c2) => {
+          const drag = this._sashDrag;
+          if (!drag) return;
+          if (ev.pressed_button !== "left") {
+            if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
+            this._dragPreviewRatio = null;
+            this._sashDrag = null;
+            this._sashDragging = false;
+            c2.notify();
+            return;
+          }
+          if (typeof ev?.position?.y !== "number") return;
+          const zoom = Number(hostSettings?.()?.zoom) || 1;
+          const curY = ev.position.y / zoom;
+          const dy = drag.startY - curY;
+          const avail = Math.max(1, drag.avail);
+          const nextBotH = Math.max(drag.minH, Math.min(drag.maxH, Math.round(drag.startBotH + dy)));
+          const minRatio = drag.minH / avail;
+          const maxRatio = Math.max(minRatio, drag.maxH / avail);
+          const nextRatio = Math.max(minRatio, Math.min(maxRatio, nextBotH / avail));
+          if (this._dragPreviewRatio === null || Math.abs(nextRatio - this._dragPreviewRatio) >= 0.004) {
+            this._dragPreviewRatio = nextRatio;
+            c2.notify();
+          }
+        })
+        .on_window_mouse_up("left", (_ev, c2) => {
+          if (!this._sashDrag && !this._sashDragging) return;
+          if (this._dragPreviewRatio !== null) this._userDockRatio = this._dragPreviewRatio;
+          this._dragPreviewRatio = null;
+          this._sashDrag = null;
+          this._sashDragging = false;
+          c2.notify();
+        })
         .on_key_down((ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified) {
@@ -3210,79 +3651,223 @@ export default class KeepSidebar extends View {
                   })
                 )
             )
-            // Scrollable top thread list + bottom-docked Working/Snoozed/Settled shelves
+            // Scrollable top thread list with P2-A Physical Ledge scroll-edge shadows
             .child(
-              v_flex()
-                .id("sb-top-scroll")
+              div()
+                .id("sb-top-region")
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_h(0)
                 .overflow_hidden()
-                .overflow_y_scrollbar()
-                .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
-                .p(0)
-                .gap(0)
-                .child(topListNode)
+                .child(
+                  v_flex()
+                    .id("sb-top-scroll")
+                    .size_full()
+                    .overflow_hidden()
+                    .overflow_y_scrollbar()
+                    .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
+                    .on_scroll_wheel((_ev, c2) => this.scheduleScrollEdgeSync(c2))
+                    .p(0)
+                    .gap(0)
+                    .child(topListNode)
+                )
+                .child(
+                  this.renderScrollEdgeShadow(
+                    c,
+                    "sb-top-shadow-top",
+                    "top",
+                    Boolean(this._scrollEdgeState.top?.top),
+                    shadowMs
+                  )
+                )
+                .child(
+                  this.renderScrollEdgeShadow(
+                    c,
+                    "sb-top-shadow-bottom",
+                    "bottom",
+                    Boolean(this._scrollEdgeState.top?.bottom),
+                    shadowMs
+                  )
+                )
             )
-            .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) =>
-              el.child(
+            .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) => {
+              const sashMinH = fixedHeadersH;
+              const sashMaxH = Math.max(fixedHeadersH, availH - Math.min(topContentH, 120));
+              const curRatio = activeDockRatio ?? botBoxH / Math.max(1, availH);
+              const dragPct = Math.round(Math.max(0, Math.min(100, curRatio * 100)));
+              return el.child(
                 v_flex()
                   .id("sb-bottom-shelves")
+                  .relative()
                   .flex_none()
                   .w_full()
-                  .h(botBoxH)
-                  .transition("height", shelfResize)
-                  .overflow_hidden()
                   .bg(c.chrome)
-                  .pt(2)
+                  .border_t(1)
+                  .border_color(c.border)
+                  .pt(1)
                   .gap(0)
                   .children(
-                    bottomShelves.map((sh) =>
-                      v_flex()
+                    bottomShelves.map((sh) => {
+                      const isOpen = !sh.collapsed && sh.allocH > 0;
+                      const closingSnap = !isOpen ? this._closingShelves.get(sh.key) || null : null;
+                      const edge = this._scrollEdgeState[sh.key] || { top: false, bottom: false };
+                      const fadeMs = checking()
+                        ? 0
+                        : isOpen
+                          ? SIDEBAR_MOTION.shelfContentFadeInMs
+                          : SIDEBAR_MOTION.shelfContentFadeOutMs;
+                      return v_flex()
                         .id(`sb-shelf-${sh.key}`)
                         .flex_none()
                         .w_full()
                         .gap(0)
                         .child(sh.headerNode)
-                        .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
-                          sEl.child(
-                            // The body scrolls; departing copies sit in a non-scrolling layer over it
-                            // that GPUI clips to the body as it resizes, below the shelf header.
+                        .child(
+                          // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
+                          div()
+                            .id(`sb-shelf-wrap-${sh.key}`)
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .child(
+                              v_flex()
+                                .id(`sb-shelf-body-${sh.key}`)
+                                .flex_none()
+                                .w_full()
+                                .h(isOpen ? sh.allocH : 0)
+                                .transition("height", shelfResize)
+                                .overflow_hidden()
+                                .when(isOpen && sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
+                                  scEl
+                                    .overflow_y_scrollbar()
+                                    .track_scroll(this.shelfScrolls[sh.key])
+                                    .on_scroll_wheel((_ev, c2) => this.scheduleScrollEdgeSync(c2))
+                                )
+                                .gap(0)
+                                .child(
+                                  div()
+                                    .id(`sb-shelf-content-${sh.key}`)
+                                    .w_full()
+                                    .flex_none()
+                                    .opacity(isOpen ? 1 : 0)
+                                    .transition("opacity", { duration: fadeMs, easing: "ease-out" })
+                                    .child(
+                                      isOpen
+                                        ? buildShelfBody(sh)
+                                        : closingSnap
+                                          ? buildClosingShelfBody(sh.key, closingSnap)
+                                          : div().id(`sb-shelf-empty-${sh.key}`).w_full().h(0)
+                                    )
+                                )
+                            )
+                            .child(
+                              div()
+                                .id(`sb-shelf-ghosts-${sh.key}`)
+                                .absolute()
+                                .top(0)
+                                .bottom(0)
+                                .left(0)
+                                .right(0)
+                                .overflow_hidden()
+                                .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                            )
+                            .child(
+                              this.renderScrollEdgeShadow(
+                                c,
+                                `sb-shelf-shadow-top-${sh.key}`,
+                                "top",
+                                isOpen && sh.needsScroll && edge.top,
+                                shadowMs
+                              )
+                            )
+                            .child(
+                              this.renderScrollEdgeShadow(
+                                c,
+                                `sb-shelf-shadow-bottom-${sh.key}`,
+                                "bottom",
+                                isOpen && sh.needsScroll && edge.bottom,
+                                shadowMs
+                              )
+                            )
+                        );
+                    })
+                  )
+                  // Mount Sash last so it paints and hit-tests above the first shelf header.
+                  .when(hasExpandedShelf, (dEl) =>
+                    dEl.child(
+                      div()
+                        .id("sb-dock-sash")
+                        .absolute()
+                        .left(0)
+                        .right(0)
+                        .top(-3)
+                        .h(8)
+                        .cursor_ns_resize()
+                        .tooltip(t("sidebar.resizeDockTip"))
+                        .on_hover((hov, c2) => {
+                          if (this._sashHovered !== hov) {
+                            this._sashHovered = hov;
+                            c2.notify();
+                          }
+                        })
+                        .on_mouse_down("left", (ev, c2) => {
+                          c2.stop_propagation();
+                          if (ev.click_count >= 2) {
+                            this._sashDrag = null;
+                            this._sashDragging = false;
+                            this._dragPreviewRatio = null;
+                            this._userDockRatio = null;
+                            this._sashResetAnim = true;
+                            c2.notify();
+                            return;
+                          }
+                          if (typeof ev?.position?.y !== "number") return;
+                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          this._sashDrag = {
+                            startY: ev.position.y / zoom,
+                            startBotH: botBoxH,
+                            avail: availH,
+                            minH: sashMinH,
+                            maxH: sashMaxH,
+                          };
+                          this._sashDragging = true;
+                          this._sashResetAnim = false;
+                          c2.notify();
+                        })
+                        .child(
+                          div()
+                            .id("sb-dock-sash-bar")
+                            .absolute()
+                            .left(0)
+                            .right(0)
+                            .top(3)
+                            .h(2)
+                            .bg(c.accent)
+                            .opacity(this._sashHovered || this._sashDragging ? 1 : 0)
+                            .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
+                        )
+                        .when(this._sashDragging, (pEl) =>
+                          pEl.child(
                             div()
-                              .relative()
-                              .flex_none()
-                              .w_full()
-                              .child(
-                                v_flex()
-                                  .id(`sb-shelf-body-${sh.key}`)
-                                  .flex_none()
-                                  .w_full()
-                                  .h(sh.allocH)
-                                  .transition("height", shelfResize)
-                                  .overflow_hidden()
-                                  .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                                    scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
-                                  )
-                                  .gap(0)
-                                  .child(buildShelfBody(sh))
-                              )
-                              .child(
-                                div()
-                                  .id(`sb-shelf-ghosts-${sh.key}`)
-                                  .absolute()
-                                  .top(0)
-                                  .bottom(0)
-                                  .left(0)
-                                  .right(0)
-                                  .overflow_hidden()
-                                  .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
-                              )
+                              .id("sb-dock-sash-pill")
+                              .absolute()
+                              .right(8)
+                              .top(-14)
+                              .px(5)
+                              .py(1)
+                              .rounded(2)
+                              .bg(c.solid)
+                              .text_size(UI.fsMeta)
+                              .font_medium()
+                              .text_color(c.solidFg)
+                              .child(`${dragPct}%`)
                           )
                         )
                     )
                   )
-              )
-            )
+              );
+            })
             // Animated Undo toast strip (always mounted for height+opacity glide)
             .child(
               h_flex()
