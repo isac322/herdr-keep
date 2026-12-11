@@ -37,5 +37,27 @@
         "useNodejsImportProtocol": "off"
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["mods/**/*.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "setTimeout": "Use createViewScope(this, cx) / cx.sleep / scheduleSafeTimer in QuickJS mods instead of global setTimeout.",
+                  "clearTimeout": "Use scope timer handles returned by createViewScope / scheduleSafeTimer instead of clearTimeout.",
+                  "setInterval": "Use _scope.spawn + cx.sleep instead of setInterval in QuickJS mods.",
+                  "clearInterval": "Use _scope.spawn cancellation instead of clearInterval in QuickJS mods."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

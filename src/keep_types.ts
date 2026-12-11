@@ -554,11 +554,28 @@ export type GitAutoFetchOverride = { mode: "inherit" | "off" } | { mode: "custom
 export type SnoozeWakePolicy = "never" | "on_escalation";
 
 export type KeepSettings = Record<string, any> & {
+  sidebarAutoSettleOnMerge?: boolean;
+  sidebarAutoSettleAfterDays?: any;
+  sidebarAutoSettleKeepPullRequests?: boolean;
+  snoozePresets?: SnoozePreset[];
+  snoozeWakePolicy?: SnoozeWakePolicy;
+  worktreeCleanup?: any;
+  projectCleanupOverrides?: Record<string, any>;
   gitAutoFetchMinutes?: number;
   projectGitAutoFetchOverrides?: Record<string, GitAutoFetchOverride | null>;
   sessionHandoff?: SessionHandoffSettings;
   projectHandoffOverrides?: Record<string, Partial<SessionHandoffSettings> | null>;
-  snoozeWakePolicy?: SnoozeWakePolicy;
+  settledThreadCleanupAction?: string;
+  unloadSettledWhenIdle?: boolean;
+  unloadGraceSeconds?: any;
+  unloadSnoozedWhenIdle?: boolean;
+  autoResumeOnUnsettle?: boolean;
+  projectOrder?: string[];
+  prPollSeconds?: any;
+  workingHysteresisMs?: any;
+  projectsBaseDir?: string;
+  worktreeBaseDir?: string;
+  scratchBaseDir?: string;
 };
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;
 export type DaemonPeer = Record<string, any>;

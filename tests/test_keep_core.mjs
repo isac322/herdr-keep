@@ -10227,6 +10227,28 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
 
     // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
+    const rsSettingsSrc = fs.readFileSync(path.join(REPO_ROOT, "server/src/domain/settings.rs"), "utf8");
+    const rsHubSrc = fs.readFileSync(path.join(REPO_ROOT, "server/src/hub.rs"), "utf8");
+    const parseRustKeys = (src, name) => {
+      const m = src.match(new RegExp(`const\\s+${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`));
+      assert.ok(m, `Missing Rust slice ${name}`);
+      return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).sort();
+    };
+    assert.deepEqual(
+      [...core.FLEET_SYNCED_KEYS].sort(),
+      parseRustKeys(rsSettingsSrc, "FLEET_SYNCED_KEYS"),
+      "TS FLEET_SYNCED_KEYS matches Rust domain/settings.rs"
+    );
+    assert.deepEqual(
+      [...core.MACHINE_SCOPED_KEYS].sort(),
+      parseRustKeys(rsHubSrc, "MACHINE_SCOPED_KEYS"),
+      "TS MACHINE_SCOPED_KEYS matches Rust hub.rs"
+    );
+    assert.deepEqual(
+      [...core.MACHINE_OVERRIDE_KEYS].sort(),
+      parseRustKeys(rsHubSrc, "MACHINE_AND_FLEET_RESET_KEYS"),
+      "TS MACHINE_OVERRIDE_KEYS matches Rust MACHINE_AND_FLEET_RESET_KEYS"
+    );
     assert.equal(core.FLEET_SYNCED_KEYS.length, 18, "FLEET_SYNCED_KEYS has exact 18 daemon keys");
     assert.ok(core.FLEET_SYNCED_KEYS.includes("sessionHandoff"), "sessionHandoff belongs to FLEET_SYNCED_KEYS");
     assert.equal(core.DEFAULT_SETTINGS.snoozeWakePolicy, "never", "default snoozeWakePolicy is never");

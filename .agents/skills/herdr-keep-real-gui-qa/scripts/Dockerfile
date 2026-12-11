@@ -59,7 +59,15 @@ RUN case "${TARGETARCH}" in \
     && install -m 0755 /tmp/herdr-core /usr/local/bin/herdr-core \
     && ln -sf /usr/local/bin/herdr-core /usr/local/bin/hc \
     && tar -xzf /tmp/herdr-keepd.tar.gz -C /tmp \
-    && install -m 0755 /tmp/herdr-keepd /usr/local/bin/herdr-keepd \
+    && mkdir -p /usr/local/lib/qa \
+    && install -m 0755 /tmp/herdr-keepd /usr/local/lib/qa/herdr-keepd.baked \
+    && printf '%s\n' \
+      '#!/bin/sh' \
+      'if [ -n "${QA_KEEPD_BIN:-}" ] && [ -x "$QA_KEEPD_BIN" ]; then exec "$QA_KEEPD_BIN" "$@"; fi' \
+      'if [ -x /repo/server/target/qa-linux/herdr-keepd ]; then exec /repo/server/target/qa-linux/herdr-keepd "$@"; fi' \
+      'exec /usr/local/lib/qa/herdr-keepd.baked "$@"' \
+      > /usr/local/bin/herdr-keepd \
+    && chmod 0755 /usr/local/bin/herdr-keepd \
     && rm -rf /tmp/herdr-* /tmp/LICENSE /tmp/THIRD-PARTY-NOTICES
 
 # Verify binaries execute cleanly inside the container image

@@ -149,7 +149,21 @@ PYEOF
     ;;
   ui)
     shift || true
-    exec "${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}" ui "$@"
+    keepd_bin="${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}"
+    if ! "$keepd_bin" ui --help >/dev/null 2>&1; then
+      echo "ERROR: $keepd_bin lacks the 'ui' subcommand (build Linux QA binary with --features ui-bridge)." >&2
+      exit 2
+    fi
+    exec "$keepd_bin" ui "$@"
+    ;;
+  diff)
+    before="${2:-}"
+    after="${3:-}"
+    if [ -z "$before" ] || [ -z "$after" ]; then
+      echo "Usage: $0 diff <before.json> <after.json>" >&2
+      exit 2
+    fi
+    diff -u "$before" "$after" || true
     ;;
   shot)
     out="${2:-/tmp/shot.png}"
@@ -157,7 +171,7 @@ PYEOF
     echo "$out"
     ;;
   *)
-    echo "Usage: $0 {start-sshd|init-repos|install-keep|preseed-welcome|start-x11|start-core|start-app|wait-ui|ui|shot}" >&2
+    echo "Usage: $0 {start-sshd|init-repos|install-keep|preseed-welcome|start-x11|start-core|start-app|wait-ui|ui|diff|shot}" >&2
     exit 1
     ;;
 esac

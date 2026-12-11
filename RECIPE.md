@@ -119,7 +119,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 - **Mods (24 total)**:
   - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-project-home` (`focusable: true`), `keep-dormant` (`focusable: true`), `keep-pane`, `keep-file-viewer` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
   - Popups/dialogs: `keep-snooze`, `keep-handoff`, `keep-project-filter`, `keep-context-menu`, `keep-file-picker`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
-- **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 2`), `src/keep_ui.ts`, `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/` (plus QA-only `src/keep_ui_bridge.ts` excluded from release tarballs).
+- **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 3`), `src/keep_ui_sdk.ts`, `src/keep_ui.ts`, `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/` (plus QA-only `src/keep_ui_bridge.ts` excluded from release tarballs).
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
 
 ## Watch out

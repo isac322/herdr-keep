@@ -43,29 +43,14 @@ jobs:
         run: |
           cargo fmt --manifest-path server/Cargo.toml -- --check
           cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path server/Cargo.toml --features ui-bridge --all-targets -- -D warnings
+          cargo clippy --manifest-path server/Cargo.toml --release --no-default-features --all-targets -- -D warnings
           bun run check:biome
           bun check
           bun run build
-          python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
-          for f in bin/*.sh; do sh -n "$f"; done
-          python3 - <<'PY'
-          import json, pathlib, re
-          schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
-          manifest = json.loads(pathlib.Path("manifest.json").read_text())
-          cargo = pathlib.Path("server/Cargo.toml").read_text()
-          ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
-          js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
-          v3_schema = json.loads(pathlib.Path("protocol/v3.schema.json").read_text())
-          assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
-          assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
-          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
-          assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
-          for src in (ts_ver, js_ver):
-              assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
-              assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}"' in src
-          assert v3_schema.get("$schema"), "protocol/v3.schema.json missing $schema"
-          print("Version & schema parity OK:", schema)
-          PY
+          python3 scripts/check_parity.py
+          python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py scripts/check_parity.py
+          for f in bin/*.sh scripts/verify.sh .agents/skills/herdr-keep-real-gui-qa/scripts/*.sh; do sh -n "$f"; done
           cargo test --manifest-path server/Cargo.toml --locked
           cargo build --manifest-path server/Cargo.toml --locked
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
@@ -73,6 +58,11 @@ jobs:
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
           HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
           python3 -m unittest tests/test_install_py.py
+          cargo build --manifest-path server/Cargo.toml --release --locked --no-default-features
+          if server/target/release/herdr-keepd ui --help >/dev/null 2>&1; then
+            echo "Release binary unexpectedly exposes ui subcommand" >&2
+            exit 1
+          fi
 
   build-daemon:
     name: Build herdr-keepd (${{ matrix.target }})
