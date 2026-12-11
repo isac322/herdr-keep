@@ -420,18 +420,21 @@ pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
     snap: &CoreSnapshot,
 ) {
     let mut local_tab_ids: HashSet<&str> = HashSet::new();
-    let mut live = Vec::new();
+    let mut live_tabs: Vec<(String, String)> = Vec::new();
+    let mut live_terms: Vec<(String, String)> = Vec::new();
     for sp in &snap.spaces {
         if sp.machine.is_some() {
             continue;
         }
+        let sp_canon = if sp.folder.trim().is_empty() {
+            String::new()
+        } else {
+            canonical_worktree_key(&sp.folder)
+        };
         for tb in &sp.tabs {
             local_tab_ids.insert(tb.id.as_str());
-        }
-        if !sp.folder.trim().is_empty() {
-            let k = canonical_worktree_key(&sp.folder);
-            if !k.is_empty() {
-                live.push(k);
+            if !sp_canon.is_empty() {
+                live_tabs.push((tb.id.clone(), sp_canon.clone()));
             }
         }
     }
@@ -439,7 +442,7 @@ pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
         if local_tab_ids.contains(pane.tab.as_str()) && !pane.cwd.trim().is_empty() {
             let k = canonical_worktree_key(&pane.cwd);
             if !k.is_empty() {
-                live.push(k);
+                live_tabs.push((pane.tab.clone(), k));
             }
         }
     }
@@ -449,10 +452,10 @@ pub(crate) fn acknowledge_worktree_reservations_for_snapshot(
         }
         let k = canonical_worktree_key(&term.cwd);
         if !k.is_empty() {
-            live.push(k);
+            live_terms.push((addr.clone(), k));
         }
     }
-    tab_locks.acknowledge_worktree_reservations_for_paths(&live);
+    tab_locks.acknowledge_worktree_reservations_for_live_refs(&live_tabs, &live_terms);
 }
 
 pub(crate) async fn resolve_worktree_top_and_main(
@@ -5286,11 +5289,41 @@ mod tests {
         let tab_locks = TabLockRegistry::new();
         let wt_canon = canonical_worktree_key(&wt_lease.to_string_lossy());
 
-        // Non-expiring owner-scoped reservation protects worktree until acknowledged or disconnected.
+        // Non-expiring owner-scoped reservation protects worktree even if an existing
+        // tab already occupies it, until a NEW tab is observed in core or owner disconnects.
         tab_locks.register_reservation_owner(7);
         tab_locks
-            .reserve_worktree(&wt_canon, Some(7))
+            .reserve_worktree(
+                &wt_canon,
+                Some(7),
+                HashSet::from(["tb-existing".to_string()]),
+                HashSet::from(["tm-existing".to_string()]),
+            )
             .expect("reservation created");
+
+        // Snapshot containing only baseline tb-existing must NOT clear the new reservation.
+        acknowledge_worktree_reservations_for_snapshot(
+            &tab_locks,
+            &CoreSnapshot {
+                connected: true,
+                doc_loaded: true,
+                terminals_loaded: true,
+                spaces: vec![crate::core_client::CoreSpace {
+                    id: "sp-existing".into(),
+                    folder: wt_lease.to_string_lossy().into_owned(),
+                    tabs: vec![crate::core_client::CoreTab {
+                        id: "tb-existing".into(),
+                        space_id: "sp-existing".into(),
+                        index: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(tab_locks.is_worktree_reserved(&wt_canon));
+
         let empty_terms = HashSet::new();
         let res_reserved = remove_worktree_guarded(
             &store,
@@ -5298,14 +5331,14 @@ mod tests {
             &tab_locks,
             &wt_lease.to_string_lossy(),
             "uncommitted-changes",
-            "tb-close",
+            "tb-existing",
             &empty_terms,
         )
         .await;
         assert_eq!(res_reserved, (false, "in-use-kept"));
         assert!(wt_lease.exists());
 
-        // Reconciler snapshot acknowledgement clears the reservation once the tab is live in core.
+        // Reconciler snapshot acknowledgement clears the reservation once the NEW tab is live in core.
         acknowledge_worktree_reservations_for_snapshot(
             &tab_locks,
             &CoreSnapshot {
@@ -5316,7 +5349,7 @@ mod tests {
                     id: "sp-ack".into(),
                     folder: wt_lease.to_string_lossy().into_owned(),
                     tabs: vec![crate::core_client::CoreTab {
-                        id: "tb-ack".into(),
+                        id: "tb-created".into(),
                         space_id: "sp-ack".into(),
                         index: 0,
                         ..Default::default()
@@ -5330,7 +5363,7 @@ mod tests {
 
         // Disconnecting the preparing connection also clears unacknowledged reservations.
         tab_locks
-            .reserve_worktree(&wt_canon, Some(7))
+            .reserve_worktree(&wt_canon, Some(7), HashSet::new(), HashSet::new())
             .expect("re-reserved before disconnect");
         assert!(tab_locks.is_worktree_reserved(&wt_canon));
         tab_locks.release_worktree_reservations_for_owner(7);
@@ -5479,6 +5512,8 @@ mod tests {
                 let rid = locks_collide.reserve_worktree(
                     &canonical_worktree_key(&wt_collide_clone.to_string_lossy()),
                     None,
+                    HashSet::new(),
+                    HashSet::new(),
                 );
                 *collide_res_id_c.lock().unwrap() = rid;
             },

@@ -3079,14 +3079,57 @@ impl Hub {
                         .get("isWorktree")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    if let Some(out_folder) = res.get("folder").and_then(|v| v.as_str()) {
-                        if is_wt_out || wt_guard_held {
-                            let out_canon = canonical_worktree_key(out_folder);
-                            self.tab_locks.reserve_worktree(&out_canon, owner_id);
+                    let out_canon = res
+                        .get("folder")
+                        .and_then(|v| v.as_str())
+                        .filter(|_| is_wt_out || wt_guard_held)
+                        .map(canonical_worktree_key)
+                        .filter(|k| !k.is_empty());
+                    if out_canon.is_some() || (wt_guard_held && !canon_req.is_empty()) {
+                        let _ = self.core_client.refresh_live_state_strict().await;
+                        let snap = self.core_client.snapshot().await;
+                        let mut baseline_tab_ids: HashSet<String> = self
+                            .store
+                            .list_sessions()
+                            .unwrap_or_default()
+                            .into_keys()
+                            .collect();
+                        let mut baseline_term_ids: HashSet<String> = HashSet::new();
+                        let mut local_tab_ids: HashSet<&str> = HashSet::new();
+                        for sp in &snap.spaces {
+                            if sp.machine.is_none() {
+                                for tb in &sp.tabs {
+                                    local_tab_ids.insert(tb.id.as_str());
+                                    baseline_tab_ids.insert(tb.id.clone());
+                                }
+                            }
                         }
-                    }
-                    if wt_guard_held && !canon_req.is_empty() {
-                        self.tab_locks.reserve_worktree(&canon_req, owner_id);
+                        for pane in &snap.panes {
+                            if local_tab_ids.contains(pane.tab.as_str()) {
+                                baseline_tab_ids.insert(pane.tab.clone());
+                            }
+                        }
+                        for addr in snap.terminals.keys() {
+                            if !addr.contains('/') {
+                                baseline_term_ids.insert(addr.clone());
+                            }
+                        }
+                        if let Some(ref oc) = out_canon {
+                            self.tab_locks.reserve_worktree(
+                                oc,
+                                owner_id,
+                                baseline_tab_ids.clone(),
+                                baseline_term_ids.clone(),
+                            );
+                        }
+                        if wt_guard_held && !canon_req.is_empty() {
+                            self.tab_locks.reserve_worktree(
+                                &canon_req,
+                                owner_id,
+                                baseline_tab_ids,
+                                baseline_term_ids,
+                            );
+                        }
                     }
                 }
                 Ok(res)
