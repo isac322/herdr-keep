@@ -203,6 +203,11 @@ class MockElement {
             for (const c of args[0] || []) {
               if (c !== null && c !== undefined && c !== false) m.children.push(c);
             }
+          } else if (prop === "content") {
+            if (args[0] !== null && args[0] !== undefined && args[0] !== false) {
+              m.props.content = args[0];
+              m.children.push(args[0]);
+            }
           } else if (prop === "when") {
             if (args[0] && typeof args[1] === "function") {
               const res = args[1](proxy);
@@ -212,6 +217,8 @@ class MockElement {
             m.handlers.click = args[0];
           } else if (prop === "on_mouse_down") {
             m.handlers[`mousedown_${args[0]}`] = args[1];
+          } else if (prop === "on_mouse_down_out") {
+            m.handlers.mousedown_out = args[0];
           } else if (prop === "on_hover") {
             m.handlers.hover = args[0];
           } else if (prop === "on_key_down") {
@@ -586,6 +593,13 @@ const gpuiBaseMock = {
   TextView: { markdown: (id, markdown) => new MockElement("TextView", { id, markdown }) },
   ScrollHandle: MockScrollHandle,
   Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
+  Popup: {
+    new: (id, trigger) => {
+      const el = new MockElement("Popup", { id });
+      if (trigger !== null && trigger !== undefined && trigger !== false) el._meta.children.push(trigger);
+      return el;
+    },
+  },
   v_virtual_list: (id, count, rowH, keyFn, renderRange) => {
     const el = new MockElement("v_virtual_list", { id, count, rowH });
     const rendered = count > 0 ? renderRange({ start: 0, end: Math.min(count, 20) }) : [];
@@ -13113,6 +13127,75 @@ assert.equal(
     phView.popover = "base";
     const moreBranchesTxt = collectText(phView.render(phCx)).join("\n");
     assert.ok(moreBranchesTxt.includes("+2"), "Branch matcher shows +N more indicator when > 24 branches match");
+
+    // 1b. Native Popup anchoring, zoom-adjusted on_size_change, _popScrollIndexMap, outside-click guard, and non-collapsed v_flex rows
+    phView.branchInput.set_value("");
+    phView.branchCache["local::/Users/tester/app"].worktrees = [
+      { path: "/Users/tester/app/.worktrees/wt-alpha", branch: "feat/wt-alpha" },
+    ];
+    phView.popover = null;
+    const baseWrapTree = phView.render(phCx);
+    for (const wrapId of [
+      "ph-pop-wrap-machine",
+      "ph-pop-wrap-agent",
+      "ph-pop-wrap-base",
+      "ph-pop-wrap-worktrees",
+      "ph-pop-wrap-threads",
+    ]) {
+      const wrapNode = findById(baseWrapTree, wrapId).node;
+      assert.equal(wrapNode?._meta?.tag, "Popup", `${wrapId} uses native gpui-base Popup`);
+    }
+    const allIdsNoLayers = collectIds(baseWrapTree);
+    assert.ok(
+      !allIdsNoLayers.some((id) => id.startsWith("ph-layer-") || id === "ph-popover-backdrop"),
+      "Project Home must not render hardcoded ph-layer-* overlays or manual ph-popover-backdrop"
+    );
+
+    const savedZoom = host.settings.zoom;
+    try {
+      host.settings.zoom = 1.25;
+      baseWrapTree._meta.handlers.size_change({ width: 1250, height: 1000 }, phCx);
+      assert.equal(phView._viewW, 1000, "Project Home on_size_change divides width by settings().zoom");
+      assert.equal(phView._viewH, 800, "Project Home on_size_change divides height by settings().zoom");
+    } finally {
+      host.settings.zoom = savedZoom;
+    }
+
+    // _popScrollIndexMap skips group headers and dividers in base popover
+    phView.popover = "base";
+    phView.popIdx = -1;
+    phView.render(phCx);
+    assert.ok(
+      phView._popScrollIndexMap.length > 1 && phView._popScrollIndexMap[0] >= 1,
+      `Base popover _popScrollIndexMap skips section header (got ${JSON.stringify(phView._popScrollIndexMap)})`
+    );
+    phView.render(phCx)._meta.handlers.keydown({ key: "arrowdown" }, phCx);
+    assert.equal(phView.popIdx, 0, "ArrowDown from -1 highlights index 0");
+    assert.equal(
+      phView.popScroll.scrollToCalls.at(-1),
+      phView._popScrollIndexMap[0],
+      "ArrowDown scrolls to mapped child index rather than raw popIdx"
+    );
+
+    // on_mouse_down_out closes same trigger without reopening on click, and switches cleanly to another trigger
+    clickElement(phView.render(phCx), "ph-trigger-agent");
+    assert.equal(phView.popover, "agent", "Clicking agent trigger opens agent popover");
+    const agPopTree = phView.render(phCx);
+    const agWrap = findById(agPopTree, "ph-pop-wrap-agent").node;
+    const agContentWrap = agWrap?._meta?.props?.content;
+    assert.equal(
+      typeof agContentWrap?._meta?.handlers?.mousedown_out,
+      "function",
+      "Popover content wires on_mouse_down_out"
+    );
+    agContentWrap._meta.handlers.mousedown_out({}, phCx);
+    assert.equal(phView.popover, null, "on_mouse_down_out closes active popover");
+    clickElement(phView.render(phCx), "ph-trigger-agent");
+    assert.equal(phView.popover, null, "Clicking same trigger immediately after on_mouse_down_out does not reopen");
+    agContentWrap._meta.handlers.mousedown_out({}, phCx);
+    clickElement(phView.render(phCx), "ph-trigger-base");
+    assert.equal(phView.popover, "base", "Clicking a different trigger after on_mouse_down_out opens it immediately");
+
     phView.close?.();
     core.closeProjectHome();
 
@@ -13301,6 +13384,205 @@ assert.equal(
       !agyRowSerialized.includes("terminal.svg"),
       "Project Home agy row must not fall back to generic terminal.svg"
     );
+
+    // Verify Project Home threads popover grouping order, action alignment, and zero flex_1 children inside v_flex
+    host.spaces = [
+      {
+        id: "sp-ph-grp",
+        name: "app",
+        folder: "/Users/tester/app",
+        machine: null,
+        tabs: [
+          { id: "tb-g-dormant", index: 1, name: "Dormant Settled", settled: true, active: false },
+          { id: "tb-g-active", index: 2, name: "Active Idle", active: false },
+          { id: "tb-g-working", index: 3, name: "Working Agent", active: false },
+          { id: "tb-g-attn", index: 4, name: "Needs Approval", active: true },
+        ],
+      },
+    ];
+    host.panes = [
+      { pane: "p-g-1", tab: "tb-g-dormant", terminal: null, mod: "keep-dormant" },
+      { pane: "p-g-2", tab: "tb-g-active", terminal: "t-g-2", cwd: "/Users/tester/app" },
+      { pane: "p-g-3", tab: "tb-g-working", terminal: "t-g-3", cwd: "/Users/tester/app" },
+      { pane: "p-g-4", tab: "tb-g-attn", terminal: "t-g-4", cwd: "/Users/tester/app" },
+    ];
+    host.terminals = [
+      { address: "t-g-2", program: "claude", agent: "claude", status: "idle", cwd: "/Users/tester/app" },
+      { address: "t-g-3", program: "codex", agent: "codex", status: "working", cwd: "/Users/tester/app" },
+      { address: "t-g-4", program: "claude", agent: "claude", status: "blocked", cwd: "/Users/tester/app" },
+    ];
+    core.mutateState((d) => {
+      d.sessions = {
+        "tb-g-dormant": mkSessionView({
+          id: "tb-g-dormant",
+          spaceId: "sp-ph-grp",
+          settled: true,
+          title: "Dormant Settled",
+          lastKnownAgent: "claude",
+        }),
+        "tb-g-active": mkSessionView({
+          id: "tb-g-active",
+          spaceId: "sp-ph-grp",
+          title: "Active Idle",
+          lastActivityAt: 1000,
+        }),
+        "tb-g-working": mkSessionView({
+          id: "tb-g-working",
+          spaceId: "sp-ph-grp",
+          title: "Working Agent",
+          ownActivity: "working",
+          lastActivityAt: 2000,
+        }),
+        "tb-g-attn": mkSessionView({
+          id: "tb-g-attn",
+          spaceId: "sp-ph-grp",
+          title: "Needs Approval",
+          ownActivity: "pending_approval",
+          lastActivityAt: 500,
+        }),
+      };
+    });
+    const grpBuckets = phU2View.projectThreadBuckets(phU2Proj);
+    const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
+    assert.deepEqual(
+      grpOrderIds,
+      ["attn", "working", "active", "dormant"],
+      "Threads popover groups in attn -> working -> active -> dormant order"
+    );
+    const grpTree = phU2View.render(phU2Cx);
+    const thScrollNode = findById(grpTree, "ph-pop-threads-scroll").node;
+    const thRowOrder = [];
+    walkTree(thScrollNode, (n) => {
+      if (typeof n._meta?.id === "string" && n._meta.id.startsWith("ph-th-tb-g-")) {
+        thRowOrder.push(n._meta.id.replace("ph-th-", ""));
+      }
+      if (n._meta?.tag === "v_flex") {
+        for (const ch of n._meta?.children || []) {
+          if (ch?._meta?.tag === "div" && "flex_1" in (ch._meta?.props || {})) {
+            throw new Error("v_flex must not contain a direct div().flex_1() child (collapses vertical text height)");
+          }
+        }
+      }
+    });
+    assert.deepEqual(
+      thRowOrder,
+      ["tb-g-attn", "tb-g-working", "tb-g-active", "tb-g-dormant"],
+      "Threads popover renders grouped rows in expected visual order"
+    );
+    const thActions = phU2View.getPopoverActions(phU2Proj, phU2Proj.bindings[0], grpBuckets, "main");
+    assert.equal(thActions.length, 4, "getPopoverActions returns one action per thread");
+    host.runs.length = 0;
+    thActions[1](phU2Cx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-g-working"),
+      "getPopoverActions[1] selects the second rendered row (working thread)"
+    );
+    core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
+
+    // 6b. Worktree tab cwd preservation (cls.cwd || sp.folder) matches live status in worktrees popover,
+    // and overflowing scrollable popovers apply explicit .h(scrollMaxH) + .overflow_hidden()
+    host.spaces[0].tabs.push({ id: "tb-g-wt", index: 5, name: "Worktree Live", active: false });
+    host.panes.push({
+      pane: "p-g-wt",
+      tab: "tb-g-wt",
+      terminal: "t-g-wt",
+      cwd: "/Users/tester/app/.worktrees/wt-live",
+    });
+    host.terminals.push({
+      address: "t-g-wt",
+      program: "codex",
+      agent: "codex",
+      status: "working",
+      cwd: "/Users/tester/app/.worktrees/wt-live",
+    });
+    core.mutateState((d) => {
+      d.sessions["tb-g-wt"] = mkSessionView({
+        id: "tb-g-wt",
+        spaceId: "sp-ph-grp",
+        title: "Worktree Live",
+        ownActivity: "working",
+        lastActivityAt: 3000,
+      });
+    });
+    const wtBuckets = phU2View.projectThreadBuckets(phU2Proj);
+    const wtThreadRow = wtBuckets.all.find((r) => r.tabId === "tb-g-wt");
+    assert.equal(
+      wtThreadRow?.folder,
+      "/Users/tester/app/.worktrees/wt-live",
+      "projectThreadBuckets preserves pane cls.cwd as row folder instead of space folder"
+    );
+    phU2View.branchCache["local::/Users/tester/app"] = {
+      isGit: true,
+      branches: ["main", "feat/wt-live", "feat/a", "feat/b", "feat/c", "feat/d", "feat/e", "feat/f"].map((name) => ({
+        name,
+        ref: `refs/heads/${name}`,
+        kind: "local",
+        shortName: name,
+      })),
+      worktrees: [{ path: "/Users/tester/app/.worktrees/wt-live", branch: "feat/wt-live" }],
+    };
+    phU2View.popover = "worktrees";
+    const wtPopTree = phU2View.render(phU2Cx);
+    const wtPopContent = findById(wtPopTree, "ph-pop-wrap-worktrees").node?._meta?.props?.content;
+    const wtLiveNode = findById(wtPopContent, "ph-wt-feat/wt-live").node;
+    assert.ok(
+      collectText(wtLiveNode).join(" ").includes(core.t("badge.working")),
+      "Worktrees popover matches live working status using cls.cwd path"
+    );
+
+    // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport hero popovers & tall threads popover
+    phU2View._viewW = 1024;
+    phU2View._viewH = 356; // triggers flipHeroPopUp (< 430): availH = 178 + 12 = 190
+    phU2View.popover = "agent";
+    const shortAgTree = phU2View.render(phU2Cx);
+    const shortAgContent = findById(shortAgTree, "ph-pop-wrap-agent").node?._meta?.props?.content;
+    const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
+    assert.equal(
+      shortAgScroll?._meta?.props?.h,
+      148,
+      "Short-viewport agent popover sets explicit h(148) when estH > 148"
+    );
+    assert.ok("overflow_hidden" in (shortAgScroll?._meta?.props || {}), "Agent scroll sets overflow_hidden");
+    assert.ok("overflow_y_scrollbar" in (shortAgScroll?._meta?.props || {}), "Agent scroll sets overflow_y_scrollbar");
+
+    core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
+    phU2View.popover = "base";
+    const shortBaseTree = phU2View.render(phU2Cx);
+    const shortBaseContent = findById(shortBaseTree, "ph-pop-wrap-base").node?._meta?.props?.content;
+    const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
+    assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
+    assert.equal(
+      shortBaseScroll._meta?.props?.h,
+      142,
+      "Short-viewport base popover sets explicit h(142) when estH > 142"
+    );
+    assert.ok("overflow_hidden" in (shortBaseScroll?._meta?.props || {}), "Base scroll sets overflow_hidden");
+
+    for (let i = 0; i < 10; i++) {
+      const tid = `tb-g-extra-${i}`;
+      host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Extra ${i}`, active: false });
+      host.panes.push({ pane: `p-g-extra-${i}`, tab: tid, terminal: `t-g-extra-${i}`, cwd: "/Users/tester/app" });
+      host.terminals.push({
+        address: `t-g-extra-${i}`,
+        program: "claude",
+        agent: "claude",
+        status: "idle",
+        cwd: "/Users/tester/app",
+      });
+    }
+    phU2View._viewH = 600;
+    phU2View.popover = "threads";
+    const tallThTree = phU2View.render(phU2Cx);
+    const tallThContent = findById(tallThTree, "ph-pop-wrap-threads").node?._meta?.props?.content;
+    const tallThScroll = findById(tallThContent, "ph-pop-threads-scroll").node;
+    assert.equal(
+      tallThScroll?._meta?.props?.h,
+      460,
+      "Overflowing threads popover sets explicit h(460) when estH > 460"
+    );
+    assert.ok("overflow_hidden" in (tallThScroll?._meta?.props || {}), "Threads scroll sets overflow_hidden");
+    assert.ok("overflow_y_scrollbar" in (tallThScroll?._meta?.props || {}), "Threads scroll sets overflow_y_scrollbar");
+
     phU2View.close?.();
 
     // 7. Topic A (1C) cross-machine provenance, separate mode, tilde alreadyBound, no Tier-3 name collision & Context Menu 2B custom icon picker
