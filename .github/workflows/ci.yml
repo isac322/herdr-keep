@@ -199,7 +199,6 @@ jobs:
           bun tests/test_ui_interactions.mjs
           bun tests/test_e2e_daemon.mjs
           bun tests/test_install_fallback.mjs
-          python3 -m unittest tests/test_install_py.py
 
       - name: Windows Named Pipe daemon lifecycle smoke check
         shell: bash

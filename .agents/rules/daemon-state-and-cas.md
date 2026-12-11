@@ -41,7 +41,7 @@ paths:
 - When `!dormant.is_unloaded()`, a confirmed live `shell` state overrides stale `last_known_agent`, snapshot agent hints, and `keep.agent` labels.
 - After confirmed idle shell hysteresis (protecting `SessionStart`), emit `RuntimeTick` with `last_known_agent = Some("shell")` to clear stale agent identity in DB and remove stale `keep.*` labels—never guess an agent from historical session files once back at an interactive shell prompt.
 - Persist live session claims separately from manual/OSC tab titles (match with startup timestamps / line-1 metadata so fresh tabs in an existing `cwd` never inherit prior session files or concurrent sessions).
-- Ignore automatic tab placeholders (`"1"`, `"tab 1"`, `"keep-dormant"`, etc.) during title tracking, and sync `DomainRequest::ThreadRename` bidirectionally with `docs.json` using `lastSeenTabName`.
+- Ignore automatic tab placeholders (`"1"`, `"tab 1"`, `"keep-dormant"`, etc.) during title tracking, and sync `DomainRequest::SessionRename` bidirectionally with `docs.json` using `lastSeenTabName`.
 
 ## 5. Fail-Closed Worktree Safety & `@peer` Isolation
 
