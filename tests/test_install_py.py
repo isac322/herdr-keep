@@ -210,13 +210,14 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             orig_copy_atomic = probe_mod.copy_file_atomic
             orig_unlink = Path.unlink
 
+            rb_files_resolved = rb_files_dir.resolve()
             def spy_copy_atomic(src, dst):
-                if dst.parent == rb_files_dir:
+                if dst.parent.resolve() == rb_files_resolved:
                     rb_events.append(f"restore:{dst.name}")
                 return orig_copy_atomic(src, dst)
 
             def spy_unlink(p_self, missing_ok=False):
-                if p_self.parent == rb_files_dir and p_self.name in ("link.js", "keep_links.js"):
+                if p_self.parent.resolve() == rb_files_resolved and p_self.name in ("link.js", "keep_links.js"):
                     rb_events.append(f"unlink:{p_self.name}")
                 return orig_unlink(p_self, missing_ok=missing_ok)
 
@@ -257,8 +258,9 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             (rb_fail_files / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file"}]}', encoding="utf-8")
             orig_copy_atomic = probe_mod.copy_file_atomic
 
+            rb_fail_mod_json = (rb_fail_files / "mod.json").resolve()
             def fail_mod_json(src, dst):
-                if dst == rb_fail_files / "mod.json":
+                if dst.resolve() == rb_fail_mod_json:
                     raise OSError("simulated mod.json restore failure")
                 return orig_copy_atomic(src, dst)
 
