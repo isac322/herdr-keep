@@ -727,6 +727,7 @@ export interface QaSnapshotResult {
   renderEpoch: number;
   frameRenderMs: number;
   nodes: QaNodeSnapshot[];
+  duplicateIds?: string[];
 }
 
 export interface QaBridgeSessionLike {
