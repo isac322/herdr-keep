@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-/// Authoritative list of the 20 settings keys synchronized through SQLite (`machine_settings`).
+/// Authoritative list of the 22 settings keys synchronized through SQLite (`machine_settings`).
 pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",

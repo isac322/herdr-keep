@@ -28,7 +28,7 @@ paths:
 
 ## 3. Isolated Domain State Machine (`server/src/domain/` & `server/src/coordinator.rs`)
 
-- Keep pure `SessionAggregate` transitions (`reduce`) and all 19 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
+- Keep pure `SessionAggregate` transitions (`reduce`) and all 22 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
 - Execute all cross-cutting session mutations through `Coordinator` (`server/src/coordinator.rs`) so SQLite commit, terminal forest projection, and `session.upserted`/`session.removed` bus emission stay atomic under `TabLockRegistry`.
 - Enforce **shelf mutual exclusion** (`active` / `pinned` / `snoozed` / `settled` / `archived`). `SessionResidency::Unloaded` is orthogonal to `shelf` and `wake` (`WakeOrigin::TimerExpired` is preserved across `blocked`/`failed` masks until consumed by `turn_started`, `Working`, `DismissWoke`, or shelf change; `WakeOrigin::Escalated` auto-clears when its trigger clears).
 - Never auto-unsettle a `settled` session on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
@@ -41,7 +41,7 @@ paths:
 - When `!dormant.is_unloaded()`, a confirmed live `shell` state overrides stale `last_known_agent`, snapshot agent hints, and `keep.agent` labels.
 - After confirmed idle shell hysteresis (protecting `SessionStart`), emit `RuntimeTick` with `last_known_agent = Some("shell")` to clear stale agent identity in DB and remove stale `keep.*` labels—never guess an agent from historical session files once back at an interactive shell prompt.
 - Persist live session claims separately from manual/OSC tab titles (match with startup timestamps / line-1 metadata so fresh tabs in an existing `cwd` never inherit prior session files or concurrent sessions).
-- Ignore automatic tab placeholders (`"1"`, `"tab 1"`, `"keep-dormant"`, etc.) during title tracking, and sync `DomainRequest::ThreadRename` bidirectionally with `docs.json` using `lastSeenTabName`.
+- Ignore automatic tab placeholders (`"1"`, `"tab 1"`, `"keep-dormant"`, etc.) during title tracking, and sync `DomainRequest::SessionRename` bidirectionally with `docs.json` using `lastSeenTabName`.
 
 ## 5. Fail-Closed Worktree Safety & `@peer` Isolation
 

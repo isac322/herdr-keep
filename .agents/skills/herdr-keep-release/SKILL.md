@@ -68,7 +68,7 @@ python3 -m unittest tests/test_install_py.py
 ```
 
 - Confirm `bun test tests/ui` passes with **0 leaked handles**.
-- Run `herdr-app check` across all 19 installed mods (in container via `herdr-keep-real-gui-qa` if on macOS/headless CI, or natively where `herdr-app` is installed) plus isolated real-GUI QA whenever UI or daemon behavior changed.
+- Run `herdr-app check` across all 24 installed mods (in container via `herdr-keep-real-gui-qa` if on macOS/headless CI, or natively where `herdr-app` is installed) plus isolated real-GUI QA whenever UI or daemon behavior changed.
 
 ## 3. Commit, Annotated Tag & Push
 
