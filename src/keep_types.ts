@@ -104,6 +104,7 @@ export interface ThemePalette {
   popover: Color;
   raised: Color;
   hover: Color;
+  hdrHover: Color;
   selected: Color;
   active: Color;
   btnBg: Color;

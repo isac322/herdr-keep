@@ -210,6 +210,7 @@ const EN = {
   "sidebar.childWaitingBadge": "Sub: Input",
   "sidebar.childWorkingBadge": "Sub: {n}w",
   "sidebar.childFailedBadge": "Sub: Err",
+  "sidebar.resizeDockTip": "Drag to resize bottom shelves (double-click to reset)",
 
   // Header
   "header.showSidebar": "Show sidebar",
@@ -786,6 +787,7 @@ const EN = {
   "projectHome.grpOther": "OTHER BRANCHES",
   "projectHome.grpMachines": "BOUND MACHINES",
   "projectHome.grpAgents": "AGENT (1–6)",
+  "projectHome.grpThreads": "THREADS",
   "projectHome.fetchRemoteBranches": "Fetch remote branches",
   "projectHome.addAnotherMachine": "Link another machine...",
   "projectHome.worktreesCount": "{n} wt",
@@ -1047,6 +1049,7 @@ const KO = {
   "sidebar.childWaitingBadge": "하위: 입력",
   "sidebar.childWorkingBadge": "하위: {n} 작업",
   "sidebar.childFailedBadge": "하위: 실패",
+  "sidebar.resizeDockTip": "드래그하여 하단 영역 높이 조절 (더블클릭: 자동 복귀)",
 
   // Header
   "header.showSidebar": "사이드바 보이기",
@@ -1622,6 +1625,7 @@ const KO = {
   "projectHome.grpOther": "기타 브랜치",
   "projectHome.grpMachines": "연결된 머신",
   "projectHome.grpAgents": "에이전트 (1–6)",
+  "projectHome.grpThreads": "스레드",
   "projectHome.fetchRemoteBranches": "원격 브랜치 새로고침 (Fetch)",
   "projectHome.addAnotherMachine": "다른 머신 체크아웃 연결...",
   "projectHome.worktreesCount": "{n} wt",
