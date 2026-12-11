@@ -15348,7 +15348,8 @@ assert.equal(
     // both when QA bridge is OFF (_qaFrame === null) and when QA bridge is ON (_qaFrame !== null).
     {
       let allowGate = false;
-      const counts = { inter: 0, btn: 0, disc: 0, sw: 0, seg: 0, confirmHuman: 0, escOnly: 0, keyDown: 0 };
+      let parStepVal = 10;
+      const counts = { inter: 0, btn: 0, disc: 0, sw: 0, seg: 0, step: 0, confirmHuman: 0, escOnly: 0, keyDown: 0 };
       const pal = uiWithBridge.C();
       const renderParTree = (inBridge = false) =>
         uiWithBridge.withFrameSnapshot(
@@ -15388,7 +15389,35 @@ assert.equal(
                 ],
                 "x",
                 () => counts.seg++,
-                { allow: () => allowGate }
+                { allow: (act, p) => allowGate && !(act === "select" && p?.value === "z") }
+              ),
+              uiWithBridge.zedStepper(
+                pal,
+                "par-step",
+                String(parStepVal),
+                () => {
+                  throw new Error("should not bypass createStepper onMinus when stepperOpts.onChange is present");
+                },
+                () => {
+                  throw new Error("should not bypass createStepper onPlus when stepperOpts.onChange is present");
+                },
+                84,
+                {
+                  value: parStepVal,
+                  min: 0,
+                  max: 20,
+                  step: 2,
+                  // Action + state + payload-sensitive guard: blocks stepping up while value === 10
+                  allow: (act, p, st) => {
+                    if (!allowGate) return false;
+                    if (act === "step" && Number(p?.delta) > 0 && st.value === 10) return false;
+                    return true;
+                  },
+                  onChange: (nextVal) => {
+                    parStepVal = nextVal;
+                    counts.step++;
+                  },
+                }
               ),
               uiWithBridge.zedBtn(pal, {
                 id: "par-danger",
@@ -15418,10 +15447,12 @@ assert.equal(
       findById(offTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
       findById(offTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
       findById(offTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(offTreeDenied, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
       assert.deepEqual(
-        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
-        [0, 0, 0, 0, 0],
-        "26b parity (off): allow=false blocks GPUI clicks on all shared primitive adapters"
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg, counts.step],
+        [0, 0, 0, 0, 0, 0],
+        "26b parity (off): allow=false blocks GPUI clicks on all shared primitive adapters including stepper"
       );
 
       // Confirm-gated danger button still executes on direct human click when _qaFrame is off
@@ -15441,21 +15472,27 @@ assert.equal(
       findById(onTreeDenied, "par-disc")?.node?._meta?.handlers?.click?.({}, mockCx);
       findById(onTreeDenied, "par-sw")?.node?._meta?.handlers?.click?.({}, mockCx);
       findById(onTreeDenied, "par-seg-y")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      findById(onTreeDenied, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
       for (const actReq of [
         { id: "par-inter", action: "click" },
         { id: "par-btn", action: "click" },
         { id: "par-disc", action: "toggle" },
         { id: "par-sw", action: "toggle" },
         { id: "par-seg", action: "select", value: "y" },
+        { id: "par-seg-y", action: "click" },
+        { id: "par-step", action: "step", delta: 2 },
+        { id: "par-step-plus", action: "click" },
+        { id: "par-step-minus", action: "click" },
       ]) {
         const res = await transport.act(actReq);
         assert.equal(res.ok, false, `26b parity (on): bridge denies ${actReq.id} when allow=false`);
         assert.equal(res.error?.code, "ACTION_CANCELLED");
       }
       assert.deepEqual(
-        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg],
-        [0, 0, 0, 0, 0],
-        "26b parity (on): allow=false blocks both GPUI and bridge invocations"
+        [counts.inter, counts.btn, counts.disc, counts.sw, counts.seg, counts.step],
+        [0, 0, 0, 0, 0, 0],
+        "26b parity (on): allow=false blocks both GPUI and bridge invocations including seg cell & stepper"
       );
 
       // confirmRequired blocks agent act without allowConfirm, while allowing human GPUI click
@@ -15498,6 +15535,34 @@ assert.equal(
         [2, 2, 2, 2, 2],
         "26b parity: allow=true permits bridge actions"
       );
+
+      // Part D: Action-sensitive stepper allow guard checks `step` with delta & state across GUI and bridge
+      // Step-up is blocked at parStepVal=10 through GUI +click, bridge par-step-plus click, and bridge step(+2)
+      parStepVal = 10;
+      const onStepTree = renderParTree(true);
+      findById(onStepTree, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 10, "26b stepper parity: GUI +click honors step allow guard");
+      const resStepPlus = await transport.act({ id: "par-step-plus", action: "click" });
+      assert.equal(resStepPlus.ok, false);
+      assert.equal(resStepPlus.error?.code, "ACTION_CANCELLED");
+      const resStepUp = await transport.act({ id: "par-step", action: "step", delta: 2 });
+      assert.equal(resStepUp.ok, false);
+      assert.equal(resStepUp.error?.code, "ACTION_CANCELLED");
+      assert.equal(parStepVal, 10);
+
+      // Stepping down uses delta=-2, which IS permitted by the action-sensitive guard (10 -> 8 -> 6 -> 4)
+      findById(onStepTree, "par-step-minus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 8, "26b stepper parity: GUI -click steps via createStepper (10 -> 8)");
+      const resStepMinus = await transport.act({ id: "par-step-minus", action: "click" });
+      assert.equal(resStepMinus.ok, true);
+      assert.equal(parStepVal, 6, "26b stepper parity: bridge -click steps via createStepper (8 -> 6)");
+      const resStepDown = await transport.act({ id: "par-step", action: "step", delta: -2 });
+      assert.equal(resStepDown.ok, true);
+      assert.equal(parStepVal, 4, "26b stepper parity: bridge step(-2) steps via createStepper (6 -> 4)");
+
+      // Now value != 10, so stepping up IS allowed through GUI +click too (4 -> 6)
+      findById(onStepTree, "par-step-plus")?.node?._meta?.handlers?.click?.({}, mockCx);
+      assert.equal(parStepVal, 6, "26b stepper parity: GUI +click allowed once value != 10");
     }
 
     console.log(

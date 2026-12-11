@@ -1215,7 +1215,9 @@ export interface StepperBehaviorProps {
   enabled?: boolean;
   allow?: UiAllowFn<any>;
   meta?: Record<string, unknown>;
-  onChange: (nextValue: number, meta: UiActionMeta) => void;
+  onChange?: ((nextValue: number, meta: UiActionMeta) => void) | null;
+  onDecrement?: ((meta: UiActionMeta) => void) | null;
+  onIncrement?: ((meta: UiActionMeta) => void) | null;
 }
 
 export const createStepper = definePrimitive({
@@ -1228,27 +1230,23 @@ export const createStepper = definePrimitive({
   api: ({ props, get, set }) => {
     const stepSize = props.step ?? 1;
     const clampVal = (n: number) => Math.max(props.min, Math.min(props.max, Math.round(n)));
-    return {
-      step: (delta: number, meta: UiActionMeta) => {
+    const applyStep = (delta: number, meta: UiActionMeta) => {
+      if (typeof props.onChange === "function") {
         const next = clampVal(get().value + delta);
         set({ value: next });
         props.onChange(next, meta);
         return next;
-      },
-      increment: (meta: UiActionMeta) => {
-        const next = clampVal(get().value + stepSize);
-        set({ value: next });
-        props.onChange(next, meta);
-        return next;
-      },
-      decrement: (meta: UiActionMeta) => {
-        const next = clampVal(get().value - stepSize);
-        set({ value: next });
-        props.onChange(next, meta);
-        return next;
-      },
+      }
+      if (delta < 0) props.onDecrement?.(meta);
+      else if (delta > 0) props.onIncrement?.(meta);
+      return get().value;
+    };
+    return {
+      step: applyStep,
+      increment: (meta: UiActionMeta) => applyStep(stepSize, meta),
+      decrement: (meta: UiActionMeta) => applyStep(-stepSize, meta),
       setValue: (val: number, meta: UiActionMeta) => {
-        if (!Number.isFinite(val)) return get().value;
+        if (typeof props.onChange !== "function" || !Number.isFinite(val)) return get().value;
         const next = clampVal(val);
         set({ value: next });
         props.onChange(next, meta);
@@ -1256,14 +1254,14 @@ export const createStepper = definePrimitive({
       },
     };
   },
-  actions: () => ["step", "set_value", "select"],
+  actions: (p) => (typeof p.onChange === "function" ? ["step", "set_value", "select"] : ["step"]),
   dispatch: (action, payload, { props, api, meta }) => {
     if (action === "step") {
       const d = Number(payload?.delta ?? payload?.value ?? props.step ?? 1);
       if (!Number.isFinite(d)) return { handled: false };
       return { handled: true, result: api.step(d, meta) };
     }
-    if (action === "set_value" || action === "select") {
+    if ((action === "set_value" || action === "select") && typeof props.onChange === "function") {
       const v = Number(payload?.value);
       if (!Number.isFinite(v)) return { handled: false };
       return { handled: true, result: api.setValue(v, meta) };

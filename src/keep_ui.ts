@@ -3182,6 +3182,7 @@ export function zedSeg<T extends string = string>(
           selected: on,
           value: opt.value,
           enabled,
+          allow: (_a, _p, _s, m) => selPrim.allow("select", { value: opt.value }, m),
           onClick: (m: UiActionMeta) => {
             selPrim.invoke("select", { value: opt.value }, m);
           },
@@ -3227,58 +3228,100 @@ export function zedStepper(
     min: number;
     max: number;
     step?: number;
+    enabled?: boolean;
     allow?: UiAllowFn<any>;
-    onChange: (nextValue: number, cx: Context) => void;
+    onChange?: (nextValue: number, cx: Context) => void;
   }
 ): Element {
-  if (idPrefix && stepperOpts) {
-    mountPrimitive(idPrefix, createStepper, {
-      label,
-      value: stepperOpts.value,
-      min: stepperOpts.min,
-      max: stepperOpts.max,
-      step: stepperOpts.step,
-      allow: stepperOpts.allow,
-      onChange: (nextVal: number, m: UiActionMeta) => stepperOpts.onChange(nextVal, (m.cx ?? {}) as Context),
-    });
-  }
-  const { minusPrim, plusPrim } = zedParentScope(idPrefix && stepperOpts ? idPrefix : null, () => ({
+  const enabled = stepperOpts?.enabled !== false;
+  const stepAmt = stepperOpts?.step ?? 1;
+  const stepperPrim = mountPrimitive(
+    idPrefix,
+    createStepper,
+    stepperOpts?.onChange
+      ? {
+          label,
+          value: stepperOpts.value,
+          min: stepperOpts.min,
+          max: stepperOpts.max,
+          step: stepAmt,
+          enabled,
+          allow: stepperOpts.allow,
+          onChange: (nextVal: number, m: UiActionMeta) => stepperOpts.onChange?.(nextVal, (m.cx ?? {}) as Context),
+        }
+      : {
+          label,
+          value: stepperOpts?.value ?? 0,
+          min: stepperOpts?.min ?? 0,
+          max: stepperOpts?.max ?? 0,
+          step: stepAmt,
+          enabled,
+          allow: stepperOpts?.allow,
+          onDecrement: (m: UiActionMeta) => onMinus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+          onIncrement: (m: UiActionMeta) => onPlus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+        }
+  );
+  const { minusPrim, plusPrim } = zedParentScope(idPrefix || null, () => ({
     minusPrim: mountPrimitive(idPrefix ? `${idPrefix}-minus` : null, createAction, {
       role: "stepper",
       label: `${label} -`,
       value: label,
-      allow: stepperOpts?.allow,
-      onClick: (m: UiActionMeta) => onMinus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+      enabled,
+      allow: (_a, _p, _s, m) => stepperPrim.allow("step", { delta: -stepAmt }, m),
+      onClick: (m: UiActionMeta) => {
+        stepperPrim.invoke("step", { delta: -stepAmt }, m);
+      },
     }),
     plusPrim: mountPrimitive(idPrefix ? `${idPrefix}-plus` : null, createAction, {
       role: "stepper",
       label: `${label} +`,
       value: label,
-      allow: stepperOpts?.allow,
-      onClick: (m: UiActionMeta) => onPlus((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
+      enabled,
+      allow: (_a, _p, _s, m) => stepperPrim.allow("step", { delta: stepAmt }, m),
+      onClick: (m: UiActionMeta) => {
+        stepperPrim.invoke("step", { delta: stepAmt }, m);
+      },
     }),
   }));
+  let minusBtn = div()
+    .id(`${idPrefix}-minus`)
+    .w(32)
+    .h_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_size(UI.fsBody)
+    .text_color(enabled ? c.muted : c.dim);
+  minusBtn = enabled
+    ? minusBtn
+        .cursor_pointer()
+        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+        .on_click((ev, cx) => minusPrim.invoke("click", {}, { ev, cx, source: "user" }))
+    : minusBtn.opacity(0.45);
+
+  let plusBtn = div()
+    .id(`${idPrefix}-plus`)
+    .w(32)
+    .h_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_size(UI.fsBody)
+    .text_color(enabled ? c.muted : c.dim);
+  plusBtn = enabled
+    ? plusBtn
+        .cursor_pointer()
+        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+        .on_click((ev, cx) => plusPrim.invoke("click", {}, { ev, cx, source: "user" }))
+    : plusBtn.opacity(0.45);
+
   return h_flex()
     .flex_none()
     .h(32)
     .rounded(0)
     .bg(c.raised)
     .overflow_hidden()
-    .child(
-      div()
-        .id(`${idPrefix}-minus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click((ev, cx) => minusPrim.invoke("click", {}, { ev, cx, source: "user" }))
-        .child("−")
-    )
+    .child(minusBtn.child("−"))
     .child(
       div()
         .w(valueW)
@@ -3290,21 +3333,7 @@ export function zedStepper(
         .justify_center()
         .child(label)
     )
-    .child(
-      div()
-        .id(`${idPrefix}-plus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click((ev, cx) => plusPrim.invoke("click", {}, { ev, cx, source: "user" }))
-        .child("+")
-    );
+    .child(plusBtn.child("+"));
 }
 
 /**
