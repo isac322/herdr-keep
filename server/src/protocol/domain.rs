@@ -293,6 +293,8 @@ pub struct AgentRuntimeInfo {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
     pub from_machine: String,
     pub from_tab_id: String,
     #[serde(default)]
@@ -404,6 +406,8 @@ pub struct HandoffTransferView {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub commit_locked: bool,
+    #[serde(default)]
+    pub target_rollback_unconfirmed: bool,
     pub bytes_sent: u64,
     pub bytes_total: u64,
     pub started_at_ms: i64,

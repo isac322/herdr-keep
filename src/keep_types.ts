@@ -343,6 +343,7 @@ export interface AgentRuntimeInfo {
 }
 
 export interface HandoffLineage {
+  lineageId?: string | null;
   fromMachine: string;
   fromTabId: string;
   fromWorktree: string;
@@ -424,6 +425,7 @@ export interface HandoffTransferView {
   usedFallback: boolean;
   fallbackReason?: string | null;
   commitLocked: boolean;
+  targetRollbackUnconfirmed?: boolean;
   bytesSent: number;
   bytesTotal: number;
   startedAtMs: number;

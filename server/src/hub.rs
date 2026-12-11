@@ -429,6 +429,7 @@ impl Hub {
             Arc::clone(&scheduler_notify),
             shutdown_rx.clone(),
         );
+        hub.handoff.reconcile_startup(Arc::clone(&hub));
 
         // Watch CoreUpdates for core_id changes and machine list changes -> SSH peer management & client push
         let hub_peer_mgr = Arc::clone(&hub_bg_cid);
