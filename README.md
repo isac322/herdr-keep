@@ -1,6 +1,6 @@
 # herdr-keep
 
-Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), light/dark themes, session hooks, and 23 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
+Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-connection SDK (`KeepClient`), light/dark themes, session hooks, and 24 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
 
 ## Install with an Agent (Recommended)
 
@@ -29,7 +29,7 @@ See [RECIPE.md](RECIPE.md) for the exact layout specification, agent checklist, 
 
 ### Standard (macOS & Linux — no Nix or Rust required)
 
-`scripts/install.py` downloads the verified prebuilt `herdr-keepd` binary for your platform from [GitHub Releases](https://github.com/isac322/herdr-keep/releases) (`SHA256SUMS.txt` + `version --json` verified; Linux binaries are statically linked `musl` so they work on both `glibc` and `musl` systems), falling back to local `cargo build --release` or the POSIX shell hook script (`bin/herdr-hook-json.sh`). Windows (`x86_64`) prebuilt tarballs are also published on a best-effort basis using native Named Pipe IPC.
+`scripts/install.py` downloads the verified prebuilt `herdr-keepd` binary for your platform from [GitHub Releases](https://github.com/isac322/herdr-keep/releases) (`SHA256SUMS.txt` + `version --json` verified; Linux releases publish both `-gnu` archives and static `musl` archives), falling back to local `cargo build --release` or the POSIX shell hook script (`bin/herdr-hook-json.sh`). Windows (`x86_64`) prebuilt tarballs are also published on a best-effort basis using native Named Pipe IPC.
 
 **Client (`herdr-app` host):**
 
@@ -79,39 +79,53 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 
 ## Architecture
 
-- **`herdr-keepd` daemon (`server/`)** — Standalone Rust binary shared by server and client, owning the local SQLite WAL store (`state.db`), file/git/PR workers, session hooks (`herdr-keepd hook <agent>`), and SSH remote hub (`herdr-keepd connect`). Exposes a local WebSocket (`ws://127.0.0.1:<port>/ws`, advertised via `~/.local/state/herdr-keepd/<session>/ws.json`) and local IPC (`daemon.sock` Unix socket on macOS/Linux, `\\.\pipe\herdr-keepd-...` Named Pipe on Windows), with opt-in OpenTelemetry trace export (`HERDR_KEEPD_OTEL_JSONL` / OTLP HTTP).
-- **Schema-versioned single WebSocket (`protocol/schema_version.json`, `src/keep_client.ts`)** — Every client bakes in one `CLIENT_SCHEMA_VERSION` without backwards-compatibility branches; every server bakes in `[min_schema_version..=max_schema_version]`. Frame 1 negotiates schema and auth (`hello`/`welcome` or `hello_error`), while peer tunnels negotiate `min(local.max, remote.max)`. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **`herdr-keepd` daemon (`server/`)** — Standalone Rust binary shared by server and client, owning the local SQLite WAL store (`state.db`), file/git/PR workers, session hooks (`herdr-keepd hook <agent>`), and SSH remote hub (`herdr-keepd connect`). Exposes a loopback TCP NDJSON listener on `127.0.0.1:<port>` with WebSocket fallback (`ws://127.0.0.1:<port>/ws`, advertised via `~/.local/state/herdr-keepd/<session>/ws.json`) and local IPC (`daemon.sock` Unix socket on macOS/Linux, `\\.\pipe\herdr-keepd-...` Named Pipe on Windows), with opt-in OpenTelemetry trace export (`HERDR_KEEPD_OTEL_JSONL` / OTLP HTTP).
+- **Schema-versioned protocol (`protocol/schema_version.json`, `src/keep_client.ts`)** — Every client bakes in one `CLIENT_SCHEMA_VERSION` without backwards-compatibility branches; every server bakes in `[min_schema_version..=max_schema_version]`. Frame 1 negotiates schema and auth (`hello`/`welcome` or `hello_error`), while peer tunnels negotiate `min(local.max, remote.max)`. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **UI skin & mods (`mods/keep-*`, `src/keep_core.ts`, `layouts/keep.json`, `themes/`)** — Pure reactive TypeScript presentation layer (compiled with `bun run build` into prebuilt JS tarballs) reading/writing state via `KeepClient` and keeping only local view preferences in `<app-home>/keep-local-prefs.json`.
-- **Installer & Release Artifacts (`scripts/install.py`, `.github/workflows/release.yml`, `flake.nix`)** — Distributes `herdr-keep-client.tar.gz` alongside ThinLTO native daemon archives (`herdr-keepd-macos-{aarch64,x86_64}.tar.gz`, static musl `herdr-keepd-linux-{x86_64,aarch64}.tar.gz`, and best-effort `herdr-keepd-windows-x86_64.tar.gz`).
+- **Installer & Release Artifacts (`scripts/install.py`, `.github/workflows/release.yml`, `flake.nix`)** — Distributes `herdr-keep-client.tar.gz` alongside LTO (`lto = true`) native daemon archives (`herdr-keepd-macos-{aarch64,x86_64}.tar.gz`, static musl `herdr-keepd-linux-{x86_64,aarch64}.tar.gz`, glibc `herdr-keepd-linux-{x86_64,aarch64}-gnu.tar.gz`, and best-effort `herdr-keepd-windows-x86_64.tar.gz`).
 
 ## Installer Flags (`scripts/install.py`)
 
-- `--daemon-only`: Install/configure only `herdr-keepd` + agent hooks (for headless `herdr-core` servers)
-- `--use-path-daemon`: Resolve `herdr-keepd` from `PATH` / Nix profile instead of copying into `<app-home>/bin`
+- `--app-home PATH`: Override Herdr config directory (default: `$HERDR_APP_HOME` or `~/.config/herdr-app`)
+- `--platform {auto,macos,linux,windows}`: Keymap target platform (default: `auto`)
+- `--no-keys`: Skip merging `keys.json`
+- `--no-programs`: Skip merging `programs.json`
+- `--no-native`: Skip downloading and compiling `herdr-keepd` (uses POSIX `bin/herdr-hook-json.sh` hook fallback)
 - `--prebuilt-bin PATH`: Install a local `herdr-keepd` binary directly
 - `--no-download`: Skip GitHub Release downloads and fall back directly to local `cargo build --release`
 - `--release-repo OWNER/REPO`: Override GitHub repo for prebuilt release downloads (default: `isac322/herdr-keep`)
 - `--release-tag TAG`: Override release tag to fetch (default: `v<server.release_version>`)
-- `--no-native`: Skip downloading and compiling `herdr-keepd` (uses POSIX `bin/herdr-hook-json.sh` hook fallback)
-- `--app-home PATH`: Override Herdr config directory (default: `$HERDR_APP_HOME` or `~/.config/herdr-app`)
+- `--release-base-url URL`: Override base URL for prebuilt release downloads and `SHA256SUMS.txt`
+- `--use-path-daemon`: Resolve `herdr-keepd` from `PATH` / Nix profile instead of copying into `<app-home>/bin`
+- `--verify-daemon-bin`: Verify installed or resolved `herdr-keepd` version and schema compatibility, failing on mismatch
+- `--skip-daemon-schema-check`: Skip daemon client-schema compatibility range verification
+- `--gemini-hooks {auto,on,off}`: Install `~/.gemini/config/hooks.json` integration (`auto` enables only for default `app-home` when Gemini/agy is detected)
+- `--git-hooks {on,off}`: Manage the `pre-push` hook (`<app-home>/git/herdr-keep.gitconfig`) and Codex override (`on` by default; `off` removes both)
+- `--daemon-only`: Install/configure only `herdr-keepd` and agent hooks (for headless `herdr-core` servers)
+- `--start-daemon`: Start/restart `herdr-keepd serve --daemon`
+- `--no-restart-daemon`: Do not auto-restart an already-running daemon after installing (for `launchd`/`systemd`-managed daemons)
+- `--no-check`: Skip running `herdr-app check` on installed mods
 - `--reset-layout-state`: Clear cached `layouts/.state/keep.json` before activating
 - `--activate`: Switch the running Herdr window to the `keep` layout
-- `--start-daemon`: Start/restart `herdr-keepd serve --daemon`
+- `--qa-bridge`: Install the optional QA/test UI bridge helper (`keep_ui_bridge.js`) alongside mods
 
 ## Verify Tests
 
 ```bash
 cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path server/Cargo.toml
-cargo build --release --manifest-path server/Cargo.toml
 bun run check:biome
 bun check
 bun run build
-bun tests/test_keep_core.mjs
-bun tests/test_ui_interactions.mjs
-bun tests/test_e2e_daemon.mjs
-bun tests/test_install_fallback.mjs
+python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
+for f in bin/*.sh; do sh -n "$f"; done
+cargo test --manifest-path server/Cargo.toml --locked
+cargo build --manifest-path server/Cargo.toml --locked
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
+python3 -m unittest tests/test_install_py.py
 ```
 
 ## Uninstall
