@@ -113,6 +113,15 @@ struct TargetRollbackRecord {
     recreated_space_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingSourceFinalizeRecord {
+    transfer_id: String,
+    src_machine: String,
+    dst_machine: String,
+    payload: Value,
+}
+
 struct TransferRuntime {
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -643,6 +652,15 @@ impl HandoffManager {
                 RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
             })?;
 
+        if prev.target_tab_id.is_some()
+            && transfer_work_dir(&hub.paths.state_dir, transfer_id)
+                .join("pending_source_finalize.json")
+                .is_file()
+        {
+            let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
+            return Ok(json!({ "transfer": updated }));
+        }
+
         if !matches!(prev.status.as_str(), "failed" | "cancelled") {
             return Err(RpcErr::invalid_params(format!(
                 "Cannot retry transfer {} in status {}",
@@ -750,6 +768,94 @@ impl HandoffManager {
         }
     }
 
+    pub async fn retry_pending_source_finalize(
+        &self,
+        hub: &Arc<Hub>,
+        transfer_id: &str,
+    ) -> Result<HandoffTransferView, RpcErr> {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, transfer_id);
+        let pending_path = work_dir.join("pending_source_finalize.json");
+        let raw = fs::read(&pending_path).map_err(|e| {
+            RpcErr::not_found(format!(
+                "No pending source finalization for {}: {}",
+                transfer_id, e
+            ))
+        })?;
+        let rec: PendingSourceFinalizeRecord = serde_json::from_slice(&raw).map_err(|e| {
+            RpcErr::internal_error(format!("corrupt pending_source_finalize: {}", e))
+        })?;
+
+        let is_src_local = is_machine_local(hub, &rec.src_machine).await;
+        let fin_res = if is_src_local {
+            self.handle_peer_finalize_source(hub, transfer_id.to_string(), rec.payload.clone())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.message)
+        } else {
+            hub.call_peer_domain_request(
+                &rec.src_machine,
+                DomainRequest::HandoffPeerFinalizeSource {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some(rec.src_machine.clone()),
+                    },
+                    transfer_id: transfer_id.to_string(),
+                    payload: rec.payload.clone(),
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.message)
+        };
+
+        let mut view = hub
+            .store
+            .get_handoff_transfer(transfer_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?
+            .ok_or_else(|| {
+                RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
+            })?;
+
+        match fin_res {
+            Ok(()) => {
+                let _ = fs::remove_file(&pending_path);
+                view.status = "completed".into();
+                view.stage_idx = 4;
+                view.stage_pct = 100;
+                view.fail_reason = None;
+                view.updated_at_ms = now_ms();
+                push_log(
+                    &mut view,
+                    "info",
+                    &format!(
+                        "Source A finalization recovered cleanly; handoff complete -> {}",
+                        rec.dst_machine
+                    ),
+                );
+                let _ = hub.store.upsert_handoff_transfer(&view);
+                emit_transfer_event(hub, &view).await;
+                Ok(view)
+            }
+            Err(err_msg) => {
+                view.updated_at_ms = now_ms();
+                view.fail_reason = Some(format!(
+                    "Target live ({} on {}), source finalization pending: {} — Retry to finalize source",
+                    view.target_tab_id.as_deref().unwrap_or("?"),
+                    rec.dst_machine,
+                    err_msg
+                ));
+                push_log(
+                    &mut view,
+                    "warn",
+                    &format!("Source A finalization retry failed: {}", err_msg),
+                );
+                let _ = hub.store.upsert_handoff_transfer(&view);
+                emit_transfer_event(hub, &view).await;
+                Err(RpcErr::internal_error(err_msg))
+            }
+        }
+    }
+
     async fn handle_pipeline_failure(
         &self,
         hub: &Arc<Hub>,
@@ -765,9 +871,23 @@ impl HandoffManager {
             view.fail_reason = Some(err_msg);
         }
         view.updated_at_ms = now_ms();
-        let _ = rollback_peer_or_local(hub, &rt.target_machine, &view.id).await;
+        let dst_rb_res = if view.target_tab_id.is_none() {
+            rollback_peer_or_local(hub, &rt.target_machine, &view.id).await
+        } else {
+            Ok(())
+        };
         if view.target_tab_id.is_none() {
-            let _ = rollback_peer_or_local(hub, &rt.src_machine, &view.id).await;
+            if !view.commit_locked || dst_rb_res.is_ok() {
+                let _ = rollback_peer_or_local(hub, &rt.src_machine, &view.id).await;
+            } else {
+                let guard_note =
+                    "Target rollback unconfirmed — Source A kept frozen to prevent split-brain";
+                push_log(view, "warn", guard_note);
+                view.fail_reason = Some(match view.fail_reason.take() {
+                    Some(prev) => format!("{} ({})", prev, guard_note),
+                    None => guard_note.into(),
+                });
+            }
         }
         cleanup_relay_artifacts(&hub.paths.state_dir, &view.id);
         let _ = hub.store.upsert_handoff_transfer(view);
@@ -1348,10 +1468,10 @@ impl HandoffManager {
             "handoffBanner": banner_for_dst,
         });
 
-        let act_val = if is_dst_local {
+        let act_call_res = if is_dst_local {
             self.handle_peer_activate(hub, view.id.clone(), activate_payload)
                 .await
-                .map_err(|e| e.message)?
+                .map_err(|e| e.message)
         } else {
             hub.call_peer_domain_request(
                 &dst_machine,
@@ -1365,7 +1485,51 @@ impl HandoffManager {
                 },
             )
             .await
-            .map_err(|e| e.message)?
+            .map_err(|e| e.message)
+        };
+        let act_val = match act_call_res {
+            Ok(v) => v,
+            Err(act_err) => {
+                // F6: Reconcile target activation status in case response was lost in transit
+                let status_res = if is_dst_local {
+                    self.handle_peer_activate(hub, view.id.clone(), json!({ "action": "status" }))
+                        .await
+                        .ok()
+                } else {
+                    hub.call_peer_domain_request(
+                        &dst_machine,
+                        DomainRequest::HandoffPeerActivate {
+                            target: TargetSpec {
+                                target_core: None,
+                                machine: Some(dst_machine.clone()),
+                            },
+                            transfer_id: view.id.clone(),
+                            payload: json!({ "action": "status" }),
+                        },
+                    )
+                    .await
+                    .ok()
+                };
+                if let Some(st) = status_res {
+                    if st.get("activated").and_then(|v| v.as_bool()) == Some(true)
+                        && st
+                            .get("targetTabId")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        push_log(
+                            view,
+                            "info",
+                            "Reconciled already-live target session after lost activation reply",
+                        );
+                        st
+                    } else {
+                        return Err(act_err);
+                    }
+                } else {
+                    return Err(act_err);
+                }
+            }
         };
         let target_tab_id = act_val
             .get("targetTabId")
@@ -1391,7 +1555,28 @@ impl HandoffManager {
         let _ = hub.store.upsert_handoff_transfer(view);
         emit_transfer_event(hub, view).await;
 
-        // Now finalize Source A cleanly (even if finalize fails slightly, B is already live & verified)
+        // Coordinator has recorded target_tab_id; now acknowledge cutover so Target B clears rollback.json
+        if is_dst_local {
+            let _ = self
+                .handle_peer_activate(hub, view.id.clone(), json!({ "action": "ack" }))
+                .await;
+        } else {
+            let _ = hub
+                .call_peer_domain_request(
+                    &dst_machine,
+                    DomainRequest::HandoffPeerActivate {
+                        target: TargetSpec {
+                            target_core: None,
+                            machine: Some(dst_machine.clone()),
+                        },
+                        transfer_id: view.id.clone(),
+                        payload: json!({ "action": "ack" }),
+                    },
+                )
+                .await;
+        }
+
+        // Persist pending source finalization BEFORE invoking Source A finalization (F7)
         let source_disp = req
             .source_disposition
             .as_deref()
@@ -1407,6 +1592,19 @@ impl HandoffManager {
             "transcriptFile": capture.transcript_file,
             "transcriptId": capture.transcript_id,
         });
+        let pending_rec = PendingSourceFinalizeRecord {
+            transfer_id: view.id.clone(),
+            src_machine: src_machine.clone(),
+            dst_machine: dst_machine.clone(),
+            payload: finalize_payload.clone(),
+        };
+        let hub_work_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
+        let _ = fs::create_dir_all(&hub_work_dir);
+        let pending_path = hub_work_dir.join("pending_source_finalize.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&pending_rec) {
+            let _ = write_atomic_private(&pending_path, &bytes);
+        }
+
         let finalize_res = if is_src_local {
             self.handle_peer_finalize_source(hub, view.id.clone(), finalize_payload)
                 .await
@@ -1428,18 +1626,30 @@ impl HandoffManager {
             .map(|_| ())
             .map_err(|e| e.message)
         };
-        if let Err(fin_err) = finalize_res {
-            push_log(
-                view,
-                "warn",
-                &format!("Target live; Source A finalize warning: {}", fin_err),
-            );
-        }
 
-        // Clean Hub staging & relay artifacts if any
+        // Clean Hub staging & relay artifacts if any (pending_source_finalize.json preserved on error)
         cleanup_staged_transfer_dir(&hub.paths.state_dir, &view.id);
         cleanup_relay_artifacts(&hub.paths.state_dir, &view.id);
 
+        if let Err(fin_err) = finalize_res {
+            view.status = "failed".into();
+            view.stage_idx = 3;
+            view.stage_pct = 90;
+            view.commit_locked = true;
+            let reason = format!(
+                "Target live ({} on {}), source finalization pending: {} — Retry to finalize source",
+                target_tab_id, dst_machine, fin_err
+            );
+            view.fail_reason = Some(reason.clone());
+            view.updated_at_ms = now_ms();
+            push_log(view, "error", &reason);
+            let _ = hub.store.upsert_handoff_transfer(view);
+            emit_transfer_event(hub, view).await;
+            spawn_source_finalize_recovery(Arc::clone(hub), view.id.clone());
+            return Ok(());
+        }
+
+        let _ = fs::remove_file(&pending_path);
         view.status = "completed".into();
         view.stage_idx = 4;
         view.stage_pct = 100;
@@ -2138,6 +2348,37 @@ impl HandoffManager {
         transfer_id: String,
         payload: Value,
     ) -> Result<Value, RpcErr> {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        let act_res_path = work_dir.join("activation_result.json");
+        match payload.get("action").and_then(|v| v.as_str()) {
+            Some("status") => {
+                if let Ok(bytes) = fs::read(&act_res_path) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if val.get("activated").and_then(|v| v.as_bool()) == Some(true) {
+                            return Ok(val);
+                        }
+                    }
+                }
+                return Ok(json!({ "activated": false }));
+            }
+            Some("ack") => {
+                let _ = fs::remove_file(work_dir.join("rollback.json"));
+                let _ = fs::remove_file(&act_res_path);
+                cleanup_staged_transfer_dir(&hub.paths.state_dir, &transfer_id);
+                return Ok(json!({ "ok": true }));
+            }
+            _ => {}
+        }
+
+        // Idempotent activation: if already activated for this transfer, return saved result
+        if let Ok(bytes) = fs::read(&act_res_path) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if val.get("activated").and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(val);
+                }
+            }
+        }
+
         let dest_cwd = payload
             .get("destCwd")
             .and_then(|v| v.as_str())
@@ -2411,17 +2652,19 @@ impl HandoffManager {
             .await
             .map_err(|e| RpcErr::internal_error(e.to_string()))?;
 
-        // Activation succeeded — clear target rollback file and staged payloads
-        let _ = fs::remove_file(
-            transfer_work_dir(&hub.paths.state_dir, &transfer_id).join("rollback.json"),
-        );
-        cleanup_staged_transfer_dir(&hub.paths.state_dir, &transfer_id);
-
-        Ok(json!({
+        // Save idempotent activation result while keeping rollback.json until coordinator acks cutover (F6)
+        let _ = fs::create_dir_all(&work_dir);
+        let res_val = json!({
+            "activated": true,
             "targetTabId": target_tab_id,
             "targetSpaceId": final_space_id,
             "terminal": term_addr,
-        }))
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&res_val) {
+            let _ = write_atomic_private(&act_res_path, &bytes);
+        }
+
+        Ok(res_val)
     }
 
     pub async fn handle_peer_finalize_source(
@@ -3473,6 +3716,27 @@ fn cleanup_relay_artifacts(state_dir: &Path, transfer_id: &str) {
     }
 }
 
+fn spawn_source_finalize_recovery(hub: Arc<Hub>, transfer_id: String) {
+    tokio::spawn(async move {
+        let pending_path = transfer_work_dir(&hub.paths.state_dir, &transfer_id)
+            .join("pending_source_finalize.json");
+        for delay_secs in [5u64, 15, 30] {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            if !pending_path.is_file() {
+                break;
+            }
+            if hub
+                .handoff
+                .retry_pending_source_finalize(&hub, &transfer_id)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    });
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -3709,19 +3973,27 @@ mod tests {
         .expect("restore on target");
 
         assert_eq!(
-            fs::read_to_string(restored.join("base.txt")).unwrap(),
+            fs::read_to_string(restored.join("base.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "v2-worktree\n"
         );
         assert_eq!(
-            fs::read_to_string(restored.join("staged.txt")).unwrap(),
+            fs::read_to_string(restored.join("staged.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "staged-content\n"
         );
         assert_eq!(
-            fs::read_to_string(restored.join("new_untracked.txt")).unwrap(),
+            fs::read_to_string(restored.join("new_untracked.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "hello untracked\n"
         );
         assert_eq!(
-            fs::read_to_string(restored.join(".env")).unwrap(),
+            fs::read_to_string(restored.join(".env"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "API_KEY=secret\n"
         );
 
@@ -3806,11 +4078,15 @@ mod tests {
         )
         .expect("incremental dirty restore must succeed even when ^head_sha omitted refs/.../head");
         assert_eq!(
-            fs::read_to_string(restored.join("app.txt")).unwrap(),
+            fs::read_to_string(restored.join("app.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "dirty-mod\n"
         );
         assert_eq!(
-            fs::read_to_string(restored.join("fresh.txt")).unwrap(),
+            fs::read_to_string(restored.join("fresh.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "untracked\n"
         );
     }
@@ -4116,9 +4392,7 @@ mod tests {
         let home = tmp.path().join("home");
         let work = home.join("work/qa-repo");
         fs::create_dir_all(&work).unwrap();
-        let canon = canonicalize_path_or_self(&work)
-            .to_string_lossy()
-            .into_owned();
+        let canon = crate::domain::path::clean_display_path(&canonicalize_path_or_self(&work));
         let abs_bucket = agents::encode_omo_bucket(&canon);
         let sess_dir = home.join(".omp/agent/sessions").join(abs_bucket);
         fs::create_dir_all(&sess_dir).unwrap();
@@ -4264,7 +4538,9 @@ mod tests {
         let wt_branch = git_stdout(&restored, &["branch", "--show-current"]).unwrap();
         assert!(wt_branch.starts_with("feat/existing-from-macbook-"));
         assert_eq!(
-            fs::read_to_string(restored.join("f.txt")).unwrap(),
+            fs::read_to_string(restored.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "from-source-a\n"
         );
     }
@@ -4372,7 +4648,7 @@ mod tests {
     #[tokio::test]
     async fn capture_error_preserves_early_rollback_state_and_f4_f5_safety() {
         let tmp = tempfile::tempdir().unwrap();
-        let sock_path = tmp.path().join("mock-core.sock");
+        let sock_path = crate::platform::test_local_endpoint(tmp.path(), "mock-core.sock");
         let empty_repo = tmp.path().join("unborn-repo");
         fs::create_dir_all(&empty_repo).unwrap();
         run_git(&empty_repo, &["init", "-b", "main"]);
@@ -4508,17 +4784,8 @@ mod tests {
         assert!(calls.iter().any(|m| m == "terminal.kill"));
         assert!(calls.iter().any(|m| m == "terminal.rm"));
 
-        // F5: verify view.target_tab_id.is_none() triggers Source A rollback even with commit_locked == true
-        let mut view_f5 = HandoffTransferView {
-            id: "hoff_f5".into(),
-            src_tab_id: "tb_f3".into(),
-            src_machine: "local".into(),
-            target_machine: "unreachable-b".into(),
-            commit_locked: true,
-            target_tab_id: None,
-            stage_idx: 3,
-            ..Default::default()
-        };
+        // F5 + F6: Stage 4 reachable-target failure rolls back BOTH target and Source A;
+        // Stage 4 unreachable-target failure keeps Source A frozen to prevent split-brain
         let sw_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f5");
         fs::create_dir_all(&sw_dir).unwrap();
         let cap_f5 = LocalCaptureState {
@@ -4533,20 +4800,188 @@ mod tests {
         )
         .unwrap();
         mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"] = json!({ "mod": "dormant" });
-        let rt_f5 = Arc::new(TransferRuntime {
+        let mut view_f5_local = HandoffTransferView {
+            id: "hoff_f5".into(),
+            src_tab_id: "tb_f3".into(),
+            src_machine: "local".into(),
+            target_machine: "local".into(),
+            commit_locked: true,
+            target_tab_id: None,
+            stage_idx: 3,
+            ..Default::default()
+        };
+        let rt_f5_local = Arc::new(TransferRuntime {
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            src_machine: "local".into(),
+            target_machine: "local".into(),
+        });
+        hub.handoff
+            .handle_pipeline_failure(
+                &hub,
+                &mut view_f5_local,
+                &rt_f5_local,
+                "activate failed".into(),
+            )
+            .await;
+        assert_eq!(view_f5_local.status, "failed");
+        assert_eq!(
+            mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"],
+            orig_root
+        );
+
+        // Unreachable target with commit_locked == true MUST preserve dormant Source A (F6 split-brain guard)
+        let sw_dir_u = transfer_work_dir(&hub.paths.state_dir, "hoff_f6_unreach");
+        fs::create_dir_all(&sw_dir_u).unwrap();
+        let cap_u = LocalCaptureState {
+            transfer_id: "hoff_f6_unreach".into(),
+            tab_id: "tb_f3".into(),
+            prev_doc_root: Some(orig_root.clone()),
+            ..Default::default()
+        };
+        fs::write(
+            sw_dir_u.join("source_capture.json"),
+            serde_json::to_vec(&cap_u).unwrap(),
+        )
+        .unwrap();
+        let dormant_marker = json!({ "mod": "dormant" });
+        mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"] = dormant_marker.clone();
+        let mut view_f6_unreach = HandoffTransferView {
+            id: "hoff_f6_unreach".into(),
+            src_tab_id: "tb_f3".into(),
+            src_machine: "local".into(),
+            target_machine: "unreachable-b".into(),
+            commit_locked: true,
+            target_tab_id: None,
+            stage_idx: 3,
+            ..Default::default()
+        };
+        let rt_f6_unreach = Arc::new(TransferRuntime {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             src_machine: "local".into(),
             target_machine: "unreachable-b".into(),
         });
         hub.handoff
-            .handle_pipeline_failure(&hub, &mut view_f5, &rt_f5, "activate failed".into())
+            .handle_pipeline_failure(
+                &hub,
+                &mut view_f6_unreach,
+                &rt_f6_unreach,
+                "activation reply lost".into(),
+            )
             .await;
-        assert_eq!(view_f5.status, "failed");
+        assert!(view_f6_unreach
+            .fail_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("split-brain"));
         assert_eq!(
             mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"],
-            orig_root
+            dormant_marker
         );
+
+        // F6: handle_peer_activate retains rollback.json & activation_result.json until ack
+        let mut snap2 = (*hub.core_client.snapshot().await).clone();
+        snap2.doc_loaded = true;
+        hub.core_client.set_snapshot_for_test(snap2).await;
+        let act_ok = hub
+            .handoff
+            .handle_peer_activate(
+                &hub,
+                "hoff_f6_ack".into(),
+                json!({
+                    "destCwd": empty_repo.to_string_lossy(),
+                    "isGit": true,
+                    "launchArgv": [],
+                    "agent": "shell",
+                    "title": "F6 Tab",
+                    "spaceName": "Demo",
+                    "spaceFolder": empty_repo.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("activate should succeed with loaded doc");
+        let ttab = act_ok["targetTabId"].as_str().unwrap().to_string();
+        let f6_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f6_ack");
+        assert!(f6_dir.join("rollback.json").is_file());
+        assert!(f6_dir.join("activation_result.json").is_file());
+        let st_check = hub
+            .handoff
+            .handle_peer_activate(&hub, "hoff_f6_ack".into(), json!({ "action": "status" }))
+            .await
+            .unwrap();
+        assert_eq!(st_check["activated"], true);
+        assert_eq!(st_check["targetTabId"], ttab);
+        // Repeating activate returns idempotent result without spawning another tab
+        let act_dup = hub
+            .handoff
+            .handle_peer_activate(
+                &hub,
+                "hoff_f6_ack".into(),
+                json!({
+                    "destCwd": empty_repo.to_string_lossy(),
+                    "isGit": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(act_dup["targetTabId"], ttab);
+        hub.handoff
+            .handle_peer_activate(&hub, "hoff_f6_ack".into(), json!({ "action": "ack" }))
+            .await
+            .unwrap();
+        assert!(!f6_dir.join("rollback.json").is_file());
+        assert!(!f6_dir.join("activation_result.json").is_file());
+
+        // F7: pending_source_finalize.json allows Retry to recover source finalization without re-spawning Target B
+        let agg_src = SessionAggregate::new_default("tb_f7_src", 1000);
+        hub.store.upsert_session(&agg_src).unwrap();
+        let f7_tr = HandoffTransferView {
+            id: "hoff_f7".into(),
+            src_tab_id: "tb_f7_src".into(),
+            src_machine: "local".into(),
+            target_machine: "remote-b".into(),
+            target_tab_id: Some("tb_remote_live".into()),
+            agent: "shell".into(),
+            target_agent: "shell".into(),
+            title: "F7".into(),
+            mode: "auto".into(),
+            method: "native".into(),
+            status: "failed".into(),
+            stage_idx: 3,
+            stage_pct: 90,
+            commit_locked: true,
+            started_at_ms: 1000,
+            updated_at_ms: 1000,
+            ..Default::default()
+        };
+        hub.store.upsert_handoff_transfer(&f7_tr).unwrap();
+        let f7_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f7");
+        fs::create_dir_all(&f7_dir).unwrap();
+        let pending_f7 = PendingSourceFinalizeRecord {
+            transfer_id: "hoff_f7".into(),
+            src_machine: "local".into(),
+            dst_machine: "remote-b".into(),
+            payload: json!({
+                "tabId": "tb_f7_src",
+                "targetMachine": "remote-b",
+                "targetTabId": "tb_remote_live",
+                "sourceDisposition": "keep_live",
+                "method": "native",
+                "agent": "shell",
+                "transcriptFile": "",
+                "transcriptId": "",
+            }),
+        };
+        fs::write(
+            f7_dir.join("pending_source_finalize.json"),
+            serde_json::to_vec(&pending_f7).unwrap(),
+        )
+        .unwrap();
+        let recovered = hub.handoff.retry(&hub, "hoff_f7").await.unwrap();
+        assert_eq!(recovered["transfer"]["status"], "completed");
+        assert_eq!(recovered["transfer"]["targetTabId"], "tb_remote_live");
+        assert!(!f7_dir.join("pending_source_finalize.json").is_file());
     }
 
     #[cfg(unix)]

@@ -78,6 +78,13 @@ const GIT_NO_HOOKS_CONFIG: &str = if cfg!(windows) {
     "core.hooksPath=/dev/null"
 };
 
+const GIT_COMMIT_IDENT_ENV: &[(&str, &str)] = &[
+    ("GIT_AUTHOR_NAME", "Herdr Keep"),
+    ("GIT_AUTHOR_EMAIL", "keep@herdr.local"),
+    ("GIT_COMMITTER_NAME", "Herdr Keep"),
+    ("GIT_COMMITTER_EMAIL", "keep@herdr.local"),
+];
+
 fn run_git_env(
     dir: &Path,
     extra_env: &[(&str, &str)],
@@ -560,7 +567,7 @@ pub fn capture_git_bundle_zero_mutation(
         let idx_commit = String::from_utf8_lossy(
             &run_git_env(
                 repo_dir,
-                &[],
+                GIT_COMMIT_IDENT_ENV,
                 &[
                     "commit-tree",
                     &idx_tree,
@@ -609,7 +616,7 @@ pub fn capture_git_bundle_zero_mutation(
         let wt_commit = String::from_utf8_lossy(
             &run_git_env(
                 repo_dir,
-                &[],
+                GIT_COMMIT_IDENT_ENV,
                 &[
                     "commit-tree",
                     &wt_tree,
@@ -677,7 +684,7 @@ pub fn capture_git_bundle_zero_mutation(
             let ut_commit = String::from_utf8_lossy(
                 &run_git_env(
                     repo_dir,
-                    &[],
+                    GIT_COMMIT_IDENT_ENV,
                     &[
                         "commit-tree",
                         &ut_tree,

@@ -240,22 +240,27 @@ pub fn encode_claude_project_dir(cwd: &str) -> String {
 }
 
 pub fn encode_omo_bucket(cwd: &str) -> String {
-    let trimmed = cwd.trim_matches(['/', '\\']).replace(
-        |c| matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'),
+    let cleaned = clean_display_path(Path::new(cwd));
+    let trimmed = cleaned.trim_matches(['/', '\\']).replace(
+        |c| matches!(c, '/' | '\\' | '?') || (cfg!(windows) && c == ':'),
         "-",
     );
     format!("--{}--", trimmed)
 }
 
 pub fn encode_omp_bucket(cwd: &str, home: &Path) -> String {
-    let clean = cwd.trim().replace('\\', "/");
-    let home_s = home.to_string_lossy().replace('\\', "/");
-    let tmp_canon = std::env::temp_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .to_string_lossy()
-        .replace('\\', "/");
-    let enc = |s: &str| s.trim_matches(['/', '\\']).replace(['/', '\\', ':'], "-");
+    let clean = clean_display_path(Path::new(cwd.trim())).replace('\\', "/");
+    let home_s = clean_display_path(home).replace('\\', "/");
+    let tmp_canon = clean_display_path(
+        &std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir()),
+    )
+    .replace('\\', "/");
+    let enc = |s: &str| {
+        s.trim_matches(['/', '\\'])
+            .replace(['/', '\\', ':', '?'], "-")
+    };
     if let Some(rel) = clean.strip_prefix(&tmp_canon) {
         let r = enc(rel);
         if r.is_empty() {
