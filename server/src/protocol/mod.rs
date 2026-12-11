@@ -400,8 +400,33 @@ mod tests {
         let methods = desc["methods"].as_array().unwrap();
         assert!(methods.iter().any(|v| v == "session.settle"));
         assert!(methods.iter().any(|v| v == "session.dismiss_woke"));
+        assert!(methods.iter().any(|v| v == "session.await_children"));
         assert!(methods.iter().any(|v| v == "session.kill_child"));
         assert!(!methods.iter().any(|v| v == "thread.settle"));
+        let decoded = codec3
+            .decode_request(
+                "session.await_children",
+                serde_json::json!({ "tab_id": "t1", "awaiting": true }),
+            )
+            .expect("decode session.await_children");
+        assert!(matches!(
+            decoded,
+            DomainRequest::SessionAwaitChildren {
+                tab_id,
+                awaiting: true,
+                ..
+            } if tab_id == "t1"
+        ));
+        let (enc_m, enc_p) = codec3.encode_request(&DomainRequest::SessionAwaitChildren {
+            target: crate::protocol::domain::TargetSpec::default(),
+            tab_id: "t1".into(),
+            awaiting: false,
+        });
+        assert_eq!(enc_m, "session.await_children");
+        assert_eq!(
+            enc_p,
+            serde_json::json!({ "tab_id": "t1", "awaiting": false })
+        );
         let events = desc["events"].as_array().unwrap();
         assert!(events.iter().any(|v| v == "session.upserted"));
         assert!(events.iter().any(|v| v == "session.removed"));

@@ -3927,6 +3927,11 @@ function outboxResultMatches(
       return session != null && session.snoozedUntil === entry.params.until_ms;
     case "session.dismiss_woke":
       return session != null && session.wake == null;
+    case "session.await_children":
+      return (
+        session != null &&
+        (entry.params.awaiting ? session.awaitingChildrenSince != null : session.awaitingChildrenSince == null)
+      );
     case "session.rename":
       return (
         session != null && (entry.params.title ? session.title === entry.patch?.title : session.titleSource === "auto")
@@ -3950,7 +3955,7 @@ function outboxResultMatches(
 function markOutboxDocWrite({ method, params }: OutboxEntry): void {
   if (
     method.startsWith("session.") &&
-    !["session.mark_seen", "session.mark_unread", "session.dismiss_woke"].includes(method)
+    !["session.mark_seen", "session.mark_unread", "session.dismiss_woke", "session.await_children"].includes(method)
   ) {
     markKeepDocWrite({ machine: params.machine ?? null });
   }
@@ -4372,6 +4377,7 @@ export function applySessionIntentToView(
         next.settledReason = null;
         next.settledWhileWorking = false;
         next.archivedAt = null;
+        next.awaitingChildrenSince = null;
         next.wake = null;
       } else {
         next.pinnedAt = null;
@@ -4393,6 +4399,7 @@ export function applySessionIntentToView(
         next.snoozedAt = null;
         next.snoozedUntil = null;
         next.archivedAt = null;
+        next.awaitingChildrenSince = null;
         next.wake = null;
         next.unread = false;
         next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
@@ -4414,6 +4421,7 @@ export function applySessionIntentToView(
       next.settledReason = null;
       next.settledWhileWorking = false;
       next.archivedAt = null;
+      next.awaitingChildrenSince = null;
       next.wake = null;
       break;
     }
@@ -4424,11 +4432,32 @@ export function applySessionIntentToView(
       next.settledAt = null;
       next.settledReason = null;
       next.settledWhileWorking = false;
+      next.awaitingChildrenSince = null;
       next.wake = null;
       break;
     }
     case "dismiss_woke": {
       next.wake = null;
+      break;
+    }
+    case "await_children": {
+      if (intent.awaiting) {
+        next.awaitingChildrenSince = base.awaitingChildrenSince ?? nowMs;
+        next.isWorkingEffective = true;
+        next.effectiveActivity = "working";
+        next.unread = false;
+        next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
+        next.wake = null;
+      } else {
+        next.awaitingChildrenSince = null;
+        const ownBusy = base.ownActivity === "working" || base.workingLeftAt != null;
+        next.isWorkingEffective = ownBusy;
+        if (!ownBusy && (base.children?.working || 0) === 0) {
+          const ownAct = base.ownActivity || "idle";
+          const childHigh = base.children?.highestStatus || "idle";
+          next.effectiveActivity = activitySeverity(childHigh) > activitySeverity(ownAct) ? childHigh : ownAct;
+        }
+      }
       break;
     }
     case "mark_unread": {
@@ -4446,6 +4475,7 @@ export function applySessionIntentToView(
         next.pinnedAt = null;
         next.snoozedAt = null;
         next.snoozedUntil = null;
+        next.awaitingChildrenSince = null;
         next.wake = null;
         next.unread = false;
         next.seenTurn = Math.max(base.seenTurn || 0, base.lastTurn || 0);
@@ -4499,6 +4529,8 @@ function intentFromOutboxEntry(entry: OutboxEntry): PendingIntent | null {
       return { kind: "wake" };
     case "session.dismiss_woke":
       return { kind: "dismiss_woke" };
+    case "session.await_children":
+      return { kind: "await_children", awaiting: Boolean(p.awaiting) };
     case "session.mark_unread":
       return { kind: "mark_unread", unread: Boolean(p.unread) };
     case "session.archive":
@@ -5180,6 +5212,7 @@ function normalizeSessionView(
     effectiveActivity: raw.effectiveActivity || "idle",
     isWorkingEffective: Boolean(raw.isWorkingEffective),
     hasBusyPane: Boolean(raw.hasBusyPane),
+    awaitingChildrenSince: raw.awaitingChildrenSince ?? null,
     wake: raw.wake ?? null,
     unread: Boolean(raw.unread),
     seenTurn: Number(raw.seenTurn) || 0,
@@ -7795,7 +7828,7 @@ export function datedStatusSince(
  *  agent's AgentInfo.since. Null when unknown (herdr-app before 0.1.19, sleeping or tab-only status). */
 export function threadStateSince(item: ResolvedSession | null | undefined): number | null {
   if (!item?.badge) return null;
-  if (item.badge.id === "working") return item.workingSince || null;
+  if (item.badge.id === "working" || item.badge.id === "awaiting_children") return item.workingSince || null;
   // An unread mark can show Completed over an idle agent; that time dates the idle state, not a completion.
   if (item.badge.id === "completed" && item.ownActivity !== "completed") return null;
   return item.statusSince || null;
@@ -10982,6 +11015,7 @@ function buildOfflineSyntheticSessionView(
     statusProgress: null,
     workingSince: tab?.working_since || (effActivity === "working" ? (since ?? null) : null),
     workingLeftAt: null,
+    awaitingChildrenSince: null,
     wake: null,
     unread: false,
     seenTurn: 0,
@@ -11003,6 +11037,33 @@ function buildOfflineSyntheticSessionView(
     guards: EMPTY_SESSION_GUARDS,
     trackedPrs: null,
   };
+}
+
+export function isSessionAwaitingChildren(session: SessionView | null | undefined): boolean {
+  return Boolean(session && session.awaitingChildrenSince != null && session.isWorkingEffective);
+}
+
+export function canSessionAwaitChildren(session: SessionView | null | undefined): boolean {
+  if (!session) return false;
+  const ownActivity = session.ownActivity || "idle";
+  const isUnloaded = session.residency === "unloaded";
+  const isWorkingNow = Boolean(session.isWorkingEffective);
+  const isOwnBlocked = ownActivity === "pending_approval" || ownActivity === "awaiting_input";
+  const shelf = session.shelf || "active";
+  return Boolean(
+    shelf === "active" &&
+      !isUnloaded &&
+      !isWorkingNow &&
+      !isOwnBlocked &&
+      ownActivity !== "working" &&
+      ownActivity !== "failed" &&
+      ownActivity !== "plan_ready" &&
+      session.workingLeftAt == null &&
+      (session.children?.working || 0) > 0 &&
+      (session.children?.attention || 0) === 0 &&
+      (session.children?.failed || 0) === 0 &&
+      (session.recentFailedChildren?.length || 0) === 0
+  );
 }
 
 export function resolveSessionView(
@@ -11083,8 +11144,11 @@ export function resolveSessionView(
       null
     : null;
 
+  const isAwaitingChildren = isSessionAwaitingChildren(session);
+  const canAwaitChildren = canSessionAwaitChildren(session);
   const isOwnWorkingBadge =
-    ownActivity === "working" || (isWorkingNow && ownActivity === "idle" && (session.children?.working || 0) === 0);
+    ownActivity === "working" ||
+    (!isAwaitingChildren && isWorkingNow && ownActivity === "idle" && (session.children?.working || 0) === 0);
   let badge: Record<string, any> | null = null;
   if (ownActivity === "pending_approval") {
     badge = {
@@ -11100,6 +11164,15 @@ export function resolveSessionView(
     badge = {
       id: "working",
       label: t("badge.working"),
+      color: c.working,
+      bg: c.workingSurface,
+      dot: true,
+      pulse: true,
+    };
+  } else if (isAwaitingChildren) {
+    badge = {
+      id: "awaiting_children",
+      label: t("badge.awaitingSub"),
       color: c.working,
       bg: c.workingSurface,
       dot: true,
@@ -11125,7 +11198,12 @@ export function resolveSessionView(
   );
   const isWorktree = Boolean(gitInfo?.isWorktree);
   const machineLabel = machine || getLocalHostLabel();
-  const workingSince = session.workingSince || tab?.working_since || (isWorkingNow ? hostStatusSince : null) || null;
+  const workingSince =
+    session.workingSince ||
+    session.awaitingChildrenSince ||
+    tab?.working_since ||
+    (isWorkingNow ? hostStatusSince : null) ||
+    null;
   const statusSince =
     (session.primaryAttention?.source === "self" && session.primaryAttention.kind === ownActivity
       ? session.primaryAttention.sinceMs
@@ -11232,6 +11310,8 @@ export function resolveSessionView(
     primaryAttention: session.primaryAttention ?? null,
     isWokeAttention: session.primaryAttention?.kind === "woke",
     isWorkingNow,
+    isAwaitingChildren,
+    canAwaitChildren,
     withinHysteresis: Boolean(isWorkingNow && session.workingLeftAt != null),
     workingSince,
     statusSince,
@@ -11988,6 +12068,25 @@ export function dismissWoke(tabId: string): void {
     intent: { kind: "dismiss_woke" },
     dedupeKey: `dismiss_woke:${metaKey}`,
     patch: { wake: null },
+  });
+}
+
+export function awaitChildrenThread(tabId: string, awaiting = true): void {
+  noteUserShelfMove(tabId, awaiting ? ["working"] : ["active"], awaiting ? ["active", "attn"] : ["working"]);
+  const existing = lookupSessionView(getState().sessions, tabId);
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  enqueueDaemonMutation({
+    method: "session.await_children",
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(metaKey, machine),
+      awaiting,
+    },
+    threadKey: metaKey,
+    intent: { kind: "await_children", awaiting },
+    dedupeKey: `await_children:${metaKey}`,
+    patch: { awaitingChildrenSince: awaiting ? Date.now() : null, isWorkingEffective: awaiting },
   });
 }
 

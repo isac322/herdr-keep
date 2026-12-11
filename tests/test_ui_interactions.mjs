@@ -1153,6 +1153,7 @@ function mkSessionView(overrides = {}) {
     statusProgress: overrides.statusProgress ?? null,
     workingSince: overrides.workingSince ?? null,
     workingLeftAt: overrides.workingLeftAt ?? null,
+    awaitingChildrenSince: overrides.awaitingChildrenSince ?? null,
     wake: overrides.wake ?? null,
     unread: overrides.unread ?? false,
     seenTurn: overrides.seenTurn ?? 0,
@@ -15170,7 +15171,9 @@ assert.equal(
       if (method === "state.snapshot") {
         return {
           local_core_id: "local-1",
-          machines: { "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: {} } },
+          machines: {
+            "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: core.getSettings() },
+          },
           peers: [],
         };
       }
@@ -15305,6 +15308,166 @@ assert.equal(
     host.wsMockActive = savedWs27;
     host.rpcHandler = savedRpc27;
     host.layout = savedLayout27;
+    core.updateSettings({ uxGroupAttention: false });
+  }
+}
+
+// --- (28) Option A Await-Children UI Placement & Dispatch Contract ---
+{
+  seedWorkspace();
+  const savedWs28 = host.wsMockActive;
+  const savedRpc28 = host.rpcHandler;
+  const savedLayout28 = host.layout;
+  const views28 = [];
+  try {
+    const awaitRpcs = [];
+    core.updateSettings({ uxGroupAttention: true });
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    resetLayout({ sideHidden: false, panelHidden: true, panelTab: "details", bannerHidden: true });
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      awaitRpcs.push({ method, params });
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              head_seq: 1,
+              projects: {},
+              sessions: core.getState().sessions,
+              settings: core.getSettings(),
+              settings_overrides: {},
+            },
+          },
+          peers: [],
+        };
+      }
+      if (method === "session.await_children") {
+        const cur = core.getState().sessions.tb1;
+        return {
+          ok: true,
+          session: patchSessionView(cur, {
+            awaitingChildrenSince: params?.awaiting ? Date.now() : null,
+            isWorkingEffective: Boolean(params?.awaiting),
+            effectiveActivity: params?.awaiting ? "working" : "completed",
+          }),
+        };
+      }
+      return { ok: true };
+    };
+
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        id: "tb1",
+        spaceId: "sp1",
+        title: "Await Parent",
+        shelf: "active",
+        residency: "live",
+        ownActivity: "completed",
+        effectiveActivity: "completed",
+        isWorkingEffective: false,
+        awaitingChildrenSince: null,
+        children: {
+          total: 1,
+          working: 1,
+          attention: 0,
+          failed: 0,
+          done: 0,
+          idle: 0,
+          highestStatus: "working",
+          hasActive: true,
+          hasCrossProject: false,
+          items: [{ address: "t-sub-1", label: "build-worker", agent: "codex", status: "working" }],
+        },
+      });
+    });
+
+    // 28a) keep-header places hdr-await-children outside left of hdr-state-track and preserves Settle/Pin/Snooze inside track
+    const hd28 = mountView("keep-header");
+    views28.push(hd28.view);
+    await flushAsync();
+    core.updateSettings({ uxGroupAttention: true });
+    const hdTreeBefore = hd28.view.render(hd28.cx);
+    const hdIdsBefore = collectIds(hdTreeBefore);
+    const awaitBtnIdx = hdIdsBefore.indexOf("hdr-await-children");
+    const trackIdx = hdIdsBefore.indexOf("hdr-state-track");
+    const trackNode = findById(hdTreeBefore, "hdr-state-track")?.node;
+    const trackChildIds = collectIds(trackNode);
+    assert.ok(awaitBtnIdx >= 0, "28a: hdr-await-children renders when done parent has working child");
+    assert.ok(trackIdx > awaitBtnIdx, "28a: hdr-await-children sits outside left of hdr-state-track");
+    assert.ok(!trackChildIds.includes("hdr-await-children"), "28a: hdr-await-children is outside hdr-state-track");
+    for (const tid of ["hdr-pin", "hdr-snooze", "hdr-primary-act"]) {
+      assert.ok(trackChildIds.includes(tid), `28a: hdr-state-track preserves triage button ${tid}`);
+    }
+
+    // 28b) keep-sidebar hover cardRow places ra-await-tb1 left of ra-pin-tb1
+    const sb28 = mountView("keep-sidebar");
+    views28.push(sb28.view);
+    const resolvedBefore = core.resolveSessionView(
+      { id: "tb1", space: "sp1", active: true },
+      { id: "sp1", folder: "/tmp/p1", name: "p1" },
+      core.getState().sessions.tb1,
+      core.getSettings(),
+      core.getState(),
+      [],
+      new Map(),
+      new Map()
+    );
+    sb28.view.hoveredRow = "tb1";
+    const cardIdsBefore = collectIds(
+      sb28.view.cardRow(core.C(), resolvedBefore, core.getSettings(), "tb1", false, Date.now(), false)
+    );
+    const sbAwaitIdx = cardIdsBefore.indexOf("ra-await-tb1");
+    const sbPinIdx = cardIdsBefore.indexOf("ra-pin-tb1");
+    assert.ok(sbAwaitIdx >= 0 && sbPinIdx > sbAwaitIdx, "28b: hover ra-await-tb1 sits left of ra-pin-tb1");
+
+    // Clicking hdr-await-children updates state to awaiting_children + Awaiting Sub pill
+    clickElement(hdTreeBefore, "hdr-await-children");
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      awaitRpcs.some(
+        (r) => r.method === "session.await_children" && r.params?.tab_id === "tb1" && r.params?.awaiting === true
+      ),
+      "28a: clicking hdr-await-children dispatches session.await_children(true)"
+    );
+    const hdTreeAfter = hd28.view.render(hd28.cx);
+    assert.equal(
+      collectText(findById(hdTreeAfter, "hdr-status-pill")?.node).join(" "),
+      core.t("badge.awaitingSub"),
+      "28a: awaiting state renders badge.awaitingSub pill in header"
+    );
+
+    // 28c) keep-context-menu keeps 2x2 TRIAGE_IDS untouched and includes cm-await-children-* in utilityItems
+    const cm28 = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", overlay: "ov-cm-await-28" });
+    views28.push(cm28.view);
+    const cmTree = cm28.view.render(cm28.cx);
+    const cmIds = collectIds(cmTree);
+    for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+      assert.ok(cmIds.includes(tid), `28c: triage button ${tid} preserved`);
+    }
+    const cmAwaitIdx = cmIds.findIndex((id) => id.startsWith("cm-await-children-"));
+    const cmUnreadIdx = cmIds.findIndex((id) => id.startsWith("cm-unread-"));
+    assert.ok(cmAwaitIdx >= 0 && cmUnreadIdx > cmAwaitIdx, "28c: await-children sits at top of utilityItems");
+    clickElement(cmTree, cmIds[cmAwaitIdx]);
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      awaitRpcs.some(
+        (r) => r.method === "session.await_children" && r.params?.tab_id === "tb1" && r.params?.awaiting === false
+      ),
+      "28c: clicking cm-await-children-* while awaiting dispatches session.await_children(false)"
+    );
+
+    console.log("PASS (28): Option A Await-Children placement, badge, and dispatch contract");
+  } finally {
+    for (const v of views28) v?.close?.();
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = savedWs28;
+    host.rpcHandler = savedRpc28;
+    host.layout = savedLayout28;
     core.updateSettings({ uxGroupAttention: false });
   }
 }

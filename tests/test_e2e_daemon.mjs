@@ -610,6 +610,7 @@ try {
       desc.methods.includes("session.detach_child") &&
       desc.methods.includes("session.reattach_child") &&
       desc.methods.includes("session.dismiss_woke") &&
+      desc.methods.includes("session.await_children") &&
       desc.methods.includes("git.fetch")
   );
 
@@ -2179,6 +2180,42 @@ try {
       assert.ok(consumedSess, "1A: real turn_started consumes TimerExpired wake immediately");
       qaCore.setTerminals([pTerm]);
       qaCore.emit("event", { type: "status", terminal: "t-p1", data: { status: "idle", turn: 2 } });
+
+      // QA-11: session.await_children promotes idle parent with working child to Working shelf & clears cleanly
+      const cAwaitWork = {
+        address: "t-await-1",
+        parent: "t-p1",
+        pid: 210,
+        cwd: qaProj,
+        status: "working",
+        state: "live",
+        agent: "codex",
+      };
+      qaCore.setTerminals([pTerm, cAwaitWork]);
+      qaCore.emit("event", { type: "created", terminal: "t-await-1", data: { record: cAwaitWork } });
+      const awaitReadyDl = Date.now() + 5000;
+      while (Date.now() < awaitReadyDl) {
+        const sr = (await cV2.getSnapshot("local")).snapshot.sessions?.["tb-qa10"];
+        if (sr && !sr.isWorkingEffective && sr.workingLeftAt == null && (sr.children?.working || 0) === 1) break;
+        await sleep(50);
+      }
+      const awaitRes = await cV2.awaitChildren("tb-qa10", true);
+      assert.ok(awaitRes.session?.awaitingChildrenSince != null, "awaitChildren(true) sets awaitingChildrenSince");
+      assert.equal(awaitRes.session?.isWorkingEffective, true, "awaitChildren(true) sets isWorkingEffective=true");
+      assert.equal(awaitRes.session?.effectiveActivity, "working");
+      assert.notEqual(awaitRes.session?.ownActivity, "working", "ownActivity stays anchored to parent");
+
+      await cV2.awaitChildren("tb-qa10", false);
+      const unawaitSnap = (await cV2.getSnapshot("local")).snapshot.sessions["tb-qa10"];
+      assert.equal(
+        unawaitSnap?.awaitingChildrenSince ?? null,
+        null,
+        "awaitChildren(false) clears awaitingChildrenSince"
+      );
+      assert.equal(unawaitSnap?.isWorkingEffective, false);
+      qaCore.setTerminals([pTerm]);
+      qaCore.emit("event", { type: "closed", terminal: "t-await-1" });
+      await sleep(150);
 
       // Under default snoozeWakePolicy="never", an awaiting_input child never wakes snooze early.
       await cV2.snoozeSession("tb-qa10", Date.now() + 600000);

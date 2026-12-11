@@ -23,6 +23,7 @@
     "session.snooze",
     "session.wake",
     "session.dismiss_woke",
+    "session.await_children",
     "session.mark_unread",
     "session.mark_seen",
     "session.rename",
@@ -167,6 +168,7 @@
         "ownActivity": { "type": "string" },
         "effectiveActivity": { "type": "string" },
         "isWorkingEffective": { "type": "boolean" },
+        "awaitingChildrenSince": { "type": ["integer", "null"] },
         "hasBusyPane": { "type": "boolean" },
         "primaryAttention": {
           "oneOf": [{ "$ref": "#/$defs/SessionAttention" }, { "type": "null" }]

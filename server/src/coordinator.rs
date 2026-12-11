@@ -501,6 +501,7 @@ mod tests {
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,
+            awaiting_children_since: None,
             status_kind: None,
             status_msg: None,
             status_progress: None,

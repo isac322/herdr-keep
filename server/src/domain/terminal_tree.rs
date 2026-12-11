@@ -16,6 +16,7 @@ const MAX_PARENT_DEPTH: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct ChildTickSignals {
     pub has_active_children: bool,
+    pub has_working_children: bool,
     pub has_attention_children: bool,
     pub has_new_unsettled_child: bool,
     pub child_failed: bool,
@@ -754,6 +755,9 @@ impl LiveTerminalForest {
             if active {
                 sig.has_active_children = true;
                 sig.active_child_addrs.push(c.address.clone());
+                if c.status == "working" {
+                    sig.has_working_children = true;
+                }
                 if let Some(snap_map) = baseline {
                     if !snap_map.contains_key(&c.address) {
                         sig.has_new_unsettled_child = true;

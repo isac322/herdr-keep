@@ -1773,10 +1773,10 @@ pub async fn reconcile_local_with_coordinator(
             now - *o.missing_since.get_or_insert(now) < TURN_OBS_ABSENT_GRACE_MS
         });
 
+        let snap_ready = snap.connected && snap.terminals_loaded;
         let child_signals_by_tab: HashMap<String, ChildTickSignals> = {
             let mut f = forest.write().await;
             f.rebuild(&snap, &cur_sessions, &cur_projects, &git_cache, now);
-            let snap_ready = snap.connected && snap.terminals_loaded;
             snap.spaces
                 .iter()
                 .filter(|sp| sp.machine.is_none())
@@ -2411,6 +2411,8 @@ pub async fn reconcile_local_with_coordinator(
                             live_claim: None,
                             clear_live_claim,
                             has_active_children: child_sig.has_active_children,
+                            terminals_ready: snap_ready,
+                            has_working_children: child_sig.has_working_children,
                             has_attention_children: child_sig.has_attention_children,
                             has_new_unsettled_child: child_sig.has_new_unsettled_child,
                             child_failed: child_sig.child_failed,
