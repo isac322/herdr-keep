@@ -801,12 +801,8 @@ async fn execute_decoded_request(
     codec: &dyn WireCodec,
     id: &str,
     req: DomainRequest,
-    owner_id: u64,
 ) -> String {
-    match hub
-        .handle_local_request_for_owner(codec, req, Some(owner_id))
-        .await
-    {
+    match hub.handle_local_request(codec, req).await {
         Ok(RpcResult::Json(res)) => {
             let val = codec.encode_response(id, res);
             serde_json::to_string(&val).unwrap_or_default()
@@ -833,28 +829,16 @@ struct ConnRequestDispatcher {
     out_tx: mpsc::Sender<String>,
     inflight: Arc<tokio::sync::Semaphore>,
     scopes: HashMap<String, mpsc::Sender<(String, DomainRequest, tracing::Span)>>,
-    owner_id: u64,
-}
-
-impl Drop for ConnRequestDispatcher {
-    fn drop(&mut self) {
-        self.hub
-            .tab_locks
-            .release_worktree_reservations_for_owner(self.owner_id);
-    }
 }
 
 impl ConnRequestDispatcher {
     fn new(hub: Arc<Hub>, codec: Arc<dyn WireCodec>, out_tx: mpsc::Sender<String>) -> Self {
-        let owner_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-        hub.tab_locks.register_reservation_owner(owner_id);
         Self {
             hub,
             codec,
             out_tx,
             inflight: Arc::new(tokio::sync::Semaphore::new(32)),
             scopes: HashMap::new(),
-            owner_id,
         }
     }
 
@@ -865,7 +849,6 @@ impl ConnRequestDispatcher {
         let c = Arc::clone(&self.codec);
         let out = self.out_tx.clone();
         let sem = Arc::clone(&self.inflight);
-        let owner_id = self.owner_id;
         tokio::spawn(async move {
             while let Ok(Some((item_id, item_req, item_span))) =
                 tokio::time::timeout(std::time::Duration::from_secs(30), scope_rx.recv()).await
@@ -880,8 +863,7 @@ impl ConnRequestDispatcher {
                     break;
                 }
                 let resp_str = async {
-                    let s =
-                        execute_decoded_request(&h, c.as_ref(), &item_id, item_req, owner_id).await;
+                    let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req).await;
                     tracing::Span::current().record("res.bytes", s.len() as i64);
                     s
                 }
@@ -962,7 +944,6 @@ impl ConnRequestDispatcher {
                     let c = Arc::clone(&self.codec);
                     let out = self.out_tx.clone();
                     let sem = Arc::clone(&self.inflight);
-                    let owner_id = self.owner_id;
                     tokio::spawn(
                         async move {
                             if out.is_closed() {
@@ -974,8 +955,7 @@ impl ConnRequestDispatcher {
                             if out.is_closed() {
                                 return;
                             }
-                            let s =
-                                execute_decoded_request(&h, c.as_ref(), &id, *req, owner_id).await;
+                            let s = execute_decoded_request(&h, c.as_ref(), &id, *req).await;
                             tracing::Span::current().record("res.bytes", s.len() as i64);
                             let _ = out.send(s).await;
                         }

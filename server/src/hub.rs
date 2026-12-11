@@ -46,8 +46,8 @@ use crate::workers::reconciler::{
     CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
-    acknowledge_worktree_reservations_for_snapshot, remove_worktree_guarded, run_storage_cleanup,
-    spawn_background_loop, worktree_lock_key_for_folder,
+    remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
+    worktree_lock_key_for_folder,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -578,11 +578,10 @@ impl Hub {
         }
     }
 
-    pub async fn handle_local_request_for_owner(
+    pub async fn handle_local_request(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         req: DomainRequest,
-        owner_id: Option<u64>,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
         let span = tracing::info_span!(
@@ -601,7 +600,7 @@ impl Hub {
                 }
             }
             tracing::Span::current().record("rpc.routed_remote", false);
-            self.execute_local_for_owner(codec, req, owner_id).await
+            self.execute_local(codec, req).await
         }
         .instrument(span)
         .await
@@ -855,20 +854,10 @@ impl Hub {
         });
     }
 
-    #[cfg(test)]
     async fn execute_local(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         req: DomainRequest,
-    ) -> Result<RpcResult, RpcErr> {
-        self.execute_local_for_owner(codec, req, None).await
-    }
-
-    async fn execute_local_for_owner(
-        self: &Arc<Self>,
-        codec: &dyn WireCodec,
-        req: DomainRequest,
-        owner_id: Option<u64>,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
         let span = tracing::info_span!("hub.execute_local", rpc.method = method);
@@ -1083,7 +1072,7 @@ impl Hub {
                     }
                 }
                 other => self
-                    .execute_local_json_for_owner(codec, core_id, other, owner_id)
+                    .execute_local_json(codec, core_id, other)
                     .await
                     .map(RpcResult::Json),
             }
@@ -1176,23 +1165,11 @@ impl Hub {
         Ok(())
     }
 
-    #[cfg(test)]
     async fn execute_local_json(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         core_id: String,
         req: DomainRequest,
-    ) -> Result<Value, RpcErr> {
-        self.execute_local_json_for_owner(codec, core_id, req, None)
-            .await
-    }
-
-    async fn execute_local_json_for_owner(
-        self: &Arc<Self>,
-        codec: &dyn WireCodec,
-        core_id: String,
-        req: DomainRequest,
-        owner_id: Option<u64>,
     ) -> Result<Value, RpcErr> {
         match req {
             DomainRequest::ProtocolDescribe => Ok(codec.describe()),
@@ -3166,46 +3143,9 @@ impl Hub {
                             reserve_paths.push(canon_req);
                         }
                     }
-                    if !reserve_paths.is_empty() {
-                        let _ = self.core_client.refresh_live_state_strict().await;
-                        let snap = self.core_client.snapshot().await;
-                        if snap.connected && snap.doc_loaded && snap.terminals_loaded {
-                            acknowledge_worktree_reservations_for_snapshot(&self.tab_locks, &snap);
-                        }
-                        let mut baseline_tab_ids: HashSet<String> = self
-                            .store
-                            .list_sessions()
-                            .unwrap_or_default()
-                            .into_keys()
-                            .collect();
-                        let mut baseline_term_ids: HashSet<String> = HashSet::new();
-                        let mut local_tab_ids: HashSet<&str> = HashSet::new();
-                        for sp in &snap.spaces {
-                            if sp.machine.is_none() {
-                                for tb in &sp.tabs {
-                                    local_tab_ids.insert(tb.id.as_str());
-                                    baseline_tab_ids.insert(tb.id.clone());
-                                }
-                            }
-                        }
-                        for pane in &snap.panes {
-                            if local_tab_ids.contains(pane.tab.as_str()) {
-                                baseline_tab_ids.insert(pane.tab.clone());
-                            }
-                        }
-                        for addr in snap.terminals.keys() {
-                            if !addr.contains('/') {
-                                baseline_term_ids.insert(addr.clone());
-                            }
-                        }
-                        for path in reserve_paths {
-                            self.tab_locks.reserve_worktree(
-                                &path,
-                                owner_id,
-                                baseline_tab_ids.clone(),
-                                baseline_term_ids.clone(),
-                            );
-                        }
+                    for path in reserve_paths {
+                        self.tab_locks
+                            .lease_worktree(&path, std::time::Duration::from_secs(3));
                     }
                 }
                 Ok(res)
@@ -8688,7 +8628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_prepare_thread_deduplicates_same_worktree_reservation_slot() {
+    async fn workspace_prepare_thread_leases_existing_worktree_root() {
         let tmp = tempfile::tempdir().unwrap();
         let main_repo = tmp.path().join("repo");
         let existing_wt = tmp.path().join("wt-existing");
@@ -8730,11 +8670,10 @@ mod tests {
         );
         core_client.refresh_all().await.unwrap();
         let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
-        hub.tab_locks.register_reservation_owner(42);
         let codec = codec_for(3).unwrap();
 
         let res = hub
-            .execute_local_json_for_owner(
+            .execute_local_json(
                 codec.as_ref(),
                 "core-local".into(),
                 DomainRequest::WorkspacePrepareThread {
@@ -8748,38 +8687,13 @@ mod tests {
                     name: Some("Reopen".into()),
                     prompt_text: None,
                 },
-                Some(42),
             )
             .await
             .unwrap();
         assert_eq!(res["ok"], json!(true));
         let canon = canonical_worktree_key(&existing_wt.to_string_lossy());
-        assert!(hub.tab_locks.is_worktree_reserved(&canon));
-
-        // One newly created tab must consume the single deduplicated reservation completely.
-        acknowledge_worktree_reservations_for_snapshot(
-            &hub.tab_locks,
-            &CoreSnapshot {
-                connected: true,
-                doc_loaded: true,
-                terminals_loaded: true,
-                spaces: vec![crate::core_client::CoreSpace {
-                    id: "sp-new".into(),
-                    folder: existing_wt.to_string_lossy().into_owned(),
-                    tabs: vec![crate::core_client::CoreTab {
-                        id: "tb-new".into(),
-                        space_id: "sp-new".into(),
-                        index: 0,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        );
-        assert!(
-            !hub.tab_locks.is_worktree_reserved(&canon),
-            "existing worktree preparation must reserve only once even when canon_req == out_canon"
-        );
+        assert!(hub.tab_locks.is_worktree_leased(&canon));
+        hub.tab_locks.clear_worktree_lease(&canon);
+        assert!(!hub.tab_locks.is_worktree_leased(&canon));
     }
 }
