@@ -742,6 +742,7 @@ export default class KeepSubtabs extends View {
           zedInteractive(h_flex().flex_1().min_w(0).h_full().items_center().on_size_change(onSlotSize), {
             id: "keep-subtabs-strip-slot",
             role: "region",
+            label: "Subtabs strip",
             cursorPointer: false,
             onHover: (isOver, c2) => {
               if (isOver) notifyIfOverflowChanged(null, c2);
@@ -1017,6 +1018,7 @@ export default class KeepSubtabs extends View {
                                 {
                                   id: `subtab-actions-reveal-${child.address}`,
                                   role: "region",
+                                  label: "Subtab actions",
                                   cursorPointer: false,
                                   stopProp: true,
                                 }

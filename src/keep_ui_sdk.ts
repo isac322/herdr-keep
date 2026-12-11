@@ -451,6 +451,7 @@ export interface DisclosureBehaviorProps {
   enabled?: boolean;
   allow?: UiAllowFn<any>;
   meta?: Record<string, unknown>;
+  onHover?: ((hovered: boolean, meta: UiActionMeta) => void) | null;
   onToggle: (nextExpanded: boolean, meta: UiActionMeta) => void;
 }
 
@@ -462,6 +463,9 @@ export const createDisclosure = definePrimitive({
     enabled: p.enabled !== false,
   }),
   api: ({ props, get, set }) => ({
+    hover: (hovered: boolean, meta: UiActionMeta) => {
+      props.onHover?.(Boolean(hovered), meta);
+    },
     toggle: (meta: UiActionMeta) => {
       const next = !get().expanded;
       set({ expanded: next });
@@ -483,11 +487,20 @@ export const createDisclosure = definePrimitive({
       return false;
     },
   }),
-  actions: () => ["click", "toggle", "expand", "collapse"],
-  dispatch: (action, _payload, { api, meta }) => {
+  actions: (p) => {
+    const out: QaActionKind[] = ["click", "toggle", "expand", "collapse"];
+    if (p.onHover) out.push("hover");
+    return out;
+  },
+  dispatch: (action, payload, { props, api, meta }) => {
     if (action === "click" || action === "toggle") return { handled: true, result: api.toggle(meta) };
     if (action === "expand") return { handled: true, result: api.expand(meta) };
     if (action === "collapse") return { handled: true, result: api.collapse(meta) };
+    if (action === "hover" && props.onHover) {
+      const hovered = payload?.value !== false && payload?.value !== "false";
+      api.hover(hovered, meta);
+      return { handled: true, result: hovered };
+    }
     return { handled: false };
   },
   describe: (p, s) => ({

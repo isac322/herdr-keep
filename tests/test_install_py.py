@@ -22,6 +22,7 @@ def run_script(script: Path, args: list[str], *, home_dir: Path | None = None, e
     env = dict(os.environ)
     if home_dir is not None:
         env["HOME"] = str(home_dir)
+        env["USERPROFILE"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
         env.pop("GIT_CONFIG_GLOBAL", None)
     if extra_env:
@@ -45,6 +46,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def assert_posix_mode(self, path: Path, expected_mode: int, msg: str | None = None) -> None:
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected_mode, msg)
 
     def test_preflight_rejects_corrupt_target_json_with_zero_mutation(self):
         self.app_home.mkdir(parents=True, exist_ok=True)
@@ -156,7 +161,9 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         probe_mod.write_json_tracked = rec_json
         saved_argv = sys.argv
         saved_home = os.environ.get("HOME")
+        saved_userprofile = os.environ.get("USERPROFILE")
         os.environ["HOME"] = str(self.fake_home)
+        os.environ["USERPROFILE"] = str(self.fake_home)
         try:
             sys.argv = [
                 "install.py",
@@ -174,6 +181,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
                 os.environ.pop("HOME", None)
             else:
                 os.environ["HOME"] = saved_home
+            if saved_userprofile is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = saved_userprofile
         self.assertIn("mod.json", inst_order)
         mod_json_idx = inst_order.index("mod.json")
         for before_name in ("keep_links.js", "link.js", "main.js"):
@@ -199,13 +210,14 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             orig_copy_atomic = probe_mod.copy_file_atomic
             orig_unlink = Path.unlink
 
+            rb_files_resolved = rb_files_dir.resolve()
             def spy_copy_atomic(src, dst):
-                if dst.parent == rb_files_dir:
+                if dst.parent.resolve() == rb_files_resolved:
                     rb_events.append(f"restore:{dst.name}")
                 return orig_copy_atomic(src, dst)
 
             def spy_unlink(p_self, missing_ok=False):
-                if p_self.parent == rb_files_dir and p_self.name in ("link.js", "keep_links.js"):
+                if p_self.parent.resolve() == rb_files_resolved and p_self.name in ("link.js", "keep_links.js"):
                     rb_events.append(f"unlink:{p_self.name}")
                 return orig_unlink(p_self, missing_ok=missing_ok)
 
@@ -246,8 +258,9 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             (rb_fail_files / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file"}]}', encoding="utf-8")
             orig_copy_atomic = probe_mod.copy_file_atomic
 
+            rb_fail_mod_json = (rb_fail_files / "mod.json").resolve()
             def fail_mod_json(src, dst):
-                if dst == rb_fail_files / "mod.json":
+                if dst.resolve() == rb_fail_mod_json:
                     raise OSError("simulated mod.json restore failure")
                 return orig_copy_atomic(src, dst)
 
@@ -560,6 +573,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
         self.assertFalse(backup_file.exists())
 
+    @unittest.skipIf(os.name == "nt", "POSIX 0700/0600 permissions are not enforced on Windows")
     def test_private_preview_permissions_preserved_across_backup_and_restore(self):
         old_umask = os.umask(0o022)
         try:
@@ -580,8 +594,8 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertNotIn("b64", ledger_text)
             backup_dir = self.app_home / ".herdr-keep-backups"
             backup_file = backup_dir / "layout-preview-backup.json"
-            self.assertEqual(stat.S_IMODE(backup_dir.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(backup_file.stat().st_mode), 0o600)
+            self.assert_posix_mode(backup_dir, 0o700)
+            self.assert_posix_mode(backup_file, 0o600)
 
             un_proc = run_script(
                 UNINSTALL_PY,
@@ -590,7 +604,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             )
             self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
             self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
-            self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+            self.assert_posix_mode(preview_path, 0o600)
         finally:
             os.umask(old_umask)
 
@@ -636,7 +650,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
 
     def test_windows_drive_and_backslash_preview_paths_are_rejected(self):
         inst = load_install_module()
@@ -761,7 +775,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(retry_proc.returncode, 0, retry_proc.stderr)
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
         self.assertFalse(backup_file.exists())
 
     def test_completed_upgrade_to_layout_without_preview_preserves_restored_user_svg(self):
@@ -799,7 +813,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(up_proc.returncode, 0, up_proc.stderr)
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
         inst = load_install_module()
         self.assertFalse(inst.durable_preview_backup_path(self.app_home).exists())
 
@@ -845,7 +859,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertEqual(svg_a.read_bytes(), b"user-a")
         self.assertEqual(svg_b.read_bytes(), b"user-b")
-        self.assertEqual(stat.S_IMODE(svg_b.stat().st_mode), 0o600)
+        self.assert_posix_mode(svg_b, 0o600)
         self.assertFalse(backup_file.exists())
 
     def test_released_durable_backup_is_not_replayed_over_later_user_edits(self):
@@ -1032,7 +1046,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         # Unverified on-disk bytes were preserved as a 0600 recovery candidate.
         candidate_file = inst.preview_recovery_candidate_path(self.app_home)
         self.assertTrue(candidate_file.is_file())
-        self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+        self.assert_posix_mode(candidate_file, 0o600)
         candidate = json.loads(candidate_file.read_text(encoding="utf-8"))
         self.assertEqual(base64.b64decode(candidate["b64"]), old_unverified_svg)
 
@@ -1137,7 +1151,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertEqual(preview_path.read_bytes(), edited_svg)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
 
         # Also test fresh tracked install (no initial backup) -> user edits -> reinstall -> uninstall keeps edit.
         preview_path.unlink()
@@ -1228,6 +1242,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), user_svg)
 
+    @unittest.skipIf(os.name == "nt", "POSIX umask and preexec_fn are not supported on Windows")
     def test_legacy_inline_uninstall_preserves_private_ledger_mode_under_umask_022(self) -> None:
         import base64
 
@@ -1260,6 +1275,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         env = dict(os.environ)
         env["HOME"] = str(self.fake_home)
+        env["USERPROFILE"] = str(self.fake_home)
         env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
         env.pop("GIT_CONFIG_GLOBAL", None)
         old_umask = os.umask(0o022)
@@ -1275,7 +1291,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         finally:
             os.umask(old_umask)
         self.assertNotEqual(fail_un.returncode, 0)
-        self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+        self.assert_posix_mode(ledger_file, 0o600)
         self.assertTrue(json.loads(ledger_file.read_text(encoding="utf-8"))["layoutPreviewBackup"].get("released"))
 
         shutil.rmtree(theme_file)
@@ -1348,7 +1364,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         candidate_file = inst.preview_recovery_candidate_path(self.app_home)
         self.assertTrue(candidate_file.is_file())
-        self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+        self.assert_posix_mode(candidate_file, 0o600)
         candidate_data = json.loads(candidate_file.read_text(encoding="utf-8"))
         self.assertEqual(base64.b64decode(candidate_data["b64"]), edited_svg)
         self.assertTrue(candidate_data.get("committed"))
@@ -1419,17 +1435,18 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertTrue(changed)
             assert guarded is not None
             ledger_data["layoutPreviewBackup"] = guarded
-            old_umask = os.umask(0o022)
+            old_umask = os.umask(0o022) if os.name == "posix" else None
             try:
                 inst.write_json(ledger_file, ledger_data, mode=0o600)
-                self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+                self.assert_posix_mode(ledger_file, 0o600)
                 self.assertTrue(inst.restore_layout_preview_backup(app_home, "layouts/keep.svg", guarded))
                 if include_released:
                     ledger_data["layoutPreviewBackup"] = {**guarded, "released": True}
                     inst.write_json(ledger_file, ledger_data, mode=0o600)
             finally:
-                os.umask(old_umask)
-            self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+                if old_umask is not None:
+                    os.umask(old_umask)
+            self.assert_posix_mode(ledger_file, 0o600)
             self.assertEqual(preview_path.read_bytes(), user_svg)
 
             # User edits the restored file before retrying with either install or uninstall.
@@ -1476,7 +1493,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         # Simulate hard kill in restore_layout_preview_backup's caller right after restore returns True (before ledger commit)
         probe_code = (
             "import importlib.util, os, sys; "
-            "os.umask(0o022); "
+            + ("os.umask(0o022); " if os.name == "posix" else "") +
             f"spec = importlib.util.spec_from_file_location('staged_inst', {str(src_no_preview / 'scripts' / 'install.py')!r}); "
             "mod = importlib.util.module_from_spec(spec); "
             "spec.loader.exec_module(mod); "
@@ -1487,11 +1504,12 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         probe_env = dict(os.environ)
         probe_env["HOME"] = str(self.fake_home)
+        probe_env["USERPROFILE"] = str(self.fake_home)
         probe_env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
         probe_env.pop("GIT_CONFIG_GLOBAL", None)
         probe = subprocess.run([sys.executable, "-c", probe_code], env=probe_env, capture_output=True, text=True)
         self.assertEqual(probe.returncode, 99, probe.stderr)
-        self.assertEqual(stat.S_IMODE(real_ledger.stat().st_mode), 0o600)
+        self.assert_posix_mode(real_ledger, 0o600)
         self.assertEqual(real_preview.read_bytes(), user_svg)
         interrupted_ledger = json.loads(real_ledger.read_text(encoding="utf-8"))
         self.assertTrue(interrupted_ledger["layoutPreviewBackup"].get("installedSha256s"))
@@ -1567,10 +1585,11 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
             candidate_file = inst.preview_recovery_candidate_path(app_home)
             self.assertTrue(candidate_file.is_file(), mode)
-            self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600, mode)
+            self.assert_posix_mode(candidate_file, 0o600, mode)
             candidate_data = json.loads(candidate_file.read_text(encoding="utf-8"))
             self.assertEqual(base64.b64decode(candidate_data["b64"]), edited_svg, mode)
-            self.assertEqual(candidate_data.get("mode"), 0o600, mode)
+            if os.name == "posix":
+                self.assertEqual(candidate_data.get("mode"), 0o600, mode)
             self.assertTrue(candidate_data.get("committed"), mode)
 
         # Hashless layoutPreview without any backup also preserves edited SVG before unlinking on uninstall.
@@ -1591,7 +1610,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         candidate_unlink = inst.preview_recovery_candidate_path(app_unlink)
         self.assertTrue(candidate_unlink.is_file())
-        self.assertEqual(stat.S_IMODE(candidate_unlink.stat().st_mode), 0o600)
+        self.assert_posix_mode(candidate_unlink, 0o600)
         self.assertEqual(base64.b64decode(json.loads(candidate_unlink.read_text(encoding="utf-8"))["b64"]), edited_svg)
 
     def test_preview_path_change_does_not_carry_old_sha_into_new_target(self) -> None:
@@ -1709,7 +1728,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), bundled_bytes)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
 
         # Also verify uninstall directly when durable released backup + stale ledger exist.
         inst.write_owner_only_json_atomic(
@@ -1738,7 +1757,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), bundled_bytes)
-        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assert_posix_mode(preview_path, 0o600)
         self.assertFalse(backup_file.exists())
 
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
@@ -1793,6 +1812,57 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"Default install must keep keep_ui_sdk.js in {mod_name}")
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install after --qa-bridge must prune keep_ui_bridge.js in {mod_name}")
 
+    def test_atomic_mod_ordering_qa_shim_cleanup_and_layout_state_reset(self):
+        state_dir = self.app_home / "layouts" / ".state"
+        state_file = state_dir / "keep.json"
+        shim_dir = self.app_home / "mods" / "keep-sidebar"
+        stale_shim = shim_dir / "qa_shim.js"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps(
+                {
+                    "id": "root",
+                    "children": [
+                        {"id": "dup-1", "content": {"mod": "keep-sidebar"}},
+                        {"id": "dup-2", "content": {"mod": "keep-sidebar"}},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        stale_shim.write_text("// stale shim", encoding="utf-8")
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--no-keys", "--no-programs"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(state_file.exists(), "install.py removes corrupted layouts/.state/keep.json with duplicate mods")
+        self.assertFalse(stale_shim.exists(), "install.py removes leftover qa_shim.js")
+        for mod_name in EXPECTED_MODS:
+            mod_json = json.loads((self.app_home / "mods" / mod_name / "mod.json").read_text(encoding="utf-8"))
+            self.assertEqual(mod_json["place"], "none", f"{mod_name}/mod.json keeps place='none'")
+
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"id": "root", "children": []}), encoding="utf-8")
+        proc_reset = run_script(
+            INSTALL_PY,
+            [
+                "--app-home",
+                str(self.app_home),
+                "--no-native",
+                "--no-check",
+                "--no-keys",
+                "--no-programs",
+                "--reset-layout-state",
+            ],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_reset.returncode, 0, proc_reset.stderr)
+        self.assertFalse(state_file.exists(), "install.py --reset-layout-state removes existing layouts/.state/keep.json")
+
 
 def load_install_module():
     import importlib.util
@@ -1822,6 +1892,7 @@ class TestGitPushHook(unittest.TestCase):
         self.app_home = self.root / "app home"
         self.env = {
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
@@ -1889,16 +1960,17 @@ class TestGitPushHook(unittest.TestCase):
         self.assertIn("gitHookFile", ledger)
 
         # A symlinked (Home Manager) config is never edited; the user is told to drop the line.
-        gitconfig.unlink()
-        managed = self.root / "store-config"
-        managed.write_text(f"[include]\n\tpath = {include_file}\n", encoding="utf-8")
-        xdg = self.home / ".config" / "git"
-        xdg.mkdir(parents=True)
-        (xdg / "config").symlink_to(managed)
-        warn = self.inst.uninstall_git_hook(self.app_home, {"gitHookInclude": include_file})
-        self.assertIn("no longer needed", warn or "")
-        self.assertEqual(managed.read_text(encoding="utf-8"), f"[include]\n\tpath = {include_file}\n")
-        self.assertFalse(Path(include_file).exists())
+        if os.name == "posix":
+            gitconfig.unlink()
+            managed = self.root / "store-config"
+            managed.write_text(f"[include]\n\tpath = {include_file}\n", encoding="utf-8")
+            xdg = self.home / ".config" / "git"
+            xdg.mkdir(parents=True)
+            (xdg / "config").symlink_to(managed)
+            warn = self.inst.uninstall_git_hook(self.app_home, {"gitHookInclude": include_file})
+            self.assertIn("no longer needed", warn or "")
+            self.assertEqual(managed.read_text(encoding="utf-8"), f"[include]\n\tpath = {include_file}\n")
+            self.assertFalse(Path(include_file).exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX shell hook")
     def test_hook_records_only_through_agent_env_inside_herdr_and_never_blocks_push(self):
@@ -2056,7 +2128,6 @@ class TestGitPushHook(unittest.TestCase):
         ):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
                 self.inst.resolve_layout_preview_rel({"preview": bad})
-
 
 
 if __name__ == "__main__":

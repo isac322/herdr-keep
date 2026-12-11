@@ -1871,8 +1871,12 @@ export default class KeepSettings extends View {
             "set-boring",
             t("settings.boringTitle"),
             t("settings.boringDesc"),
-            zedSwitch(c, "set-boring", Boolean(s.boringSidebarEnabled), () =>
-              updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled })
+            zedSwitch(
+              c,
+              "set-boring",
+              Boolean(s.boringSidebarEnabled),
+              () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }),
+              { label: t("settings.boringTitle") }
             ),
             {
               modified: Boolean(s.boringSidebarEnabled) !== DEFAULT_SETTINGS.boringSidebarEnabled,
@@ -1891,8 +1895,12 @@ export default class KeepSettings extends View {
             "set-boring-ml",
             t("settings.mlTitle"),
             t("settings.mlDesc"),
-            zedSwitch(c, "set-boring-ml", Boolean(s.boringSidebarMultilineRows), () =>
-              updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows })
+            zedSwitch(
+              c,
+              "set-boring-ml",
+              Boolean(s.boringSidebarMultilineRows),
+              () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows }),
+              { label: t("settings.mlTitle") }
             ),
             {
               modified: Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows,
@@ -1939,8 +1947,12 @@ export default class KeepSettings extends View {
             "set-wshelf",
             t("settings.wshelfTitle"),
             t("settings.wshelfDesc"),
-            zedSwitch(c, "set-wshelf", s.sidebarWorkingShelfEnabled !== false, () =>
-              updateSettings({ sidebarWorkingShelfEnabled: !(s.sidebarWorkingShelfEnabled !== false) })
+            zedSwitch(
+              c,
+              "set-wshelf",
+              s.sidebarWorkingShelfEnabled !== false,
+              () => updateSettings({ sidebarWorkingShelfEnabled: !(s.sidebarWorkingShelfEnabled !== false) }),
+              { label: t("settings.wshelfTitle") }
             ),
             {
               modified: (s.sidebarWorkingShelfEnabled !== false) !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
@@ -2024,8 +2036,12 @@ export default class KeepSettings extends View {
             "set-ux-attn",
             t("settings.attnTitle"),
             t("settings.attnDesc"),
-            zedSwitch(c, "set-ux-attn", Boolean(s.uxGroupAttention), () =>
-              updateSettings({ uxGroupAttention: !s.uxGroupAttention })
+            zedSwitch(
+              c,
+              "set-ux-attn",
+              Boolean(s.uxGroupAttention),
+              () => updateSettings({ uxGroupAttention: !s.uxGroupAttention }),
+              { label: t("settings.attnTitle") }
             ),
             {
               modified: Boolean(s.uxGroupAttention) !== DEFAULT_SETTINGS.uxGroupAttention,
@@ -2044,8 +2060,12 @@ export default class KeepSettings extends View {
             "set-ux-hl",
             t("settings.hlTitle"),
             t("settings.hlDesc"),
-            zedSwitch(c, "set-ux-hl", s.uxHighlightNeedsYou !== false, () =>
-              updateSettings({ uxHighlightNeedsYou: !(s.uxHighlightNeedsYou !== false) })
+            zedSwitch(
+              c,
+              "set-ux-hl",
+              s.uxHighlightNeedsYou !== false,
+              () => updateSettings({ uxHighlightNeedsYou: !(s.uxHighlightNeedsYou !== false) }),
+              { label: t("settings.hlTitle") }
             ),
             {
               modified: (s.uxHighlightNeedsYou !== false) !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
@@ -2092,8 +2112,12 @@ export default class KeepSettings extends View {
             "set-ux-cmp",
             t("settings.cmpTitle"),
             t("settings.cmpDesc"),
-            zedSwitch(c, "set-ux-cmp", Boolean(s.uxCompactRows), () =>
-              updateSettings({ uxCompactRows: !s.uxCompactRows })
+            zedSwitch(
+              c,
+              "set-ux-cmp",
+              Boolean(s.uxCompactRows),
+              () => updateSettings({ uxCompactRows: !s.uxCompactRows }),
+              { label: t("settings.cmpTitle") }
             ),
             {
               modified: Boolean(s.uxCompactRows) !== DEFAULT_SETTINGS.uxCompactRows,
@@ -2112,8 +2136,12 @@ export default class KeepSettings extends View {
             "set-ux-quiet",
             t("settings.quietTitle"),
             t("settings.quietDesc"),
-            zedSwitch(c, "set-ux-quiet", Boolean(s.uxQuietChrome), () =>
-              updateSettings({ uxQuietChrome: !s.uxQuietChrome })
+            zedSwitch(
+              c,
+              "set-ux-quiet",
+              Boolean(s.uxQuietChrome),
+              () => updateSettings({ uxQuietChrome: !s.uxQuietChrome }),
+              { label: t("settings.quietTitle") }
             ),
             {
               modified: Boolean(s.uxQuietChrome) !== DEFAULT_SETTINGS.uxQuietChrome,
@@ -2207,8 +2235,12 @@ export default class KeepSettings extends View {
             "set-fav",
             t("settings.favTitle"),
             t("settings.favDesc"),
-            zedSwitch(c, "set-fav", s.showRepoFavicons !== false, () =>
-              updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) })
+            zedSwitch(
+              c,
+              "set-fav",
+              s.showRepoFavicons !== false,
+              () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) }),
+              { label: t("settings.favTitle") }
             ),
             {
               modified: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons,
@@ -2238,8 +2270,12 @@ export default class KeepSettings extends View {
             "set-filelinks",
             t("settings.fileLinksTitle"),
             t("settings.fileLinksDesc"),
-            zedSwitch(c, "set-filelinks", s.openFileLinksInPanel !== false, () =>
-              updateSettings({ openFileLinksInPanel: !(s.openFileLinksInPanel !== false) })
+            zedSwitch(
+              c,
+              "set-filelinks",
+              s.openFileLinksInPanel !== false,
+              () => updateSettings({ openFileLinksInPanel: !(s.openFileLinksInPanel !== false) }),
+              { label: t("settings.fileLinksTitle") }
             ),
             {
               modified: (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel,
@@ -2258,8 +2294,12 @@ export default class KeepSettings extends View {
             "set-cunpin",
             t("settings.cunpinTitle"),
             t("settings.cunpinDesc"),
-            zedSwitch(c, "set-cunpin", Boolean(s.confirmThreadUnpin), () =>
-              updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin })
+            zedSwitch(
+              c,
+              "set-cunpin",
+              Boolean(s.confirmThreadUnpin),
+              () => updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin }),
+              { label: t("settings.cunpinTitle") }
             ),
             {
               modified: Boolean(s.confirmThreadUnpin) !== DEFAULT_SETTINGS.confirmThreadUnpin,
@@ -2278,8 +2318,12 @@ export default class KeepSettings extends View {
             "set-carch",
             t("settings.carchTitle"),
             t("settings.carchDesc"),
-            zedSwitch(c, "set-carch", Boolean(s.confirmThreadArchive), () =>
-              updateSettings({ confirmThreadArchive: !s.confirmThreadArchive })
+            zedSwitch(
+              c,
+              "set-carch",
+              Boolean(s.confirmThreadArchive),
+              () => updateSettings({ confirmThreadArchive: !s.confirmThreadArchive }),
+              { label: t("settings.carchTitle") }
             ),
             {
               modified: Boolean(s.confirmThreadArchive) !== DEFAULT_SETTINGS.confirmThreadArchive,
@@ -2298,8 +2342,12 @@ export default class KeepSettings extends View {
             "set-cdel",
             t("settings.cdelTitle"),
             t("settings.cdelDesc"),
-            zedSwitch(c, "set-cdel", s.confirmThreadDelete !== false, () =>
-              updateSettings({ confirmThreadDelete: !(s.confirmThreadDelete !== false) })
+            zedSwitch(
+              c,
+              "set-cdel",
+              s.confirmThreadDelete !== false,
+              () => updateSettings({ confirmThreadDelete: !(s.confirmThreadDelete !== false) }),
+              { label: t("settings.cdelTitle") }
             ),
             {
               modified: (s.confirmThreadDelete !== false) !== DEFAULT_SETTINGS.confirmThreadDelete,
@@ -2468,8 +2516,12 @@ export default class KeepSettings extends View {
           "set-as-merge",
           t("settings.automergeTitle"),
           t("settings.automergeDesc"),
-          zedSwitch(c, "set-as-merge", Boolean(ms.sidebarAutoSettleOnMerge), () =>
-            updateScopeSettings(this._targetScope, { sidebarAutoSettleOnMerge: !ms.sidebarAutoSettleOnMerge })
+          zedSwitch(
+            c,
+            "set-as-merge",
+            Boolean(ms.sidebarAutoSettleOnMerge),
+            () => updateScopeSettings(this._targetScope, { sidebarAutoSettleOnMerge: !ms.sidebarAutoSettleOnMerge }),
+            { label: t("settings.automergeTitle") }
           ),
           {
             scopeKey: "sidebarAutoSettleOnMerge",
@@ -2524,10 +2576,15 @@ export default class KeepSettings extends View {
           "set-as-keeppr",
           t("settings.keepPrTitle"),
           t("settings.keepPrDesc"),
-          zedSwitch(c, "set-as-keeppr", Boolean(ms.sidebarAutoSettleKeepPullRequests), () =>
-            updateScopeSettings(this._targetScope, {
-              sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests,
-            })
+          zedSwitch(
+            c,
+            "set-as-keeppr",
+            Boolean(ms.sidebarAutoSettleKeepPullRequests),
+            () =>
+              updateScopeSettings(this._targetScope, {
+                sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests,
+              }),
+            { label: t("settings.keepPrTitle") }
           ),
           {
             scopeKey: "sidebarAutoSettleKeepPullRequests",
@@ -2557,8 +2614,12 @@ export default class KeepSettings extends View {
           "set-mem-unload",
           t("settings.memUnloadTitle"),
           t("settings.memUnloadDesc"),
-          zedSwitch(c, "set-mem-unload", Boolean(ms.unloadSettledWhenIdle), () =>
-            updateScopeSettings(this._targetScope, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle })
+          zedSwitch(
+            c,
+            "set-mem-unload",
+            Boolean(ms.unloadSettledWhenIdle),
+            () => updateScopeSettings(this._targetScope, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle }),
+            { label: t("settings.memUnloadTitle") }
           ),
           {
             scopeKey: "unloadSettledWhenIdle",
@@ -2605,8 +2666,12 @@ export default class KeepSettings extends View {
           "set-mem-snz",
           t("settings.memSnzTitle"),
           t("settings.memSnzDesc"),
-          zedSwitch(c, "set-mem-snz", Boolean(ms.unloadSnoozedWhenIdle), () =>
-            updateScopeSettings(this._targetScope, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle })
+          zedSwitch(
+            c,
+            "set-mem-snz",
+            Boolean(ms.unloadSnoozedWhenIdle),
+            () => updateScopeSettings(this._targetScope, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle }),
+            { label: t("settings.memSnzTitle") }
           ),
           {
             scopeKey: "unloadSnoozedWhenIdle",
@@ -2627,8 +2692,13 @@ export default class KeepSettings extends View {
           "set-mem-res",
           t("settings.memResTitle"),
           t("settings.memResDesc"),
-          zedSwitch(c, "set-mem-res", ms.autoResumeOnUnsettle !== false, () =>
-            updateScopeSettings(this._targetScope, { autoResumeOnUnsettle: !(ms.autoResumeOnUnsettle !== false) })
+          zedSwitch(
+            c,
+            "set-mem-res",
+            ms.autoResumeOnUnsettle !== false,
+            () =>
+              updateScopeSettings(this._targetScope, { autoResumeOnUnsettle: !(ms.autoResumeOnUnsettle !== false) }),
+            { label: t("settings.memResTitle") }
           ),
           {
             scopeKey: "autoResumeOnUnsettle",
@@ -2937,8 +3007,12 @@ export default class KeepSettings extends View {
                 "set-ho-cross-agent",
                 t("settings.handoffCrossAgent"),
                 t("settings.handoffCrossAgentDesc"),
-                zedSwitch(c, "set-ho-cross-agent", hoCfg.crossAgentFallback !== false, () =>
-                  updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) })
+                zedSwitch(
+                  c,
+                  "set-ho-cross-agent",
+                  hoCfg.crossAgentFallback !== false,
+                  () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
+                  { label: t("settings.handoffCrossAgent") }
                 ),
                 { dimOff: hoCfg.crossAgentFallback === false }
               )
@@ -3081,8 +3155,12 @@ export default class KeepSettings extends View {
           "set-wc-del",
           t("settings.wcDelTitle"),
           t("settings.wcDelDesc"),
-          zedSwitch(c, "set-wc-del", Boolean(wc.worktreeOnDelete), () =>
-            updateWc({ worktreeOnDelete: !wc.worktreeOnDelete })
+          zedSwitch(
+            c,
+            "set-wc-del",
+            Boolean(wc.worktreeOnDelete),
+            () => updateWc({ worktreeOnDelete: !wc.worktreeOnDelete }),
+            { label: t("settings.wcDelTitle") }
           ),
           {
             scopeKey: "worktreeCleanup.worktreeOnDelete",
@@ -3104,8 +3182,12 @@ export default class KeepSettings extends View {
           "set-wc-close",
           t("settings.wcCloseTitle"),
           t("settings.wcCloseDesc"),
-          zedSwitch(c, "set-wc-close", Boolean(wc.worktreeOnClose), () =>
-            updateWc({ worktreeOnClose: !wc.worktreeOnClose })
+          zedSwitch(
+            c,
+            "set-wc-close",
+            Boolean(wc.worktreeOnClose),
+            () => updateWc({ worktreeOnClose: !wc.worktreeOnClose }),
+            { label: t("settings.wcCloseTitle") }
           ),
           {
             scopeKey: "worktreeCleanup.worktreeOnClose",
@@ -3127,8 +3209,12 @@ export default class KeepSettings extends View {
           "set-wc-mrg",
           t("settings.wcMrgTitle"),
           t("settings.wcMrgDesc"),
-          zedSwitch(c, "set-wc-mrg", Boolean(wc.worktreeOnMerge), () =>
-            updateWc({ worktreeOnMerge: !wc.worktreeOnMerge })
+          zedSwitch(
+            c,
+            "set-wc-mrg",
+            Boolean(wc.worktreeOnMerge),
+            () => updateWc({ worktreeOnMerge: !wc.worktreeOnMerge }),
+            { label: t("settings.wcMrgTitle") }
           ),
           {
             scopeKey: "worktreeCleanup.worktreeOnMerge",
@@ -3210,8 +3296,12 @@ export default class KeepSettings extends View {
           "set-wc-unch",
           t("settings.wcUnchTitle"),
           t("settings.wcUnchDesc"),
-          zedSwitch(c, "set-wc-unch", Boolean(wc.worktreeUnchanged), () =>
-            updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })
+          zedSwitch(
+            c,
+            "set-wc-unch",
+            Boolean(wc.worktreeUnchanged),
+            () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged }),
+            { label: t("settings.wcUnchTitle") }
           ),
           {
             scopeKey: "worktreeCleanup.worktreeUnchanged",
@@ -4076,8 +4166,12 @@ export default class KeepSettings extends View {
                                   `pc-del-${idx}`,
                                   t("settings.wcDelTitle"),
                                   null,
-                                  zedSwitch(c, `pc-del-${idx}`, Boolean(effC.worktreeOnDelete), () =>
-                                    patchPc({ worktreeOnDelete: !effC.worktreeOnDelete })
+                                  zedSwitch(
+                                    c,
+                                    `pc-del-${idx}`,
+                                    Boolean(effC.worktreeOnDelete),
+                                    () => patchPc({ worktreeOnDelete: !effC.worktreeOnDelete }),
+                                    { label: `${proj.name}: ${t("settings.wcDelTitle")}` }
                                   )
                                 )
                               )
@@ -4087,8 +4181,12 @@ export default class KeepSettings extends View {
                                   `pc-close-${idx}`,
                                   t("settings.wcCloseTitle"),
                                   null,
-                                  zedSwitch(c, `pc-close-${idx}`, Boolean(effC.worktreeOnClose), () =>
-                                    patchPc({ worktreeOnClose: !effC.worktreeOnClose })
+                                  zedSwitch(
+                                    c,
+                                    `pc-close-${idx}`,
+                                    Boolean(effC.worktreeOnClose),
+                                    () => patchPc({ worktreeOnClose: !effC.worktreeOnClose }),
+                                    { label: `${proj.name}: ${t("settings.wcCloseTitle")}` }
                                   )
                                 )
                               )
@@ -4098,8 +4196,12 @@ export default class KeepSettings extends View {
                                   `pc-mrg-${idx}`,
                                   t("settings.wcMrgTitle"),
                                   null,
-                                  zedSwitch(c, `pc-mrg-${idx}`, Boolean(effC.worktreeOnMerge), () =>
-                                    patchPc({ worktreeOnMerge: !effC.worktreeOnMerge })
+                                  zedSwitch(
+                                    c,
+                                    `pc-mrg-${idx}`,
+                                    Boolean(effC.worktreeOnMerge),
+                                    () => patchPc({ worktreeOnMerge: !effC.worktreeOnMerge }),
+                                    { label: `${proj.name}: ${t("settings.wcMrgTitle")}` }
                                   )
                                 )
                               )
@@ -4109,8 +4211,12 @@ export default class KeepSettings extends View {
                                   `pc-unch-${idx}`,
                                   t("settings.wcUnchTitle"),
                                   null,
-                                  zedSwitch(c, `pc-unch-${idx}`, Boolean(effC.worktreeUnchanged), () =>
-                                    patchPc({ worktreeUnchanged: !effC.worktreeUnchanged })
+                                  zedSwitch(
+                                    c,
+                                    `pc-unch-${idx}`,
+                                    Boolean(effC.worktreeUnchanged),
+                                    () => patchPc({ worktreeUnchanged: !effC.worktreeUnchanged }),
+                                    { label: `${proj.name}: ${t("settings.wcUnchTitle")}` }
                                   )
                                 )
                               )

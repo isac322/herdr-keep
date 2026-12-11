@@ -61,13 +61,13 @@ for f in bin/*.sh; do sh -n "$f"; done
 cargo test --manifest-path server/Cargo.toml --locked
 cargo build --manifest-path server/Cargo.toml --locked
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+bun test tests/ui
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
 HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
 python3 -m unittest tests/test_install_py.py
 ```
 
-- Confirm `tests/test_ui_interactions.mjs` reports **0 leaked handles**.
+- Confirm `bun test tests/ui` passes with **0 leaked handles**.
 - Run `herdr-app check` across all 19 installed mods (in container via `herdr-keep-real-gui-qa` if on macOS/headless CI, or natively where `herdr-app` is installed) plus isolated real-GUI QA whenever UI or daemon behavior changed.
 
 ## 3. Commit, Annotated Tag & Push

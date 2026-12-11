@@ -604,10 +604,16 @@ export default class KeepHandoff extends View {
                               div().flex_1().text_size(UI.fsMeta).text_color(c.fg).child(t("handoff.cleanHandoffOpt"))
                             )
                             .child(
-                              zedSwitch(c, "ho-opt-clean", this.cleanHandoff, (_e, c2) => {
-                                this.cleanHandoff = !this.cleanHandoff;
-                                c2.notify();
-                              })
+                              zedSwitch(
+                                c,
+                                "ho-opt-clean",
+                                this.cleanHandoff,
+                                (_e, c2) => {
+                                  this.cleanHandoff = !this.cleanHandoff;
+                                  c2.notify();
+                                },
+                                { label: t("handoff.cleanHandoffOpt") }
+                              )
                             )
                         )
                         .when(Boolean(pf), (x) =>

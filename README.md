@@ -109,7 +109,7 @@ bun run check:biome
 bun check
 bun run build
 bun tests/test_keep_core.mjs
-bun tests/test_ui_interactions.mjs
+bun test tests/ui
 bun tests/test_e2e_daemon.mjs
 bun tests/test_install_fallback.mjs
 ```

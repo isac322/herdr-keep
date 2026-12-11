@@ -1,0 +1,1422 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, test } from "bun:test";
+import { createUiDriver, nodeHandler, nodeProps } from "./driver.mjs";
+
+let activeDrv = null;
+afterEach(() => {
+  activeDrv?.dispose({ checkLeaks: true });
+  activeDrv = null;
+});
+
+describe("Sidebar core interactions & sort/regression guards", () => {
+  test("3-(4): keep-sidebar search, filter popup, hover rail, collapsible shelves & dock layout", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const {
+      host,
+      resetLayout,
+      mkSessionView,
+      mountView,
+      core,
+      collectIds,
+      findById,
+      collectTooltips,
+      clickElement,
+      hoverElement,
+      pressKey,
+      assertPopupToggleBothOrders,
+    } = drv;
+    drv.seedWorkspace();
+    // --- (4) keep-sidebar: search filter + escape + submit, filter popup toggle, add proj/thread (non-modal), hover row, collapsible sections ---
+    {
+      const { view, cx } = mountView("keep-sidebar");
+      const getTree = () => view.render(cx);
+
+      // Check shortcut tooltips built via buildShortcutMap()
+      const tips = collectTooltips(getTree());
+      assert.ok(tips.get("sb-add-proj")?.includes("⇧⌘O"));
+      assert.ok(tips.get("sb-new-thread")?.includes("⇧⌘N"));
+      assert.ok(tips.get("sb-footer-settings")?.includes("⇧⌘,"));
+
+      // Popup toggle on sb-filter-proj
+      assertPopupToggleBothOrders(getTree, "sb-filter-proj", "keep-project-filter");
+
+      // Hover tb1 -> reveals all 3 rail actions: ra-pin-tb1, ra-snz-tb1 & ra-stl-tb1
+      hoverElement(getTree(), "th-item-tb1", true);
+      assert.ok(collectIds(getTree()).includes("ra-pin-tb1"), "Hover rail includes Pin button (preview parity)");
+      clickElement(getTree(), "ra-pin-tb1");
+      core.unpinThread("tb1", true);
+      assertPopupToggleBothOrders(getTree, "ra-snz-tb1", "keep-snooze");
+      clickElement(getTree(), "ra-stl-tb1");
+      // Restore tb1 unsettled
+      core.unsettleThread("tb1");
+
+      // Canonical P4 × Herdr Keep Inbox: Headerless Pinned & Active, NO pinned-divider, bottom docked shelves, clean P4 row visuals
+      assert.equal(
+        core.getSettings().uxHighlightNeedsYou,
+        false,
+        "Clean P4 preview default disables full-row attention tints"
+      );
+      const initIds = collectIds(getTree());
+      assert.ok(!initIds.includes("sec-hdr-pinned"), "Inbox mode has headerless Pinned (no sec-hdr-pinned)");
+      assert.ok(!initIds.includes("sec-hdr-active"), "Inbox mode has headerless Active (no sec-hdr-active)");
+      assert.ok(!initIds.includes("sec-hdr-projects"), "Inbox mode must NOT invent sec-hdr-projects");
+      assert.ok(!initIds.includes("pinned-divider"), "P4 Inbox removes 7px pinned-divider gap");
+      assert.ok(initIds.includes("sb-bottom-shelves"), "Bottom shelves dock in sb-bottom-shelves container");
+      assert.ok(initIds.includes("sb-footer-mode"), "ZU footer includes Inbox / By Project mode chip");
+      assert.ok(
+        initIds.includes("sec-hdr-working") &&
+          initIds.includes("sec-hdr-snoozed") &&
+          initIds.includes("sec-hdr-settled")
+      );
+
+      // uxGroupAttention must NEVER hoist settled/snoozed threads out of their bottom shelves even when completed/unread
+      const prevSettledMeta = { ...core.getState().sessions.tb3 };
+      const prevSnoozedMeta = { ...core.getState().sessions.tb4 };
+      const prevTab3Status = host.spaces[0].tabs[2].status;
+      const prevTerm4Status = host.terminals[2].status;
+      const prevPane4Status = host.panes[3].status;
+      const prevAg4Status = host.agents[2].status;
+      try {
+        core.updateSettings({ uxGroupAttention: true });
+        host.spaces[0].tabs[2].status = "done";
+        host.terminals[2].status = "done";
+        host.panes[3].status = "done";
+        host.agents[2].status = "done";
+        core.mutateState((d) => {
+          if (d.sessions.tb3) {
+            d.sessions.tb3.unread = true;
+            d.sessions.tb3.ownActivity = "completed";
+            d.sessions.tb3.effectiveActivity = "completed";
+          }
+          if (d.sessions.tb4) {
+            d.sessions.tb4.unread = true;
+            d.sessions.tb4.ownActivity = "completed";
+            d.sessions.tb4.effectiveActivity = "completed";
+          }
+        });
+        const attnIds = collectIds(getTree());
+        assert.ok(
+          !attnIds.includes("th-item-tb3"),
+          "uxGroupAttention keeps settled completed/unread thread off top Attention section"
+        );
+        assert.ok(
+          !attnIds.includes("th-item-tb4"),
+          "uxGroupAttention keeps actively snoozed completed/unread thread off top Attention section"
+        );
+        assert.ok(
+          !attnIds.includes("sb-hdr-attn"),
+          "Attention shelf omits settled/snoozed threads so empty header is hidden"
+        );
+      } finally {
+        core.updateSettings({ uxGroupAttention: false });
+        host.spaces[0].tabs[2].status = prevTab3Status;
+        host.terminals[2].status = prevTerm4Status;
+        host.panes[3].status = prevPane4Status;
+        host.agents[2].status = prevAg4Status;
+        core.mutateState((d) => {
+          d.sessions.tb3 = prevSettledMeta;
+          d.sessions.tb4 = prevSnoozedMeta;
+        });
+      }
+
+      // Working shelf starts expanded by default while Snoozed & Settled start collapsed
+      assert.ok(initIds.includes("th-item-tb2"), "Working shelf starts expanded by default");
+      assert.ok(!initIds.includes("th-item-tb3"), "Settled shelf starts collapsed by default");
+      assert.ok(!initIds.includes("th-item-tb4"), "Snoozed shelf starts collapsed by default");
+      clickElement(getTree(), "sec-hdr-working");
+      assert.ok(!collectIds(getTree()).includes("th-item-tb2"), "Clicking sec-hdr-working collapses Working shelf");
+      clickElement(getTree(), "sec-hdr-working");
+      assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working expands Working shelf");
+
+      // Automatic 3-line (84px for branch/PR/scratch+machine) vs 2-line (62px for bare non-git row) at 13px UI scale
+      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, 84, "Git/PR thread uses 84px 3-line card");
+      const prevSpaces = [...host.spaces];
+      const prevPanes = [...host.panes];
+      const prevTerms = [...host.terminals];
+      host.spaces.push({
+        id: "sp-plain",
+        name: "plain-notes",
+        folder: "/tmp/plain-notes",
+        machine: null,
+        active: false,
+        tabs: [{ id: "tb-2l", index: 1, name: "Bare Non-Git Thread", named: true, active: false, settled: false }],
+      });
+      host.panes.push({
+        pane: "p-2l",
+        tab: "tb-2l",
+        terminal: "term-2l",
+        status: "idle",
+        cwd: "/tmp/plain-notes",
+        program: "claude",
+      });
+      host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
+      assert.equal(
+        nodeProps(findById(getTree(), "th-item-tb-2l").node).h,
+        62,
+        "Bare non-git/non-scratch thread auto-switches to 62px 2-line card"
+      );
+      host.spaces = prevSpaces;
+      host.panes = prevPanes;
+      host.terminals = prevTerms;
+
+      // Grouping mode toggle via footer chip (Inbox <-> By Project) -> pg-hdr-* & pg-new-* & pg-rm-*
+      const alphaKey = core.getAllProjects().find((p) => p.name === "alpha").key;
+      clickElement(getTree(), "sb-footer-mode");
+      assert.equal(core.getSettings().boringSidebarEnabled, true, "sb-footer-mode switches to By Project mode");
+      const prePgOv = host.overlays.length;
+      clickElement(getTree(), `pg-new-${alphaKey}`);
+      assert.equal(host.overlays.length, prePgOv + 1, "pg-new opens keep-new-thread non-modal dialog");
+      assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
+      assert.equal(host.overlays.at(-1).spec.modal, undefined, "pg-new keep-new-thread must be non-modal");
+      clickElement(getTree(), `pg-menu-${alphaKey}`);
+      assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+      assert.equal(host.overlays.at(-1).spec.props?.mode, "project", "pg-menu opens project context menu");
+      clickElement(getTree(), `pg-chevron-${alphaKey}`); // collapse group without opening Project Home
+      assert.equal(core.isProjectCollapsedLocal(alphaKey), true, "pg-chevron collapses project group");
+      clickElement(getTree(), `pg-chevron-${alphaKey}`);
+      assert.equal(core.isProjectCollapsedLocal(alphaKey), false, "pg-chevron expands project group");
+      clickElement(getTree(), `pg-hdr-${alphaKey}`); // project header opens Project Home
+      assert.equal(core.isProjectHomeOpen(), true, "pg-hdr opens Project Home in By Project mode");
+      core.closeProjectHome();
+      clickElement(getTree(), "sb-footer-mode");
+      assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
+
+      // Search typing + Escape chain: (1) closes open popup if any -> (2) clears search -> (3) focuses terminal pane
+      view.search.set_value("Active");
+      view.search.emit("change", {}, cx);
+      let sTree = getTree();
+      assert.ok(collectIds(sTree).includes("sb-search-clear"));
+      view.search.emit("submit", {}, cx);
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
+      pressKey(sTree, "sb-search-wrap", "escape"); // closes open pg-menu popup first
+      assert.equal(
+        Boolean(host.shared.get("keep.activePopup")?.open),
+        false,
+        "First Escape dismisses open popup before clearing search"
+      );
+      pressKey(getTree(), "sb-search-wrap", "escape");
+      assert.equal(view.searchQuery, "", "Escape clears sidebar search");
+      host.runs.length = 0;
+      pressKey(getTree(), "sb-search-wrap", "escape");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "pane.focus" && r.args?.pane === "p1"),
+        "Escape in empty sidebar focuses active terminal pane"
+      );
+
+      // Project filter uses compact filter icon badge only (NO sb-filter-strip bar) & footer buttons + dialog assertions
+      core.setUi({ projectFilter: alphaKey });
+      sTree = getTree();
+      assert.ok(!collectIds(sTree).includes("sb-filter-strip"), "Must NOT render sb-filter-strip bar");
+      core.setUi({ projectFilter: null });
+      const preNtOv = host.overlays.length;
+      clickElement(getTree(), "sb-new-thread");
+      assert.equal(host.overlays.length, preNtOv + 1, "sb-new-thread opens centered keep-new-thread dialog");
+      assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
+      assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
+      core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+      clickElement(getTree(), "sb-toast-undo");
+      core.showToast("Simple toast");
+      for (const id of [
+        "sb-add-proj",
+        "sb-toast-x",
+        "sb-footer-settings",
+        "sb-footer-machines",
+        "sb-footer-prs",
+        "sb-footer-keys",
+      ]) {
+        clickElement(getTree(), id);
+      }
+      const dlgOverlays = host.overlays.filter((o) =>
+        ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod)
+      );
+      assert.ok(
+        dlgOverlays.length >= 4 && dlgOverlays.every((o) => o.spec.modal !== true),
+        "Regular dialogs never set modal: true"
+      );
+
+      // Responsive uncapped bottom-shelf height & independent per-shelf scroll without shrinking top area
+      const sbRoot = findById(getTree(), "keep-sidebar-root").node;
+      assert.equal(typeof nodeHandler(sbRoot, "size_change"), "function", "keep-sidebar-root wires on_size_change");
+      nodeHandler(sbRoot, "size_change")({ width: 230, height: 600 }, cx);
+      assert.equal(view.viewH, 600, "keep-sidebar records viewH from size_change");
+      const defBotTree = getTree();
+      const defBot = findById(defBotTree, "sb-bottom-shelves").node;
+      const defWorkBody = findById(defBotTree, "sb-shelf-body-working").node;
+      const defSnzBody = findById(defBotTree, "sb-shelf-body-snoozed").node;
+      const defSetBody = findById(defBotTree, "sb-shelf-body-settled").node;
+      assert.equal(nodeProps(defBot)?.h, undefined, "sb-bottom-shelves auto-sizes for 1:1 lockstep motion");
+      assert.equal(nodeProps(defWorkBody)?.h, 84, "sb-shelf-body-working hugs exact 84px height");
+      assert.equal(nodeProps(defSnzBody)?.h, 0, "Collapsed sb-shelf-body-snoozed stays mounted at h=0");
+      assert.equal(nodeProps(defSetBody)?.h, 0, "Collapsed sb-shelf-body-settled stays mounted at h=0");
+      assert.equal(
+        "overflow_y_scrollbar" in (nodeProps(defWorkBody) || {}),
+        false,
+        "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
+      );
+      clickElement(getTree(), "sec-hdr-working");
+      const snugTree = getTree();
+      const snugWorkBody = findById(snugTree, "sb-shelf-body-working").node;
+      const snugWorkContent = findById(snugTree, "sb-shelf-content-working").node;
+      assert.equal(nodeProps(snugWorkBody)?.h, 0, "Collapsed shelf keeps sb-shelf-body-working mounted at h=0");
+      assert.equal(nodeProps(snugWorkContent)?.opacity, 0, "Collapsed shelf fades content to opacity 0");
+
+      // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
+      const prevSpWork = [...host.spaces[0].tabs];
+      const prevPnWork = [...host.panes];
+      const prevTmWork = [...host.terminals];
+      const prevAgWork = [...host.agents];
+      const addedThreadIds = [];
+      try {
+        const now = Date.now();
+        // Add 5 more Working threads (6 total -> 504px)
+        for (let i = 2; i <= 6; i++) {
+          const tid = `tb-work-${i}`;
+          const pid = `p-work-${i}`;
+          const termId = `term-work-${i}`;
+          addedThreadIds.push(tid);
+          host.spaces[0].tabs.push({
+            id: tid,
+            index: 10 + i,
+            name: `Working Thread ${i}`,
+            named: true,
+            active: false,
+            settled: false,
+          });
+          host.panes.push({
+            pane: pid,
+            tab: tid,
+            terminal: termId,
+            status: "working",
+            cwd: "/tmp/alpha",
+            program: "claude",
+          });
+          host.terminals.push({ address: termId, status: "working", turn: 1 });
+          host.agents.push({ address: termId, status: "working" });
+          core.mutateState((d) => {
+            d.sessions[tid] = mkSessionView({
+              now,
+              id: tid,
+              spaceId: "sp1",
+              title: `Working Thread ${i}`,
+              ownActivity: "working",
+              workingSince: now - i * 1000,
+              lastActivityAt: now,
+              createdAt: now - 2000,
+              updatedAt: now,
+            });
+          });
+        }
+        // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
+        for (let i = 2; i <= 12; i++) {
+          const tid = `tb-set-${i}`;
+          const pid = `p-set-${i}`;
+          addedThreadIds.push(tid);
+          host.spaces[0].tabs.push({
+            id: tid,
+            index: 30 + i,
+            name: `Settled Thread ${i}`,
+            named: true,
+            active: false,
+            settled: true,
+          });
+          host.panes.push({ pane: pid, tab: tid, mod: "keep-dormant", cwd: "/tmp/alpha" });
+          core.mutateState((d) => {
+            d.sessions[tid] = mkSessionView({
+              now,
+              id: tid,
+              spaceId: "sp1",
+              title: `Settled Thread ${i}`,
+              shelf: "settled",
+              settledAt: now - i * 1000,
+              residency: "unloaded",
+              unloadedAt: now - i * 500,
+              lastActivityAt: now - i * 1000,
+              snapshot: { agent: "claude", title: `Settled Thread ${i}`, cwd: "/tmp/alpha" },
+            });
+          });
+        }
+
+        nodeHandler(sbRoot, "size_change")({ width: 280, height: 900 }, cx);
+        for (const secId of ["sec-hdr-working", "sec-hdr-snoozed", "sec-hdr-settled"]) {
+          clickElement(getTree(), secId);
+        }
+        const expTree = getTree();
+        const expBot = findById(expTree, "sb-bottom-shelves").node;
+        const expWorkBody = findById(expTree, "sb-shelf-body-working").node;
+        const expSnzBody = findById(expTree, "sb-shelf-body-snoozed").node;
+        const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
+        const expTotalH =
+          2 +
+          32 * 3 +
+          (nodeProps(expWorkBody)?.h || 0) +
+          (nodeProps(expSnzBody)?.h || 0) +
+          (nodeProps(expSetBody)?.h || 0);
+        assert.equal(
+          expTotalH,
+          732,
+          "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)"
+        );
+        assert.equal(
+          "overflow_y_scrollbar" in (nodeProps(expBot) || {}),
+          false,
+          "sb-bottom-shelves outer container has no shared scrollbar"
+        );
+        assert.equal(
+          nodeProps(expSnzBody)?.h,
+          38,
+          "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar"
+        );
+        assert.equal(
+          "overflow_y_scrollbar" in (nodeProps(expSnzBody) || {}),
+          false,
+          "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
+        );
+        assert.equal(nodeProps(expWorkBody)?.h, 411, "Weighted water-filling gives 84px Working shelf 411px");
+        assert.ok(
+          "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
+          "sb-shelf-body-working enables independent vertical scrollbar"
+        );
+        assert.equal(nodeProps(expSetBody)?.h, 185, "Weighted water-filling gives 38px Settled shelf 185px");
+        assert.ok(
+          "overflow_y_scrollbar" in (nodeProps(expSetBody) || {}),
+          "sb-shelf-body-settled enables independent vertical scrollbar"
+        );
+
+        // When top area fills the viewport, Adaptive Dock (1-A) grants bottom shelves up to 60% while protecting top 35%/168px
+        nodeHandler(sbRoot, "size_change")({ width: 280, height: 600 }, cx);
+        for (let i = 2; i <= 7; i++) {
+          const tid = `tb-top-${i}`;
+          const pid = `p-top-${i}`;
+          const termId = `term-top-${i}`;
+          addedThreadIds.push(tid);
+          host.spaces[0].tabs.push({
+            id: tid,
+            index: 60 + i,
+            name: `Active Top ${i}`,
+            named: true,
+            active: false,
+            settled: false,
+          });
+          host.panes.push({
+            pane: pid,
+            tab: tid,
+            terminal: termId,
+            status: "idle",
+            cwd: "/tmp/alpha",
+            program: "claude",
+          });
+          host.terminals.push({ address: termId, status: "idle", turn: 1 });
+          core.mutateState((d) => {
+            d.sessions[tid] = mkSessionView({
+              now,
+              id: tid,
+              spaceId: "sp1",
+              title: `Active Top ${i}`,
+              ownActivity: "idle",
+              lastActivityAt: now - i * 1000,
+              createdAt: now - 2000,
+              updatedAt: now,
+            });
+          });
+        }
+        const fullTopTree = getTree();
+        const fullWorkBody = findById(fullTopTree, "sb-shelf-body-working").node;
+        const fullSnzBody = findById(fullTopTree, "sb-shelf-body-snoozed").node;
+        const fullSetBody = findById(fullTopTree, "sb-shelf-body-settled").node;
+        const fullBotTotal =
+          2 +
+          32 * 3 +
+          (nodeProps(fullWorkBody)?.h || 0) +
+          (nodeProps(fullSnzBody)?.h || 0) +
+          (nodeProps(fullSetBody)?.h || 0);
+        const availAt600 = 600 - (46 + 38);
+        assert.ok(nodeProps(fullWorkBody)?.h > 0, "Expanded Working stays visible instead of 0px when top overflows");
+        assert.ok(nodeProps(fullSnzBody)?.h > 0, "Expanded Snoozed stays visible when top overflows");
+        assert.ok(nodeProps(fullSetBody)?.h > 0, "Expanded Settled stays visible when top overflows");
+        assert.ok(
+          fullBotTotal <= Math.floor(availAt600 * 0.6),
+          `Bottom dock (${fullBotTotal}px) respects 60% cap (${Math.floor(availAt600 * 0.6)}px)`
+        );
+        assert.ok(
+          availAt600 - fullBotTotal >= Math.max(168, Math.floor(availAt600 * 0.35)),
+          "Protected top list viewport retains at least max(168px, 35%)"
+        );
+        assert.equal(
+          nodeProps(findById(fullTopTree, "sb-top-shadow-bottom").node)?.opacity,
+          1,
+          "Top overflow shows P2-A Physical Ledge bottom scroll shadow"
+        );
+      } finally {
+        host.spaces[0].tabs = prevSpWork;
+        host.panes = prevPnWork;
+        host.terminals = prevTmWork;
+        host.agents = prevAgWork;
+        core.mutateState((d) => {
+          for (const tid of addedThreadIds) delete d.sessions[tid];
+          d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
+        });
+        getTree();
+        view.cancelClosingShelves();
+      }
+
+      // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
+      let workNotifyCount = 0;
+      const origCxNotify = cx.notify;
+      cx.notify = () => {
+        workNotifyCount++;
+        return origCxNotify?.();
+      };
+      const scheduledWorkTimers = [];
+      const timerCx = {
+        ...cx,
+        notify() {
+          throw new Error("syncWorkingTimer must not invoke stale render cx.notify()");
+        },
+        timer: {
+          after(ms, fn) {
+            scheduledWorkTimers.push({ ms, fn });
+          },
+        },
+      };
+      const savedWinTick = host.window;
+      try {
+        view._cancelWorkTick?.();
+        view._cancelWorkTick = null;
+        view.workTickScheduled = false;
+        view.render(timerCx);
+        assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+        assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
+        assert.ok(
+          scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
+          `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+        );
+        const cleanupsBeforeTick = view._scope?.cleanupCount;
+        scheduledWorkTimers[0].fn(timerCx);
+        assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
+        assert.equal(workNotifyCount, 1, "Timer callback triggers persistent scope notify() when window is visible");
+        assert.equal(
+          view._scope?.cleanupCount,
+          cleanupsBeforeTick - 1,
+          "Fired one-shot timer removes itself from view scope cleanups"
+        );
+
+        // Hidden window (herdr-app 0.1.18+ window().visible === false): the tick neither notifies nor
+        // re-arms; the re-render herdr-app runs when the window shows again restarts it.
+        host.window = { ...savedWinTick, visible: false };
+        view.render(timerCx);
+        assert.equal(scheduledWorkTimers.length, 2, "Render arms one tick while the window is hidden");
+        scheduledWorkTimers[1].fn(timerCx);
+        assert.equal(workNotifyCount, 1, "Tick firing while the window is hidden does not notify");
+        assert.equal(view.workTickScheduled, false, "Tick firing while the window is hidden does not re-arm");
+        host.window = { ...savedWinTick, visible: true };
+        view.render(timerCx);
+        assert.equal(view.workTickScheduled, true, "Render after the window shows restarts the tick");
+      } finally {
+        cx.notify = origCxNotify;
+        host.window = savedWinTick;
+      }
+
+      resetLayout({ sideHidden: true });
+      view.render(timerCx);
+      assert.equal(view.workTickScheduled, false, "Hidden sidebar cancels working timer (zero idle CPU)");
+      resetLayout({ sideHidden: false });
+
+      const tb1Row = findById(getTree(), "th-item-tb1").node;
+      assert.equal(
+        typeof nodeHandler(tb1Row, "mousedown_right"),
+        "function",
+        "Sidebar row wires right-click context menu"
+      );
+      const preCmOv = host.overlays.length;
+      nodeHandler(tb1Row, "mousedown_right")(
+        { position: { x: 120, y: 140 }, bounds: { x: 0, y: 120, width: 230, height: 74 } },
+        cx
+      );
+      assert.equal(host.overlays.length, preCmOv + 1, "Right-click opens sidebar context menu");
+      assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+      assert.equal(host.overlays.at(-1).spec.frame, "none", "Sidebar context menu uses frameless square popup frame");
+      assert.equal(host.overlays.at(-1).spec.width, core.UI.popupMenuW, "Sidebar context menu uses compact width");
+      core.markPopupClosed("ctx-tb1", host.overlays.at(-1).id, "action");
+
+      // Hidden fast-path
+      resetLayout({ sideHidden: true });
+      assert.deepEqual(collectIds(view.render(cx)), [], "keep-sidebar hidden fast-path returns empty div");
+      resetLayout({ sideHidden: false });
+    }
+  });
+  test("3-(14): filter menu, dormant unsettle+resume, #1A sort stability & v0.1.11 regressions", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const {
+      host,
+      makeCx,
+      resetLayout,
+      seedWorkspace,
+      mkSessionView,
+      patchSessionView,
+      mountView,
+      uiMod,
+      core,
+      modClasses,
+      walkTree,
+      collectIds,
+      findById,
+      collectText,
+      clickElement,
+      flushAsync,
+    } = drv;
+    drv.seedWorkspace();
+    // --- (14) Regression Guards: Filter Row ⋮ Menu Left-Click & Dormant Unsettle+Resume ---
+    {
+      const projects = core.getAllProjects();
+      assert.ok(projects.length >= 1);
+      const targetProj = projects[0];
+      const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { projects });
+      const pfTree = pfView.render(pfCx);
+      const preOv = host.overlays.length;
+      clickElement(pfTree, `pf-menu-${targetProj.key}`);
+      assert.equal(host.overlays.length, preOv + 1, "Left-clicking pf-menu-* switches to keep-context-menu");
+      assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+      assert.equal(host.overlays.at(-1).spec.props?.mode, "project");
+      assert.equal(host.overlays.at(-1).spec.props?.projectKey, targetProj.persistedKey || targetProj.key);
+      core.markPopupClosed(`pf-menu-${targetProj.key}`, host.overlays.at(-1).id, "action");
+    }
+
+    {
+      // Header renders state track & divider; Dormant Option C renders hint + flush footer actions
+      {
+        const { view: hView, cx: hCx } = mountView("keep-header");
+        const hIds = collectIds(hView.render(hCx));
+        assert.ok(hIds.includes("hdr-state-track"), "keep-header wraps state controls inside hdr-state-track");
+        assert.ok(
+          hIds.includes("hdr-state-divider"),
+          "keep-header separates state controls from tool buttons via hdr-state-divider"
+        );
+        hView.close?.();
+      }
+
+      // Server-owned compound Unsettle & Resume in keep-dormant when daemon is connected
+      const prevWsDm = host.wsMockActive;
+      const prevHandlerDm = host.rpcHandler;
+      const dmResumeRpc = [];
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        dmResumeRpc.push({ method, params });
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                head_seq: 1,
+                projects: {},
+                sessions: {
+                  tb3: mkSessionView({
+                    id: "tb3",
+                    spaceId: "sp1",
+                    shelf: "settled",
+                    residency: "unloaded",
+                    settledAt: Date.now() - 5000,
+                    transcriptId: "sess-tb3",
+                    snapshot: {
+                      tabId: "tb3",
+                      title: "Settled Tab",
+                      cwd: "/tmp/alpha",
+                      agent: "claude",
+                      transcriptId: "sess-tb3",
+                    },
+                  }),
+                },
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "session.resume") {
+          return {
+            resumed: true,
+            session: mkSessionView({ id: "tb3", spaceId: "sp1", shelf: "active", residency: "live" }),
+          };
+        }
+        return { ok: true };
+      };
+      core.startDaemonSync();
+      await flushAsync();
+      await flushAsync();
+
+      host.runs.length = 0;
+      const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
+      const dmTree = dmView.render(dmCx);
+      const dmIds = collectIds(dmTree);
+      const dmTxt = collectText(dmTree).join(" ");
+      assert.ok(
+        dmIds.includes("keep-dormant-pane") && !dmIds.includes("keep-dormant-card"),
+        "keep-dormant renders full-pane layout without floating dialog card"
+      );
+      assert.ok(
+        dmIds.includes("dormant-status-strip") && dmIds.includes("dormant-statusline"),
+        "keep-dormant renders top status strip and bottom terminal statusline"
+      );
+      let dormantShadow2xl = 0;
+      walkTree(dmTree, (n) => {
+        if ("shadow_2xl" in (nodeProps(n) || {})) dormantShadow2xl++;
+      });
+      assert.equal(dormantShadow2xl, 0, "keep-dormant Proposal A renders zero dialog shadow layers");
+      assert.ok(
+        dmIds.includes("dormant-delete") &&
+          dmIds.includes("dormant-resume-primary") &&
+          dmIds.includes("dormant-resume-keep"),
+        "keep-dormant settled status strip renders all 3 actions"
+      );
+      assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
+      clickElement(dmTree, "dormant-resume-primary");
+      await flushAsync();
+      await flushAsync();
+      assert.ok(
+        dmResumeRpc.some(
+          (c) => c.method === "session.resume" && c.params?.tab_id === "tb3" && c.params?.unsettle === true
+        ),
+        "dormant-resume-primary dispatches single compound session.resume { unsettle: true }"
+      );
+      assert.equal(
+        host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length,
+        0,
+        "compound dormant resume delegates terminal creation to daemon doc.set"
+      );
+      dmView.close?.();
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = prevWsDm;
+      host.rpcHandler = prevHandlerDm;
+
+      // #1A (F-25): Unsettled awake threads keep lastActivityAt sort order even when unread=true or completed, while pending_approval stays pinned above
+      {
+        const baseNow = Date.now();
+        const prevSpacesOrd = host.spaces;
+        const prevPanesOrd = host.panes;
+        const prevTermsOrd = host.terminals;
+        try {
+          host.spaces = [
+            {
+              id: "sp-ord",
+              index: 1,
+              name: "OrderProj",
+              folder: "/tmp/alpha",
+              active: true,
+              tabs: [
+                { id: "tb-newer-act", index: 1, name: "Newer Act", named: true, active: true, settled: false },
+                { id: "tb-older-act", index: 2, name: "Older Act", named: true, active: false, settled: false },
+              ],
+            },
+          ];
+          host.panes = [
+            { pane: "p-ord-1", tab: "tb-newer-act", terminal: "t-ord-1", cwd: "/tmp/alpha", status: "idle" },
+            { pane: "p-ord-2", tab: "tb-older-act", terminal: "t-ord-2", cwd: "/tmp/alpha", status: "idle" },
+          ];
+          host.terminals = [
+            { address: "t-ord-1", status: "idle", state: "running", turn: 2 },
+            { address: "t-ord-2", status: "idle", state: "running", turn: 1 },
+          ];
+          core.mutateState((d) => {
+            d.sessions["tb-newer-act"] = mkSessionView({
+              now: baseNow,
+              id: "tb-newer-act",
+              spaceId: "sp-ord",
+              title: "Newer Act",
+              ownActivity: "idle",
+              lastTurn: 2,
+              seenTurn: 2,
+              unread: false,
+              lastActivityAt: baseNow - 60_000,
+              updatedAt: baseNow - 60_000,
+              createdAt: baseNow - 120_000,
+            });
+            d.sessions["tb-older-act"] = mkSessionView({
+              now: baseNow,
+              id: "tb-older-act",
+              spaceId: "sp-ord",
+              title: "Older Act",
+              ownActivity: "idle",
+              lastTurn: 1,
+              seenTurn: 1,
+              unread: false,
+              lastActivityAt: baseNow - 3_600_000,
+              updatedAt: baseNow, // newer updatedAt must NOT override lastActivityAt sort order
+              createdAt: baseNow - 180_000,
+            });
+          });
+          core.updateSettings({
+            uxGroupAttention: false,
+            sidebarProjectGroupingMode: "flat",
+            sidebarThreadSortOrder: "updated_at",
+          });
+          const { view: sbOrdView, cx: sbOrdCx } = mountView("keep-sidebar");
+          sbOrdView._modelCache = null;
+          const ordTree1 = sbOrdView.render(sbOrdCx);
+          const topNew1 = nodeProps(findById(ordTree1, "sb-pos-tb-newer-act")?.node)?.top;
+          const topOld1 = nodeProps(findById(ordTree1, "sb-pos-tb-older-act")?.node)?.top;
+          assert.ok(
+            typeof topNew1 === "number" && typeof topOld1 === "number" && topNew1 < topOld1,
+            "Sidebar sorts unsettled awake threads by lastActivityAt desc"
+          );
+          clickElement(ordTree1, "th-item-tb-older-act");
+          await flushAsync();
+          sbOrdView._modelCache = null;
+          const ordTree2 = sbOrdView.render(sbOrdCx);
+          const topNew2 = nodeProps(findById(ordTree2, "sb-pos-tb-newer-act")?.node)?.top;
+          const topOld2 = nodeProps(findById(ordTree2, "sb-pos-tb-older-act")?.node)?.top;
+          assert.ok(topNew2 < topOld2, "Clicking an unsettled already-seen thread must NOT reorder sidebar rows");
+
+          // Mark older thread unread=true + completed: must NOT jump above newer idle thread (#1A)
+          core.mutateState((d) => {
+            d.sessions["tb-older-act"] = mkSessionView({
+              ...d.sessions["tb-older-act"],
+              unread: true,
+              ownActivity: "completed",
+              effectiveActivity: "completed",
+            });
+          });
+          sbOrdView._modelCache = null;
+          const ordTreeUnread = sbOrdView.render(sbOrdCx);
+          const topNewUnread = nodeProps(findById(ordTreeUnread, "sb-pos-tb-newer-act")?.node)?.top;
+          const topOldUnread = nodeProps(findById(ordTreeUnread, "sb-pos-tb-older-act")?.node)?.top;
+          assert.ok(
+            topNewUnread < topOldUnread,
+            "#1A (F-25): unread/completed must NOT jump older thread above newer active thread in Inbox"
+          );
+
+          // By Project mode must apply the exact same urgency + lastActivityAt sort
+          core.updateSettings({ sidebarProjectGroupingMode: "by_project" });
+          sbOrdView._modelCache = null;
+          const ordTreeProj = sbOrdView.render(sbOrdCx);
+          const topNewProj = nodeProps(findById(ordTreeProj, "sb-pos-tb-newer-act")?.node)?.top;
+          const topOldProj = nodeProps(findById(ordTreeProj, "sb-pos-tb-older-act")?.node)?.top;
+          assert.ok(
+            topNewProj < topOldProj,
+            "#1A (F-25): By Project keeps lastActivityAt order without promoting unread/completed"
+          );
+
+          // pending_approval (herdr terminal status 'blocked') DOES pin older urgent thread above newer idle in By Project
+          host.panes[1].status = "blocked";
+          host.terminals[1].status = "blocked";
+          core.mutateState((d) => {
+            d.sessions["tb-older-act"] = patchSessionView(d.sessions["tb-older-act"], {
+              ownActivity: "pending_approval",
+            });
+          });
+          sbOrdView._modelCache = null;
+          const ordTreeUrg = sbOrdView.render(sbOrdCx);
+          const topNewUrg = nodeProps(findById(ordTreeUrg, "sb-pos-tb-newer-act")?.node)?.top;
+          const topOldUrg = nodeProps(findById(ordTreeUrg, "sb-pos-tb-older-act")?.node)?.top;
+          assert.ok(topOldUrg < topNewUrg, "#1A (F-25): pending_approval stays promoted in By Project");
+          core.updateSettings({ sidebarProjectGroupingMode: "flat" });
+          sbOrdView.close?.();
+        } finally {
+          host.spaces = prevSpacesOrd;
+          host.panes = prevPanesOrd;
+          host.terminals = prevTermsOrd;
+          core.mutateState((d) => {
+            delete d.sessions["tb-newer-act"];
+            delete d.sessions["tb-older-act"];
+          });
+        }
+      }
+
+      // Settled + finished terminal pane renders as sleeping in keep-sidebar & keep-context-menu
+      seedWorkspace();
+      core.settleThread("tb3", "manual");
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { ...(d.ui.collapsedSections || {}), settled: false };
+        d.sessions["tb3"] = mkSessionView({
+          ...(d.sessions["tb3"] || { id: "tb3" }),
+          shelf: "settled",
+          settledAt: Date.now() - 12_000,
+          residency: "unloaded",
+          unloadedAt: Date.now() - 2_000,
+        });
+      });
+      host.panes = host.panes.map((p) =>
+        p.tab === "tb3" ? { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/tmp/alpha" } : p
+      );
+      host.terminals = [
+        ...host.terminals.filter((tObj) => tObj.address !== "t3"),
+        { address: "t3", state: "finished", status: "idle" },
+      ];
+      const { view: sbSleepView, cx: sbSleepCx } = mountView("keep-sidebar");
+      const sbSleepTree = sbSleepView.render(sbSleepCx);
+      assert.ok(
+        collectIds(sbSleepTree).includes("th-item-tb3"),
+        "Settled sleeping tb3 renders cleanly in expanded settled shelf"
+      );
+      const { view: cmSleepView, cx: cmSleepCx } = mountView("keep-context-menu", { tabId: "tb3", spaceId: "sp2" });
+      const cmSleepTxt = collectText(cmSleepView.render(cmSleepCx)).join(" ");
+      assert.ok(
+        cmSleepTxt.includes(core.t("common.resume")) || cmSleepTxt.includes(core.t("ctx.memResume")),
+        "Context menu shows Resume action for settled sleeping thread with finished terminal"
+      );
+      assert.ok(
+        !cmSleepTxt.includes(core.t("common.unload")),
+        "Context menu hides Unload action when already sleeping"
+      );
+
+      // v0.1.11 Architectural & UX Regressions:
+      // 1) Option 4A: keep-header owns startDaemonSync/stopDaemonSync; keep-sidebar never opens WS sync
+      seedWorkspace();
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: { "local-1": { snapshot: { projects: {}, sessions: {}, settings: {} } } },
+            peers: [],
+          };
+        }
+        return {};
+      };
+      const { view: sbOnlyView, cx: sbOnlyCx } = mountView("keep-sidebar");
+      await flushAsync();
+      assert.equal(core.getDaemonStatus().status, "disconnected", "keep-sidebar never initiates daemon WS sync");
+      const hdrOwnerCx = Object.assign(makeCx(), { timer: { after() {} } });
+      const { view: hdrOwnerView } = mountView("keep-header", {}, hdrOwnerCx);
+      await flushAsync();
+      await flushAsync();
+      assert.equal(core.getDaemonStatus().status, "connected", "keep-header owns sole startDaemonSync lifecycle");
+      hdrOwnerView.close?.();
+      assert.equal(core.getDaemonStatus().status, "disconnected", "closing keep-header stops daemon sync cleanly");
+      host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+
+      // 2) createViewScope disposes pending timers on close() and shrinks cleanup set after firing
+      const scopeTimers = [];
+      const scopeCx = Object.assign(makeCx(), {
+        timer: {
+          after(ms, fn) {
+            scopeTimers.push({ ms, fn });
+          },
+        },
+      });
+      const { view: sbScopeView } = mountView("keep-sidebar", {}, scopeCx);
+      let firedClosed = false;
+      let firedCompleted = false;
+      sbScopeView._scope.after(
+        20,
+        () => {
+          firedCompleted = true;
+        },
+        scopeCx
+      );
+      scopeTimers.pop().fn();
+      assert.equal(firedCompleted, true);
+      assert.equal(sbScopeView._scope.cleanupCount, 0, "Fired one-shot timer prunes itself from view scope cleanups");
+      sbScopeView._scope.after(
+        50,
+        () => {
+          firedClosed = true;
+        },
+        scopeCx
+      );
+      assert.equal(sbScopeView._scope.cleanupCount, 1);
+      sbScopeView.close?.();
+      scopeTimers.pop().fn();
+      assert.equal(firedClosed, false, "Pending scope timer must never fire after view.close()");
+
+      // 3) keep-sidebar narrow width hides sb-footer-keys, wide shows it, By-Project honors projectFilter & uxGroupAttention, 3L 84px scratch preserved
+      seedWorkspace();
+      const { view: sbNarrowView, cx: sbNarrowCx } = mountView("keep-sidebar");
+      sbNarrowView.viewW = 252;
+      assert.ok(
+        !collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
+        "Narrow 252px sidebar hides sb-footer-keys"
+      );
+      sbNarrowView.viewW = 320;
+      assert.ok(
+        collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
+        "Wide 320px sidebar renders sb-footer-keys"
+      );
+      assert.equal(
+        sbNarrowView.cardRowHeight(
+          { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
+          core.getSettings()
+        ),
+        84,
+        "Local scratch card keeps 3-line 84px height"
+      );
+
+      core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });
+      host.panes = host.panes.map((p) => (p.tab === "tb1" || p.tab === "tb2" ? { ...p, status: "blocked" } : p));
+      host.terminals = host.terminals.map((tm) =>
+        tm.address === "term1" || tm.address === "term2" ? { ...tm, status: "blocked" } : tm
+      );
+      host.agents = host.agents.map((ag) =>
+        ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "blocked" } : ag
+      );
+      core.mutateState((d) => {
+        d.sessions.tb1 = mkSessionView({
+          ...(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }),
+          ownActivity: "pending_approval",
+          effectiveActivity: "pending_approval",
+          shelf: "active",
+        });
+        d.sessions.tb2 = mkSessionView({
+          ...(d.sessions.tb2 || { id: "tb2", spaceId: "sp1" }),
+          ownActivity: "pending_approval",
+          effectiveActivity: "pending_approval",
+          isWorkingEffective: false,
+          shelf: "active",
+        });
+        d.ui.projectFilter = "repo:local:/tmp/alpha/.git";
+      });
+      sbNarrowView._modelCache = null;
+      const byProjTree = sbNarrowView.render(sbNarrowCx);
+      const byProjText = collectText(byProjTree).join(" ");
+      assert.ok(
+        collectIds(byProjTree).includes("pg-grp-repo:local:/tmp/alpha/.git"),
+        "By-Project shows filtered project group"
+      );
+      assert.ok(
+        !collectIds(byProjTree).includes("pg-grp-local::/tmp/idle-proj"),
+        "projectFilter hides unrelated project groups"
+      );
+      assert.ok(
+        byProjText.includes(core.t("sidebar.inAttentionCount", { n: 2 })),
+        `By-Project with uxGroupAttention shows inAttentionCount, got: ${byProjText}`
+      );
+      core.updateSettings({ boringSidebarEnabled: false });
+      sbNarrowView.close?.();
+
+      // 4) keep-dormant disables resume button while keep.ui.resumingByTab is active
+      seedWorkspace();
+      host.spaces[0].tabs[0].id = "tb-dorm-busy";
+      host.panes = [
+        {
+          pane: "p-dorm-busy",
+          tab: "tb-dorm-busy",
+          mod: "keep-dormant",
+          props: { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } },
+        },
+      ];
+      host.shared.set("keep.rpcActionFlight", [
+        {
+          kind: "resume",
+          id: "act-dorm-busy",
+          tabId: "tb-dorm-busy",
+          metaKey: "tb-dorm-busy",
+          dedupeKey: "resume:tb-dorm-busy",
+          createdAt: Date.now(),
+        },
+      ]);
+      const { view: dormBusyView, cx: dormBusyCx } = mountView("keep-dormant", {
+        tabId: "tb-dorm-busy",
+        snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" },
+      });
+      const dormBusyTree = dormBusyView.render(dormBusyCx);
+      const resumeBtn = findById(dormBusyTree, "dormant-resume-primary").node;
+      assert.equal(
+        nodeHandler(resumeBtn, "click"),
+        undefined,
+        "keep-dormant disables resume click while resumingByTab is active"
+      );
+      assert.ok(
+        collectText(resumeBtn).join(" ").includes(core.t("common.loading")),
+        "keep-dormant shows loading label while resuming"
+      );
+      dormBusyView.close?.();
+
+      // 5) keep-new-thread renders error notice & stays open when createNewThread fails closed
+      seedWorkspace();
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "workspace.prepare_thread") return { ok: false, error: "Worktree branch conflict" };
+        return {};
+      };
+      core.mutateState((d) => {
+        d.gitCache = {
+          ...(d.gitCache || {}),
+          [core.locKey(null, "/tmp/alpha")]: { isGit: true, commonDir: "/tmp/alpha/.git", root: "/tmp/alpha" },
+        };
+      });
+      const { view: ntFailView, cx: ntFailCx } = mountView("keep-new-thread", {});
+      await flushAsync();
+      ntFailView.isGit = true;
+      ntFailView.worktreeMode = "worktree";
+      const closedBeforeFail = host.closedOverlays.length;
+      await ntFailView.submit(ntFailCx);
+      const ntFailTxt = collectText(ntFailView.render(ntFailCx)).join(" ");
+      assert.equal(
+        host.closedOverlays.length,
+        closedBeforeFail,
+        "Failed createNewThread keeps keep-new-thread dialog open"
+      );
+      assert.ok(ntFailTxt.includes("Worktree branch conflict"), "keep-new-thread displays backend error text");
+      ntFailView.close?.();
+      sbOnlyView.close?.();
+
+      // 6) KeepFiles preserves loaded entries when loadMore fails, retries append, and keeps binary preview un-truncated
+      seedWorkspace();
+      resetLayout({ panelTab: "files" });
+      let filesCallIdx = 0;
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "fs.files") {
+          filesCallIdx++;
+          if (filesCallIdx === 1) {
+            return {
+              cwd: "/tmp/alpha",
+              entries: ["src/", "README.md"],
+              total: 4,
+              hasMore: true,
+              truncated: false,
+              partial: false,
+              error: null,
+            };
+          }
+          if (filesCallIdx === 2) {
+            return { cwd: "/tmp/alpha", entries: [], total: 4, hasMore: true, error: "Page 2 timed out" };
+          }
+          return { cwd: "/tmp/alpha", entries: ["Cargo.toml", "main.rs"], total: 4, hasMore: false, error: null };
+        }
+        if (method === "fs.read") {
+          return { path: "/tmp/alpha/huge.bin", ok: true, binary: true, truncated: true, text: "" };
+        }
+        return {};
+      };
+      const { view: filesErrView, cx: filesErrCx } = mountView("keep-files");
+      filesErrView.render(filesErrCx);
+      await flushAsync();
+      await filesErrView.loadMore(filesErrCx);
+      const filesErrTree = filesErrView.render(filesErrCx);
+      assert.ok(
+        findById(filesErrTree, "keep-files-list").node,
+        "KeepFiles keeps already-loaded virtual list visible on loadMore failure"
+      );
+      assert.ok(findById(filesErrTree, "files-retry").node, "KeepFiles shows retry button when loadMore fails");
+      clickElement(filesErrTree, "files-retry");
+      await flushAsync();
+      assert.equal(filesErrView.entries.includes("Cargo.toml"), true, "files-retry resumes append pagination cleanly");
+      assert.equal(filesErrView.loadError, null, "files-retry clears loadError after append succeeds");
+      assert.equal(
+        findById(filesErrView.render(filesErrCx), "files-retry").node,
+        null,
+        "files-retry removes error banner after append succeeds"
+      );
+      const { view: fvBin } = mountView("keep-file-viewer", { slot: "right" });
+      await fvBin.loadDoc("primary", {
+        path: "/tmp/alpha/huge.bin",
+        name: "huge.bin",
+        machine: null,
+        line: null,
+        column: null,
+        revealNonce: 0,
+        preview: false,
+      });
+      assert.equal(fvBin.primaryDoc.truncated, false, "Binary preview rejection must not stamp truncated=true");
+      fvBin.close?.();
+      filesErrView.close?.();
+
+      // 7) keep-context-menu 'mem' (resume) awaits async resumeThread before closing overlay
+      core.stopDaemonSync({ disconnect: true });
+      seedWorkspace();
+      host.wsMockActive = true;
+      let releaseCtxResume;
+      let signalCtxResumeStarted;
+      const ctxResumeStartedP = new Promise((r) => {
+        signalCtxResumeStarted = r;
+      });
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                projects: {},
+                sessions: {
+                  tb3: mkSessionView({
+                    id: "tb3",
+                    spaceId: "sp1",
+                    title: "Settled Thread",
+                    shelf: "settled",
+                    residency: "unloaded",
+                    unloadedAt: Date.now() - 30000,
+                  }),
+                },
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "session.resume") {
+          signalCtxResumeStarted?.();
+          await new Promise((res) => {
+            releaseCtxResume = res;
+          });
+          return { argv: ["claude", "--resume", "s-ctx"], secondary_commands: [] };
+        }
+        return {};
+      };
+      core.startDaemonSync();
+      await flushAsync();
+      await flushAsync();
+      const {
+        view: cmResView,
+        cx: cmResCx,
+        props: cmResProps,
+      } = mountView("keep-context-menu", {
+        overlay: "ov-cm-resume-async",
+        tabId: "tb3",
+        spaceId: "sp1",
+        triggerId: "hdr-more",
+      });
+      const cmResTree = cmResView.render(cmResCx);
+      const cmResId = collectIds(cmResTree).find((id) => id.startsWith("cm-mem-"));
+      assert.ok(cmResId);
+      clickElement(cmResTree, cmResId);
+      assert.equal(
+        host.closedOverlays.includes(cmResProps.overlay),
+        false,
+        "cm-mem-* awaits async resumeThread before closing overlay"
+      );
+      await ctxResumeStartedP;
+      assert.equal(
+        host.closedOverlays.includes(cmResProps.overlay),
+        false,
+        "cm-mem-* stays open while thread.resume RPC is in flight"
+      );
+      releaseCtxResume?.();
+      await flushAsync();
+      await flushAsync();
+      assert.ok(
+        host.closedOverlays.includes(cmResProps.overlay),
+        "cm-mem-* closes overlay after resumeThread completes"
+      );
+      cmResView.close?.();
+      core.stopDaemonSync({ disconnect: true });
+
+      // 8) KeepHeader preserving sync timer.after when AsyncApp c2 in startDaemonSync lacks timer.after
+      core.stopDaemonSync({ disconnect: true });
+      seedWorkspace();
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot")
+          return {
+            local_core_id: "local-1",
+            machines: { "local-1": { snapshot: { projects: {}, sessions: {}, settings: {} } } },
+            peers: [],
+          };
+        return {};
+      };
+      const hdrSyncCx = makeCx();
+      hdrSyncCx.spawn = (fn) => {
+        const cAsyncNoTimer = {
+          sleep: hdrSyncCx.sleep,
+          notify() {},
+        };
+        host.asyncTasks.push(
+          Promise.resolve()
+            .then(() => fn(cAsyncNoTimer))
+            .catch(() => {})
+        );
+      };
+      const { view: hdrAsyncView } = (() => {
+        host.props = { overlay: "self-keep-header-async-timer" };
+        const view = new modClasses["keep-header"]();
+        view.init?.(host.props, hdrSyncCx);
+        return { view };
+      })();
+      await flushAsync();
+      await flushAsync();
+      assert.equal(
+        typeof uiMod.syncDefaultTimerProvider()?.after,
+        "function",
+        "startDaemonSync(cAsync) without timer.after preserves sync View timer.after"
+      );
+      hdrAsyncView.close?.();
+
+      // 9) Dismissing keep-context-menu while async directAsync item is in-flight prevents delayed closePopupAction + cm-pin awaits autoResume
+      core.stopDaemonSync({ disconnect: true });
+      seedWorkspace();
+      host.wsMockActive = true;
+      let releasePinResume;
+      let sigPinResume;
+      const pinResumeP = new Promise((r) => {
+        sigPinResume = r;
+      });
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                projects: {},
+                sessions: {
+                  tb3: mkSessionView({
+                    id: "tb3",
+                    spaceId: "sp1",
+                    title: "Settled Thread",
+                    shelf: "settled",
+                    residency: "unloaded",
+                    unloadedAt: Date.now() - 30000,
+                  }),
+                },
+                settings: { autoResumeOnUnsettle: true },
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "session.pin") {
+          sigPinResume?.();
+          await new Promise((res) => {
+            releasePinResume = res;
+          });
+          return {
+            ok: true,
+            resumed: true,
+            session: mkSessionView({
+              id: "tb3",
+              spaceId: "sp1",
+              title: "Settled Thread",
+              shelf: "pinned",
+              residency: "live",
+              pinnedAt: Date.now(),
+            }),
+          };
+        }
+        return {};
+      };
+      core.startDaemonSync();
+      await flushAsync();
+      await flushAsync();
+      core.mutateState((d) => {
+        d.settings = { ...core.getSettings(), autoResumeOnUnsettle: true };
+      });
+      const {
+        view: cmPinView,
+        cx: cmPinCx,
+        props: cmPinProps,
+      } = mountView("keep-context-menu", {
+        overlay: "ov-cm-dismissed",
+        tabId: "tb3",
+        spaceId: "sp1",
+        triggerId: "hdr-more",
+      });
+      const cmPinTree = cmPinView.render(cmPinCx);
+      const cmPinId = collectIds(cmPinTree).find((id) => id.startsWith("cm-pin-"));
+      assert.ok(cmPinId);
+      clickElement(cmPinTree, cmPinId);
+      await pinResumeP;
+      assert.equal(
+        host.closedOverlays.includes(cmPinProps.overlay),
+        false,
+        "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true"
+      );
+      cmPinView.close?.();
+      host.props = { overlay: "ov-cm-newer" };
+      releasePinResume?.();
+      await flushAsync();
+      await flushAsync();
+      assert.equal(
+        host.closedOverlays.includes(cmPinProps.overlay),
+        false,
+        "Closed keep-context-menu ignores deferred finally closePopupAction"
+      );
+      assert.equal(
+        host.closedOverlays.includes("ov-cm-newer"),
+        false,
+        "Closed keep-context-menu never closes newer overlay"
+      );
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+
+      host.wsMockActive = false;
+      host.rpcHandler = async () => ({});
+    }
+
+    // Settings → Storage: Git auto fetch stays independent of worktree cleanup.
+    {
+      seedWorkspace();
+      const alphaKey = "local::/tmp/alpha";
+      const orphanKey = "local::/tmp/old-repo";
+      const fetchWithCleanupOff = {
+        worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, mode: "off" },
+        gitAutoFetchMinutes: 7,
+        projectGitAutoFetchOverrides: { [orphanKey]: { mode: "off" } },
+      };
+      core.updateSettings(fetchWithCleanupOff);
+      const { view, cx } = mountView("keep-settings", { tab: "storage", machine: "local" });
+      try {
+        const render = () => view.render(cx);
+        const latestMutation = () => JSON.parse(JSON.stringify(host.shared.get("keep.rpcOutbox").at(-1)));
+        const selected = (tree, id) => {
+          const { node, path } = findById(tree, id);
+          assert.ok(node, `${id} is rendered`);
+          assert.ok(
+            path.every((el) => nodeProps(el).opacity !== 0),
+            `${id} is visible`
+          );
+          assert.ok(Object.hasOwn(nodeProps(node), "font_semibold"), `${id} is selected`);
+        };
+        const clickProjectMode = (id, expected) => {
+          clickElement(render(), id);
+          const { method, params, projectOverrideDeltas } = latestMutation();
+          assert.equal(method, "settings.update");
+          assert.ok(!Object.hasOwn(params.patch, "projectCleanupOverrides"));
+          assert.deepEqual(projectOverrideDeltas.projectGitAutoFetchOverrides, { [alphaKey]: expected });
+          assert.deepEqual(params.patch.projectGitAutoFetchOverrides[alphaKey], expected ?? undefined);
+        };
+
+        const tree = render();
+        assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchInherit"))));
+        assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
+        selected(tree, "git-auto-fetch-7");
+        const alphaRow = collectIds(tree).find((id) => {
+          if (!/^pc-proj-\d+$/.test(id)) return false;
+          return collectText(findById(tree, id).node).includes("/tmp/alpha");
+        });
+        assert.ok(alphaRow, "The local project has an auto-fetch override row");
+        const alphaIdx = alphaRow.slice("pc-proj-".length);
+        const modePrefix = `pc-fetch-mode-${alphaIdx}`;
+        const intervalPrefix = `pc-fetch-interval-${alphaIdx}`;
+        selected(tree, `${modePrefix}-inherit`);
+        assert.equal(nodeProps(findById(tree, `set-pc-fetch-reveal-${alphaKey}`).node).h, 0);
+        clickProjectMode(`${modePrefix}-custom`, { mode: "custom", minutes: 7 });
+        selected(render(), `${intervalPrefix}-7`);
+        clickProjectMode(`${intervalPrefix}-30`, { mode: "custom", minutes: 30 });
+        clickProjectMode(`${modePrefix}-off`, { mode: "off" });
+        clickProjectMode(`${modePrefix}-inherit`, null);
+        assert.ok(!Object.hasOwn(core.getSettings().projectGitAutoFetchOverrides, alphaKey));
+
+        clickElement(render(), "git-auto-fetch-0");
+        assert.equal(latestMutation().method, "settings.update");
+        assert.deepEqual(latestMutation().params.patch, { gitAutoFetchMinutes: 0 });
+        selected(render(), "git-auto-fetch-0");
+        clickProjectMode(`${modePrefix}-custom`, { mode: "custom", minutes: 15 });
+        clickElement(render(), "git-auto-fetch-reset");
+        assert.equal(latestMutation().method, "settings.reset_machine");
+        assert.deepEqual(latestMutation().params, { key: "gitAutoFetchMinutes" });
+        selected(render(), "git-auto-fetch-15");
+
+        const peer = "gpu-box";
+        const peerKey = `${peer}::/tmp/peer-repo`;
+        core.mutateState((d) => {
+          d.projects[peerKey] = { key: peerKey, name: "peer-repo", folder: "/tmp/peer-repo", machine: peer };
+        });
+        view.targetMachine = peer;
+        clickElement(render(), "git-auto-fetch-15");
+        assert.deepEqual(latestMutation().params, { machine: peer, patch: { gitAutoFetchMinutes: 15 } });
+        clickElement(render(), "pc-fetch-mode-0-off");
+        assert.deepEqual(latestMutation().params, {
+          machine: peer,
+          patch: { projectGitAutoFetchOverrides: { "local::/tmp/peer-repo": { mode: "off" } } },
+        });
+        clickElement(render(), "git-auto-fetch-reset");
+        assert.equal(latestMutation().method, "settings.reset_machine");
+        assert.deepEqual(latestMutation().params, { machine: peer, key: "gitAutoFetchMinutes" });
+      } finally {
+        view.close?.();
+      }
+    }
+  });
+});

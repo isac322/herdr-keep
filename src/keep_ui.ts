@@ -1816,11 +1816,18 @@ export function zedDisclosureHeader(
     enabled,
     allow: spec.allow,
     meta: spec.meta,
+    onHover: spec.onHover
+      ? (hovered: boolean, m: UiActionMeta) => spec.onHover?.(hovered, (m.cx ?? {}) as Context)
+      : null,
     onToggle: (_nextExpanded: boolean, m: UiActionMeta) => spec.onToggle((m.cx ?? {}) as Context),
   });
   let out = el.id(spec.id).role("button").aria_selected(spec.expanded);
   if (spec.label) out = out.accessibility_label(spec.label);
-  if (spec.onHover) out = out.on_hover(spec.onHover);
+  if (spec.onHover) {
+    out = out.on_hover((hov, cx) => {
+      prim.invoke("hover", { value: Boolean(hov) }, { cx, source: "user" });
+    });
+  }
   if (enabled) {
     if (spec.stopProp) {
       out = out.on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
@@ -2439,6 +2446,8 @@ export function zedInputField(
   cx: KeepCx | Context | null = null,
   {
     id = null,
+    label = null,
+    placeholder = null,
     quiet = false,
     invalid = false,
     focused = null,
@@ -2454,6 +2463,8 @@ export function zedInputField(
     flex = false,
   }: {
     id?: string | null;
+    label?: string | null;
+    placeholder?: string | null;
     quiet?: boolean;
     invalid?: boolean;
     focused?: boolean | null;
@@ -2486,7 +2497,7 @@ export function zedInputField(
   if (hFull) el = el.h_full();
   else if (h != null) el = el.h(h);
   if (px != null) el = el.px(px);
-  if (id) registerTextFieldPrimitive(id, input, { cx, focused: isFocused, enabled });
+  if (id) registerTextFieldPrimitive(id, input, { cx, label, placeholder, focused: isFocused, enabled });
   return el;
 }
 
@@ -2494,6 +2505,8 @@ export function zedInputBar(
   c: ThemePalette,
   {
     id = null,
+    label = null,
+    placeholder = null,
     input,
     cx = null,
     h = 34,
@@ -2515,6 +2528,8 @@ export function zedInputBar(
     onKeyDown = null,
   }: {
     id?: string | null;
+    label?: string | null;
+    placeholder?: string | null;
     input: InputState;
     cx?: KeepCx | Context | null;
     h?: number;
@@ -2554,7 +2569,10 @@ export function zedInputBar(
   if (id) wrap = wrap.id(id);
   if (minW != null) wrap = wrap.min_w(minW);
   if (maxW != null) wrap = wrap.max_w(maxW);
-  const textPrim = id && input ? registerTextFieldPrimitive(id, input, { cx, focused: isFocused, onKeyDown }) : null;
+  const textPrim =
+    id && input
+      ? registerTextFieldPrimitive(id, input, { cx, label, placeholder, focused: isFocused, onKeyDown })
+      : null;
   if (onKeyDown) {
     wrap = wrap.on_key_down((ev, c2) =>
       textPrim

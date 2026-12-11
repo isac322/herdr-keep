@@ -1,0 +1,1279 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, test } from "bun:test";
+import { createUiDriver, nodeChildren, nodeHandler, nodeProps } from "./driver.mjs";
+
+let activeDrv = null;
+afterEach(() => {
+  activeDrv?.dispose({ checkLeaks: true });
+  activeDrv = null;
+});
+
+describe("Header, side/panel head, subtabs & cascade settle", () => {
+  test("3-(1): keep-panel-head active bar suppression, tab switching & hidden fast path", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, collectIds, clickElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    // --- (1) keep-panel-head: no #ph-active-bar green flash + tab switching + close + hidden fast path ---
+    {
+      const { view, cx } = mountView("keep-panel-head");
+      const tree = view.render(cx);
+      const ids = collectIds(tree);
+      assert.ok(!ids.includes("ph-active-bar"), "keep-panel-head must NOT render #ph-active-bar");
+      for (const tid of ["ph-tab-diff", "ph-tab-files", "ph-tab-details"]) clickElement(tree, tid);
+      clickElement(tree, "ph-close");
+      await flushAsync();
+      assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"));
+
+      resetLayout({ panelHidden: true });
+      assert.deepEqual(collectIds(view.render(cx)), [], "keep-panel-head hidden fast-path returns empty div");
+      resetLayout({ panelHidden: false });
+    }
+  });
+  test("3-(2): keep-side-head shortcut tooltip, justify_start lock & toggle", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, walkTree, collectIds, findById, collectTooltips, clickElement } = drv;
+    drv.seedWorkspace();
+    // --- (2) keep-side-head: toggle sidebar (with shortcut tooltip), prev/next thread, hidden fast path ---
+    {
+      const { view, cx } = mountView("keep-side-head");
+      const tree = view.render(cx);
+      const tips = collectTooltips(tree);
+      assert.ok(tips.get("side-toggle-btn")?.includes("⌘B"), "side-head uses buildShortcutMap() shortcut");
+      let hasJustifyStart = false;
+      walkTree(tree, (n) => {
+        if ("justify_start" in (nodeProps(n) || {})) hasJustifyStart = true;
+      });
+      assert.ok(hasJustifyStart, "keep-side-head left-aligns toggle button for 0.0px lock");
+      const navOrder = collectIds(tree).filter((id) =>
+        ["side-toggle-btn", "side-nav-back", "side-nav-fwd"].includes(id)
+      );
+      assert.deepEqual(
+        navOrder,
+        ["side-toggle-btn", "side-nav-back", "side-nav-fwd"],
+        "keep-side-head places toggle at left edge before back/fwd"
+      );
+      const animNode = findById(tree, "side-head-anim").node;
+      assert.ok(
+        !collectIds(animNode).includes("side-toggle-btn"),
+        "side-toggle-btn stays outside side-head-anim slide container"
+      );
+      clickElement(tree, "side-nav-back");
+      clickElement(tree, "side-nav-fwd");
+      clickElement(tree, "side-toggle-btn");
+      assert.ok(host.runs.some((r) => r.cmd === "tab.prev"));
+      assert.ok(host.runs.some((r) => r.cmd === "tab.next"));
+
+      resetLayout({ sideHidden: true });
+      assert.deepEqual(collectIds(view.render(cx)), [], "keep-side-head hidden fast-path returns empty div");
+      resetLayout({ sideHidden: false });
+    }
+  });
+  test("3-(3): keep-header tooltips, breadcrumb, popup toggle both orders & inline rename", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const {
+      host,
+      resetLayout,
+      mountView,
+      core,
+      collectIds,
+      findById,
+      collectTooltips,
+      clickElement,
+      assertPopupToggleBothOrders,
+    } = drv;
+    drv.seedWorkspace();
+    // --- (3) keep-header: all buttons, window controls, breadcrumb (regular dialog), popup toggles BOTH orders ---
+    {
+      const { view, cx } = mountView("keep-header");
+      const getTree = () => view.render(cx);
+      const tree = getTree();
+      const tips = collectTooltips(tree);
+      assert.ok(tips.get("hdr-pin")?.includes("⌥⌘P"));
+      assert.ok(tips.get("hdr-snooze")?.includes("⌥⌘Z"));
+      assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
+      assert.ok(tips.get("hdr-panel-toggle")?.includes("⇧⌘B"));
+
+      // Popup toggles on header buttons: hdr-more, hdr-snooze
+      assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
+      assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
+
+      // Double-click title opens inline rename InputState & commits title into keep.state
+      clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });
+      const renIds = collectIds(getTree());
+      assert.ok(
+        renIds.includes("hdr-rename-ok") && renIds.includes("hdr-rename-cancel"),
+        "Double-clicking hdr-thread-title-btn opens inline rename controls"
+      );
+      assert.ok(view._renameInput, "Double-clicking hdr-thread-title-btn creates _renameInput");
+      view._renameInput.set_value("Renamed Active Thread");
+      view._renameInput.emit("submit", {}, cx);
+      assert.equal(
+        core.getState().sessions.tb1?.title,
+        "Renamed Active Thread",
+        "Submitting inline rename updates thread title"
+      );
+      assert.equal(core.getState().sessions.tb1?.titleSource, "manual");
+      assert.equal(view._renameInput, null, "Submitting inline rename releases InputState immediately");
+
+      // Non-scratch breadcrumb opens Project Home view (instead of keep-new-thread dialog)
+      const preOv = host.overlays.length;
+      clickElement(getTree(), "hdr-project-crumb");
+      assert.equal(
+        host.overlays.length,
+        preOv,
+        "hdr-project-crumb opens Project Home without spawning modal/dialog overlay"
+      );
+      assert.equal(core.isProjectHomeOpen(), true, "hdr-project-crumb opens Project Home");
+      assert.ok(
+        host.runs.some(
+          (r) => r.cmd === "layout.select" && r.args?.stack === "work-content" && r.args?.child === "project-home"
+        ),
+        "openProjectHome selects project-home inside work-content"
+      );
+      core.closeProjectHome();
+      assert.equal(core.isProjectHomeOpen(), false, "closeProjectHome restores active-tab");
+
+      core.updateSettings({ uxGroupAttention: true });
+      clickElement(getTree(), "hdr-primary-act");
+
+      // Responsive headerBucket via keep-header-root.on_size_change (xs < 540, sm < 680, md)
+      const hdrRoot = findById(getTree(), "keep-header-root").node;
+      assert.equal(typeof nodeHandler(hdrRoot, "size_change"), "function", "keep-header-root wires on_size_change");
+      nodeHandler(hdrRoot, "size_change")({ width: 500, height: 42 }, cx);
+      assert.equal(view.headerBucket, "xs", "width < 540 sets headerBucket='xs'");
+      const xsIds = collectIds(getTree());
+      assert.ok(!xsIds.includes("hdr-primary-act"), "xs width hides hdr-primary-act");
+      assert.ok(xsIds.includes("hdr-settle"), "xs width falls back to hdr-settle icon");
+      nodeHandler(hdrRoot, "size_change")({ width: 800, height: 42 }, cx);
+      assert.equal(view.headerBucket, "md", "width >= 680 restores headerBucket='md'");
+      core.updateSettings({ uxGroupAttention: false });
+
+      for (const id of [
+        "hdr-pin",
+        "hdr-settle",
+        "hdr-split-term",
+        "hdr-panel-toggle",
+        "hdr-pr-0",
+        "hdr-win-min",
+        "hdr-win-max",
+        "hdr-win-close",
+      ]) {
+        clickElement(getTree(), id);
+      }
+      assert.ok(host.openedUrls.includes("https://github.com/org/repo/pull/42"), "hdr-pr-0 opens the tracked PR");
+      resetLayout({ sideHidden: true });
+      clickElement(getTree(), "hdr-show-sidebar");
+      resetLayout({ sideHidden: false });
+      // Restore tb1 back to active shelf after exercising hdr-pin / hdr-settle
+      core.unpinThread("tb1", true);
+      core.unsettleThread("tb1");
+    }
+  });
+  test("3-(17a): keep-header hug-text shrink & responsive sm/xs buckets", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, seedWorkspace, mountView, core, findById, collectText } = drv;
+    drv.seedWorkspace();
+    // --- (17) Header hug-text shrink + Settings scroll stability & animated reveals ---
+    {
+      seedWorkspace();
+      core.updateSettings({ ...core.DEFAULT_SETTINGS });
+
+      // Header: hdr-thread-title-btn hugs short title (flex_initial + flex: false wrap) and hdr-project-crumb keeps flex_none
+      const { view: hdrWView, cx: hdrWCx } = mountView("keep-header");
+      const hdrWTree = hdrWView.render(hdrWCx);
+      const titleBtn = findById(hdrWTree, "hdr-thread-title-btn").node;
+      assert.ok(titleBtn, "hdr-thread-title-btn exists");
+      assert.equal(
+        "flex_initial" in nodeProps(titleBtn),
+        true,
+        "hdr-thread-title-btn uses flex_initial so short title hugs text"
+      );
+      assert.equal("flex_1" in nodeProps(titleBtn), false, "hdr-thread-title-btn must NOT use flex_1");
+      const titleWrap = nodeChildren(titleBtn)[0];
+      assert.ok(
+        titleWrap && !("flex_1" in nodeProps(titleWrap)),
+        "hdr-thread-title-btn inner text wrap must NOT use flex_1"
+      );
+      const projCrumb = findById(hdrWTree, "hdr-project-crumb").node;
+      assert.ok(
+        projCrumb && "flex_none" in nodeProps(projCrumb),
+        "hdr-project-crumb uses flex_none in md so long titles never collapse it"
+      );
+      const projTextWrap = nodeChildren(projCrumb).find((ch) => nodeProps(ch)?.max_w != null);
+      assert.ok(
+        projTextWrap && !("flex_1" in nodeProps(projTextWrap)),
+        "hdr-project-crumb inner text wrap sets flex:false"
+      );
+      const projCrumbJson = JSON.stringify(projCrumb);
+      assert.equal(
+        projCrumbJson.includes("harness-") ||
+          projCrumbJson.includes("omo-native.svg") ||
+          projCrumbJson.includes("terminal.svg"),
+        false,
+        "hdr-project-crumb must NOT render harness/agent icon inside project breadcrumb"
+      );
+      assert.ok(findById(hdrWTree, "hdr-thread-agent").node, "hdr-thread-agent renders after '/' in md width");
+      assert.ok(collectText(hdrWTree).includes("feat/ui"), "Branch pill renders in md width");
+
+      // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial, hdr-thread-agent stays visible, branch pill is omitted
+      const hdrRootNode = findById(hdrWTree, "keep-header-root").node;
+      nodeHandler(hdrRootNode, "size_change")({ width: 600, height: 42 }, hdrWCx);
+      assert.equal(hdrWView.headerBucket, "sm", "width=600 switches headerBucket='sm'");
+      const hdrSmTree = hdrWView.render(hdrWCx);
+      const projCrumbSm = findById(hdrSmTree, "hdr-project-crumb").node;
+      assert.equal("flex_initial" in nodeProps(projCrumbSm), true, "hdr-project-crumb uses flex_initial in sm width");
+      assert.equal("flex_none" in nodeProps(projCrumbSm), false, "hdr-project-crumb omits flex_none in sm width");
+      assert.ok(findById(hdrSmTree, "hdr-thread-agent").node, "hdr-thread-agent remains visible in sm width");
+      assert.equal(
+        collectText(hdrSmTree).includes("feat/ui"),
+        false,
+        "Branch pill is omitted in sm width to preserve thread title"
+      );
+      // Narrow xs width (< 540): hdr-thread-agent hides to protect thread title from collapsing
+      nodeHandler(hdrRootNode, "size_change")({ width: 480, height: 42 }, hdrWCx);
+      assert.equal(hdrWView.headerBucket, "xs", "width=480 switches headerBucket='xs'");
+      const hdrXsTree = hdrWView.render(hdrWCx);
+      assert.equal(Boolean(findById(hdrXsTree, "hdr-thread-agent").node), false, "hdr-thread-agent hides in xs width");
+      nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
+      hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
+      const hdrRenameTree = hdrWView.render(hdrWCx);
+      assert.ok(
+        findById(hdrRenameTree, "hdr-thread-agent").node,
+        "hdr-thread-agent stays anchored before rename input during inline rename"
+      );
+      hdrWView.cancelRename?.(hdrWCx);
+      hdrWView.close?.();
+      host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    }
+  });
+  test("18: keep-subtabs Option A reveal, 3-button Cascade Settle & Distilled V2", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const {
+      host,
+      mkSessionView,
+      patchSessionView,
+      mountView,
+      core,
+      collectIds,
+      findById,
+      collectText,
+      clickElement,
+      hoverElement,
+    } = drv;
+    drv.seedWorkspace();
+    // --- (18) keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach ---
+    {
+      const savedTerminals = host.terminals;
+      const savedPanes = host.panes.map((p) => ({ ...p }));
+      const savedAgents = Array.isArray(host.agents) ? host.agents.map((a) => ({ ...a })) : host.agents;
+      const savedFocused = { ...host.focused };
+      const prevTb1Session18 = core.getState().sessions.tb1;
+      try {
+        host.terminals = [
+          { address: "term1", cwd: "/tmp/proj-a", status: "idle", state: "running" },
+          { address: "sub-a", cwd: "/tmp/proj-b", branch: "feat/x", state: "running" },
+          { address: "sub-b", cwd: "/tmp/proj-a", branch: "wt/fix", state: "finished" },
+        ];
+        core.mutateState((d) => {
+          d.sessions.tb1 = mkSessionView({
+            ...(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }),
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            shelf: "active",
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "sub-a",
+              sinceMs: null,
+            },
+            detachedFromTab: "tb-parent-0",
+            children: {
+              total: 2,
+              working: 1,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: true,
+              items: [
+                {
+                  address: "sub-a",
+                  rootTabId: "tb1",
+                  name: "worker-a",
+                  agent: "claude",
+                  cwd: "/tmp/proj-b",
+                  projectName: "proj-b",
+                  branch: "feat/x",
+                  status: "pending_approval",
+                  termState: "running",
+                  isCrossProject: true,
+                  isCrossWorktree: true,
+                  isDetached: false,
+                  depth: 1,
+                },
+                {
+                  address: "sub-b",
+                  rootTabId: "tb1",
+                  name: "helper-b",
+                  agent: "codex",
+                  cwd: "/tmp/proj-a",
+                  branch: "wt/fix",
+                  status: "idle",
+                  termState: "finished",
+                  isCrossProject: false,
+                  isCrossWorktree: true,
+                  isDetached: false,
+                  depth: 1,
+                },
+              ],
+            },
+            guards: {
+              canArchive: false,
+              canAutoUnload: false,
+              canAutoSettle: false,
+              settleNeedsCascadeConfirm: true,
+              activeChildCount: 2,
+            },
+          });
+        });
+
+        // A legacy peer can retain finished rows; only the live row gets a tab.
+        // Option A animates width 0 <-> 44 on an always-mounted reveal wrapper only when hovered.
+        const { view: subView, cx: subCx } = mountView("keep-subtabs");
+        let subTree = subView.render(subCx);
+        const subIds = collectIds(subTree);
+        assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
+        assert.ok(subIds.includes("subtab-actions-reveal-sub-a"));
+        const revClosed = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+        assert.equal(nodeProps(revClosed)?.w, 0, "unhovered reveal wrapper starts at w(0)");
+        assert.equal(nodeProps(revClosed)?.opacity, 0, "unhovered reveal wrapper starts at opacity(0)");
+        assert.equal(nodeProps(revClosed)?.spring?.[0], "width", "reveal wrapper carries spring('width')");
+        assert.ok(
+          nodeProps(revClosed)?.transitions?.some((tr) => tr[0] === "opacity"),
+          "reveal wrapper carries transition('opacity')"
+        );
+        assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
+
+        host.runs.length = 0;
+        clickElement(subTree, "subtab-child-0");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "sub-a"),
+          "clicking child subtab calls terminal.show"
+        );
+        clickElement(subTree, "subtab-detach-0");
+        assert.ok(
+          !host.runs.some((r) => r.cmd === "terminal.keep"),
+          "unhovered w(0) action button ignores stray clicks"
+        );
+        clickElement(subTree, "subtab-main");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
+          "clicking Main subtab restores pane"
+        );
+
+        // Hover expands reveal wrapper to w(44) + opacity(1); leaving animates back to w(0) + opacity(0)
+        hoverElement(subTree, "subtab-child-0", true);
+        subTree = subView.render(subCx);
+        const revOpen = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+        assert.equal(nodeProps(revOpen)?.w, 44, "hovered reveal wrapper expands to w(44)");
+        assert.equal(nodeProps(revOpen)?.opacity, 1, "hovered reveal wrapper fades to opacity(1)");
+        assert.equal(
+          nodeProps(findById(subTree, "subtab-actions-0")?.node)?.w,
+          44,
+          "inner action row locks width at 44px"
+        );
+        clickElement(subTree, "subtab-detach-0");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
+          "clicking Detach without another project Space promotes the child to a native tab"
+        );
+        hoverElement(subTree, "subtab-child-0", false);
+        subTree = subView.render(subCx);
+        const revOut = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+        assert.equal(nodeProps(revOut)?.w, 0, "hover exit shrinks reveal wrapper back to w(0)");
+        assert.equal(nodeProps(revOut)?.opacity, 0, "hover exit fades reveal wrapper back to opacity(0)");
+
+        // 3-button Cascade Settle confirm modal
+        const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
+          overlay: "ov-cascade-1",
+          title: "Settle with active sub-agents?",
+          message: "2 sub-agent(s) running",
+          secondaryLabel: "Leave running",
+          secondaryAction: { type: "settleCascade", tabId: "tb1", reason: "manual", cascade: "keep_children" },
+          confirmLabel: "Stop & settle",
+          destructive: true,
+          action: { type: "settleCascade", tabId: "tb1", reason: "manual", cascade: "kill_children" },
+        });
+        const cfTree = cfView.render(cfCx);
+        const cfIds = collectIds(cfTree);
+        assert.ok(
+          cfIds.includes("confirm-cancel") && cfIds.includes("confirm-secondary") && cfIds.includes("confirm-ok"),
+          "Cascade confirm renders 3 buttons"
+        );
+        clickElement(cfTree, "confirm-secondary");
+
+        // Distilled V2 sidebar renders subCount + child badge & preserves working-parent child attention badge and compact height
+        core.unsettleThread("tb1");
+        host.terminals[0].status = "working";
+        for (const p of host.panes) {
+          if (p.tab === "tb1") p.status = "working";
+        }
+        if (Array.isArray(host.agents)) {
+          for (const a of host.agents) {
+            if (a.address === "term1") a.status = "working";
+          }
+        }
+        core.mutateState((d) => {
+          if (d.sessions?.tb1) {
+            d.sessions.tb1.ownActivity = "working";
+            d.sessions.tb1.isWorkingEffective = true;
+          }
+        });
+        const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
+        const sbTree = sbView.render(sbCx);
+        const sbTxt = collectText(sbTree).join(" ");
+        assert.ok(sbTxt.includes("sub") || sbTxt.includes("하위"), "keep-sidebar renders N sub indicator");
+        assert.ok(
+          sbTxt.includes("Sub: Input") || sbTxt.includes("하위: 입력"),
+          "working parent with child awaiting approval/input shows child attention badge"
+        );
+
+        // Ended reporting child keeps Sub: Err badge with zero child rows
+        const prevRecentFailTb1 = core.getState().sessions.tb1?.recentFailedChildren;
+        const prevChildrenTb1 = core.getState().sessions.tb1?.children;
+        core.mutateState((d) => {
+          if (d.sessions?.tb1) {
+            d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+              ownActivity: "idle",
+              effectiveActivity: "failed",
+              isWorkingEffective: false,
+              children: {
+                total: 0,
+                working: 0,
+                attention: 0,
+                failed: 0,
+                done: 0,
+                idle: 0,
+                hasActive: false,
+                hasCrossProject: false,
+                items: [],
+              },
+              recentFailedChildren: [{ address: "sub-err", status: "failed", termState: "finished" }],
+            });
+          }
+        });
+        const sbSubErrTree = sbView.render(sbCx);
+        const sbSubErrTxt = collectText(findById(sbSubErrTree, "th-item-tb1").node).join(" ");
+        assert.ok(
+          sbSubErrTxt.includes(core.t("sidebar.childFailedBadge")),
+          "ended reporting failed child shows Sub: Err badge on parent row"
+        );
+        assert.ok(
+          !/\b\d+\s+sub\b/.test(sbSubErrTxt) && !sbSubErrTxt.includes("하위:"),
+          "ended child leaves zero subCount rows"
+        );
+        core.mutateState((d) => {
+          if (d.sessions?.tb1) {
+            d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+              ownActivity: "working",
+              effectiveActivity: "pending_approval",
+              isWorkingEffective: true,
+              children: prevChildrenTb1,
+              recentFailedChildren: prevRecentFailTb1,
+            });
+          }
+        });
+        const compactWithChild = core.resolveSessionView(
+          { id: "tb1", name: "Main", active: true },
+          host.spaces[0],
+          core.getState().sessions.tb1,
+          { ...core.getSettings(), uxCompactRows: true },
+          core.getState(),
+          host.panes.filter((p) => p.tab === "tb1"),
+          new Map(host.terminals.map((t) => [t.address, t])),
+          new Map((host.agents || []).map((a) => [a.address, a]))
+        );
+        assert.equal(compactWithChild.isWorkingNow, true);
+        assert.equal(
+          sbView.cardRowHeight(compactWithChild, { ...core.getSettings(), uxCompactRows: true }),
+          58,
+          "cardRowHeight matches slimRow 58px height when uxCompactRows is true and children exist"
+        );
+        const compactWithoutChild = { ...compactWithChild, children: null };
+        assert.equal(
+          sbView.cardRowHeight(compactWithoutChild, { ...core.getSettings(), uxCompactRows: true }),
+          38,
+          "cardRowHeight returns 38px when uxCompactRows is true and no children exist"
+        );
+
+        // hdr-reattach shows when detachedFromTab is present
+        const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+        const hdrIds = collectIds(hdrView.render(hdrCx));
+        assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
+        assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
+
+        // Swapping background attention child from one terminal to another with identical effectiveActivity & counts triggers new child notice
+        host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
+        core.mutateState((d) => {
+          d.sessions.tb1 = mkSessionView({
+            ...d.sessions.tb1,
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "t-child-a",
+              sinceMs: null,
+            },
+            children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
+              items: [{ address: "t-child-a", status: "pending_approval", termState: "running", title: "Child A" }],
+            },
+          });
+        });
+        hdrView.render(hdrCx);
+        host.shared.set("keep.sessionNoticeSeen", { tb1: "child:pending_approval:t-child-a" });
+        core.mutateState((d) => {
+          d.sessions.tb1 = mkSessionView({
+            ...d.sessions.tb1,
+            ownActivity: "idle",
+            effectiveActivity: "pending_approval",
+            isWorkingEffective: false,
+            primaryAttention: {
+              kind: "pending_approval",
+              source: "child",
+              urgencyRank: 6,
+              elevatesInActive: true,
+              childAddress: "t-child-b",
+              sinceMs: null,
+            },
+            children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              done: 0,
+              idle: 0,
+              hasActive: true,
+              hasCrossProject: false,
+              items: [{ address: "t-child-b", status: "pending_approval", termState: "running", title: "Child B" }],
+            },
+          });
+        });
+        const preNotifyCount = host.notifications.length;
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.notifications.length > preNotifyCount,
+          "keep-header re-runs syncSessionNotices when attention child address changes despite identical counts"
+        );
+        assert.equal(host.notifications.at(-1)?.action?.args?.terminal, "t-child-b");
+        assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "child:pending_approval:t-child-b");
+
+        // QA-05: keep-header syncSig re-runs syncSessionNotices when shelf/wake transitions to woke
+        core.mutateState((d) => {
+          d.sessions.tb1 = mkSessionView({
+            id: "tb1",
+            spaceId: "sp1",
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            shelf: "snoozed",
+            snoozedUntil: Date.now() + 60_000,
+            primaryAttention: null,
+            wake: null,
+          });
+        });
+        hdrView.render(hdrCx);
+        host.shared.set("keep.sessionNoticeSeen", { tb1: "snoozed" });
+        core.mutateState((d) => {
+          d.sessions.tb1 = mkSessionView({
+            id: "tb1",
+            spaceId: "sp1",
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            shelf: "active",
+            snoozedUntil: null,
+            wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+            primaryAttention: {
+              kind: "woke",
+              source: "system",
+              urgencyRank: 3,
+              elevatesInActive: true,
+              childAddress: null,
+              sinceMs: null,
+            },
+          });
+        });
+        const preWokeCount = host.notifications.length;
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.notifications.length > preWokeCount,
+          "QA-05: keep-header syncSig changes when shelf/wake transitions to woke"
+        );
+        assert.equal(host.notifications.at(-1)?.keep?.status, "woke");
+        assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "woke:1");
+
+        subView.close?.();
+        cfView.close?.();
+        sbView.close?.();
+        hdrView.close?.();
+        console.log("PASS (18): keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach");
+      } finally {
+        host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+        host.terminals = savedTerminals;
+        host.panes = savedPanes;
+        host.agents = savedAgents;
+        host.focused = savedFocused;
+        core.mutateState((d) => {
+          if (prevTb1Session18) d.sessions.tb1 = prevTb1Session18;
+          else delete d.sessions.tb1;
+        });
+      }
+    }
+  });
+  test("20: remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mkSessionView, mountView, core, findById, collectText, clickElement, hoverElement, flushAsync } = drv;
+    drv.seedWorkspace();
+    // ---------------------------------------------------------------------------
+    // 20. Remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig
+    // ---------------------------------------------------------------------------
+    {
+      const savedSpaces = host.spaces;
+      const savedPanes = host.panes;
+      const savedTerminals = host.terminals;
+      const savedFocused = host.focused;
+      const savedLayout = host.layout;
+      try {
+        const wtNames = ["issue-173", "issue-231", "issue-244", "issue-245", "issue-246", "issue-247"];
+        host.spaces = [
+          {
+            id: "mbp/sp1",
+            name: "herdr-keep",
+            folder: "/work/repo",
+            machine: "mbp",
+            active: true,
+            tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+          },
+        ];
+        host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+        host.terminals = [
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+          ...wtNames.map((name, i) => ({
+            address: `mbp/t-sub-${i + 1}`,
+            parent: "mbp/t-lead",
+            name,
+            title: name,
+            cwd: `/work/repo/.worktrees/${name}`,
+            branch: i === 0 ? "feat/custom-ctx" : name,
+            isCrossWorktree: true,
+            state: "running",
+            status: "working",
+            program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+          })),
+        ];
+
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+        core.mutateState((d) => {
+          d.sessions = {};
+        });
+
+        const { view: subView, cx: subCx } = mountView("keep-subtabs");
+        const tree0 = subView.render(subCx);
+        const subTexts = collectText(tree0);
+        for (const name of wtNames) {
+          assert.ok(subTexts.includes(name), `keep-subtabs renders worktree child name ${name}`);
+        }
+        // Option A suppresses redundant branch label when branch === name, and shows distinct branch inline
+        assert.ok(subTexts.includes("feat/custom-ctx"), "distinct branch renders inline");
+        assert.equal(subTexts.filter((tVal) => tVal === "issue-231").length, 1, "identical branch is suppressed once");
+
+        // subtab-main is pinned anchor outside keep-subtabs-strip; initial Main render does not scroll child strip
+        const strip0 = findById(tree0, "keep-subtabs-strip")?.node;
+        assert.ok(!findById(strip0, "subtab-main")?.node, "subtab-main lives outside scrollable keep-subtabs-strip");
+        assert.ok(
+          findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node,
+          "pinned main anchor + divider exist"
+        );
+        assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
+
+        // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
+        const revealWidths = (tree) =>
+          wtNames.map((_, i) => nodeProps(findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node)?.w);
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
+        const tActiveB = subView.render(subCx);
+        assert.deepEqual(
+          revealWidths(tActiveB),
+          [0, 0, 0, 0, 0, 0],
+          "active tab alone leaves every reveal wrapper at w(0)"
+        );
+        hoverElement(tActiveB, "subtab-child-1", true);
+        const tHoverB = subView.render(subCx);
+        assert.deepEqual(
+          revealWidths(tHoverB),
+          [0, 44, 0, 0, 0, 0],
+          "hovering active child B sets only B reveal wrapper to w(44)"
+        );
+        const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
+        assert.equal(nodeProps(revB)?.spring?.[0], "width", "B uses unified LTI spring width");
+        assert.equal(nodeProps(revB)?.spring?.[1]?.response, 150, "B spring response = 150");
+        assert.equal(nodeProps(revB)?.spring?.[1]?.damping, 1, "B spring damping = 1");
+        assert.equal(
+          nodeProps(findById(tHoverB, "subtab-actions-1")?.node)?.w,
+          44,
+          "B inner slot has constant width 44px"
+        );
+        hoverElement(tHoverB, "subtab-child-2", true);
+        const tHoverC = subView.render(subCx);
+        assert.deepEqual(
+          revealWidths(tHoverC),
+          [0, 0, 44, 0, 0, 0],
+          "moving hover B->C switches target cleanly to [0, 0, 44, ...]"
+        );
+        const revC = findById(tHoverC, "subtab-actions-reveal-mbp/t-sub-3")?.node;
+        assert.equal(nodeProps(revC)?.spring?.[0], "width", "C uses identical LTI spring width");
+        assert.equal(nodeProps(revC)?.spring?.[1]?.response, 150, "C spring response = 150");
+        assert.equal(nodeProps(revC)?.spring?.[1]?.damping, 1, "C spring damping = 1");
+        // Late leave from B must NOT clear C's active hover slot
+        hoverElement(tHoverB, "subtab-child-1", false);
+        assert.deepEqual(
+          revealWidths(subView.render(subCx)),
+          [0, 0, 44, 0, 0, 0],
+          "stale leave from B preserves C hover state"
+        );
+        // Leaving C outside closes all reveal wrappers back to w(0)
+        hoverElement(tHoverC, "subtab-child-2", false);
+        assert.deepEqual(
+          revealWidths(subView.render(subCx)),
+          [0, 0, 0, 0, 0, 0],
+          "cursor leaving C outside strip closes all reveal wrappers"
+        );
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+
+        // Clicking the 6th child qualifies remote address & updates scroll_to_item(5) (0-based child index)
+        host.runs.length = 0;
+        clickElement(tree0, "subtab-child-5");
+        assert.ok(
+          host.runs.some(
+            (r) => r.cmd === "terminal.show" && r.args?.terminal === "mbp/t-sub-6" && r.args?.pane === "mbp/p1"
+          ),
+          "clicking 6th remote subtab calls terminal.show with mbp/t-sub-6"
+        );
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+        const tree1 = subView.render(subCx);
+        assert.equal(
+          subView.scroll.scrollToCalls.at(-1),
+          5,
+          "active shown change calls scroll_to_item(5) on child strip"
+        );
+
+        // Vertical mouse wheel & overflow step buttons scroll overflowing horizontal strip
+        const strip = findById(tree1, "keep-subtabs-strip")?.node;
+        assert.ok(typeof nodeHandler(strip, "scroll_wheel") === "function", "keep-subtabs-strip binds on_scroll_wheel");
+        subView.scroll._mockContentSize = { width: 960, height: 34 };
+        subView.scroll._mockViewportSize = { width: 420, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeOv = subView.render(subCx);
+        assert.ok(findById(treeOv, "subtabs-overflow-ctrls")?.node, "overflow renders right-side scroll controls");
+        assert.ok(findById(treeOv, "subtabs-overflow-count")?.node, "overflow renders +N hidden count badge");
+        const preCalls = subView.scroll.scrollToCalls.length;
+        clickElement(treeOv, "subtabs-scroll-right");
+        assert.ok(subView.scroll.scrollToCalls.length > preCalls, "clicking scroll-right button calls scroll_to_item");
+        const steppedRightIdx = subView.scroll.scrollToCalls.at(-1);
+        nodeHandler(strip, "scroll_wheel")({ delta: { x: 0, y: -40 }, delta_lines: { x: 0, y: -1 } }, subCx);
+        const scrolledRightIdx = subView.scroll.scrollToCalls.at(-1);
+        assert.ok(
+          scrolledRightIdx >= steppedRightIdx && scrolledRightIdx >= 2,
+          `wheel down targets overflowing tab index (got ${scrolledRightIdx})`
+        );
+        subView.scroll._mockOffset = { x: 420, y: 0 };
+        const treeOvScrolled = subView.render(subCx);
+        clickElement(treeOvScrolled, "subtabs-scroll-left");
+        assert.ok(
+          subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx,
+          "clicking scroll-left scrolls backward cleanly"
+        );
+
+        // Bounds-based stepScroll & +N badge with unequal tab widths measured via on_size_change on stable (tab.id, child.address) slot
+        const sampleWidths = [44, 44, 44, 44, 44, 216];
+        for (let i = 0; i < sampleWidths.length; i++) {
+          const slotNode = findById(treeOv, `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1}`)?.node;
+          assert.equal(
+            typeof nodeHandler(slotNode, "size_change"),
+            "function",
+            `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1} wires on_size_change`
+          );
+          nodeHandler(slotNode, "size_change")({ width: sampleWidths[i], height: 34 }, subCx);
+        }
+        // Total row = 5*(44+4) + 216 = 456; in 220px viewport at offX=0, first 5 fit (max right=236? wait: 4*48+44=236) -> wait let's check: 0..44, 48..92, 96..140, 144..188, 192..236
+        subView.scroll._mockContentSize = { width: 456, height: 34 };
+        subView.scroll._mockViewportSize = { width: 240, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeUnequal = subView.render(subCx);
+        const badgeNode = findById(treeUnequal, "subtabs-overflow-count")?.node;
+        assert.deepEqual(collectText(badgeNode), ["+1"], "unequal widths count only overflowing 6th tab");
+        subView.scroll.scrollToCalls.length = 0;
+        clickElement(treeUnequal, "subtabs-scroll-right");
+        assert.equal(
+          subView.scroll.scrollToCalls.at(-1),
+          5,
+          "stepScroll(1) jumps directly to first clipped tab index 5"
+        );
+
+        // Horizontal wheel timer uses retained ViewScope AsyncContext (not expired event c2)
+        // and keeps retrying until initial scroll movement is observed (> 48ms)
+        let subNotifyCalls = 0;
+        const origSubNotify = subCx.notify;
+        subCx.notify = () => {
+          subNotifyCalls++;
+          return origSubNotify?.();
+        };
+        const expiredWheelCx = {
+          ...subCx,
+          notify() {
+            throw new Error("horizontal wheel refresh must not invoke expired event Context");
+          },
+        };
+        const origScrollOffset = subView.scroll.offset.bind(subView.scroll);
+        let wheelOffsetReads = 0;
+        subView.scroll.offset = () => {
+          wheelOffsetReads++;
+          // Reads 1..3 (wheel handler + first 16ms + second 32ms checks) still see pre-layout x=0;
+          // 3rd check (64ms+) observes published x=220 and updates overflow controls.
+          return wheelOffsetReads <= 3 ? { x: 0, y: 0 } : { x: 220, y: 0 };
+        };
+        const stripUnequal = findById(treeUnequal, "keep-subtabs-strip")?.node;
+        nodeHandler(stripUnequal, "scroll_wheel")(
+          { delta: { x: -24, y: 0 }, delta_lines: { x: 0, y: 0 } },
+          expiredWheelCx
+        );
+        await flushAsync();
+        subView.scroll.offset = origScrollOffset;
+        subView.scroll._mockOffset = { x: 220, y: 0 };
+        assert.ok(
+          wheelOffsetReads >= 4 && subNotifyCalls >= 1,
+          `horizontal wheel keeps polling past 48ms until initial offset arrives (reads=${wheelOffsetReads}, notify=${subNotifyCalls})`
+        );
+        subCx.notify = origSubNotify;
+
+        // Removing children drops measured extent immediately even while _mockContentSize is still stale from previous layout
+        const fullTerminals = [...host.terminals];
+        host.terminals = [fullTerminals[0], fullTerminals[1], fullTerminals[2]];
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeReduced = subView.render(subCx);
+        assert.equal(
+          findById(treeReduced, "subtabs-overflow-ctrls")?.node ?? null,
+          null,
+          "removing children drops overflow controls on the same render despite stale _mockContentSize"
+        );
+
+        // Single oversized child hides dead step chevrons and keeps native horizontal scrollbar
+        host.terminals = [
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+          {
+            address: "mbp/t-sub-1",
+            parent: "mbp/t-lead",
+            name: "very-long-single-child-tab",
+            cwd: "/work/repo",
+            branch: "shared-parent-branch",
+            state: "running",
+            status: "working",
+          },
+        ];
+        host.panes = [
+          {
+            tab: "mbp/tb-wt",
+            pane: "mbp/p1",
+            terminal: "mbp/t-lead",
+            cwd: "/work/repo",
+            branch: "shared-parent-branch",
+            focused: true,
+          },
+        ];
+        subView.scroll._mockContentSize = { width: 420, height: 34 };
+        subView.scroll._mockViewportSize = { width: 200, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeSingleInit = subView.render(subCx);
+        nodeHandler(findById(treeSingleInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node, "size_change")(
+          { width: 420, height: 34 },
+          subCx
+        );
+        const treeSingle = subView.render(subCx);
+        assert.equal(
+          findById(treeSingle, "subtabs-overflow-ctrls")?.node ?? null,
+          null,
+          "single oversized child omits dead step chevrons"
+        );
+        const singleStripProps = nodeProps(findById(treeSingle, "keep-subtabs-strip")?.node) || {};
+        assert.ok(
+          "overflow_x_scrollbar" in singleStripProps,
+          "single oversized child retains draggable horizontal scrollbar"
+        );
+        const singleTexts = collectText(treeSingle);
+        assert.ok(singleTexts.includes("very-long-single-child-tab"), "single child name renders");
+        assert.ok(
+          !singleTexts.includes("shared-parent-branch"),
+          "PaneInfo.branch suppresses redundant matching child branch label"
+        );
+        host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+        host.terminals = [
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+          ...wtNames.map((name, i) => ({
+            address: `mbp/t-sub-${i + 1}`,
+            parent: "mbp/t-lead",
+            name,
+            title: name,
+            cwd: `/work/repo/.worktrees/${name}`,
+            branch: i === 0 ? "feat/custom-ctx" : name,
+            isCrossWorktree: true,
+            state: "running",
+            status: "working",
+            program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+          })),
+        ];
+
+        // Hover-controls hysteresis prevention: full slot width decides control visibility while viewport tracks actual shrunk width
+        host.terminals = [host.terminals[0], host.terminals[1], host.terminals[2]];
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+        subView.scroll._mockViewportSize = { width: 240, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeSlotInit = subView.render(subCx);
+        nodeHandler(findById(treeSlotInit, "keep-subtabs-strip-slot")?.node, "size_change")(
+          { width: 240, height: 34 },
+          subCx
+        );
+        nodeHandler(findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node, "size_change")(
+          { width: 100, height: 34 },
+          subCx
+        );
+        nodeHandler(findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-2")?.node, "size_change")(
+          { width: 100, height: 34 },
+          subCx
+        );
+        assert.equal(
+          findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+          null,
+          "200px total tabs in 240px slot keeps overflow controls hidden"
+        );
+        nodeHandler(findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node, "size_change")(
+          { width: 144, height: 34 },
+          subCx
+        );
+        subView.scroll._mockViewportSize = { width: 176, height: 34 };
+        assert.ok(
+          findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node,
+          "hover expanding total width to 244px (> 240px slot) shows overflow controls"
+        );
+        nodeHandler(findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node, "size_change")(
+          { width: 100, height: 34 },
+          subCx
+        );
+        assert.equal(
+          findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+          null,
+          "ending hover collapses overflow controls despite still-narrowed 176px strip viewport"
+        );
+
+        // Active-child auto-reveal schedules post-layout offset refresh via retained ViewScope
+        host.terminals = [
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+          ...wtNames.map((name, i) => ({
+            address: `mbp/t-sub-${i + 1}`,
+            parent: "mbp/t-lead",
+            name,
+            title: name,
+            cwd: `/work/repo/.worktrees/${name}`,
+            branch: i === 0 ? "feat/custom-ctx" : name,
+            isCrossWorktree: true,
+            state: "running",
+            status: "working",
+            program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+          })),
+        ];
+        const treeAutoInit = subView.render(subCx);
+        for (let i = 0; i < sampleWidths.length; i++) {
+          nodeHandler(findById(treeAutoInit, `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1}`)?.node, "size_change")(
+            { width: sampleWidths[i], height: 34 },
+            subCx
+          );
+        }
+        subView.scroll._mockViewportSize = { width: 176, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        subView.render(subCx);
+        let autoNotifyCalls = 0;
+        const prevAutoNotify = subCx.notify;
+        subCx.notify = () => {
+          autoNotifyCalls++;
+          return prevAutoNotify?.();
+        };
+        subView.scroll.scrollToCalls.length = 0;
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+        subView.render(subCx);
+        assert.equal(
+          subView.scroll.scrollToCalls.at(-1),
+          5,
+          "auto-reveal queues scroll_to_item(5) for offscreen active child"
+        );
+        subView.scroll._mockOffset = { x: 220, y: 0 };
+        await flushAsync();
+        assert.ok(autoNotifyCalls >= 1, "active-child auto-reveal schedules post-layout ViewScope overflow refresh");
+        subCx.notify = prevAutoNotify;
+
+        // Hovering keep-subtabs-strip-slot self-heals overflow state if offset changed after backoff
+        let hoverHealCalls = 0;
+        const healCx = {
+          ...subCx,
+          notify() {
+            hoverHealCalls++;
+          },
+        };
+        const slotAfterAuto = findById(subView.render(subCx), "keep-subtabs-strip-slot")?.node;
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        nodeHandler(slotAfterAuto, "hover")(true, healCx);
+        assert.ok(
+          hoverHealCalls >= 1,
+          "hovering keep-subtabs-strip-slot refreshes overflow controls after late offset change"
+        );
+
+        // Switching parent tab uses distinct subtab-slot IDs per (tab.id, child.address)
+        host.spaces = [
+          {
+            id: "mbp/sp1",
+            name: "herdr-keep",
+            folder: "/work/repo",
+            machine: "mbp",
+            active: true,
+            tabs: [
+              { id: "mbp/tb-wt", name: "Main", active: false },
+              { id: "mbp/tb-wt-2", name: "Second", active: true },
+            ],
+          },
+        ];
+        host.panes = [
+          { tab: "mbp/tb-wt-2", pane: "mbp/p2", terminal: "mbp/t-lead-2", cwd: "/work/repo", focused: true },
+        ];
+        host.terminals = [
+          { address: "mbp/t-lead-2", state: "running", status: "idle", cwd: "/work/repo" },
+          ...wtNames.map((name, i) => ({
+            address: `mbp/t-alt-${i + 1}`,
+            parent: "mbp/t-lead-2",
+            name,
+            title: name,
+            cwd: `/work/repo/.worktrees/${name}`,
+            branch: name,
+            isCrossWorktree: true,
+            state: "running",
+            status: "working",
+          })),
+        ];
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt-2", pane: "mbp/p2", shown: null };
+        const treeTab2Init = subView.render(subCx);
+        nodeHandler(findById(treeTab2Init, "keep-subtabs-strip-slot")?.node, "size_change")(
+          { width: 240, height: 34 },
+          subCx
+        );
+        for (let i = 0; i < sampleWidths.length; i++) {
+          const altSlot = findById(treeTab2Init, `subtab-slot-mbp/tb-wt-2::mbp/t-alt-${i + 1}`)?.node;
+          assert.ok(
+            altSlot,
+            `new parent tab renders distinct measurement ID subtab-slot-mbp/tb-wt-2::mbp/t-alt-${i + 1}`
+          );
+          nodeHandler(altSlot, "size_change")({ width: sampleWidths[i], height: 34 }, subCx);
+        }
+        subView.scroll._mockViewportSize = { width: 240, height: 34 };
+        subView.scroll._mockOffset = { x: 0, y: 0 };
+        const treeTab2Ov = subView.render(subCx);
+        const ovCountNode = findById(treeTab2Ov, "subtabs-overflow-count")?.node;
+        assert.deepEqual(
+          collectText(ovCountNode),
+          ["+1"],
+          "new parent tab populates fresh per-child measurements cleanly"
+        );
+        assert.equal(nodeProps(ovCountNode)?.rounded, 2, "Option B: subtabs-overflow-count uses rounded(2)");
+        assert.equal(
+          "border_1" in (nodeProps(ovCountNode) || {}),
+          false,
+          "Option B: subtabs-overflow-count omits border_1"
+        );
+        subView.scroll.scrollToCalls.length = 0;
+        clickElement(treeTab2Ov, "subtabs-scroll-right");
+        assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps to index 5 on switched parent tab");
+
+        host.spaces = [
+          {
+            id: "mbp/sp1",
+            name: "herdr-keep",
+            folder: "/work/repo",
+            machine: "mbp",
+            active: true,
+            tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+          },
+        ];
+        host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+        host.terminals = [
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+          ...wtNames.map((name, i) => ({
+            address: `mbp/t-sub-${i + 1}`,
+            parent: "mbp/t-lead",
+            name,
+            title: name,
+            cwd: `/work/repo/.worktrees/${name}`,
+            branch: i === 0 ? "feat/custom-ctx" : name,
+            isCrossWorktree: true,
+            state: "running",
+            status: "working",
+            program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+          })),
+        ];
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+
+        // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
+        host.layout = {
+          id: "root",
+          children: [
+            { id: "sidebar", hidden: false, px: 300 },
+            { id: "banner", hidden: true },
+            { id: "sub-tabs", hidden: true },
+            { id: "panel", hidden: true },
+          ],
+        };
+        core.mutateState((d) => {
+          d.sessions = {
+            "mbp/tb-wt": mkSessionView({
+              id: "mbp/tb-wt",
+              spaceId: "sp1",
+              machine: "mbp",
+              ownActivity: "idle",
+              effectiveActivity: "working",
+              isWorkingEffective: false,
+              shelf: "active",
+              children: {
+                total: 1,
+                working: 1,
+                attention: 0,
+                failed: 0,
+                done: 0,
+                idle: 0,
+                hasActive: true,
+                hasCrossProject: false,
+                items: [{ address: "mbp/t-sub-1", status: "working", termState: "running" }],
+              },
+            }),
+          };
+        });
+        const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+        host.runs.length = 0;
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+          "keep-header initial render shows sub-tabs when hidden=true"
+        );
+
+        // Simulate layout node staying hidden without state changing: syncSig detects subTabsNode.hidden!
+        host.runs.length = 0;
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+          "keep-header syncSig re-runs syncHostChrome when sub-tabs.hidden remains true"
+        );
+
+        // Now set sub-tabs.hidden = false, clear shown, and mark child termState = "finished"
+        host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+        host.layout.children[2].hidden = false;
+        host.terminals = [{ address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" }];
+        hdrView.render(hdrCx);
+        host.runs.length = 0;
+        core.mutateState((d) => {
+          d.sessions["mbp/tb-wt"].children.items[0].termState = "finished";
+        });
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
+          "keep-header syncSig detects child termState transition to finished and hides sub-tabs"
+        );
+
+        // Switching spaces with identical bare focused().tab ("tb-wt") & per-space tb.active triggers keep-header syncSig
+        core.mutateState((d) => {
+          d.sessions["mbp/tb-wt"].children.items[0].termState = "running";
+        });
+        host.spaces = [
+          {
+            id: "sp-local",
+            name: "local",
+            folder: "/tmp/local",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-wt", name: "Local", active: true }],
+          },
+          {
+            id: "mbp/sp1",
+            name: "herdr-keep",
+            folder: "/work/repo",
+            machine: "mbp",
+            active: false,
+            tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+          },
+        ];
+        host.panes = [
+          { tab: "tb-wt", pane: "p-loc", terminal: "t-loc", cwd: "/tmp/local" },
+          { tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
+        ];
+        host.terminals = [
+          { address: "t-loc", state: "running", status: "idle", cwd: "/tmp/local" },
+          { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+        ];
+        host.layout.children[2].hidden = true;
+        host.focused = { space: "sp-local", tab: "tb-wt", pane: "p-loc", shown: null };
+        host.runs.length = 0;
+        hdrView.render(hdrCx);
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+          false,
+          "local bare focus leaves sub-tabs hidden when local tab has no children"
+        );
+        host.spaces[0].active = false;
+        host.spaces[1].active = true;
+        host.focused = { space: "mbp/sp1", tab: "tb-wt", pane: "mbp/p1", shown: null };
+        host.runs.length = 0;
+        hdrView.render(hdrCx);
+        assert.ok(
+          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+          "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab and constant sub-tabs.hidden"
+        );
+
+        subView.close?.();
+        hdrView.close?.();
+        console.log("PASS (20): remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig");
+      } finally {
+        host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+        host.spaces = savedSpaces;
+        host.panes = savedPanes;
+        host.terminals = savedTerminals;
+        host.focused = savedFocused;
+        host.layout = savedLayout;
+        core.mutateState((d) => {
+          delete d.sessions["mbp/tb-wt"];
+        });
+      }
+    }
+  });
+});

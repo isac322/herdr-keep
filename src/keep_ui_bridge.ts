@@ -206,7 +206,7 @@ export class KeepClientQaTransport implements QaBridgeTransport {
   connect(meta: QaBridgePeerMeta, onRequest: (req: QaBridgeIncomingRequest) => Promise<unknown>): void {
     this._meta = { ...meta };
     this._onRequest = onRequest;
-    this._client.connect();
+    this._client.connect().catch(() => {});
   }
 
   sendState(patch: Partial<QaBridgePeerMeta>): void {
@@ -268,6 +268,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
   // Frame-local collection scratch state
   private _building: CommittedQaNode[] = [];
   private _buildingById = new Map<string, number>();
+  private _duplicateIds: string[] = [];
   private _inertStack: boolean[] = [];
   private _collapsedStack: boolean[] = [];
   private _hoverStack: Array<string | null> = [];
@@ -350,10 +351,15 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     return this._lastFrameMs;
   }
 
+  get duplicateIds(): string[] {
+    return [...this._duplicateIds];
+  }
+
   beginFrame(): void {
     this._renderEpoch += 1;
     this._building = [];
     this._buildingById.clear();
+    this._duplicateIds.length = 0;
     this._inertStack.length = 0;
     this._collapsedStack.length = 0;
     this._hoverStack.length = 0;
@@ -427,6 +433,15 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     };
     const prevIdx = this._buildingById.get(node.id);
     if (prevIdx !== undefined) {
+      if (!this._duplicateIds.includes(node.id)) {
+        this._duplicateIds.push(node.id);
+        this._transport.sendEvent("duplicate_id", {
+          id: node.id,
+          mod: this._meta.mod,
+          instanceId: this._meta.instanceId,
+          renderEpoch: this._renderEpoch,
+        });
+      }
       this._building[prevIdx] = entry;
     } else {
       this._buildingById.set(node.id, this._building.length);
@@ -537,6 +552,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       renderEpoch: this._renderEpoch,
       frameRenderMs: Number(this._lastFrameMs.toFixed(3)),
       nodes: this._committed.map((n) => this._withRef(n.snapshot)),
+      ...(this._duplicateIds.length > 0 ? { duplicateIds: [...this._duplicateIds] } : {}),
     };
   }
 
@@ -612,35 +628,6 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     if (!s.visible) {
       return errResult("NODE_NOT_VISIBLE", `Node '${targetId}' is not visible`);
     }
-    if (s.requiresHover && params.action !== "hover") {
-      const hoverKey = s.hoverParentId || s.id;
-      if (!this._hoveredIds.has(hoverKey) && !this._hoveredIds.has(s.id)) {
-        if (params.revealHover) {
-          this._hoveredIds.add(hoverKey);
-          const parentEntry = this._committedById.get(hoverKey);
-          parentEntry?.handlers.onHover?.(true, {
-            stop_propagation: () => {},
-            notify: () => {
-              try {
-                this._notify?.();
-              } catch {}
-            },
-          });
-        } else {
-          return errResult("NOT_VISIBLE_UNTIL_HOVERED", `Node '${targetId}' requires hovering '${hoverKey}' first`);
-        }
-      }
-    }
-    if (s.confirmRequired && (params.source ?? "agent") === "agent" && !params.allowConfirm) {
-      return errResult(
-        "CONFIRM_REQUIRED",
-        `Node '${targetId}' requires allowConfirm=true because it is destructive/confirm-gated`
-      );
-    }
-    const allowDisabled = params.action === "hover" || params.action === "focus" || params.action === "blur";
-    if (!allowDisabled && !s.enabled) {
-      return errResult("NODE_DISABLED", `Node '${targetId}' is disabled`);
-    }
 
     const synthCx: Record<string, any> = {
       stop_propagation: () => {},
@@ -663,6 +650,34 @@ export class UiBridgeSession implements QaBridgeSessionLike {
         };
       },
     };
+
+    if (s.requiresHover && params.action !== "hover") {
+      const hoverKey = s.hoverParentId || s.id;
+      if (!this._hoveredIds.has(hoverKey) && !this._hoveredIds.has(s.id)) {
+        if (params.revealHover) {
+          this._hoveredIds.add(hoverKey);
+          const parentEntry = this._committedById.get(hoverKey);
+          if (parentEntry?.primitive) {
+            parentEntry.primitive.invoke("hover", { value: true }, { source: params.source ?? "agent", cx: synthCx });
+          } else {
+            parentEntry?.handlers.onHover?.(true, synthCx);
+          }
+        } else {
+          return errResult("NOT_VISIBLE_UNTIL_HOVERED", `Node '${targetId}' requires hovering '${hoverKey}' first`);
+        }
+      }
+    }
+    if (s.confirmRequired && (params.source ?? "agent") === "agent" && !params.allowConfirm) {
+      return errResult(
+        "CONFIRM_REQUIRED",
+        `Node '${targetId}' requires allowConfirm=true because it is destructive/confirm-gated`
+      );
+    }
+    const allowDisabled = params.action === "hover" || params.action === "focus" || params.action === "blur";
+    if (!allowDisabled && !s.enabled) {
+      return errResult("NODE_DISABLED", `Node '${targetId}' is disabled`);
+    }
+
     const h = entry.handlers;
     const ev = {
       button: params.action === "right_click" ? "right" : params.action === "middle_click" ? "middle" : "left",
@@ -689,6 +704,9 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       if (!inv.ok) {
         return { ok: false, error: inv.error || { code: "UI_BRIDGE_ERROR", message: "Primitive action failed" } };
       }
+      try {
+        this._notify?.();
+      } catch {}
       this._transport.sendEvent("act_completed", {
         id: s.id,
         action: params.action,
