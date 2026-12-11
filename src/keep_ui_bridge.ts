@@ -249,6 +249,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
   private _transport: QaBridgeTransport;
   private _meta: QaBridgePeerMeta;
   private _notify: (() => void) | null;
+  private _spawn: ((fn: (cx: Record<string, any>) => Promise<void> | void) => any) | null;
   private _treeVersion = 0;
   private _renderEpoch = 0;
   private _lastFrameMs = 0;
@@ -275,6 +276,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     visible?: boolean;
     transport: QaBridgeTransport;
     notify?: (() => void) | null;
+    spawn?: ((fn: (cx: Record<string, any>) => Promise<void> | void) => any) | null;
   }) {
     this._meta = {
       instanceId: opts.instanceId,
@@ -290,6 +292,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     };
     this._transport = opts.transport;
     this._notify = typeof opts.notify === "function" ? opts.notify : null;
+    this._spawn = typeof opts.spawn === "function" ? opts.spawn : null;
 
     const session = this;
     this.collector = {
@@ -614,12 +617,25 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       return errResult("NODE_DISABLED", `Node '${targetId}' is disabled`);
     }
 
-    const synthCx = {
+    const synthCx: Record<string, any> = {
       stop_propagation: () => {},
       notify: () => {
         try {
           this._notify?.();
         } catch {}
+      },
+      spawn: (fn: (cAsync: Record<string, any>) => Promise<void> | void) => {
+        if (typeof fn !== "function") return null;
+        if (this._spawn) return this._spawn(fn);
+        let canceled = false;
+        Promise.resolve()
+          .then(() => (canceled ? undefined : fn(synthCx)))
+          .catch(() => {});
+        return {
+          cancel: () => {
+            canceled = true;
+          },
+        };
       },
     };
     const h = entry.handlers;

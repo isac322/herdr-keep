@@ -2889,6 +2889,56 @@ try {
       assert.equal(pRes?.error?.code, "forbidden_peer", "E2E-24b: peer calling ui.instances gets forbidden_peer");
       peerConn.ws.close();
 
+      // herdr-keepd connect (SSH proxy) must enforce peer_hello and reject spoofed non-peer hello frames
+      const spoofedConnect = await new Promise((resolve, reject) => {
+        const child = spawn(DAEMON_BIN, ["connect", "--no-autostart"], { env: ubEnv, stdio: ["pipe", "pipe", "pipe"] });
+        let outText = "";
+        let errText = "";
+        child.stdout.on("data", (d) => {
+          outText += d.toString("utf8");
+        });
+        child.stderr.on("data", (d) => {
+          errText += d.toString("utf8");
+        });
+        child.once("error", reject);
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          reject(new Error(`E2E-24b connect proxy check timed out (stderr=${errText})`));
+        }, 10000);
+        child.stdin.write(
+          `${JSON.stringify({
+            type: "hello",
+            id: "spoof-1",
+            client: { kind: "ui-cli", name: "spoof", schema_version: 2, subscribe_events: false },
+          })}\n${JSON.stringify({ type: "req", id: "spoof-ui", method: "ui.instances", params: {} })}\n`
+        );
+        child.stdin.end();
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code, outText, errText });
+        });
+      });
+      assert.notEqual(spoofedConnect.code, 0, "E2E-24b: connect proxy rejects non-peer hello with non-zero exit");
+      const spoofLines = spoofedConnect.outText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => JSON.parse(s));
+      assert.equal(spoofLines[0]?.type, "peer_welcome");
+      assert.equal(spoofLines[0]?.ok, false);
+      assert.equal(
+        spoofLines[0]?.error?.code,
+        "peer_handshake_required",
+        "E2E-24b: connect proxy rejects spoofed hello with peer_handshake_required"
+      );
+      assert.equal(
+        spoofLines.some((f) => f.id === "spoof-ui"),
+        false,
+        "E2E-24b: connect proxy never forwards subsequent ui.* requests after rejected frame 1"
+      );
+
       // Mock ui-bridge peer registers & answers CLI roundtrips
       let treeVer = 1;
       const bridgeConn1 = await openWs(ubWsCfg.url);

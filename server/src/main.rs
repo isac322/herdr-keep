@@ -623,6 +623,27 @@ async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
     0
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectFrame1Check {
+    PeerHello,
+    Rejected { id: Value },
+}
+
+fn classify_connect_frame1(raw_trimmed: &str) -> ConnectFrame1Check {
+    match serde_json::from_str::<Value>(raw_trimmed) {
+        Ok(Value::Object(map)) => {
+            if map.get("type").and_then(|v| v.as_str()) == Some("peer_hello") {
+                ConnectFrame1Check::PeerHello
+            } else {
+                ConnectFrame1Check::Rejected {
+                    id: map.get("id").cloned().unwrap_or(Value::Null),
+                }
+            }
+        }
+        Ok(_) | Err(_) => ConnectFrame1Check::Rejected { id: Value::Null },
+    }
+}
+
 async fn run_connect(paths: DaemonPaths, no_autostart: bool) -> i32 {
     if let Err(e) =
         ensure_daemon_running(&paths, !no_autostart, &ServeLifecycleOpts::default()).await
@@ -630,6 +651,38 @@ async fn run_connect(paths: DaemonPaths, no_autostart: bool) -> i32 {
         eprintln!("{}", e);
         return 1;
     }
+    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+
+    // Enforce peer_hello as frame 1 before forwarding anything to daemon.sock so remote
+    // SSH callers cannot impersonate a local client and bypass ConnContext::is_peer checks.
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        match stdin_reader.read_line(&mut first_line).await {
+            Ok(0) => return 0,
+            Ok(_) if first_line.trim().is_empty() => continue,
+            Ok(_) => break,
+            Err(_) => return 1,
+        }
+    }
+    if let ConnectFrame1Check::Rejected { id } = classify_connect_frame1(first_line.trim()) {
+        let err = json!({
+            "type": "peer_welcome",
+            "id": id,
+            "ok": false,
+            "error": {
+                "code": "peer_handshake_required",
+                "message": "herdr-keepd connect requires frame 1 to be peer_hello"
+            }
+        });
+        let mut msg = serde_json::to_string(&err).unwrap_or_default();
+        msg.push('\n');
+        let _ = stdout.write_all(msg.as_bytes()).await;
+        let _ = stdout.flush().await;
+        return 1;
+    }
+
     let stream = match platform::connect_local(&paths.daemon_sock_path).await {
         Ok(s) => s,
         Err(e) => {
@@ -638,9 +691,10 @@ async fn run_connect(paths: DaemonPaths, no_autostart: bool) -> i32 {
         }
     };
     let (sock_r, mut sock_w) = platform::split_client(stream);
-    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    if sock_w.write_all(first_line.as_bytes()).await.is_err() || sock_w.flush().await.is_err() {
+        return 1;
+    }
     let mut sock_reader = BufReader::new(sock_r);
-    let mut stdout = tokio::io::stdout();
 
     let t1 = tokio::spawn(async move {
         let mut line = String::new();
@@ -1214,5 +1268,25 @@ mod tests {
         std::fs::write(&paths.ws_json_path, b"{\"port\":1234}\n").expect("write ws.json");
         assert!(daemon_is_ready(&paths).await);
         accept_connections.abort();
+    }
+
+    #[test]
+    fn connect_frame1_requires_peer_hello() {
+        assert_eq!(
+            classify_connect_frame1(r#"{"type":"peer_hello","id":"p1"}"#),
+            ConnectFrame1Check::PeerHello
+        );
+        assert_eq!(
+            classify_connect_frame1(
+                r#"{"type":"hello","id":"spoof-1","client":{"kind":"ui-cli"}}"#
+            ),
+            ConnectFrame1Check::Rejected {
+                id: json!("spoof-1")
+            }
+        );
+        assert_eq!(
+            classify_connect_frame1("not-json"),
+            ConnectFrame1Check::Rejected { id: Value::Null }
+        );
     }
 }

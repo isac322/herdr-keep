@@ -14544,25 +14544,66 @@ assert.equal(
       assert.equal(view.collapsed.files, true);
     }
 
-    // 13. keep-files
+    // 13. keep-files (async spawn controls: files-up, files-refresh, and directory navigation)
     {
       resetLayout({ sideHidden: false, panelHidden: false, panelTab: "files", bannerHidden: false });
-      const { view, cx, transport } = await mountQaMod("keep-files");
-      const loc = view.activeLoc();
-      view.wasVisible = true;
-      view.cwd = loc.cwd;
-      view.machine = loc.on ?? null;
-      view.rootKey = loc.cwd ? `${loc.on || "local"}::${loc.cwd}` : "";
-      view.entries = ["README.md", "src/"];
-      view.render(cx);
-      const snap = await assertSnap(transport, "keep-files", 1);
-      assert.ok(
-        snap.nodes.some((n) => n.id === "keep-files-list"),
-        "27b (keep-files): virtual list present"
-      );
-      const selRes = await transport.act({ id: "keep-files-list", action: "select", value: "README.md" });
-      assert.equal(selRes.ok, true, "27b (keep-files): select entry");
-      core27.closeAllFileTabs("tb1");
+      const origRpcFiles = host.rpcHandler;
+      const origWsFiles = host.wsMockActive;
+      const fileRpcCalls = [];
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.files") {
+          fileRpcCalls.push(params.path);
+          if (params.path === "/tmp") {
+            return { cwd: "/tmp", entries: ["alpha/"], total: 1, hasMore: false, partial: false, error: null };
+          }
+          return {
+            cwd: params.path,
+            entries: ["README.md", "src/"],
+            total: 2,
+            hasMore: false,
+            partial: false,
+            error: null,
+          };
+        }
+        return origRpcFiles ? origRpcFiles(method, params) : {};
+      };
+      try {
+        const { view, cx, transport } = await mountQaMod("keep-files");
+        const loc = view.activeLoc();
+        view.wasVisible = true;
+        view.cwd = loc.cwd;
+        view.machine = loc.on ?? null;
+        view.rootKey = loc.cwd ? `${loc.on || "local"}::${loc.cwd}` : "";
+        view.entries = ["README.md", "src/"];
+        view.render(cx);
+        const snap = await assertSnap(transport, "keep-files", 1);
+        assert.ok(
+          snap.nodes.some((n) => n.id === "keep-files-list"),
+          "27b (keep-files): virtual list present"
+        );
+        const selRes = await transport.act({ id: "keep-files-list", action: "select", value: "README.md" });
+        assert.equal(selRes.ok, true, "27b (keep-files): select entry");
+        const upRes = await transport.act({ id: "files-up", action: "click" });
+        assert.equal(upRes.ok, true, "27b (keep-files): files-up click with spawn");
+        await flushAsync();
+        assert.equal(view.cwd, "/tmp", "27b (keep-files): files-up navigates to parent dir");
+        view.render(cx);
+        const dirRes = await transport.act({ id: "keep-files-list", action: "select", value: "alpha/" });
+        assert.equal(dirRes.ok, true, "27b (keep-files): select directory with spawn");
+        await flushAsync();
+        assert.equal(view.cwd, "/tmp/alpha", "27b (keep-files): directory click navigates via spawn");
+        view.render(cx);
+        const callsBeforeRefresh = fileRpcCalls.length;
+        const refRes = await transport.act({ id: "files-refresh", action: "click" });
+        assert.equal(refRes.ok, true, "27b (keep-files): files-refresh click with spawn");
+        await flushAsync();
+        assert.ok(fileRpcCalls.length > callsBeforeRefresh, "27b (keep-files): files-refresh triggers RPC");
+      } finally {
+        host.rpcHandler = origRpcFiles;
+        host.wsMockActive = origWsFiles;
+        core27.closeAllFileTabs("tb1");
+      }
     }
 
     // 14. keep-file-picker

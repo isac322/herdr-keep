@@ -72,6 +72,41 @@ function notifyQaSlot(slot: QaScopeSlot): void {
   }
 }
 
+function spawnQaSlot(slot: QaScopeSlot, fn: (cAsync: Record<string, any>) => Promise<void> | void): any {
+  if (slot.closed || typeof fn !== "function") return null;
+  const cAny = slot.cx as Record<string, any> | null | undefined;
+  if (cAny && typeof cAny.spawn === "function") {
+    try {
+      return cAny.spawn(async (cAsync: Record<string, any>) => {
+        if (slot.closed) return;
+        await fn(cAsync);
+      });
+    } catch {}
+  }
+  let canceled = false;
+  const fallbackCx: Record<string, any> = {
+    stop_propagation: () => {},
+    notify: () => notifyQaSlot(slot),
+    spawn: (nested: (cAsync: Record<string, any>) => Promise<void> | void) => spawnQaSlot(slot, nested),
+    sleep: (ms = 0) => {
+      const st = (globalThis as { setTimeout?: (cb: () => void, delay: number) => unknown }).setTimeout;
+      return typeof st === "function"
+        ? new Promise<void>((resolve) => {
+            st(resolve, Math.max(0, Number(ms) || 0));
+          })
+        : Promise.resolve();
+    },
+  };
+  Promise.resolve()
+    .then(() => (canceled || slot.closed ? undefined : fn(fallbackCx)))
+    .catch(() => {});
+  return {
+    cancel: () => {
+      canceled = true;
+    },
+  };
+}
+
 function startQaSessionLoad(slot: QaScopeSlot): void {
   if (slot.loading || slot.missing || slot.closed || slot.session) return;
   if (typeof checking === "function" && checking()) return;
@@ -101,6 +136,7 @@ function startQaSessionLoad(slot: QaScopeSlot): void {
         visible: slot.opts.visible !== false,
         transport,
         notify: () => notifyQaSlot(slot),
+        spawn: (fn) => spawnQaSlot(slot, fn),
       });
       notifyQaSlot(slot);
     })
