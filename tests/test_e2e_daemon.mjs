@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
@@ -475,7 +476,7 @@ try {
   // 0. Binary version metadata check
   const verOut = execFileSync(DAEMON_BIN, ["version", "--json"], { env, encoding: "utf8" });
   const verJson = JSON.parse(verOut);
-  assert.deepEqual(verJson.schema_range, { min: 1, max: 2 }, "version --json reports server schema range [1..=2]");
+  assert.deepEqual(verJson.schema_range, { min: 3, max: 3 }, "version --json reports server schema range [3..=3]");
   console.log(
     `PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`
   );
@@ -516,7 +517,7 @@ try {
     type: "hello",
     id: "x2",
     token: "invalid-token",
-    client: { kind: "test", name: "e2e", version: "0.1.0", schema_version: 1 },
+    client: { kind: "test", name: "e2e", version: "0.1.0", schema_version: 3 },
   });
   assert.equal(badTok.frames[0]?.type, "hello_error");
   assert.equal(badTok.frames[0]?.code, "unauthorized");
@@ -528,24 +529,26 @@ try {
     type: "hello",
     id: "x3",
     token: wsCfg.token,
-    client: { kind: "test", name: "e2e", version: "0.9.0", schema_version: 3 },
+    client: { kind: "test", name: "e2e", version: "0.9.0", schema_version: 4 },
   });
   assert.equal(tooNew.frames[0]?.type, "hello_error");
   assert.equal(tooNew.frames[0]?.code, "server_too_old");
   assert.equal(tooNew.closeCode, 4400);
   console.log("PASS E2E-3: newer client schema rejected with server_too_old (4400)");
 
-  // 4. Rejects client schema < server min (client_too_old, 4401)
-  const tooOld = await rawWsProbe(wsCfg.url, {
-    type: "hello",
-    id: "x4",
-    token: wsCfg.token,
-    client: { kind: "test", name: "e2e", version: "0.0.1", schema_version: 0 },
-  });
-  assert.equal(tooOld.frames[0]?.type, "hello_error");
-  assert.equal(tooOld.frames[0]?.code, "client_too_old");
-  assert.equal(tooOld.closeCode, 4401);
-  console.log("PASS E2E-4: older client schema rejected with client_too_old (4401)");
+  // 4. Rejects client schema < server min (0, 1, 2 -> client_too_old, 4401)
+  for (const oldSchemaVer of [0, 1, 2]) {
+    const tooOld = await rawWsProbe(wsCfg.url, {
+      type: "hello",
+      id: `x4-${oldSchemaVer}`,
+      token: wsCfg.token,
+      client: { kind: "test", name: "e2e", version: "0.0.1", schema_version: oldSchemaVer },
+    });
+    assert.equal(tooOld.frames[0]?.type, "hello_error", `schema ${oldSchemaVer} rejected`);
+    assert.equal(tooOld.frames[0]?.code, "client_too_old");
+    assert.equal(tooOld.closeCode, 4401);
+  }
+  console.log("PASS E2E-4: older client schemas (0, 1, 2) rejected with client_too_old (4401)");
 
   // 5. SDK KeepClient defensive client-side refusal when spoofed welcome claims lower max
   const { KeepClient, CLIENT_SCHEMA_VERSION } = loadSdkClient(fakeHome);
@@ -594,18 +597,19 @@ try {
 
   const statusA = await clientA.connect();
   assert.equal(statusA.status, "connected");
-  assert.equal(statusA.negotiatedSchema, 2);
+  assert.equal(statusA.negotiatedSchema, 3);
   await clientB.connect();
 
   const desc = await clientA.describe();
-  assert.equal(desc.schema_version, 2);
+  assert.equal(desc.schema_version, 3);
   assert.ok(
     desc.methods.includes("fs.diff") &&
       desc.methods.includes("pr.list") &&
       desc.methods.includes("fs.read") &&
-      desc.methods.includes("thread.kill_child") &&
-      desc.methods.includes("thread.detach_child") &&
-      desc.methods.includes("thread.reattach_child") &&
+      desc.methods.includes("session.kill_child") &&
+      desc.methods.includes("session.detach_child") &&
+      desc.methods.includes("session.reattach_child") &&
+      desc.methods.includes("session.dismiss_woke") &&
       desc.methods.includes("git.fetch")
   );
 
@@ -653,13 +657,13 @@ try {
   assert.deepEqual(prepScratch.argv, ["codex", "--no-daemon"]);
   // F-07: Mutating non-existent tab rejects fail-closed instead of hallucinating phantom row
   await assert.rejects(
-    () => clientA.pinThread("tb-missing-404", true),
+    () => clientA.pinSession("tb-missing-404", true),
     (err) =>
       err?.code === "not_found" ||
       String(err?.message || "")
         .toLowerCase()
         .includes("not found"),
-    "F-07: pinThread on non-existent tab rejects with not_found"
+    "F-07: pinSession on non-existent tab rejects with not_found"
   );
   console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare + F-07 NotFound RPCs");
 
@@ -751,19 +755,17 @@ try {
     console.log("PASS E2E-21: git.fetch + upstream/main default --no-track worktree & explicit base_ref");
   }
 
-  // 7. Two-client real-time WebSocket state.patch broadcast
+  // 7. Two-client real-time WebSocket session.upserted & state.patch broadcast
   const receivedEvents = [];
   clientB.onEvent((ev) => receivedEvents.push(ev));
 
   const t0 = Date.now();
-  await clientA.pinThread("tb-sync-1", true);
+  await clientA.pinSession("tb-sync-1", true);
   await clientA.upsertProject({ folder: workRepo, name: "Sync Repo", custom_name: true });
 
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    const hasPin = receivedEvents.some(
-      (e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-sync-1"
-    );
+    const hasPin = receivedEvents.some((e) => e.event === "session.upserted" && e.data?.session?.id === "tb-sync-1");
     const hasProj = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project");
     if (hasPin && hasProj) break;
     await sleep(15);
@@ -771,9 +773,9 @@ try {
   const syncMs = Date.now() - t0;
   assert.ok(
     receivedEvents.some(
-      (e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.payload?.pinnedAt != null
+      (e) => e.event === "session.upserted" && e.data?.session?.id === "tb-sync-1" && e.data?.session?.pinnedAt != null
     ),
-    "Client B receives state.patch for thread.pin"
+    "Client B receives session.upserted for session.pin"
   );
   assert.ok(
     receivedEvents.some(
@@ -781,7 +783,7 @@ try {
     ),
     "Client B receives state.patch for project.upsert"
   );
-  console.log(`PASS E2E-7: real-time state.patch multi-client broadcast (${syncMs}ms)`);
+  console.log(`PASS E2E-7: real-time session.upserted & state.patch multi-client broadcast (${syncMs}ms)`);
 
   // 8. Persistence across daemon stop & restart
   await clientA.disconnect();
@@ -799,7 +801,7 @@ try {
   await clientC.connect();
   const snapAfterRestart = await clientC.getSnapshot(null);
   const localSnap = snapAfterRestart.machines[snapAfterRestart.local_core_id];
-  assert.ok(localSnap.threads["tb-sync-1"]?.pinnedAt != null, "Pinned thread persisted across restart");
+  assert.ok(localSnap.sessions["tb-sync-1"]?.pinnedAt != null, "Pinned session persisted across restart");
   assert.ok(
     Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"),
     "Project persisted across restart"
@@ -848,8 +850,8 @@ try {
   assert.equal(resetSnap.settings.unloadGraceSeconds, 10, "reset_machine restores default unloadGraceSeconds=10");
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true } });
-  await clientC.pinThread("tb-wt-off", true);
-  await clientC.deleteThread("tb-wt-off");
+  await clientC.pinSession("tb-wt-off", true);
+  await clientC.deleteSession("tb-wt-off");
   assert.equal(
     fs.existsSync(wtCleanDir),
     true,
@@ -857,8 +859,8 @@ try {
   );
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true } });
-  await clientC.pinThread("tb-wt-on", true);
-  const delOnRes = await clientC.deleteThread("tb-wt-on");
+  await clientC.pinSession("tb-wt-on", true);
+  const delOnRes = await clientC.deleteSession("tb-wt-on");
   if (IS_WIN && fs.existsSync(wtCleanDir) && fs.existsSync(gitTracePath)) {
     const gitErrors = fs
       .readFileSync(gitTracePath, "utf8")
@@ -926,17 +928,17 @@ try {
       id: "ph-1",
       peer_core_id: "remote-core",
       peer_version: "0.1.0",
-      schema_range: { min: 1, max: 1 },
+      schema_range: { min: 3, max: 3 },
     },
     { type: "req", id: "sync-1", method: "sync.since", params: { after_seq: 0 } },
   ]);
   assert.equal(validPeer.lines[0]?.type, "peer_welcome");
   assert.equal(validPeer.lines[0]?.ok, true);
-  assert.equal(validPeer.lines[0]?.negotiated_schema, 1);
+  assert.equal(validPeer.lines[0]?.negotiated_schema, 3);
   const syncResFrame = validPeer.lines.find((l) => l.type === "res" && l.id === "sync-1");
   assert.equal(syncResFrame?.ok, true);
   assert.equal(syncResFrame?.result?.mode, "delta");
-  assert.ok(syncResFrame.result.events.some((e) => e.entity_id === "tb-sync-1"));
+  assert.ok(syncResFrame.result.events.some((e) => e.entity_id === "tb-sync-1" || e.session?.id === "tb-sync-1"));
 
   const badPeer = await runPeerDialog([
     {
@@ -944,7 +946,7 @@ try {
       id: "ph-2",
       peer_core_id: "future-core",
       peer_version: "0.9.0",
-      schema_range: { min: 3, max: 4 },
+      schema_range: { min: 4, max: 5 },
     },
   ]);
   assert.equal(badPeer.lines[0]?.type, "peer_welcome");
@@ -1011,7 +1013,7 @@ try {
   const legSnap = legSnapAll.machines[legSnapAll.local_core_id];
   assert.equal(legSnap.settings.unloadGraceSeconds, 42);
   assert.equal(legSnap.projects["local::/tmp/legacy-proj"]?.name, "Legacy Imported");
-  assert.equal(legSnap.threads["tb-legacy-1"]?.title, "Imported Thread");
+  assert.equal(legSnap.sessions["tb-legacy-1"]?.title, "Imported Thread");
   await legClient.disconnect();
   await execFileAsync(DAEMON_BIN, ["stop"], { env: legEnv, timeout: 20000 });
   console.log("PASS E2E-10: one-time legacy shared.json & keep-settings.json SQLite import");
@@ -1188,17 +1190,19 @@ try {
         "forwarding to not_installed peer fails fast with peer_not_installed"
       );
 
-      // Listen for live state.patch events across local + multiple remotes
+      // Listen for live state.patch & session.upserted events across local + multiple remotes
       const multiPatches = [];
+      const multiSessionEvents = [];
       hubClient1.onEvent((ev) => {
         if (ev?.event === "state.patch") multiPatches.push(ev);
+        if (ev?.event === "session.upserted") multiSessionEvents.push(ev);
       });
 
       // Issue concurrent RPCs to local, remote-a, and remote-b (verifies collision-free fwd IDs + routing)
       await Promise.all([
         hubClient1.upsertProject({ folder: projLocal, name: "Local Proj", custom_name: true }, null),
         hubClient1.upsertProject({ folder: projA, name: "Remote A Proj", custom_name: true }, { machine: "remote-a" }),
-        hubClient1.pinThread("tb-ra-1", true, { machine: "remote-a" }),
+        hubClient1.pinSession("tb-ra-1", true, { machine: "remote-a" }),
         hubClient1.upsertProject({ folder: projB, name: "Remote B Proj", custom_name: true }, { machine: "remote-b" }),
       ]);
 
@@ -1210,8 +1214,8 @@ try {
         const hasRemAProj = multiPatches.some(
           (e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_project"
         );
-        const hasRemAThread = multiPatches.some(
-          (e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-ra-1"
+        const hasRemAThread = multiSessionEvents.some(
+          (e) => e.data?.machine === "remote-a" && e.data?.session?.id === "tb-ra-1"
         );
         const hasRemBProj = multiPatches.some(
           (e) => e.data?.machine === "remote-b" && e.data?.kind === "upsert_project"
@@ -1278,7 +1282,7 @@ try {
         fs.readFileSync(syncedDiskPath, "utf8").includes('viewBox="0 0 32 32"'),
         "synced remote favicon preserves exact square SVG payload"
       );
-      assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
+      assert.ok(remASnap.sessions["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
       assert.ok(
         Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"),
         "remote-b cached snapshot reflects Remote B Proj patch"
@@ -1448,7 +1452,7 @@ try {
     }
   }
 
-  // E2E-14: Two-phase unload kills terminal first and defers terminal.rm until thread.ack_dormant_pane
+  // E2E-14: Server-owned atomic doc.set CAS unload + compound session.resume
   {
     const unlTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-unl-"));
     const unlEnv = {
@@ -1506,20 +1510,10 @@ try {
         readWsConfig: async () => JSON.parse(await fsp.readFile(unlWsPath, "utf8")),
       });
       await cUnl.connect();
-      await cUnl.settleThread("tb-sleep", true, "manual");
-      const unlRes = await cUnl.unloadThread("tb-sleep", true);
-      assert.equal(unlRes.unloaded, true, "unloadThread returns unloaded=true");
-      assert.equal(unlRes.thread?.unloaded, true);
-      assert.equal(
-        unlRes.thread?.dormantPaneSynced,
-        true,
-        "Server-owned doc.set CAS sets dormantPaneSynced=true atomically"
-      );
-      assert.equal(
-        (unlRes.thread?.pendingClosePanes || []).length,
-        0,
-        "Server-owned unload leaves zero pendingClosePanes"
-      );
+      await cUnl.settleSession("tb-sleep", true, "manual");
+      const unlRes = await cUnl.unloadSession("tb-sleep", true);
+      assert.equal(unlRes.unloaded, true, "unloadSession returns unloaded=true");
+      assert.equal(unlRes.session?.residency, "unloaded");
 
       const docAfterUnl = unlCore.getDoc();
       const unlTabRoot = docAfterUnl.value?.spaces?.[0]?.tabs?.[0]?.root;
@@ -1536,15 +1530,15 @@ try {
       assert.ok(rmsAfterUnload.length >= 1, "server-owned unload calls terminal.rm after doc.set CAS");
 
       // Compound resume ({ unsettle: true }) spawns via terminal.run & swaps terminal pane back in doc
-      const resBack = await cUnl.resumeThread("tb-sleep", null, null, { unsettle: true });
-      assert.equal(resBack.resumed, true, "compound thread.resume unsettle succeeds");
-      assert.equal(resBack.thread?.settled, false);
-      assert.equal(resBack.thread?.unloaded, false);
+      const resBack = await cUnl.resumeSession("tb-sleep", null, null, { unsettle: true });
+      assert.equal(resBack.resumed, true, "compound session.resume unsettle succeeds");
+      assert.equal(resBack.session?.shelf, "active");
+      assert.equal(resBack.session?.residency, "live");
       assert.ok(
         unlCore.rpcCalls.some((c) => c.method === "terminal.run"),
         "compound resume calls terminal.run"
       );
-      console.log("PASS E2E-14: Server-owned atomic doc.set CAS unload + compound thread.resume verified");
+      console.log("PASS E2E-14: Server-owned atomic doc.set CAS unload + compound session.resume verified");
     } finally {
       try {
         await cUnl?.disconnect();
@@ -1710,27 +1704,27 @@ try {
       cQjs = makeNoTimerClient();
       await cQjs.connect();
       await cQjs.updateMachineSettings({ unloadGraceSeconds: 1 });
-      await cQjs.settleThread("tb-qjs-settle", true, "manual");
+      await cQjs.settleSession("tb-qjs-settle", true, "manual");
 
       const snapImmediate = await cQjs.getSnapshot(null);
       const localImmediate = snapImmediate.machines[snapImmediate.local_core_id];
       assert.equal(
-        localImmediate.threads["tb-qjs-settle"]?.settled,
-        true,
-        "settleThread via no-timer KeepClient persists settled=true"
+        localImmediate.sessions["tb-qjs-settle"]?.shelf,
+        "settled",
+        "settleSession via no-timer KeepClient persists shelf=settled"
       );
 
-      let sleptSnap = localImmediate.threads["tb-qjs-settle"];
+      let sleptSnap = localImmediate.sessions["tb-qjs-settle"];
       const dl = Date.now() + 8000;
-      while (Date.now() < dl && !sleptSnap?.unloaded) {
+      while (Date.now() < dl && sleptSnap?.residency !== "unloaded") {
         await sleep(250);
         const s = await cQjs.getSnapshot(null);
-        sleptSnap = s.machines[s.local_core_id]?.threads?.["tb-qjs-settle"];
+        sleptSnap = s.machines[s.local_core_id]?.sessions?.["tb-qjs-settle"];
       }
       assert.equal(
-        sleptSnap?.unloaded,
-        true,
-        "Scheduler transitions settled idle thread to unloaded=true within grace"
+        sleptSnap?.residency,
+        "unloaded",
+        "Scheduler transitions settled idle session to residency=unloaded within grace"
       );
       assert.ok(
         qjsCore.rpcCalls.some((c) => c.method === "terminal.kill" && c.params?.terminal === "t-qjs-1"),
@@ -1748,9 +1742,13 @@ try {
       cQjs = makeNoTimerClient();
       await cQjs.connect();
       const snapAfterRestart = await cQjs.getSnapshot(null);
-      const persisted = snapAfterRestart.machines[snapAfterRestart.local_core_id]?.threads?.["tb-qjs-settle"];
-      assert.equal(persisted?.settled, true, "settled=true persists across daemon restart");
-      assert.equal(persisted?.unloaded, true, "unloaded=true persists across daemon restart without popping back up");
+      const persisted = snapAfterRestart.machines[snapAfterRestart.local_core_id]?.sessions?.["tb-qjs-settle"];
+      assert.equal(persisted?.shelf, "settled", "shelf=settled persists across daemon restart");
+      assert.equal(
+        persisted?.residency,
+        "unloaded",
+        "residency=unloaded persists across daemon restart without popping back up"
+      );
       // F-16: machines.changed emits machines.updated event over WS
       const qjsEvents = [];
       cQjs.onEvent((ev) => qjsEvents.push(ev));
@@ -1768,10 +1766,10 @@ try {
       assert.equal(fs.existsSync(qjsWsPath), true, "F-37: ws.json guaranteed ready before serve --daemon exits");
       assert.ok(JSON.parse(fs.readFileSync(qjsWsPath, "utf8")).token, "F-37: ws.json valid non-empty JSON");
       console.log(
-        "PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence"
+        "PASS E2E-16: QuickJS no-timer KeepClient settles session, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence"
       );
 
-      // E2E-17: v2 liveViews, cascade settle, kill_child, detach_child & v1 client filtering
+      // E2E-17: v3 SessionView, cascade settle, kill_child, detach_child & strict v3 handshake gate
       const pTerm = { address: "t-parent", pid: 101, cwd: qjsProj, status: "idle", state: "live", agent: "claude" };
       const cTerm = {
         address: "t-child-1",
@@ -1805,49 +1803,52 @@ try {
       ]);
       qjsCore.emit("event", { type: "created", terminal: "t-parent", data: { record: pTerm } });
       qjsCore.emit("event", { type: "created", terminal: "t-child-1", data: { record: cTerm } });
-      const v2Dl = Date.now() + 3000;
-      let v2View = null;
-      while (Date.now() < v2Dl) {
+      const v3Dl = Date.now() + 3000;
+      let v3View = null;
+      while (Date.now() < v3Dl) {
         await sleep(50);
         const s = await cQjs.getSnapshot(null);
-        v2View = s.machines[s.local_core_id]?.liveViews?.["tb-parent"];
-        if (v2View?.children?.total === 1) break;
+        v3View = s.machines[s.local_core_id]?.sessions?.["tb-parent"];
+        if (v3View?.children?.total === 1) break;
       }
-      assert.equal(v2View?.children?.total, 1, "v2 snapshot includes liveViews children rollup");
+      assert.equal(v3View?.children?.total, 1, "v3 snapshot includes SessionView children rollup");
       assert.equal(
-        v2View?.guards?.settleNeedsCascadeConfirm,
+        v3View?.guards?.settleNeedsCascadeConfirm,
         true,
-        "v2 guards require cascade confirm when child active"
+        "v3 guards require cascade confirm when child active"
       );
 
-      await cQjs.settleThread("tb-parent", true, "manual", null, { cascade: "keep_children" });
+      await cQjs.settleSession("tb-parent", true, "manual", null, { cascade: "keep_children" });
       const snapAfterKeep = await cQjs.getSnapshot(null);
-      assert.equal(snapAfterKeep.machines[snapAfterKeep.local_core_id]?.threads?.["tb-parent"]?.settled, true);
-      await cQjs.settleThread("tb-parent", false, null);
+      assert.equal(snapAfterKeep.machines[snapAfterKeep.local_core_id]?.sessions?.["tb-parent"]?.shelf, "settled");
+      await cQjs.settleSession("tb-parent", false, null);
 
       await cQjs.detachChild("tb-parent", "t-child-1");
       assert.ok(
         qjsCore.rpcCalls.some((c) => c.method === "terminal.keep" && c.params?.terminal === "t-child-1"),
-        "thread.detach_child invokes terminal.keep"
+        "session.detach_child invokes terminal.keep"
       );
 
       await cQjs.killChild("tb-parent", "t-child-1");
       assert.ok(
         qjsCore.rpcCalls.some((c) => c.method === "terminal.kill" && c.params?.terminal === "t-child-1"),
-        "thread.kill_child invokes terminal.kill"
+        "session.kill_child invokes terminal.kill"
       );
 
-      // v1 client connects cleanly alongside v2 server & receives no liveViews
+      // v1/v2 clients are rejected cleanly on clean v3 daemon
       const qjsWsCfg = JSON.parse(fs.readFileSync(qjsWsPath, "utf8"));
-      const v1Hello = await rawWsProbe(qjsWsCfg.url, {
-        type: "hello",
-        id: "v1-probe",
-        token: qjsWsCfg.token,
-        client: { kind: "legacy", name: "e2e-v1", version: "0.1.12", schema_version: 1 },
-      });
-      assert.equal(v1Hello.frames[0]?.type, "welcome");
-      assert.equal(v1Hello.frames[0]?.negotiated_schema, 1);
-      console.log("PASS E2E-17: v2 liveViews, cascade settle, kill_child, detach_child & v1 downgrade handshake");
+      for (const oldVer of [1, 2]) {
+        const oldHello = await rawWsProbe(qjsWsCfg.url, {
+          type: "hello",
+          id: `v${oldVer}-probe`,
+          token: qjsWsCfg.token,
+          client: { kind: "legacy", name: `e2e-v${oldVer}`, version: "0.1.12", schema_version: oldVer },
+        });
+        assert.equal(oldHello.frames[0]?.type, "hello_error", `v${oldVer} rejected with hello_error`);
+        assert.equal(oldHello.frames[0]?.code, "client_too_old", `v${oldVer} returns client_too_old`);
+        assert.equal(oldHello.closeCode, 4401);
+      }
+      console.log("PASS E2E-17: v3 SessionView, cascade settle, kill_child, detach_child & strict v3 handshake gate");
     } finally {
       try {
         await cQjs?.disconnect();
@@ -1935,7 +1936,7 @@ try {
         token: tcpCfg.token,
         replace_slot: true,
         slot_id: "e2e-slot-1",
-        client: { kind: "herdr-app", name: "e2e-tcp-1", version: "0.2.0", schema_version: 2, subscribe_events: true },
+        client: { kind: "herdr-app", name: "e2e-tcp-1", version: "0.7.1", schema_version: 3, subscribe_events: true },
       });
       const tw1 = await tc1.nextLine();
       assert.equal(tw1?.type, "welcome", "TCP NDJSON peek(1) accepted on same port as WS");
@@ -1960,7 +1961,7 @@ try {
           kind: "herdr-app",
           name: "e2e-tcp-other",
           version: "0.2.0",
-          schema_version: 2,
+          schema_version: 3,
           subscribe_events: true,
         },
       });
@@ -1975,7 +1976,7 @@ try {
         token: tcpCfg.token,
         replace_slot: true,
         slot_id: "e2e-slot-1",
-        client: { kind: "herdr-app", name: "e2e-tcp-2", version: "0.2.0", schema_version: 2, subscribe_events: true },
+        client: { kind: "herdr-app", name: "e2e-tcp-2", version: "0.7.1", schema_version: 3, subscribe_events: true },
       });
       const tw2 = await tc2.nextLine();
       assert.equal(tw2?.type, "welcome");
@@ -2075,21 +2076,112 @@ try {
       await cV2.connect({ timeoutMs: 5000 });
       await cV2.getSnapshot(null);
 
-      // Snooze for 300ms and verify scheduler SnoozeExpired emits live.updated with attentionReason="woke"
-      await cV2.snoozeThread("tb-qa10", Date.now() + 300);
+      // Snooze for 300ms and verify scheduler SnoozeExpired emits session.upserted with wake TimerExpired + primaryAttention="woke"
+      await cV2.snoozeSession("tb-qa10", Date.now() + 300);
       const wakeDl = Date.now() + 5000;
-      let wokeLiveEv = null;
+      let wokeSessionEv = null;
       while (Date.now() < wakeDl) {
-        wokeLiveEv = v2Events.find(
-          (ev) => ev.event === "live.updated" && ev.data?.threads?.["tb-qa10"]?.attentionReason === "woke"
+        wokeSessionEv = v2Events.find(
+          (ev) =>
+            ev.event === "session.upserted" &&
+            ev.data?.session?.id === "tb-qa10" &&
+            ev.data?.session?.wake?.origin?.kind === "timer_expired" &&
+            ev.data?.session?.primaryAttention?.kind === "woke"
         );
-        if (wokeLiveEv) break;
+        if (wokeSessionEv) break;
         await sleep(50);
       }
-      assert.ok(wokeLiveEv, "QA-10: v2 subscriber receives live.updated with attentionReason=woke on snooze expiry");
+      assert.ok(
+        wokeSessionEv,
+        "QA-10: v3 subscriber receives session.upserted with wake=timer_expired and primaryAttention=woke"
+      );
+
+      // Rule 1A: Child blocking while TimerExpired wake is active masks primaryAttention to child pending_approval
+      // WITHOUT consuming wake.timer_expired; child clearing restores woke; dismiss_woke clears it!
+      const cMask = {
+        address: "t-mask-1",
+        parent: "t-p1",
+        pid: 209,
+        cwd: qaProj,
+        status: "blocked",
+        status_kind: "permission",
+        state: "live",
+        agent: "codex",
+      };
+      qaCore.setTerminals([pTerm, cMask]);
+      qaCore.emit("event", { type: "created", terminal: "t-mask-1", data: { record: cMask } });
+      const maskDl = Date.now() + 4000;
+      let maskedSess = null;
+      while (Date.now() < maskDl) {
+        const snapM = (await cV2.getSnapshot("local")).snapshot;
+        const sessM = snapM.sessions?.["tb-qa10"];
+        if (sessM?.primaryAttention?.kind === "pending_approval" && sessM?.primaryAttention?.source === "child") {
+          maskedSess = sessM;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(maskedSess, "1A: blocked child masks woke in primaryAttention");
+      assert.equal(
+        maskedSess.wake?.origin?.kind,
+        "timer_expired",
+        "1A: TimerExpired wake stays preserved while child blocks"
+      );
+
+      // Child finishes -> primaryAttention restores woke automatically!
+      qaCore.setTerminals([pTerm]);
+      qaCore.emit("event", { type: "removed", terminal: "t-mask-1" });
+      const unmaskDl = Date.now() + 4000;
+      let unmaskedSess = null;
+      while (Date.now() < unmaskDl) {
+        const snapU = (await cV2.getSnapshot("local")).snapshot;
+        const sessU = snapU.sessions?.["tb-qa10"];
+        if (sessU?.primaryAttention?.kind === "woke") {
+          unmaskedSess = sessU;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(unmaskedSess, "1A: clearing child restores primaryAttention=woke");
+      assert.equal(unmaskedSess.wake?.origin?.kind, "timer_expired");
+
+      // Explicit session.dismiss_woke consumes TimerExpired wake cleanly
+      await cV2.dismissWoke("tb-qa10");
+      const snapDismissed = (await cV2.getSnapshot("local")).snapshot;
+      assert.equal(snapDismissed.sessions?.["tb-qa10"]?.wake ?? null, null, "1A: dismissWoke clears wake");
+      assert.equal(
+        snapDismissed.sessions?.["tb-qa10"]?.primaryAttention ?? null,
+        null,
+        "1A: dismissWoke clears primaryAttention"
+      );
+
+      // Rule 1A turn_started/Working consumes TimerExpired wake automatically
+      await cV2.snoozeSession("tb-qa10", Date.now() + 250);
+      const wake2Dl = Date.now() + 4000;
+      while (Date.now() < wake2Dl) {
+        const s2 = (await cV2.getSnapshot("local")).snapshot.sessions?.["tb-qa10"];
+        if (s2?.wake?.origin?.kind === "timer_expired") break;
+        await sleep(50);
+      }
+      const workingParent = { ...pTerm, status: "working", turn: 2 };
+      qaCore.setTerminals([workingParent]);
+      qaCore.emit("event", { type: "status", terminal: "t-p1", data: { status: "working", turn: 2 } });
+      const workConsumeDl = Date.now() + 4000;
+      let consumedSess = null;
+      while (Date.now() < workConsumeDl) {
+        const sw = (await cV2.getSnapshot("local")).snapshot.sessions?.["tb-qa10"];
+        if (sw?.ownActivity === "working" && sw?.wake == null) {
+          consumedSess = sw;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(consumedSess, "1A: real turn_started consumes TimerExpired wake immediately");
+      qaCore.setTerminals([pTerm]);
+      qaCore.emit("event", { type: "status", terminal: "t-p1", data: { status: "idle", turn: 2 } });
 
       // Under default snoozeWakePolicy="never", an awaiting_input child never wakes snooze early.
-      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      await cV2.snoozeSession("tb-qa10", Date.now() + 600000);
       const cTermPre = {
         address: "t-c0",
         parent: "t-p1",
@@ -2105,7 +2197,9 @@ try {
       await sleep(300);
       const snapNever = (await cV2.getSnapshot("local")).snapshot;
       assert.ok(
-        snapNever.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapNever.threads["tb-qa10"]?.wokeFromSnooze,
+        snapNever.sessions["tb-qa10"]?.shelf === "snoozed" &&
+          snapNever.sessions["tb-qa10"]?.snoozedUntil > Date.now() &&
+          !snapNever.sessions["tb-qa10"]?.wake,
         "snoozeWakePolicy=never keeps parent snoozed despite child awaiting_input"
       );
 
@@ -2113,11 +2207,13 @@ try {
       await cV2.updateMachineSettings({ snoozeWakePolicy: "on_escalation" });
 
       // Re-snooze while t-c0 is ALREADY awaiting_input -> stays snoozed (pre-existing escalation does not bounce)
-      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      await cV2.snoozeSession("tb-qa10", Date.now() + 600000);
       await sleep(250);
       const snapHold = (await cV2.getSnapshot("local")).snapshot;
       assert.ok(
-        snapHold.threads["tb-qa10"]?.snoozedUntil > Date.now() && !snapHold.threads["tb-qa10"]?.wokeFromSnooze,
+        snapHold.sessions["tb-qa10"]?.shelf === "snoozed" &&
+          snapHold.sessions["tb-qa10"]?.snoozedUntil > Date.now() &&
+          !snapHold.sessions["tb-qa10"]?.wake,
         "snoozeWakePolicy=on_escalation keeps pre-existing awaiting_input child snoozed"
       );
 
@@ -2133,26 +2229,13 @@ try {
       await sleep(300);
       const snapRestartHold = (await cV2.getSnapshot("local")).snapshot;
       assert.ok(
-        snapRestartHold.threads["tb-qa10"]?.snoozedUntil > Date.now() &&
-          !snapRestartHold.threads["tb-qa10"]?.wokeFromSnooze,
+        snapRestartHold.sessions["tb-qa10"]?.shelf === "snoozed" &&
+          snapRestartHold.sessions["tb-qa10"]?.snoozedUntil > Date.now() &&
+          !snapRestartHold.sessions["tb-qa10"]?.wake,
         "F1: restarted daemon preserves snoozed baseline for pre-existing awaiting_input child"
       );
 
-      // Open a v1 subscriber BEFORE triggering new child wake so live.updated transitions fire while connected
-      const qaWsCfg = JSON.parse(fs.readFileSync(qaWsPath, "utf8"));
-      const v1ProbePromise = rawWsProbe(
-        qaWsCfg.url,
-        {
-          type: "hello",
-          id: "qa10-v1",
-          token: qaWsCfg.token,
-          client: { kind: "legacy", name: "qa10-v1", version: "0.1.12", schema_version: 1, subscribe_events: true },
-        },
-        1200
-      );
-      await sleep(80);
-
-      // New child t-c1 entering awaiting_input wakes snoozed parent early -> live.updated reports attentionSource="child"
+      // New child t-c1 entering awaiting_input wakes snoozed parent early -> session.upserted reports primaryAttention child + Escalated wake
       v2Events.length = 0;
       const cTerm = {
         address: "t-c1",
@@ -2167,31 +2250,41 @@ try {
       qaCore.setTerminals([pTerm, cTermPre, cTerm]);
       qaCore.emit("event", { type: "created", terminal: "t-c1", data: { record: cTerm } });
       const childDl = Date.now() + 5000;
-      let childLiveEv = null;
+      let childSessEv = null;
       while (Date.now() < childDl) {
-        childLiveEv = v2Events.find(
+        childSessEv = v2Events.find(
           (ev) =>
-            ev.event === "live.updated" &&
-            ev.data?.threads?.["tb-qa10"]?.attentionSource === "child" &&
-            ev.data?.threads?.["tb-qa10"]?.effectiveStatus === "awaiting_input"
+            ev.event === "session.upserted" &&
+            ev.data?.session?.id === "tb-qa10" &&
+            ev.data?.session?.shelf === "active" &&
+            ev.data?.session?.primaryAttention?.source === "child" &&
+            ev.data?.session?.effectiveActivity === "awaiting_input"
         );
-        if (childLiveEv) break;
+        if (childSessEv) break;
         await sleep(50);
       }
       assert.ok(
-        childLiveEv,
-        "QA-10: v2 subscriber receives live.updated with attentionSource=child when sub-agent wakes snoozed parent"
+        childSessEv,
+        "QA-10: v3 subscriber receives session.upserted with primaryAttention.source=child when sub-agent wakes snoozed parent"
       );
+      assert.equal(childSessEv.data?.session?.wake?.origin?.kind, "escalated");
 
-      // Concurrent v1 client must have received 0 live.updated events during the same snooze/child-wake window
-      const v1Probe = await v1ProbePromise;
-      assert.equal(v1Probe.frames[0]?.negotiated_schema, 1);
-      assert.equal(
-        v1Probe.frames.some((f) => f.type === "event" && f.event === "live.updated"),
-        false,
-        "QA-10: v1 subscriber never receives live.updated frames"
-      );
-      console.log("PASS E2E-19 (QA-10): snooze expiry & sub-agent wake live.updated + v1 event filter");
+      // Escalated wake auto-clears once the child escalation resolves back to idle
+      qaCore.setTerminals([pTerm]);
+      qaCore.emit("event", { type: "removed", terminal: "t-c0" });
+      qaCore.emit("event", { type: "removed", terminal: "t-c1" });
+      const escClearDl = Date.now() + 4000;
+      let escClearedSess = null;
+      while (Date.now() < escClearDl) {
+        const sEsc = (await cV2.getSnapshot("local")).snapshot.sessions?.["tb-qa10"];
+        if (sEsc?.effectiveActivity === "idle" && sEsc?.wake == null) {
+          escClearedSess = sEsc;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(escClearedSess, "1A: Escalated wake auto-clears once trigger resolves");
+      console.log("PASS E2E-19 (QA-10 + 1A): TimerExpired preservation/masking/consume + Escalated auto-clear");
     } finally {
       try {
         await cV2?.disconnect();
@@ -2262,7 +2355,7 @@ try {
       await cCold.connect({ timeoutMs: 5000 });
       const initSnap = await cCold.getSnapshot(null);
       const initLocal = initSnap.machines[initSnap.local_core_id];
-      assert.equal(Object.keys(initLocal?.threads || {}).length, 0);
+      assert.equal(Object.keys(initLocal?.sessions || {}).length, 0);
 
       // Simulate herdr-app creating a tab + parent terminal + working child, and Core emitting a valueless doc event.
       const pTerm = { address: "t-cp1", pid: 301, cwd: coldProj, status: "idle", state: "live", agent: "claude" };
@@ -2301,28 +2394,28 @@ try {
         { inlineValue: false }
       );
 
-      // Must populate threads and liveViews within 2.5s WITHOUT restarting herdr-keepd.
+      // Must populate sessions within 2.5s WITHOUT restarting herdr-keepd.
       const dl = Date.now() + 2500;
       let localCold = null;
       while (Date.now() < dl) {
         const s = await cCold.getSnapshot(null);
         localCold = s.machines[s.local_core_id];
         if (
-          localCold?.threads?.["tb-cold"] &&
-          localCold?.liveViews?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm === true
+          localCold?.sessions?.["tb-cold"] &&
+          localCold?.sessions?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm === true
         ) {
           break;
         }
         await sleep(50);
       }
       assert.ok(
-        localCold?.threads?.["tb-cold"],
+        localCold?.sessions?.["tb-cold"],
         "E2E-20: cold-start herdr-keepd picks up initial tab without daemon restart"
       );
       assert.equal(
-        localCold?.liveViews?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm,
+        localCold?.sessions?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm,
         true,
-        "E2E-20: liveViews reports settleNeedsCascadeConfirm=true for live working child"
+        "E2E-20: SessionView reports settleNeedsCascadeConfirm=true for live working child"
       );
       console.log("PASS E2E-20 (#31): cold-start doc sync picks up initial tabs & busy child without restart");
     } finally {
@@ -2434,7 +2527,7 @@ try {
       while (Date.now() < dlInit) {
         const s = await cC4.getSnapshot(null);
         const m = s.machines[s.local_core_id];
-        if (m?.threads?.["tb-c4"]) {
+        if (m?.sessions?.["tb-c4"]) {
           seenInit = true;
           break;
         }
@@ -2758,6 +2851,171 @@ try {
       } catch {}
       try {
         await pMock?.close();
+      } catch {}
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // E2E-24: SQLite v2 -> v3 schema upgrade with 0600 .v2.bak backup & dirty row canonicalization
+  // -------------------------------------------------------------------------
+  {
+    const upgTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-upg-v2-"));
+    const upgHome = path.join(upgTmp, "home");
+    const upgApp = path.join(upgTmp, "app");
+    const upgState = path.join(upgTmp, "state");
+    const upgSock = makeCoreSock(upgTmp, "core-upg");
+    const upgDbPath = path.join(upgState, "state.db");
+    fs.mkdirSync(upgHome, { recursive: true });
+    fs.mkdirSync(upgApp, { recursive: true });
+    fs.mkdirSync(upgState, { recursive: true });
+
+    // Seed authentic v2 SQLite DB (user_version = 2) before starting v3 daemon
+    const nowUpg = Date.now();
+    const db = new Database(upgDbPath);
+    db.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE projects (
+        key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL,
+        custom_name INTEGER NOT NULL DEFAULT 0, color TEXT,
+        custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '',
+        favicon_checked_at INTEGER NOT NULL DEFAULT 0, icon TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+      );
+      CREATE TABLE threads (
+        tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto',
+        last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '',
+        jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0,
+        session_discovery_checked_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL,
+        last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER,
+        settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT,
+        settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER,
+        woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER,
+        seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0,
+        unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0,
+        unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1,
+        pending_close_panes_json TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE TABLE thread_snapshots (
+        tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
+        agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+        session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0,
+        cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]',
+        captured_at INTEGER NOT NULL
+      );
+      CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE git_cache (
+        cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0,
+        root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT,
+        is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0,
+        ahead_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE pr_cache (
+        root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL,
+        none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT,
+        is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER,
+        PRIMARY KEY (root, branch)
+      );
+      CREATE TABLE event_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+        entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+      INSERT INTO meta(key, value) VALUES ('local_core_id', 'core-v2-upg'), ('schema_version', '2');
+      INSERT INTO threads(
+        tab_id, space_id, title, created_at, updated_at, last_activity_at,
+        woke_from_snooze, unloaded, unloaded_at
+      ) VALUES ('tb-v2-woke', 'sp-v2', 'Woken V2 Session', ${nowUpg - 5000}, ${nowUpg}, ${nowUpg - 1000}, 1, 1, ${nowUpg - 2000});
+      INSERT INTO thread_snapshots(
+        tab_id, agent, session_id, session_file, session_file_exists, cwd, title, captured_at
+      ) VALUES ('tb-v2-woke', 'claude', 'sid-v2-1', '/tmp/v2-1.jsonl', 1, '/tmp/alpha', 'Woken V2 Session', ${nowUpg - 2000});
+      INSERT INTO threads(
+        tab_id, space_id, title, created_at, updated_at, last_activity_at,
+        settled, settled_at, snoozed_until, woke_from_snooze, pinned_at, archived_at
+      ) VALUES ('tb-v2-dirty', 'sp-v2', 'Dirty V2 Session', ${nowUpg - 6000}, ${nowUpg}, ${nowUpg}, 1, 100, ${nowUpg + 9999}, 1, 200, ${nowUpg - 100});
+      PRAGMA user_version = 2;
+    `);
+    db.close();
+
+    const upgEnv = {
+      ...process.env,
+      HOME: upgHome,
+      HERDR_CORE_SOCK: upgSock,
+      HERDR_APP_HOME: upgApp,
+      HERDR_KEEPD_STATE_DIR: upgState,
+      RUST_LOG: "error",
+    };
+    let upgCore = null;
+    let cUpg = null;
+    try {
+      upgCore = await startMockCore(upgSock, { coreId: "core-v2-upg", cwd: upgTmp });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: upgEnv, timeout: 20000 });
+      const upgWsPath = path.join(upgState, "ws.json");
+      await waitForFile(upgWsPath);
+
+      const sdkUpg = loadSdkClient(upgHome, { noTimers: true });
+      cUpg = new sdkUpg.KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(upgWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((resolve) => {
+              const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      await cUpg.connect({ timeoutMs: 5000 });
+      const snapUpg = (await cUpg.getSnapshot("local")).snapshot;
+      const wokeSess = snapUpg.sessions?.["tb-v2-woke"];
+      const dirtySess = snapUpg.sessions?.["tb-v2-dirty"];
+      assert.equal(wokeSess?.shelf, "active", "E2E-24: woken v2 thread migrates to active shelf");
+      assert.equal(wokeSess?.residency, "unloaded", "E2E-24: unloaded v2 thread migrates to unloaded residency");
+      assert.equal(
+        wokeSess?.wake?.origin?.kind,
+        "timer_expired",
+        "E2E-24: woke_from_snooze=1 migrates to wake.origin.kind=timer_expired"
+      );
+      assert.equal(wokeSess?.primaryAttention?.kind, "woke");
+      assert.equal(wokeSess?.snapshot?.transcriptId, "sid-v2-1", "E2E-24: snapshot session_id maps to transcriptId");
+      assert.equal(
+        dirtySess?.shelf,
+        "archived",
+        "E2E-24: dirty archived+settled+pinned+snoozed row resolves to archived"
+      );
+      assert.equal(dirtySess?.wake ?? null, null, "E2E-24: archived dirty row drops wake");
+
+      await cUpg.disconnect();
+      cUpg = null;
+      await execFileAsync(DAEMON_BIN, ["stop"], { env: upgEnv, timeout: 20000 });
+
+      const checkDb = new Database(upgDbPath, { readonly: true });
+      const uvRow = checkDb.query("PRAGMA user_version").get();
+      checkDb.close();
+      assert.equal(uvRow?.user_version, 3, "E2E-24: upgraded SQLite DB has PRAGMA user_version = 3");
+
+      const bakPath = `${upgDbPath}.v2.bak`;
+      assert.equal(fs.existsSync(bakPath), true, "E2E-24: pre-upgrade .v2.bak backup exists");
+      if (!IS_WIN) {
+        const bakMode = fs.statSync(bakPath).mode & 0o777;
+        assert.equal(bakMode, 0o600, `E2E-24: .v2.bak mode must be 0600, got 0${bakMode.toString(8)}`);
+      }
+      console.log("PASS E2E-24: SQLite v2->v3 upgrade (PRAGMA user_version=3, 0600 .v2.bak & SessionView mapping)");
+    } finally {
+      try {
+        await cUpg?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: upgEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await upgCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(upgTmp, { recursive: true, force: true });
       } catch {}
     }
   }

@@ -21,7 +21,7 @@ import {
   I,
   UI,
   hostCodeFont,
-  lookupThreadMeta,
+  lookupSessionView,
   renderAgentIcon,
   renderProjectIcon,
   middleTruncate,
@@ -36,7 +36,7 @@ import {
   getState,
   mutateUi,
   setUi,
-  classifyThread,
+  resolveSessionView,
   resolveEffectiveProject,
   getAllProjects,
   getUnifiedProjects,
@@ -114,10 +114,10 @@ import {
 } from "../../src/keep_core.ts";
 import type {
   ActivePopupState,
-  ClassifiedThread,
   KeepSettings,
   KeepState,
   ProjectMeta,
+  ResolvedSession,
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
@@ -130,9 +130,10 @@ interface SidebarMove extends SidebarMovePlan {
   seq: number;
   step: number;
   /** The row as it looked where it left from, drawn as the departing ghost. */
-  fromItem: ClassifiedThread | null;
+  fromItem: ResolvedSession | null;
+  lastFromSlot?: SidebarRowSlot | null;
   /** The row as it is now, drawn in flight. */
-  toItem: ClassifiedThread | null;
+  toItem: ResolvedSession | null;
   /** When a glide lands (its landing step), so a late fade-out still finishes before it. */
   landAt: number | null;
   /** The flight's opacity target and the fade duration chosen when that target was set. */
@@ -161,7 +162,7 @@ const DEFAULT_COLLAPSED_SHELVES = new Set(["snoozed", "settled"]);
 
 type SidebarProjectEntry = ProjectMeta & {
   spaceIds: any[];
-  rows: ClassifiedThread[];
+  rows: ResolvedSession[];
   totalThreads: number;
   memberKeys?: string[];
   hostCount?: number;
@@ -185,14 +186,14 @@ interface SidebarModelCache {
   nextTimeTransitionAt: number | null;
   projectsMap: Map<string, SidebarProjectEntry>;
   projectList: SidebarProjectEntry[];
-  attnRows: ClassifiedThread[];
-  workingRows: ClassifiedThread[];
-  pinnedRows: ClassifiedThread[];
-  activeRows: ClassifiedThread[];
-  snoozedRows: ClassifiedThread[];
-  settledRows: ClassifiedThread[];
-  searchMatches: ClassifiedThread[];
-  shownSettled: ClassifiedThread[];
+  attnRows: ResolvedSession[];
+  workingRows: ResolvedSession[];
+  pinnedRows: ResolvedSession[];
+  activeRows: ResolvedSession[];
+  snoozedRows: ResolvedSession[];
+  settledRows: ResolvedSession[];
+  searchMatches: ResolvedSession[];
+  shownSettled: ResolvedSession[];
   hasMoreSettled: boolean;
   projectGroups: SidebarProjectGroup[];
   archivedCount: number;
@@ -221,14 +222,14 @@ export default class KeepSidebar extends View {
   _searchLocale!: ReturnType<typeof getActiveLocale>;
   search!: InputState;
   searchQuery!: string;
-  _lastSearchFirstMatch!: ClassifiedThread | null;
+  _lastSearchFirstMatch!: ResolvedSession | null;
   _scope!: ViewScope | null;
   _localeSyncPending!: boolean;
   hoveredRow!: string | null;
   workTickScheduled!: boolean;
   _cancelWorkTick!: (() => void) | null;
   _workTickAt!: number;
-  _waitingRows!: ClassifiedThread[];
+  _waitingRows!: ResolvedSession[];
   _filterPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
@@ -239,7 +240,7 @@ export default class KeepSidebar extends View {
   topScroll!: ScrollHandle | null;
   shelfScrolls!: Record<string, ScrollHandle>;
   _motionPrev!: Map<string, SidebarRowSlot> | null;
-  _motionItems!: Map<string, ClassifiedThread>;
+  _motionItems!: Map<string, ResolvedSession>;
   _motionCtx!: string;
   _motionGeom!: Map<string, MotionGeom>;
   /** Set once a frame had rows, so a later empty layout is a real state to animate from. */
@@ -338,8 +339,8 @@ export default class KeepSidebar extends View {
           const f = focused();
           const tabId = f?.tab;
           if (cmd === "toggle_settle" && tabId) {
-            const meta = getState().threads[tabId];
-            requestSettleThread(tabId, !meta?.settled, "shortcut");
+            const sess = lookupSessionView(getState().sessions, tabId);
+            requestSettleThread(tabId, sess?.shelf !== "settled", "shortcut");
           } else if (cmd === "open_snooze" && tabId) {
             toggleAnchoredPopup({
               triggerId: `cmd-snz-${tabId}`,
@@ -348,8 +349,8 @@ export default class KeepSidebar extends View {
               props: { tabId },
             });
           } else if (cmd === "toggle_pin" && tabId) {
-            const meta = getState().threads[tabId];
-            if (meta?.pinnedAt != null) unpinThread(tabId);
+            const sess = lookupSessionView(getState().sessions, tabId);
+            if (sess?.shelf === "pinned" || sess?.pinnedAt != null) unpinThread(tabId);
             else pinThread(tabId);
           } else if (cmd === "toggle_panel") {
             toggleRightPanel(null, cCmd);
@@ -475,7 +476,7 @@ export default class KeepSidebar extends View {
 
   /** One tick for live row durations: every second while a working time still shows seconds, else at the
    *  next whole minute of any shown wait age (or 15s for long runs). */
-  syncWorkingTimer(workingItems: ClassifiedThread[], waitingItems: ClassifiedThread[], now: number, cx: Context) {
+  syncWorkingTimer(workingItems: ResolvedSession[], waitingItems: ResolvedSession[], now: number, cx: Context) {
     if (checking() || this._closed || (workingItems.length === 0 && waitingItems.length === 0)) {
       this.cancelWorkTick();
       return;
@@ -556,13 +557,13 @@ export default class KeepSidebar extends View {
       );
   }
 
-  isWokeAttention(item: ClassifiedThread | null | undefined): boolean {
-    return Boolean(item?.wokeFromSnooze && !item.isWorkingNow && !item.settled && !item.snoozedActive);
+  isWokeAttention(item: ResolvedSession | null | undefined): boolean {
+    return item?.primaryAttention?.kind === "woke";
   }
 
   rowSelectionVisuals(
     c: ThemePalette,
-    item: ClassifiedThread,
+    item: ResolvedSession,
     s: KeepSettings,
     isSel: boolean
   ): {
@@ -577,13 +578,13 @@ export default class KeepSidebar extends View {
     let attnRail: Color = "#00000000";
     let attnBg: Color = "#00000000";
     if (highlight) {
-      if (item.liveStatus === "awaiting_input") {
+      if (item.effectiveActivity === "awaiting_input") {
         attnRail = c.indigo;
         attnBg = c.indigoSoft;
       } else if (item.isBlocked || this.isWokeAttention(item)) {
         attnRail = c.blocked;
         attnBg = c.blockedSurface;
-      } else if (item.unread || item.liveStatus === "completed") {
+      } else if (item.unread || item.effectiveActivity === "completed") {
         attnRail = c.done;
         attnBg = c.doneSurface;
       }
@@ -607,14 +608,14 @@ export default class KeepSidebar extends View {
     return { railColor, bg, borderTopColor, borderBottomColor };
   }
 
-  cardRowHeight(item: ClassifiedThread, s: KeepSettings): number {
+  cardRowHeight(item: ResolvedSession, s: KeepSettings): number {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return (item.children?.total || 0) > 0 ? 58 : 38;
     }
     return (item.twoLine ?? isTwoLineCard(item)) ? 62 : 84;
   }
 
-  slimRowHeight(item: ClassifiedThread, s: KeepSettings, mode = "slim"): number {
+  slimRowHeight(item: ResolvedSession, s: KeepSettings, mode = "slim"): number {
     const hasSub =
       (mode === "folder" &&
         s.boringSidebarMultilineRows &&
@@ -628,7 +629,7 @@ export default class KeepSidebar extends View {
 
   rowNodeFor(
     c: ThemePalette,
-    item: ClassifiedThread,
+    item: ResolvedSession,
     sec: string,
     s: KeepSettings,
     activeTabId: string | null,
@@ -666,13 +667,13 @@ export default class KeepSidebar extends View {
     };
   }
 
-  motionTintColor(c: ThemePalette, item: ClassifiedThread | null, sec: string): Color {
+  motionTintColor(c: ThemePalette, item: ResolvedSession | null, sec: string): Color {
     if (sec === "attn") {
-      if (item?.liveStatus === "awaiting_input") return c.indigo;
-      if (item?.liveStatus === "pending_approval") return c.blocked;
-      if (item?.liveStatus === "failed") return c.error;
+      if (item?.effectiveActivity === "awaiting_input") return c.indigo;
+      if (item?.effectiveActivity === "pending_approval") return c.blocked;
+      if (item?.effectiveActivity === "failed") return c.error;
       if (this.isWokeAttention(item)) return c.blocked;
-      if (item?.liveStatus === "plan_ready") return c.violet;
+      if (item?.effectiveActivity === "plan_ready") return c.violet;
       return c.done;
     }
     if (sec === "working") return c.working;
@@ -686,7 +687,7 @@ export default class KeepSidebar extends View {
    * The render `cx` only schedules the timers; it is stale once render returns,
    * so each step redraws through the view scope's async context.
    */
-  armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
+  armMove(plan: SidebarMovePlan, fromItem: ResolvedSession | null, toItem: ResolvedSession | null, cx: Context) {
     const prevCancels = this._moveTimers.get(plan.tabId);
     if (prevCancels) {
       for (const c of prevCancels) c?.();
@@ -731,7 +732,7 @@ export default class KeepSidebar extends View {
     id: string,
     y: number,
     h: number,
-    item: ClassifiedThread,
+    item: ResolvedSession,
     sec: string,
     move: SidebarMove | null,
     view: { c: ThemePalette; s: KeepSettings; activeTabId: string | null; now: number; spring: boolean }
@@ -965,7 +966,7 @@ export default class KeepSidebar extends View {
 
   cardRow(
     c: ThemePalette,
-    item: ClassifiedThread,
+    item: ResolvedSession,
     s: KeepSettings,
     activeTabId: string | null,
     inAttn = false,
@@ -1089,21 +1090,24 @@ export default class KeepSidebar extends View {
       rightSlot = needsYouSlot("x", c.error, t("badge.shortFail"));
     } else if (item.badge?.id === "plan_ready") {
       rightSlot = needsYouSlot("sparkles", c.violet, t("badge.shortPlan"));
-    } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
+    } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
         .gap(4)
         .items_center()
         .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
         .child(div().text_size(UI.fsSub).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
-    } else if (item.badge?.id !== "failed" && (item.children?.failed || 0) > 0) {
+    } else if (
+      item.badge?.id !== "failed" &&
+      ((item.children?.failed || 0) > 0 || (item.recentFailedChildren?.length || 0) > 0)
+    ) {
       rightSlot = h_flex()
         .h(20)
         .gap(4)
         .items_center()
         .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
         .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
-    } else if (item.isWorkingNow) {
+    } else if (item.badge?.id === "working") {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
         .h(20)
@@ -1140,7 +1144,12 @@ export default class KeepSidebar extends View {
         tooltip: inert ? null : t("sidebar.dismissWokeTip"),
         onClick: inert ? null : () => dismissWoke(item.tabId),
       });
-    } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
+    } else if (
+      inAttn &&
+      (item.unread || item.effectiveActivity === "completed") &&
+      !item.isBlocked &&
+      !item.isWorkingNow
+    ) {
       let settlePill = h_flex()
         .id(`ra-attn-stl-${item.tabId}`)
         .h(20)
@@ -1399,7 +1408,7 @@ export default class KeepSidebar extends View {
 
   slimRow(
     c: ThemePalette,
-    item: ClassifiedThread,
+    item: ResolvedSession,
     s: KeepSettings,
     activeTabId: string | null,
     mode = "slim",
@@ -1418,7 +1427,7 @@ export default class KeepSidebar extends View {
     // A thread its PRs settled says which ones (the latest settle), so "why is this settled" needs no click. Other
     // settles (by hand, inactivity) show none. It stays next to the Unsettle action on hover, so its tooltip is
     // still reachable.
-    const prSettled = item.meta?.settledReason === "pr_merged" || item.meta?.settledReason === "pr_closed";
+    const prSettled = item.session?.settledReason === "pr_merged" || item.session?.settledReason === "pr_closed";
     const settledPrs = mode === "settled" && prSettled ? settledByPrs(item.trackedPrs) : [];
     const settledVis = settledPrs[0] ? prVisual(c, settledPrs[0]) : null;
     const settledBadge = settledVis
@@ -1474,21 +1483,24 @@ export default class KeepSidebar extends View {
           onClick: () => requestSettleThread(item.tabId, true, "manual"),
         });
       }
-    } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
+    } else if (!item.isOwnBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
         .gap(4)
         .items_center()
         .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
         .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
-    } else if (item.badge?.id !== "failed" && (item.children?.failed || 0) > 0) {
+    } else if (
+      item.badge?.id !== "failed" &&
+      ((item.children?.failed || 0) > 0 || (item.recentFailedChildren?.length || 0) > 0)
+    ) {
       rightSlot = h_flex()
         .h(20)
         .gap(4)
         .items_center()
         .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
         .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
-    } else if (item.isWorkingNow) {
+    } else if (item.badge?.id === "working") {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
         .h(20)
@@ -1664,7 +1676,7 @@ export default class KeepSidebar extends View {
                                 .w(6)
                                 .h(6)
                                 .rounded_full()
-                                .bg(item.liveStatus === "awaiting_input" ? c.indigo : c.blocked)
+                                .bg(item.effectiveActivity === "awaiting_input" ? c.indigo : c.blocked)
                                 .loop("opacity", { from: 0.45, to: 1, period: 1200 })
                             )
                           )
@@ -1799,10 +1811,10 @@ export default class KeepSidebar extends View {
           )
           .join(";"),
         useDetailedDomainSig
-          ? Object.entries(st.threads || {})
+          ? Object.entries(st.sessions || {})
               .map(
-                ([id, m]) =>
-                  `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.jsonlTitle || ""}:${m.snapshot?.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+                ([id, sv]) =>
+                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
               )
               .join(";")
           : `rev:${stateRev}`,
@@ -1880,14 +1892,6 @@ export default class KeepSidebar extends View {
               )
               .join(";")
           : "",
-        useDetailedDomainSig
-          ? Object.entries(st.liveViews || {})
-              .map(
-                ([k, v]) =>
-                  `${k}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}`
-              )
-              .join(";")
-          : "",
       ].join("#");
 
       let model =
@@ -1899,7 +1903,7 @@ export default class KeepSidebar extends View {
         let nextTimeTransitionAt = Infinity;
         const termMap = new Map(allTerms.map((t) => [t.address, t]));
         const agentMap = new Map(allAgents.map((a) => [a.address, a]));
-        const items: ClassifiedThread[] = [];
+        const items: ResolvedSession[] = [];
         const projectsMap = new Map<string, SidebarProjectEntry>();
         const memberToUnified = new Map<string, string>();
         const spaceToUnified = new Map<string, string>();
@@ -1968,15 +1972,14 @@ export default class KeepSidebar extends View {
           for (const tab of sp.tabs || []) {
             if (isTabPendingDeletion(tab.id)) continue;
             const tabPanes = panesByTab.get(tab.id) || [];
-            const item = classifyThread(
+            const item = resolveSessionView(
               tab,
               sp,
-              lookupThreadMeta(st.threads, tab.id),
+              lookupSessionView(st.sessions, tab.id),
               s,
               st,
               tabPanes,
               termMap,
-              now,
               agentMap,
               c
             );
@@ -1987,10 +1990,10 @@ export default class KeepSidebar extends View {
             item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
             item.projectIcon = pEntry?.icon || null;
             item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
-            const m = item.meta;
+            const m = item.session;
             if (
               m?.snoozedUntil != null &&
-              !m?.wokeFromSnooze &&
+              m.shelf === "snoozed" &&
               m.snoozedUntil > now &&
               m.snoozedUntil < nextTimeTransitionAt
             ) {
@@ -2014,8 +2017,10 @@ export default class KeepSidebar extends View {
         const archivedIds = new Set<string>(
           items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
         );
-        for (const m of Object.values(st.threads || {})) {
-          if (m?.archivedAt != null && m.id && !isTabPendingDeletion(m.id)) archivedIds.add(m.id);
+        for (const m of Object.values(st.sessions || {})) {
+          if ((m?.shelf === "archived" || m?.archivedAt != null) && m.id && !isTabPendingDeletion(m.id)) {
+            archivedIds.add(m.id);
+          }
         }
         const archivedCount = archivedIds.size;
         const openPrUrls = new Set<string>();
@@ -2046,35 +2051,28 @@ export default class KeepSidebar extends View {
                 (i) =>
                   !i.settled &&
                   !i.snoozedActive &&
-                  (i.isBlocked || this.isWokeAttention(i) || i.unread || i.liveStatus === "completed")
+                  (i.isBlocked || this.isWokeAttention(i) || i.unread || i.effectiveActivity === "completed")
               )
               .sort((a, b) => b[sortBy] - a[sortBy])
           : [];
         for (const a of attnRows) attnSet.add(a.tabId);
 
-        const activeUrgency = (item: ClassifiedThread): number => {
-          const eff = item.liveView?.effectiveStatus || item.liveStatus;
-          if (eff === "pending_approval") return 6;
-          if (eff === "awaiting_input") return 5;
-          if (eff === "failed") return 4;
-          if (this.isWokeAttention(item)) return 3;
-          if (eff === "plan_ready") return 2;
-          return 0;
-        };
+        const activeUrgency = (item: ResolvedSession): number =>
+          item.primaryAttention?.elevatesInActive ? item.primaryAttention.urgencyRank : 0;
         const workingRows = visible
-          .filter((i) => i.shelf === "working" && !attnSet.has(i.tabId))
+          .filter((i) => i.sidebarShelf === "working" && !attnSet.has(i.tabId))
           .sort((a, b) => b[sortBy] - a[sortBy]);
         const pinnedRows = visible
-          .filter((i) => i.shelf === "pinned" && !attnSet.has(i.tabId))
+          .filter((i) => i.sidebarShelf === "pinned" && !attnSet.has(i.tabId))
           .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
         const activeRows = visible
-          .filter((i) => i.shelf === "active" && !attnSet.has(i.tabId))
+          .filter((i) => i.sidebarShelf === "active" && !attnSet.has(i.tabId))
           .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
         const snoozedRows = visible
-          .filter((i) => i.shelf === "snoozed" && !attnSet.has(i.tabId))
+          .filter((i) => i.sidebarShelf === "snoozed" && !attnSet.has(i.tabId))
           .sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
         const settledRows = visible
-          .filter((i) => i.shelf === "settled" && !attnSet.has(i.tabId))
+          .filter((i) => i.sidebarShelf === "settled" && !attnSet.has(i.tabId))
           .sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
 
         const searchMatches = q
@@ -2209,14 +2207,14 @@ export default class KeepSidebar extends View {
       const topFlowNodes: Element[] = [];
       let topCursorY = 0;
       const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
-      const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ClassifiedThread; sec: string }> = [];
-      const topHiddenRows: Array<{ item: ClassifiedThread; y: number; h: number }> = [];
+      const topRowEntries: Array<{ tabId: string; y: number; h: number; item: ResolvedSession; sec: string }> = [];
+      const topHiddenRows: Array<{ item: ResolvedSession; y: number; h: number }> = [];
       const seenTopTabs = new Set<string>();
       const pushTopHdr = (key: string, h: number, node: Element) => {
         topHdrEntries.push({ key, y: topCursorY, h, node });
         topCursorY += h;
       };
-      const pushTopRow = (item: ClassifiedThread, h: number, sec: string) => {
+      const pushTopRow = (item: ResolvedSession, h: number, sec: string) => {
         if (seenTopTabs.has(item.tabId)) return;
         seenTopTabs.add(item.tabId);
         topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, item, sec });
@@ -2608,7 +2606,7 @@ export default class KeepSidebar extends View {
       syncAgentOrder(orderedAddrs);
 
       interface ShelfRow {
-        item: ClassifiedThread;
+        item: ResolvedSession;
         y: number;
         h: number;
         /** False when the row is not drawn (collapsed shelf, past "show more"). */
@@ -2847,16 +2845,16 @@ export default class KeepSidebar extends View {
           shelfY = bodyTop + sh.allocH;
         }
         const slots = new Map<string, SidebarRowSlot>();
-        const slotItems = new Map<string, ClassifiedThread>();
+        const slotItems = new Map<string, ResolvedSession>();
         const addSlot = (
-          item: ClassifiedThread,
+          item: ResolvedSession,
           container: string,
           sec: string,
           y: number,
           h: number,
           hidden: boolean
         ) => {
-          const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0, status: item.liveStatus };
+          const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0, status: item.effectiveActivity };
           slots.set(item.tabId, { ...slot, ...this.motionPlace(slot, geom.get(container)!) });
           slotItems.set(item.tabId, item);
         };

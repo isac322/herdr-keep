@@ -163,12 +163,12 @@ export default class KeepDiff extends View {
     const tabId = f?.tab;
     const shownCtx = resolveShownTerminalContext(f);
     const p = panes().find((x) => x.tab === tabId && x.cwd);
-    const m = tabId ? getState().threads[tabId] : null;
+    const m = tabId ? getState().sessions[tabId] : null;
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) ||
       spaces().find((x) => x.active);
     const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = shownCtx?.machine ?? sp?.machine ?? m?.snapshot?.machine ?? null;
+    const on = shownCtx?.machine ?? sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on, tabId, tabPanes: tabId ? panes().filter((x) => x.tab === tabId) : [] };
   }
 

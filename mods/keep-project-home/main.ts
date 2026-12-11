@@ -18,7 +18,7 @@ import {
   renderHostPill,
   formatHostLabel,
   formatBindingLabel,
-  classifyThread,
+  resolveSessionView,
   createViewScope,
   normalizeKey,
   trackInputFocus,
@@ -53,7 +53,7 @@ import {
   openSettingsDialog,
   resolveEffectiveProject,
   getSettings,
-  lookupThreadMeta,
+  lookupSessionView,
   normalizeTabId,
   normalizeFolderPath,
   canonicalComparePath,
@@ -522,37 +522,32 @@ export default class KeepProjectHome extends View {
       for (const tab of sp.tabs || []) {
         if (!tab?.id || seenIds.has(tab.id)) continue;
         seenIds.add(tab.id);
-        const meta = lookupThreadMeta(st.threads, tab.id) || lookupThreadMeta(st.threads, normalizeTabId(tab.id));
+        const sess = lookupSessionView(
+          st.sessions,
+          spMachine && !tab.id.includes("/") ? `${spMachine}/${tab.id}` : tab.id
+        );
         const tabPanes = panesByTab.get(tab.id) || [];
-        const cls = classifyThread(tab, sp, meta, s, st, tabPanes, termMap, now, agentMap, pal);
+        const cls = resolveSessionView(tab, sp, sess, s, st, tabPanes, termMap, agentMap, pal);
         if (cls.archived) continue;
         hostSet.add(owningBKey);
-        const wokeUrgent = Boolean(cls.wokeFromSnooze && !cls.isWorkingNow && !cls.settled && !cls.snoozedActive);
-        const urgent = Boolean(
-          cls.isBlocked ||
-            cls.liveStatus === "pending_approval" ||
-            cls.liveStatus === "awaiting_input" ||
-            cls.liveStatus === "failed" ||
-            cls.liveStatus === "plan_ready" ||
-            wokeUrgent
-        );
+        const urgent = Boolean(cls.primaryAttention?.elevatesInActive);
         rows.push({
           tabId: tab.id,
-          title: cls.title || meta?.title || tab.name || t("thread.untitled"),
+          title: cls.title || sess?.title || tab.name || t("thread.untitled"),
           isUntitled: Boolean(cls.isUntitled),
           promotedBranchTitle: Boolean(cls.promotedBranchTitle),
           untitledSubLabel: cls.untitledSubLabel || null,
-          agent: cls.agentKind || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell",
+          agent: cls.agentKind || sess?.snapshot?.agent || sess?.lastKnownAgent || "shell",
           machine: spMachine,
           bindingKey: owningBKey,
           folder: sp.folder || null,
-          branch: cls.branch || meta?.snapshot?.branch || gi?.branch || null,
+          branch: cls.branch || sess?.snapshot?.branch || gi?.branch || null,
           settled: Boolean(cls.settled),
           snoozed: Boolean(cls.snoozedActive),
-          updatedAt: Number(cls.lastActivityAt || cls.updatedAt || meta?.lastActivityAt || meta?.updatedAt || 0),
+          updatedAt: Number(cls.lastActivityAt || cls.updatedAt || sess?.lastActivityAt || sess?.updatedAt || 0),
           urgent,
-          attentionReason: cls.badge?.label || cls.statusMsg || (wokeUrgent ? t("badge.shortWoke") : null),
-          status: cls.isWorkingNow ? "working" : cls.liveStatus || "idle",
+          attentionReason: cls.badge?.label || cls.statusMsg || (cls.isWokeAttention ? t("badge.shortWoke") : null),
+          status: cls.isWorkingNow ? "working" : cls.effectiveActivity || "idle",
         });
       }
     }

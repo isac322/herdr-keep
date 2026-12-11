@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/isac322/herdr-keep/blob/main/protocol/v3.schema.json",
+  "title": "herdr-keepd Wire Protocol v3",
+  "description": "Single-schema v3 wire protocol backed by a first-class 3-axis SessionAggregate (DurableIntent, LiveRuntime, AttentionLedger), unified ACTIVITY_SEVERITY, atomic single-stream SessionView snapshots and per-tab deltas (session.upserted / session.removed), and separated AgentTranscript fields.",
+  "schema_version": 3,
+  "transport": [
+    "Loopback TCP NDJSON multiplexed via first-byte '{' peek on 127.0.0.1:<port>",
+    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, <= 4 frames per 60ms sliding window, single reader, serialized writes)",
+    "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
+    "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)",
+    "NDJSON over Windows Named Pipe (\\\\.\\pipe\\herdr-keepd-<session>)"
+  ],
+  "methods": [
+    "protocol.describe",
+    "state.snapshot",
+    "sync.since",
+    "session.pin",
+    "session.settle",
+    "session.kill_child",
+    "session.detach_child",
+    "session.reattach_child",
+    "session.snooze",
+    "session.wake",
+    "session.dismiss_woke",
+    "session.mark_unread",
+    "session.mark_seen",
+    "session.rename",
+    "session.archive",
+    "session.delete",
+    "session.unload",
+    "session.ack_dormant_pane",
+    "session.resume",
+    "project.upsert",
+    "project.rename",
+    "project.set_color",
+    "project.set_icon",
+    "project.read_favicon",
+    "project.sync_favicon",
+    "project.reorder",
+    "project.remove",
+    "settings.update",
+    "settings.reset_machine",
+    "settings.sync_fleet",
+    "fs.dirs",
+    "fs.files",
+    "fs.repos",
+    "fs.stat",
+    "fs.clone",
+    "fs.diff",
+    "fs.read",
+    "fs.branches",
+    "env.probe_agents",
+    "workspace.prepare_thread",
+    "git.fetch",
+    "git.refresh",
+    "pr.list",
+    "cleanup.run",
+    "peer.refresh"
+  ],
+  "errors": [
+    "handshake_required",
+    "unauthorized",
+    "server_too_old",
+    "client_too_old",
+    "peer_version_incompatible",
+    "peer_not_installed",
+    "unknown_method",
+    "invalid_params",
+    "session_busy",
+    "session_deleted",
+    "target_offline",
+    "write_outcome_unknown",
+    "core_disconnected",
+    "not_found",
+    "internal_error"
+  ],
+  "$defs": {
+    "SchemaRange": {
+      "type": "object",
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "type": "integer", "minimum": 3 },
+        "max": { "type": "integer", "minimum": 3 }
+      }
+    },
+    "WakeOrigin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "snoozedAt", "untilMs"],
+          "properties": {
+            "kind": { "const": "timer_expired" },
+            "snoozedAt": { "type": "integer" },
+            "untilMs": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "trigger"],
+          "properties": {
+            "kind": { "const": "escalated" },
+            "trigger": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "WakeSignalView": {
+      "type": "object",
+      "required": ["seq", "origin", "wokeAtMs"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "origin": { "$ref": "#/$defs/WakeOrigin" },
+        "wokeAtMs": { "type": "integer" }
+      }
+    },
+    "SessionAttention": {
+      "type": "object",
+      "required": ["kind", "source", "urgencyRank", "elevatesInActive"],
+      "properties": {
+        "kind": {
+          "enum": ["pending_approval", "awaiting_input", "failed", "woke", "plan_ready"]
+        },
+        "source": { "enum": ["self", "child", "snooze"] },
+        "urgencyRank": { "type": "integer", "minimum": 2, "maximum": 6 },
+        "elevatesInActive": { "type": "boolean" },
+        "sinceMs": { "type": ["integer", "null"] },
+        "message": { "type": ["string", "null"] },
+        "childAddress": { "type": ["string", "null"] }
+      }
+    },
+    "SessionView": {
+      "type": "object",
+      "required": [
+        "id",
+        "spaceId",
+        "revision",
+        "liveEpoch",
+        "title",
+        "titleSource",
+        "shelf",
+        "residency",
+        "ownActivity",
+        "effectiveActivity",
+        "isWorkingEffective",
+        "hasBusyPane",
+        "unread",
+        "seenTurn",
+        "lastTurn",
+        "turnStarts",
+        "children",
+        "guards",
+        "createdAt",
+        "updatedAt",
+        "lastActivityAt"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "machine": { "type": ["string", "null"] },
+        "revision": { "type": "integer" },
+        "liveEpoch": { "type": "integer" },
+        "title": { "type": "string" },
+        "titleSource": { "enum": ["auto", "manual"] },
+        "shelf": { "enum": ["active", "pinned", "snoozed", "settled", "archived"] },
+        "residency": { "enum": ["live", "unloaded"] },
+        "ownActivity": { "type": "string" },
+        "effectiveActivity": { "type": "string" },
+        "isWorkingEffective": { "type": "boolean" },
+        "hasBusyPane": { "type": "boolean" },
+        "primaryAttention": {
+          "oneOf": [{ "$ref": "#/$defs/SessionAttention" }, { "type": "null" }]
+        },
+        "wake": {
+          "oneOf": [{ "$ref": "#/$defs/WakeSignalView" }, { "type": "null" }]
+        },
+        "unread": { "type": "boolean" },
+        "children": { "type": "object" },
+        "guards": { "type": "object" },
+        "transcriptId": { "type": ["string", "null"] },
+        "transcriptFile": { "type": ["string", "null"] },
+        "agentStartedAtMs": { "type": ["integer", "null"] },
+        "trackedPrs": { "type": ["array", "null"] }
+      }
+    },
+    "MachineStateSnapshot": {
+      "type": "object",
+      "required": [
+        "core_id",
+        "head_seq",
+        "projects",
+        "sessions",
+        "settings",
+        "git_cache",
+        "pr_cache",
+        "machines",
+        "cleanup"
+      ],
+      "properties": {
+        "core_id": { "type": "string" },
+        "machine": { "type": ["string", "null"] },
+        "head_seq": { "type": "integer" },
+        "history": { "type": "string" },
+        "projects": { "type": "object" },
+        "sessions": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/SessionView" }
+        },
+        "settings": { "type": "object" },
+        "settings_overrides": { "type": "object" },
+        "fleet_settings": { "type": "object" },
+        "git_cache": { "type": "object" },
+        "pr_cache": { "type": "object" },
+        "machines": { "type": "array" },
+        "cleanup": { "type": "object" }
+      }
+    },
+    "EventEnvelope": {
+      "type": "object",
+      "required": ["type", "event", "core_id", "data"],
+      "properties": {
+        "type": { "const": "event" },
+        "event": {
+          "enum": [
+            "session.upserted",
+            "session.removed",
+            "state.patch",
+            "state.snapshot",
+            "peer.status",
+            "git_pr.updated",
+            "cleanup.status",
+            "machines.updated",
+            "doc.synced",
+            "core.disconnected",
+            "sync.reset_required"
+          ]
+        },
+        "core_id": { "type": "string" },
+        "seq": { "type": ["integer", "null"] },
+        "data": { "type": "object" }
+      }
+    },
+    "HeartbeatEnvelope": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "hb" }
+      },
+      "description": "Bidirectional keepalive envelope used on TCP NDJSON connections."
+    }
+  }
+}

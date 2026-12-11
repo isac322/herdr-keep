@@ -1,0 +1,719 @@
+{
+  "version": 1,
+  "state_scenarios": [
+    {
+      "id": "timer_expired_masked_by_awaiting_input_then_restored_on_idle",
+      "description": "Rule 1A: TimerExpired is masked by Blocked(question) and restores Woke on Idle without turn_started/Working.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "snoozed",
+        "snoozed_at": 1000,
+        "snoozed_until": 5000,
+        "activity": { "status": "idle" },
+        "dormant": false,
+        "unread": false
+      },
+      "steps": [
+        {
+          "action": "snooze_expired",
+          "now_ms": 10000,
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "idle",
+            "primary_attention_kind": "woke",
+            "attention_source": "snooze",
+            "wake_origin": "timer_expired",
+            "wake_present": true,
+            "is_working_effective": false
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 11000,
+          "runtime": { "panes": [{ "status": "awaiting_input", "msg": "Confirm?" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "awaiting_input",
+            "primary_attention_kind": "awaiting_input",
+            "attention_source": "self",
+            "wake_origin": "timer_expired",
+            "wake_present": true,
+            "is_working_effective": false
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 12000,
+          "runtime": { "panes": [{ "status": "idle" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "idle",
+            "primary_attention_kind": "woke",
+            "attention_source": "snooze",
+            "wake_origin": "timer_expired",
+            "wake_present": true,
+            "is_working_effective": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_masked_by_failed_then_restored_on_idle",
+      "description": "Rule 1A: Failed masks TimerExpired in primaryAttention; clearing Failed to Idle restores Woke.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": { "seq": 1, "origin": "timer_expired", "snoozed_at": 1000, "until_ms": 5000, "woke_at_ms": 5000 }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10500,
+          "runtime": { "panes": [{ "status": "failed", "msg": "Command failed" }] },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "failed",
+            "primary_attention_kind": "failed",
+            "attention_source": "self",
+            "wake_origin": "timer_expired",
+            "wake_present": true
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 11000,
+          "runtime": { "panes": [{ "status": "idle" }] },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "idle",
+            "primary_attention_kind": "woke",
+            "attention_source": "snooze",
+            "wake_origin": "timer_expired",
+            "wake_present": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_masked_by_child_escalation_then_restored",
+      "description": "Child pending_approval masks TimerExpired without consuming it; child idle restores Woke.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": { "seq": 2, "origin": "timer_expired", "snoozed_at": 1000, "until_ms": 5000, "woke_at_ms": 5000 }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10100,
+          "runtime": {
+            "panes": [{ "status": "idle" }],
+            "children": [{ "address": "c1", "status": "pending_approval" }]
+          },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "pending_approval",
+            "primary_attention_kind": "pending_approval",
+            "attention_source": "child",
+            "wake_origin": "timer_expired",
+            "wake_present": true
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 10500,
+          "runtime": {
+            "panes": [{ "status": "idle" }],
+            "children": [{ "address": "c1", "status": "idle" }]
+          },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "idle",
+            "primary_attention_kind": "woke",
+            "attention_source": "snooze",
+            "wake_origin": "timer_expired",
+            "wake_present": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_consumed_by_turn_started",
+      "description": "TimerExpired is consumed immediately on turn_started even during awaiting_restore_settle.",
+      "now_ms": 20000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": {
+          "seq": 3,
+          "origin": "timer_expired",
+          "snoozed_at": 1000,
+          "until_ms": 5000,
+          "woke_at_ms": 19000,
+          "awaiting_restore_settle": true,
+          "restore_grace_until_ms": 34000
+        }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 20500,
+          "runtime": { "panes": [{ "status": "idle" }], "max_turn": 1, "turn_started": true },
+          "expected": {
+            "shelf": "active",
+            "wake_present": false,
+            "primary_attention_kind": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_consumed_by_working_after_restore_settle",
+      "description": "awaiting_restore_settle ignores initial restore working pulse, clears on first Idle, then real Working consumes TimerExpired.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": {
+          "seq": 4,
+          "origin": "timer_expired",
+          "snoozed_at": 1000,
+          "until_ms": 5000,
+          "woke_at_ms": 10000,
+          "awaiting_restore_settle": true,
+          "restore_grace_until_ms": 25000
+        }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10500,
+          "runtime": { "panes": [{ "status": "working" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "working",
+            "is_working_effective": true,
+            "wake_present": true,
+            "wake_origin": "timer_expired",
+            "primary_attention_kind": null
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 13000,
+          "runtime": { "panes": [{ "status": "idle" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "working",
+            "is_working_effective": true,
+            "wake_present": true,
+            "wake_origin": "timer_expired",
+            "primary_attention_kind": null
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 15100,
+          "runtime": { "panes": [{ "status": "idle" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "idle",
+            "is_working_effective": false,
+            "wake_present": true,
+            "wake_origin": "timer_expired",
+            "primary_attention_kind": "woke"
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 15500,
+          "runtime": { "panes": [{ "status": "working" }], "max_turn": 0, "turn_started": false },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "working",
+            "is_working_effective": true,
+            "wake_present": false,
+            "primary_attention_kind": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_consumed_by_dismiss_woke",
+      "description": "Explicit DismissWoke consumes TimerExpired.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": { "seq": 5, "origin": "timer_expired", "snoozed_at": 1000, "until_ms": 5000, "woke_at_ms": 5000 }
+      },
+      "steps": [
+        {
+          "action": "dismiss_woke",
+          "now_ms": 10500,
+          "expected": {
+            "shelf": "active",
+            "wake_present": false,
+            "primary_attention_kind": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_consumed_by_settle_snooze_archive",
+      "description": "Shelf changes clear TimerExpired wake invariant (shelf != active => wake = null).",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": { "seq": 6, "origin": "timer_expired", "snoozed_at": 1000, "until_ms": 5000, "woke_at_ms": 5000 }
+      },
+      "steps": [
+        {
+          "action": "settle",
+          "now_ms": 10100,
+          "expected": { "shelf": "settled", "wake_present": false, "primary_attention_kind": null }
+        },
+        {
+          "action": "unsettle",
+          "now_ms": 10200,
+          "expected": { "shelf": "active", "wake_present": false, "primary_attention_kind": null }
+        }
+      ]
+    },
+    {
+      "id": "timer_expired_preserved_on_idle_mark_seen",
+      "description": "MarkSeen and Idle ticks never consume TimerExpired.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" },
+        "wake": { "seq": 7, "origin": "timer_expired", "snoozed_at": 1000, "until_ms": 5000, "woke_at_ms": 5000 },
+        "unread": true,
+        "last_turn": 2
+      },
+      "steps": [
+        {
+          "action": "mark_seen",
+          "now_ms": 10100,
+          "seen_turn": 2,
+          "expected": {
+            "shelf": "active",
+            "unread": false,
+            "wake_present": true,
+            "wake_origin": "timer_expired",
+            "primary_attention_kind": "woke"
+          }
+        }
+      ]
+    },
+    {
+      "id": "on_escalation_auto_clears_when_trigger_resolves",
+      "description": "OnEscalation holds existing blocked state, wakes on new blocked/failed, and auto-clears when resolved to Idle.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "on_escalation",
+      "initial": {
+        "shelf": "snoozed",
+        "snoozed_at": 5000,
+        "snoozed_until": 50000,
+        "snoozed_anchor": "blocked:question",
+        "activity": { "status": "awaiting_input" }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10100,
+          "runtime": { "panes": [{ "status": "awaiting_input" }] },
+          "expected": { "shelf": "snoozed", "wake_present": false, "primary_attention_kind": null }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 10200,
+          "runtime": { "panes": [{ "status": "pending_approval" }] },
+          "expected": {
+            "shelf": "active",
+            "wake_present": true,
+            "wake_origin": "escalated",
+            "effective_activity": "pending_approval",
+            "primary_attention_kind": "pending_approval"
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 10300,
+          "runtime": { "panes": [{ "status": "idle" }] },
+          "expected": {
+            "shelf": "active",
+            "wake_present": false,
+            "effective_activity": "idle",
+            "primary_attention_kind": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "multipane_working_and_failed_unified_severity_and_guards",
+      "description": "Multi-pane Working + Failed reports Failed severity while preserving is_working_effective and blocking archive/unload.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10100,
+          "runtime": {
+            "panes": [
+              { "status": "working" },
+              { "status": "failed", "msg": "exit 1" }
+            ]
+          },
+          "expected": {
+            "shelf": "active",
+            "own_activity": "failed",
+            "effective_activity": "failed",
+            "is_working_effective": true,
+            "has_busy_pane": true,
+            "primary_attention_kind": "failed",
+            "attention_source": "self",
+            "can_archive": false,
+            "can_auto_unload": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "working_to_blocked_zero_hysteresis",
+      "description": "Transitioning Working -> Blocked uses 0ms hysteresis and clears working_left_at.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 5000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "working", "working_since": 8000 }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10050,
+          "runtime": { "panes": [{ "status": "pending_approval" }] },
+          "expected": {
+            "own_activity": "pending_approval",
+            "effective_activity": "pending_approval",
+            "is_working_effective": false,
+            "primary_attention_kind": "pending_approval"
+          }
+        }
+      ]
+    },
+    {
+      "id": "dormant_woke_and_auto_resume_grace",
+      "description": "Dormant snoozed expiry preserves woke as TimerExpired even if unloaded when autoResumeOnUnsettle=false.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "snoozed",
+        "snoozed_at": 1000,
+        "snoozed_until": 5000,
+        "dormant": true,
+        "unloaded_at": 2000,
+        "activity": { "status": "idle" }
+      },
+      "steps": [
+        {
+          "action": "snooze_expired",
+          "now_ms": 10000,
+          "expected": {
+            "shelf": "active",
+            "residency": "unloaded",
+            "wake_present": true,
+            "wake_origin": "timer_expired",
+            "primary_attention_kind": "woke"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sub_agent_busy_settle_cascade_guard",
+      "description": "Idle children do not trigger settle cascade confirm; working children do; both block auto-unload/archive.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "idle" }
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10100,
+          "runtime": {
+            "panes": [{ "status": "idle" }],
+            "children": [{ "address": "c1", "status": "idle" }]
+          },
+          "expected": {
+            "settle_needs_cascade_confirm": false,
+            "can_archive": false,
+            "can_auto_unload": false
+          }
+        },
+        {
+          "action": "runtime_tick",
+          "now_ms": 10200,
+          "runtime": {
+            "panes": [{ "status": "idle" }],
+            "children": [{ "address": "c1", "status": "working" }]
+          },
+          "expected": {
+            "settle_needs_cascade_confirm": true,
+            "can_archive": false,
+            "can_auto_unload": false,
+            "effective_activity": "working"
+          }
+        }
+      ]
+    },
+    {
+      "id": "completed_and_unread_do_not_elevate_primary_attention",
+      "description": "Active sort stability contract: completed and unread do not create elevated server primaryAttention.",
+      "now_ms": 10000,
+      "working_hysteresis_ms": 2000,
+      "snooze_wake_policy": "never",
+      "initial": {
+        "shelf": "active",
+        "activity": { "status": "completed" },
+        "unread": true
+      },
+      "steps": [
+        {
+          "action": "runtime_tick",
+          "now_ms": 10100,
+          "runtime": { "panes": [{ "status": "completed" }] },
+          "expected": {
+            "shelf": "active",
+            "effective_activity": "completed",
+            "unread": true,
+            "primary_attention_kind": null
+          }
+        }
+      ]
+    }
+  ],
+  "pending_intent_cases": [
+    {
+      "id": "intent_pin_from_woke",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": { "seq": 1, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": true,
+        "primaryAttention": { "kind": "woke", "source": "snooze", "urgencyRank": 3, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "pin", "pinned": true },
+      "expected": { "shelf": "pinned", "wakePresent": false, "unread": true, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_unpin",
+      "initial_view": {
+        "shelf": "pinned",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "pin", "pinned": false },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_settle_clears_woke_and_unread",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": { "seq": 2, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": true,
+        "primaryAttention": { "kind": "woke", "source": "snooze", "urgencyRank": 3, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "settle", "settled": true, "reason": "manual" },
+      "expected": { "shelf": "settled", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_unsettle",
+      "initial_view": {
+        "shelf": "settled",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "settle", "settled": false },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_snooze_clears_woke_and_attention",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "pending_approval",
+        "isWorkingEffective": false,
+        "wake": { "seq": 3, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": false,
+        "primaryAttention": { "kind": "pending_approval", "source": "self", "urgencyRank": 6, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "snooze", "untilMs": 999999 },
+      "expected": { "shelf": "snoozed", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_wake_from_snoozed",
+      "initial_view": {
+        "shelf": "snoozed",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "wake" },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_dismiss_woke",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": { "seq": 4, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": false,
+        "primaryAttention": { "kind": "woke", "source": "snooze", "urgencyRank": 3, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "dismiss_woke" },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_dismiss_woke_while_blocked_keeps_blocked",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "awaiting_input",
+        "isWorkingEffective": false,
+        "wake": { "seq": 5, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": false,
+        "primaryAttention": { "kind": "awaiting_input", "source": "self", "urgencyRank": 5, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "dismiss_woke" },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": "awaiting_input" }
+    },
+    {
+      "id": "intent_archive_clears_woke_and_unread",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": { "seq": 6, "origin": { "kind": "timer_expired", "snoozedAt": 1000, "untilMs": 5000 }, "wokeAtMs": 5000 },
+        "unread": true,
+        "primaryAttention": { "kind": "woke", "source": "snooze", "urgencyRank": 3, "elevatesInActive": true },
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "archive", "archived": true },
+      "expected": { "shelf": "archived", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_unarchive_to_active",
+      "initial_view": {
+        "shelf": "archived",
+        "residency": "unloaded",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "archive", "archived": false },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_mark_unread_toggle",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Test",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "mark_unread", "unread": true },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": true, "primaryAttentionKind": null }
+    },
+    {
+      "id": "intent_rename_manual",
+      "initial_view": {
+        "shelf": "active",
+        "residency": "live",
+        "effectiveActivity": "idle",
+        "isWorkingEffective": false,
+        "wake": null,
+        "unread": false,
+        "primaryAttention": null,
+        "title": "Old",
+        "titleSource": "auto"
+      },
+      "intent": { "kind": "rename", "title": "Renamed Session" },
+      "expected": { "shelf": "active", "wakePresent": false, "unread": false, "primaryAttentionKind": null, "title": "Renamed Session" }
+    }
+  ]
+}

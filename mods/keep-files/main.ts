@@ -234,12 +234,12 @@ export default class KeepFiles extends View {
     const tabId = f?.tab;
     const shownCtx = resolveShownTerminalContext(f);
     const p = panes().find((x) => x.tab === tabId && x.cwd);
-    const m = tabId ? getState().threads[tabId] : null;
+    const m = tabId ? getState().sessions[tabId] : null;
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((tb) => tb.id === tabId))) ||
       spaces().find((x) => x.active);
     const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = shownCtx?.machine ?? sp?.machine ?? m?.snapshot?.machine ?? null;
+    const on = shownCtx?.machine ?? sp?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on };
   }
 

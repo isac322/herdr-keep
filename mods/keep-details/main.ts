@@ -12,8 +12,8 @@ import {
   getPanelAnim,
   isPanelOpen,
   findLayoutNode,
-  lookupThreadMeta,
-  classifyThread,
+  lookupSessionView,
+  resolveSessionView,
   resolveShownTerminalContext,
   locKey,
   projectStorageKey,
@@ -192,28 +192,23 @@ export default class KeepDetails extends View {
     const tabPanes = panes().filter((p) => p.tab === tab.id);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const agentMap = new Map(agents().map((a) => [a.address, a]));
-    const info = classifyThread(
-      tab,
-      sp,
-      lookupThreadMeta(st.threads, tab.id),
-      s,
-      st,
-      tabPanes,
-      termMap,
-      Date.now(),
-      agentMap,
-      c
-    );
+    const sess = lookupSessionView(st.sessions, tab.id);
+    const info = resolveSessionView(tab, sp, sess, s, st, tabPanes, termMap, agentMap, c);
     const shownCtx = resolveShownTerminalContext(f, st);
     const effMachine = shownCtx?.machine ?? sp.machine ?? null;
     const effCwd = shownCtx?.cwd || info.cwd;
     const effBranch = shownCtx?.branch || info.branch;
     const gitInfo = shownCtx?.child ? st.gitCache?.[locKey(shownCtx.machine, shownCtx.cwd)] : info.gitInfo;
     const effAgentName = shownCtx?.child?.agent || shownCtx?.term?.program?.name || info.agent.name;
-    const snap = info.meta?.snapshot;
+    const snap = info.session?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
     const termObj = liveTerm?.terminal ? termMap.get(liveTerm.terminal) : null;
-    const sid = snap?.sessionId || termObj?.labels?.["keep.session_id"] || termObj?.labels?.["t3.session_id"] || "";
+    const sid =
+      snap?.transcriptId ||
+      info.session?.transcriptId ||
+      termObj?.labels?.["keep.session_id"] ||
+      termObj?.labels?.["t3.session_id"] ||
+      "";
 
     const stateRows: Array<(alt: boolean) => Element> = [];
     if (info.badge?.label) {
@@ -243,9 +238,9 @@ export default class KeepDetails extends View {
           { alt }
         )
       );
-      if (info.meta?.settledReason) {
-        const reasonKey = `details.reason.${info.meta.settledReason}`;
-        const reasonText = t(reasonKey) === reasonKey ? info.meta.settledReason : t(reasonKey);
+      if (info.session?.settledReason) {
+        const reasonKey = `details.reason.${info.session.settledReason}`;
+        const reasonText = t(reasonKey) === reasonKey ? info.session.settledReason : t(reasonKey);
         stateRows.push((alt) => this.kv(c, t("details.settledReason"), reasonText, { alt }));
       }
     }
@@ -260,6 +255,14 @@ export default class KeepDetails extends View {
             alt,
           }
         )
+      );
+    }
+    if (info.session?.wake?.origin?.kind === "timer_expired") {
+      stateRows.push((alt) =>
+        this.kv(c, t("details.woke"), t("details.wokeTimerExpired"), {
+          valColor: c.blocked,
+          alt,
+        })
       );
     }
     if (info.pinned) {

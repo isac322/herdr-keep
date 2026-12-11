@@ -1,4 +1,5 @@
 mod config;
+mod coordinator;
 mod core_client;
 mod domain;
 mod hub;

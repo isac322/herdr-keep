@@ -98,10 +98,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, mod.json, main.js
+        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, keep_session_semantics.js, mod.json, main.js
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
+            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
 
         # Layout preview SVG is installed and recorded in the ledger

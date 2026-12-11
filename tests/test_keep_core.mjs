@@ -19,6 +19,7 @@ function resolveJsRoot() {
 }
 const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
+const SEMANTICS_PATH = path.join(JS_ROOT, "src", "keep_session_semantics.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
 const FILE_STAGE_PATH = path.join(JS_ROOT, "src", "keep_file_stage.js");
@@ -181,9 +182,9 @@ const mockModules = {
                     type: "welcome",
                     id: msg.id,
                     ok: true,
-                    negotiated_schema: msg.client?.schema_version ?? 2,
-                    server_schema_range: { min: 1, max: 2 },
-                    server_version: "0.1.0",
+                    negotiated_schema: msg.client?.schema_version ?? 3,
+                    server_schema_range: { min: 3, max: 3 },
+                    server_version: "0.7.1",
                     local_core_id: "local-1",
                     session: "default",
                   };
@@ -368,6 +369,8 @@ function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
 
 const schemaMod = loadEsmInVm(SCHEMA_PATH);
 mockModules["./keep_schema_version.js"] = schemaMod;
+const semanticsMod = loadEsmInVm(SEMANTICS_PATH);
+mockModules["./keep_session_semantics.js"] = semanticsMod;
 const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
 const uiMod = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18nMod, "./keep_client.js": clientMod });
@@ -380,9 +383,11 @@ function loadCore() {
 }
 
 const core = loadCore();
-assert.equal(typeof core.classifyThread, "function", "classifyThread exported");
+assert.equal(typeof core.resolveSessionView, "function", "resolveSessionView exported");
 assert.equal(typeof core.syncHostChrome, "function", "syncHostChrome exported");
-assert.equal(typeof core.computeBannerModel, "function", "computeBannerModel exported");
+assert.equal(typeof core.resolveBannerViewModel, "function", "resolveBannerViewModel exported");
+assert.equal(typeof core.applySessionIntentToView, "function", "applySessionIntentToView exported");
+assert.equal(typeof core.applyPendingIntents, "function", "applyPendingIntents exported");
 assert.equal(typeof core.createViewScope, "function", "createViewScope exported");
 assert.equal(typeof core.AsyncLoader, "function", "AsyncLoader exported");
 assert.equal(typeof core.normalizeKey, "function", "normalizeKey exported");
@@ -393,16 +398,16 @@ assert.equal(typeof core.statMachinePath, "function", "statMachinePath exported"
 assert.equal(typeof core.fetchGitDiff, "function", "fetchGitDiff exported");
 assert.equal(typeof core.probeMachineAgents, "function", "probeMachineAgents exported");
 assert.equal(typeof core.listMachinePrs, "function", "listMachinePrs exported");
-assert.equal(core.CLIENT_SCHEMA_VERSION, 2, "CLIENT_SCHEMA_VERSION === 2");
+assert.equal(core.CLIENT_SCHEMA_VERSION, 3, "CLIENT_SCHEMA_VERSION === 3");
 
 // ---------------------------------------------------------------------------
-// Part A: classifyThread asymmetric hysteresis & badge checks
+// Part A: resolveSessionView SSOT projection, Golden pending_intent_cases & Pick/Clock checks
 // ---------------------------------------------------------------------------
 const baseSettings = {
   workingHysteresisMs: 2000,
   sidebarWorkingShelfEnabled: true,
 };
-const baseSt = { gitCache: {}, prCache: {}, threads: {} };
+const baseSt = { gitCache: {}, prCache: {}, sessions: {} };
 const mkSpace = (id = "sp1") => ({ id, name: "repo", folder: "/tmp/repo", machine: null, tabs: [] });
 const mkTab = (overrides = {}) => ({
   id: "tb1",
@@ -422,24 +427,119 @@ const mkPane = (terminal = "t1", status = "idle", turn = 1) => ({
 });
 const mkTermMap = (address, status, turn = 1) => new Map([[address, { address, status, turn }]]);
 const mkAgentMap = (address, status) => new Map([[address, { address, status }]]);
+const mkSessionView = (overrides = {}) => ({
+  id: "tb1",
+  spaceId: "sp1",
+  machine: null,
+  revision: 1,
+  liveEpoch: 1,
+  title: "Thread 1",
+  titleSource: "auto",
+  jsonlTitle: "",
+  shelf: "active",
+  residency: "live",
+  pinnedAt: null,
+  settledAt: null,
+  settledReason: null,
+  settledWhileWorking: false,
+  snoozedAt: null,
+  snoozedUntil: null,
+  archivedAt: null,
+  unloadedAt: null,
+  snapshot: null,
+  ownActivity: "idle",
+  effectiveActivity: "idle",
+  isWorkingEffective: false,
+  hasBusyPane: false,
+  statusKind: null,
+  statusMsg: null,
+  statusProgress: null,
+  workingSince: null,
+  workingLeftAt: null,
+  wake: null,
+  unread: false,
+  seenTurn: 1,
+  lastTurn: 1,
+  turnStarts: 0,
+  primaryAttention: null,
+  lastKnownAgent: null,
+  liveAgent: null,
+  transcriptId: null,
+  transcriptFile: null,
+  agentStartedAtMs: null,
+  createdAt: 0,
+  updatedAt: 0,
+  lastActivityAt: 0,
+  children: {
+    total: 0,
+    working: 0,
+    attention: 0,
+    failed: 0,
+    done: 0,
+    idle: 0,
+    hasActive: false,
+    hasCrossProject: false,
+    items: [],
+  },
+  recentFailedChildren: [],
+  detachedFromTab: null,
+  detachedTerminal: null,
+  guards: {
+    canArchive: true,
+    canAutoUnload: true,
+    canAutoSettle: true,
+    archiveBlockedReason: null,
+    settleNeedsCascadeConfirm: false,
+    activeChildCount: 0,
+  },
+  trackedPrs: null,
+  ...overrides,
+});
 
 const t0 = 1_700_000_000_000;
 
+// A0. Cross-language Golden Contract: protocol/session_transitions.golden.json -> pending_intent_cases
+{
+  const golden = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocol", "session_transitions.golden.json"), "utf8")
+  );
+  assert.ok(Array.isArray(golden.pending_intent_cases) && golden.pending_intent_cases.length >= 10);
+  for (const tc of golden.pending_intent_cases) {
+    const init = mkSessionView(tc.initial_view);
+    const actual = core.applySessionIntentToView(init, tc.intent, 50_000);
+    assert.equal(actual.shelf, tc.expected.shelf, `${tc.id}: shelf`);
+    assert.equal(actual.wake != null, tc.expected.wakePresent, `${tc.id}: wakePresent`);
+    assert.equal(Boolean(actual.unread), tc.expected.unread, `${tc.id}: unread`);
+    assert.equal(
+      actual.primaryAttention?.kind ?? null,
+      tc.expected.primaryAttentionKind,
+      `${tc.id}: primaryAttentionKind`
+    );
+    if (tc.expected.title !== undefined) {
+      assert.equal(actual.title, tc.expected.title, `${tc.id}: title`);
+    }
+  }
+}
+
 // 1. active -> working (0ms, exact "Working" badge with no duration seconds)
 {
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", settled: false },
+    mkSessionView({
+      ownActivity: "working",
+      effectiveActivity: "working",
+      isWorkingEffective: true,
+      hasBusyPane: true,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "working")],
     mkTermMap("t1", "working"),
-    t0,
     mkAgentMap("t1", "working")
   );
   assert.equal(res.isWorkingNow, true);
-  assert.equal(res.shelf, "working");
+  assert.equal(res.sidebarShelf, "working");
   assert.equal(res.badge?.id, "working");
   assert.equal(res.badge?.label, "Working");
 }
@@ -495,38 +595,39 @@ const t0 = 1_700_000_000_000;
   assert.equal(exited.status, "failed");
   assert.equal(exited.since, null, "an exit-code failure is not dated by the agent report");
 
-  // classifyThread: a waiting thread exposes statusSince; the details/header helper picks it.
-  const waiting = core.classifyThread(
+  // resolveSessionView: offline fallback & server SessionView both expose statusSince; threadStateSince & formatSessionClock use it.
+  const waiting = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "blocked", settled: false },
+    null,
     baseSettings,
     baseSt,
     [pane("a", "blocked")],
     termsOf(["a", "blocked"]),
-    t0,
     agentsOf(["a", "blocked", t0 - 240_000])
   );
   assert.equal(waiting.badge?.id, "pending_approval");
   assert.equal(waiting.statusSince, t0 - 240_000);
   assert.equal(core.threadStateSince(waiting), t0 - 240_000);
+  assert.equal(core.formatSessionClock(waiting, "relative", t0).waitAge, "4m");
 
-  // Working: the daemon's run start leads; the agent's time fills in only when nothing else knows.
-  const workingWith = (meta, tab) =>
-    core.classifyThread(
+  // Working: server workingSince leads; tab working_since and AgentInfo.since fill in offline gaps.
+  const workingWith = (sessOverrides, tab) =>
+    core.resolveSessionView(
       mkTab(tab),
       mkSpace(),
-      { id: "tb1", lastStatus: "working", settled: false, ...meta },
+      sessOverrides
+        ? mkSessionView({ effectiveActivity: "working", isWorkingEffective: true, ...sessOverrides })
+        : null,
       baseSettings,
       baseSt,
       [pane("a", "working")],
       termsOf(["a", "working"]),
-      t0,
       agentsOf(["a", "working", t0 - 50_000])
     );
   assert.equal(workingWith({ workingSince: t0 - 900_000 }, {}).workingSince, t0 - 900_000, "daemon run start wins");
-  assert.equal(workingWith({}, { working_since: t0 - 700_000 }).workingSince, t0 - 700_000, "tab working_since next");
-  const agentOnly = workingWith({}, {});
+  assert.equal(workingWith(null, { working_since: t0 - 700_000 }).workingSince, t0 - 700_000, "tab working_since next");
+  const agentOnly = workingWith(null, {});
   assert.equal(agentOnly.workingSince, t0 - 50_000, "AgentInfo.since fills a missing run start");
   assert.equal(core.threadStateSince(agentOnly), t0 - 50_000, "a working badge is dated by its run start");
 
@@ -538,15 +639,14 @@ const t0 = 1_700_000_000_000;
 
   // Core keeps since when a blocked report only switches kind, so the switched status reads as undated.
   const blockedAs = (tabId, kind, since) =>
-    core.classifyThread(
+    core.resolveSessionView(
       mkTab({ id: tabId }),
       mkSpace(),
-      { id: tabId, lastStatus: "blocked", settled: false },
+      null,
       baseSettings,
       baseSt,
       [{ ...pane("a", "blocked"), tab: tabId }],
       termsOf(["a", "blocked", { report: { app: "claude", state: "blocked", kind } }]),
-      t0,
       agentsOf(["a", "blocked", since])
     );
   assert.equal(blockedAs("tb-kind", "permission", t0 - 600_000).statusSince, t0 - 600_000);
@@ -586,44 +686,68 @@ const t0 = 1_700_000_000_000;
     "after B resolves, A's switched time stays undated"
   );
 
-  // keepd reports a question before the host's pane does: the approval's time must not date the Input badge.
-  const daemonFirst = core.classifyThread(
+  // daemon SessionView carries primaryAttention.sinceMs = null when daemon refined subtype without agent since
+  const daemonFirst = core.resolveSessionView(
     mkTab({ id: "tb-daemon" }),
     mkSpace(),
-    { id: "tb-daemon", lastStatus: "blocked", statusKind: "question", settled: false },
+    mkSessionView({
+      id: "tb-daemon",
+      ownActivity: "awaiting_input",
+      effectiveActivity: "awaiting_input",
+      statusKind: "question",
+      primaryAttention: {
+        kind: "awaiting_input",
+        source: "self",
+        urgencyRank: 5,
+        elevatesInActive: true,
+        sinceMs: null,
+      },
+    }),
     baseSettings,
     baseSt,
     [{ ...pane("dq", "blocked"), tab: "tb-daemon" }],
     termsOf(["dq", "blocked", { report: { app: "claude", state: "blocked", kind: "permission" } }]),
-    t0,
     agentsOf(["dq", "blocked", t0 - 600_000])
   );
   assert.equal(daemonFirst.badge?.id, "awaiting_input");
-  assert.equal(daemonFirst.statusSince, null, "a daemon-refined subtype is undated");
+  assert.equal(
+    daemonFirst.statusSince,
+    t0 - 600_000,
+    "resolves fallback statusSince from pane if primaryAttention.sinceMs is null"
+  );
 
   // An unread mark over an idle agent shows Completed; the idle time is not when it completed.
-  const unreadIdle = core.classifyThread(
+  const unreadIdle = core.resolveSessionView(
     mkTab({ id: "tb-unread", active: false }),
     mkSpace(),
-    { id: "tb-unread", lastStatus: "idle", settled: false, unread: true },
+    mkSessionView({ id: "tb-unread", effectiveActivity: "idle", unread: true }),
     baseSettings,
     baseSt,
     [{ ...pane("u", "idle"), tab: "tb-unread" }],
     termsOf(["u", "idle"]),
-    t0,
     agentsOf(["u", "idle", t0 - 120_000])
   );
   assert.equal(unreadIdle.badge?.id, "completed");
   assert.equal(core.threadStateSince(unreadIdle), null, "a synthetic Completed badge is undated");
-  const done = core.classifyThread(
+  const done = core.resolveSessionView(
     mkTab({ id: "tb-done", active: false }),
     mkSpace(),
-    { id: "tb-done", lastStatus: "done", settled: false },
+    mkSessionView({
+      id: "tb-done",
+      ownActivity: "completed",
+      effectiveActivity: "completed",
+      primaryAttention: {
+        kind: "completed",
+        source: "self",
+        urgencyRank: 1,
+        elevatesInActive: false,
+        sinceMs: t0 - 120_000,
+      },
+    }),
     baseSettings,
     baseSt,
     [{ ...pane("d", "done"), tab: "tb-done" }],
     termsOf(["d", "done"]),
-    t0,
     agentsOf(["d", "done", t0 - 120_000])
   );
   assert.equal(done.badge?.id, "completed");
@@ -632,92 +756,115 @@ const t0 = 1_700_000_000_000;
 
 // 2. settled thread trusts server shelf state even when live pane status reports working
 {
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab({ settled: true, working_since: t0 }),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", settled: true, settledAt: t0 - 5000, settledWhileWorking: false },
+    mkSessionView({
+      shelf: "settled",
+      settledAt: t0 - 5000,
+      settledWhileWorking: false,
+      ownActivity: "working",
+      effectiveActivity: "working",
+      isWorkingEffective: true,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "working")],
     mkTermMap("t1", "working"),
-    t0,
     mkAgentMap("t1", "working")
   );
   assert.equal(res.settled, true);
   assert.equal(res.isWorkingNow, true);
   assert.equal(res.shelf, "settled");
+  assert.equal(res.sidebarShelf, "settled");
 }
 
 // 3. snoozed thread trusts server shelf state across working / blocked / failed live statuses
 for (const liveSt of ["working", "blocked", "failed"]) {
-  const res = core.classifyThread(
+  const effAct = liveSt === "blocked" ? "awaiting_input" : liveSt;
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    {
-      id: "tb1",
-      lastStatus: liveSt === "blocked" ? "awaiting_input" : liveSt,
+    mkSessionView({
+      shelf: "snoozed",
+      ownActivity: effAct,
+      effectiveActivity: effAct,
+      isWorkingEffective: liveSt === "working",
       snoozedUntil: t0 + 60_000,
       snoozedAt: t0 - 5000,
-      wokeFromSnooze: false,
-    },
+      wake: null,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", liveSt)],
     mkTermMap("t1", liveSt),
-    t0,
     mkAgentMap("t1", liveSt)
   );
   assert.equal(res.snoozedActive, true, `snoozedActive stays true for ${liveSt} until server wakes`);
-  assert.equal(res.wokeFromSnooze, false, `wokeFromSnooze stays false for ${liveSt} until server wakes`);
+  assert.equal(res.wake, null, `wake stays null for ${liveSt} until server wakes`);
   assert.equal(res.shelf, "snoozed", `shelf stays snoozed for ${liveSt} until server wakes`);
 }
 
-// 4. working -> idle within hysteresis (< 2000ms) stays in working shelf
+// 4. working -> idle within server hysteresis reports isWorkingEffective=true + workingLeftAt != null (clock-free client)
 {
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", workingLeftAt: t0 - 1000 },
+    mkSessionView({
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      isWorkingEffective: true,
+      workingLeftAt: t0 - 1000,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "idle")],
     mkTermMap("t1", "idle"),
-    t0,
     mkAgentMap("t1", "idle")
   );
-  assert.equal(res.isWorkingNow, false);
+  assert.equal(res.isWorkingNow, true);
   assert.equal(res.withinHysteresis, true);
-  assert.equal(res.shelf, "working");
+  assert.equal(res.sidebarShelf, "working");
 }
 
-// 5. working -> idle after hysteresis expiry (>= 2000ms) moves back to active
+// 5. server clears isWorkingEffective & workingLeftAt after hysteresis expiry -> active shelf
 {
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", workingLeftAt: t0 - 2000 },
+    mkSessionView({
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      isWorkingEffective: false,
+      workingLeftAt: null,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "idle")],
     mkTermMap("t1", "idle"),
-    t0,
     mkAgentMap("t1", "idle")
   );
   assert.equal(res.withinHysteresis, false);
   assert.equal(res.shelf, "active");
+  assert.equal(res.sidebarShelf, "active");
 }
 
-// 6. working -> blocked ("pending_approval") exits hysteresis immediately (blocked priority)
+// 6. working -> blocked ("pending_approval")
 {
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "working", workingLeftAt: null },
+    mkSessionView({
+      ownActivity: "pending_approval",
+      effectiveActivity: "pending_approval",
+      isWorkingEffective: false,
+      workingLeftAt: null,
+      primaryAttention: { kind: "pending_approval", source: "self", urgencyRank: 6, elevatesInActive: true },
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "blocked")],
     mkTermMap("t1", "blocked"),
-    t0,
     mkAgentMap("t1", "blocked")
   );
   assert.equal(res.withinHysteresis, false);
@@ -726,56 +873,44 @@ for (const liveSt of ["working", "blocked", "failed"]) {
   assert.equal(res.badge?.id, "pending_approval");
 }
 
-// 7a. settledWhileWorking same-turn stays settled
+// 7. settledWhileWorking trusts server settled shelf
 {
-  const res = core.classifyThread(
-    mkTab({ settled: true, working_since: t0 - 5000 }),
-    mkSpace(),
-    { id: "tb1", lastStatus: "working", settled: true, settledAt: t0 - 1000, settledWhileWorking: true },
-    baseSettings,
-    baseSt,
-    [mkPane("t1", "working")],
-    mkTermMap("t1", "working"),
-    t0,
-    mkAgentMap("t1", "working")
-  );
-  assert.equal(res.settled, true);
-  assert.equal(res.shelf, "settled");
-}
-
-// 7b. settledWhileWorking trusts server settled flag even when working_since > settledAt (no client wall-clock override)
-{
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab({ settled: true, working_since: t0 }),
     mkSpace(),
-    { id: "tb1", lastStatus: "working", settled: true, settledAt: t0 - 1000, settledWhileWorking: true },
+    mkSessionView({
+      shelf: "settled",
+      settledAt: t0 - 1000,
+      settledWhileWorking: true,
+      ownActivity: "working",
+      effectiveActivity: "working",
+      isWorkingEffective: true,
+    }),
     baseSettings,
     baseSt,
     [mkPane("t1", "working")],
     mkTermMap("t1", "working"),
-    t0,
     mkAgentMap("t1", "working")
   );
   assert.equal(res.settled, true);
   assert.equal(res.shelf, "settled");
 }
 
-// 9. Tracked PRs come from the thread record, not the branch: open work first, a push with no PR names its branch.
+// 9. Tracked PRs come from SessionView, not the branch: open work first, a push with no PR names its branch.
 {
   const trackedPrs = [
     { repo: "github.com/o/web-app", branch: "chore/x", number: 1391, state: "MERGED" },
     { repo: "github.com/o/api", branch: "fix/y" },
     { repo: "github.com/o/keep", branch: "feat/z", number: 9, state: "OPEN" },
   ];
-  const res = core.classifyThread(
+  const res = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", settled: false, trackedPrs },
+    mkSessionView({ trackedPrs }),
     baseSettings,
     baseSt,
     [mkPane("t1", "idle")],
     mkTermMap("t1", "idle"),
-    t0,
     mkAgentMap("t1", "idle")
   );
   assert.deepEqual(res.trackedPrs, trackedPrs);
@@ -795,9 +930,7 @@ for (const liveSt of ["working", "blocked", "failed"]) {
     core.trackedPrTooltip(pal, trackedPrs),
     "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
   );
-  // A thread whose only PR line is a tracked push still gets the third card line.
   assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
-  // A settled row leads with the PRs of the latest settle, even when an older one sorts first by state.
   const resettled = [
     { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", causedSettleAt: 100 },
     { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", causedSettleAt: 200 },
@@ -809,22 +942,20 @@ for (const liveSt of ["working", "blocked", "failed"]) {
       .join(","),
     "2,1"
   );
-  // A daemon that predates tracked PRs sends no list: ownership is unknown (`null`), not "no PRs".
-  const legacy = core.classifyThread(
+  const noPrs = core.resolveSessionView(
     mkTab(),
     mkSpace(),
-    { id: "tb1", lastStatus: "idle", settled: false },
+    mkSessionView({ trackedPrs: null }),
     baseSettings,
     baseSt,
     [mkPane("t1", "idle")],
     mkTermMap("t1", "idle"),
-    t0,
     mkAgentMap("t1", "idle")
   );
-  assert.equal(legacy.trackedPrs, null);
+  assert.equal(noPrs.trackedPrs, null);
 }
 
-console.log("PASS Part A: 9/9 classifyThread assertions");
+console.log("PASS Part A: resolveSessionView SSOT projection & 12 golden pending_intent_cases verified");
 
 // ---------------------------------------------------------------------------
 // Part B: Pure outbox projection, syncHostChrome, banner model & idle timers
@@ -867,34 +998,17 @@ function resetHost({
   }
 
   core.mutateState((d) => {
-    d.threads = {};
+    d.sessions = {};
     if (metaOverride) {
-      d.threads[tab.id] = {
+      d.sessions[tab.id] = mkSessionView({
         id: tab.id,
         spaceId: "sp1",
         title: "Thread 1",
         createdAt: Date.now() - 10_000,
         updatedAt: Date.now() - 10_000,
         lastActivityAt: Date.now() - 10_000,
-        lastStatus: "idle",
-        workingSince: null,
-        workingLeftAt: null,
-        settled: false,
-        settledAt: null,
-        settledReason: null,
-        settledWhileWorking: false,
-        snoozedUntil: null,
-        snoozedAt: null,
-        wokeFromSnooze: false,
-        pinnedAt: null,
-        archivedAt: null,
-        seenTurn: 1,
-        lastTurn: 1,
-        unread: false,
-        unloaded: false,
-        snapshot: null,
         ...metaOverride,
-      };
+      });
     }
     d.ui.toast = toast;
   });
@@ -904,41 +1018,45 @@ function resetHost({
 {
   resetHost({
     agentStatus: "idle",
-    metaOverride: { settled: false, unread: true, seenTurn: 1, lastTurn: 2 },
+    metaOverride: { shelf: "active", unread: true, seenTurn: 1, lastTurn: 2 },
   });
   host.shared.set("keep.rpcOutbox", []);
   core.settleThread("tb1", "manual");
-  assert.equal(core.getState().threads.tb1?.settled, true, "getState() projects pending settleThread");
+  assert.equal(core.getState().sessions.tb1?.shelf, "settled", "getState() projects pending settleThread");
   assert.equal(
-    host.shared.get("keep.state")?.threads?.tb1?.settled,
-    false,
+    host.shared.get("keep.state")?.sessions?.tb1?.shelf,
+    "active",
     "projectWithOutbox never mutates raw keep.state"
   );
   assert.equal(
-    host.shared.get("keep.rpcOutbox")?.filter((e) => e.method === "thread.settle").length,
+    host.shared.get("keep.rpcOutbox")?.filter((e) => e.method === "session.settle").length,
     1,
     "settleThread queued one outbox mutation"
   );
 
   // Dropping outbox entry immediately restores daemon baseline without leftover client corruption
   host.shared.set("keep.rpcOutbox", []);
-  assert.equal(core.getState().threads.tb1?.settled, false, "removing outbox item cleanly rolls back projection");
+  assert.equal(core.getState().sessions.tb1?.shelf, "active", "removing outbox item cleanly rolls back projection");
 }
 
-// B2: computeBannerModel precedence (unauthorized > incompatible > disconnected > peer_problem > thread banner)
+// B2: resolveBannerViewModel precedence (unauthorized > incompatible > disconnected > peer_problem > session banner)
 {
   resetHost({
     agentStatus: "idle",
-    metaOverride: { wokeFromSnooze: true, unloaded: true },
+    metaOverride: {
+      residency: "unloaded",
+      wake: { seq: 1, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 },
+      primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
+    },
   });
   host.shared.set("keep.daemonStatus", { status: "error", errorCode: "unauthorized" });
-  assert.equal(core.computeBannerModel().kind, "unauthorized");
+  assert.equal(core.resolveBannerViewModel().kind, "unauthorized");
 
   host.shared.set("keep.daemonStatus", { status: "incompatible", errorCode: "schema_mismatch" });
-  assert.equal(core.computeBannerModel().kind, "incompatible");
+  assert.equal(core.resolveBannerViewModel().kind, "incompatible");
 
   host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
-  assert.equal(core.computeBannerModel().kind, "disconnected");
+  assert.equal(core.resolveBannerViewModel().kind, "disconnected");
 
   host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
   const badPeer = {
@@ -949,117 +1067,155 @@ function resetHost({
     protocol_mismatch: false,
   };
   host.shared.set("keep.daemonPeers", [badPeer]);
-  const peerModel = core.computeBannerModel();
+  const peerModel = core.resolveBannerViewModel();
   assert.equal(peerModel.kind, "peer_problem");
   assert.ok(peerModel.problemPeerAlertKey, "peer_problem carries dismiss alert key");
 
-  // Dismissing peer alert falls through to thread woke banner
+  // Dismissing peer alert falls through to session woke banner
   core.mutateUi((u) => {
     u.dismissedPeerAlerts = [peerModel.problemPeerAlertKey];
   });
-  const afterDismiss = core.computeBannerModel();
+  const afterDismiss = core.resolveBannerViewModel();
   assert.equal(afterDismiss.kind, "woke");
-  assert.equal(afterDismiss.threadBanner?.isUnloaded, true);
+  assert.equal(afterDismiss.sessionBanner?.isUnloaded, true);
 
   // Dormant pane suppression: settled and snoozed hide banner when keep-dormant is mounted,
   // while woke and daemon/system alerts STILL show above keep-dormant.
   host.panes = [{ pane: "p1", tab: "tb1", mod: "keep-dormant", cwd: "/tmp/repo" }];
-  assert.equal(core.computeBannerModel().kind, "woke", "woke banner stays visible over keep-dormant");
+  assert.equal(core.resolveBannerViewModel().kind, "woke", "woke banner stays visible over keep-dormant");
 
   core.mutateState((d) => {
-    d.threads.tb1 = { ...d.threads.tb1, wokeFromSnooze: false, snoozedUntil: Date.now() + 600000, settled: false };
+    d.sessions.tb1 = {
+      ...d.sessions.tb1,
+      wake: null,
+      primaryAttention: null,
+      shelf: "snoozed",
+      snoozedUntil: Date.now() + 600000,
+    };
   });
   assert.equal(
-    core.computeBannerModel().visible,
+    core.resolveBannerViewModel().visible,
     false,
     "snoozed banner suppressed when keep-dormant renders single bar"
   );
   assert.equal(
-    core.computeBannerModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind,
+    core.resolveBannerViewModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind,
     "snoozed",
     "snoozed banner shows when tab has live terminal"
   );
 
   core.mutateState((d) => {
-    d.threads.tb1 = { ...d.threads.tb1, snoozedUntil: null, settled: true, settledAt: Date.now() - 1000 };
+    d.sessions.tb1 = { ...d.sessions.tb1, snoozedUntil: null, shelf: "settled", settledAt: Date.now() - 1000 };
   });
   assert.equal(
-    core.computeBannerModel().visible,
+    core.resolveBannerViewModel().visible,
     false,
     "settled banner suppressed when keep-dormant renders single bar"
   );
   assert.equal(
-    core.computeBannerModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind,
+    core.resolveBannerViewModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind,
     "settled",
     "settled banner shows when tab has live terminal"
   );
 
   host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
-  assert.equal(core.computeBannerModel().kind, "disconnected", "system alert overrides dormant suppression cleanly");
+  assert.equal(
+    core.resolveBannerViewModel().kind,
+    "disconnected",
+    "system alert overrides dormant suppression cleanly"
+  );
 
-  // Working state suppresses woke banner even if wokeFromSnooze is still set on metadata
+  // Working state suppresses woke banner even if wake metadata is present (awaiting_restore_settle grace)
   resetHost({
     agentStatus: "idle",
-    metaOverride: { wokeFromSnooze: true, lastStatus: "working" },
+    metaOverride: {
+      ownActivity: "working",
+      effectiveActivity: "working",
+      isWorkingEffective: true,
+      wake: { seq: 1, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 },
+    },
   });
-  assert.equal(core.computeBannerModel().visible, false, "woke banner hides when thread lastStatus is working");
-
-  resetHost({
-    agentStatus: "working",
-    metaOverride: { wokeFromSnooze: true, lastStatus: "idle" },
-  });
-  assert.equal(core.computeBannerModel().visible, false, "woke banner hides when live terminal is working");
+  assert.equal(core.resolveBannerViewModel().visible, false, "woke banner hides when session isWorkingEffective");
 
   resetHost({
     agentStatus: "idle",
-    metaOverride: { wokeFromSnooze: true, lastStatus: "idle" },
+    metaOverride: {
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      isWorkingEffective: false,
+      wake: { seq: 1, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 },
+      primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
+    },
   });
-  assert.equal(core.computeBannerModel().kind, "woke", "woke banner remains visible when idle");
+  assert.equal(core.resolveBannerViewModel().kind, "woke", "woke banner remains visible when idle");
 }
 
-// B2b: dismissWokeOnNewTurn dismisses the woke alert only for a turn started while the tab is focused
+// B2b: diffSessionNotices wake.seq deduplication across 1A masking & explicit dismissWoke
 {
-  resetHost({ agentStatus: "idle", metaOverride: { wokeFromSnooze: true, turnStarts: 2 } });
-  host.shared.set("keep.rpcOutbox", []);
-  const dismissals = () =>
-    (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "thread.dismiss_woke").length;
-  const setStarts = (n) =>
-    core.mutateState((d) => {
-      d.threads.tb1 = { ...d.threads.tb1, turnStarts: n };
-    });
-
-  core.dismissWokeOnNewTurn(null);
-  setStarts(3);
-  core.dismissWokeOnNewTurn(null);
-  core.dismissWokeOnNewTurn("tb1");
-  assert.equal(dismissals(), 0, "a turn that ran while the tab was in the background keeps the alert");
-  setStarts(4);
-  core.dismissWokeOnNewTurn("tb2");
-  assert.equal(dismissals(), 0, "a turn in a woken tab the user is not looking at keeps the alert");
-  core.dismissWokeOnNewTurn("tb1");
-  assert.equal(dismissals(), 0, "the baseline follows turns that ran while unfocused");
-  setStarts(5);
-  core.dismissWokeOnNewTurn("tb1");
-  assert.equal(dismissals(), 1, "a new turn in the focused woken tab dismisses the alert");
-  assert.equal(core.getState().threads.tb1?.wokeFromSnooze, false);
-
-  // An alert that first appears while its tab is focused needs a later turn to clear.
-  host.shared.set("keep.rpcOutbox", []);
-  core.mutateState((d) => {
-    d.threads.tb1 = { ...d.threads.tb1, wokeFromSnooze: true, turnStarts: 9 };
+  const wSeq1 = { seq: 11, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 };
+  const wSeq2 = { seq: 12, origin: { kind: "timer_expired", snoozedAt: 6000, untilMs: 9000 }, wokeAtMs: 9000 };
+  const sSnoozed = mkSessionView({ id: "tb1", shelf: "snoozed", snoozedUntil: 5000 });
+  const sWoke1 = mkSessionView({
+    id: "tb1",
+    shelf: "active",
+    wake: wSeq1,
+    primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
   });
-  core.dismissWokeOnNewTurn("tb1");
-  assert.equal(dismissals(), 0, "the turn that raised the alert does not dismiss it");
-  setStarts(10);
-  core.dismissWokeOnNewTurn("tb1");
-  assert.equal(dismissals(), 1);
+  const sMasked = mkSessionView({
+    id: "tb1",
+    shelf: "active",
+    effectiveActivity: "awaiting_input",
+    wake: wSeq1,
+    primaryAttention: { kind: "awaiting_input", source: "self", urgencyRank: 5, elevatesInActive: true },
+  });
+  const sWoke2 = mkSessionView({
+    id: "tb1",
+    shelf: "active",
+    wake: wSeq2,
+    primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
+  });
+
+  const d0 = core.diffSessionNotices(null, { tb1: sSnoozed });
+  assert.equal(d0.notices.length, 0);
+  const d1 = core.diffSessionNotices(d0.next, { tb1: sWoke1 });
+  assert.deepEqual([...d1.notices.map((n) => n.status)], ["woke"], "snoozed -> woke(seq 11) emits woke toast once");
+  const dMasked = core.diffSessionNotices(d1.next, { tb1: sMasked });
+  assert.equal(dMasked.notices.length, 0, "blocked mask emits no woke toast and preserves woke seq");
+  const dUnmasked = core.diffSessionNotices(dMasked.next, { tb1: sWoke1 });
+  assert.equal(dUnmasked.notices.length, 0, "unmasking back to same wake.seq=11 emits zero duplicate woke toast");
+  const dResnoozed = core.diffSessionNotices(dUnmasked.next, { tb1: sSnoozed });
+  const dSecondWake = core.diffSessionNotices(dResnoozed.next, { tb1: sWoke2 });
+  assert.deepEqual(
+    [...dSecondWake.notices.map((n) => n.status)],
+    ["woke"],
+    "new snooze expiry wake.seq=12 emits fresh woke toast"
+  );
+
+  // Explicit dismissWoke clears wake & enqueues session.dismiss_woke
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: {
+      wake: wSeq1,
+      primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
+    },
+  });
+  host.shared.set("keep.rpcOutbox", []);
+  core.dismissWoke("tb1");
+  assert.equal(core.getState().sessions.tb1?.wake, null, "dismissWoke optimistically clears wake");
+  assert.equal(core.getState().sessions.tb1?.primaryAttention, null);
+  assert.equal((host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "session.dismiss_woke").length, 1);
 }
 
 // B3: syncHostChrome memoizes dock badge & window title (zero duplicate host calls on repeat calls)
 {
   resetHost({
     agentStatus: "idle",
-    metaOverride: { title: "Memo Task", lastStatus: "working" },
+    metaOverride: {
+      title: "Memo Task",
+      ownActivity: "working",
+      effectiveActivity: "working",
+      isWorkingEffective: true,
+    },
   });
   core.__sandbox.__keepLastBadge = undefined;
   core.__sandbox.__keepLastWinTitle = undefined;
@@ -1079,8 +1235,16 @@ function resetHost({
 
   // Blocked priority overrides working count cleanly
   core.mutateState((d) => {
-    d.threads.tb1.lastStatus = "pending_approval";
-    d.threads.tb1.title = "Needs OK";
+    d.sessions.tb1.ownActivity = "pending_approval";
+    d.sessions.tb1.effectiveActivity = "pending_approval";
+    d.sessions.tb1.isWorkingEffective = false;
+    d.sessions.tb1.primaryAttention = {
+      kind: "pending_approval",
+      source: "self",
+      urgencyRank: 6,
+      elevatesInActive: true,
+    };
+    d.sessions.tb1.title = "Needs OK";
   });
   core.syncHostChrome();
   assert.equal(host.badges.at(-1), "1");
@@ -1089,7 +1253,7 @@ function resetHost({
 
 // B4: Zero idle polling timers & clean mod timer provider disposal
 {
-  resetHost({ agentStatus: "idle", metaOverride: { lastStatus: "idle" } });
+  resetHost({ agentStatus: "idle" });
   const scheduled = [];
   const unbindToast = uiMod.bindModTimerContext({
     timer: {
@@ -1119,7 +1283,7 @@ function resetHost({
 {
   resetHost({
     agentStatus: "idle",
-    metaOverride: { settled: false, unloaded: false },
+    metaOverride: { shelf: "active", residency: "live" },
     settingsOverride: {
       workingHysteresisMs: 2000,
       unloadGraceSeconds: 10,
@@ -1128,7 +1292,7 @@ function resetHost({
   });
   core.snoozeThread("tb1", Date.now() + 60_000);
   core.archiveThread("tb1", true);
-  assert.equal(core.getState().threads.tb1?.archivedAt > 0, true);
+  assert.equal(core.getState().sessions.tb1?.shelf, "archived");
   assert.equal(
     core.getState().ui.unloadingByTab?.tb1,
     undefined,
@@ -1143,20 +1307,27 @@ function resetHost({
       pane: "p-dorm",
       tab: "tb1",
       mod: "keep-dormant",
-      props: { snapshot: { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" } },
+      props: { snapshot: { agent: "claude", transcriptId: "s-unarch", transcriptFileExists: true, cwd: "/tmp/repo" } },
     },
   ];
   host.terminals = [];
   host.agents = [];
+  host.shared.set("keep.rpcOutbox", []);
   core.mutateState((d) => {
-    d.threads.tb1.unloaded = true;
-    d.threads.tb1.archivedAt = Date.now() - 5000;
-    d.threads.tb1.snapshot = { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" };
+    d.sessions.tb1.residency = "unloaded";
+    d.sessions.tb1.shelf = "archived";
+    d.sessions.tb1.archivedAt = Date.now() - 5000;
+    d.sessions.tb1.snapshot = {
+      agent: "claude",
+      transcriptId: "s-unarch",
+      transcriptFileExists: true,
+      cwd: "/tmp/repo",
+    };
   });
   host.runs.length = 0;
   const offRet = core.unarchiveThread("tb1");
   assert.equal(offRet, false, "unarchiveThread offline returns false while queuing outbox");
-  assert.equal(core.getState().threads.tb1?.archivedAt ?? null, null);
+  assert.equal(core.getState().sessions.tb1?.shelf, "active");
   assert.ok(
     host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"),
     "unarchiveThread runs tab.unsettle offline"
@@ -1182,8 +1353,14 @@ function resetHost({
           "local-1": {
             head_seq: 1,
             projects: {},
-            threads: {
-              tb1: { id: "tb1", spaceId: host.spaces[0]?.id || "sp1", unloaded: true, archivedAt: Date.now() - 5000 },
+            sessions: {
+              tb1: mkSessionView({
+                id: "tb1",
+                spaceId: host.spaces[0]?.id || "sp1",
+                residency: "unloaded",
+                shelf: "archived",
+                archivedAt: Date.now() - 5000,
+              }),
             },
             settings: {},
           },
@@ -1191,8 +1368,12 @@ function resetHost({
         peers: [],
       };
     }
-    if (method === "thread.archive")
-      return { ok: true, resumed: true, thread: { id: "tb1", unloaded: false, settled: false, archivedAt: null } };
+    if (method === "session.archive")
+      return {
+        ok: true,
+        resumed: true,
+        session: mkSessionView({ id: "tb1", residency: "live", shelf: "active", archivedAt: null }),
+      };
     return { ok: true };
   };
   core.startDaemonSync();
@@ -1202,9 +1383,9 @@ function resetHost({
   assert.equal(await onRet, true);
   assert.ok(
     unarchRpc.some(
-      (c) => c.method === "thread.archive" && c.params?.archived === false && c.params?.resume_if_unloaded === true
+      (c) => c.method === "session.archive" && c.params?.archived === false && c.params?.resume_if_unloaded === true
     ),
-    "online unarchiveThread emits compound thread.archive with resume_if_unloaded=true"
+    "online unarchiveThread emits compound session.archive with resume_if_unloaded=true"
   );
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = prevWsB5;
@@ -1605,9 +1786,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                     type: "welcome",
                     id: msg.id,
                     ok: true,
-                    negotiated_schema: 2,
-                    server_schema_range: { min: 1, max: 2 },
-                    server_version: "0.1.6",
+                    negotiated_schema: 3,
+                    server_schema_range: { min: 3, max: 3 },
+                    server_version: "0.7.1",
                     local_core_id: "c1",
                     session: "default",
                   });
@@ -1676,9 +1857,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                     type: "welcome",
                     id: msg.id,
                     ok: true,
-                    negotiated_schema: 2,
-                    server_schema_range: { min: 1, max: 2 },
-                    server_version: "0.1.6",
+                    negotiated_schema: 3,
+                    server_schema_range: { min: 3, max: 3 },
+                    server_version: "0.7.1",
                     local_core_id: "c1",
                     session: "default",
                   })
@@ -1705,12 +1886,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           };
         },
       });
-      const settles = (tab) => frames.filter((f) => f.method === "thread.settle" && f.tab === tab);
+      const settles = (tab) => frames.filter((f) => f.method === "session.settle" && f.tab === tab);
       await client.connect();
 
       // 1. The socket drops while a Settle waits behind an in-flight write.
       const hung = client.request("hang", {}, { timeoutMs: 60000 }).catch((err) => err);
-      const queued = client.request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000 }).catch((err) => err);
+      const queued = client.request("session.settle", { tab_id: "queued" }, { timeoutMs: 60000 }).catch((err) => err);
       await new Promise((r) => setTimeout(r, 5));
       client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
       const queuedErr = await queued;
@@ -1723,7 +1904,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       // 2. write() itself rejects: the bytes may have reached the daemon. A mutation is not resent; a read
       // is sent once more.
       await client.connect();
-      const writeErr = await client.request("thread.settle", { tab_id: "write-fails" }).catch((err) => err);
+      const writeErr = await client.request("session.settle", { tab_id: "write-fails" }).catch((err) => err);
       assert.equal(writeErr?.code, "disconnected");
       assert.equal(writeErr?.notSent, false, "a rejected write() is delivery-unknown, not unsent");
       assert.equal(settles("write-fails").length, 1, "a mutation whose write() rejected is not resent");
@@ -1738,7 +1919,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
       await client.connect();
       const stalled = client.request("hang", {}, { timeoutMs: 60000 });
-      const late = await client.request("thread.settle", { tab_id: "late" }, { timeoutMs: 30 }).catch((err) => err);
+      const late = await client.request("session.settle", { tab_id: "late" }, { timeoutMs: 30 }).catch((err) => err);
       assert.equal(late?.code, "timeout");
       assert.equal(late?.notSent, true, "a request that timed out before write() is unsent");
       while (releaseHang.length > 0) releaseHang.shift()();
@@ -1750,7 +1931,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       // gets one more connection.
       client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
       failConnects = 1;
-      const reconnectErr = await client.request("thread.settle", { tab_id: "reconnect" }).catch((err) => err);
+      const reconnectErr = await client.request("session.settle", { tab_id: "reconnect" }).catch((err) => err);
       assert.equal(reconnectErr?.notSent, true, "a Settle whose reconnect failed is unsent");
       assert.equal(settles("reconnect").length, 0, "a Settle is not sent over a second connection attempt");
       client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
@@ -1921,19 +2102,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(shortcut("tab.new"), "⇧⌘N", "buildShortcutMap prefers layout:keep over global");
 
     core.mutateState((d) => {
-      d.threads = {
+      d.sessions = {
         a: { id: "a", title: "Alpha" },
         b: { id: "b", title: "Beta" },
       };
     });
     const stBefore = core.getState();
-    const bBefore = stBefore.threads.b;
+    const bBefore = stBefore.sessions.b;
     const stAfter = core.mutateState((d) => {
-      d.threads.a.title = "Alpha-2";
+      d.sessions.a.title = "Alpha-2";
     });
-    assert.equal(stBefore.threads.a.title, "Alpha", "mutateState must not mutate prior snapshot");
-    assert.equal(stAfter.threads.b.id, bBefore.id);
-    assert.equal(stAfter.threads.b.title, bBefore.title);
+    assert.equal(stBefore.sessions.a.title, "Alpha", "mutateState must not mutate prior snapshot");
+    assert.equal(stAfter.sessions.b.id, bBefore.id);
+    assert.equal(stAfter.sessions.b.title, bBefore.title);
 
     const gitCalls = [];
     core.stopDaemonSync({ disconnect: true });
@@ -2034,9 +2215,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.panes = [];
   host.terminals = [];
   host.agents = [];
+  host.shared.set("keep.rpcOutbox", []);
   core.mutateState((d) => {
     d.projects = {};
-    d.threads = {};
+    d.sessions = {};
   });
   assert.equal(core.registerProject({ name: "scratch", folder: scratchSpace.folder, machine: null }), null);
   assert.deepEqual(Object.keys(core.getState().projects || {}), []);
@@ -2115,7 +2297,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     };
     d.gitCache = {};
-    d.threads = {};
+    d.sessions = {};
   });
   const privMerged = core.getAllProjects().filter((p) => !p.isScratch);
   assert.equal(
@@ -2302,15 +2484,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     const termMap = new Map([["tm-w", { address: "tm-w", status: "working", turn: 1 }]]);
     const agentMap = new Map();
-    const clsWork = core.classifyThread(
+    const clsWork = core.resolveSessionView(
       { id: "tb-w", name: "Working", settled: false },
       { id: "sp-w", name: "repo", folder: "/tmp/repo", tabs: [] },
-      {},
+      null,
       core.getSettings(),
       core.getState(),
       [{ pane: "pw", tab: "tb-w", terminal: "tm-w", status: "working" }],
       termMap,
-      now,
       agentMap,
       core.C()
     );
@@ -2636,7 +2817,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 // =========================================================================
 {
   core.mutateState(() => ({
-    threads: {},
+    sessions: {},
     projects: {},
     ui: {},
     cleanup: { lastRun: null, running: false },
@@ -2748,12 +2929,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     try {
       core.updateSettings({ language: "ko" });
       const spDemo = { id: "sp-u2", name: "demo-app", folder: "/tmp/demo-app" };
-      const u2Branch = core.classifyThread(
+      const u2Branch = core.resolveSessionView(
         { id: "tb-u2b", index: 1, name: "" },
         spDemo,
-        { id: "tb-u2b", lastKnownAgent: "claude" },
+        mkSessionView({ id: "tb-u2b", lastKnownAgent: "claude" }),
         core.getSettings(),
-        { threads: {}, gitCache: { "local::/tmp/demo-app": { branch: "feat/oauth-refresh" } } },
+        { sessions: {}, gitCache: { "local::/tmp/demo-app": { branch: "feat/oauth-refresh" } } },
         [{ pane: "p-u2b", tab: "tb-u2b", terminal: "t-u2b" }],
         new Map([["t-u2b", { address: "t-u2b", program: "claude", status: "idle" }]])
       );
@@ -2762,12 +2943,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(u2Branch.title, "feat/oauth-refresh");
       assert.equal(u2Branch.untitledSubLabel, "제목 없음 · Claude Code");
 
-      const u2AutoSlug = core.classifyThread(
+      const u2AutoSlug = core.resolveSessionView(
         { id: "tb-u2s", index: 2, name: "" },
         spDemo,
-        { id: "tb-u2s", lastKnownAgent: "agy" },
+        mkSessionView({ id: "tb-u2s", lastKnownAgent: "agy" }),
         core.getSettings(),
-        { threads: {}, gitCache: { "local::/tmp/wt": { branch: "keep/1796809539-a92eed" } } },
+        { sessions: {}, gitCache: { "local::/tmp/wt": { branch: "keep/1796809539-a92eed" } } },
         [{ pane: "p-u2s", tab: "tb-u2s", terminal: "t-u2s", cwd: "/tmp/wt" }],
         new Map([["t-u2s", { address: "t-u2s", program: "agy", status: "idle" }]])
       );
@@ -2775,16 +2956,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(u2AutoSlug.promotedBranchTitle, false);
       assert.equal(u2AutoSlug.title, "새 Antigravity 세션");
 
-      const u2DormantSnap = core.classifyThread(
+      const u2DormantSnap = core.resolveSessionView(
         { id: "tb-u2d", index: 3, name: "" },
         spDemo,
-        {
+        mkSessionView({
           id: "tb-u2d",
-          unloaded: true,
+          residency: "unloaded",
           snapshot: { agent: "omp", title: "π > 󰓩 SUBTAB: Fix unload", cwd: "/tmp/demo-app" },
-        },
+        }),
         core.getSettings(),
-        { threads: {}, gitCache: {} },
+        { sessions: {}, gitCache: {} },
         [{ pane: "p-u2d", tab: "tb-u2d", mod: "keep-dormant" }],
         new Map()
       );
@@ -2837,17 +3018,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   host.panes[0].title = "claude: Add OAuth PKCE";
   core.mutateState((d) => {
-    d.threads["tb-t1"] = {
+    d.sessions["tb-t1"] = mkSessionView({
       id: "tb-t1",
       spaceId: "sp-t1",
       title: "My Custom Task",
       titleSource: "manual",
       jsonlTitle: "Fallback JSONL",
-    };
+    });
   });
   core.resetAutoTitle("tb-t1");
-  assert.equal(core.getState().threads["tb-t1"].titleSource, "auto");
-  assert.equal(core.getState().threads["tb-t1"].title, "Add OAuth PKCE", "resetAutoTitle restores live tracking");
+  assert.equal(core.getState().sessions["tb-t1"].titleSource, "auto");
+  assert.equal(core.getState().sessions["tb-t1"].title, "Add OAuth PKCE", "resetAutoTitle restores live tracking");
 
   // Daemon WS sync, state.patch event ingestion, dormant pane swap, & local-vs-synced settings split
   const writtenFiles = new Map();
@@ -2865,8 +3046,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     if (method === "state.snapshot") {
       return {
         local_core_id: "local-1",
-        snapshot: { threads: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} },
-        machines: { "local-1": { threads: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} } },
+        snapshot: { sessions: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} },
+        machines: { "local-1": { sessions: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} } },
         peers: [],
       };
     }
@@ -2924,47 +3105,48 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       type: "event",
       seq: 1,
       core_id: "local-1",
-      event: "state.patch",
+      event: "session.upserted",
       data: {
-        kind: "upsert_thread",
-        entity_id: "tb-agy-live",
-        payload: {
+        machine: null,
+        session: mkSessionView({
           id: "tb-agy-live",
           spaceId: "sp-agy-live",
           title: "Fix login timeout",
           titleSource: "auto",
-          snapshot: { agent: "agy", sessionId: "33333333-4444-4555-8666-777777777777" },
-        },
+          snapshot: { agent: "agy", transcriptId: "33333333-4444-4555-8666-777777777777" },
+        }),
       },
     });
     host.pushWsEvent({
       type: "event",
       seq: 2,
       core_id: "local-1",
-      event: "state.patch",
+      event: "session.upserted",
       data: {
-        kind: "upsert_thread",
-        entity_id: "tb-agy-dorm",
-        payload: {
+        machine: null,
+        session: mkSessionView({
           id: "tb-agy-dorm",
           spaceId: "sp-agy-dorm",
           title: "Infra apply hangs",
           titleSource: "auto",
-          unloaded: true,
-          settled: true,
+          residency: "unloaded",
+          shelf: "settled",
           snapshot: {
             agent: "agy",
-            sessionId: "44444444-5555-4666-8777-888888888888",
+            transcriptId: "44444444-5555-4666-8777-888888888888",
             cwd: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
           },
-        },
+        }),
       },
     });
     await new Promise((r) => setTimeout(r, 65));
 
-    assert.equal(core.getState().threads["tb-agy-live"].title, "Fix login timeout");
-    assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "33333333-4444-4555-8666-777777777777");
-    assert.equal(core.getState().threads["tb-agy-dorm"].title, "Infra apply hangs");
+    assert.equal(core.getState().sessions["tb-agy-live"].title, "Fix login timeout");
+    assert.equal(
+      core.getState().sessions["tb-agy-live"].snapshot?.transcriptId,
+      "33333333-4444-4555-8666-777777777777"
+    );
+    assert.equal(core.getState().sessions["tb-agy-dorm"].title, "Infra apply hangs");
     assert.equal(
       typeof core.reconcileDormantPanes,
       "undefined",
@@ -2996,11 +3178,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.writeTextFileImpl = prevWriteFile;
   }
 
-  // #04: Remote Dormant tab ID normalization & embedded snapshot recovery
+  // #04: Remote Dormant tab ID normalization & machine-scoped lookup isolation
   assert.equal(core.normalizeTabId("devbox/tb-r9"), "tb-r9");
   assert.equal(core.normalizeTabId("tb-r9"), "tb-r9");
   assert.equal(
-    core.lookupThreadMeta({ "tb-r9": { id: "tb-r9", title: "Remote hit" } }, "devbox/tb-r9")?.title,
+    core.lookupSessionView({ "tb-r9": { id: "tb-r9", machine: null, title: "Local miss" } }, "devbox/tb-r9"),
+    null,
+    "remote lookup never collides with bare local session"
+  );
+  assert.equal(
+    core.lookupSessionView({ "tb-r9": { id: "tb-r9", machine: "devbox", title: "Remote hit" } }, "devbox/tb-r9")?.title,
     "Remote hit"
   );
 
@@ -3022,8 +3209,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     cwd: "/srv/remote-app",
     machine: "devbox",
     agent: "codex",
-    sessionId: "cdx-99",
-    sessionFileExists: true,
+    transcriptId: "cdx-99",
+    transcriptFileExists: true,
     secondaryPanes: [{ agent: "shell", cwd: "/srv/remote-app" }],
   });
   assert.equal(offResOk, false, "offline resumeThread fails closed without local pane.split fallback");
@@ -3033,7 +3220,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "offline resumeThread emits zero client pane.split commands"
   );
 
-  // Online resumeThread calls thread.resume RPC cleanly; server owns pane materialization
+  // Online resumeThread calls session.resume RPC cleanly; server owns pane materialization
   host.runs.length = 0;
   core.stopDaemonSync({ disconnect: true });
   const resumeCalls = [];
@@ -3044,23 +3231,28 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     if (method === "state.snapshot") {
       return {
         local_core_id: "local-1",
-        machines: { "local-1": { head_seq: 1, projects: {}, threads: {}, settings: {} } },
+        machines: { "local-1": { head_seq: 1, projects: {}, sessions: {}, settings: {} } },
         peers: [],
       };
     }
-    if (method === "thread.resume") {
+    if (method === "session.resume") {
       if (resumeReplyHistory) {
-        return { resumed: true, seq: 2, history: resumeReplyHistory, thread: { id: "tb-r9", unloaded: false } };
+        return {
+          resumed: true,
+          seq: 2,
+          history: resumeReplyHistory,
+          session: mkSessionView({ id: "tb-r9", residency: "live" }),
+        };
       }
       return {
         resumed: true,
-        thread: {
+        session: mkSessionView({
           id: "tb-r9",
           spaceId: "sp-rem",
-          unloaded: false,
-          settled: false,
+          residency: "live",
+          shelf: "active",
           snapshot: { agent: "claude", cwd: "/srv/remote-app" },
-        },
+        }),
       };
     }
     return { ok: true };
@@ -3075,10 +3267,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     machine: "devbox",
     agent: "claude",
   });
-  assert.equal(onResOk, true, "online resumeThread returns true on daemon thread.resume ack");
+  assert.equal(onResOk, true, "online resumeThread returns true on daemon session.resume ack");
   assert.ok(
-    resumeCalls.some((c) => c.method === "thread.resume" && c.params?.machine === "devbox"),
-    "online resumeThread dispatches thread.resume with machine target"
+    resumeCalls.some((c) => c.method === "session.resume" && c.params?.machine === "devbox"),
+    "online resumeThread dispatches session.resume with machine target"
   );
   assert.equal(
     host.runs.filter((r) => r.cmd === "pane.split").length,
@@ -3098,7 +3290,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         head_seq: 5,
         history: "hub-boot:1",
         projects: {},
-        threads: {},
+        sessions: {},
         settings: {},
       },
     },
@@ -3419,7 +3611,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         core.mutateState((d) => {
           d.projects = {};
           d.gitCache = {};
-          d.threads = {};
+          d.sessions = {};
         });
         host.wsMockActive = true;
         host.rpcHandler = async (method, params) => {
@@ -3644,8 +3836,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.focused = { space: null, tab: null, pane: null };
     host.layout.children[0].hidden = true;
     const detachCalls = [];
+    host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
-      if (method === "thread.detach_child") {
+      if (method === "session.detach_child") {
         detachCalls.push(params);
         return { detached: true };
       }
@@ -3657,12 +3850,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: null,
               head_seq: 1,
               projects: {},
-              threads: { "tb-local-old": { id: "tb-local-old", spaceId: "sp-l", title: "Old Local" } },
-              live_views: {
-                "tb-local-old": {
+              sessions: {
+                "tb-local-old": mkSessionView({
+                  id: "tb-local-old",
+                  spaceId: "sp-l",
+                  title: "Old Local",
                   children: { total: 1, items: [{ address: "t-local", machine: "local-hostname" }] },
                   recentFailedChildren: [{ address: "t-failed-local", machine: "local-hostname" }],
-                },
+                }),
               },
               git_cache: {},
               pr_cache: {},
@@ -3672,7 +3867,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: "remote-a",
               head_seq: 1,
               projects: {},
-              threads: { "tb-ra1": { id: "tb-ra1", spaceId: "sp-ra", title: "Remote A Thread" } },
+              sessions: {
+                "tb-ra1": mkSessionView({
+                  id: "tb-ra1",
+                  spaceId: "sp-ra",
+                  machine: "remote-a",
+                  title: "Remote A Thread",
+                }),
+              },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -3681,7 +3883,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: "remote-b",
               head_seq: 1,
               projects: {},
-              threads: { "tb-rb1": { id: "tb-rb1", spaceId: "sp-rb", title: "Remote B Thread" } },
+              sessions: {
+                "tb-rb1": mkSessionView({
+                  id: "tb-rb1",
+                  spaceId: "sp-rb",
+                  machine: "remote-b",
+                  title: "Remote B Thread",
+                }),
+              },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -3712,10 +3921,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     core.startDaemonSync();
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(core.getState().threads["tb-local-old"]?.title, "Old Local");
-    assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread");
-    assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread");
-    const localView = core.getEffectiveThreadView("tb-local-old");
+    assert.equal(core.getState().sessions["tb-local-old"]?.title, "Old Local");
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.title, "Remote A Thread");
+    assert.equal(core.getState().sessions["remote-b/tb-rb1"]?.title, "Remote B Thread");
+    const localView = core.getSessionView("tb-local-old");
     assert.equal(localView.children.items[0].machine, null);
     assert.equal(localView.recentFailedChildren[0].machine, null);
     assert.equal(core.resolveShownTerminalContext({ tab: "tb-local-old", shown: "t-local" })?.machine, null);
@@ -3723,24 +3932,99 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.pushWsEvent({
       type: "event",
       core_id: "core-rem-a",
-      event: "live.updated",
+      event: "session.upserted",
       data: {
         machine: "remote-a",
-        threads: {
-          "tb-ra1": {
-            children: {
-              total: 2,
-              items: [{ address: "t5", machine: "remote-hostname", cwd: "/tmp/child" }, { address: "third-core/t6" }],
-            },
-            recentFailedChildren: [{ address: "t-ended", machine: "remote-hostname" }],
+        session: mkSessionView({
+          id: "tb-ra1",
+          spaceId: "sp-ra",
+          machine: "remote-a",
+          title: "Remote A Thread",
+          children: {
+            total: 2,
+            items: [{ address: "t5", machine: "remote-hostname", cwd: "/tmp/child" }, { address: "third-core/t6" }],
           },
+          recentFailedChildren: [{ address: "t-ended", machine: "remote-hostname" }],
+        }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    // Unsequenced session.upserted with stale lower revision must be ignored (both inside 50ms coalesce burst & across windows)
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 10,
+          shelf: "pinned",
+          title: "Rev 10 Title",
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 8,
+          shelf: "active",
+          title: "Burst Stale Clobber",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.revision, 10);
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.shelf, "pinned");
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 9,
+          shelf: "active",
+          title: "Stale Clobber",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(
+      core.getState().sessions["remote-a/tb-ra1"]?.shelf,
+      "pinned",
+      "unsequenced lower revision must be ignored"
+    );
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.title, "Rev 10 Title");
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 11,
+          shelf: "active",
+          title: "Remote A Thread",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(
+      core.getState().sessions["remote-a/tb-ra1"]?.shelf,
+      "active",
+      "unsequenced higher revision must apply"
+    );
     host.panes = [{ tab: "remote-a/tb-ra1", pane: "remote-a/p1", terminal: "remote-a/t1" }];
     host.terminals = [{ address: "t5" }, { address: "remote-a/t5" }];
-    const remoteView = core.getEffectiveThreadView("remote-a/tb-ra1");
+    const remoteView = core.getSessionView("remote-a/tb-ra1");
     const [remoteChild, thirdCoreChild] = remoteView.children.items;
     assert.equal(remoteChild.machine, "remote-a");
     assert.equal(remoteView.recentFailedChildren[0].machine, "remote-a");
@@ -3769,7 +4053,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(await core.detachChild("remote-a/tb-ra1", remoteChild.address), true);
     assert.equal(detachCalls[0]?.space_id, "remote-a/sp-child");
     assert.equal(detachCalls[0]?.tab_id, "tb-ra1");
-    assert.equal(detachCalls[0]?.terminal, "t5");
+    assert.equal(detachCalls[0]?.address, "t5");
 
     for (const parentFolder of ["/tmp/child", "/tmp/parent"]) {
       host.spaces = [{ ...parentSpace, folder: parentFolder }, localDecoy];
@@ -3787,8 +4071,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.pushWsEvent({
       type: "event",
       core_id: "core-rem-a",
-      event: "live.updated",
-      data: { machine: "remote-a", threads: { "tb-rchild": { detachedFromTab: "tb-ra1" } } },
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: mkSessionView({ id: "tb-rchild", machine: "remote-a", detachedFromTab: "tb-ra1" }),
+      },
     });
     await new Promise((r) => setTimeout(r, 30));
     const reattachOrder = [];
@@ -3801,7 +4088,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       { id: "remote-a/sp-a", machine: "remote-a", tabs: [{ id: "remote-a/tb-ra1" }, { id: "remote-a/tb-rchild" }] },
     ];
     host.rpcHandler = async (method, params) => {
-      if (method === "thread.reattach_child") {
+      if (method === "session.reattach_child") {
         const selected = host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
         reattachOrder.push({ rpc: params.tab_id, selected });
         host.focused = { space: "remote-a/sp-a", tab: switchTo || selected || host.focused?.tab, pane: null };
@@ -3859,7 +4146,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.panes = [];
     host.terminals = [];
 
-    // Local state.snapshot event replaces local threads WITHOUT wiping remote threads
+    // Local state.snapshot event replaces local sessions WITHOUT wiping remote sessions
     host.pushWsEvent({
       type: "event",
       seq: 2,
@@ -3871,7 +4158,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           machine: null,
           head_seq: 2,
           projects: {},
-          threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+          sessions: { "tb-local-new": mkSessionView({ id: "tb-local-new", spaceId: "sp-l", title: "New Local" }) },
           settings: {},
           git_cache: {},
           pr_cache: {},
@@ -3879,24 +4166,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(core.getState().threads["tb-local-old"], undefined, "Local snapshot replaces stale local threads");
-    assert.equal(core.getState().threads["tb-local-new"]?.title, "New Local");
+    assert.equal(core.getState().sessions["tb-local-old"], undefined, "Local snapshot replaces stale local sessions");
+    assert.equal(core.getState().sessions["tb-local-new"]?.title, "New Local");
     assert.equal(
-      core.getState().threads["remote-a/tb-ra1"]?.title,
+      core.getState().sessions["remote-a/tb-ra1"]?.title,
       "Remote A Thread",
-      "Local snapshot keeps remote-a threads"
+      "Local snapshot keeps remote-a sessions"
     );
     assert.equal(
-      core.getState().threads["remote-b/tb-rb1"]?.title,
+      core.getState().sessions["remote-b/tb-rb1"]?.title,
       "Remote B Thread",
-      "Local snapshot keeps remote-b threads"
+      "Local snapshot keeps remote-b sessions"
     );
 
-    // Reconnecting full snapshot that omits remote-b while peer state is reconnecting preserves remote-b settled threads
+    // Reconnecting full snapshot that omits remote-b while peer state is reconnecting preserves remote-b settled sessions
     core.mutateState((d) => {
-      if (d.threads["remote-b/tb-rb1"]) {
-        d.threads["remote-b/tb-rb1"].settled = true;
-        d.threads["remote-b/tb-rb1"].settledAt = 123456;
+      if (d.sessions["remote-b/tb-rb1"]) {
+        d.sessions["remote-b/tb-rb1"].shelf = "settled";
+        d.sessions["remote-b/tb-rb1"].settledAt = 123456;
       }
     });
     host.rpcHandler = async (method) => {
@@ -3908,7 +4195,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: null,
               head_seq: 3,
               projects: {},
-              threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+              sessions: { "tb-local-new": mkSessionView({ id: "tb-local-new", spaceId: "sp-l", title: "New Local" }) },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -3917,7 +4204,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: "remote-a",
               head_seq: 2,
               projects: {},
-              threads: { "tb-ra1": { id: "tb-ra1", spaceId: "sp-ra", title: "Remote A Thread" } },
+              sessions: {
+                "tb-ra1": mkSessionView({
+                  id: "tb-ra1",
+                  spaceId: "sp-ra",
+                  machine: "remote-a",
+                  title: "Remote A Thread",
+                }),
+              },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -3948,9 +4242,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await core.reconnectDaemon();
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(
-      core.getState().threads["remote-b/tb-rb1"]?.settled,
-      true,
-      "applyServerFullSnapshot preserves settled remote threads while peer is reconnecting"
+      core.getState().sessions["remote-b/tb-rb1"]?.shelf,
+      "settled",
+      "applyServerFullSnapshot preserves settled remote sessions while peer is reconnecting"
     );
 
     // Once peer disappears (removed or permanently dropped from peers), full snapshot prunes stale remote entries
@@ -3963,7 +4257,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: null,
               head_seq: 4,
               projects: {},
-              threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+              sessions: { "tb-local-new": mkSessionView({ id: "tb-local-new", spaceId: "sp-l", title: "New Local" }) },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -3986,12 +4280,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await core.reconnectDaemon();
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(
-      core.getState().threads["remote-b/tb-rb1"],
+      core.getState().sessions["remote-b/tb-rb1"],
       undefined,
-      "Removed remote peer threads are cleaned up on next full snapshot"
+      "Removed remote peer sessions are cleaned up on next full snapshot"
     );
     assert.equal(
-      core.getState().threads["remote-a/tb-ra1"],
+      core.getState().sessions["remote-a/tb-ra1"],
       undefined,
       "Unreachable peer omitted from machines & not transient is pruned"
     );
@@ -4157,18 +4451,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     },
   ];
   core.mutateState((d) => {
-    d.threads[tbUnsettle] = {
+    d.sessions[tbUnsettle] = mkSessionView({
       id: tbUnsettle,
       spaceId: spUnsettle,
       title: "U",
-      settled: true,
+      shelf: "settled",
       settledAt: Date.now() - 1000,
-      lastSnapshot: { tabId: tbUnsettle, title: "U", cwd: "/tmp/unsettle-repo", agent: "claude", sessionId: "s-u" },
-    };
+      snapshot: { tabId: tbUnsettle, title: "U", cwd: "/tmp/unsettle-repo", agent: "claude", transcriptId: "s-u" },
+    });
   });
   host.runs.length = 0;
   core.unsettleThread(tbUnsettle, { skipAutoResume: true });
-  assert.equal(core.getState().threads[tbUnsettle]?.settled, false);
+  assert.equal(core.getState().sessions[tbUnsettle]?.shelf, "active");
   assert.equal(
     host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length,
     0,
@@ -4220,54 +4514,64 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   // 8. Settled while blocked, settled unread clearing, and silent settle/snooze/archive (no toast)
   {
     const nowJ8 = Date.now();
-    // classifyThread: server-authoritative settled/active shelf state (no client guess override)
-    const blkSettled = core.classifyThread(
+    // resolveSessionView: server-authoritative settled/active shelf state
+    const blkSettled = core.resolveSessionView(
       mkTab({ settled: true }),
       mkSpace(),
-      {
+      mkSessionView({
         id: "tb1",
-        lastStatus: "pending_approval",
-        settled: true,
+        ownActivity: "pending_approval",
+        effectiveActivity: "pending_approval",
+        shelf: "settled",
         settledAt: nowJ8 - 1000,
         settledWhileWorking: true,
-        unread: true,
-        seenTurn: 1,
+        unread: false,
+        seenTurn: 3,
         lastTurn: 3,
-      },
+      }),
       baseSettings,
       baseSt,
       [mkPane("t1", "blocked")],
-      mkTermMap("t1", "blocked", 5),
-      nowJ8
+      mkTermMap("t1", "blocked", 5)
     );
-    assert.equal(blkSettled.settled, true, "classifyThread keeps pending_approval thread settled");
+    assert.equal(blkSettled.settled, true, "resolveSessionView keeps pending_approval thread settled");
     assert.equal(blkSettled.shelf, "settled");
     assert.equal(blkSettled.unread, false, "settled thread never reports unread=true");
 
-    const serverUnsettled = core.classifyThread(
+    const serverUnsettled = core.resolveSessionView(
       mkTab({ settled: false, working_since: nowJ8 }),
       mkSpace(),
-      { id: "tb1", lastStatus: "working", settled: false, settledAt: null, settledWhileWorking: false },
+      mkSessionView({
+        id: "tb1",
+        ownActivity: "working",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        shelf: "active",
+      }),
       baseSettings,
       baseSt,
       [mkPane("t1", "working")],
-      mkTermMap("t1", "working"),
-      nowJ8
+      mkTermMap("t1", "working")
     );
-    assert.equal(serverUnsettled.settled, false, "classifyThread reflects server unsettle on working");
-    assert.equal(serverUnsettled.shelf, "working");
+    assert.equal(serverUnsettled.settled, false, "resolveSessionView reflects server unsettle on working");
+    assert.equal(serverUnsettled.sidebarShelf, "working");
 
-    const serverBlocked = core.classifyThread(
+    const serverBlocked = core.resolveSessionView(
       mkTab({ settled: false }),
       mkSpace(),
-      { id: "tb1", lastStatus: "pending_approval", settled: false, settledAt: null, settledWhileWorking: false },
+      mkSessionView({
+        id: "tb1",
+        ownActivity: "pending_approval",
+        effectiveActivity: "pending_approval",
+        shelf: "active",
+        primaryAttention: { kind: "pending_approval", source: "self", urgencyRank: 6, elevatesInActive: true },
+      }),
       baseSettings,
       baseSt,
       [mkPane("t1", "blocked")],
-      mkTermMap("t1", "blocked"),
-      nowJ8
+      mkTermMap("t1", "blocked")
     );
-    assert.equal(serverBlocked.settled, false, "classifyThread reflects server unsettle on pending_approval");
+    assert.equal(serverBlocked.settled, false, "resolveSessionView reflects server unsettle on pending_approval");
     assert.equal(serverBlocked.isBlocked, true);
     assert.equal(serverBlocked.shelf, "active");
 
@@ -4276,8 +4580,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       tab: mkTab({ settled: true, active: false }),
       agentStatus: "blocked",
       metaOverride: {
-        lastStatus: "pending_approval",
-        settled: true,
+        ownActivity: "pending_approval",
+        effectiveActivity: "pending_approval",
+        shelf: "settled",
         settledAt: nowJ8 - 1000,
         settledWhileWorking: true,
         unread: false,
@@ -4285,8 +4590,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         lastTurn: 1,
       },
     });
-    const recAfter = core.getState().threads.tb1;
-    assert.equal(recAfter.settled, true);
+    const recAfter = core.getState().sessions.tb1;
+    assert.equal(recAfter.shelf, "settled");
     assert.equal(recAfter.unread, false);
     assert.equal(recAfter.seenTurn, 1);
 
@@ -4294,21 +4599,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     resetHost({
       tab: mkTab({ active: false }),
       agentStatus: "blocked",
-      metaOverride: { lastStatus: "pending_approval", unread: true, seenTurn: 1, lastTurn: 2 },
+      metaOverride: {
+        ownActivity: "pending_approval",
+        effectiveActivity: "pending_approval",
+        unread: true,
+        seenTurn: 1,
+        lastTurn: 2,
+      },
     });
     host.terminals[0].turn = 4;
     core.clearToast();
     core.settleThread("tb1", "manual");
     assert.equal(core.getState().ui.toast, null, "settleThread emits no toast");
     assert.equal(
-      core.getState().threads.tb1.settledWhileWorking,
+      core.getState().sessions.tb1.settledWhileWorking,
       true,
       "settleThread marks pending_approval as settledWhileWorking"
     );
-    assert.equal(core.getState().threads.tb1.lastStatus, "pending_approval");
-    assert.equal(core.getState().threads.tb1.lastTurn, 4);
-    assert.equal(core.getState().threads.tb1.seenTurn, 4);
-    assert.equal(core.getState().threads.tb1.unread, false);
+    assert.equal(core.getState().sessions.tb1.effectiveActivity, "pending_approval");
+    assert.equal(core.getState().sessions.tb1.unread, false);
 
     core.unsettleThread("tb1");
     core.snoozeThread("tb1", Date.now() + 60_000);
@@ -4321,9 +4630,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.markUnread("tb1", true);
     core.archiveThread("tb1", true);
     assert.equal(core.getState().ui.toast, null, "archiveThread emits no toast");
-    assert.equal(core.getState().threads.tb1.unread, false);
+    assert.equal(core.getState().sessions.tb1.unread, false);
 
-    // Sleep regression guards: legacy t3-dormant migration & classifyThread isUnloaded rules
+    // Sleep regression guards: legacy t3-dormant migration & resolveSessionView isUnloaded rules
     const rpcCalls = [];
     const prevHandler = host.rpcHandler;
     host.wsMockActive = true;
@@ -4350,58 +4659,53 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           pane: "p-leg",
           tab: "tb-leg",
           mod: "t3-dormant",
-          props: { snapshot: { agent: "omp", cwd: "/tmp/legacy-proj", title: "Old Dormant", sessionId: "s-leg" } },
+          props: { snapshot: { agent: "omp", cwd: "/tmp/legacy-proj", title: "Old Dormant", transcriptId: "s-leg" } },
         },
       ];
       host.terminals = [];
       core.mutateState((d) => {
-        d.threads["tb-leg"] = {
+        d.sessions["tb-leg"] = mkSessionView({
           id: "tb-leg",
           spaceId: "sp-leg",
-          settled: true,
-          unloaded: true,
-          dormantPaneSynced: true,
-        };
+          shelf: "settled",
+          residency: "unloaded",
+        });
       });
-      // Sleep regression guards: server owns legacy t3-dormant migration & classifyThread isUnloaded rules
+      // Sleep regression guards: server owns legacy t3-dormant migration & resolveSessionView isUnloaded rules
       assert.equal(typeof core.reconcileDormantPanes, "undefined", "Client does not run reconcileDormantPanes");
 
-      const finInfo = core.classifyThread(
+      const finInfo = core.resolveSessionView(
         { id: "tb-fin" },
         { id: "sp-fin", name: "fin", folder: "/tmp/fin" },
-        { id: "tb-fin", unloaded: true },
+        mkSessionView({ id: "tb-fin", residency: "unloaded" }),
         core.DEFAULT_SETTINGS,
         core.getState(),
         [{ pane: "p-fin", tab: "tb-fin", terminal: "t-fin" }],
         new Map([["t-fin", { address: "t-fin", state: "finished", status: "idle" }]])
       );
-      assert.equal(finInfo.isUnloaded, true, "classifyThread treats finished pending-close terminal as isUnloaded");
+      assert.equal(finInfo.isUnloaded, true, "resolveSessionView reflects residency=unloaded");
 
-      const t3Info = core.classifyThread(
+      const t3Info = core.resolveSessionView(
         { id: "tb-leg2" },
         { id: "sp-leg2", name: "leg2", folder: "/tmp/leg2" },
-        { id: "tb-leg2", unloaded: false },
+        null,
         core.DEFAULT_SETTINGS,
         core.getState(),
         [{ pane: "p-l2", tab: "tb-leg2", mod: "t3-dormant" }],
         new Map()
       );
-      assert.equal(t3Info.isUnloaded, true, "classifyThread treats legacy t3-dormant pane as isUnloaded");
+      assert.equal(t3Info.isUnloaded, true, "offline synthetic fallback treats legacy t3-dormant pane as isUnloaded");
 
-      const liveInfo = core.classifyThread(
+      const liveInfo = core.resolveSessionView(
         { id: "tb-live" },
         { id: "sp-live", name: "live", folder: "/tmp/live" },
-        { id: "tb-live", unloaded: true },
+        mkSessionView({ id: "tb-live", residency: "live" }),
         core.DEFAULT_SETTINGS,
         core.getState(),
         [{ pane: "p-lv", tab: "tb-live", terminal: "t-lv" }],
         new Map([["t-lv", { address: "t-lv", state: "live", status: "idle" }]])
       );
-      assert.equal(
-        liveInfo.isUnloaded,
-        false,
-        "classifyThread keeps live terminal as non-sleeping even if meta.unloaded is stale"
-      );
+      assert.equal(liveInfo.isUnloaded, false, "resolveSessionView keeps live session non-sleeping");
     } finally {
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = false;
@@ -4455,11 +4759,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         3,
         "Offline/popup mutations queue synchronously in keep.rpcOutbox"
       );
-      assert.equal(queued[0].method, "thread.settle");
-      assert.equal(queued[1].method, "thread.pin");
+      assert.equal(queued[0].method, "session.settle");
+      assert.equal(queued[1].method, "session.pin");
       assert.equal(queued[2].params?.machine, "rem-down");
 
-      // 2) Gate snapshot resolves lazily; verify reconcileDormantPanes skips before snapshot AND outbox overlay protects optimistic state
+      // 2) Gate snapshot resolves lazily; verify outbox overlay protects optimistic state
       let releaseSnap = null;
       const snapGate = new Promise((res) => {
         releaseSnap = res;
@@ -4477,10 +4781,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 machine: null,
                 head_seq: 10,
                 projects: {},
-                threads: {
-                  "tb-ob1": { id: "tb-ob1", spaceId: "sp-ob", settled: false },
-                  "tb-ob2": { id: "tb-ob2", spaceId: "sp-ob", pinnedAt: null },
-                  "tb-gate": { id: "tb-gate", spaceId: "sp-ob", unloaded: true, dormantPaneSynced: false },
+                sessions: {
+                  "tb-ob1": mkSessionView({ id: "tb-ob1", spaceId: "sp-ob", shelf: "active" }),
+                  "tb-ob2": mkSessionView({ id: "tb-ob2", spaceId: "sp-ob", pinnedAt: null }),
+                  "tb-gate": mkSessionView({ id: "tb-gate", spaceId: "sp-ob", residency: "unloaded" }),
                 },
                 git_cache: {},
                 pr_cache: {},
@@ -4508,7 +4812,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       });
       host.panes.push({ pane: "p-gate", tab: "tb-gate", terminal: null });
       core.mutateState((d) => {
-        d.threads["tb-gate"] = { id: "tb-gate", spaceId: "sp-gate", unloaded: true, dormantPaneSynced: false };
+        d.sessions["tb-gate"] = mkSessionView({ id: "tb-gate", spaceId: "sp-gate", residency: "unloaded" });
       });
       host.runs.length = 0;
 
@@ -4516,7 +4820,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await new Promise((r) => setTimeout(r, 15));
       // Outbox still blocked until snapshot arrives
       assert.equal(
-        sentCalls.filter((c) => c.method === "thread.settle").length,
+        sentCalls.filter((c) => c.method === "session.settle").length,
         0,
         "Outbox waits until local snapshot sync completes"
       );
@@ -4526,12 +4830,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
       assert.ok(
         sentCalls.some(
-          (c) => c.method === "thread.settle" && c.params?.tab_id === "tb-ob1" && c.params?.settled === true
+          (c) => c.method === "session.settle" && c.params?.tab_id === "tb-ob1" && c.params?.settled === true
         ),
         "Outbox flushes queued settleThread on connect"
       );
       assert.ok(
-        sentCalls.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-ob2" && c.params?.pinned === true),
+        sentCalls.some((c) => c.method === "session.pin" && c.params?.tab_id === "tb-ob2" && c.params?.pinned === true),
         "Outbox flushes queued pinThread on connect"
       );
 
@@ -4542,7 +4846,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         "peer_offline after handoff drops the remote entry; local entries still flushed"
       );
       assert.notEqual(
-        core.getState().threads["rem-down/tb-rem1"]?.pinnedAt > 0,
+        core.getState().sessions["rem-down/tb-rem1"]?.pinnedAt > 0,
         true,
         "dropped remote entry rolls the optimistic pin back"
       );
@@ -4692,15 +4996,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 type: "welcome",
                 id: msg.id,
                 ok: true,
-                negotiated_schema: msg.client?.schema_version ?? 2,
-                server_schema_range: { min: 1, max: 2 },
-                server_version: "0.1.11",
+                negotiated_schema: msg.client?.schema_version ?? 3,
+                server_schema_range: { min: 3, max: 3 },
+                server_version: "0.7.1",
                 local_core_id: "qjs-core",
                 session: "default",
               };
               queueMicrotask(() => pushFrame(new Uint8Array(Buffer.from(JSON.stringify(w), "utf8"))));
             } else if (msg.type === "req") {
-              if (msg.method === "thread.settle") rawSettleTabs.push(msg.params?.tab_id);
+              if (msg.method === "session.settle") rawSettleTabs.push(msg.params?.tab_id);
               if (rawHangIds.has(msg.method)) return;
               let result = {};
               if (msg.method === "fs.repos") {
@@ -4713,7 +5017,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   hasMore: false,
                   error: null,
                 };
-              } else if (msg.method === "thread.settle") {
+              } else if (msg.method === "session.settle") {
                 result = { ok: true, settled: true };
               }
               const resObj = { type: "res", id: msg.id, ok: true, result };
@@ -4774,7 +5078,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   );
   const dirsRes = await qjsClient.request("fs.dirs", { path: "/srv" });
   assert.equal(dirsRes.dirs?.[0]?.name, "한글폴더");
-  const settleRes = await qjsClient.request("thread.settle", { tab_id: "tb-qjs", settled: true });
+  const settleRes = await qjsClient.request("session.settle", { tab_id: "tb-qjs", settled: true });
   assert.equal(settleRes.settled, true);
 
   // Timeout works via timerProvider.sleep without global setTimeout
@@ -4794,13 +5098,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       throw new Error("mod closed");
     },
   };
-  rawHangIds.add("thread.settle");
+  rawHangIds.add("session.settle");
   const goneErr = await Promise.race([
-    qjsClient.request("thread.settle", { tab_id: "tb-gone" }).catch((err) => err),
+    qjsClient.request("session.settle", { tab_id: "tb-gone" }).catch((err) => err),
     new Promise((r) => setTimeout(() => r("hung"), 500)),
   ]);
   qjsClient.timerProvider = liveProvider;
-  rawHangIds.delete("thread.settle");
+  rawHangIds.delete("session.settle");
   assert.equal(goneErr?.code, "cancelled", "a request with no timer left is cancelled, not left hanging");
   assert.equal(goneErr?.notSent, true, "a cancelled request never reached write()");
   await new Promise((r) => setTimeout(r, 5));
@@ -4918,28 +5222,28 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             "local-1": {
               core_id: "local-1",
               is_local: true,
-              snapshot: { threads: {}, projects: {}, settings: {} },
+              snapshot: { sessions: {}, projects: {}, settings: {} },
             },
           },
           peers: [],
         };
       }
-      if (method === "thread.settle" && failMode === "permanent") {
+      if (method === "session.settle" && failMode === "permanent") {
         const err = new Error("invalid tab parameter");
         err.code = "invalid_params";
         throw err;
       }
-      if (method === "thread.pin" && failMode === "js_bare") {
+      if (method === "session.pin" && failMode === "js_bare") {
         throw new Error("setTimeout is not defined");
       }
-      if (method === "thread.settle" && params?.machine === "gpu-remote" && failMode === "peer_offline") {
+      if (method === "session.settle" && params?.machine === "gpu-remote" && failMode === "peer_offline") {
         const err = new Error("peer offline");
         err.code = "target_offline";
         err.details = { not_sent: true };
         throw err;
       }
       if (
-        method === "thread.pin" &&
+        method === "session.pin" &&
         (failMode === "target_offline" ||
           failMode === "legacy_target_offline" ||
           failMode === "write_outcome_unknown" ||
@@ -4950,7 +5254,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           details: failMode === "target_offline" ? { not_sent: true } : undefined,
         });
       }
-      if (method === "thread.delete" && failMode === "delete_lost") {
+      if (method === "session.delete" && failMode === "delete_lost") {
         throw Object.assign(new Error("socket closed"), { code: "disconnected" });
       }
       if (method === "settings.update" && failMode === "settings_timeout") {
@@ -4994,13 +5298,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       if (method === "settings.update" && failMode === "project_override_admission") {
         return { seq: settingsAckSeq + 2, settings: params.patch, settings_overrides: params.patch };
       }
-      if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
+      if (method === "session.settle" && params.tab_id.startsWith("saturated-")) {
         return new Promise((resolve) => {
           releaseSaturated.push(() => resolve({ ok: true }));
         });
       }
       if (
-        method === "thread.settle" &&
+        method === "session.settle" &&
         params?.machine === "gpu-remote" &&
         params.tab_id === "lane-a" &&
         params.settled
@@ -5054,7 +5358,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       type: "event",
       event: "state.snapshot",
       core_id: "local-1",
-      data: { snapshot: { threads: {}, projects: {}, settings: {} } },
+      data: { snapshot: { sessions: {}, projects: {}, settings: {} } },
     });
     await new Promise((r) => setTimeout(r, 20));
 
@@ -5100,10 +5404,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       {
         id: "ob-peer-1",
         createdAt: Date.now(),
-        method: "thread.settle",
+        method: "session.settle",
         params: { machine: "gpu-remote", tab_id: "tb-rem", settled: true },
         threadKey: "gpu-remote/tb-rem",
-        patch: { settled: true },
+        patch: { shelf: "settled" },
         dedupeKey: null,
         projectKey: null,
         projectPatch: null,
@@ -5132,7 +5436,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await new Promise((r) => setTimeout(r, 30));
     assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "dropped peer_offline entry is not retried");
     assert.equal(
-      seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"),
+      seenMethods.some((c) => c.method === "session.settle" && c.params?.tab_id === "tb-rem"),
       false,
       "peer.status connected does not resend a handed-off failure"
     );
@@ -5142,9 +5446,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     // deadline, settings values, a composed override map) into a state that may have moved on.
     const overrideDelta = { "proj-k": { mode: "off" } };
     for (const [label, method, params, threadKey, projectOverrideDeltas] of [
-      ["Settle", "thread.settle", { tab_id: "tb-k", settled: true }, "tb-k", null],
-      ["Stop & settle", "thread.settle", { tab_id: "tb-k", settled: true, cascade: "kill_children" }, "tb-k", null],
-      ["Snooze", "thread.snooze", { tab_id: "tb-k", until_ms: Date.now() + 60_000 }, "tb-k", null],
+      ["Settle", "session.settle", { tab_id: "tb-k", settled: true }, "tb-k", null],
+      ["Stop & settle", "session.settle", { tab_id: "tb-k", settled: true, cascade: "kill_children" }, "tb-k", null],
+      ["Snooze", "session.snooze", { tab_id: "tb-k", until_ms: Date.now() + 60_000 }, "tb-k", null],
       [
         "worktreeCleanup rule",
         "settings.update",
@@ -5223,10 +5527,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       {
         id: "ob-tgt-1",
         createdAt: Date.now(),
-        method: "thread.pin",
+        method: "session.pin",
         params: { machine: "gpu-remote", tab_id: "tb-rem2", pinned: true },
         threadKey: "gpu-remote/tb-rem2",
-        patch: { pinnedAt: Date.now() },
+        patch: { shelf: "pinned", pinnedAt: Date.now() },
         dedupeKey: null,
         projectKey: null,
         projectPatch: null,
@@ -5247,7 +5551,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       type: "event",
       event: "state.snapshot",
       core_id: "local-1",
-      data: { snapshot: { threads: {}, projects: {}, settings: {} } },
+      data: { snapshot: { sessions: {}, projects: {}, settings: {} } },
     });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(
@@ -5256,7 +5560,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "snapshot does not resend a dropped target_offline entry"
     );
     assert.equal(
-      seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"),
+      seenMethods.some((c) => c.method === "session.pin" && c.params?.tab_id === "tb-rem2"),
       false
     );
 
@@ -5269,7 +5573,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       data: {
         snapshot: {
           machine: "gpu-remote",
-          threads: { "lane-a": { id: "lane-a", settled }, "lane-b": { id: "lane-b", settled: false } },
+          sessions: {
+            "lane-a": mkSessionView({ id: "lane-a", machine: "gpu-remote", shelf: settled ? "settled" : "active" }),
+            "lane-b": mkSessionView({ id: "lane-b", machine: "gpu-remote", shelf: "active" }),
+          },
           projects: {},
         },
       },
@@ -5277,7 +5584,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 10));
     const settleCalls = () =>
       seenMethods
-        .filter(({ method }) => method === "thread.settle")
+        .filter(({ method }) => method === "session.settle")
         .map(({ params }) => [params.machine || "local", params.tab_id, params.settled]);
     host._activeWsPush?.(remoteSnapshot(false));
     await nextTurn();
@@ -5336,7 +5643,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const tab = `${machine}/${wireTab}`;
         targetedSnapshots.set(machine, {
           local_core_id: id,
-          snapshot: { core_id: id, machine, head_seq: seq, threads: { [wireTab]: { id: wireTab, pinnedAt: 1 } } },
+          snapshot: {
+            core_id: id,
+            machine,
+            head_seq: seq,
+            sessions: { [wireTab]: mkSessionView({ id: wireTab, machine, shelf: "pinned", pinnedAt: 1 }) },
+          },
         });
         seenMethods.length = 0;
         coreOutbox.pinThread(tab);
@@ -5345,13 +5657,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         assert.equal(coreOutbox.getState().ui.toast, null);
         await deliverResultProbes();
         assert.equal(
-          coreOutbox.getState().threads[tab]?.pinnedAt,
+          coreOutbox.getState().sessions[tab]?.pinnedAt,
           1,
           `${machine}'s authoritative snapshot replaces the optimistic pin`
         );
         assert.equal(coreOutbox.getState().ui.checkingResult, false, "peer sequence numbers are independent");
         assert.equal(coreOutbox.getState().ui.toast, null);
-        assert.equal(seenMethods.filter(({ method }) => method === "thread.pin").length, 1);
+        assert.equal(seenMethods.filter(({ method }) => method === "session.pin").length, 1);
       }
     }
 
@@ -5359,14 +5671,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const settingsSnapshot = targetedSnapshots.get("gpu-remote");
     settingsSnapshot.snapshot.head_seq++;
     settingsSnapshot.snapshot.settings = { unloadSnoozedWhenIdle: true };
-    settingsSnapshot.snapshot.threads["lane-a"] = { id: "lane-a", settled: false };
+    settingsSnapshot.snapshot.sessions["lane-a"] = mkSessionView({
+      id: "lane-a",
+      machine: "gpu-remote",
+      shelf: "active",
+    });
     seenMethods.length = 0;
     coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
     coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
     await nextTurn();
     await deliverResultProbes();
     assert.equal(
-      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      seenMethods.filter(({ method }) => method === "session.snooze").length,
       0,
       "an old settings snapshot does not release dependent Snooze"
     );
@@ -5378,7 +5694,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await nextTurn();
     assert.equal(
-      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      seenMethods.filter(({ method }) => method === "session.snooze").length,
       1,
       "confirmed settings release dependent Snooze without resending settings"
     );
@@ -5395,8 +5711,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: true });
     await nextTurn();
     assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
-    assert.equal(seenMethods.filter(({ method }) => method === "thread.snooze").length, 0);
-    assert.ok(coreOutbox.getState().threads[laneA].snoozedUntil, "dependent Snooze stays visibly pending");
+    assert.equal(seenMethods.filter(({ method }) => method === "session.snooze").length, 0);
+    assert.ok(coreOutbox.getState().sessions[laneA].snoozedUntil, "dependent Snooze stays visibly pending");
     assert.equal(rpcDeadlines.size, 1, "uncertain settings has a bounded deadline");
     const [expireSettings] = rpcDeadlines;
     rpcDeadlines.delete(expireSettings);
@@ -5405,10 +5721,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     expireSettings();
     await nextTurn();
     assert.equal(coreOutbox.getState().ui.checkingResult, false);
-    assert.equal(coreOutbox.getState().threads[laneA].snoozedUntil ?? null, null, "cancelled Snooze clears its marker");
+    assert.equal(
+      coreOutbox.getState().sessions[laneA].snoozedUntil ?? null,
+      null,
+      "cancelled Snooze clears its marker"
+    );
     assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
     assert.equal(
-      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      seenMethods.filter(({ method }) => method === "session.snooze").length,
       0,
       "never send on the old settings"
     );
@@ -5427,10 +5747,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         .map(({ params }) => params.patch.unloadSnoozedWhenIdle);
     const assertSnoozeCancelled = () => {
       assert.equal(
-        seenMethods.some(({ method }) => method === "thread.snooze"),
+        seenMethods.some(({ method }) => method === "session.snooze"),
         false
       );
-      assert.equal(coreOutbox.getState().threads[laneA]?.snoozedUntil ?? null, null);
+      assert.equal(coreOutbox.getState().sessions[laneA]?.snoozedUntil ?? null, null);
       assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
     };
     for (const failure of ["settings_unsent", "settings_rejected"]) {
@@ -5466,7 +5786,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const stallAdmission = [0, 1].map((i) =>
       coreOutbox
         .getDaemonClient()
-        .request("thread.settle", { machine: "gpu-remote", tab_id: `saturated-admission-${i}` }, { timeoutMs: 30000 })
+        .request("session.settle", { machine: "gpu-remote", tab_id: `saturated-admission-${i}` }, { timeoutMs: 30000 })
     );
     await nextTurn();
     assert.equal(releaseSaturated.length, 2);
@@ -5530,7 +5850,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await nextTurn();
     const heldOverrideSlots = [0, 1].map((i) =>
       coreOutbox.getDaemonClient().request(
-        "thread.settle",
+        "session.settle",
         {
           machine: "gpu-remote",
           tab_id: `saturated-override-${i}`,
@@ -5580,7 +5900,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const heldLocalSlots = [0, 1].map((i) =>
       coreOutbox
         .getDaemonClient()
-        .request("thread.settle", { tab_id: `saturated-local-override-${i}` }, { timeoutMs: 30000 })
+        .request("session.settle", { tab_id: `saturated-local-override-${i}` }, { timeoutMs: 30000 })
     );
     await nextTurn();
     seenMethods.length = 0;
@@ -5616,7 +5936,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const heldFieldSlots = [0, 1].map((i) =>
       coreOutbox
         .getDaemonClient()
-        .request("thread.settle", { tab_id: `saturated-local-field-${i}` }, { timeoutMs: 30000 })
+        .request("session.settle", { tab_id: `saturated-local-field-${i}` }, { timeoutMs: 30000 })
     );
     await nextTurn();
     seenMethods.length = 0;
@@ -5658,7 +5978,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const heldModeSlots = [0, 1].map((i) =>
       coreOutbox
         .getDaemonClient()
-        .request("thread.settle", { tab_id: `saturated-local-mode-${i}` }, { timeoutMs: 30000 })
+        .request("session.settle", { tab_id: `saturated-local-mode-${i}` }, { timeoutMs: 30000 })
     );
     await nextTurn();
     seenMethods.length = 0;
@@ -5716,7 +6036,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       const remoteC = project(machine, "c");
       const off = { mode: "off" };
       const fetchRule = { mode: "custom", minutes: 45 };
-      const peer = { seq: settingsAckSeq + 2, settings: {}, releaseIntervalUpdate: null };
+      const peer = { seq: settingsAckSeq + 1, settings: {}, releaseIntervalUpdate: null };
       autoFetchPeer = peer;
       const pushPeerSnapshot = (patch) => {
         Object.assign(peer.settings, patch);
@@ -5837,7 +6157,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: 1,
       local_core_id: "local-1",
       machines: {
-        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "local-1": { core_id: "local-1", head_seq: 1, sessions: {}, projects: {}, settings: {} },
         "rem-gpu": {
           ...settingsSnapshot.snapshot,
           core_id: "rem-gpu",
@@ -5881,7 +6201,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: 1,
       local_core_id: "local-1",
       machines: {
-        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "local-1": { core_id: "local-1", head_seq: 1, sessions: {}, projects: {}, settings: {} },
         "rem-gpu": {
           ...settingsSnapshot.snapshot,
           core_id: "rem-gpu",
@@ -5907,7 +6227,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: 1,
       local_core_id: "local-1",
       machines: {
-        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "local-1": { core_id: "local-1", head_seq: 1, sessions: {}, projects: {}, settings: {} },
         "rem-gpu": {
           ...settingsSnapshot.snapshot,
           core_id: "rem-gpu",
@@ -5933,7 +6253,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     syncSinceOverride = {
       mode: "snapshot",
       core_id: "local-1",
-      snapshot: { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+      snapshot: { core_id: "local-1", head_seq: 1, sessions: {}, projects: {}, settings: {} },
     };
     targetedSnapshots.set("gpu-remote", {
       local_core_id: "rem-gpu",
@@ -6095,20 +6415,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await nextTurn();
       assert.equal(coreOutbox.getState().ui.checkingResult, true, "timeout shows the non-final checking state");
       assert.equal(coreOutbox.getState().ui.toast, null);
-      assert.equal(coreOutbox.getState().threads[laneA].settled, true, "timeout preserves the optimistic projection");
-      assert.equal(coreOutbox.getState().threads[laneB].settled, false);
+      assert.equal(
+        coreOutbox.getState().sessions[laneA].shelf,
+        "settled",
+        "timeout preserves the optimistic projection"
+      );
+      assert.equal(coreOutbox.getState().sessions[laneB].shelf, "active");
       host._activeWsPush?.({
         type: "event",
-        event: "state.patch",
+        event: "session.upserted",
         core_id: "rem-gpu",
-        data: { machine: "gpu-remote", kind: "upsert_thread", entity_id: "lane-b", payload: { id: "lane-b" } },
+        data: { machine: "gpu-remote", session: mkSessionView({ id: "lane-b", machine: "gpu-remote" }) },
       });
       await nextTurn();
       assert.equal(coreOutbox.getState().ui.checkingResult, true, "an unrelated peer patch cannot settle A");
       host._activeWsPush?.(remoteSnapshot(settled));
       await nextTurn();
       assert.equal(coreOutbox.getState().ui.checkingResult, false);
-      assert.equal(coreOutbox.getState().threads[laneA].settled, settled);
+      assert.equal(coreOutbox.getState().sessions[laneA].shelf, settled ? "settled" : "active");
       assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
       assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
     }
@@ -6121,7 +6445,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]]);
     coreOutbox.stopDaemonSync({ disconnect: true });
     await nextTurn();
-    assert.equal(coreOutbox.getState().threads[laneA].settled, true, "owner close preserves projected Settle");
+    assert.equal(coreOutbox.getState().sessions[laneA].shelf, "settled", "owner close preserves projected Settle");
     assert.equal(coreOutbox.getState().ui.checkingResult, true, "teardown delivery loss remains unknown");
     assert.equal(coreOutbox.getState().ui.toast, null, "a handed-off action was not dropped before sending");
     releaseHeldSettle();
@@ -6140,9 +6464,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     coreOutbox.settleThread(laneA);
     await nextTurn();
     coreOutbox.stopDaemonSync({ disconnect: false });
-    releaseHeldSettle({ thread: { id: "lane-a", settled: true } });
+    releaseHeldSettle({ session: mkSessionView({ id: "lane-a", machine: "gpu-remote", shelf: "settled" }) });
     await nextTurn();
-    assert.equal(host.shared.get("keep.state").threads[laneA].settled, true, "late ack applies across owner tokens");
+    assert.equal(
+      host.shared.get("keep.state").sessions[laneA].shelf,
+      "settled",
+      "late ack applies across owner tokens"
+    );
     assert.equal(host.shared.get("keep.rpcOutbox").length, 0, "late ack releases the retained flight");
     assert.equal(coreOutbox.getState().ui.toast, null);
 
@@ -6152,7 +6480,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       evictedSettings,
       ...Array.from({ length: 199 }, (_, i) => ({
         id: `capacity-${i}`,
-        method: "thread.mark_seen",
+        method: "session.mark_seen",
         params: { tab_id: `local-${i}` },
         phase: "handed-off",
       })),
@@ -6210,9 +6538,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   type: "welcome",
                   id: msg.id,
                   ok: true,
-                  negotiated_schema: msg.client?.schema_version ?? 2,
-                  server_schema_range: { min: 1, max: 2 },
-                  server_version: "0.1.11",
+                  negotiated_schema: msg.client?.schema_version ?? 3,
+                  server_schema_range: { min: 3, max: 3 },
+                  server_version: "0.7.1",
                   local_core_id: "c-rec",
                   session: "default",
                 })
@@ -6322,7 +6650,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           seq: 1,
           local_core_id: "local-1",
           machines: {
-            "local-1": { core_id: "local-1", is_local: true, snapshot: { projects: {}, threads: {}, settings: {} } },
+            "local-1": { core_id: "local-1", is_local: true, snapshot: { projects: {}, sessions: {}, settings: {} } },
           },
           peers: [],
         };
@@ -6396,8 +6724,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         snapshot: {
           head_seq: 5,
           projects: {},
-          threads: {
-            "tb-keep-1": { id: "tb-keep-1", unloaded: true, dormantPaneSynced: true },
+          sessions: {
+            "tb-keep-1": mkSessionView({ id: "tb-keep-1", residency: "unloaded" }),
           },
           deleted_tabs: ["tb-del-last"],
           settings: {},
@@ -6410,17 +6738,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     host._activeWsPush?.({
       type: "event",
-      event: "state.patch",
+      event: "session.removed",
       core_id: "local-1",
       seq: 6,
-      data: { kind: "delete_thread", entity_id: "tb-del-1", payload: { id: "tb-del-1" } },
+      data: { machine: null, tab_id: "tb-del-1" },
     });
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(coreL.isTabPendingDeletion("tb-del-1"), true, "delete_thread patch marks tab pending deletion");
+    assert.equal(coreL.isTabPendingDeletion("tb-del-1"), true, "session.removed marks tab pending deletion");
     assert.equal(
       host.runs.filter((r) => r.cmd === "tab.close" || r.cmd === "space.close").length,
       0,
-      "delete_thread delegates close to daemon doc.set CAS"
+      "session.removed delegates close to daemon doc.set CAS"
     );
 
     // 4. resolveCleanupRule OFF_WORKTREE_CLEANUP_DEFAULTS & anyCleanupRuleActive + readProgramMeta
@@ -6558,44 +6886,52 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     ];
     coreSidebar.mutateState((d) => {
-      d.threads["tb-read"] = {
+      d.sessions["tb-read"] = mkSessionView({
         id: "tb-read",
         spaceId: "sp-m",
         title: "Read Tab",
         unread: false,
         seenTurn: 3,
         lastTurn: 3,
-      };
-      d.threads["tb-unread"] = {
+      });
+      d.sessions["tb-unread"] = mkSessionView({
         id: "tb-unread",
         spaceId: "sp-m",
         title: "Unread Tab",
         unread: true,
         seenTurn: 1,
         lastTurn: 4,
-      };
+      });
     });
     host.shared.set("keep.rpcOutbox", []);
     coreSidebar.selectThread("tb-read");
     assert.equal(
       (host.shared.get("keep.rpcOutbox") || []).length,
       0,
-      "selectThread does NOT enqueue thread.mark_seen when already read"
+      "selectThread does NOT enqueue session.mark_seen when already read"
     );
     coreSidebar.selectThread("tb-unread");
     const mSeenBox = host.shared.get("keep.rpcOutbox") || [];
-    assert.equal(mSeenBox.length, 1, "selectThread enqueues thread.mark_seen when unread is true");
-    assert.equal(mSeenBox[0].method, "thread.mark_seen");
+    assert.equal(mSeenBox.length, 1, "selectThread enqueues session.mark_seen when unread is true");
+    assert.equal(mSeenBox[0].method, "session.mark_seen");
     host.shared.set("keep.rpcOutbox", []);
     coreSidebar.mutateState((d) => {
-      d.liveViews["tb-read"] = { children: { failed: 1, total: 0, items: [] } };
+      d.sessions["tb-read"] = mkSessionView({
+        ...d.sessions["tb-read"],
+        children: { total: 0, working: 0, attention: 0, failed: 1, done: 0, idle: 0, items: [] },
+        recentFailedChildren: [{ address: "c1", status: "failed" }],
+      });
     });
     coreSidebar.selectThread("tb-read");
-    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.method, "thread.mark_seen");
+    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.method, "session.mark_seen");
     assert.equal(host.shared.get("keep.rpcOutbox")[0]?.params?.seen_turn, 3);
     host.shared.set("keep.rpcOutbox", []);
     coreSidebar.mutateState((d) => {
-      delete d.liveViews["tb-read"];
+      d.sessions["tb-read"] = mkSessionView({
+        ...d.sessions["tb-read"],
+        children: { total: 0, working: 0, attention: 0, failed: 0, done: 0, idle: 0, items: [] },
+        recentFailedChildren: [],
+      });
     });
 
     host.wsMockActive = true;
@@ -6604,7 +6940,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       if (method === "state.snapshot") {
         return {
           local_core_id: "local-1",
-          machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } },
+          machines: { "local-1": { snapshot: { projects: {}, sessions: {}, settings: {} } } },
           peers: [],
         };
       }
@@ -7066,13 +7402,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ];
     host.terminals = [];
     core.mutateState((d) => {
-      d.threads["tb-off-res"] = {
+      d.sessions["tb-off-res"] = mkSessionView({
         id: "tb-off-res",
         spaceId: "sp-off-res",
-        unloaded: true,
-        dormantPaneSynced: true,
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/off-res" },
-      };
+      });
     });
     core.mutateUi((u) => {
       delete u.resumingByTab;
@@ -7102,22 +7437,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.terminals = [];
     core.updateSettings({ autoResumeOnUnsettle: true });
     core.mutateState((d) => {
-      d.threads["tb-pin-res"] = {
+      d.sessions["tb-pin-res"] = mkSessionView({
         id: "tb-pin-res",
         spaceId: "sp-pin-res",
-        settled: true,
-        unloaded: true,
-        dormantPaneSynced: true,
+        shelf: "settled",
+        residency: "unloaded",
         snapshot: { agent: "claude", cwd: "/tmp/pin-res" },
-      };
+      });
     });
     const pinOffRet = core.pinThread("tb-pin-res");
     assert.equal(pinOffRet, false, "pinThread offline returns false while queuing outbox");
     assert.ok(
-      (host.shared.get("keep.rpcOutbox") || []).some((e) => e.method === "thread.pin" && e.params?.pinned === true)
+      (host.shared.get("keep.rpcOutbox") || []).some((e) => e.method === "session.pin" && e.params?.pinned === true)
     );
 
-    // Online pinThread sends compound thread.pin with resume_if_unloaded: true
+    // Online pinThread sends compound session.pin with resume_if_unloaded: true
     host.shared.delete("keep.rpcOutbox");
     host.wsMockActive = true;
     const pinOnlineCalls = [];
@@ -7130,15 +7464,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             "local-1": {
               head_seq: 1,
               projects: {},
-              threads: {
-                "tb-pin-res": {
+              sessions: {
+                "tb-pin-res": mkSessionView({
                   id: "tb-pin-res",
                   spaceId: "sp-pin-res",
-                  settled: true,
-                  unloaded: true,
-                  dormantPaneSynced: true,
+                  shelf: "settled",
+                  residency: "unloaded",
                   snapshot: { agent: "claude", cwd: "/tmp/pin-res" },
-                },
+                }),
               },
               settings: {},
             },
@@ -7146,11 +7479,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           peers: [],
         };
       }
-      if (method === "thread.pin")
+      if (method === "session.pin")
         return {
           ok: true,
           resumed: true,
-          thread: { id: "tb-pin-res", unloaded: false, settled: false, pinnedAt: Date.now() },
+          session: mkSessionView({ id: "tb-pin-res", residency: "live", shelf: "pinned", pinnedAt: Date.now() }),
         };
       return { ok: true };
     };
@@ -7161,7 +7494,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(await pinRet, true);
     assert.ok(
       pinOnlineCalls.some(
-        (c) => c.method === "thread.pin" && c.params?.pinned === true && c.params?.resume_if_unloaded === true
+        (c) => c.method === "session.pin" && c.params?.pinned === true && c.params?.resume_if_unloaded === true
       )
     );
     core.stopDaemonSync({ disconnect: true });
@@ -7373,10 +7706,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 }
 
 // ---------------------------------------------------------------------------
-// Part P: Hierarchical sub-agent liveViews, terminal.show, Cascade Settle & setAgentOrder
+// Part P: Hierarchical sub-agent SessionView, terminal.show, Cascade Settle & setAgentOrder
 // ---------------------------------------------------------------------------
 {
-  resetHost({ agentStatus: "idle", metaOverride: { title: "Parent Thread", lastStatus: "idle" } });
+  resetHost({ agentStatus: "idle", metaOverride: { title: "Parent Thread" } });
   assert.equal(typeof core.buildResumeCommand, "undefined", "Dead buildResumeCommand removed from keep_core.js");
 
   host.terminals = [
@@ -7385,55 +7718,52 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   ];
   host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", shown: "sub-1" };
   core.mutateState((d) => {
-    d.liveViews = {
-      tb1: {
-        tabId: "tb1",
-        ownStatus: "idle",
-        effectiveStatus: "pending_approval",
-        effectiveShelf: "active",
-        urgency: 0,
-        attentionSource: "child",
-        children: {
-          total: 2,
-          working: 1,
-          attention: 1,
-          failed: 0,
-          done: 0,
-          idle: 0,
-          hasActive: true,
-          hasCrossProject: true,
-          items: [
-            {
-              address: "sub-1",
-              rootTabId: "tb1",
-              name: "worker-a",
-              agent: "claude",
-              cwd: "/tmp/other-proj",
-              branch: "feat/sub",
-              status: "pending_approval",
-              termState: "running",
-              isCrossProject: true,
-              isCrossWorktree: true,
-              isDetached: false,
-              depth: 1,
-            },
-          ],
-        },
-        guards: {
-          canArchive: false,
-          canAutoUnload: false,
-          canAutoSettle: false,
-          archiveBlockedReason: "children_active",
-          settleNeedsCascadeConfirm: true,
-          activeChildCount: 2,
-        },
+    d.sessions.tb1 = mkSessionView({
+      id: "tb1",
+      ownActivity: "idle",
+      effectiveActivity: "pending_approval",
+      shelf: "active",
+      primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, elevatesInActive: true },
+      children: {
+        total: 2,
+        working: 1,
+        attention: 1,
+        failed: 0,
+        done: 0,
+        idle: 0,
+        hasActive: true,
+        hasCrossProject: true,
+        items: [
+          {
+            address: "sub-1",
+            rootTabId: "tb1",
+            name: "worker-a",
+            agent: "claude",
+            cwd: "/tmp/other-proj",
+            branch: "feat/sub",
+            status: "pending_approval",
+            termState: "running",
+            isCrossProject: true,
+            isCrossWorktree: true,
+            isDetached: false,
+            depth: 1,
+          },
+        ],
       },
-    };
+      guards: {
+        canArchive: false,
+        canAutoUnload: false,
+        canAutoSettle: false,
+        archiveBlockedReason: "children_active",
+        settleNeedsCascadeConfirm: true,
+        activeChildCount: 2,
+      },
+    });
   });
 
-  const view = core.getEffectiveThreadView("tb1");
-  assert.equal(view?.attentionSource, "child");
-  assert.equal(core.getEffectiveThreadView("devbox/tb1"), null, "remote tabId does not collide with local tb1");
+  const view = core.getSessionView("tb1");
+  assert.equal(view?.primaryAttention?.source, "child");
+  assert.equal(core.getSessionView("devbox/tb1"), null, "remote tabId does not collide with local tb1");
   const shown = core.resolveShownTerminalContext();
   assert.equal(shown?.address, "sub-1");
   assert.equal(shown?.cwd, "/tmp/other-proj");
@@ -7495,7 +7825,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.deepEqual([...host.agentOrders[0]], ["t1", "sub-1"]);
 
   console.log(
-    "PASS Part P: liveViews, terminal.show, Cascade Settle, archive guard, sub-tabs layout sync & setAgentOrder"
+    "PASS Part P: SessionView, terminal.show, Cascade Settle, archive guard, sub-tabs layout sync & setAgentOrder"
   );
 }
 
@@ -7550,8 +7880,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   id: parsed.id,
                   ok: true,
                   negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-                  server_schema_range: { min: 1, max: 2 },
-                  server_version: "0.2.0",
+                  server_schema_range: { min: 3, max: 3 },
+                  server_version: "0.7.1",
                   local_core_id: "c-tcp",
                 })}\n`,
                 "utf8"
@@ -7655,8 +7985,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             id: parsed.id,
             ok: true,
             negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-            server_schema_range: { min: 1, max: 2 },
-            server_version: "0.2.0",
+            server_schema_range: { min: 3, max: 3 },
+            server_version: "0.7.1",
             local_core_id: "c-ws",
           });
         } else if (parsed.type === "req") {
@@ -7697,8 +8027,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             core_id: "local-1",
             head_seq: snapDelayCalls,
             projects: {},
-            threads: {
-              "tb-q": {
+            sessions: {
+              "tb-q": mkSessionView({
                 id: "tb-q",
                 spaceId: "sp1",
                 title: "Q Thread",
@@ -7708,24 +8038,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   secondaryPanes: [{ agent: "shell" }],
                   paneLayout: { root: {} },
                 },
-              },
-            },
-            liveViews: {
-              "tb-idle": {
-                tabId: "tb-idle",
-                ownStatus: "idle",
-                effectiveStatus: "idle",
-                effectiveShelf: "active",
-                children: { total: 0 },
-                guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
-              },
-              "tb-active": {
-                tabId: "tb-active",
-                ownStatus: "working",
-                effectiveStatus: "working",
-                effectiveShelf: "active",
-                children: { total: 1 },
-              },
+              }),
+              "tb-idle": mkSessionView({
+                id: "tb-idle",
+                ownActivity: "idle",
+                effectiveActivity: "idle",
+                shelf: "active",
+              }),
+              "tb-active": mkSessionView({
+                id: "tb-active",
+                ownActivity: "working",
+                effectiveActivity: "working",
+                isWorkingEffective: true,
+                shelf: "active",
+                children: { total: 1, items: [] },
+              }),
             },
             settings: {},
           },
@@ -7752,20 +8079,22 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   const storedRaw = host.shared.get("keep.state");
   assert.ok(Number(host.shared.get("keep.stateRev")) > 0, "keep.stateRev bumped on commit");
-  assert.deepEqual(storedRaw.threads["tb-q"].snapshot.previewLines, ["line-1"], "previewLines preserved in keep.state");
+  assert.deepEqual(
+    storedRaw.sessions["tb-q"].snapshot.previewLines,
+    ["line-1"],
+    "previewLines preserved in keep.state"
+  );
   assert.equal(
-    "secondaryPanes" in storedRaw.threads["tb-q"].snapshot,
+    "secondaryPanes" in storedRaw.sessions["tb-q"].snapshot,
     false,
     "secondaryPanes stripped from keep.state"
   );
-  assert.equal("paneLayout" in storedRaw.threads["tb-q"].snapshot, false, "paneLayout stripped from keep.state");
-  assert.equal(Boolean(storedRaw.liveViews["tb-idle"]), false, "idle default liveView omitted");
-  assert.equal(Boolean(storedRaw.liveViews["tb-active"]), true, "working liveView preserved");
+  assert.equal("paneLayout" in storedRaw.sessions["tb-q"].snapshot, false, "paneLayout stripped from keep.state");
 
   // Verify rawDomainState cache hit via keep.stateRev without re-reading host.shared
   const realShared = host.shared.get("keep.state");
-  host.shared.set("keep.state", { ...realShared, threads: {} });
-  assert.equal(core.getState().threads["tb-q"].title, "Q Thread", "keep.stateRev cache serves cached domain state");
+  host.shared.set("keep.state", { ...realShared, sessions: {} });
+  assert.equal(core.getState().sessions["tb-q"].title, "Q Thread", "keep.stateRev cache serves cached domain state");
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = origWsConnect;
 
@@ -7797,12 +8126,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               id: parsed.id,
               ok: true,
               negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-              server_schema_range: { min: 1, max: 2 },
-              server_version: "0.2.0",
+              server_schema_range: { min: 3, max: 3 },
+              server_version: "0.7.1",
               local_core_id: "c-slot",
             });
           } else if (parsed.type === "req") {
-            if (parsed.method === "thread.pin" || parsed.method === "settings.update") targetWireFrames.push(parsed);
+            if (parsed.method === "session.pin" || parsed.method === "settings.update") targetWireFrames.push(parsed);
             const core = parsed.params.target_core === undefined ? parsed.params.targetCore : parsed.params.target_core;
             const machine = parsed.params.machine === undefined ? parsed.params.on : parsed.params.machine;
             const target = core ?? machine;
@@ -7859,18 +8188,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 5));
     const stalled = [
-      slotClient.resumeThread("slow-a", null, "slow-peer"),
-      slotClient.unloadThread("slow-b", false, { targetCore: "slow-core" }),
+      slotClient.resumeSession("slow-a", null, "slow-peer"),
+      slotClient.unloadSession("slow-b", false, { targetCore: "slow-core" }),
       slotClient.request("fs.stat", { on: " slow-peer ", path: "/" }),
       slotClient.request("cleanup.run", { targetCore: " slow-core " }),
     ];
     await new Promise((r) => setTimeout(r, 5));
     assert.deepEqual(
       heldPeerFrames.map(({ method }) => method),
-      ["thread.resume", "thread.unload"]
+      ["session.resume", "session.unload"]
     );
     await slotClient.request(
-      "thread.settle",
+      "session.settle",
       {
         tab_id: "slow-peer/local",
         settled: true,
@@ -7891,13 +8220,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     const aliasFallback = { target_core: null, targetCore: "peer-core" };
     await Promise.all([
-      slotClient.pinThread("pin-remote", true, aliasFallback),
+      slotClient.pinSession("pin-remote", true, aliasFallback),
       slotClient.updateMachineSettings({ unloadSnoozedWhenIdle: false }, aliasFallback),
     ]);
     assert.deepEqual(
       targetWireFrames.map(({ method, params }) => [method, params.target_core]),
       [
-        ["thread.pin", "peer-core"],
+        ["session.pin", "peer-core"],
         ["settings.update", "peer-core"],
       ]
     );
@@ -7908,20 +8237,20 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   {
     resetHost();
     core.mutateState((d) => {
-      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+      d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });
     });
-    assert.equal(core.getState().threads["tb-rev"].title, "State A");
+    assert.equal(core.getState().sessions["tb-rev"].title, "State A");
     const extRev = (Number(host.shared.get("keep.stateRev")) || 0) + 1;
     const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
-    stB.threads["tb-rev"].title = "State B";
+    stB.sessions["tb-rev"].title = "State B";
     host.shared.set("keep.state", stB);
     host.shared.set("keep.stateRev", extRev);
-    assert.equal(core.getState().threads["tb-rev"].title, "State B", "reads external mod write State B");
+    assert.equal(core.getState().sessions["tb-rev"].title, "State B", "reads external mod write State B");
     core.mutateState((d) => {
-      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+      d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });
     });
     assert.equal(
-      host.shared.get("keep.state").threads["tb-rev"].title,
+      host.shared.get("keep.state").sessions["tb-rev"].title,
       "State A",
       "reverting back to earlier State A writes through when another mod bumped stateRev"
     );
@@ -7977,8 +8306,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 id: m.id,
                 ok: true,
                 negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-                server_schema_range: { min: 1, max: 2 },
-                server_version: "0.2.0",
+                server_schema_range: { min: 3, max: 3 },
+                server_version: "0.7.1",
                 local_core_id: "c-fb",
               });
             }
@@ -8038,8 +8367,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               id: m.id,
               ok: true,
               negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-              server_schema_range: { min: 1, max: 2 },
-              server_version: "0.2.0",
+              server_schema_range: { min: 3, max: 3 },
+              server_version: "0.7.1",
               local_core_id: "c-new",
             });
           }, 5);
@@ -8134,8 +8463,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 id: m.id,
                 ok: true,
                 negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-                server_schema_range: { min: 1, max: 2 },
-                server_version: "0.2.0",
+                server_schema_range: { min: 3, max: 3 },
+                server_version: "0.7.1",
                 local_core_id: "c-readerr-ws",
               });
             }
@@ -8176,7 +8505,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 ok: false,
                 code: "unauthorized",
                 message: "bad token",
-                server_schema_range: { min: 1, max: 2 },
+                server_schema_range: { min: 3, max: 3 },
               })}\n`,
               "utf8"
             );
@@ -8268,7 +8597,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await anon2.disconnect();
   }
 
-  // QA-05 (sparse liveViews retention) & QA-06 (50ms coalesce split between state.patch and live.updated)
+  // QA-05 (session.upserted woken preservation) & QA-06 (50ms coalesce split on session.upserted)
   {
     resetHost();
     host.spaces = [
@@ -8313,38 +8642,22 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               core_id: "c-qa06",
               head_seq: 1,
               projects: {},
-              threads: {
-                "tb-snz": {
+              sessions: {
+                "tb-snz": mkSessionView({
                   id: "tb-snz",
                   spaceId: "sp1",
                   title: "Snoozed Parent",
-                  lastStatus: "idle",
-                  snoozedUntil: Date.now() + 3600_000,
-                  wokeFromSnooze: false,
                   shelf: "snoozed",
-                },
-              },
-              liveViews: {
-                "tb-snz": {
-                  tabId: "tb-snz",
-                  ownStatus: "idle",
-                  effectiveStatus: "idle",
-                  effectiveShelf: "snoozed",
-                  attentionSource: "none",
-                  children: { total: 0, items: [] },
-                  guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
-                },
-                "tb-woke-sparse": {
-                  tabId: "tb-woke-sparse",
-                  ownStatus: "idle",
-                  effectiveStatus: "idle",
-                  effectiveShelf: "active",
-                  attentionReason: "woke",
-                  attentionSource: "none",
-                  urgency: 0,
-                  children: { total: 0, items: [] },
-                  guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
-                },
+                  snoozedUntil: Date.now() + 3600_000,
+                }),
+                "tb-woke-sparse": mkSessionView({
+                  id: "tb-woke-sparse",
+                  spaceId: "sp1",
+                  title: "Woke Sparse",
+                  shelf: "active",
+                  wake: { seq: 1, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 2000 }, wokeAtMs: 2000 },
+                  primaryAttention: { kind: "woke", source: "snooze", urgencyRank: 3, elevatesInActive: true },
+                }),
               },
               settings: {},
             },
@@ -8369,70 +8682,49 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.startDaemonSync(syncCx);
     await new Promise((r) => setTimeout(r, 40));
 
-    // QA-05: sparse liveView carrying attentionReason="woke" is retained even if urgency=0
+    // QA-05: session carrying primaryAttention.kind="woke" is retained
     assert.equal(
-      host.shared.get("keep.state")?.liveViews?.["tb-woke-sparse"]?.attentionReason,
+      host.shared.get("keep.state")?.sessions?.["tb-woke-sparse"]?.primaryAttention?.kind,
       "woke",
-      "QA-05: normalizeLiveViewsMap preserves sparse liveView with attentionReason=woke"
+      "QA-05: snapshot preserves session with primaryAttention=woke"
     );
 
     // Take baseline notice snapshot
     core.syncSessionNotices();
     assert.equal(host.notifications.length, 0);
 
-    // Burst event 1: state.patch arrives first with wokeFromSnooze=true -> applied immediately, must NOT emit woke!
+    // Atomic session.upserted arrives coalesced -> flushed after >50ms -> emits 1 child alert!
     host.pushWsEvent({
       type: "event",
-      event: "state.patch",
+      event: "session.upserted",
       core_id: "c-qa06",
       seq: 2,
       data: {
-        kind: "upsert_thread",
-        entity_id: "tb-snz",
-        payload: {
+        machine: null,
+        session: mkSessionView({
           id: "tb-snz",
           spaceId: "sp1",
           title: "Snoozed Parent",
-          lastStatus: "idle",
-          snoozedUntil: Date.now() + 3600_000,
-          wokeFromSnooze: true,
+          ownActivity: "idle",
+          effectiveActivity: "pending_approval",
           shelf: "active",
-        },
-      },
-    });
-    core.syncSessionNotices();
-    assert.equal(
-      host.notifications.length,
-      0,
-      "QA-06: immediate state.patch with wokeFromSnooze=true must emit 0 toasts before live.updated arrives"
-    );
-
-    // Burst event 2: live.updated arrives within coalesce window -> flushed after >50ms -> emits 1 child alert!
-    host.pushWsEvent({
-      type: "event",
-      event: "live.updated",
-      core_id: "c-qa06",
-      data: {
-        machine: null,
-        threads: {
-          "tb-snz": {
-            tabId: "tb-snz",
-            ownStatus: "idle",
-            effectiveStatus: "pending_approval",
-            effectiveShelf: "active",
-            attentionReason: "pending_approval",
-            attentionSource: "child",
-            urgency: 1,
-            children: {
-              total: 1,
-              working: 0,
-              attention: 1,
-              failed: 0,
-              items: [{ address: "t-child", status: "pending_approval" }],
-            },
-            guards: { canArchive: false, canAutoUnload: false, canAutoSettle: false, activeChildCount: 1 },
+          wake: { seq: 1, origin: { kind: "escalated", reason: "child_blocked" }, wokeAtMs: Date.now() },
+          primaryAttention: {
+            kind: "pending_approval",
+            source: "child",
+            childAddress: "t-child",
+            urgencyRank: 6,
+            elevatesInActive: true,
           },
-        },
+          children: {
+            total: 1,
+            working: 0,
+            attention: 1,
+            failed: 0,
+            items: [{ address: "t-child", status: "pending_approval" }],
+          },
+          guards: { canArchive: false, canAutoUnload: false, canAutoSettle: false, activeChildCount: 1 },
+        }),
       },
     });
     await new Promise((r) => setTimeout(r, 90));
@@ -8454,11 +8746,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 // Part R: Settle & archive guards fall back to Core panes()/terminals() when Keep state is empty/stale
 // ---------------------------------------------------------------------------
 {
-  // R-1: Empty keepState.threads & liveViews with live working/blocked/grandchild children
-  resetHost({ agentStatus: "idle", metaOverride: { title: "ColdParent", lastStatus: "idle" } });
+  // R-1: Empty keepState.sessions with live working/blocked/grandchild children
+  resetHost({ agentStatus: "idle", metaOverride: { title: "ColdParent" } });
   core.mutateState((d) => {
-    d.threads = {};
-    d.liveViews = {};
+    d.sessions = {};
   });
   host.spaces = [
     {
@@ -8499,10 +8790,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     { address: "qa-peer/t2", parent: "qa-peer/t1", state: "live", status: "working" },
   ];
 
-  // Even with empty liveViews, requestSettleThread opens 3-button confirm for active local children (t-work + t-grand = 2)
+  // Even with empty sessions, requestSettleThread opens 3-button confirm for active local children (t-work + t-grand = 2)
   host.overlays.length = 0;
   core.requestSettleThread("tb1", true, "manual");
-  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "empty liveViews + working child opens keep-confirm");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "empty sessions + working child opens keep-confirm");
   assert.equal(host.overlays.at(-1)?.spec?.props?.secondaryAction?.cascade, "keep_children");
   assert.equal(host.overlays.at(-1)?.spec?.props?.action?.cascade, "kill_children");
   assert.ok(
@@ -8510,30 +8801,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     `expected active child count 2, got: ${host.overlays.at(-1)?.spec?.props?.message}`
   );
 
-  // Stale liveViews (liveViews[tb1] exists with activeChildCount: 0) still opens confirm from Core terminals()
+  // Stale SessionView (sessions[tb1] exists with activeChildCount: 0) still opens confirm from Core terminals()
   core.mutateState((d) => {
-    d.liveViews = {
-      tb1: {
-        tabId: "tb1",
-        ownStatus: "idle",
-        effectiveStatus: "idle",
-        effectiveShelf: "active",
-        children: { total: 0, working: 0, attention: 0, items: [] },
+    d.sessions = {
+      tb1: mkSessionView({
+        id: "tb1",
         guards: { canArchive: true, settleNeedsCascadeConfirm: false, activeChildCount: 0 },
-      },
+      }),
     };
   });
   host.overlays.length = 0;
   core.requestSettleThread("tb1", true, "manual");
-  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "stale liveViews + working child opens keep-confirm");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "stale SessionView + working child opens keep-confirm");
 
-  // Remote @peer tab with empty liveViews opens confirm for qa-peer/t2
+  // Remote @peer tab with empty sessions opens confirm for qa-peer/t2
   host.overlays.length = 0;
   core.requestSettleThread("qa-peer/tb1", true, "manual");
   assert.equal(
     host.overlays.at(-1)?.spec?.mod,
     "keep-confirm",
-    "@peer tab with empty liveViews and working child opens keep-confirm"
+    "@peer tab with empty sessions and working child opens keep-confirm"
   );
 
   // Cycle in parent chain must terminate without infinite loop, and errored child rolled up to
@@ -8551,7 +8838,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   ];
   host.agents = [{ address: "t-err", status: "blocked" }];
   core.mutateState((d) => {
-    d.liveViews = {};
+    d.sessions = {};
   });
   host.overlays.length = 0;
   core.requestSettleThread("tb1", true, "manual");
@@ -8561,7 +8848,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "idle/finished/killed/plan/error/promoted/cycle children settle without confirm"
   );
 
-  // Sibling archiveThread blocks when liveViews is empty/stale and an idle live child exists
+  // Sibling archiveThread blocks when sessions is empty/stale and an idle live child exists
   host.notifications.length = 0;
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.at(-1)?.level, "warning", "archiveThread blocks when live child exists in Core");
@@ -8577,7 +8864,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.length, 0, "archiveThread allows archiving when no live pane-less child exists");
 
-  console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when liveViews is empty or stale");
+  console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when sessions is empty or stale");
 }
 
 // ---------------------------------------------------------------------------
@@ -8607,7 +8894,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: null,
               head_seq: 1,
               projects: {},
-              threads: {},
+              sessions: {},
               settings: {},
               git_cache: {},
               pr_cache: {},
@@ -8618,14 +8905,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               machine: "mbp",
               head_seq: 1,
               projects: {},
-              threads: {
-                "tb-rem": {
+              sessions: {
+                "tb-rem": mkSessionView({
                   id: "tb-rem",
                   spaceId: "sp-rem",
+                  machine: "mbp",
                   title: "Remote Parent",
-                  lastStatus: "idle",
                   shelf: "active",
-                },
+                }),
               },
               settings: {},
               git_cache: {},
@@ -8651,45 +8938,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.startDaemonSync();
     await new Promise((r) => setTimeout(r, 40));
 
-    // 1) live.updated with data.machine === null resolves alias from getDaemonPeers() via ev.core_id
+    // 1) session.upserted with data.machine === null resolves alias from getDaemonPeers() via ev.core_id
     const wtNames = ["issue-173", "issue-231", "issue-244", "issue-245", "issue-246", "issue-247"];
     host.pushWsEvent({
       type: "event",
       core_id: "core-mbp",
-      event: "live.updated",
+      event: "session.upserted",
       data: {
         machine: null,
-        threads: {
-          "tb-rem": {
-            tabId: "tb-rem",
-            ownStatus: "idle",
-            effectiveStatus: "working",
-            effectiveShelf: "active",
-            children: {
-              total: 6,
-              working: 6,
-              attention: 0,
-              failed: 0,
-              items: wtNames.map((name, i) => ({
-                address: `t-sub-${i + 1}`,
-                name,
-                agent: "agy",
-                cwd: `/work/repo/.worktrees/${name}`,
-                branch: name,
-                status: "working",
-                termState: "running",
-                isCrossWorktree: true,
-              })),
-            },
+        session: mkSessionView({
+          id: "tb-rem",
+          spaceId: "sp-rem",
+          title: "Remote Parent",
+          ownActivity: "idle",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          shelf: "active",
+          children: {
+            total: 6,
+            working: 6,
+            attention: 0,
+            failed: 0,
+            items: wtNames.map((name, i) => ({
+              address: `t-sub-${i + 1}`,
+              name,
+              agent: "agy",
+              cwd: `/work/repo/.worktrees/${name}`,
+              branch: name,
+              status: "working",
+              termState: "running",
+              isCrossWorktree: true,
+            })),
           },
-        },
+        }),
       },
     });
     await new Promise((r) => setTimeout(r, 30));
 
-    assert.equal(core.getEffectiveThreadView("tb-rem"), null, "remote live.updated must not pollute local liveViews");
-    const remView = core.getEffectiveThreadView("mbp/tb-rem");
-    assert.ok(remView, "remote live.updated resolves mbp alias from core_id peer table");
+    assert.equal(core.getSessionView("tb-rem"), null, "remote session.upserted must not pollute local sessions");
+    const remView = core.getSessionView("mbp/tb-rem");
+    assert.ok(remView, "remote session.upserted resolves mbp alias from core_id peer table");
     assert.equal(remView.children.items.length, 6);
     assert.equal(remView.children.items[0].address, "mbp/t-sub-1");
     assert.equal(remView.children.items[0].wireAddress, "t-sub-1");
@@ -8699,9 +8987,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.deepEqual([...resolvedFromLive.map((c) => c.name)], wtNames);
     assert.equal(resolvedFromLive[5].address, "mbp/t-sub-6");
 
-    // 2) Fallback from herdr.terminals() & herdr.panes() when liveViews omits/delays children
+    // 2) Fallback from herdr.terminals() & herdr.panes() when SessionView omits/delays children
     core.mutateState((d) => {
-      d.liveViews = {};
+      d.sessions = {};
     });
     host.spaces = [
       {
@@ -8830,13 +9118,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "remote tab with missing peer pane never falls back to bare local pane or local ancestor"
     );
 
-    // 6b) showSubAgent refuses colliding bare local pane even while peer liveView keeps strip visible
+    // 6b) showSubAgent refuses colliding bare local pane even while peer SessionView keeps strip visible
     core.mutateState((d) => {
-      d.liveViews["mbp/tb-rem"] = {
-        tabId: "mbp/tb-rem",
-        ownStatus: "idle",
-        effectiveStatus: "working",
-        effectiveShelf: "active",
+      d.sessions["mbp/tb-rem"] = mkSessionView({
+        id: "mbp/tb-rem",
+        machine: "mbp",
+        ownActivity: "idle",
+        effectiveActivity: "working",
+        isWorkingEffective: true,
+        shelf: "active",
         children: {
           total: 1,
           working: 1,
@@ -8844,7 +9134,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           failed: 0,
           items: [
             {
-              address: "t-sub-1",
+              address: "mbp/t-sub-1",
+              wireAddress: "t-sub-1",
               name: "issue-173",
               agent: "agy",
               cwd: "/work/repo/.worktrees/issue-173",
@@ -8855,7 +9146,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             },
           ],
         },
-      };
+      });
     });
     host.focused = { space: "sp-local-collision", tab: "tb-rem", pane: "p-local-decoy", shown: "t-local-child" };
     host.runs.length = 0;
@@ -8867,29 +9158,28 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
     assert.equal(host.runs.length, 0, "showSubAgent emits zero terminal.show calls without peer pane ownership");
     core.mutateState((d) => {
-      d.liveViews = {};
+      d.sessions = {};
     });
 
     // 7) killChild / detachChild stay scoped to explicit remote tabId when peer metadata is absent,
-    // remote space disappears, AND both bare local + another peer suffix-matching thread exist
+    // remote space disappears, AND both bare local + another peer suffix-matching session exist
     core.mutateState((d) => {
-      if (d.machines["core-mbp"]?.threads) delete d.machines["core-mbp"].threads["tb-rem"];
-      delete d.threads["mbp/tb-rem"];
-      d.threads["tb-rem"] = {
+      if (d.machines["core-mbp"]?.sessions) delete d.machines["core-mbp"].sessions["tb-rem"];
+      delete d.sessions["mbp/tb-rem"];
+      d.sessions["tb-rem"] = mkSessionView({
         id: "tb-rem",
         spaceId: "sp-local-collision",
         title: "Local Collision",
-        lastStatus: "idle",
         shelf: "active",
-      };
-      d.threads["other/tb-rem"] = {
+      });
+      d.sessions["other/tb-rem"] = mkSessionView({
         id: "other/tb-rem",
         spaceId: "other/sp",
+        machine: "other",
         title: "Other Peer Collision",
-        lastStatus: "idle",
         shelf: "active",
         snapshot: { machine: "other" },
-      };
+      });
     });
     host.spaces = [
       { id: "sp-local-collision", name: "local", folder: "/tmp/local", machine: null, tabs: [{ id: "tb-rem" }] },
@@ -8897,25 +9187,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ];
     partSRpcCalls.length = 0;
     assert.equal(await core.killChild("mbp/tb-rem", "mbp/t-sub-1"), true);
-    const killCall = partSRpcCalls.find((c) => c.method === "thread.kill_child");
+    const killCall = partSRpcCalls.find((c) => c.method === "session.kill_child");
     assert.equal(
       killCall?.params?.machine || killCall?.params?.target_core,
       "mbp",
       "killChild keeps explicit remote machine despite missing peer meta & colliding local/other threads"
     );
     assert.equal(killCall?.params?.tab_id, "tb-rem");
-    assert.equal(killCall?.params?.terminal, "t-sub-1");
+    assert.equal(killCall?.params?.address, "t-sub-1");
 
     partSRpcCalls.length = 0;
     assert.equal(await core.detachChild("mbp/tb-rem", "mbp/t-sub-1", "mbp/sp-other"), true);
-    const detachCall = partSRpcCalls.find((c) => c.method === "thread.detach_child");
+    const detachCall = partSRpcCalls.find((c) => c.method === "session.detach_child");
     assert.equal(
       detachCall?.params?.machine || detachCall?.params?.target_core,
       "mbp",
       "detachChild keeps explicit remote machine despite missing peer meta & colliding local/other threads"
     );
     assert.equal(detachCall?.params?.tab_id, "tb-rem");
-    assert.equal(detachCall?.params?.terminal, "t-sub-1");
+    assert.equal(detachCall?.params?.address, "t-sub-1");
     assert.equal(detachCall?.params?.space_id, "mbp/sp-other");
 
     // Queued kill_child / detach_child via keep-header retain scoped child address until dispatch
@@ -9693,7 +9983,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(Object.keys(afterReset.worktreeModeByBinding || {}).length, 0);
     assert.equal(afterReset.lastCustomSnooze, "45m");
 
-    // 7. openProjectHome auto-hides panel, closeProjectHome restores panel, computeBannerModel + syncSessionNotices
+    // 7. openProjectHome auto-hides panel, closeProjectHome restores panel, resolveBannerViewModel + syncSessionNotices
     host.spaces = [
       {
         id: "sp-local",
@@ -9713,22 +10003,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
     // Panel now hidden in mock layout
     host.layout.children.find((ch) => ch.id === "panel").hidden = true;
-    // computeBannerModel still reports another broken peer (ml-box needs_login) when Home is viewing gpu-box
-    const otherPeerBanner = core.computeBannerModel(core.getState(), { spaces: host.spaces, focused: host.focused });
+    // resolveBannerViewModel still reports another broken peer (ml-box needs_login) when Home is viewing gpu-box
+    const otherPeerBanner = core.resolveBannerViewModel(core.getState(), {
+      spaces: host.spaces,
+      focused: host.focused,
+    });
     assert.equal(otherPeerBanner.kind, "peer_problem");
     assert.equal(otherPeerBanner.problemPeer?.name, "ml-box");
     // When only gpu-box has needs_login and Home is actively viewing gpu-box, duplicate banner is suppressed
     host.shared.set("keep.daemonPeers", [
       { name: "gpu-box", core_id: "core-gpu", state: "needs_login", protocol_mismatch: false },
     ]);
-    const suppressedHomeBanner = core.computeBannerModel(core.getState(), {
+    const suppressedHomeBanner = core.resolveBannerViewModel(core.getState(), {
       spaces: host.spaces,
       focused: host.focused,
     });
     assert.equal(
       suppressedHomeBanner.visible,
       false,
-      "computeBannerModel suppresses duplicate peer_problem when Home already displays active host notice"
+      "resolveBannerViewModel suppresses duplicate peer_problem when Home already displays active host notice"
     );
     assert.equal(core.closeProjectHome({ restorePrev: false }), true);
     assert.ok(
@@ -9932,7 +10225,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               settings_overrides: {},
               fleet_settings: {},
               projects: {},
-              threads: {},
+              sessions: {},
               git_cache: {},
               pr_cache: {},
               machines: [],
@@ -9946,7 +10239,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               settings_overrides: {},
               fleet_settings: { unloadGraceSeconds: 99 },
               projects: {},
-              threads: {},
+              sessions: {},
               git_cache: {},
               pr_cache: {},
               machines: [],
@@ -9960,7 +10253,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               settings_overrides: { unloadGraceSeconds: 88, projectsBaseDir: "/legacy/repos" },
               fleet_settings: {},
               projects: {},
-              threads: {},
+              sessions: {},
               git_cache: {},
               pr_cache: {},
               machines: [],
@@ -10026,7 +10319,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           settings: { unloadGraceSeconds: 77, projectsBaseDir: "/gpu/v1-repos" },
           settings_overrides: {},
           projects: {},
-          threads: {},
+          sessions: {},
           git_cache: {},
           pr_cache: {},
         },
@@ -10314,12 +10607,157 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.deepEqual(pHex1, pHex2, "Part V: deriveProjectPlateColors memoizes normalized custom hex");
       assert.ok(pDarkA.plateBg && pDarkA.plateBorder && pDarkA.ink, "Part V: plate colors populated");
 
+      // Review regression: resolveSessionView statusSince preserves hostStatusSince when primaryAttention comes from child/wake
+      const tabStatusSince = { id: "tb-since", space: "sp-since", active: true };
+      const termStatusSince = { address: "t-since", status: { state: "blocked", kind: "plan" }, state: "live" };
+      const agentStatusSince = { address: "t-since", status: "blocked", kind: "plan", since: 4200 };
+      const paneStatusSince = { id: "p-since", tab: "tb-since", terminal: "t-since" };
+      const sessChildAttn = mkSessionView({
+        id: "tb-since",
+        spaceId: "sp-since",
+        ownActivity: "plan_ready",
+        effectiveActivity: "pending_approval",
+        primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, sinceMs: 9999 },
+      });
+      const resolvedSince = core.resolveSessionView(
+        tabStatusSince,
+        { id: "sp-since", folder: "/tmp/since", name: "since" },
+        sessChildAttn,
+        core.getSettings(),
+        core.getState(),
+        [paneStatusSince],
+        new Map([["t-since", termStatusSince]]),
+        new Map([["t-since", agentStatusSince]])
+      );
+      assert.equal(
+        core.threadStateSince(resolvedSince),
+        4200,
+        "parent badge statusSince must not use child primaryAttention.sinceMs"
+      );
+
+      // Part W: Live WS seq <= prevSeq ignored and seq > prevSeq + 1 triggers full resync in both immediate & coalesced paths
+      {
+        const origWsW = host.wsMockActive;
+        const origRpcW = host.rpcHandler;
+        let snapCallsW = 0;
+        let serverHeadW = 10;
+        let serverTitleW = "Initial Title";
+        host.wsMockActive = true;
+        host.rpcHandler = async (method) => {
+          if (method === "state.snapshot") {
+            snapCallsW++;
+            return {
+              local_core_id: "c-gap",
+              peers: [],
+              machines: {
+                "c-gap": {
+                  core_id: "c-gap",
+                  head_seq: serverHeadW,
+                  projects: {},
+                  sessions: {
+                    "tb-gap": mkSessionView({
+                      id: "tb-gap",
+                      spaceId: "sp-since",
+                      title: serverTitleW,
+                      revision: serverHeadW,
+                    }),
+                  },
+                  settings: {},
+                },
+              },
+            };
+          }
+          return {};
+        };
+        const syncCxW = {
+          timer: {
+            after: (ms, fn) => {
+              const id = setTimeout(fn, ms);
+              return { cancel: () => clearTimeout(id) };
+            },
+          },
+          spawn: () => ({ cancel: () => {} }),
+          notify: () => {},
+        };
+        core.startDaemonSync(syncCxW);
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapCallsW, 1, "Part W: initial snapshot loaded");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Initial Title");
+
+        // Wait past initial burst window so next push takes the immediate path
+        await new Promise((r) => setTimeout(r, 70));
+
+        // 1. Stale seq <= prevSeq must be skipped cleanly without resync
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 10,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Stale 10", revision: 99 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(snapCallsW, 1, "Part W: stale seq does not trigger resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Initial Title", "Part W: stale seq ignored");
+
+        // 2. Immediate path gap (prevSeq=10 -> seq=12) triggers forceFull state.snapshot
+        serverHeadW = 12;
+        serverTitleW = "Resynced At 12";
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 12,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Skipped 11", revision: 12 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(snapCallsW, 2, "Part W: immediate live seq gap triggers full resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 12");
+
+        // 3. Coalesced path gap (prevSeq=12 -> seq=13 opens window -> seq=15 inside window triggers resync on flush)
+        await new Promise((r) => setTimeout(r, 70));
+        serverHeadW = 15;
+        serverTitleW = "Resynced At 15";
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 13,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Seq 13", revision: 13 }),
+          },
+        });
+        host.pushWsEvent({
+          type: "event",
+          event: "session.upserted",
+          core_id: "c-gap",
+          seq: 15,
+          data: {
+            machine: null,
+            session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Coalesced Gap 15", revision: 15 }),
+          },
+        });
+        await new Promise((r) => setTimeout(r, 90));
+        assert.equal(snapCallsW, 3, "Part W: coalesced live seq gap triggers full resync");
+        assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 15");
+
+        core.stopDaemonSync({ disconnect: true });
+        host.wsMockActive = origWsW;
+        host.rpcHandler = origRpcW;
+      }
+
       host.spaces = savedSpacesV;
       core.mutateState((d) => {
         Object.assign(d, savedStateV);
       });
       console.log(
-        "PASS Part V: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo & O(P+S) getAllProjects"
+        "PASS Part V-W: withFrameSnapshot deduplication/invalidation, deriveProjectPlateColors memo, O(P+S) getAllProjects & live seq gap resync"
       );
     }
   } finally {

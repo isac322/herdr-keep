@@ -2,14 +2,14 @@
 
 Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), themes, and 23 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
 
-Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema versioning (`CLIENT_SCHEMA_VERSION = 2`), Frame-1 negotiation, and v1->v2 protocol rules—do not restate them here.
+Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema versioning (`CLIENT_SCHEMA_VERSION = 3`), Frame-1 negotiation, and v3 Session SSOT protocol rules—do not restate them here.
 
 ## Repository Map
 
 - `server/` — Standalone Rust daemon (`herdr-keepd`): SQLite WAL state (`store.rs`), domain state machine (`server/src/domain/`), Per-tab lock registry (`tab_locks.rs`), Herdr Core client (`core_client.rs`), Hub/RPC (`hub.rs`), background workers (`server/src/workers/{reconciler,scheduler,git_pr,fs_api,sessions}.rs`).
 - `src/` — Shared TypeScript QuickJS runtime SDK (`keep_client.ts`, `keep_core.ts`, `keep_file_stage.ts`, `keep_i18n.ts`, `keep_schema_version.ts`, `keep_folder_browser.ts`, `keep_ui.ts`, `keep_types.ts`, `icons/`), compiled to `dist/` via `bun run build`.
 - `mods/keep-*` — 23 Herdr layout and popup mods (`main.ts` -> compiled `dist/mods/*/main.js`). **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py` after `bun run build`.
-- `protocol/` — Schema manifests (`schema_version.json`, `v1.schema.json`, `v2.schema.json`).
+- `protocol/` — Schema manifests (`schema_version.json`, `v3.schema.json`).
 - `layouts/`, `themes/`, `config/` — `layouts/keep.json`, dark/light themes, keybinds (`keys.{macos,linux,windows}.json`), agent program hooks.
 - `scripts/` & `tests/` — Transpiler build (`scripts/build.ts`), installer/uninstaller, Rust/Bun/Python verification suites.
 

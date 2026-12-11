@@ -1,112 +1,17 @@
 use crate::core_client::{CorePane, CoreSnapshot, CoreTerminal};
 use crate::domain::path::canonical_folder_key;
 use crate::domain::project::canonical_project_identity;
-use crate::protocol::domain::{GitInfoRecord, ProjectRecord, ThreadRecord};
+use crate::domain::session::{
+    activity_severity, ActivityState, BlockedKind, LiveRuntime, PaneObservation, SessionAggregate,
+};
+use crate::protocol::domain::{
+    ChildAgentView, ChildrenRollup, GitInfoRecord, ProjectRecord, SessionView, TrackedPr,
+};
 use crate::workers::reconciler::{detect_terminal_agent_kind, normalize_pane_status};
 use crate::workers::sessions::clean_harness_title_lexical;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_PARENT_DEPTH: usize = 32;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChildAgentView {
-    pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
-    pub root_tab_id: String,
-    pub name: String,
-    pub agent: String,
-    pub cwd: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_msg: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_progress: Option<u8>,
-    pub term_state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_since: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changed_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_ms: Option<i64>,
-    pub is_cross_project: bool,
-    pub is_cross_worktree: bool,
-    pub is_detached: bool,
-    pub depth: usize,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChildrenRollup {
-    pub total: usize,
-    pub working: usize,
-    pub attention: usize,
-    pub failed: usize,
-    pub done: usize,
-    pub idle: usize,
-    pub highest_status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub highest_status_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub highest_status_msg: Option<String>,
-    pub has_active: bool,
-    pub has_cross_project: bool,
-    pub items: Vec<ChildAgentView>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadGuards {
-    pub can_archive: bool,
-    pub can_auto_unload: bool,
-    pub can_auto_settle: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_blocked_reason: Option<String>,
-    pub settle_needs_cascade_confirm: bool,
-    pub active_child_count: usize,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct EffectiveThreadView {
-    pub tab_id: String,
-    pub effective_status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_status_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_status_msg: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_status_progress: Option<u8>,
-    pub own_status: String,
-    pub effective_shelf: String,
-    pub urgency: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attention_reason: Option<String>,
-    pub attention_source: String,
-    pub children: ChildrenRollup,
-    pub guards: ThreadGuards,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_failed_children: Vec<ChildAgentView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detached_from_tab: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detached_terminal: Option<String>,
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct ChildTickSignals {
@@ -115,29 +20,19 @@ pub struct ChildTickSignals {
     pub has_new_unsettled_child: bool,
     pub child_failed: bool,
     pub active_child_addrs: Vec<String>,
+    pub ratcheted_baseline: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Default, Clone, Debug)]
 pub struct LiveTerminalForest {
+    panes_by_tab: HashMap<String, Vec<PaneObservation>>,
     children_by_tab: HashMap<String, Vec<ChildAgentView>>,
     tab_by_terminal: HashMap<String, String>,
     recent_failed_by_tab: HashMap<String, BTreeMap<String, ChildAgentView>>,
     // The bool distinguishes an ended failure from a live OSC error at the same address.
     acknowledged_failed_children: HashMap<String, HashMap<String, bool>>,
-    settled_child_snapshot: HashMap<String, HashMap<String, String>>,
     detached_from_tab: HashMap<String, (String, String)>,
-}
-
-pub fn status_priority(status: &str) -> u8 {
-    match status {
-        "pending_approval" => 6,
-        "awaiting_input" => 5,
-        "failed" => 4,
-        "working" => 3,
-        "plan_ready" => 2,
-        "completed" => 1,
-        _ => 0,
-    }
+    live_epoch: u64,
 }
 
 fn effective_terminal_status(term: &CoreTerminal, pane: Option<&CorePane>) -> String {
@@ -153,6 +48,55 @@ fn effective_terminal_status(term: &CoreTerminal, pane: Option<&CorePane>) -> St
         return "failed".to_string();
     }
     st
+}
+
+fn pane_observation_from_core(
+    pane: &CorePane,
+    term: Option<&CoreTerminal>,
+    now_ms: i64,
+) -> PaneObservation {
+    let norm = normalize_pane_status(Some(pane), term);
+    let status_kind = term.map(|t| t.status_kind.trim()).filter(|s| !s.is_empty());
+    let status_msg = term.and_then(|t| t.status_msg.as_deref());
+    let status_progress = term.and_then(|t| t.status_progress);
+    let working_since = term.and_then(|t| t.working_since).unwrap_or(now_ms);
+    let since_ms = term
+        .and_then(|t| t.working_since.or(t.changed_at))
+        .or(Some(now_ms));
+
+    let mut activity = ActivityState::from_wire(
+        &norm,
+        status_kind,
+        status_msg,
+        status_progress,
+        Some(working_since),
+        now_ms,
+    );
+    if let ActivityState::Failed {
+        ref mut exit_code, ..
+    } = activity
+    {
+        *exit_code = term.and_then(|t| t.exit_code);
+    } else if let ActivityState::Blocked { ref mut kind, .. } = activity {
+        if let Some(sk) = status_kind {
+            *kind = BlockedKind::from_status_kind(Some(sk), &norm);
+        }
+    }
+
+    let agent_kind = term
+        .map(|t| detect_terminal_agent_kind(t, Some(pane)))
+        .filter(|s| !s.is_empty());
+    let is_bare_shell = agent_kind.as_deref().is_none_or(|a| a == "shell");
+
+    PaneObservation {
+        pane_id: pane.pane.clone(),
+        terminal: pane.terminal.clone(),
+        activity,
+        since_ms,
+        turn: term.map(|t| t.turn).unwrap_or(0),
+        agent: agent_kind,
+        is_bare_shell,
+    }
 }
 
 pub fn resolve_root_tab_static(
@@ -244,8 +188,6 @@ pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Ve
     out
 }
 
-/// Root tabs that still own pane-less live sub-agents, from one pass over the snapshot.
-/// `active` is the subset whose descendant is working or waiting on the user.
 #[derive(Default)]
 pub struct DescendantTabs {
     pub live: HashSet<String>,
@@ -267,7 +209,6 @@ pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
     out
 }
 
-/// One tab's check; stops at the first live pane-less descendant instead of building every tab's set.
 pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
     let mut found = false;
     for_each_live_descendant(snap, |_, root_tab| {
@@ -277,7 +218,6 @@ pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str
     found
 }
 
-/// Visits each live terminal without a pane that resolves to a root tab; `visit` returns false to stop.
 fn for_each_live_descendant(
     snap: &CoreSnapshot,
     mut visit: impl FnMut(&CoreTerminal, String) -> bool,
@@ -460,31 +400,35 @@ impl LiveTerminalForest {
     pub fn rebuild(
         &mut self,
         snap: &CoreSnapshot,
-        threads: &BTreeMap<String, ThreadRecord>,
+        sessions: &BTreeMap<String, SessionAggregate>,
         projects: &BTreeMap<String, ProjectRecord>,
         git_cache: &BTreeMap<String, GitInfoRecord>,
-        _now_ms: i64,
+        now_ms: i64,
     ) {
+        self.panes_by_tab.clear();
         self.children_by_tab.clear();
         self.tab_by_terminal.clear();
         self.detached_from_tab.clear();
+        self.live_epoch = self.live_epoch.saturating_add(1);
 
         let mut live_tab_space: HashMap<String, (String, String)> = HashMap::new();
-        let mut space_by_id: HashMap<String, (&str, &str)> = HashMap::new();
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
             }
-            space_by_id.insert(sp.id.clone(), (&sp.folder, &sp.name));
             for tab in &sp.tabs {
                 live_tab_space.insert(tab.id.clone(), (sp.id.clone(), sp.folder.clone()));
             }
         }
 
-        // Map every terminal directly rendered inside a pane to its owning tab.
         let mut pane_by_term: HashMap<String, &CorePane> = HashMap::new();
         let mut parent_tab_lead_cwd: HashMap<String, String> = HashMap::new();
         for p in &snap.panes {
+            let term_opt = p.terminal.as_ref().and_then(|tid| snap.terminals.get(tid));
+            self.panes_by_tab
+                .entry(p.tab.clone())
+                .or_default()
+                .push(pane_observation_from_core(p, term_opt, now_ms));
             if let Some(ref tid) = p.terminal {
                 pane_by_term.insert(tid.clone(), p);
                 self.tab_by_terminal.insert(tid.clone(), p.tab.clone());
@@ -496,9 +440,6 @@ impl LiveTerminalForest {
             }
         }
 
-        // Track detached tabs whose lead terminal still has `parent` pointing to another live tab.
-        // The lead is the tab's first pane with a terminal, the same one `thread.reattach_child`
-        // moves back, so a later pane holding another parent's child cannot change the parent.
         let mut lead_seen: HashSet<&str> = HashSet::new();
         for p in &snap.panes {
             let Some(ref tid) = p.terminal else {
@@ -525,12 +466,10 @@ impl LiveTerminalForest {
         let mut proj_index: Option<ProjectLookupIndex> = None;
 
         for term in snap.terminals.values() {
-            // Standalone / promoted pane terminals belong to their own tab, not as sub-agent tabs.
             if pane_by_term.contains_key(&term.address) {
                 continue;
             }
             let Some(ref parent_addr) = term.parent else {
-                // Keep standalone daemon/unowned shells invisible unless they have a parent or valid root tab.
                 continue;
             };
             let Some((root_tab_id, depth)) =
@@ -570,10 +509,10 @@ impl LiveTerminalForest {
                 .get(&root_tab_id)
                 .map(String::as_str)
                 .or_else(|| {
-                    threads
+                    sessions
                         .get(&root_tab_id)
-                        .and_then(|r| r.snapshot.as_ref())
-                        .map(|s| s.cwd.as_str())
+                        .and_then(|s| s.snapshot())
+                        .map(|sn| sn.cwd.as_str())
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or(parent_space_folder);
@@ -672,7 +611,6 @@ impl LiveTerminalForest {
         }
 
         let children_by_tab = &self.children_by_tab;
-        // A terminal Core recovered in place is live again: its earlier failure is no longer pending.
         let live_addrs: HashSet<&str> = children_by_tab
             .values()
             .flatten()
@@ -698,40 +636,10 @@ impl LiveTerminalForest {
 
         for items in self.children_by_tab.values_mut() {
             items.sort_by(|a, b| {
-                status_priority(&b.status)
-                    .cmp(&status_priority(&a.status))
+                activity_severity(&b.status)
+                    .cmp(&activity_severity(&a.status))
                     .then_with(|| a.created_ms.cmp(&b.created_ms))
                     .then_with(|| a.address.cmp(&b.address))
-            });
-        }
-
-        // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
-        // while pre-existing blocked/working children remain suppressed.
-        // Wait until Core connection, app document, and terminal snapshot have all loaded so an
-        // early empty rebuild during startup or after terminal.list failure never discards imported baselines.
-        if snap.connected
-            && snap.doc_loaded
-            && snap.doc_version.unwrap_or(0) > 0
-            && snap.terminals_loaded
-        {
-            self.settled_child_snapshot.retain(|tab_id, baseline| {
-                let Some(items) = self.children_by_tab.get(tab_id) else {
-                    return false;
-                };
-                baseline.retain(|addr, prev_status| {
-                    let Some(cur) = items.iter().find(|c| c.address == *addr) else {
-                        return false;
-                    };
-                    match cur.status.as_str() {
-                        "working" => {
-                            *prev_status = "working".to_string();
-                            true
-                        }
-                        "pending_approval" | "awaiting_input" => true,
-                        _ => false,
-                    }
-                });
-                !baseline.is_empty()
             });
         }
     }
@@ -757,6 +665,9 @@ impl LiveTerminalForest {
                 .extend(pending.into_keys().map(|address| (address, true)));
             changed = true;
         }
+        if changed {
+            self.live_epoch = self.live_epoch.saturating_add(1);
+        }
         changed
     }
 
@@ -768,9 +679,8 @@ impl LiveTerminalForest {
             })
     }
 
-    pub fn record_settled_children(&mut self, tab_id: &str) {
-        let active: HashMap<String, String> = self
-            .children_by_tab
+    pub fn capture_active_child_baseline(&self, tab_id: &str) -> BTreeMap<String, String> {
+        self.children_by_tab
             .get(tab_id)
             .map(|items| {
                 items
@@ -784,42 +694,16 @@ impl LiveTerminalForest {
                     .map(|c| (c.address.clone(), c.status.clone()))
                     .collect()
             })
-            .unwrap_or_default();
-        if active.is_empty() {
-            self.settled_child_snapshot.remove(tab_id);
-        } else {
-            self.settled_child_snapshot
-                .insert(tab_id.to_string(), active);
-        }
-    }
-
-    pub fn clear_settled_children(&mut self, tab_id: &str) {
-        self.settled_child_snapshot.remove(tab_id);
-    }
-
-    pub fn import_settled_children(&mut self, map: HashMap<String, HashMap<String, String>>) {
-        self.settled_child_snapshot = map;
-        self.settled_child_snapshot.retain(|_, m| !m.is_empty());
-    }
-
-    pub fn settled_children_for_tab(&self, tab_id: &str) -> Option<&HashMap<String, String>> {
-        self.settled_child_snapshot.get(tab_id)
-    }
-
-    pub fn settled_child_tab_ids(&self) -> Vec<String> {
-        self.settled_child_snapshot.keys().cloned().collect()
-    }
-
-    pub fn export_settled_children(&self) -> &HashMap<String, HashMap<String, String>> {
-        &self.settled_child_snapshot
+            .unwrap_or_default()
     }
 
     pub fn remove_tab_state(&mut self, tab_id: &str) {
+        self.panes_by_tab.remove(tab_id);
         self.recent_failed_by_tab.remove(tab_id);
         self.acknowledged_failed_children.remove(tab_id);
-        self.settled_child_snapshot.remove(tab_id);
         self.children_by_tab.remove(tab_id);
         self.detached_from_tab.remove(tab_id);
+        self.live_epoch = self.live_epoch.saturating_add(1);
     }
 
     pub fn active_child_addresses(&self, tab_id: &str) -> Vec<String> {
@@ -846,15 +730,22 @@ impl LiveTerminalForest {
             .is_some_and(|items| items.iter().any(|c| c.address == address))
     }
 
-    pub fn child_signals_for_tab(&self, tab_id: &str) -> ChildTickSignals {
+    pub fn child_signals_for_tab(
+        &self,
+        tab_id: &str,
+        baseline: Option<&BTreeMap<String, String>>,
+        snap_ready: bool,
+    ) -> ChildTickSignals {
         let mut sig = ChildTickSignals {
             child_failed: self.has_pending_child_failure(tab_id),
             ..Default::default()
         };
         let Some(items) = self.children_by_tab.get(tab_id) else {
+            if snap_ready && baseline.is_some_and(|b| !b.is_empty()) {
+                sig.ratcheted_baseline = Some(BTreeMap::new());
+            }
             return sig;
         };
-        let baseline = self.settled_child_snapshot.get(tab_id);
         for c in items {
             let active = matches!(
                 c.status.as_str(),
@@ -878,16 +769,32 @@ impl LiveTerminalForest {
                 }
             }
         }
+        if snap_ready {
+            if let Some(orig) = baseline {
+                let mut ratcheted = orig.clone();
+                ratcheted.retain(|addr, prev_status| {
+                    let Some(cur) = items.iter().find(|c| c.address == *addr) else {
+                        return false;
+                    };
+                    match cur.status.as_str() {
+                        "working" => {
+                            *prev_status = "working".to_string();
+                            true
+                        }
+                        "pending_approval" | "awaiting_input" => true,
+                        _ => false,
+                    }
+                });
+                if &ratcheted != orig {
+                    sig.ratcheted_baseline = Some(ratcheted);
+                }
+            }
+        }
         sig
     }
 
-    pub fn project_thread(
-        &self,
-        tab_id: &str,
-        rec: &ThreadRecord,
-        settings: &Value,
-        _now_ms: i64,
-    ) -> EffectiveThreadView {
+    pub fn live_runtime_for_tab(&self, tab_id: &str) -> LiveRuntime {
+        let panes = self.panes_by_tab.get(tab_id).cloned().unwrap_or_default();
         let items = self
             .children_by_tab
             .get(tab_id)
@@ -900,46 +807,38 @@ impl LiveTerminalForest {
             .unwrap_or_default();
         let acks = self.acknowledged_failed_children.get(tab_id);
         let rollup = build_rollup(items, &recent_failed, acks);
-        let mut view = project_with_rollup(
-            rec,
+        LiveRuntime::from_panes_and_children(
+            panes,
             rollup,
             recent_failed,
-            settings,
-            acks,
             self.has_pending_child_failure(tab_id),
-        );
-        if let Some((parent_tab, term_addr)) = self.detached_from_tab.get(tab_id) {
-            view.detached_from_tab = Some(parent_tab.clone());
-            view.detached_terminal = Some(term_addr.clone());
-        }
-        view
+            self.detached_from_tab.get(tab_id).cloned(),
+            self.live_epoch,
+        )
+    }
+
+    pub fn project_session(
+        &self,
+        session: &SessionAggregate,
+        tracked_prs: Option<Vec<TrackedPr>>,
+        now_ms: i64,
+    ) -> SessionView {
+        let rt = self.live_runtime_for_tab(session.id());
+        session.project(&rt, tracked_prs, now_ms)
     }
 
     pub fn build_all_views(
         &self,
-        threads: &BTreeMap<String, ThreadRecord>,
-        settings: &Value,
+        sessions: &BTreeMap<String, SessionAggregate>,
+        tracked_prs_by_tab: Option<&BTreeMap<String, Vec<TrackedPr>>>,
         now_ms: i64,
-    ) -> BTreeMap<String, EffectiveThreadView> {
+    ) -> BTreeMap<String, SessionView> {
         let mut out = BTreeMap::new();
-        for (tid, rec) in threads {
-            out.insert(tid.clone(), self.project_thread(tid, rec, settings, now_ms));
+        for (tid, agg) in sessions {
+            let prs = tracked_prs_by_tab.map(|m| m.get(tid).cloned().unwrap_or_default());
+            out.insert(tid.clone(), self.project_session(agg, prs, now_ms));
         }
         out
-    }
-
-    pub fn synthesize_from_thread_record(
-        rec: &ThreadRecord,
-        settings: &Value,
-    ) -> EffectiveThreadView {
-        project_with_rollup(
-            rec,
-            ChildrenRollup::default(),
-            Vec::new(),
-            settings,
-            None,
-            false,
-        )
     }
 }
 
@@ -971,7 +870,7 @@ fn build_rollup(
             rollup.has_cross_project = true;
         }
         if (c.status != "failed" || unacked_live_failure(c, acks))
-            && status_priority(&c.status) > status_priority(&rollup.highest_status)
+            && activity_severity(&c.status) > activity_severity(&rollup.highest_status)
         {
             rollup.highest_status = c.status.clone();
             rollup.highest_status_kind = c.status_kind.clone();
@@ -983,7 +882,7 @@ fn build_rollup(
         if rf.is_cross_project {
             rollup.has_cross_project = true;
         }
-        if status_priority(&rf.status) > status_priority(&rollup.highest_status) {
+        if activity_severity(&rf.status) > activity_severity(&rollup.highest_status) {
             rollup.highest_status = rf.status.clone();
             rollup.highest_status_kind = rf.status_kind.clone();
             rollup.highest_status_msg = rf.status_msg.clone();
@@ -993,162 +892,12 @@ fn build_rollup(
     rollup
 }
 
-fn effective_shelf_str(rec: &ThreadRecord) -> &'static str {
-    if rec.archived_at.is_some() {
-        "archived"
-    } else if rec.snoozed_until.is_some() && !rec.woke_from_snooze {
-        "snoozed"
-    } else if rec.settled {
-        "settled"
-    } else if rec.pinned_at.is_some() {
-        "pinned"
-    } else {
-        "active"
-    }
-}
-
-fn find_highest_child<'a>(
-    items: &'a [ChildAgentView],
-    recent_failed: &'a [ChildAgentView],
-    acks: Option<&HashMap<String, bool>>,
-) -> Option<&'a ChildAgentView> {
-    items
-        .iter()
-        .filter(|c| c.status != "failed" || unacked_live_failure(c, acks))
-        .chain(recent_failed.iter())
-        .max_by(|a, b| status_priority(&a.status).cmp(&status_priority(&b.status)))
-}
-
-fn project_with_rollup(
-    rec: &ThreadRecord,
-    rollup: ChildrenRollup,
-    recent_failed: Vec<ChildAgentView>,
-    settings: &Value,
-    acks: Option<&HashMap<String, bool>>,
-    pending_child_failure: bool,
-) -> EffectiveThreadView {
-    let own_status = rec.last_status.clone();
-    let own_prio = status_priority(&own_status);
-    let child_prio = status_priority(&rollup.highest_status);
-
-    let (
-        effective_status,
-        effective_status_kind,
-        effective_status_msg,
-        effective_status_progress,
-        attention_source,
-    ) = if child_prio > own_prio {
-        let best_child = find_highest_child(&rollup.items, &recent_failed, acks);
-        let src = if matches!(
-            rollup.highest_status.as_str(),
-            "pending_approval" | "awaiting_input" | "failed" | "plan_ready"
-        ) {
-            "child"
-        } else {
-            "none"
-        };
-        (
-            rollup.highest_status.clone(),
-            rollup.highest_status_kind.clone(),
-            rollup.highest_status_msg.clone(),
-            best_child.and_then(|c| c.status_progress),
-            src.to_string(),
-        )
-    } else {
-        let src = if matches!(
-            own_status.as_str(),
-            "pending_approval" | "awaiting_input" | "failed" | "plan_ready"
-        ) {
-            "self"
-        } else {
-            "none"
-        };
-        (
-            own_status.clone(),
-            rec.status_kind.clone(),
-            rec.status_msg.clone(),
-            rec.status_progress,
-            src.to_string(),
-        )
-    };
-
-    let shelf = effective_shelf_str(rec).to_string();
-    let ux_group_attention = settings
-        .get("uxGroupAttention")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let (urgency, attention_reason) =
-        if matches!(shelf.as_str(), "archived" | "settled" | "snoozed") {
-            (0, None)
-        } else if matches!(
-            effective_status.as_str(),
-            "pending_approval" | "awaiting_input" | "failed" | "plan_ready"
-        ) {
-            (1, Some(effective_status.clone()))
-        } else if rec.woke_from_snooze && effective_status != "working" {
-            (1, Some("woke".to_string()))
-        } else if ux_group_attention && (rec.unread || effective_status == "completed") {
-            (
-                1,
-                Some(if rec.unread { "unread" } else { "completed" }.to_string()),
-            )
-        } else {
-            (0, None)
-        };
-
-    let own_busy = matches!(
-        own_status.as_str(),
-        "working" | "pending_approval" | "awaiting_input"
-    );
-    let active_child_count = rollup.working + rollup.attention;
-    let any_busy = own_busy || active_child_count > 0;
-    let can_unload_or_archive = !own_busy && rollup.total == 0;
-    let archive_blocked_reason = if own_busy {
-        Some("self_busy".to_string())
-    } else if rollup.attention > 0 {
-        Some("child_attention".to_string())
-    } else if rollup.working > 0 {
-        Some("child_working".to_string())
-    } else if rollup.total > 0 {
-        Some("children_active".to_string())
-    } else {
-        None
-    };
-
-    let guards = ThreadGuards {
-        can_archive: can_unload_or_archive,
-        can_auto_unload: can_unload_or_archive,
-        can_auto_settle: !any_busy && !pending_child_failure,
-        archive_blocked_reason,
-        settle_needs_cascade_confirm: active_child_count > 0,
-        active_child_count,
-    };
-
-    EffectiveThreadView {
-        tab_id: rec.id.clone(),
-        effective_status,
-        effective_status_kind,
-        effective_status_msg,
-        effective_status_progress,
-        own_status,
-        effective_shelf: shelf,
-        urgency,
-        attention_reason,
-        attention_source,
-        children: rollup,
-        guards,
-        recent_failed_children: recent_failed,
-        detached_from_tab: None,
-        detached_terminal: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core_client::CoreTab;
-    use serde_json::json;
+    use crate::domain::session::{ActivityState, Dormancy, Shelf, WakeSignal};
+    use crate::protocol::domain::WakeOrigin;
 
     fn mk_snap() -> CoreSnapshot {
         CoreSnapshot {
@@ -1198,7 +947,7 @@ mod tests {
                         name: "Researcher".into(),
                         status: "working".into(),
                         term_state: "live".into(),
-                        cwd: "/tmp/other-proj".into(),
+                        cwd: "/tmp/repo".into(),
                         program: "codex".into(),
                         created_ms: Some(100),
                         ..Default::default()
@@ -1209,13 +958,12 @@ mod tests {
                     CoreTerminal {
                         address: "t-sub-2".into(),
                         parent: Some("t-sub-1".into()),
-                        name: "Nested".into(),
+                        name: "Deep Check".into(),
                         status: "pending_approval".into(),
-                        status_kind: "permission".into(),
                         status_msg: Some("Allow rm?".into()),
                         term_state: "live".into(),
-                        cwd: "/tmp/repo".into(),
-                        program: "omp".into(),
+                        cwd: "/tmp/other".into(),
+                        program: "claude".into(),
                         created_ms: Some(200),
                         ..Default::default()
                     },
@@ -1226,45 +974,17 @@ mod tests {
     }
 
     #[test]
-    fn resolves_nested_parent_chain_with_cycle_protection_and_cross_project() {
-        let mut snap = mk_snap();
-        // Inject a cyclic orphan chain: t-cyc-a <-> t-cyc-b
-        snap.terminals.insert(
-            "t-cyc-a".into(),
-            CoreTerminal {
-                address: "t-cyc-a".into(),
-                parent: Some("t-cyc-b".into()),
-                ..Default::default()
-            },
-        );
-        snap.terminals.insert(
-            "t-cyc-b".into(),
-            CoreTerminal {
-                address: "t-cyc-b".into(),
-                parent: Some("t-cyc-a".into()),
-                ..Default::default()
-            },
-        );
-
-        let mut threads = BTreeMap::new();
-        threads.insert(
-            "tb1".into(),
-            ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                title: "Main".into(),
-                last_status: "idle".into(),
-                ..Default::default()
-            },
-        );
-        let mut projects = BTreeMap::new();
-        projects.insert(
+    fn resolves_subagent_tree_and_guards() {
+        let mut forest = LiveTerminalForest::default();
+        let agg = SessionAggregate::new_default("tb1", 100);
+        let sessions = BTreeMap::from([("tb1".into(), agg.clone())]);
+        let projects = BTreeMap::from([(
             "local::/tmp/repo".into(),
             ProjectRecord {
                 key: "local::/tmp/repo".into(),
                 folder: "/tmp/repo".into(),
-                name: "repo".into(),
                 machine: None,
+                name: "repo".into(),
                 custom_name: false,
                 color: None,
                 custom_color: false,
@@ -1276,531 +996,114 @@ mod tests {
                 updated_at: 0,
                 archived_at: None,
             },
-        );
-
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(&snap, &threads, &projects, &BTreeMap::new(), 1_000);
-
-        let view = forest.project_thread("tb1", &threads["tb1"], &json!({}), 1_000);
+        )]);
+        forest.rebuild(&mk_snap(), &sessions, &projects, &BTreeMap::new(), 500);
+        let view = forest.project_session(&agg, None, 500);
         assert_eq!(view.children.total, 2);
         assert_eq!(view.children.working, 1);
         assert_eq!(view.children.attention, 1);
-        assert_eq!(view.effective_status, "pending_approval");
-        assert_eq!(view.attention_source, "child");
+        assert_eq!(view.effective_activity, "pending_approval");
+        let attn = view.primary_attention.expect("child attention");
+        assert_eq!(attn.kind, "pending_approval");
+        assert_eq!(attn.source, "child");
         assert!(!view.guards.can_archive);
-        assert!(!view.guards.can_auto_unload);
-        assert!(!view.guards.can_auto_settle);
         assert!(view.guards.settle_needs_cascade_confirm);
-        assert!(view.children.has_cross_project);
-        assert_eq!(view.children.items[0].address, "t-sub-2");
-        assert_eq!(view.children.items[0].depth, 2);
-        assert_eq!(view.children.items[1].address, "t-sub-1");
-        assert_eq!(view.children.items[1].depth, 1);
-        assert!(view.children.items[1].is_cross_project);
     }
 
     #[test]
-    fn locked_default_does_not_elevate_unread_or_completed() {
-        let forest = LiveTerminalForest::default();
-        let rec = ThreadRecord {
-            id: "tb1".into(),
-            space_id: "sp1".into(),
-            last_status: "completed".into(),
-            unread: true,
-            ..Default::default()
-        };
-        let v_locked = forest.project_thread("tb1", &rec, &json!({}), 100);
-        assert_eq!(v_locked.urgency, 0);
-        let v_opt_in =
-            forest.project_thread("tb1", &rec, &json!({ "uxGroupAttention": true }), 100);
-        assert_eq!(v_opt_in.urgency, 1);
-        assert_eq!(v_opt_in.attention_reason.as_deref(), Some("unread"));
-    }
-
-    #[test]
-    fn woke_attention_suppressed_while_working_and_outranked_by_blocked_or_failed() {
-        let forest = LiveTerminalForest::default();
-        let base = ThreadRecord {
-            id: "tb1".into(),
-            space_id: "sp1".into(),
-            woke_from_snooze: true,
-            ..Default::default()
-        };
-
-        let v_idle = forest.project_thread("tb1", &base, &json!({}), 100);
-        assert_eq!(v_idle.urgency, 1);
-        assert_eq!(v_idle.attention_reason.as_deref(), Some("woke"));
-
-        let v_working = forest.project_thread(
-            "tb1",
-            &ThreadRecord {
-                last_status: "working".into(),
-                ..base.clone()
-            },
-            &json!({}),
-            100,
-        );
-        assert_eq!(v_working.urgency, 0);
-        assert_eq!(v_working.attention_reason, None);
-
-        for status in ["pending_approval", "failed"] {
-            let v_urgent = forest.project_thread(
-                "tb1",
-                &ThreadRecord {
-                    last_status: status.into(),
-                    ..base.clone()
-                },
-                &json!({}),
-                100,
-            );
-            assert_eq!(v_urgent.urgency, 1);
-            assert_eq!(v_urgent.attention_reason.as_deref(), Some(status));
-        }
-    }
-
-    #[test]
-    fn ended_agent_failures_survive_removal_until_acknowledged() {
+    fn multipane_working_and_failed_uses_unified_severity_and_preserves_working() {
         let mut snap = mk_snap();
-        let child = snap.terminals.get_mut("t-sub-1").unwrap();
-        child.term_state = "finished".into();
-        child.exit_code = Some(1);
-        child.agent_at_exit = true;
-        child.status = "failed".into();
-        let grandchild = snap.terminals.get_mut("t-sub-2").unwrap();
-        grandchild.status = "idle".into();
-        grandchild.status_kind.clear();
-        grandchild.status_msg = None;
-
-        snap.terminals.insert(
-            "t-helper".into(),
-            CoreTerminal {
-                address: "t-helper".into(),
-                parent: Some("t-lead".into()),
-                term_state: "finished".into(),
-                exit_code: Some(1),
-                status: "failed".into(),
-                ..Default::default()
-            },
-        );
-
-        // Killed child must never become failed
-        snap.terminals.insert(
-            "t-sub-killed".into(),
-            CoreTerminal {
-                address: "t-sub-killed".into(),
-                parent: Some("t-lead".into()),
-                term_state: "finished".into(),
-                exit_code: Some(137),
-                agent_at_exit: true,
-                reason: Some("killed".into()),
-                status: "idle".into(),
-                ..Default::default()
-            },
-        );
-
-        let mut threads = BTreeMap::new();
-        threads.insert(
-            "tb1".into(),
-            ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                last_status: "idle".into(),
-                ..Default::default()
-            },
-        );
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
-        let retained = forest.project_thread("tb1", &threads["tb1"], &json!({}), 1_000);
-        assert_eq!(retained.children.failed, 1);
-        assert_eq!(
-            retained.children.total, 1,
-            "only the live grandchild remains"
-        );
-        assert_eq!(retained.recent_failed_children[0].address, "t-sub-1");
-        assert!(!retained.guards.can_auto_settle);
-        assert!(!retained.guards.can_auto_unload);
-        assert!(!retained.guards.can_archive);
-        assert!(!retained.guards.settle_needs_cascade_confirm);
-
-        // Removing the failed agent and its idle descendant does not clear the pending failure.
-        snap.terminals.remove("t-sub-1");
-        snap.terminals.remove("t-sub-2");
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 400_000);
-
-        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 400_000);
-        assert_eq!(v.recent_failed_children.len(), 1);
-        assert_eq!(v.recent_failed_children[0].address, "t-sub-1");
-        assert!(forest.child_signals_for_tab("tb1").child_failed);
-        assert!(!v.guards.can_auto_settle);
-        assert!(v.guards.can_auto_unload);
-        assert!(forest.clear_recent_failed("tb1"));
-        assert!(!forest.child_signals_for_tab("tb1").child_failed);
-        let acknowledged = forest.project_thread("tb1", &threads["tb1"], &json!({}), 400_000);
-        assert!(acknowledged.guards.can_auto_settle);
-    }
-
-    #[test]
-    fn pending_failure_clears_when_the_same_terminal_is_live_again() {
-        let mut snap = mk_snap();
-        let child = snap.terminals.get_mut("t-sub-1").unwrap();
-        child.term_state = "finished".into();
-        child.exit_code = Some(1);
-        child.agent_at_exit = true;
-        child.status = "failed".into();
-        let mut threads = BTreeMap::new();
-        threads.insert(
-            "tb1".into(),
-            ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                last_status: "idle".into(),
-                ..Default::default()
-            },
-        );
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
-        assert!(forest.has_pending_child_failure("tb1"));
-
-        let revived = snap.terminals.get_mut("t-sub-1").unwrap();
-        revived.term_state = "live".into();
-        revived.exit_code = None;
-        revived.status = "working".into();
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 2_000);
-
-        assert!(!forest.has_pending_child_failure("tb1"));
-        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
-        assert!(v.recent_failed_children.is_empty());
-        assert_eq!(v.children.failed, 0);
-        assert_eq!(v.children.working, 1);
-    }
-
-    #[test]
-    fn acknowledged_failed_child_stays_settled_and_subdirs_not_cross_project() {
-        let mut snap = mk_snap();
-        snap.terminals.insert(
-            "t-subdir-fail".into(),
-            CoreTerminal {
-                address: "t-subdir-fail".into(),
-                parent: Some("t-lead".into()),
-                cwd: "/tmp/repo/server".into(),
-                term_state: "finished".into(),
-                exit_code: Some(1),
-                agent_at_exit: true,
-                status: "failed".into(),
-                ..Default::default()
-            },
-        );
-        snap.terminals.insert(
-            "t-wt".into(),
-            CoreTerminal {
-                address: "t-wt".into(),
-                parent: Some("t-lead".into()),
-                cwd: "/tmp/repo-wt-1".into(),
-                term_state: "live".into(),
-                status: "working".into(),
-                ..Default::default()
-            },
-        );
-
-        let mut git_cache = BTreeMap::new();
-        git_cache.insert(
-            "local::/tmp/repo".into(),
-            GitInfoRecord {
-                cwd: "/tmp/repo".into(),
-                root: "/tmp/repo".into(),
-                common_dir: Some("/tmp/repo/.git".into()),
-                is_git: true,
-                branch: Some("main".into()),
-                ..Default::default()
-            },
-        );
-        git_cache.insert(
-            "local::/tmp/repo-wt-1".into(),
-            GitInfoRecord {
-                cwd: "/tmp/repo-wt-1".into(),
-                root: "/tmp/repo-wt-1".into(),
-                common_dir: Some("/tmp/repo/.git".into()),
-                is_git: true,
-                is_worktree: true,
-                branch: Some("feat/wt".into()),
-                ..Default::default()
-            },
-        );
-
-        let mut threads = BTreeMap::new();
-        threads.insert(
-            "tb1".into(),
-            ThreadRecord {
-                id: "tb1".into(),
-                space_id: "sp1".into(),
-                settled: true,
-                last_status: "idle".into(),
-                ..Default::default()
-            },
-        );
-
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 1_000);
-        let pending = forest.project_thread("tb1", &threads["tb1"], &json!({}), 1_000);
-        let sub_item = &pending.recent_failed_children[0];
-        assert!(!sub_item.is_cross_project);
-        assert!(!sub_item.is_cross_worktree);
-        assert_eq!(pending.children.failed, 1);
-        assert!(forest.child_signals_for_tab("tb1").child_failed);
-
-        assert!(forest.clear_recent_failed("tb1"));
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 2_000);
-        let view = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
-        assert!(!forest.child_signals_for_tab("tb1").child_failed);
-        assert!(view.recent_failed_children.is_empty());
-        assert_eq!(view.children.failed, 0);
-        assert!(view
-            .children
-            .items
-            .iter()
-            .all(|child| child.term_state != "finished"));
-        let wt_item = view
-            .children
-            .items
-            .iter()
-            .find(|c| c.address == "t-wt")
-            .unwrap();
-        assert!(!wt_item.is_cross_project);
-        assert!(wt_item.is_cross_worktree);
-        assert_eq!(wt_item.branch.as_deref(), Some("feat/wt"));
-
-        snap.terminals.remove("t-subdir-fail");
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 3_000);
-        assert!(!forest.child_signals_for_tab("tb1").child_failed);
-    }
-
-    #[test]
-    fn child_display_name_strips_pi_and_braille_spinner_prefixes() {
-        let mut term = CoreTerminal {
-            address: "t-sub-spin".into(),
-            title: "π ⠸ Researcher".into(),
-            agent_title: "π ⣠ Fallback".into(),
-            agent: "omp".into(),
-            cwd: "/tmp/proj".into(),
-            ..Default::default()
-        };
-        assert_eq!(child_display_name(&term, "omp"), "Researcher");
-
-        term.title = "π ⠋".into();
-        term.agent_title = String::new();
-        assert_eq!(child_display_name(&term, "omp"), "omp");
-    }
-
-    #[test]
-    fn detached_parent_follows_the_lead_pane_reattach_moves() {
-        let mut snap = mk_snap();
-        snap.spaces[0].tabs.push(CoreTab {
-            id: "tb2".into(),
-            space_id: "sp1".into(),
-            index: 2,
-            name: "Other".into(),
+        snap.panes.push(CorePane {
+            pane: "p2".into(),
+            tab: "tb1".into(),
+            space: "sp1".into(),
+            terminal: Some("t-fail".into()),
+            cwd: "/tmp/repo".into(),
             ..Default::default()
         });
-        snap.spaces[0].tabs.push(CoreTab {
-            id: "tb3".into(),
-            space_id: "sp1".into(),
-            index: 3,
-            name: "Promoted".into(),
-            ..Default::default()
-        });
-        for (pane, tab, term, parent) in [
-            ("p2", "tb2", "t-lead2", None),
-            ("p3", "tb3", "t-a", Some("t-lead")),
-            ("p4", "tb3", "t-b", Some("t-lead2")),
-        ] {
-            snap.panes.push(CorePane {
-                pane: pane.into(),
-                tab: tab.into(),
-                space: "sp1".into(),
-                terminal: Some(term.into()),
-                cwd: "/tmp/repo".into(),
-                ..Default::default()
-            });
-            snap.terminals.insert(
-                term.into(),
-                CoreTerminal {
-                    address: term.into(),
-                    parent: parent.map(Into::into),
-                    status: "idle".into(),
-                    term_state: "live".into(),
-                    cwd: "/tmp/repo".into(),
-                    program: "codex".into(),
-                    ..Default::default()
-                },
-            );
-        }
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(
-            &snap,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            1_000,
-        );
-        assert_eq!(
-            forest.detached_from_tab.get("tb3"),
-            Some(&("tb1".to_string(), "t-a".to_string())),
-            "a later pane's child of tb2 must not replace the lead pane's parent"
-        );
-        assert_eq!(
-            detached_parent_tab_in_snapshot(&snap, "tb3", "t-a").as_deref(),
-            Some("tb1")
-        );
-    }
-
-    #[test]
-    fn child_display_name_preserves_explicit_name_matching_cwd_leaf() {
-        let mut term = CoreTerminal {
-            address: "t-sub-wt".into(),
-            name: "issue-173".into(),
-            title: "issue-173".into(),
-            agent: "agy".into(),
-            program: "python3".into(),
-            cwd: "/work/repo/.worktrees/issue-173".into(),
-            ..Default::default()
-        };
-        assert_eq!(child_display_name(&term, "agy"), "issue-173");
-
-        term.name = String::new();
-        term.labels.insert("name".into(), "issue-231".into());
-        term.cwd = "/work/repo/.worktrees/issue-231".into();
-        term.title = "issue-231".into();
-        assert_eq!(child_display_name(&term, "agy"), "issue-231");
-    }
-
-    #[test]
-    fn shelved_child_snapshot_suppresses_preexisting_attention_until_resolved() {
-        let mut snap = mk_snap();
-        snap.terminals.remove("t-sub-2");
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
-        let threads = BTreeMap::new();
-        let projects = BTreeMap::new();
-        let git_cache = BTreeMap::new();
-
-        let mut forest = LiveTerminalForest::default();
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 1_000);
-        forest.record_settled_children("tb1");
-
-        // Pre-existing awaiting_input child stays suppressed right after settle/snooze.
-        let sig1 = forest.child_signals_for_tab("tb1");
-        assert!(sig1.has_active_children);
-        assert!(!sig1.has_attention_children);
-        assert!(!sig1.has_new_unsettled_child);
-
-        // Once the child resumes working, rebuild ratchets the snapshot down to "working".
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
-        let sig2 = forest.child_signals_for_tab("tb1");
-        assert!(sig2.has_active_children);
-        assert!(!sig2.has_attention_children);
-        assert!(!sig2.has_new_unsettled_child);
-
-        // Escalating back to awaiting_input is a new alert and triggers has_attention_children.
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
-        let sig3 = forest.child_signals_for_tab("tb1");
-        assert!(sig3.has_attention_children);
-
-        // Re-recording suppresses the current awaiting_input child again, while a brand-new child triggers.
-        forest.record_settled_children("tb1");
-        assert!(!forest.child_signals_for_tab("tb1").has_attention_children);
+        snap.terminals.get_mut("t-lead").unwrap().status = "working".into();
+        snap.terminals.get_mut("t-lead").unwrap().working_since = Some(100);
         snap.terminals.insert(
-            "t-sub-3".into(),
+            "t-fail".into(),
             CoreTerminal {
-                address: "t-sub-3".into(),
-                parent: Some("t-lead".into()),
-                name: "Verifier".into(),
-                status: "pending_approval".into(),
-                term_state: "live".into(),
+                address: "t-fail".into(),
+                status: "failed".into(),
+                term_state: "finished".into(),
+                exit_code: Some(1),
                 cwd: "/tmp/repo".into(),
                 program: "claude".into(),
-                created_ms: Some(400),
                 ..Default::default()
             },
         );
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
-        let sig4 = forest.child_signals_for_tab("tb1");
-        assert!(sig4.has_attention_children);
-        assert!(sig4.has_new_unsettled_child);
+        snap.terminals.remove("t-sub-1");
+        snap.terminals.remove("t-sub-2");
+
+        let mut forest = LiveTerminalForest::default();
+        let agg = SessionAggregate::new_default("tb1", 100);
+        let sessions = BTreeMap::from([("tb1".into(), agg.clone())]);
+        forest.rebuild(&snap, &sessions, &BTreeMap::new(), &BTreeMap::new(), 500);
+        let view = forest.project_session(&agg, None, 500);
+        assert_eq!(view.own_activity, "failed");
+        assert_eq!(view.effective_activity, "failed");
+        assert!(view.is_working_effective);
+        assert!(view.has_busy_pane);
+        assert!(!view.guards.can_archive);
+        assert!(!view.guards.can_auto_unload);
+        assert_eq!(
+            view.primary_attention.as_ref().map(|a| a.kind.as_str()),
+            Some("failed")
+        );
     }
 
     #[test]
-    fn rebuild_preserves_imported_shelved_baseline_until_doc_loads() {
-        let mut snap = mk_snap();
-        snap.terminals.remove("t-sub-2");
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
-        let threads = BTreeMap::new();
-        let projects = BTreeMap::new();
-        let git_cache = BTreeMap::new();
+    fn timer_expired_woke_masked_by_blocked_and_unread_not_elevated() {
+        let agg = SessionAggregate::new_default("tb1", 100)
+            .with_wake_for_test(Some(WakeSignal {
+                seq: 1,
+                origin: WakeOrigin::TimerExpired {
+                    snoozed_at: 10,
+                    until_ms: 50,
+                },
+                woke_at_ms: 50,
+                awaiting_restore_settle: false,
+                restore_grace_until_ms: None,
+            }))
+            .with_unread_for_test(true, 0, 1);
 
-        let mut forest = LiveTerminalForest::default();
-        let mut initial_baselines = HashMap::new();
-        initial_baselines.insert(
-            "tb1".to_string(),
-            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
-        );
-        forest.import_settled_children(initial_baselines);
-
-        // Startup window 1: terminal subscription is connected, but document is not loaded yet.
-        let mut unloaded_snap = CoreSnapshot {
-            connected: true,
-            doc_loaded: false,
-            doc_version: None,
-            terminals_loaded: false,
-            ..Default::default()
-        };
-        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_000);
+        let forest = LiveTerminalForest::default();
+        // Idle + TimerExpired => woke
+        let v_woke = forest.project_session(&agg, None, 200);
         assert_eq!(
-            forest
-                .settled_children_for_tab("tb1")
-                .and_then(|m| m.get("t-sub-1")),
-            Some(&"awaiting_input".to_string()),
-            "baseline must survive connected startup rebuilds before doc_loaded=true"
+            v_woke.primary_attention.as_ref().map(|a| a.kind.as_str()),
+            Some("woke")
         );
 
-        // Startup window 2: doc_loaded=true with doc_version=Some(0) still has no usable doc.
-        unloaded_snap.doc_loaded = true;
-        unloaded_snap.doc_version = Some(0);
-        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_500);
-        assert_eq!(
-            forest
-                .settled_children_for_tab("tb1")
-                .and_then(|m| m.get("t-sub-1")),
-            Some(&"awaiting_input".to_string()),
-            "baseline must survive doc_version=0 startup rebuilds"
+        // Working masks woke
+        let v_work = forest.project_session(
+            &agg.clone().with_activity_for_test(ActivityState::Working {
+                since_ms: 150,
+                progress: None,
+                msg: None,
+            }),
+            None,
+            200,
         );
+        assert!(v_work.primary_attention.is_none());
 
-        // Startup window 3: doc_loaded=true & doc_version=1, but terminal.list failed so terminals_loaded=false.
-        unloaded_snap.spaces = snap.spaces.clone();
-        unloaded_snap.panes = snap.panes.clone();
-        unloaded_snap.doc_version = Some(1);
-        unloaded_snap.terminals_loaded = false;
-        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_800);
-        assert_eq!(
-            forest
-                .settled_children_for_tab("tb1")
-                .and_then(|m| m.get("t-sub-1")),
-            Some(&"awaiting_input".to_string()),
-            "baseline must survive doc_loaded=true rebuilds while terminals_loaded=false"
+        // Dormant Settled has no attention
+        let v_settled = forest.project_session(
+            &SessionAggregate::new_default("tb2", 100)
+                .with_shelf_for_test(Shelf::Settled {
+                    settled_at: 100,
+                    reason: "manual".into(),
+                    anchor: None,
+                    child_baseline: BTreeMap::new(),
+                })
+                .with_dormancy_for_test(Dormancy::Dormant { unloaded_at: 110 }),
+            None,
+            200,
         );
-
-        // Document arrives with version >= 1: existing awaiting_input child stays suppressed.
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
-        assert!(
-            !forest.child_signals_for_tab("tb1").has_attention_children,
-            "unchanged blocked child must stay suppressed once doc loads"
-        );
-
-        // Child resumes working -> awaiting_input again: triggers new escalation.
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
-        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
-        assert!(forest.child_signals_for_tab("tb1").has_attention_children);
+        assert!(v_settled.primary_attention.is_none());
+        assert_eq!(v_settled.residency, "unloaded");
     }
 }

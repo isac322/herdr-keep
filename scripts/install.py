@@ -951,6 +951,7 @@ def preflight_install(
             needs_fb = any(isinstance(m, dict) and m.get("folderBrowser") for m in mods)
             req_sources = [
                 js_root / "src" / "keep_schema_version.js",
+                js_root / "src" / "keep_session_semantics.js",
                 js_root / "src" / "keep_client.js",
                 js_root / "src" / "keep_ui.js",
                 js_root / "src" / "keep_file_stage.js",
@@ -1478,6 +1479,7 @@ def main() -> int:
             # 2. All mods: link handler files (link.js, keep_links.js) before mod.json publishes their rules, then mod.json, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
             js_root = resolve_js_root(root)
             schema_src = js_root / "src" / "keep_schema_version.js"
+            semantics_src = js_root / "src" / "keep_session_semantics.js"
             client_src = js_root / "src" / "keep_client.js"
             ui_src = js_root / "src" / "keep_ui.js"
             file_stage_src = js_root / "src" / "keep_file_stage.js"
@@ -1498,6 +1500,7 @@ def main() -> int:
                 expected_js = {
                     "main.js",
                     "keep_schema_version.js",
+                    "keep_session_semantics.js",
                     "keep_client.js",
                     "keep_ui.js",
                     "keep_file_stage.js",
@@ -1524,6 +1527,8 @@ def main() -> int:
                         copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
                 if schema_src.is_file():
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
+                if semantics_src.is_file():
+                    copy_file_tracked(semantics_src, mod_dest / "keep_session_semantics.js", rollback)
                 if client_src.is_file():
                     copy_file_tracked(client_src, mod_dest / "keep_client.js", rollback)
                 if ui_src.is_file():

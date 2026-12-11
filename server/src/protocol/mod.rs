@@ -1,6 +1,5 @@
 pub mod domain;
-pub mod v1;
-pub mod v2;
+pub mod v3;
 
 include!(concat!(env!("OUT_DIR"), "/schema_build_info.rs"));
 
@@ -132,56 +131,34 @@ pub trait WireCodec: Send + Sync {
 
 pub struct BroadcastEnvelope {
     pub event: DomainEvent,
-    v1_line: OnceLock<String>,
-    v2_line: OnceLock<String>,
+    v3_line: OnceLock<String>,
 }
 
 impl BroadcastEnvelope {
     pub fn new(event: DomainEvent) -> Self {
         Self {
             event,
-            v1_line: OnceLock::new(),
-            v2_line: OnceLock::new(),
+            v3_line: OnceLock::new(),
         }
     }
 
-    pub fn encode_v1_line(&self) -> &str {
-        self.v1_line.get_or_init(|| {
+    pub fn encode_v3_line(&self) -> &str {
+        self.v3_line.get_or_init(|| {
             let span = tracing::info_span!(
                 "hub.broadcast_encode",
                 event = self.event.event_name(),
-                schema_version = 1_i64,
+                schema_version = 3_i64,
                 bytes = tracing::field::Empty
             );
             let _g = span.enter();
-            let line = v1::V1Codec.encode_event_line(&self.event);
+            let line = v3::V3Codec.encode_event_line(&self.event);
             span.record("bytes", line.len() as u64);
             line
         })
     }
 
-    pub fn encode_v1_ws_text(&self) -> &str {
-        let line = self.encode_v1_line();
-        line.strip_suffix('\n').unwrap_or(line)
-    }
-
-    pub fn encode_v2_line(&self) -> &str {
-        self.v2_line.get_or_init(|| {
-            let span = tracing::info_span!(
-                "hub.broadcast_encode",
-                event = self.event.event_name(),
-                schema_version = 2_i64,
-                bytes = tracing::field::Empty
-            );
-            let _g = span.enter();
-            let line = v2::V2Codec.encode_event_line(&self.event);
-            span.record("bytes", line.len() as u64);
-            line
-        })
-    }
-
-    pub fn encode_v2_ws_text(&self) -> &str {
-        let line = self.encode_v2_line();
+    pub fn encode_v3_ws_text(&self) -> &str {
+        let line = self.encode_v3_line();
         line.strip_suffix('\n').unwrap_or(line)
     }
 }
@@ -211,8 +188,7 @@ impl EventBus {
 
 pub fn codec_for(version: u32) -> Option<Arc<dyn WireCodec>> {
     match version {
-        1 => Some(Arc::new(v1::V1Codec)),
-        2 => Some(Arc::new(v2::V2Codec)),
+        3 => Some(Arc::new(v3::V3Codec)),
         _ => None,
     }
 }
@@ -332,35 +308,36 @@ pub fn parse_handshake_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::domain::SessionView;
 
     #[test]
     fn schema_range_constants_valid() {
         let r = server_schema_range();
-        assert!(r.min >= 1);
-        assert!(r.min <= r.max);
-        assert!(codec_for(r.min).is_some());
+        assert_eq!(r.min, 3);
+        assert_eq!(r.max, 3);
+        assert!(codec_for(3).is_some());
+        assert!(codec_for(1).is_none());
+        assert!(codec_for(2).is_none());
     }
 
     #[test]
     fn client_negotiation_matrix() {
-        let range = SchemaRange { min: 2, max: 4 };
-        assert_eq!(negotiate_client(2, range), Ok(2));
+        let range = server_schema_range();
         assert_eq!(negotiate_client(3, range), Ok(3));
-        assert_eq!(negotiate_client(4, range), Ok(4));
         assert_eq!(
-            negotiate_client(1, range),
+            negotiate_client(2, range),
             Err(NegotiateError::ClientTooOld {
-                client_schema: 1,
-                min: 2,
-                max: 4,
+                client_schema: 2,
+                min: 3,
+                max: 3,
             })
         );
         assert_eq!(
-            negotiate_client(5, range),
+            negotiate_client(4, range),
             Err(NegotiateError::ServerTooOld {
-                client_schema: 5,
-                min: 2,
-                max: 4,
+                client_schema: 4,
+                min: 3,
+                max: 3,
             })
         );
     }
@@ -369,49 +346,44 @@ mod tests {
     fn peer_negotiation_matrix() {
         assert_eq!(
             negotiate_peer(
-                SchemaRange { min: 1, max: 3 },
-                SchemaRange { min: 2, max: 5 }
+                SchemaRange { min: 3, max: 3 },
+                SchemaRange { min: 3, max: 4 }
             ),
             Ok(3)
         );
-        assert_eq!(
-            negotiate_peer(
-                SchemaRange { min: 1, max: 1 },
-                SchemaRange { min: 1, max: 1 }
-            ),
-            Ok(1)
-        );
         let err = negotiate_peer(
+            SchemaRange { min: 3, max: 3 },
             SchemaRange { min: 1, max: 2 },
-            SchemaRange { min: 3, max: 4 },
         )
         .unwrap_err();
         assert_eq!(err.code(), "peer_version_incompatible");
     }
 
     #[test]
-    fn broadcast_envelope_matches_v1_codec_exact_shape() {
-        let ev = DomainEvent::StatePatch {
+    fn broadcast_envelope_matches_v3_codec_exact_shape() {
+        let s = SessionView {
+            id: "t1".into(),
+            title: "hi".into(),
+            ..Default::default()
+        };
+        let ev = DomainEvent::SessionUpserted {
             core_id: "core-1".to_string(),
             machine: Some("m1".to_string()),
-            seq: 42,
-            kind: "thread".to_string(),
-            entity_id: "t1".to_string(),
-            payload: serde_json::json!({"id": "t1", "title": "hi"}),
+            seq: Some(42),
+            session: Box::new(s),
         };
         let env = BroadcastEnvelope::new(ev.clone());
-        let expected: Value = v1::V1Codec.encode_event(&ev);
-        let parsed: Value = serde_json::from_str(env.encode_v1_ws_text()).unwrap();
+        let expected: Value = v3::V3Codec.encode_event(&ev);
+        let parsed: Value = serde_json::from_str(env.encode_v3_ws_text()).unwrap();
         assert_eq!(parsed, expected);
-        assert!(env.encode_v1_line().ends_with('\n'));
-        assert!(!env.encode_v1_ws_text().ends_with('\n'));
-        // Second call returns cached pointer
-        assert_eq!(env.encode_v1_line().as_ptr(), env.encode_v1_line().as_ptr());
+        assert!(env.encode_v3_line().ends_with('\n'));
+        assert!(!env.encode_v3_ws_text().ends_with('\n'));
+        assert_eq!(env.encode_v3_line().as_ptr(), env.encode_v3_line().as_ptr());
     }
 
     #[test]
-    fn v1_codec_encode_response_raw_matches_encode_response() {
-        let codec = codec_for(1).unwrap();
+    fn v3_codec_encode_response_raw_matches_encode_response() {
+        let codec = codec_for(3).unwrap();
         let payload = serde_json::json!({"headSeq": 7, "ok": true});
         let raw = serde_json::value::to_raw_value(&payload).unwrap();
         let raw_json = codec.encode_response_raw("req-9", &raw).unwrap();
@@ -421,26 +393,18 @@ mod tests {
     }
 
     #[test]
-    fn v2_codec_negotiates_and_encodes_live_updated() {
-        let range = server_schema_range();
-        assert_eq!(range.max, 2);
-        assert_eq!(negotiate_client(2, range), Ok(2));
-        let codec2 = codec_for(2).expect("codec v2");
-        assert_eq!(codec2.schema_version(), 2);
-        let desc = codec2.describe();
+    fn v3_codec_describes_session_methods_and_events() {
+        let codec3 = codec_for(3).expect("codec v3");
+        let desc = codec3.describe();
+        assert_eq!(desc["schema_version"], 3);
         let methods = desc["methods"].as_array().unwrap();
-        assert!(methods.iter().any(|v| v == "thread.kill_child"));
-        assert!(methods.iter().any(|v| v == "thread.detach_child"));
-        assert!(methods.iter().any(|v| v == "thread.reattach_child"));
-
-        let ev = DomainEvent::LiveUpdated {
-            core_id: "c1".into(),
-            machine: None,
-            threads: std::collections::BTreeMap::new(),
-        };
-        let env = BroadcastEnvelope::new(ev.clone());
-        let parsed: Value = serde_json::from_str(env.encode_v2_ws_text()).unwrap();
-        assert_eq!(parsed["event"], "live.updated");
-        assert!(env.encode_v2_line().ends_with('\n'));
+        assert!(methods.iter().any(|v| v == "session.settle"));
+        assert!(methods.iter().any(|v| v == "session.dismiss_woke"));
+        assert!(methods.iter().any(|v| v == "session.kill_child"));
+        assert!(!methods.iter().any(|v| v == "thread.settle"));
+        let events = desc["events"].as_array().unwrap();
+        assert!(events.iter().any(|v| v == "session.upserted"));
+        assert!(events.iter().any(|v| v == "session.removed"));
+        assert!(!events.iter().any(|v| v == "live.updated"));
     }
 }
