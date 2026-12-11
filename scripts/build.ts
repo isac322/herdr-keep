@@ -11,6 +11,7 @@ const RUNTIME_SRC_MODULES = [
   "keep_schema_version",
   "keep_client",
   "keep_i18n",
+  "keep_ui_sdk",
   "keep_ui",
   "keep_file_stage",
   "keep_core",

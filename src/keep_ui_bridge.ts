@@ -16,11 +16,14 @@ import type {
   QaNodeSnapshot,
   QaQueryParams,
   QaSnapshotResult,
+  UiActionMeta,
+  UiPrimitiveInstance,
 } from "./keep_types.ts";
 
 interface CommittedQaNode {
   snapshot: Omit<QaNodeSnapshot, "ref">;
   handlers: QaNodeHandlers;
+  primitive?: UiPrimitiveInstance | null;
 }
 
 function inferActions(node: QaNodeInput): QaActionKind[] {
@@ -50,6 +53,8 @@ function signatureForNode(n: Omit<QaNodeSnapshot, "ref">): string {
   return [
     n.id,
     n.role,
+    n.component ?? "",
+    n.parentId ?? "",
     n.label ?? "",
     n.value ?? "",
     n.placeholder ?? "",
@@ -266,6 +271,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
   private _inertStack: boolean[] = [];
   private _collapsedStack: boolean[] = [];
   private _hoverStack: Array<string | null> = [];
+  private _parentStack: Array<string | null> = [];
 
   constructor(opts: {
     instanceId: string;
@@ -319,6 +325,12 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       popHoverParent(): void {
         session._hoverStack.pop();
       },
+      pushParent(parentId: string | null): void {
+        session._parentStack.push(parentId ?? null);
+      },
+      popParent(): void {
+        session._parentStack.pop();
+      },
     };
 
     this._transport.connect({ ...this._meta }, async (req) => {
@@ -345,6 +357,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     this._inertStack.length = 0;
     this._collapsedStack.length = 0;
     this._hoverStack.length = 0;
+    this._parentStack.length = 0;
   }
 
   private _isInert(): boolean {
@@ -369,14 +382,25 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     return undefined;
   }
 
+  private _currentParent(): string | undefined {
+    for (let i = this._parentStack.length - 1; i >= 0; i--) {
+      const p = this._parentStack[i];
+      if (p) return p;
+    }
+    return undefined;
+  }
+
   private _registerNode(node: QaNodeInput): void {
     if (!node.id) return;
     const hoverParentId = node.hoverParentId ?? this._currentHoverParent();
+    const parentId = node.parentId ?? this._currentParent();
     const snapshot: Omit<QaNodeSnapshot, "ref"> = {
       id: node.id,
       instanceId: this._meta.instanceId,
       mod: this._meta.mod,
       role: node.role,
+      ...(node.component ? { component: node.component } : {}),
+      ...(parentId ? { parentId } : {}),
       ...(node.label != null ? { label: String(node.label) } : {}),
       ...(node.value !== undefined && node.value !== null ? { value: node.value } : {}),
       ...(node.placeholder != null ? { placeholder: String(node.placeholder) } : {}),
@@ -399,6 +423,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     const entry: CommittedQaNode = {
       snapshot,
       handlers: node.handlers || {},
+      ...(node.primitive ? { primitive: node.primitive } : {}),
     };
     const prevIdx = this._buildingById.get(node.id);
     if (prevIdx !== undefined) {
@@ -639,7 +664,44 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       },
     };
     const h = entry.handlers;
-    const ev = { button: params.action === "right_click" ? "right" : "left" };
+    const ev = {
+      button: params.action === "right_click" ? "right" : params.action === "middle_click" ? "middle" : "left",
+    };
+
+    if (entry.primitive) {
+      if (params.action === "hover") {
+        const hovered = params.value !== false && params.value !== "false";
+        if (hovered) this._hoveredIds.add(s.id);
+        else this._hoveredIds.delete(s.id);
+      }
+      const meta: UiActionMeta = {
+        source: params.source ?? "agent",
+        cx: synthCx,
+        ev,
+        allowConfirm: params.allowConfirm,
+        revealHover: params.revealHover,
+        delta: params.delta,
+        fromKey: params.fromKey,
+        toKey: params.toKey,
+        after: params.after,
+      };
+      const inv = entry.primitive.invoke(params.action, params, meta);
+      if (!inv.ok) {
+        return { ok: false, error: inv.error || { code: "UI_BRIDGE_ERROR", message: "Primitive action failed" } };
+      }
+      this._transport.sendEvent("act_completed", {
+        id: s.id,
+        action: params.action,
+        source: params.source ?? "agent",
+        treeVersion: this._treeVersion,
+      });
+      return {
+        ok: true,
+        ref: `${this._meta.instanceId}@v${this._treeVersion}:${s.id}`,
+        id: s.id,
+        treeVersion: this._treeVersion,
+      };
+    }
 
     switch (params.action) {
       case "hover": {

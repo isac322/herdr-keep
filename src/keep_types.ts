@@ -286,10 +286,52 @@ export type QaNodeRole =
   | "text"
   | "custom";
 
+export type UiActionSource = "agent" | "user";
+
+export interface UiActionMeta {
+  source: UiActionSource;
+  cx?: KeepCx | Record<string, any> | null;
+  ev?: any;
+  allowConfirm?: boolean;
+  revealHover?: boolean;
+  delta?: number;
+  fromKey?: string;
+  toKey?: string;
+  after?: boolean;
+}
+
+export type UiAllowDecision = { ok: true } | { ok: false; code: string; message: string };
+
+export type UiAllowFn<S = Record<string, any>> = (
+  action: string,
+  payload: any,
+  state: S,
+  meta: UiActionMeta
+) => UiAllowDecision | boolean | string | null | undefined;
+
+export interface UiPrimitiveInstance<
+  S extends Record<string, any> = Record<string, any>,
+  A extends Record<string, any> = Record<string, any>,
+> {
+  readonly id: string;
+  readonly component: string;
+  readonly role: QaNodeRole;
+  readonly state: S;
+  readonly api: A;
+  allow(action: string, payload: any, meta: UiActionMeta): UiAllowDecision;
+  invoke(
+    action: string,
+    payload: any,
+    meta: UiActionMeta
+  ): { ok: boolean; result?: unknown; error?: { code: string; message: string } };
+  toQaNode(): QaNodeInput;
+}
+
 export type QaActionKind =
   | "click"
   | "double_click"
   | "right_click"
+  | "middle_click"
   | "hover"
   | "focus"
   | "blur"
@@ -299,12 +341,25 @@ export type QaActionKind =
   | "toggle"
   | "select"
   | "scroll_to"
-  | "scroll_to_item";
+  | "scroll_to_item"
+  | "set_value"
+  | "set_checked"
+  | "expand"
+  | "collapse"
+  | "step"
+  | "reorder"
+  | "begin_edit"
+  | "commit_edit"
+  | "cancel_edit"
+  | "open"
+  | "close"
+  | "dismiss";
 
 export interface QaNodeHandlers {
   onClick?: ((ev: any, cx: any) => void) | null;
   onDoubleClick?: ((ev: any, cx: any) => void) | null;
   onRightClick?: ((ev: any, cx: any) => void) | null;
+  onMiddleClick?: ((ev: any, cx: any) => void) | null;
   onHover?: ((hovered: boolean, cx: any) => void) | null;
   onFocus?: ((cx: any) => void) | null;
   onBlur?: ((cx: any) => void) | null;
@@ -320,6 +375,8 @@ export interface QaNodeHandlers {
 export interface QaNodeInput {
   id: string;
   role: QaNodeRole;
+  component?: string;
+  parentId?: string | null;
   label?: string | null;
   value?: string | boolean | number | null;
   placeholder?: string | null;
@@ -335,6 +392,7 @@ export interface QaNodeInput {
   actions?: QaActionKind[];
   meta?: Record<string, unknown>;
   handlers?: QaNodeHandlers;
+  primitive?: UiPrimitiveInstance | null;
 }
 
 export interface QaNodeSnapshot {
@@ -343,6 +401,8 @@ export interface QaNodeSnapshot {
   instanceId: string;
   mod: string;
   role: QaNodeRole;
+  component?: string;
+  parentId?: string;
   label?: string;
   value?: string | boolean | number;
   placeholder?: string;
@@ -371,6 +431,8 @@ export interface QaFrameCollector {
   popCollapsed(): void;
   pushHoverParent(parentId: string | null): void;
   popHoverParent(): void;
+  pushParent?(parentId: string | null): void;
+  popParent?(): void;
 }
 
 export interface QaBridgePeerMeta {
@@ -426,6 +488,10 @@ export interface QaActParams {
   allowConfirm?: boolean;
   revealHover?: boolean;
   source?: "agent" | "user";
+  delta?: number;
+  fromKey?: string;
+  toKey?: string;
+  after?: boolean;
 }
 
 export interface QaActResult {

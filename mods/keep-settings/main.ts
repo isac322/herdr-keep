@@ -99,10 +99,12 @@ import {
   zedSeg,
   zedStepper,
   t,
-  qaNode,
-  qaScroll,
+  zedInteractive,
+  zedTab,
+  zedListRow,
+  zedDisclosureBody,
+  zedScrollRegion,
   setQaScopeMeta,
-  withQaCollapsed,
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
@@ -1137,78 +1139,68 @@ export default class KeepSettings extends View {
         .gap(2)
         .items_center()
         .child(
-          (() => {
-            qaNode({
-              id: "set-scope-all",
-              role: "tab",
-              label: t("settings.scopeAll"),
-              selected: isAll,
-              handlers: {
-                onClick: (_act, c2) => this.selectTargetScope(null, c2),
-              },
-            });
-            return div()
-              .id("set-scope-all")
+          zedTab(
+            div()
               .h_full()
               .px(10)
               .bg(isAll ? c.selected : "#00000000")
               .flex()
               .items_center()
               .justify_center()
-              .cursor_pointer()
               .text_size(UI.fsMeta)
               .font_semibold()
               .text_color(isAll ? c.fg : c.muted)
               .hover((sh) => {
                 if (!isAll) sh.bg(c.hover).text_color(c.fg);
               })
-              .on_click((_e, c2) => this.selectTargetScope(null, c2))
-              .child(t("settings.scopeAll"));
-          })()
+              .child(t("settings.scopeAll")),
+            {
+              id: "set-scope-all",
+              label: t("settings.scopeAll"),
+              selected: isAll,
+              onClick: (_e, c2) => this.selectTargetScope(null, c2),
+            }
+          )
         )
         .children(
           machines.map((m) => {
             const on = this._targetScope === m.scope;
             const ovCnt = this.countTotalOverridesCached(m.scope);
             const scopeTabId = `set-scope-${m.machineName || "local"}`;
-            qaNode({
-              id: scopeTabId,
-              role: "tab",
-              label: m.label,
-              selected: on,
-              handlers: {
-                onClick: (_act, c2) => this.selectTargetScope(m.scope, c2),
-              },
-            });
-            return h_flex()
-              .id(scopeTabId)
-              .h_full()
-              .px(9)
-              .gap(5)
-              .bg(on ? c.selected : "#00000000")
-              .items_center()
-              .cursor_pointer()
-              .hover((sh) => {
-                if (!on) sh.bg(c.hover);
-              })
-              .on_click((_e, c2) => this.selectTargetScope(m.scope, c2))
-              .child(
-                div()
-                  .w(5)
-                  .h(5)
-                  .rounded_full()
-                  .bg(m.online ? c.done : c.blocked)
-              )
-              .child(
-                div()
-                  .text_size(UI.fsMeta)
-                  .font_medium()
-                  .text_color(on ? c.fg : c.muted)
-                  .child(m.label)
-              )
-              .when(ovCnt > 0, (el) =>
-                el.child(div().text_size(UI.fsMeta).font_semibold().text_color(c.indigo).child(`·${ovCnt}`))
-              );
+            return zedTab(
+              h_flex()
+                .h_full()
+                .px(9)
+                .gap(5)
+                .bg(on ? c.selected : "#00000000")
+                .items_center()
+                .hover((sh) => {
+                  if (!on) sh.bg(c.hover);
+                })
+                .child(
+                  div()
+                    .w(5)
+                    .h(5)
+                    .rounded_full()
+                    .bg(m.online ? c.done : c.blocked)
+                )
+                .child(
+                  div()
+                    .text_size(UI.fsMeta)
+                    .font_medium()
+                    .text_color(on ? c.fg : c.muted)
+                    .child(m.label)
+                )
+                .when(ovCnt > 0, (el) =>
+                  el.child(div().text_size(UI.fsMeta).font_semibold().text_color(c.indigo).child(`·${ovCnt}`))
+                ),
+              {
+                id: scopeTabId,
+                label: m.label,
+                selected: on,
+                onClick: (_e, c2) => this.selectTargetScope(m.scope, c2),
+              }
+            );
           })
         );
     }
@@ -1220,21 +1212,8 @@ export default class KeepSettings extends View {
       .relative()
       .flex_none()
       .child(
-        (() => {
-          qaNode({
-            id: "set-scope-dd-btn",
-            role: "button",
-            label: ddLabel,
-            meta: { expanded: this.machineMenuOpen },
-            handlers: {
-              onClick: (_act, c2) => {
-                this.machineMenuOpen = !this.machineMenuOpen;
-                c2.notify();
-              },
-            },
-          });
-          return h_flex()
-            .id("set-scope-dd-btn")
+        zedInteractive(
+          h_flex()
             .h(30)
             .px(10)
             .gap(7)
@@ -1242,12 +1221,7 @@ export default class KeepSettings extends View {
             .border_1()
             .border_color(this.machineMenuOpen ? c.focusBorder : c.borderSubtle)
             .items_center()
-            .cursor_pointer()
             .hover((sh) => sh.bg(c.hover))
-            .on_click((_e, c2) => {
-              this.machineMenuOpen = !this.machineMenuOpen;
-              c2.notify();
-            })
             .when(Boolean(curObj), (el) =>
               el.child(
                 div()
@@ -1264,8 +1238,18 @@ export default class KeepSettings extends View {
                 .w(12)
                 .h(12)
                 .text_color(c.muted)
-            );
-        })()
+            ),
+          {
+            id: "set-scope-dd-btn",
+            role: "button",
+            label: ddLabel,
+            meta: { expanded: this.machineMenuOpen },
+            onClick: (_e, c2) => {
+              this.machineMenuOpen = !this.machineMenuOpen;
+              c2.notify();
+            },
+          }
+        )
       );
   }
 
@@ -1274,7 +1258,6 @@ export default class KeepSettings extends View {
     if (!this.machineMenuOpen || machines.length <= 3) return null;
     const isAll = !this._targetScope;
 
-    qaScroll("set-scope-dd-scroll", this.ddScroll);
     return div()
       .id("set-scope-dd-menu")
       .w(280)
@@ -1282,120 +1265,113 @@ export default class KeepSettings extends View {
       .border_1()
       .border_color(c.floatEdge)
       .child(
-        v_flex()
-          .id("set-scope-dd-scroll")
-          .max_h(260)
-          .overflow_y_scrollbar()
-          .when(Boolean(this.ddScroll), (el) => el.track_scroll(this.ddScroll!))
-          .child(
-            (() => {
-              qaNode({
-                id: "set-scope-dd-all",
-                role: "row",
-                label: t("settings.scopeAllFull"),
-                selected: isAll,
-                handlers: {
-                  onClick: (_act, c2) => this.selectTargetScope(null, c2),
-                },
-              });
-              return h_flex()
-                .id("set-scope-dd-all")
-                .w_full()
-                .px(12)
-                .py(8)
-                .gap(8)
-                .bg(isAll ? c.selected : "#00000000")
-                .border_b(1)
-                .border_color(c.borderSubtle)
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover((sh) => {
-                  if (!isAll) sh.bg(c.hover);
-                })
-                .on_click((_e, c2) => this.selectTargetScope(null, c2))
-                .child(
-                  v_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(2)
-                    .child(
-                      div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.scopeAllFull"))
-                    )
-                    .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.scopeAllHint")))
-                )
-                .when(isAll, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.accentText)));
-            })()
-          )
-          .children(
-            machines.map((m) => {
-              const on = this._targetScope === m.scope;
-              const ovCnt = this.countTotalOverridesCached(m.scope);
-              const ddRowId = `set-scope-dd-${m.machineName || "local"}`;
-              qaNode({
-                id: ddRowId,
-                role: "row",
-                label: m.label,
-                selected: on,
-                handlers: {
-                  onClick: (_act, c2) => this.selectTargetScope(m.scope, c2),
-                },
-              });
-              return h_flex()
-                .id(ddRowId)
-                .w_full()
-                .px(12)
-                .py(8)
-                .gap(8)
-                .bg(on ? c.selected : "#00000000")
-                .border_b(1)
-                .border_color(c.borderSubtle)
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover((sh) => {
-                  if (!on) sh.bg(c.hover);
-                })
-                .on_click((_e, c2) => this.selectTargetScope(m.scope, c2))
-                .child(
+        zedScrollRegion(
+          v_flex()
+            .max_h(260)
+            .overflow_y_scrollbar()
+            .child(
+              zedListRow(
+                h_flex()
+                  .w_full()
+                  .px(12)
+                  .py(8)
+                  .gap(8)
+                  .bg(isAll ? c.selected : "#00000000")
+                  .border_b(1)
+                  .border_color(c.borderSubtle)
+                  .items_center()
+                  .justify_between()
+                  .hover((sh) => {
+                    if (!isAll) sh.bg(c.hover);
+                  })
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(2)
+                      .child(
+                        div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.scopeAllFull"))
+                      )
+                      .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.scopeAllHint")))
+                  )
+                  .when(isAll, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.accentText))),
+                {
+                  id: "set-scope-dd-all",
+                  label: t("settings.scopeAllFull"),
+                  selected: isAll,
+                  onClick: (_e, c2) => this.selectTargetScope(null, c2),
+                }
+              )
+            )
+            .children(
+              machines.map((m) => {
+                const on = this._targetScope === m.scope;
+                const ovCnt = this.countTotalOverridesCached(m.scope);
+                const ddRowId = `set-scope-dd-${m.machineName || "local"}`;
+                return zedListRow(
                   h_flex()
-                    .flex_1()
-                    .min_w(0)
+                    .w_full()
+                    .px(12)
+                    .py(8)
                     .gap(8)
+                    .bg(on ? c.selected : "#00000000")
+                    .border_b(1)
+                    .border_color(c.borderSubtle)
                     .items_center()
+                    .justify_between()
+                    .hover((sh) => {
+                      if (!on) sh.bg(c.hover);
+                    })
                     .child(
-                      div()
-                        .w(6)
-                        .h(6)
-                        .rounded_full()
-                        .bg(m.online ? c.done : c.blocked)
-                    )
-                    .child(
-                      v_flex()
+                      h_flex()
                         .flex_1()
                         .min_w(0)
-                        .gap(1)
+                        .gap(8)
+                        .items_center()
                         .child(
-                          flexTruncateText(m.label, {
-                            size: UI.fsControl,
-                            weight: on ? "semibold" : "medium",
-                            color: c.fg,
-                            flex: false,
-                          })
+                          div()
+                            .w(6)
+                            .h(6)
+                            .rounded_full()
+                            .bg(m.online ? c.done : c.blocked)
                         )
                         .child(
-                          flexTruncateText(
-                            ovCnt > 0
-                              ? `${m.hostLabel} · ${t("settings.scopeBadgeCustomCount", { count: ovCnt })}`
-                              : m.hostLabel,
-                            { size: UI.fsMeta, color: c.dim, flex: false }
-                          )
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(1)
+                            .child(
+                              flexTruncateText(m.label, {
+                                size: UI.fsControl,
+                                weight: on ? "semibold" : "medium",
+                                color: c.fg,
+                                flex: false,
+                              })
+                            )
+                            .child(
+                              flexTruncateText(
+                                ovCnt > 0
+                                  ? `${m.hostLabel} · ${t("settings.scopeBadgeCustomCount", { count: ovCnt })}`
+                                  : m.hostLabel,
+                                { size: UI.fsMeta, color: c.dim, flex: false }
+                              )
+                            )
                         )
                     )
-                )
-                .when(on, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.accentText)));
-            })
-          )
+                    .when(on, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.accentText))),
+                  {
+                    id: ddRowId,
+                    label: m.label,
+                    selected: on,
+                    onClick: (_e, c2) => this.selectTargetScope(m.scope, c2),
+                  }
+                );
+              })
+            ),
+          "set-scope-dd-scroll",
+          this.ddScroll,
+          { trackScroll: true }
+        )
       );
   }
 
@@ -1822,60 +1798,54 @@ export default class KeepSettings extends View {
         .children(
           SIDEBAR_PRESETS.map((p) => {
             const on = activeSidebarPreset === p.id;
-            qaNode({
-              id: `set-preset-sidebar-${p.id}`,
-              role: "button",
-              label: t(p.titleKey),
-              selected: on,
-              handlers: {
-                onClick: (_act, c2) => {
+            return zedInteractive(
+              v_flex()
+                .relative()
+                .flex_1()
+                .min_w(0)
+                .p(8)
+                .gap(8)
+                .bg(on ? c.accentSurface : c.chrome)
+                .border_1()
+                .border_color(on ? c.accent : c.borderSubtle)
+                .hover((sh) => {
+                  if (!on) sh.bg(c.hover);
+                })
+                .child(this.renderMiniSidebarPreview(c, p.id))
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6)
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(1)
+                        .child(
+                          flexTruncateText(t(p.titleKey), {
+                            size: UI.fsControl,
+                            weight: "semibold",
+                            color: c.fg,
+                            flex: false,
+                          })
+                        )
+                        .child(flexTruncateText(t(p.subKey), { size: UI.fsMeta, color: c.dim, flex: false }))
+                    )
+                    .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
+                ),
+              {
+                id: `set-preset-sidebar-${p.id}`,
+                role: "button",
+                label: t(p.titleKey),
+                selected: on,
+                onClick: (_e, c2) => {
                   updateSettings(p.patch);
                   c2.notify();
                 },
-              },
-            });
-            return v_flex()
-              .id(`set-preset-sidebar-${p.id}`)
-              .relative()
-              .flex_1()
-              .min_w(0)
-              .p(8)
-              .gap(8)
-              .bg(on ? c.accentSurface : c.chrome)
-              .border_1()
-              .border_color(on ? c.accent : c.borderSubtle)
-              .cursor_pointer()
-              .hover((sh) => {
-                if (!on) sh.bg(c.hover);
-              })
-              .on_click((_e, c2) => {
-                updateSettings(p.patch);
-                c2.notify();
-              })
-              .child(this.renderMiniSidebarPreview(c, p.id))
-              .child(
-                h_flex()
-                  .w_full()
-                  .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(
-                    v_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(1)
-                      .child(
-                        flexTruncateText(t(p.titleKey), {
-                          size: UI.fsControl,
-                          weight: "semibold",
-                          color: c.fg,
-                          flex: false,
-                        })
-                      )
-                      .child(flexTruncateText(t(p.subKey), { size: UI.fsMeta, color: c.dim, flex: false }))
-                  )
-                  .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
-              );
+              }
+            );
           })
         ),
     });
@@ -2424,59 +2394,53 @@ export default class KeepSettings extends View {
         .children(
           POLICY_PRESETS.map((p) => {
             const on = activePolicy === p.id;
-            qaNode({
-              id: `set-preset-policy-${p.id}`,
-              role: "button",
-              label: t(p.titleKey),
-              selected: on,
-              handlers: {
-                onClick: (_act, c2) => {
+            return zedInteractive(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .p(8)
+                .gap(8)
+                .bg(on ? c.accentSurface : c.chrome)
+                .border_1()
+                .border_color(on ? c.accent : c.borderSubtle)
+                .hover((sh) => {
+                  if (!on) sh.bg(c.hover);
+                })
+                .child(this.renderMiniPolicyDiagram(c, p.id))
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6)
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(1)
+                        .child(
+                          flexTruncateText(t(p.titleKey), {
+                            size: UI.fsControl,
+                            weight: "semibold",
+                            color: c.fg,
+                            flex: false,
+                          })
+                        )
+                        .child(flexTruncateText(t(p.subKey), { size: UI.fsMeta, color: c.dim, flex: false }))
+                    )
+                    .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
+                ),
+              {
+                id: `set-preset-policy-${p.id}`,
+                role: "button",
+                label: t(p.titleKey),
+                selected: on,
+                onClick: (_e, c2) => {
                   updateScopeSettings(this._targetScope, p.patch);
                   c2.notify();
                 },
-              },
-            });
-            return v_flex()
-              .id(`set-preset-policy-${p.id}`)
-              .flex_1()
-              .min_w(0)
-              .p(8)
-              .gap(8)
-              .bg(on ? c.accentSurface : c.chrome)
-              .border_1()
-              .border_color(on ? c.accent : c.borderSubtle)
-              .cursor_pointer()
-              .hover((sh) => {
-                if (!on) sh.bg(c.hover);
-              })
-              .on_click((_e, c2) => {
-                updateScopeSettings(this._targetScope, p.patch);
-                c2.notify();
-              })
-              .child(this.renderMiniPolicyDiagram(c, p.id))
-              .child(
-                h_flex()
-                  .w_full()
-                  .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(
-                    v_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(1)
-                      .child(
-                        flexTruncateText(t(p.titleKey), {
-                          size: UI.fsControl,
-                          weight: "semibold",
-                          color: c.fg,
-                          flex: false,
-                        })
-                      )
-                      .child(flexTruncateText(t(p.subKey), { size: UI.fsMeta, color: c.dim, flex: false }))
-                  )
-                  .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
-              );
+              }
+            );
           })
         ),
     });
@@ -2790,7 +2754,7 @@ export default class KeepSettings extends View {
           this.animatedReveal(
             "set-snz-quick-reveal",
             presets.length < 8 || snzHasOverride,
-            withQaCollapsed(!(presets.length < 8 || snzHasOverride), () =>
+            zedDisclosureBody(presets.length < 8 || snzHasOverride, () =>
               h_flex()
                 .w_full()
                 .px(14)
@@ -3235,7 +3199,7 @@ export default class KeepSettings extends View {
           this.animatedReveal(
             "set-wc-custom-reveal",
             wc.mode === "custom" || Boolean(this._targetScope && this.scopeOnlyOverrides),
-            withQaCollapsed(!(wc.mode === "custom" || Boolean(this._targetScope && this.scopeOnlyOverrides)), () =>
+            zedDisclosureBody(wc.mode === "custom" || Boolean(this._targetScope && this.scopeOnlyOverrides), () =>
               this._bodyWidth >= 700 && triggerRows.length > 0 && safetyRows.length > 0
                 ? h_flex()
                     .w_full()
@@ -4407,7 +4371,7 @@ export default class KeepSettings extends View {
               this.animatedReveal(
                 `set-m-rm-confirm-${m.name}`,
                 askRm && !busy,
-                withQaCollapsed(!(askRm && !busy), () =>
+                zedDisclosureBody(askRm && !busy, () =>
                   h_flex()
                     .w_full()
                     .justify_between()
@@ -4964,7 +4928,6 @@ export default class KeepSettings extends View {
           setQaScopeMeta(this._scope, {
             busy: Boolean(anyMachineBusy || this._agentProbeInFlight || this._rc?.state?.cleanupRunning),
           });
-          qaScroll(`set-body-scroll-${this._tab}`, this.tabScrolls[this._tab]);
 
           return zedDialogFrame(c, {
             id: "keep-settings-card",
@@ -5020,16 +4983,40 @@ export default class KeepSettings extends View {
                       .children(
                         SETTINGS_TABS.map((item) => {
                           const on = this._tab === item.id;
-                          qaNode({
-                            id: `set-nav-${item.id}`,
-                            role: "tab",
-                            label: t(item.labelKey),
-                            selected: on,
-                            handlers: {
-                              onClick: (_act, c2) => {
+                          return zedTab(
+                            h_flex()
+                              .px(11)
+                              .py(6)
+                              .gap(6)
+                              .bg(on ? c.selected : "#00000000")
+                              .border_b(2)
+                              .border_color(on ? c.accent : "#00000000")
+                              .items_center()
+                              .hover((sh) => {
+                                if (!on) sh.bg(c.hover);
+                              })
+                              .child(
+                                svg(I(item.icon))
+                                  .w(14)
+                                  .h(14)
+                                  .flex_none()
+                                  .text_color(on ? c.accentText : c.muted)
+                              )
+                              .child(
+                                div()
+                                  .text_size(UI.fsControl)
+                                  .font_weight(on ? 600 : 500)
+                                  .text_color(on ? c.fg : c.muted)
+                                  .child(t(item.labelKey))
+                              ),
+                            {
+                              id: `set-nav-${item.id}`,
+                              label: t(item.labelKey),
+                              selected: on,
+                              onClick: (_e, c2) => {
                                 if (!isKeepLayoutActive()) {
                                   this._keepLayoutRequired = true;
-                                  c2?.notify?.();
+                                  c2.notify();
                                   return;
                                 }
                                 this.machineMenuOpen = false;
@@ -5041,110 +5028,62 @@ export default class KeepSettings extends View {
                                     if (!isClosed()) c3.notify();
                                   });
                                 }
-                                c2?.notify?.();
-                              },
-                            },
-                          });
-                          return h_flex()
-                            .id(`set-nav-${item.id}`)
-                            .px(11)
-                            .py(6)
-                            .gap(6)
-                            .bg(on ? c.selected : "#00000000")
-                            .border_b(2)
-                            .border_color(on ? c.accent : "#00000000")
-                            .items_center()
-                            .cursor_pointer()
-                            .hover((sh) => {
-                              if (!on) sh.bg(c.hover);
-                            })
-                            .on_click((_e, c2) => {
-                              if (!isKeepLayoutActive()) {
-                                this._keepLayoutRequired = true;
                                 c2.notify();
-                                return;
-                              }
-                              this.machineMenuOpen = false;
-                              this._tab = item.id;
-                              if (item.id === "system") {
-                                this._scope?.spawn(async (c3, isClosed) => {
-                                  await refreshMachinesList();
-                                  if (!this.agentsLoaded) await this.refreshAgentsCheck();
-                                  if (!isClosed()) c3.notify();
-                                });
-                              }
-                              c2.notify();
-                            })
-                            .child(
-                              svg(I(item.icon))
-                                .w(14)
-                                .h(14)
-                                .flex_none()
-                                .text_color(on ? c.accentText : c.muted)
-                            )
-                            .child(
-                              div()
-                                .text_size(UI.fsControl)
-                                .font_weight(on ? 600 : 500)
-                                .text_color(on ? c.fg : c.muted)
-                                .child(t(item.labelKey))
-                            );
+                              },
+                            }
+                          );
                         })
                       )
                   )
                   .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
               )
               .child(
-                div()
-                  .id(`set-body-scroll-${this._tab}`)
-                  .flex_1()
-                  .min_h(0)
-                  .w_full()
-                  .bg(c.chrome)
-                  .overflow_y_scrollbar()
-                  .when(Boolean(this.tabScrolls[this._tab]), (el) => el.track_scroll(this.tabScrolls[this._tab]))
-                  .child(
-                    div()
-                      .id(`set-body-inner-${this._tab}`)
-                      .w_full()
-                      .p(16)
-                      .on_size_change((sz, c2) => {
-                        if (this._closed || !sz) return;
-                        const zoom = Number(hostSettings?.()?.zoom) || 1;
-                        const nextW = Math.ceil(sz.width / zoom);
-                        if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
-                          this._bodyWidth = nextW;
-                          c2?.notify?.();
-                        }
-                      })
-                      .child(bodyEl)
-                  )
+                zedScrollRegion(
+                  div()
+                    .flex_1()
+                    .min_h(0)
+                    .w_full()
+                    .bg(c.chrome)
+                    .overflow_y_scrollbar()
+                    .child(
+                      div()
+                        .id(`set-body-inner-${this._tab}`)
+                        .w_full()
+                        .p(16)
+                        .on_size_change((sz, c2) => {
+                          if (this._closed || !sz) return;
+                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          const nextW = Math.ceil(sz.width / zoom);
+                          if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
+                            this._bodyWidth = nextW;
+                            c2?.notify?.();
+                          }
+                        })
+                        .child(bodyEl)
+                    ),
+                  `set-body-scroll-${this._tab}`,
+                  this.tabScrolls[this._tab],
+                  { trackScroll: true }
+                )
               )
               .when(Boolean(ddMenu), (el) =>
                 el
                   .child(
-                    (() => {
-                      qaNode({
-                        id: "set-scope-dd-backdrop",
-                        role: "button",
-                        label: "Close scope menu",
-                        handlers: {
-                          onClick: (_act, c2) => {
-                            this.machineMenuOpen = false;
-                            c2?.notify?.();
-                          },
-                        },
-                      });
-                      return div()
-                        .id("set-scope-dd-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down("left", (_e, c2) => {
-                          c2.stop_propagation();
-                          this.machineMenuOpen = false;
-                          c2.notify();
-                        });
-                    })()
+                    zedInteractive(div().absolute().inset_0(), {
+                      id: "set-scope-dd-backdrop",
+                      role: "button",
+                      label: "Close scope menu",
+                      cursorPointer: false,
+                      stopProp: true,
+                      onMouseDownLeft: (_e, c2) => {
+                        this.machineMenuOpen = false;
+                        c2.notify();
+                      },
+                      onClick: (_e, c2) => {
+                        this.machineMenuOpen = false;
+                        c2?.notify?.();
+                      },
+                    })
                   )
                   .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
               ),

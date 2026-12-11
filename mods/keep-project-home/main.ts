@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import { agents, checking, nextCommand, panes, spaces, terminals } from "herdr";
 import type { Color, KeepCx, KeepUiState, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -25,10 +25,10 @@ import {
   isInputFocused,
   anyInputFocused,
   flexTruncateText,
-  qaNode,
-  qaInput,
-  qaScroll,
-  qaFocus,
+  zedInteractive,
+  zedTab,
+  zedScrollRegion,
+  zedInputField,
   setQaScopeMeta,
   zedBtn,
   zedIconBtn,
@@ -1220,185 +1220,182 @@ export default class KeepProjectHome extends View {
                   .items_center()
                   .flex_wrap()
                   .children([
-                    (() => {
-                      const onFilterAll = (_e: any, c2: any) => {
-                        this.threadHostFilter = "all";
-                        this.popIdx = 0;
-                        c2?.notify?.();
-                      };
-                      qaNode({
-                        id: "ph-th-filter-all",
-                        role: "button",
-                        label: t("projectHome.allHosts"),
-                        selected: this.threadHostFilter === "all",
-                        handlers: { onClick: onFilterAll },
-                      });
-                      return h_flex()
-                        .id("ph-th-filter-all")
+                    zedInteractive(
+                      h_flex()
                         .h(24)
                         .px(8)
                         .items_center()
                         .bg(this.threadHostFilter === "all" ? c.selected : "#00000000")
-                        .cursor_pointer()
                         .hover((sh) => {
                           if (this.threadHostFilter !== "all") sh.bg(c.hover);
                         })
-                        .on_click(onFilterAll)
-                        .child(div().text_size(UI.fsMeta).text_color(c.fg).child(t("projectHome.allHosts")));
-                    })(),
+                        .child(div().text_size(UI.fsMeta).text_color(c.fg).child(t("projectHome.allHosts"))),
+                      {
+                        id: "ph-th-filter-all",
+                        role: "button",
+                        label: t("projectHome.allHosts"),
+                        selected: this.threadHostFilter === "all",
+                        onClick: (_e, c2) => {
+                          this.threadHostFilter = "all";
+                          this.popIdx = 0;
+                          c2?.notify?.();
+                        },
+                      }
+                    ),
                     ...proj.bindings.map((bd) => {
                       const on = this.threadHostFilter === bd.bindingKey;
                       const lbl = formatBindingLabel(bd, proj.bindings);
                       const fId = `ph-th-filter-${bd.bindingKey}`;
-                      const onFilterBd = (_e: any, c2: any) => {
-                        this.threadHostFilter = bd.bindingKey;
-                        this.popIdx = 0;
-                        c2?.notify?.();
-                      };
-                      qaNode({
-                        id: fId,
-                        role: "button",
-                        label: lbl,
-                        selected: on,
-                        handlers: { onClick: onFilterBd },
-                      });
-                      return h_flex()
-                        .id(fId)
-                        .h(24)
-                        .px(8)
-                        .items_center()
-                        .bg(on ? c.selected : "#00000000")
-                        .cursor_pointer()
-                        .hover((sh) => {
-                          if (!on) sh.bg(c.hover);
-                        })
-                        .on_click(onFilterBd)
-                        .child(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(on ? c.fg : c.muted)
-                            .child(lbl)
-                        );
+                      return zedInteractive(
+                        h_flex()
+                          .h(24)
+                          .px(8)
+                          .items_center()
+                          .bg(on ? c.selected : "#00000000")
+                          .hover((sh) => {
+                            if (!on) sh.bg(c.hover);
+                          })
+                          .child(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(on ? c.fg : c.muted)
+                              .child(lbl)
+                          ),
+                        {
+                          id: fId,
+                          role: "button",
+                          label: lbl,
+                          selected: on,
+                          onClick: (_e, c2) => {
+                            this.threadHostFilter = bd.bindingKey;
+                            this.popIdx = 0;
+                            c2?.notify?.();
+                          },
+                        }
+                      );
                     }),
                   ]),
               ]
             : []),
-          v_flex()
-            .id("ph-pop-threads-scroll")
-            .track_scroll(this.popScroll)
-            .max_h(232)
-            .overflow_y_scrollbar()
-            .children(
-              filtered.length === 0
-                ? [
-                    div()
-                      .px(12)
-                      .py(14)
-                      .text_size(UI.fsSub)
-                      .text_color(c.dim)
-                      .child(t("projectHome.emptyThreadsForHost")),
-                  ]
-                : filtered.map((row, idx) => {
-                    const def = AGENT_DEFS[row.agent]
-                      ? agentMeta(row.agent, c)
-                      : {
-                          id: row.agent,
-                          name: t("newThread.shell"),
-                          icon: I("terminal"),
-                          tint: true,
-                          color: c.muted,
-                        };
-                    const dotColor = row.urgent ? c.blocked : row.status === "working" ? c.working : c.dim;
-                    const rowBinding = proj.bindings.find((b) => b.bindingKey === row.bindingKey) || null;
-                    const rowHostLabel = rowBinding
-                      ? formatBindingLabel(rowBinding, proj.bindings)
-                      : formatHostLabel(row.machine);
-                    const kbdHi = this.popover === "threads" && this.popIdx === idx;
-                    const isDimmed = row.settled || row.snoozed || (row.isUntitled && !row.promotedBranchTitle);
-                    return zedRailRow(c, {
-                      id: `ph-th-${row.tabId}`,
-                      bg: kbdHi ? c.hover : "#00000000",
-                      hoverBg: c.hover,
-                      minH: 34,
-                      px: 10,
-                      py: 5,
-                      gap: 8,
-                      onClick: (_e, c2) => {
-                        this.popover = null;
-                        selectThread(row.tabId);
-                        c2.notify();
-                      },
-                      child: h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(7)
-                            .items_center()
-                            .child(div().w(6).h(6).rounded_full().flex_none().bg(dotColor))
-                            .child(renderAgentIcon(def, 13, { c }))
-                            .child(
-                              v_flex()
-                                .flex_1()
-                                .min_w(0)
-                                .gap(1)
-                                .child(
-                                  flexTruncateText(row.title, {
-                                    size: UI.fsControl,
-                                    color: isDimmed ? c.dim : c.fg,
-                                    fontFamily: row.promotedBranchTitle ? hostCodeFont().family : null,
-                                  })
-                                )
-                                .when(Boolean(row.promotedBranchTitle ? row.untitledSubLabel : row.branch), (el) =>
-                                  el.child(
-                                    flexTruncateText((row.promotedBranchTitle ? row.untitledSubLabel : row.branch)!, {
-                                      size: UI.fsMeta,
-                                      color: c.dim,
-                                      fontFamily: row.promotedBranchTitle ? null : hostCodeFont().family,
+          zedScrollRegion(
+            v_flex()
+              .max_h(232)
+              .overflow_y_scrollbar()
+              .children(
+                filtered.length === 0
+                  ? [
+                      div()
+                        .px(12)
+                        .py(14)
+                        .text_size(UI.fsSub)
+                        .text_color(c.dim)
+                        .child(t("projectHome.emptyThreadsForHost")),
+                    ]
+                  : filtered.map((row, idx) => {
+                      const def = AGENT_DEFS[row.agent]
+                        ? agentMeta(row.agent, c)
+                        : {
+                            id: row.agent,
+                            name: t("newThread.shell"),
+                            icon: I("terminal"),
+                            tint: true,
+                            color: c.muted,
+                          };
+                      const dotColor = row.urgent ? c.blocked : row.status === "working" ? c.working : c.dim;
+                      const rowBinding = proj.bindings.find((b) => b.bindingKey === row.bindingKey) || null;
+                      const rowHostLabel = rowBinding
+                        ? formatBindingLabel(rowBinding, proj.bindings)
+                        : formatHostLabel(row.machine);
+                      const kbdHi = this.popover === "threads" && this.popIdx === idx;
+                      const isDimmed = row.settled || row.snoozed || (row.isUntitled && !row.promotedBranchTitle);
+                      return zedRailRow(c, {
+                        id: `ph-th-${row.tabId}`,
+                        bg: kbdHi ? c.hover : "#00000000",
+                        hoverBg: c.hover,
+                        minH: 34,
+                        px: 10,
+                        py: 5,
+                        gap: 8,
+                        onClick: (_e, c2) => {
+                          this.popover = null;
+                          selectThread(row.tabId);
+                          c2.notify();
+                        },
+                        child: h_flex()
+                          .w_full()
+                          .items_center()
+                          .justify_between()
+                          .gap(8)
+                          .child(
+                            h_flex()
+                              .flex_1()
+                              .min_w(0)
+                              .gap(7)
+                              .items_center()
+                              .child(div().w(6).h(6).rounded_full().flex_none().bg(dotColor))
+                              .child(renderAgentIcon(def, 13, { c }))
+                              .child(
+                                v_flex()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .gap(1)
+                                  .child(
+                                    flexTruncateText(row.title, {
+                                      size: UI.fsControl,
+                                      color: isDimmed ? c.dim : c.fg,
+                                      fontFamily: row.promotedBranchTitle ? hostCodeFont().family : null,
                                     })
                                   )
+                                  .when(Boolean(row.promotedBranchTitle ? row.untitledSubLabel : row.branch), (el) =>
+                                    el.child(
+                                      flexTruncateText((row.promotedBranchTitle ? row.untitledSubLabel : row.branch)!, {
+                                        size: UI.fsMeta,
+                                        color: c.dim,
+                                        fontFamily: row.promotedBranchTitle ? null : hostCodeFont().family,
+                                      })
+                                    )
+                                  )
+                              )
+                          )
+                          .child(
+                            h_flex()
+                              .flex_none()
+                              .gap(5)
+                              .items_center()
+                              .when(Boolean(row.urgent && row.attentionReason), (el) =>
+                                el.child(
+                                  zedPill(c, {
+                                    label: row.attentionReason!,
+                                    tone: "blocked",
+                                    size: "xs",
+                                    maxW: 90,
+                                  })
                                 )
-                            )
-                        )
-                        .child(
-                          h_flex()
-                            .flex_none()
-                            .gap(5)
-                            .items_center()
-                            .when(Boolean(row.urgent && row.attentionReason), (el) =>
-                              el.child(
-                                zedPill(c, {
-                                  label: row.attentionReason!,
-                                  tone: "blocked",
-                                  size: "xs",
-                                  maxW: 90,
-                                })
                               )
-                            )
-                            .when(buckets.hasMultiHostThreads, (el) =>
-                              el.child(
-                                zedPill(c, {
-                                  label: rowHostLabel,
-                                  tone: "neutral",
-                                  surface: "raised",
-                                  size: "xs",
-                                  maxW: 96,
-                                })
+                              .when(buckets.hasMultiHostThreads, (el) =>
+                                el.child(
+                                  zedPill(c, {
+                                    label: rowHostLabel,
+                                    tone: "neutral",
+                                    surface: "raised",
+                                    size: "xs",
+                                    maxW: 96,
+                                  })
+                                )
                               )
-                            )
-                            .when(Boolean(row.updatedAt), (el) =>
-                              el.child(
-                                div().text_size(UI.fsMeta).text_color(c.muted).child(formatRelativeAge(row.updatedAt))
+                              .when(Boolean(row.updatedAt), (el) =>
+                                el.child(
+                                  div().text_size(UI.fsMeta).text_color(c.muted).child(formatRelativeAge(row.updatedAt))
+                                )
                               )
-                            )
-                        ),
-                    });
-                  })
-            ),
+                          ),
+                      });
+                    })
+              ),
+            "ph-pop-threads-scroll",
+            this.popScroll,
+            { qaId: "ph-pop-scroll", trackScroll: true }
+          ),
         ]),
     });
   }
@@ -1533,58 +1530,56 @@ export default class KeepProjectHome extends View {
           .min_w(0)
           .h(36)
           .child(
-            h_flex()
-              .id("ph-trigger-base")
-              .size_full()
-              .px(10)
-              .gap(7)
-              .items_center()
-              .justify_between()
-              .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
-              .when(baseOpen, (el) => el.border_b(2).border_color(c.focusBorder))
-              .when(isOnline, (el) => {
-                const onBaseClick = (_e: any, c2: any) => {
+            zedInteractive(
+              h_flex()
+                .size_full()
+                .px(10)
+                .gap(7)
+                .items_center()
+                .justify_between()
+                .bg(!isOnline ? c.chrome : baseOpen ? c.selected : c.raised)
+                .when(baseOpen, (el) => el.border_b(2).border_color(c.focusBorder))
+                .when(isOnline, (el) =>
+                  el.hover((sh) => {
+                    if (!baseOpen) sh.bg(c.hover);
+                  })
+                )
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(7)
+                    .items_center()
+                    .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                    .child(
+                      flexTruncateText(resolvedBase, {
+                        size: UI.fsControl,
+                        weight: "medium",
+                        color: isOnline ? c.fg : c.dim,
+                        fontFamily: hostCodeFont().family,
+                      })
+                    )
+                )
+                .child(
+                  svg(I(baseOpen ? "chevron-up" : "chevron-down"))
+                    .w(11)
+                    .h(11)
+                    .flex_none()
+                    .text_color(c.dim)
+                ),
+              {
+                id: "ph-trigger-base",
+                role: "button",
+                label: resolvedBase,
+                enabled: isOnline,
+                cursorPointer: isOnline,
+                onClick: (_e, c2) => {
                   this.popover = this.popover === "base" ? null : "base";
                   this.popIdx = 0;
                   c2?.notify?.();
-                };
-                qaNode({
-                  id: "ph-trigger-base",
-                  role: "button",
-                  label: resolvedBase,
-                  enabled: isOnline,
-                  handlers: { onClick: onBaseClick },
-                });
-                return el
-                  .cursor_pointer()
-                  .hover((sh) => {
-                    if (!baseOpen) sh.bg(c.hover);
-                  })
-                  .on_click(onBaseClick);
-              })
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(7)
-                  .items_center()
-                  .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
-                  .child(
-                    flexTruncateText(resolvedBase, {
-                      size: UI.fsControl,
-                      weight: "medium",
-                      color: isOnline ? c.fg : c.dim,
-                      fontFamily: hostCodeFont().family,
-                    })
-                  )
-              )
-              .child(
-                svg(I(baseOpen ? "chevron-up" : "chevron-down"))
-                  .w(11)
-                  .h(11)
-                  .flex_none()
-                  .text_color(c.dim)
-              )
+                },
+              }
+            )
           );
       };
 
@@ -1752,128 +1747,106 @@ export default class KeepProjectHome extends View {
       const canEscapeClose = Boolean(
         getState().ui.projectHomePrevTabId || spaces().some((sp) => Array.isArray(sp?.tabs) && sp.tabs.length > 0)
       );
-      qaScroll("ph-pop-scroll", this.popScroll);
-      qaFocus("keep-project-home-root", this.handle, cx, { role: "region", label: proj.name });
-      qaNode({
-        id: "keep-project-home-root",
-        role: "region",
-        label: proj.name,
-        handlers: {
-          onFocus: () => this.handle?.focus?.(),
-          onKey: (key, c2) => {
-            const k = String(key || "").toLowerCase();
-            if (k === "escape") {
+
+      return zedInteractive(
+        v_flex()
+          .size_full()
+          .bg(c.canvas)
+          .relative()
+          .on_size_change((sz, c2) => {
+            const w = Math.round(Number(sz?.width) || 0);
+            const h = Math.round(Number(sz?.height) || 0);
+            if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
+              this._viewW = w;
+              this._viewH = h;
+              c2?.notify?.();
+            }
+          }),
+        {
+          id: "keep-project-home-root",
+          role: "region",
+          label: proj.name,
+          focusHandle: this.handle,
+          cx,
+          cursorPointer: false,
+          onKeyDown: (e, c2) => {
+            const nk = normalizeKey(e);
+            const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
+
+            if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
+              c2?.stop_propagation?.();
+              const nextMode = mode === "worktree" ? "local" : "worktree";
+              setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
+              this.popover = null;
+              this.popIdx = 0;
+              c2?.notify?.();
+              return;
+            }
+            if (nk.key === "escape") {
+              c2?.stop_propagation?.();
               if (this.popover) {
                 this.popover = null;
                 this.popIdx = 0;
-              } else if (activeInput.value()) {
-                activeInput.set_value("");
-              } else if (canEscapeClose) {
-                closeProjectHome();
+                c2?.notify?.();
+                return;
               }
-              c2?.notify?.();
-            } else if (k === "enter" && !this.popover && isOnline && !this._submitting) {
-              this.launch(c2);
+              if (activeInput.value()) {
+                activeInput.set_value("");
+                c2?.notify?.();
+                return;
+              }
+              if (canEscapeClose) {
+                closeProjectHome();
+                c2?.notify?.();
+              }
+              return;
+            }
+            if (this.popover) {
+              const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
+              if (nk.key === "down" || nk.key === "arrowdown") {
+                c2?.stop_propagation?.();
+                if (actions.length > 0) {
+                  this.popIdx = (this.popIdx + 1) % actions.length;
+                  this.popScroll?.scroll_to_item?.(this.popIdx);
+                  c2?.notify?.();
+                }
+                return;
+              }
+              if (nk.key === "up" || nk.key === "arrowup") {
+                c2?.stop_propagation?.();
+                if (actions.length > 0) {
+                  this.popIdx = (this.popIdx - 1 + actions.length) % actions.length;
+                  this.popScroll?.scroll_to_item?.(this.popIdx);
+                  c2?.notify?.();
+                }
+                return;
+              }
+              if (nk.key === "enter" && !typing) {
+                c2?.stop_propagation?.();
+                const act = actions[this.popIdx] || actions[0];
+                if (act) act(c2);
+                return;
+              }
+            }
+            if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
+              if (!this.popover && nk.key === "enter") {
+                c2?.stop_propagation?.();
+                this.launch(c2);
+                return;
+              }
+              if (nk.key >= "1" && nk.key <= "6" && isOnline) {
+                const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
+                if (nextAg) {
+                  c2?.stop_propagation?.();
+                  this.agent = nextAg;
+                  if (this.popover === "agent") this.popover = null;
+                  c2?.notify?.();
+                }
+              }
             }
           },
-        },
-      });
-      if (!isOnline) {
-        qaNode({ id: "ph-trigger-base", role: "button", label: resolvedBase, enabled: false });
-        qaNode({ id: "ph-trigger-agent", role: "button", label: curAgent.name, enabled: false });
-      }
-
-      return v_flex()
-        .id("keep-project-home-root")
-        .size_full()
-        .bg(c.canvas)
-        .relative()
-        .track_focus(this.handle)
-        .on_size_change((sz, c2) => {
-          const w = Math.round(Number(sz?.width) || 0);
-          const h = Math.round(Number(sz?.height) || 0);
-          if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {
-            this._viewW = w;
-            this._viewH = h;
-            c2?.notify?.();
-          }
-        })
-        .on_key_down((e, c2) => {
-          const nk = normalizeKey(e);
-          const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
-
-          if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
-            c2?.stop_propagation?.();
-            const nextMode = mode === "worktree" ? "local" : "worktree";
-            setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
-            this.popover = null;
-            this.popIdx = 0;
-            c2.notify();
-            return;
-          }
-          if (nk.key === "escape") {
-            c2?.stop_propagation?.();
-            if (this.popover) {
-              this.popover = null;
-              this.popIdx = 0;
-              c2.notify();
-              return;
-            }
-            if (activeInput.value()) {
-              activeInput.set_value("");
-              c2.notify();
-              return;
-            }
-            if (canEscapeClose) {
-              closeProjectHome();
-              c2.notify();
-            }
-            return;
-          }
-          if (this.popover) {
-            const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
-            if (nk.key === "down" || nk.key === "arrowdown") {
-              c2?.stop_propagation?.();
-              if (actions.length > 0) {
-                this.popIdx = (this.popIdx + 1) % actions.length;
-                this.popScroll?.scroll_to_item?.(this.popIdx);
-                c2.notify();
-              }
-              return;
-            }
-            if (nk.key === "up" || nk.key === "arrowup") {
-              c2?.stop_propagation?.();
-              if (actions.length > 0) {
-                this.popIdx = (this.popIdx - 1 + actions.length) % actions.length;
-                this.popScroll?.scroll_to_item?.(this.popIdx);
-                c2.notify();
-              }
-              return;
-            }
-            if (nk.key === "enter" && !typing) {
-              c2?.stop_propagation?.();
-              const act = actions[this.popIdx] || actions[0];
-              if (act) act(c2);
-              return;
-            }
-          }
-          if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
-            if (!this.popover && nk.key === "enter") {
-              c2?.stop_propagation?.();
-              this.launch(c2);
-              return;
-            }
-            if (nk.key >= "1" && nk.key <= "6" && isOnline) {
-              const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
-              if (nextAg) {
-                c2?.stop_propagation?.();
-                this.agent = nextAg;
-                if (this.popover === "agent") this.popover = null;
-                c2.notify();
-              }
-            }
-          }
-        })
+        }
+      )
         .child(
           v_flex()
             .size_full()
@@ -1964,20 +1937,8 @@ export default class KeepProjectHome extends View {
                               .w(narrowHome ? 140 : 172)
                               .h(30)
                               .child(
-                                (() => {
-                                  const onMachTrigger = (_e: any, c2: any) => {
-                                    this.popover = this.popover === "machine" ? null : "machine";
-                                    this.popIdx = 0;
-                                    c2?.notify?.();
-                                  };
-                                  qaNode({
-                                    id: "ph-trigger-machine",
-                                    role: "button",
-                                    label: formatBindingLabel(binding, proj.bindings),
-                                    handlers: { onClick: onMachTrigger },
-                                  });
-                                  return h_flex()
-                                    .id("ph-trigger-machine")
+                                zedInteractive(
+                                  h_flex()
                                     .size_full()
                                     .px(9)
                                     .gap(6)
@@ -1985,47 +1946,55 @@ export default class KeepProjectHome extends View {
                                     .justify_between()
                                     .bg(mOpen ? c.selected : c.chrome)
                                     .when(mOpen, (e2) => e2.border_b(2).border_color(c.focusBorder))
-                                    .cursor_pointer()
                                     .hover((sh) => {
                                       if (!mOpen) sh.bg(c.hover);
                                     })
-                                    .on_click(onMachTrigger);
-                                })()
-                                  .child(
-                                    h_flex()
-                                      .flex_1()
-                                      .min_w(0)
-                                      .gap(6)
-                                      .items_center()
-                                      .child(
-                                        svg(I(binding.machine ? "server" : "monitor"))
-                                          .w(13)
-                                          .h(13)
-                                          .flex_none()
-                                          .text_color(isOnline ? c.muted : c.blocked)
-                                      )
-                                      .child(
-                                        flexTruncateText(formatBindingLabel(binding, proj.bindings), {
-                                          size: UI.fsControl,
-                                          weight: "medium",
-                                          color: c.fg,
-                                        })
-                                      )
-                                      .child(
-                                        div()
-                                          .w(6)
-                                          .h(6)
-                                          .rounded_full()
-                                          .bg(isOnline ? c.done : c.blocked)
-                                      )
-                                  )
-                                  .child(
-                                    svg(I(mOpen ? "chevron-up" : "chevron-down"))
-                                      .w(11)
-                                      .h(11)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  )
+                                    .child(
+                                      h_flex()
+                                        .flex_1()
+                                        .min_w(0)
+                                        .gap(6)
+                                        .items_center()
+                                        .child(
+                                          svg(I(binding.machine ? "server" : "monitor"))
+                                            .w(13)
+                                            .h(13)
+                                            .flex_none()
+                                            .text_color(isOnline ? c.muted : c.blocked)
+                                        )
+                                        .child(
+                                          flexTruncateText(formatBindingLabel(binding, proj.bindings), {
+                                            size: UI.fsControl,
+                                            weight: "medium",
+                                            color: c.fg,
+                                          })
+                                        )
+                                        .child(
+                                          div()
+                                            .w(6)
+                                            .h(6)
+                                            .rounded_full()
+                                            .bg(isOnline ? c.done : c.blocked)
+                                        )
+                                    )
+                                    .child(
+                                      svg(I(mOpen ? "chevron-up" : "chevron-down"))
+                                        .w(11)
+                                        .h(11)
+                                        .flex_none()
+                                        .text_color(c.dim)
+                                    ),
+                                  {
+                                    id: "ph-trigger-machine",
+                                    role: "button",
+                                    label: formatBindingLabel(binding, proj.bindings),
+                                    onClick: (_e, c2) => {
+                                      this.popover = this.popover === "machine" ? null : "machine";
+                                      this.popIdx = 0;
+                                      c2?.notify?.();
+                                    },
+                                  }
+                                )
                               )
                           );
                         })
@@ -2046,57 +2015,55 @@ export default class KeepProjectHome extends View {
                               .w(narrowHome ? 124 : 148)
                               .h(36)
                               .child(
-                                h_flex()
-                                  .id("ph-trigger-agent")
-                                  .size_full()
-                                  .px(10)
-                                  .gap(7)
-                                  .items_center()
-                                  .justify_between()
-                                  .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
-                                  .when(agOpen, (el) => el.border_b(2).border_color(c.focusBorder))
-                                  .when(isOnline, (el) => {
-                                    const onAgentClick = (_e: any, c2: any) => {
+                                zedInteractive(
+                                  h_flex()
+                                    .size_full()
+                                    .px(10)
+                                    .gap(7)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
+                                    .when(agOpen, (el) => el.border_b(2).border_color(c.focusBorder))
+                                    .when(isOnline, (el) =>
+                                      el.hover((sh) => {
+                                        if (!agOpen) sh.bg(c.hover);
+                                      })
+                                    )
+                                    .child(
+                                      h_flex()
+                                        .flex_1()
+                                        .min_w(0)
+                                        .gap(7)
+                                        .items_center()
+                                        .child(renderAgentIcon(curAgent, 15, { c }))
+                                        .child(
+                                          flexTruncateText(curAgent.name, {
+                                            size: UI.fsControl,
+                                            weight: "medium",
+                                            color: isOnline ? c.fg : c.dim,
+                                          })
+                                        )
+                                    )
+                                    .child(
+                                      svg(I(agOpen ? "chevron-up" : "chevron-down"))
+                                        .w(11)
+                                        .h(11)
+                                        .flex_none()
+                                        .text_color(c.dim)
+                                    ),
+                                  {
+                                    id: "ph-trigger-agent",
+                                    role: "button",
+                                    label: curAgent.name,
+                                    enabled: isOnline,
+                                    cursorPointer: isOnline,
+                                    onClick: (_e, c2) => {
                                       this.popover = this.popover === "agent" ? null : "agent";
                                       this.popIdx = Math.max(0, AGENT_CHOICES.indexOf(this.agent));
                                       c2?.notify?.();
-                                    };
-                                    qaNode({
-                                      id: "ph-trigger-agent",
-                                      role: "button",
-                                      label: curAgent.name,
-                                      enabled: isOnline,
-                                      handlers: { onClick: onAgentClick },
-                                    });
-                                    return el
-                                      .cursor_pointer()
-                                      .hover((sh) => {
-                                        if (!agOpen) sh.bg(c.hover);
-                                      })
-                                      .on_click(onAgentClick);
-                                  })
-                                  .child(
-                                    h_flex()
-                                      .flex_1()
-                                      .min_w(0)
-                                      .gap(7)
-                                      .items_center()
-                                      .child(renderAgentIcon(curAgent, 15, { c }))
-                                      .child(
-                                        flexTruncateText(curAgent.name, {
-                                          size: UI.fsControl,
-                                          weight: "medium",
-                                          color: isOnline ? c.fg : c.dim,
-                                        })
-                                      )
-                                  )
-                                  .child(
-                                    svg(I(agOpen ? "chevron-up" : "chevron-down"))
-                                      .w(11)
-                                      .h(11)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  )
+                                    },
+                                  }
+                                )
                               );
                           })()
                         )
@@ -2114,43 +2081,40 @@ export default class KeepProjectHome extends View {
                                   { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
                                 ].map((opt) => {
                                   const on = mode === opt.val;
-                                  const onModeClick = (_e: any, c2: any) => {
-                                    setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
-                                    this.popover = null;
-                                    this.popIdx = 0;
-                                    c2?.notify?.();
-                                  };
-                                  qaNode({
-                                    id: `ph-mode-${opt.val}`,
-                                    role: "segment",
-                                    label: opt.label,
-                                    selected: on,
-                                    enabled: isOnline,
-                                    handlers: isOnline ? { onClick: onModeClick, onSelect: onModeClick } : undefined,
-                                  });
-                                  return h_flex()
-                                    .id(`ph-mode-${opt.val}`)
-                                    .w(narrowHome ? 64 : 78)
-                                    .h_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(isOnline && on ? c.selected : "#00000000")
-                                    .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
-                                    .when(isOnline, (e2) =>
-                                      e2
-                                        .cursor_pointer()
-                                        .hover((sh) => {
+                                  return zedTab(
+                                    h_flex()
+                                      .w(narrowHome ? 64 : 78)
+                                      .h_full()
+                                      .items_center()
+                                      .justify_center()
+                                      .bg(isOnline && on ? c.selected : "#00000000")
+                                      .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
+                                      .when(isOnline, (e2) =>
+                                        e2.hover((sh) => {
                                           if (!on) sh.bg(c.hover);
                                         })
-                                        .on_click(onModeClick)
-                                    )
-                                    .child(
-                                      div()
-                                        .text_size(UI.fsControl)
-                                        .font_medium()
-                                        .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
-                                        .child(opt.label)
-                                    );
+                                      )
+                                      .child(
+                                        div()
+                                          .text_size(UI.fsControl)
+                                          .font_medium()
+                                          .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
+                                          .child(opt.label)
+                                      ),
+                                    {
+                                      id: `ph-mode-${opt.val}`,
+                                      label: opt.label,
+                                      selected: on,
+                                      enabled: isOnline,
+                                      cursorPointer: isOnline,
+                                      onClick: (_e, c2) => {
+                                        setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
+                                        this.popover = null;
+                                        this.popIdx = 0;
+                                        c2?.notify?.();
+                                      },
+                                    }
+                                  );
                                 })
                               )
                           )
@@ -2194,23 +2158,17 @@ export default class KeepProjectHome extends View {
                             .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
                         )
                         .child(
-                          (() => {
-                            qaInput("ph-active-input", activeInput, {
-                              cx,
-                              enabled: isOnline,
-                              label: t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"),
-                            });
-                            return Input.new(activeInput)
-                              .id("ph-active-input")
-                              .flex_1()
-                              .min_w(0)
-                              .h_full()
-                              .text_size(UI.fsControl)
-                              .text_color(isOnline ? c.fg : c.dim)
-                              .when(isWt && hasTyped && Boolean(hostCodeFont().family), (el) =>
-                                el.font_family(hostCodeFont().family as string)
-                              );
-                          })()
+                          zedInputField(c, activeInput, cx, {
+                            id: "ph-active-input",
+                            quiet: true,
+                            noFocusBorder: true,
+                            enabled: isOnline,
+                            flex: true,
+                            hFull: true,
+                            textSize: UI.fsControl,
+                            textColor: isOnline ? c.fg : c.dim,
+                            fontFamily: isWt && hasTyped ? hostCodeFont().family : null,
+                          })
                         )
                         .child(
                           h_flex()
@@ -2220,25 +2178,27 @@ export default class KeepProjectHome extends View {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .when(hasTyped && isOnline, (el) => {
-                              const onClear = (_e: any, c2: any) => {
-                                activeInput.set_value("");
-                                activeInput.focus();
-                                c2?.notify?.();
-                              };
-                              qaNode({
-                                id: "ph-input-clear",
-                                role: "button",
-                                label: t("projectHome.clearInput"),
-                                handlers: { onClick: onClear },
-                              });
-                              return el
-                                .cursor_pointer()
-                                .tooltip(t("projectHome.clearInput"))
-                                .hover((sh) => sh.bg(c.hover))
-                                .on_click(onClear)
-                                .child(svg(I("x")).w(12).h(12).text_color(c.dim));
-                            })
+                            .when(hasTyped && isOnline, () =>
+                              zedInteractive(
+                                h_flex()
+                                  .size_full()
+                                  .items_center()
+                                  .justify_center()
+                                  .tooltip(t("projectHome.clearInput"))
+                                  .hover((sh) => sh.bg(c.hover))
+                                  .child(svg(I("x")).w(12).h(12).text_color(c.dim)),
+                                {
+                                  id: "ph-input-clear",
+                                  role: "button",
+                                  label: t("projectHome.clearInput"),
+                                  onClick: (_e, c2) => {
+                                    activeInput.set_value("");
+                                    activeInput.focus();
+                                    c2?.notify?.();
+                                  },
+                                }
+                              )
+                            )
                         )
                     )
                     // Permanently reserved 32px feedback slot (0.0px shift)
@@ -2270,27 +2230,14 @@ export default class KeepProjectHome extends View {
                     .gap(4)
                     .items_center()
                     .child(
-                      (() => {
-                        const onCopyPath = (_e: any, c2: any) => {
-                          copyToClipboard(binding.folder, c2);
-                          showToast(t("projectHome.pathCopied"));
-                        };
-                        qaNode({
-                          id: "ph-copy-path",
-                          role: "button",
-                          label: binding.folder,
-                          handlers: { onClick: onCopyPath },
-                        });
-                        return h_flex()
-                          .id("ph-copy-path")
+                      zedInteractive(
+                        h_flex()
                           .h(26)
                           .px(6)
                           .max_w(240)
                           .items_center()
-                          .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
                           .tooltip(binding.folder)
-                          .on_click(onCopyPath)
                           .child(
                             flexTruncateText(
                               binding.machine
@@ -2298,8 +2245,17 @@ export default class KeepProjectHome extends View {
                                 : this.shortFolder(binding.folder),
                               { size: UI.fsMeta, color: c.dim, fontFamily: hostCodeFont().family }
                             )
-                          );
-                      })()
+                          ),
+                        {
+                          id: "ph-copy-path",
+                          role: "button",
+                          label: binding.folder,
+                          onClick: (_e, c2) => {
+                            copyToClipboard(binding.folder, c2);
+                            showToast(t("projectHome.pathCopied"));
+                          },
+                        }
+                      )
                     )
                     .when(effIsGit, (el) =>
                       el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
@@ -2340,35 +2296,33 @@ export default class KeepProjectHome extends View {
                       )
                     )
                     .when(effIsGit && worktreeList.length > 0, (el) => {
-                      const onWtClick = (_e: any, c2: any) => {
-                        this.popover = this.popover === "worktrees" ? null : "worktrees";
-                        this.popIdx = 0;
-                        c2?.notify?.();
-                      };
-                      qaNode({
-                        id: "ph-trigger-worktrees",
-                        role: "button",
-                        label: t("projectHome.worktreesCount", { n: worktreeList.length }),
-                        handlers: { onClick: onWtClick },
-                      });
                       return el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
-                        h_flex()
-                          .id("ph-trigger-worktrees")
-                          .h(26)
-                          .px(6)
-                          .gap(4)
-                          .items_center()
-                          .bg(wtPopOpen ? c.hover : "#00000000")
-                          .cursor_pointer()
-                          .hover((sh) => sh.bg(c.hover))
-                          .on_click(onWtClick)
-                          .child(
-                            div()
-                              .text_size(UI.fsMeta)
-                              .text_color(wtPopOpen ? c.fg : c.dim)
-                              .child(t("projectHome.worktreesCount", { n: worktreeList.length }))
-                          )
-                          .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
+                        zedInteractive(
+                          h_flex()
+                            .h(26)
+                            .px(6)
+                            .gap(4)
+                            .items_center()
+                            .bg(wtPopOpen ? c.hover : "#00000000")
+                            .hover((sh) => sh.bg(c.hover))
+                            .child(
+                              div()
+                                .text_size(UI.fsMeta)
+                                .text_color(wtPopOpen ? c.fg : c.dim)
+                                .child(t("projectHome.worktreesCount", { n: worktreeList.length }))
+                            )
+                            .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim)),
+                          {
+                            id: "ph-trigger-worktrees",
+                            role: "button",
+                            label: t("projectHome.worktreesCount", { n: worktreeList.length }),
+                            onClick: (_e, c2) => {
+                              this.popover = this.popover === "worktrees" ? null : "worktrees";
+                              this.popIdx = 0;
+                              c2?.notify?.();
+                            },
+                          }
+                        )
                       );
                     })
                 )
@@ -2435,30 +2389,28 @@ export default class KeepProjectHome extends View {
                           );
                         }
                       }
-                      const onThTrigger = (_e: any, c2: any) => {
-                        this.popover = this.popover === "threads" ? null : "threads";
-                        this.popIdx = 0;
-                        c2?.notify?.();
-                      };
-                      qaNode({
-                        id: "ph-trigger-threads",
-                        role: "button",
-                        label: t("projectHome.threadsTotal", { n: buckets.all.length }),
-                        handlers: { onClick: onThTrigger },
-                      });
                       return el.child(
-                        h_flex()
-                          .id("ph-trigger-threads")
-                          .h(26)
-                          .px(6)
-                          .gap(5)
-                          .items_center()
-                          .bg(thPopOpen ? c.hover : "#00000000")
-                          .cursor_pointer()
-                          .hover((sh) => sh.bg(c.hover))
-                          .on_click(onThTrigger)
-                          .children(tokens)
-                          .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim))
+                        zedInteractive(
+                          h_flex()
+                            .h(26)
+                            .px(6)
+                            .gap(5)
+                            .items_center()
+                            .bg(thPopOpen ? c.hover : "#00000000")
+                            .hover((sh) => sh.bg(c.hover))
+                            .children(tokens)
+                            .child(svg(I("chevron-up")).w(10).h(10).flex_none().text_color(c.dim)),
+                          {
+                            id: "ph-trigger-threads",
+                            role: "button",
+                            label: t("projectHome.threadsTotal", { n: buckets.all.length }),
+                            onClick: (_e, c2) => {
+                              this.popover = this.popover === "threads" ? null : "threads";
+                              this.popIdx = 0;
+                              c2?.notify?.();
+                            },
+                          }
+                        )
                       );
                     })
                     .when(buckets.all.length === 0, (el) =>
@@ -2473,18 +2425,19 @@ export default class KeepProjectHome extends View {
             )
         )
         .when(this.popover !== null, (el) => {
-          const onBackdrop = (_e: any, c2: any) => {
-            this.popover = null;
-            this.popIdx = 0;
-            c2?.notify?.();
-          };
-          qaNode({
-            id: "ph-popover-backdrop",
-            role: "button",
-            label: "Dismiss popover",
-            handlers: { onClick: onBackdrop },
-          });
-          return el.child(div().id("ph-popover-backdrop").absolute().top(0).left(0).size_full().on_click(onBackdrop));
+          return el.child(
+            zedInteractive(div().absolute().top(0).left(0).size_full(), {
+              id: "ph-popover-backdrop",
+              role: "button",
+              label: "Dismiss popover",
+              cursorPointer: false,
+              onClick: (_e, c2) => {
+                this.popover = null;
+                this.popIdx = 0;
+                c2?.notify?.();
+              },
+            })
+          );
         })
         .children(overlayElements);
     }, this._scope);

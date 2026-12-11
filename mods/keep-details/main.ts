@@ -36,10 +36,10 @@ import {
   zedPill,
   flexTruncateText,
   createViewScope,
-  qaNode,
-  qaScroll,
+  zedDisclosureHeader,
+  zedDisclosureBody,
+  zedScrollRegion,
   setQaScopeMeta,
-  withQaCollapsed,
   t,
   withFrameSnapshot,
   sortTrackedPrs,
@@ -107,37 +107,34 @@ export default class KeepDetails extends View {
   sectionHead(c: ThemePalette, key: "state" | "workspace", label: string, _borderTop: boolean): Element {
     const col = Boolean(this.collapsed[key]);
     const headId = `dt-hdr-${key}`;
-    const toggle = (_e: any, c2: any) => {
-      this.collapsed[key] = !this.collapsed[key];
-      c2?.notify?.();
-    };
-    qaNode({
-      id: headId,
-      role: "button",
-      label,
-      selected: !col,
-      handlers: { onClick: toggle },
-    });
-    return h_flex()
-      .id(headId)
-      .flex_none()
-      .w_full()
-      .h(32)
-      .px(14)
-      .bg(c.raised)
-      .items_center()
-      .justify_between()
-      .cursor_pointer()
-      .hover((sh) => sh.bg(c.hover))
-      .on_click(toggle)
-      .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
-      .child(
-        svg(I(col ? "chevron-right" : "chevron-down"))
-          .w(13)
-          .h(13)
-          .flex_none()
-          .text_color(c.dim)
-      );
+    return zedDisclosureHeader(
+      h_flex()
+        .flex_none()
+        .w_full()
+        .h(32)
+        .px(14)
+        .bg(c.raised)
+        .items_center()
+        .justify_between()
+        .hover((sh) => sh.bg(c.hover))
+        .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
+        .child(
+          svg(I(col ? "chevron-right" : "chevron-down"))
+            .w(13)
+            .h(13)
+            .flex_none()
+            .text_color(c.dim)
+        ),
+      {
+        id: headId,
+        label,
+        expanded: !col,
+        onToggle: (c2) => {
+          this.collapsed[key] = !this.collapsed[key];
+          c2?.notify?.();
+        },
+      }
+    );
   }
 
   kv(
@@ -467,9 +464,8 @@ export default class KeepDetails extends View {
 
     const stateOpen = !this.collapsed.state;
     const wsOpen = !this.collapsed.workspace;
-    qaScroll("dt-body-scroll", this.bodyScroll);
-    const renderedState = withQaCollapsed(!stateOpen, () => stateRows.map((fn, idx) => fn(idx % 2 === 1)));
-    const renderedWs = withQaCollapsed(!wsOpen, () => wsRows.map((fn, idx) => fn(idx % 2 === 1)));
+    const renderedState = zedDisclosureBody(stateOpen, () => stateRows.map((fn, idx) => fn(idx % 2 === 1)));
+    const renderedWs = zedDisclosureBody(wsOpen, () => wsRows.map((fn, idx) => fn(idx % 2 === 1)));
 
     return div()
       .size_full()
@@ -487,40 +483,44 @@ export default class KeepDetails extends View {
           .transition("opacity", { duration: 140, easing: "ease-out" })
           .bg(c.chrome)
           .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .overflow_y_scrollbar()
-              .track_scroll(this.bodyScroll!)
-              .gap(0)
-              .child(this.sectionHead(c, "state", t("details.stateMachine"), false))
-              .child(
-                v_flex()
-                  .id("dt-sec-state")
-                  .w_full()
-                  .flex_none()
-                  .h(stateOpen ? renderedState.length * UI.rowH : 0)
-                  .opacity(stateOpen ? 1 : 0)
-                  .overflow_hidden()
-                  .gap(0)
-                  .transition("height", { duration: 180, easing: "ease-out" })
-                  .transition("opacity", { duration: 150, easing: "ease-out" })
-                  .children(renderedState)
-              )
-              .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"), stateOpen))
-              .child(
-                v_flex()
-                  .id("dt-sec-ws")
-                  .w_full()
-                  .flex_none()
-                  .h(wsOpen ? renderedWs.length * UI.rowH : 0)
-                  .opacity(wsOpen ? 1 : 0)
-                  .overflow_hidden()
-                  .gap(0)
-                  .transition("height", { duration: 180, easing: "ease-out" })
-                  .transition("opacity", { duration: 150, easing: "ease-out" })
-                  .children(renderedWs)
-              )
+            zedScrollRegion(
+              v_flex()
+                .flex_1()
+                .min_h(0)
+                .overflow_y_scrollbar()
+                .gap(0)
+                .child(this.sectionHead(c, "state", t("details.stateMachine"), false))
+                .child(
+                  v_flex()
+                    .id("dt-sec-state")
+                    .w_full()
+                    .flex_none()
+                    .h(stateOpen ? renderedState.length * UI.rowH : 0)
+                    .opacity(stateOpen ? 1 : 0)
+                    .overflow_hidden()
+                    .gap(0)
+                    .transition("height", { duration: 180, easing: "ease-out" })
+                    .transition("opacity", { duration: 150, easing: "ease-out" })
+                    .children(renderedState)
+                )
+                .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"), stateOpen))
+                .child(
+                  v_flex()
+                    .id("dt-sec-ws")
+                    .w_full()
+                    .flex_none()
+                    .h(wsOpen ? renderedWs.length * UI.rowH : 0)
+                    .opacity(wsOpen ? 1 : 0)
+                    .overflow_hidden()
+                    .gap(0)
+                    .transition("height", { duration: 180, easing: "ease-out" })
+                    .transition("opacity", { duration: 150, easing: "ease-out" })
+                    .children(renderedWs)
+                ),
+              "dt-body-scroll",
+              this.bodyScroll,
+              { trackScroll: true }
+            )
           )
       );
   }

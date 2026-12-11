@@ -920,14 +920,17 @@ const clientMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_client.js"), {
 });
 const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
 const fileStageMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_file_stage.js"));
+const uiSdkMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_sdk.js"));
 const uiMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
 });
 const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_schema_version.js": schemaMod,
   "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
   "./keep_ui.js": uiMod,
   "./keep_file_stage.js": fileStageMod,
 });
@@ -943,6 +946,7 @@ for (const entry of manifest.mods) {
     "./keep_i18n.js": i18nMod,
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
+    "./keep_ui_sdk.js": uiSdkMod,
     "./keep_ui.js": uiMod,
   });
   assert.equal(typeof loaded.default, "function", `${entry.name} must export default View class`);
@@ -13978,6 +13982,7 @@ assert.equal(
   const uiWithBridge = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
     "./keep_i18n.js": i18nMod,
     "./keep_client.js": clientMod,
+    "./keep_ui_sdk.js": uiSdkMod,
     "./keep_ui_bridge.js": uiBridgeMod,
   });
 
@@ -14084,26 +14089,24 @@ assert.equal(
             stepVal++;
           }
         );
-        uiWithBridge.withQaInert(true, () => {
+        uiWithBridge.zedInertRegion(true, () => {
           uiWithBridge.zedBtn(pal, { id: "br-inert", label: "Inert", onClick: () => {} });
         });
-        uiWithBridge.withQaCollapsed(true, () => {
+        uiWithBridge.zedDisclosureBody(false, () => {
           uiWithBridge.zedBtn(pal, { id: "br-collapsed", label: "Collapsed", onClick: () => {} });
         });
         uiWithBridge.zedRailRow(pal, {
           id: "br-row-1",
           onClick: () => {},
         });
-        uiWithBridge.withQaHoverParent("br-row-1", () => {
-          uiWithBridge.qaNode({
+        uiWithBridge.zedHoverGroup("br-row-1", () => {
+          uiWithBridge.zedInteractive(gpuiKitMock.div(), {
             id: "br-row-action",
             role: "button",
             label: "More",
             requiresHover: true,
-            handlers: {
-              onClick: () => {
-                hoverRevealedClicks++;
-              },
+            onClick: () => {
+              hoverRevealedClicks++;
             },
           });
         });
@@ -14116,6 +14119,9 @@ assert.equal(
     assert.equal(snap1.renderEpoch, 1, "26b: renderEpoch=1");
     const saveNode = snap1.nodes.find((n) => n.id === "br-save");
     assert.equal(saveNode?.ref, "test-bridge@v1:br-save");
+    assert.equal(saveNode?.component, "action", "26b: primitive component metadata exposed");
+    const hoverActionNode = snap1.nodes.find((n) => n.id === "br-row-action");
+    assert.equal(hoverActionNode?.parentId, "br-row-1", "26b: hover group sets parentId");
 
     // Unchanged re-render must increment renderEpoch without bumping treeVersion
     renderBridgeFrame();
@@ -14189,7 +14195,79 @@ assert.equal(
     assert.equal(resForce.ok, true);
     assert.equal(btnClicks, 2);
 
-    console.log("PASS (26): UI bridge unit tests (default-off inertness, actionability gates, stale refs, primitives)");
+    // Regression: socket-microtask act where cx.notify/cx.spawn throw outside host call falls back to timer.after(0, cb, { owner })
+    let timerNotifyCount = 0;
+    let timerSchedules = 0;
+    let pendingTimerCb = null;
+    let lastTimerOpts = null;
+    const timerView = {};
+    const throwingCx = {
+      notify() {
+        throw new Error("outside host call");
+      },
+      spawn() {
+        throw new Error("outside host call");
+      },
+      timer: {
+        after(ms, cb, opts) {
+          assert.equal(ms, 0, "26b: coalesced notify fallback uses 0ms timer");
+          timerSchedules++;
+          pendingTimerCb = cb;
+          lastTimerOpts = opts;
+          return { cancel() {} };
+        },
+      },
+    };
+    const timerTransport = new uiBridgeMod.InMemoryQaTransport();
+    const timerScope = uiWithBridge.createViewScope(timerView, throwingCx, {
+      modName: "test-timer-notify",
+      instanceId: "test-timer-notify",
+      qaTransport: timerTransport,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      let toggled = false;
+      uiWithBridge.withFrameSnapshot(() => {
+        uiWithBridge.zedDisclosureHeader(gpuiKitMock.div(), {
+          id: "tn-disc",
+          label: "State",
+          expanded: !toggled,
+          onToggle: (c2) => {
+            toggled = !toggled;
+            c2?.notify?.();
+          },
+        });
+      }, timerScope);
+      // Wait for queued timer callback from initial session mount to clear before triggering act
+      if (pendingTimerCb) {
+        pendingTimerCb({
+          notify() {
+            timerNotifyCount++;
+          },
+        });
+        pendingTimerCb = null;
+      }
+      const beforeTimers = timerSchedules;
+      const beforeNotifies = timerNotifyCount;
+      lastTimerOpts = null;
+      await timerTransport.act({ id: "tn-disc", action: "collapse" });
+      await timerTransport.act({ id: "tn-disc", action: "expand" });
+      assert.equal(timerSchedules, beforeTimers + 1, "26b: coalesce multiple notifies before timer tick");
+      assert.strictEqual(lastTimerOpts?.owner, timerView, "26b: timer.after fallback receives { owner: slot.view }");
+      assert.ok(typeof pendingTimerCb === "function", "26b: scheduled timer.after(0) notify callback");
+      pendingTimerCb({
+        notify() {
+          timerNotifyCount++;
+        },
+      });
+      assert.equal(timerNotifyCount, beforeNotifies + 1, "26b: cTimer.notify() runs inside GPUI timer callback");
+    } finally {
+      timerScope.close();
+    }
+
+    console.log(
+      "PASS (26b): UI bridge unit tests (default-off inertness, actionability gates, stale refs, primitives)"
+    );
   } finally {
     brScope.close();
     inp.release();
@@ -14200,7 +14278,255 @@ assert.equal(
 }
 
 // ---------------------------------------------------------------------------
-// SECTION 27a: Static coverage lint across all 23 mods
+// SECTION 26c: Headless UI SDK unit tests (definePrimitive + all 13 behaviors)
+// ---------------------------------------------------------------------------
+{
+  const userMeta = { source: "user", cx: { notify() {} } };
+  const agentMeta = { source: "agent", cx: { notify() {} } };
+
+  // 1. definePrimitive + createAction + confirmRequired + custom allow guard
+  let actClicks = 0;
+  let allowReject = false;
+  const actInst = uiSdkMod.createAction("sdk-act", {
+    label: "Run",
+    confirmRequired: true,
+    allow: (action) => (allowReject && action === "click" ? "Custom blocked" : true),
+    onClick: () => {
+      actClicks++;
+    },
+  });
+  assert.equal(actInst.component, "action");
+  assert.equal(actInst.invoke("click", null, agentMeta).error?.code, "CONFIRM_REQUIRED");
+  assert.equal(actInst.invoke("click", null, userMeta).ok, true);
+  assert.equal(actInst.invoke("click", null, { ...agentMeta, allowConfirm: true }).ok, true);
+  assert.equal(actClicks, 2);
+  allowReject = true;
+  assert.equal(actInst.invoke("click", null, userMeta).error?.code, "ACTION_CANCELLED");
+
+  // 2. createToggle (toggle / set_checked)
+  let togVal = false;
+  const togInst = uiSdkMod.createToggle("sdk-tog", {
+    checked: togVal,
+    onToggle: (next) => {
+      togVal = next;
+    },
+  });
+  assert.equal(togInst.invoke("set_checked", { checked: true }, agentMeta).ok, true);
+  assert.equal(togVal, true);
+  assert.equal(togInst.invoke("toggle", null, userMeta).ok, true);
+  assert.equal(togVal, false);
+
+  // 3. createSelection (select + roving key navigation)
+  let selVal = "a";
+  const selInst = uiSdkMod.createSelection("sdk-sel", {
+    options: [
+      { key: "a", label: "Alpha" },
+      { key: "b", label: "Beta", disabled: true },
+      { key: "c", label: "Gamma" },
+    ],
+    value: selVal,
+    onSelect: (v) => {
+      selVal = v;
+    },
+  });
+  assert.equal(selInst.api.selectNext(userMeta), true, "26c: roving focus skips disabled item");
+  assert.equal(selVal, "c");
+  assert.equal(selInst.invoke("select", { value: "a" }, agentMeta).ok, true);
+  assert.equal(selVal, "a");
+  assert.equal(selInst.invoke("select", { value: "b" }, agentMeta).error?.code, "ITEM_DISABLED");
+
+  // 4. createDisclosure (expand / collapse / toggle)
+  let openState = false;
+  const discInst = uiSdkMod.createDisclosure("sdk-disc", {
+    label: "Details",
+    expanded: openState,
+    onToggle: (next) => {
+      openState = next;
+    },
+  });
+  assert.equal(discInst.invoke("expand", null, agentMeta).ok, true);
+  assert.equal(openState, true);
+  assert.equal(discInst.invoke("collapse", null, agentMeta).ok, true);
+  assert.equal(openState, false);
+
+  // 5. createTextField
+  let tfVal = "init";
+  let tfFocused = false;
+  let tfKey = "";
+  const tfInst = uiSdkMod.createTextField("sdk-tf", {
+    value: tfVal,
+    onSetValue: (text, opts) => {
+      tfVal = opts.replace ? text : tfVal + text;
+    },
+    onClear: () => {
+      tfVal = "";
+    },
+    onFocus: () => {
+      tfFocused = true;
+    },
+    onBlur: () => {
+      tfFocused = false;
+    },
+    onKey: (k) => {
+      tfKey = k;
+    },
+  });
+  assert.equal(tfInst.invoke("set_value", { value: "abc" }, agentMeta).ok, true);
+  assert.equal(tfVal, "abc");
+  assert.equal(tfInst.invoke("type", { text: "!" }, agentMeta).ok, true);
+  assert.equal(tfVal, "abc!");
+  assert.equal(tfInst.invoke("focus", null, agentMeta).ok, true);
+  assert.equal(tfFocused, true);
+  assert.equal(tfInst.invoke("blur", null, agentMeta).ok, true);
+  assert.equal(tfFocused, false);
+  assert.equal(tfInst.invoke("key", { key: "enter" }, agentMeta).ok, true);
+  assert.equal(tfKey, "enter");
+
+  // 6. createOverlay
+  let ovOpen = false;
+  const ovInst = uiSdkMod.createOverlay("sdk-ov", {
+    open: ovOpen,
+    onOpen: () => {
+      ovOpen = true;
+    },
+    onClose: () => {
+      ovOpen = false;
+    },
+    onEscape: () => {
+      ovOpen = false;
+    },
+  });
+  assert.equal(ovInst.invoke("open", null, agentMeta).ok, true);
+  assert.equal(ovOpen, true);
+  assert.equal(ovInst.invoke("dismiss", null, agentMeta).ok, true);
+  assert.equal(ovOpen, false);
+
+  // 7. createHoverReveal
+  let hovOpen = false;
+  const hrInst = uiSdkMod.createHoverReveal("sdk-hr", {
+    hovered: hovOpen,
+    onHover: (next) => {
+      hovOpen = next;
+    },
+  });
+  assert.equal(hrInst.state.hovered, false);
+  assert.equal(hrInst.invoke("hover", { value: true }, agentMeta).ok, true);
+  assert.equal(hovOpen, true);
+  assert.equal(hrInst.state.hovered, true);
+
+  // 8. createVirtualList
+  let vlSel = "";
+  let vlScrolled = -1;
+  const vlInst = uiSdkMod.createVirtualList("sdk-vl", {
+    items: [
+      { id: "k1", key: "k1", label: "One" },
+      { id: "k2", key: "k2", label: "Two" },
+    ],
+    onSelect: (k) => {
+      vlSel = k;
+    },
+    onScrollTo: (off) => {
+      vlScrolled = off;
+    },
+  });
+  assert.equal(vlInst.invoke("select", { value: "k2" }, agentMeta).ok, true);
+  assert.equal(vlSel, "k2");
+  assert.equal(vlInst.invoke("scroll_to", { value: 1 }, agentMeta).ok, true);
+  assert.equal(vlScrolled, 1);
+
+  // 9. createReorder
+  let reordered = null;
+  const roInst = uiSdkMod.createReorder("sdk-ro", {
+    items: [
+      { key: "t1", label: "Tab 1" },
+      { key: "t2", label: "Tab 2" },
+    ],
+    onReorder: (fromKey, toKey, after) => {
+      reordered = { fromKey, toKey, after };
+    },
+  });
+  assert.equal(roInst.invoke("reorder", { fromKey: "t1", toKey: "t2", after: true }, agentMeta).ok, true);
+  assert.deepEqual(reordered, { fromKey: "t1", toKey: "t2", after: true });
+  assert.equal(roInst.invoke("reorder", { fromKey: "missing", toKey: "t2" }, agentMeta).error?.code, "ITEM_NOT_FOUND");
+
+  // 10. createContextMenu
+  let cmClosed = 0;
+  let cmOpened = 0;
+  const cmInst = uiSdkMod.createContextMenu("sdk-cm", {
+    open: false,
+    onOpen: () => {
+      cmOpened++;
+    },
+    onDismiss: () => {
+      cmClosed++;
+    },
+  });
+  assert.equal(cmInst.invoke("open", null, agentMeta).ok, true);
+  assert.equal(cmOpened, 1);
+  assert.equal(cmInst.invoke("dismiss", null, agentMeta).ok, true);
+  assert.equal(cmClosed, 1);
+
+  // 11. createInlineEdit
+  let ieVal = "title";
+  let ieEditing = false;
+  let ieCommitted = false;
+  const ieInst = uiSdkMod.createInlineEdit("sdk-ie", {
+    value: ieVal,
+    editing: ieEditing,
+    onBegin: () => {
+      ieEditing = true;
+    },
+    onSetValue: (next) => {
+      ieVal = next;
+    },
+    onCommit: () => {
+      ieCommitted = true;
+      ieEditing = false;
+    },
+    onCancel: () => {
+      ieEditing = false;
+    },
+  });
+  assert.equal(ieInst.invoke("begin_edit", null, agentMeta).ok, true);
+  assert.equal(ieEditing, true);
+  assert.equal(ieInst.invoke("set_value", { value: "new title" }, agentMeta).ok, true);
+  assert.equal(ieInst.invoke("commit_edit", null, agentMeta).ok, true);
+  assert.equal(ieCommitted, true);
+  assert.equal(ieVal, "new title");
+
+  // 12. createCodeEditor
+  let ceVal = "const x = 1;";
+  const ceInst = uiSdkMod.createCodeEditor("sdk-ce", {
+    value: ceVal,
+    onSetValue: (next) => {
+      ceVal = next;
+    },
+    onClear: () => {
+      ceVal = "";
+    },
+  });
+  assert.equal(ceInst.invoke("set_value", { value: "const y = 2;" }, agentMeta).ok, true);
+  assert.equal(ceVal, "const y = 2;");
+
+  // 13. createStepper
+  let stepN = 5;
+  const stInst = uiSdkMod.createStepper("sdk-st", {
+    value: stepN,
+    min: 0,
+    max: 10,
+    step: 1,
+    onChange: (next) => {
+      stepN = next;
+    },
+  });
+  assert.equal(stInst.invoke("step", { delta: -2 }, agentMeta).ok, true);
+  assert.equal(stepN, 3);
+
+  console.log("PASS (26c): Headless UI SDK primitives & 13 behaviors unit tests");
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 27a: Static coverage lint across all 23 mods + src/keep_folder_browser.ts
 // ---------------------------------------------------------------------------
 {
   const modDirs = fs
@@ -14214,6 +14540,11 @@ assert.equal(
     modDirs,
     "27a: manifest.json matches all 23 keep-* mod dirs"
   );
+
+  const FORBIDDEN_LEGACY =
+    /\b(qaNode|qaInput|qaVirtualList|qaEditor|qaScroll|qaFocus|withQaInert|withQaCollapsed|withQaHoverParent)\b/;
+  const FORBIDDEN_RAW_HANDLER =
+    /\.(on_click|on_mouse_down|on_key_down|on_hover|on_item_click|on_window_mouse_move|on_window_mouse_up|on_mouse_down_out|on_scroll_wheel|on_action)\s*\(/;
 
   for (const modName of modDirs) {
     const src = fs.readFileSync(path.join(REPO_ROOT, "mods", modName, "main.ts"), "utf8");
@@ -14229,47 +14560,47 @@ assert.equal(
       `27a (${modName}): render must pass this._scope to withFrameSnapshot`
     );
 
-    const onClicks = stripped.match(/\.on_click\(/g) || [];
-    const qaNodes = stripped.match(/\bqaNode\(/g) || [];
-    if (onClicks.length > 0) {
-      assert.ok(
-        qaNodes.length >= onClicks.length,
-        `27a (${modName}): ${onClicks.length} raw .on_click() calls but only ${qaNodes.length} qaNode() calls`
-      );
-    }
-
-    // Check raw .on_mouse_down calls whose body does more than stop_propagation()
-    const mouseDownMatches = stripped.match(/\.on_mouse_down\([^;]*?\)\s*(?=\.|;|\)|,)/g) || [];
-    const nonTrivialMouseDown = mouseDownMatches.filter((m) => {
-      const compact = m.replace(/\s+/g, "");
-      if (/on_mouse_down\("[^"]+",\([^)]*\)=>\w+\.stop_propagation\(\)\)$/.test(compact)) return false;
-      if (/capturePopupTriggerPress\(/.test(compact) && onClicks.length > 0) return false;
-      if (/_dragCandidate=/.test(compact) && onClicks.length > 0) return false;
-      if (/on_mouse_down\("middle",/.test(compact) && onClicks.length > 0) return false;
-      return true;
-    });
-    if (nonTrivialMouseDown.length > 0) {
-      assert.ok(qaNodes.length > 0, `27a (${modName}): has non-trivial .on_mouse_down() without qaNode()`);
-    }
-
-    if (/\bv_virtual_list\s*\(/.test(stripped)) {
-      assert.ok(/\bqaVirtualList\s*\(/.test(stripped), `27a (${modName}): v_virtual_list without qaVirtualList`);
-      assert.ok(
-        /getQaFrameCollector\s*\(/.test(stripped),
-        `27a (${modName}): qaVirtualList should be guarded by getQaFrameCollector() to avoid idle allocations`
-      );
-    }
-    if (/\bEditor\.new\s*\(/.test(stripped)) {
-      assert.ok(/\bqaEditor\s*\(/.test(stripped), `27a (${modName}): Editor.new without qaEditor`);
-    }
+    const legacyMatch = stripped.match(FORBIDDEN_LEGACY);
+    assert.equal(
+      legacyMatch,
+      null,
+      `27a (${modName}): legacy instrumentation '${legacyMatch?.[0]}' must not appear in mods; use zed* SDK primitives`
+    );
+    const rawMatch = stripped.match(FORBIDDEN_RAW_HANDLER);
+    assert.equal(
+      rawMatch,
+      null,
+      `27a (${modName}): raw GPUI handler '${rawMatch?.[0]}' must be routed through zed* SDK primitives`
+    );
+    assert.equal(
+      /\bv_virtual_list\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedVirtualList instead of raw v_virtual_list`
+    );
+    assert.equal(
+      /\bEditor\.new\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedCodeEditor instead of raw Editor.new`
+    );
+    assert.equal(
+      /\bTextView\.markdown\s*\(/.test(stripped),
+      false,
+      `27a (${modName}): use zedMarkdownView instead of raw TextView.markdown`
+    );
     if (/\bInput(?:State)?\.new\s*\(/.test(stripped)) {
       assert.ok(
-        /\b(qaInput|zedInputBar|zedInputField)\s*\(/.test(stripped) || modName === "keep-files",
-        `27a (${modName}): Input creation without qaInput/zedInput*`
+        /\b(zedInputBar|zedInputField)\s*\(/.test(stripped) || modName === "keep-files",
+        `27a (${modName}): InputState must be paired with zedInputBar/zedInputField`
       );
     }
   }
-  console.log("PASS (27a): static UI bridge coverage lint across all 23 mods");
+  const fbSrc = fs
+    .readFileSync(path.join(REPO_ROOT, "src", "keep_folder_browser.ts"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  assert.equal(FORBIDDEN_LEGACY.test(fbSrc), false, "27a (keep_folder_browser): no legacy qa* calls");
+  assert.equal(FORBIDDEN_RAW_HANDLER.test(fbSrc), false, "27a (keep_folder_browser): no raw .on_* handlers");
+  console.log("PASS (27a): strict UI SDK architectural lint across all 23 mods + FolderBrowserController");
 }
 
 // ---------------------------------------------------------------------------
@@ -14294,6 +14625,7 @@ assert.equal(
     const uiBase27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
       "./keep_i18n.js": i18nMod,
       "./keep_client.js": clientMod,
+      "./keep_ui_sdk.js": uiSdkMod,
       "./keep_ui_bridge.js": uiBridge27,
     });
     const uiProxy27 = new Proxy(uiBase27, {
@@ -14316,6 +14648,7 @@ assert.equal(
       "./keep_i18n.js": i18nMod,
       "./keep_schema_version.js": schemaMod,
       "./keep_client.js": clientMod,
+      "./keep_ui_sdk.js": uiSdkMod,
       "./keep_ui.js": uiProxy27,
       "./keep_file_stage.js": fileStageMod,
     });
@@ -14332,6 +14665,7 @@ assert.equal(
         "./keep_i18n.js": i18nMod,
         "./keep_schema_version.js": schemaMod,
         "./keep_client.js": clientMod,
+        "./keep_ui_sdk.js": uiSdkMod,
         "./keep_ui.js": uiProxy27,
       });
       qaModClasses[entry.name] = loaded.default;
@@ -14444,18 +14778,24 @@ assert.equal(
       host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
     }
 
-    // 7. keep-details
+    // 7. keep-details (disclosure semantic collapse/expand + component metadata)
     {
       resetLayout({ sideHidden: false, panelHidden: false, panelTab: "details", bannerHidden: false });
       const { view, cx, transport } = await mountQaMod("keep-details");
       view.render(cx);
-      await assertSnap(transport, "keep-details", 2);
-      const res = await transport.act({ id: "dt-hdr-state", action: "click" });
-      assert.equal(res.ok, true, "27b (keep-details): collapse state section");
+      const snap = await assertSnap(transport, "keep-details", 2);
+      const hdrNode = snap.nodes.find((n) => n.id === "dt-hdr-state");
+      assert.equal(hdrNode?.component, "disclosure", "27b (keep-details): dt-hdr-state uses disclosure primitive");
+      const res = await transport.act({ id: "dt-hdr-state", action: "collapse" });
+      assert.equal(res.ok, true, "27b (keep-details): collapse state section via semantic action");
       assert.equal(view.collapsed.state, true);
+      view.render(cx);
+      const expRes = await transport.act({ id: "dt-hdr-state", action: "expand" });
+      assert.equal(expRes.ok, true, "27b (keep-details): expand state section via semantic action");
+      assert.equal(view.collapsed.state, false);
     }
 
-    // 8. keep-subtabs & 15. keep-file-viewer (dual right/bottom slot instances)
+    // 8. keep-subtabs & 15. keep-file-viewer (dual right/bottom slot instances + reorder strip)
     {
       core27.openFileInStage("tb1", {
         path: "/tmp/alpha/README.md",
@@ -14465,9 +14805,21 @@ assert.equal(
         switchMode: "split_if_terminal",
         focusFiles: true,
       });
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/index.ts",
+        name: "index.ts",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
       const subM = await mountQaMod("keep-subtabs");
       subM.view.render(subM.cx);
-      await assertSnap(subM.transport, "keep-subtabs", 1);
+      const subSnap = await assertSnap(subM.transport, "keep-subtabs", 1);
+      assert.ok(
+        subSnap.nodes.some((n) => n.id === "subtabs-scroll" && n.component === "reorder-strip"),
+        "27b (keep-subtabs): subtabs-scroll backed by reorder primitive"
+      );
       const subRes = await subM.transport.act({ id: "subtab-main", action: "click" });
       assert.equal(subRes.ok, true, "27b (keep-subtabs): click subtab-main");
 
@@ -14483,7 +14835,20 @@ assert.equal(
       assert.equal(snapB.instanceId, "keep-file-viewer:bottom", "27b: bottom file viewer instanceId");
       assert.equal(snapR.visible, true);
       assert.equal(snapB.visible, false, "27b: inactive bottom slot reports visible=false");
+      assert.ok(
+        snapR.nodes.some((n) => n.id === "fv-tabs-strip-right" && n.component === "reorder-strip"),
+        "27b (keep-file-viewer): fv-tabs-strip-right backed by reorder primitive"
+      );
       host.props = { slot: "right" };
+      const reordRes = await fvRight.transport.act({
+        id: "fv-tabs-strip-right",
+        action: "reorder",
+        fromKey: core27.fileTabKey("/tmp/alpha/README.md", null),
+        toKey: core27.fileTabKey("/tmp/alpha/index.ts", null),
+        after: true,
+      });
+      assert.equal(reordRes.ok, true, "27b (keep-file-viewer): reorder file tabs semantically");
+      fvRight.view.render(fvRight.cx);
       const modeRes = await fvRight.transport.act({ id: "fv-mode-full-right", action: "click" });
       assert.equal(modeRes.ok, true, "27b (keep-file-viewer): switch to full view");
       assert.equal(core27.getThreadFileStage("tb1").mode, "file_full");

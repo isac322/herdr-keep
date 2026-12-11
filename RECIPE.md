@@ -9,7 +9,7 @@ A multi-machine agent workspace layout and dark/light theme pair for Herdr (`0.1
 Read this section completely before touching any files in `~/.config/herdr-app`.
 
 > **CRITICAL — Do NOT raw-copy `mods/keep-*/` folders manually.**
-> Inside this repository, each `mods/keep-*/` folder contains `main.ts`, plus `link.ts` for a terminal link handler (`keep-files`), (built to JS in `dist/` via `bun run build`, or prebuilt in release tarballs). Shared modules (`src/keep_core.ts`, `src/keep_ui.ts`, `src/keep_client.ts`, `src/keep_schema_version.ts`, `src/keep_i18n.ts`, `src/keep_folder_browser.ts`, `src/keep_links.ts`), `mod.json` manifests, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`. Dev/QA builds also support an opt-in UI bridge (`src/keep_ui_bridge.ts` via `install.py --qa-bridge` + `herdr-keepd --ui-bridge` / `HERDR_KEEP_UI_BRIDGE=1`), which is excluded from release builds and tarballs.
+> Inside this repository, each `mods/keep-*/` folder contains `main.ts`, plus `link.ts` for a terminal link handler (`keep-files`), (built to JS in `dist/` via `bun run build`, or prebuilt in release tarballs). Shared modules (`src/keep_core.ts`, `src/keep_ui_sdk.ts`, `src/keep_ui.ts`, `src/keep_client.ts`, `src/keep_schema_version.ts`, `src/keep_i18n.ts`, `src/keep_folder_browser.ts`, `src/keep_links.ts`), `mod.json` manifests, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`. Dev/QA builds also support an opt-in UI bridge (`src/keep_ui_bridge.ts` via `install.py --qa-bridge` + `herdr-keepd --ui-bridge` / `HERDR_KEEP_UI_BRIDGE=1`), which is excluded from release builds and tarballs.
 
 ### 1. Security & Disclosure (Tell the User First per `AGENTS.md`)
 

@@ -65,7 +65,7 @@ import {
   frameShared as shared,
   frameHostSettings as hostSettings,
   createViewScope,
-  qaNode,
+  zedInteractive,
   flexTruncateText,
   normalizeKey,
   trackInputFocus,
@@ -283,51 +283,54 @@ export default class KeepHeader extends View {
     if (!w?.buttons) return null;
     const onMin = () => run("window.minimize");
     const onMax = () => run("window.maximize");
-    qaNode({ id: "hdr-win-min", role: "button", label: "Minimize window", handlers: { onClick: onMin } });
-    qaNode({
-      id: "hdr-win-max",
-      role: "button",
-      label: w.maximized ? "Restore window" : "Maximize window",
-      handlers: { onClick: onMax },
-    });
     return h_flex()
       .flex_none()
       .gap(2)
       .items_center()
       .child(div().w(1).h(16).mx(4).bg(c.border))
       .child(
-        div()
-          .id("hdr-win-min")
-          .w(30)
-          .h(28)
-          .rounded(0)
-          .flex()
-          .items_center()
-          .justify_center()
-          .cursor_pointer()
-          .text_size(UI.fsBody)
-          .text_color(c.muted)
-          .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(onMin)
-          .child("−")
+        zedInteractive(
+          div()
+            .w(30)
+            .h(28)
+            .rounded(0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(UI.fsBody)
+            .text_color(c.muted)
+            .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+            .child("−"),
+          {
+            id: "hdr-win-min",
+            role: "button",
+            label: "Minimize window",
+            stopProp: true,
+            onClick: onMin,
+          }
+        )
       )
       .child(
-        div()
-          .id("hdr-win-max")
-          .w(30)
-          .h(28)
-          .rounded(0)
-          .flex()
-          .items_center()
-          .justify_center()
-          .cursor_pointer()
-          .text_size(UI.fsControl)
-          .text_color(c.muted)
-          .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(onMax)
-          .child(w.maximized ? "❐" : "□")
+        zedInteractive(
+          div()
+            .w(30)
+            .h(28)
+            .rounded(0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(UI.fsControl)
+            .text_color(c.muted)
+            .hover((sh) => sh.bg(c.hover).text_color(c.fg))
+            .child(w.maximized ? "❐" : "□"),
+          {
+            id: "hdr-win-max",
+            role: "button",
+            label: w.maximized ? "Restore window" : "Maximize window",
+            stopProp: true,
+            onClick: onMax,
+          }
+        )
       )
       .child(
         zedIconBtn(c, {
@@ -794,48 +797,51 @@ export default class KeepHeader extends View {
                       });
                     }
                   };
-                  qaNode({
-                    id: "hdr-project-crumb",
-                    role: "button",
-                    label: crumbName,
-                    handlers: { onClick: onCrumbClick },
-                  });
-                  return h_flex()
-                    .id("hdr-project-crumb")
-                    .when(!compactSm, (el) => el.flex_none())
-                    .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
-                    .overflow_hidden()
-                    .h(32)
-                    .gap(compactXs ? 4 : 7)
-                    .items_center()
-                    .px(compactXs ? 4 : 8)
-                    .cursor_pointer()
-                    .hover((sh) => sh.bg(c.hover))
-                    .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click(onCrumbClick)
-                    .child(
-                      renderProjectIcon(crumbName, {
-                        isScratch: Boolean(proj.isScratch),
-                        size: 16,
-                        c,
-                        showFavicons: s.showRepoFavicons !== false,
-                        color: crumbProj?.color || proj.color,
-                        faviconPath: crumbProj?.faviconPath || proj.faviconPath,
-                        faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
-                        icon: crumbProj?.icon || proj.icon || null,
-                        seed:
-                          crumbProj?.repoIdentity || crumbProj?.projectId || proj.persistedKey || proj.key || crumbName,
-                      })
-                    )
-                    .child(
-                      flexTruncateText(crumbName, {
-                        size: UI.fsBody,
-                        color: c.muted,
-                        flex: false,
-                        maxW: compactXs ? 64 : compactSm ? 112 : 172,
-                      })
-                    );
+                  return zedInteractive(
+                    h_flex()
+                      .when(!compactSm, (el) => el.flex_none())
+                      .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
+                      .overflow_hidden()
+                      .h(32)
+                      .gap(compactXs ? 4 : 7)
+                      .items_center()
+                      .px(compactXs ? 4 : 8)
+                      .hover((sh) => sh.bg(c.hover))
+                      .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
+                      .child(
+                        renderProjectIcon(crumbName, {
+                          isScratch: Boolean(proj.isScratch),
+                          size: 16,
+                          c,
+                          showFavicons: s.showRepoFavicons !== false,
+                          color: crumbProj?.color || proj.color,
+                          faviconPath: crumbProj?.faviconPath || proj.faviconPath,
+                          faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
+                          icon: crumbProj?.icon || proj.icon || null,
+                          seed:
+                            crumbProj?.repoIdentity ||
+                            crumbProj?.projectId ||
+                            proj.persistedKey ||
+                            proj.key ||
+                            crumbName,
+                        })
+                      )
+                      .child(
+                        flexTruncateText(crumbName, {
+                          size: UI.fsBody,
+                          color: c.muted,
+                          flex: false,
+                          maxW: compactXs ? 64 : compactSm ? 112 : 172,
+                        })
+                      ),
+                    {
+                      id: "hdr-project-crumb",
+                      role: "button",
+                      label: crumbName,
+                      stopProp: true,
+                      onClick: () => onCrumbClick(),
+                    }
+                  );
                 })()
               )
               .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
@@ -893,33 +899,28 @@ export default class KeepHeader extends View {
                 )
               )
               .when(!isRenamingCur, (el) => {
-                qaNode({
-                  id: "hdr-thread-title-btn",
-                  role: "button",
-                  label: info.title,
-                  handlers: { onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2) },
-                });
                 return el.child(
-                  h_flex()
-                    .id("hdr-thread-title-btn")
-                    .flex_initial()
-                    .min_w(0)
-                    .overflow_hidden()
-                    .h(32)
-                    .px(6)
-                    .items_center()
-                    .cursor_pointer()
-                    .hover((sh) => sh.bg(c.hover))
-                    .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
-                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                    .on_click((ev, c2) => {
-                      if (ev?.click_count >= 2) {
-                        this.startRename(tab.id, c2);
-                      }
-                    })
-                    .child(
-                      flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
-                    )
+                  zedInteractive(
+                    h_flex()
+                      .flex_initial()
+                      .min_w(0)
+                      .overflow_hidden()
+                      .h(32)
+                      .px(6)
+                      .items_center()
+                      .hover((sh) => sh.bg(c.hover))
+                      .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
+                      .child(
+                        flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
+                      ),
+                    {
+                      id: "hdr-thread-title-btn",
+                      role: "button",
+                      label: info.title,
+                      stopProp: true,
+                      onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2),
+                    }
+                  )
                 );
               })
               .when(Boolean(info.branch) && !compactSm, (el) =>

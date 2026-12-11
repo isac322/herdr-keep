@@ -17,7 +17,7 @@ import {
   getRememberedRightPanelTab,
   zedIconBtn,
   createViewScope,
-  qaNode,
+  zedTab,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -91,51 +91,47 @@ export default class KeepPanelHead extends View {
               TABS.map((tItem) => {
                 const on = activeTab === tItem.id;
                 const tabId = `ph-tab-${tItem.id}`;
-                qaNode({
-                  id: tabId,
-                  role: "tab",
-                  label: t(tItem.labelKey),
-                  selected: on,
-                  handlers: {
-                    onClick: (_e, cx) => openRightPanel(tItem.id, cx),
-                  },
-                });
-                return h_flex()
-                  .id(tabId)
-                  .flex_1()
-                  .min_w(0)
-                  .overflow_hidden()
-                  .h_full()
-                  .px(this.compact ? 4 : 8)
-                  .gap(this.compact ? 0 : 6)
-                  .items_center()
-                  .justify_center()
-                  .bg(on ? c.raised : c.chrome)
-                  .border_b(on ? 2 : 0)
-                  .border_color(c.accent)
-                  .cursor_pointer()
-                  .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
-                  .hover((sh) => {
-                    if (!on) sh.bg(c.hover);
-                  })
-                  .on_click((_e, cx) => openRightPanel(tItem.id, cx))
-                  .child(
-                    svg(I(tItem.icon))
-                      .w(15)
-                      .h(15)
-                      .flex_none()
-                      .text_color(on ? c.fg : c.muted)
-                  )
-                  .when(!this.compact, (el) =>
-                    el.child(
-                      flexTruncateText(t(tItem.labelKey), {
-                        size: UI.fsControl,
-                        weight: "medium",
-                        color: on ? c.fg : c.muted,
-                        flex: false,
-                      })
+                return zedTab(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .h_full()
+                    .px(this.compact ? 4 : 8)
+                    .gap(this.compact ? 0 : 6)
+                    .items_center()
+                    .justify_center()
+                    .bg(on ? c.raised : c.chrome)
+                    .border_b(on ? 2 : 0)
+                    .border_color(c.accent)
+                    .when(this.compact, (el) => el.tooltip(t(tItem.labelKey)))
+                    .hover((sh) => {
+                      if (!on) sh.bg(c.hover);
+                    })
+                    .child(
+                      svg(I(tItem.icon))
+                        .w(15)
+                        .h(15)
+                        .flex_none()
+                        .text_color(on ? c.fg : c.muted)
                     )
-                  );
+                    .when(!this.compact, (el) =>
+                      el.child(
+                        flexTruncateText(t(tItem.labelKey), {
+                          size: UI.fsControl,
+                          weight: "medium",
+                          color: on ? c.fg : c.muted,
+                          flex: false,
+                        })
+                      )
+                    ),
+                  {
+                    id: tabId,
+                    label: t(tItem.labelKey),
+                    selected: on,
+                    onClick: (_e, cx) => openRightPanel(tItem.id, cx),
+                  }
+                );
               })
             )
             .child(

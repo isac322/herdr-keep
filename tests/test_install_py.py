@@ -100,10 +100,10 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Every mod receives keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, mod.json, main.js
+        # Every mod receives keep_ui_sdk.js, keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, mod.json, main.js
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
+            for req in ("mod.json", "keep_ui_sdk.js", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
             # Default install must NEVER ship keep_ui_bridge.js and must prune stale copies
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install must omit keep_ui_bridge.js in {mod_name}")
@@ -1777,6 +1777,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
+            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"--qa-bridge must keep keep_ui_sdk.js in {mod_name}")
             self.assertTrue((mod_dir / "keep_ui_bridge.js").is_file(), f"--qa-bridge must install keep_ui_bridge.js in {mod_name}")
 
         # Re-running without --qa-bridge removes keep_ui_bridge.js from every mod directory
@@ -1788,6 +1789,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
+            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"Default install must keep keep_ui_sdk.js in {mod_name}")
             self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install after --qa-bridge must prune keep_ui_bridge.js in {mod_name}")
 
 

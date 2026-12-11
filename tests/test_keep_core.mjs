@@ -20,6 +20,7 @@ function resolveJsRoot() {
 const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
+const UI_SDK_PATH = path.join(JS_ROOT, "src", "keep_ui_sdk.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
 const FILE_STAGE_PATH = path.join(JS_ROOT, "src", "keep_file_stage.js");
 const CORE_PATH = path.join(JS_ROOT, "src", "keep_core.js");
@@ -373,7 +374,13 @@ const schemaMod = loadEsmInVm(SCHEMA_PATH);
 mockModules["./keep_schema_version.js"] = schemaMod;
 const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
-const uiMod = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18nMod, "./keep_client.js": clientMod });
+const uiSdkMod = loadEsmInVm(UI_SDK_PATH);
+mockModules["./keep_ui_sdk.js"] = uiSdkMod;
+const uiMod = loadEsmInVm(UI_PATH, {
+  "./keep_i18n.js": i18nMod,
+  "./keep_client.js": clientMod,
+  "./keep_ui_sdk.js": uiSdkMod,
+});
 mockModules["./keep_ui.js"] = uiMod;
 const fileStageMod = loadEsmInVm(FILE_STAGE_PATH);
 mockModules["./keep_file_stage.js"] = fileStageMod;

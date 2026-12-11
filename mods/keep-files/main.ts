@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import {
   focused,
   spaces,
@@ -51,8 +51,7 @@ import {
   openFileInStage,
   pinFileTab,
   fileTabKey,
-  getQaFrameCollector,
-  qaVirtualList,
+  zedVirtualList,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -672,112 +671,104 @@ export default class KeepFiles extends View {
                   )
                 )
                 .when(displayEntries.length > 0, (el) =>
-                  el
-                    .child(
-                      (() => {
-                        const onItemClick = (entry: string, c2: KeepCx | Context | null | undefined) => {
-                          if (!entry || !c2) return;
-                          if (entry === "__LOAD_MORE__") {
-                            c2.spawn?.(async (c3: AsyncContext) => this.loadMore(c3));
-                          } else if (entry.endsWith("/")) {
-                            const sub = childPath(this.cwd || "/", entry);
-                            c2.spawn?.(async (c3: AsyncContext) => {
-                              await this.loadFiles(sub, c3);
-                              c3.notify();
-                            });
-                          } else {
-                            const now = Date.now();
-                            const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
-                            this._lastClickEntry = entry;
-                            this._lastClickAt = now;
-                            this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
-                          }
-                        };
-                        if (getQaFrameCollector()) {
-                          qaVirtualList(
-                            "keep-files-list",
-                            displayEntries.map((e) => ({ key: e, id: e, label: e })),
-                            { onSelect: (v, c2) => onItemClick(String(v ?? ""), c2) }
-                          );
+                  el.child(
+                    (() => {
+                      const onItemClick = (entry: string, c2: KeepCx | Context | null | undefined) => {
+                        if (!entry || !c2) return;
+                        if (entry === "__LOAD_MORE__") {
+                          c2.spawn?.(async (c3: AsyncContext) => this.loadMore(c3));
+                        } else if (entry.endsWith("/")) {
+                          const sub = childPath(this.cwd || "/", entry);
+                          c2.spawn?.(async (c3: AsyncContext) => {
+                            await this.loadFiles(sub, c3);
+                            c3.notify();
+                          });
+                        } else {
+                          const now = Date.now();
+                          const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
+                          this._lastClickEntry = entry;
+                          this._lastClickAt = now;
+                          this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
                         }
-                        return v_virtual_list(
-                          "keep-files-list",
-                          displayEntries.length,
-                          36,
-                          (i) => displayEntries[i] || String(i),
-                          (range) =>
-                            displayEntries.slice(range.start, range.end).map((entry, offset) => {
-                              const idx = range.start + offset;
-                              if (entry === "__LOAD_MORE__") {
-                                return h_flex()
-                                  .w_full()
-                                  .h(36)
-                                  .px(14)
-                                  .bg(c.raised)
-                                  .items_center()
-                                  .justify_center()
-                                  .cursor_pointer()
-                                  .hover((sh) => sh.bg(c.hover))
-                                  .child(
-                                    div()
-                                      .text_size(UI.fsSub)
-                                      .font_medium()
-                                      .text_color(c.accentText)
-                                      .child(
-                                        this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")
-                                      )
-                                  );
-                              }
-                              const isDir = entry.endsWith("/");
-                              const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
-                              const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
-                              const isActiveInStage = Boolean(fk && fk === activeStageKey);
-                              const isOpenInStage = Boolean(fk && openKeys.has(fk));
+                      };
+                      return zedVirtualList({
+                        id: "keep-files-list",
+                        itemCount: displayEntries.length,
+                        rowHeight: 36,
+                        keyFn: (i) => displayEntries[i] || String(i),
+                        items: displayEntries.map((e) => ({ key: e, id: e, label: e })),
+                        scrollbar: true,
+                        onSelect: (v, c2) => onItemClick(String(v ?? ""), c2),
+                        renderRange: (range) =>
+                          displayEntries.slice(range.start, range.end).map((entry, offset) => {
+                            const idx = range.start + offset;
+                            if (entry === "__LOAD_MORE__") {
                               return h_flex()
-                                .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                                .when(dragSafe, (el2) =>
-                                  el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
-                                )
                                 .w_full()
                                 .h(36)
-                                .pr(12)
-                                .gap(9)
+                                .px(14)
+                                .bg(c.raised)
                                 .items_center()
-                                .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                                .justify_center()
                                 .cursor_pointer()
-                                .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
-                                .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
+                                .hover((sh) => sh.bg(c.hover))
                                 .child(
                                   div()
-                                    .w(3)
-                                    .h_full()
-                                    .flex_none()
-                                    .mr(2)
-                                    .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
-                                )
-                                .child(
-                                  svg(I(isDir ? "folder" : "files"))
-                                    .w(15)
-                                    .h(15)
-                                    .flex_none()
-                                    .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
-                                )
-                                .child(
-                                  flexTruncateText(entry, {
-                                    size: UI.fsControl,
-                                    color: isActiveInStage ? c.fg : c.muted,
-                                  })
-                                )
-                                .when(isOpenInStage && !isActiveInStage, (el2) =>
-                                  el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
+                                    .text_size(UI.fsSub)
+                                    .font_medium()
+                                    .text_color(c.accentText)
+                                    .child(
+                                      this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")
+                                    )
                                 );
-                            })
-                        )
-                          .size_full()
-                          .on_item_click(onItemClick);
-                      })()
-                    )
-                    .child(Scrollbar.vertical("keep-files-list").viewport_from_layout().absolute().inset_0())
+                            }
+                            const isDir = entry.endsWith("/");
+                            const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
+                            const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
+                            const isActiveInStage = Boolean(fk && fk === activeStageKey);
+                            const isOpenInStage = Boolean(fk && openKeys.has(fk));
+                            return h_flex()
+                              .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
+                              .when(dragSafe, (el2) =>
+                                el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                              )
+                              .w_full()
+                              .h(36)
+                              .pr(12)
+                              .gap(9)
+                              .items_center()
+                              .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .cursor_pointer()
+                              .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
+                              .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
+                              .child(
+                                div()
+                                  .w(3)
+                                  .h_full()
+                                  .flex_none()
+                                  .mr(2)
+                                  .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
+                              )
+                              .child(
+                                svg(I(isDir ? "folder" : "files"))
+                                  .w(15)
+                                  .h(15)
+                                  .flex_none()
+                                  .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
+                              )
+                              .child(
+                                flexTruncateText(entry, {
+                                  size: UI.fsControl,
+                                  color: isActiveInStage ? c.fg : c.muted,
+                                })
+                              )
+                              .when(isOpenInStage && !isActiveInStage, (el2) =>
+                                el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
+                              );
+                          }),
+                      });
+                    })()
+                  )
                 )
             )
             .when(this.hasMore && !q, (el) =>

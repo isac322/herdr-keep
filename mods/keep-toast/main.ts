@@ -14,7 +14,7 @@ import {
   showSubAgent,
   closeProjectHome,
   zedBtn,
-  qaNode,
+  zedInteractive,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -161,23 +161,22 @@ export default class KeepToast extends View {
       }
       if (p?.overlay) closeOverlay(p.overlay);
     };
-    qaNode({
-      id: "keep-toast",
-      role: "button",
-      label: String(p.title || p.keep?.status || "toast"),
-      handlers: { onClick: () => onToastClick() },
-    });
-    return h_flex()
-      .id("keep-toast")
-      .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
-      .when(!p.fitHeight, (el) => el.size_full())
-      .px(18)
-      .gap(12)
-      .items_center()
-      .bg(c.popover)
-      .cursor_pointer()
-      .hover((s) => s.bg(c.hover))
-      .on_click(onToastClick);
+    return zedInteractive(
+      h_flex()
+        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
+        .when(!p.fitHeight, (el) => el.size_full())
+        .px(18)
+        .gap(12)
+        .items_center()
+        .bg(c.popover)
+        .hover((s) => s.bg(c.hover)),
+      {
+        id: "keep-toast",
+        role: "button",
+        label: String(p.title || p.keep?.status || "toast"),
+        onClick: () => onToastClick(),
+      }
+    );
   }
 
   renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {

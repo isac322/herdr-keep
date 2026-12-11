@@ -27,8 +27,7 @@ import {
   normalizeTabId,
   zedBtn,
   zedPill,
-  qaNode,
-  qaFocus,
+  zedInteractive,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -206,26 +205,16 @@ export default class KeepDormant extends View {
           triggerResume(false);
         }
       };
-      qaFocus("keep-dormant-pane", this.handle, _cx, { role: "region", label: displayTitle });
-      qaNode({
-        id: "keep-dormant-pane",
-        role: "region",
-        label: displayTitle,
-        handlers: {
-          onFocus: () => this.handle?.focus?.(),
-          onKey: (key) => onPaneKey({ key }),
-        },
-      });
-
       return (
-        v_flex()
-          .id("keep-dormant-pane")
-          .size_full()
-          .min_w(0)
-          .overflow_hidden()
-          .bg(c.codeBg)
-          .track_focus(this.handle)
-          .on_key_down((ev, _cx) => onPaneKey(ev))
+        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+          id: "keep-dormant-pane",
+          role: "region",
+          label: displayTitle,
+          focusHandle: this.handle,
+          cx: _cx,
+          cursorPointer: false,
+          onKeyDown: (ev) => onPaneKey(ev),
+        })
           // 1) Top full-width 40px status strip
           .child(
             h_flex()

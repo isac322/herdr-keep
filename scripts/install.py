@@ -952,6 +952,7 @@ def preflight_install(
             req_sources = [
                 js_root / "src" / "keep_schema_version.js",
                 js_root / "src" / "keep_client.js",
+                js_root / "src" / "keep_ui_sdk.js",
                 js_root / "src" / "keep_ui.js",
                 js_root / "src" / "keep_file_stage.js",
                 js_root / "src" / "keep_core.js",
@@ -1482,6 +1483,7 @@ def main() -> int:
             js_root = resolve_js_root(root)
             schema_src = js_root / "src" / "keep_schema_version.js"
             client_src = js_root / "src" / "keep_client.js"
+            ui_sdk_src = js_root / "src" / "keep_ui_sdk.js"
             ui_src = js_root / "src" / "keep_ui.js"
             file_stage_src = js_root / "src" / "keep_file_stage.js"
             core_src = js_root / "src" / "keep_core.js"
@@ -1504,6 +1506,7 @@ def main() -> int:
                     "main.js",
                     "keep_schema_version.js",
                     "keep_client.js",
+                    "keep_ui_sdk.js",
                     "keep_ui.js",
                     "keep_file_stage.js",
                     "keep_links.js",
@@ -1533,6 +1536,8 @@ def main() -> int:
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
                 if client_src.is_file():
                     copy_file_tracked(client_src, mod_dest / "keep_client.js", rollback)
+                if ui_sdk_src.is_file():
+                    copy_file_tracked(ui_sdk_src, mod_dest / "keep_ui_sdk.js", rollback)
                 if ui_src.is_file():
                     copy_file_tracked(ui_src, mod_dest / "keep_ui.js", rollback)
                 if file_stage_src.is_file():

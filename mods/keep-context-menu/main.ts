@@ -61,7 +61,8 @@ import {
   zedPopupFrame,
   bindPopupEscapeKey,
   t,
-  qaNode,
+  zedInteractive,
+  zedTab,
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
@@ -403,6 +404,7 @@ export default class KeepContextMenu extends View {
       id: rowId,
       h: 28,
       px: 9,
+      confirmRequired: Boolean(item.danger),
       railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
       bg: sel ? (item.danger ? c.errorSurface : c.selected) : idx % 2 === 1 ? c.rowAlt : "#00000000",
       hoverBg: item.disabled ? undefined : item.danger ? c.errorSurface : c.hover,
@@ -439,21 +441,6 @@ export default class KeepContextMenu extends View {
         )
         .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!))),
     });
-    if (item.danger) {
-      qaNode({
-        id: rowId,
-        role: "row",
-        label: item.label,
-        enabled: !item.disabled,
-        selected: sel,
-        confirmRequired: true,
-        handlers: {
-          onClick: (_act, c2) => {
-            if (!item.disabled) this.invokeItem(item, c2);
-          },
-        },
-      });
-    }
     return el;
   }
 
@@ -713,34 +700,27 @@ export default class KeepContextMenu extends View {
                     .children(
                       PROJECT_QUICK_SWATCHES.map((hex, i) => {
                         const sel = isCustomColor && curColor && curColor.toLowerCase() === hex.toLowerCase();
-                        qaNode({
-                          id: `cm-proj-col-${i}`,
-                          role: "button",
-                          label: hex,
-                          selected: Boolean(sel),
-                          handlers: {
-                            onClick: (_act, c2) => {
+                        return zedInteractive(
+                          div()
+                            .w(16)
+                            .h(16)
+                            .rounded_full()
+                            .bg(hex)
+                            .border_1()
+                            .border_color(sel ? c.fg : "#00000000")
+                            .hover((sh) => sh.border_color(c.fg)),
+                          {
+                            id: `cm-proj-col-${i}`,
+                            role: "button",
+                            label: hex,
+                            selected: Boolean(sel),
+                            onClick: (_e, c2) => {
                               if (uProj) setUnifiedProjectColor(uProj.projectId, hex);
                               else setProjectColor(p.projectKey, hex);
-                              c2?.notify?.();
+                              c2.notify();
                             },
-                          },
-                        });
-                        return div()
-                          .id(`cm-proj-col-${i}`)
-                          .w(16)
-                          .h(16)
-                          .rounded_full()
-                          .bg(hex)
-                          .border_1()
-                          .border_color(sel ? c.fg : "#00000000")
-                          .cursor_pointer()
-                          .hover((sh) => sh.border_color(c.fg))
-                          .on_click((_e, c2) => {
-                            if (uProj) setUnifiedProjectColor(uProj.projectId, hex);
-                            else setProjectColor(p.projectKey, hex);
-                            c2.notify();
-                          });
+                          }
+                        );
                       })
                     )
                 )
@@ -795,45 +775,38 @@ export default class KeepContextMenu extends View {
                   .children(
                     rowSlugs.map((slug) => {
                       const sel = curIcon === slug;
-                      qaNode({
-                        id: `cm-proj-icon-${slug}`,
-                        role: "button",
-                        label: slug,
-                        selected: sel,
-                        handlers: {
-                          onClick: (_act, c2) => {
+                      return zedInteractive(
+                        div()
+                          .flex_1()
+                          .h(24)
+                          .rounded(0)
+                          .bg(sel ? c.selected : c.chrome)
+                          .border_1()
+                          .border_color(sel ? c.accent : "#00000000")
+                          .flex()
+                          .items_center()
+                          .justify_center()
+                          .hover((sh) => {
+                            if (!sel) sh.bg(c.hover);
+                          })
+                          .child(
+                            svg(I(slug))
+                              .w(13)
+                              .h(13)
+                              .text_color(sel ? c.accentText : c.muted)
+                          ),
+                        {
+                          id: `cm-proj-icon-${slug}`,
+                          role: "button",
+                          label: slug,
+                          selected: sel,
+                          onClick: (_e, c2) => {
                             if (uProj) setUnifiedProjectIcon(uProj.projectId, slug);
                             else setProjectIcon(targetProjectKey, slug);
-                            c2?.notify();
+                            c2.notify();
                           },
-                        },
-                      });
-                      return div()
-                        .id(`cm-proj-icon-${slug}`)
-                        .flex_1()
-                        .h(24)
-                        .rounded(0)
-                        .bg(sel ? c.selected : c.chrome)
-                        .border_1()
-                        .border_color(sel ? c.accent : "#00000000")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover((sh) => {
-                          if (!sel) sh.bg(c.hover);
-                        })
-                        .on_click((_e, c2) => {
-                          if (uProj) setUnifiedProjectIcon(uProj.projectId, slug);
-                          else setProjectIcon(targetProjectKey, slug);
-                          c2.notify();
-                        })
-                        .child(
-                          svg(I(slug))
-                            .w(13)
-                            .h(13)
-                            .text_color(sel ? c.accentText : c.muted)
-                        );
+                        }
+                      );
                     })
                   )
               )
@@ -859,38 +832,33 @@ export default class KeepContextMenu extends View {
                       { id: "custom", label: t("settings.pcCustom") },
                     ].map((opt) => {
                       const active = curOvMode === opt.id;
-                      qaNode({
-                        id: `cm-proj-cl-${opt.id}`,
-                        role: "tab",
-                        label: opt.label,
-                        selected: active,
-                        handlers: {
-                          onClick: (_act, c2) => setProjCleanupMode(opt.id, c2),
-                        },
-                      });
-                      const cell = div()
-                        .id(`cm-proj-cl-${opt.id}`)
-                        .flex_1()
-                        .h(24)
-                        .px(6)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(active ? c.selected : "#00000000")
-                        .cursor_pointer()
-                        .hover((sh) => {
-                          if (!active) sh.bg(c.hover).text_color(c.fg);
-                        })
-                        .on_click((_e, c2) => setProjCleanupMode(opt.id, c2))
-                        .child(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(active ? c.fg : c.muted)
-                            .when(active, (l) => l.font_semibold())
-                            .when(!active, (l) => l.font_medium())
-                            .child(opt.label)
-                        );
-                      return cell;
+                      return zedTab(
+                        div()
+                          .flex_1()
+                          .h(24)
+                          .px(6)
+                          .flex()
+                          .items_center()
+                          .justify_center()
+                          .bg(active ? c.selected : "#00000000")
+                          .hover((sh) => {
+                            if (!active) sh.bg(c.hover).text_color(c.fg);
+                          })
+                          .child(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(active ? c.fg : c.muted)
+                              .when(active, (l) => l.font_semibold())
+                              .when(!active, (l) => l.font_medium())
+                              .child(opt.label)
+                          ),
+                        {
+                          id: `cm-proj-cl-${opt.id}`,
+                          label: opt.label,
+                          selected: active,
+                          onClick: (_e, c2) => setProjCleanupMode(opt.id, c2),
+                        }
+                      );
                     })
                   )
               )
@@ -1044,62 +1012,59 @@ export default class KeepContextMenu extends View {
                             const actIdx = actionable.indexOf(it);
                             const sel = !it.disabled && actIdx === this.at;
                             const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
-                            qaNode({
-                              id: `cm-grid-${it.id}`,
-                              role: "button",
-                              label: it.shortLabel || it.label,
-                              enabled: !it.disabled,
-                              selected: sel,
-                              confirmRequired: Boolean(it.danger),
-                              handlers: {
-                                onClick: (_act, c2) => {
-                                  if (!it.disabled) this.invokeItem(it, c2);
+                            return zedInteractive(
+                              h_flex()
+                                .flex_1()
+                                .h(30)
+                                .px(9)
+                                .gap(5)
+                                .items_center()
+                                .justify_between()
+                                .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
+                                .when(!it.disabled, (el) => el.hover((sh) => sh.bg(c.hover)))
+                                .child(
+                                  h_flex()
+                                    .flex_1()
+                                    .gap(5)
+                                    .items_center()
+                                    .min_w(0)
+                                    .child(
+                                      svg(I(it.icon))
+                                        .w(14)
+                                        .h(14)
+                                        .flex_none()
+                                        .text_color(sel ? c.fg : c.muted)
+                                    )
+                                    .child(
+                                      flexTruncateText(it.shortLabel, {
+                                        size: UI.fsControl,
+                                        weight: "medium",
+                                        color: sel ? c.fg : c.muted,
+                                      })
+                                    )
+                                )
+                                .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!))),
+                              {
+                                id: `cm-grid-${it.id}`,
+                                role: "button",
+                                label: it.shortLabel || it.label,
+                                enabled: !it.disabled,
+                                selected: sel,
+                                confirmRequired: Boolean(it.danger),
+                                cursorPointer: !it.disabled,
+                                onHover: (hov, cx2) => {
+                                  if (it.disabled) return;
+                                  if (hov && this.at !== actIdx) {
+                                    this.at = actIdx;
+                                    cx2.notify();
+                                  }
                                 },
-                              },
-                            });
-                            return h_flex()
-                              .id(`cm-grid-${it.id}`)
-                              .flex_1()
-                              .h(30)
-                              .px(9)
-                              .gap(5)
-                              .items_center()
-                              .justify_between()
-                              .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
-                              .when(!it.disabled, (el) => el.cursor_pointer().hover((sh) => sh.bg(c.hover)))
-                              .on_hover((hov, cx2) => {
-                                if (it.disabled) return;
-                                if (hov && this.at !== actIdx) {
-                                  this.at = actIdx;
-                                  cx2.notify();
-                                }
-                              })
-                              .on_click((_e, c2) => {
-                                if (it.disabled) return;
-                                this.invokeItem(it, c2);
-                              })
-                              .child(
-                                h_flex()
-                                  .flex_1()
-                                  .gap(5)
-                                  .items_center()
-                                  .min_w(0)
-                                  .child(
-                                    svg(I(it.icon))
-                                      .w(14)
-                                      .h(14)
-                                      .flex_none()
-                                      .text_color(sel ? c.fg : c.muted)
-                                  )
-                                  .child(
-                                    flexTruncateText(it.shortLabel, {
-                                      size: UI.fsControl,
-                                      weight: "medium",
-                                      color: sel ? c.fg : c.muted,
-                                    })
-                                  )
-                              )
-                              .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!)));
+                                onClick: (_e, c2) => {
+                                  if (it.disabled) return;
+                                  this.invokeItem(it, c2);
+                                },
+                              }
+                            );
                           })
                         )
                     )

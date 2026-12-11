@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element, FocusHandle, Size } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, InputState, ScrollHandle, TextView } from "gpui-base";
+import { v_flex, h_flex, EditorState, InputState, ScrollHandle } from "gpui-base";
 import {
   checking,
   focused,
@@ -64,9 +64,11 @@ import {
   fileExtensionOf,
   fileExtensionColor,
   type OpenFileTab,
-  qaNode,
-  qaEditor,
-  qaScroll,
+  zedInteractive,
+  zedTab,
+  zedReorderStrip,
+  zedCodeEditor,
+  zedMarkdownView,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -1059,38 +1061,32 @@ export default class KeepFileViewer extends View {
           }
         })
         .when(isFull, (el) => {
-          qaNode({
-            id: "fv-back-to-term",
-            role: "button",
-            label: mainActiveBackLabel,
-            handlers: {
-              onClick: (_ev, c2) => {
-                this.returnTerminalFocus(tabId, { backToTerminal: true });
-                c2?.notify?.();
-              },
-            },
-          });
           return el.child(
-            h_flex()
-              .id("fv-back-to-term")
-              .h(24)
-              .px(8)
-              .mr(4)
-              .gap(5)
-              .flex_none()
-              .items_center()
-              .bg(c.raised)
-              .border_r(1)
-              .border_color(c.borderStrong)
-              .cursor_pointer()
-              .tooltip(t("files.backToTerminal"))
-              .hover((sh) => sh.bg(c.hover))
-              .on_click((_ev, c2) => {
-                this.returnTerminalFocus(tabId, { backToTerminal: true });
-                c2.notify();
-              })
-              .child(svg(I("chevron-left")).w(12).h(12).flex_none().text_color(c.fg))
-              .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(mainActiveBackLabel))
+            zedInteractive(
+              h_flex()
+                .h(24)
+                .px(8)
+                .mr(4)
+                .gap(5)
+                .flex_none()
+                .items_center()
+                .bg(c.raised)
+                .border_r(1)
+                .border_color(c.borderStrong)
+                .tooltip(t("files.backToTerminal"))
+                .hover((sh) => sh.bg(c.hover))
+                .child(svg(I("chevron-left")).w(12).h(12).flex_none().text_color(c.fg))
+                .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(mainActiveBackLabel)),
+              {
+                id: "fv-back-to-term",
+                role: "button",
+                label: mainActiveBackLabel,
+                onClick: (_ev, c2) => {
+                  this.returnTerminalFocus(tabId, { backToTerminal: true });
+                  c2?.notify?.();
+                },
+              }
+            )
           );
         })
         .child(
@@ -1116,17 +1112,16 @@ export default class KeepFileViewer extends View {
             })
             .child(
               (() => {
-                qaScroll(`fv-tabs-strip-${mySlot}`, this.scroll);
-                return h_flex()
-                  .id(`fv-tabs-strip-${mySlot}`)
-                  .overflow_x_scroll()
-                  .flex_1()
-                  .min_w(0)
-                  .h_full()
-                  .gap(1)
-                  .items_center()
-                  .track_scroll(this.scroll!)
-                  .on_window_mouse_move((ev, c2) => {
+                return zedReorderStrip(h_flex().overflow_x_scroll().flex_1().min_w(0).h_full().gap(1).items_center(), {
+                  id: `fv-tabs-strip-${mySlot}`,
+                  items: files.map((ft) => ({ key: fileTabKey(ft.path, ft.machine), label: ft.name })),
+                  scrollHandle: this.scroll,
+                  trackScroll: true,
+                  onReorder: (fromKey, toKey, after, c2) => {
+                    reorderFileTabs(tabId, fromKey, toKey, after);
+                    c2?.notify?.();
+                  },
+                  onWindowMouseMove: (ev, c2) => {
                     if (!this._dragCandidate && !this._dragActive) return;
                     if (ev.pressed_button !== "left") {
                       this._dragCandidate = null;
@@ -1174,8 +1169,8 @@ export default class KeepFileViewer extends View {
                         c2.notify();
                       }
                     }
-                  })
-                  .on_window_mouse_up("left", (_ev, c2) => {
+                  },
+                  onWindowMouseUp: (_ev, c2) => {
                     const active = this._dragActive;
                     this._dragCandidate = null;
                     this._dragActive = null;
@@ -1186,8 +1181,8 @@ export default class KeepFileViewer extends View {
                       }
                     }
                     c2.notify();
-                  })
-                  .on_scroll_wheel((ev, c2) => {
+                  },
+                  onScrollWheel: (ev, c2) => {
                     if (!this.scroll || totalItems <= 1) return;
                     const dx = Number(ev?.delta?.x) || 0;
                     const dy = Number(ev?.delta?.y) || 0;
@@ -1196,46 +1191,25 @@ export default class KeepFileViewer extends View {
                     const primary = Math.abs(dy) >= Math.abs(dx) ? (dy !== 0 ? dy : ldy) : dx !== 0 ? dx : ldx;
                     if (!primary) return;
                     stepScroll(primary < 0 ? 1 : -1, c2);
-                  })
-                  .children(
-                    files.map((ft, idx) => {
-                      const k = fileTabKey(ft.path, ft.machine);
-                      const isAct = k === activeKey;
-                      const ext = fileExtensionOf(ft.name);
-                      const ec = fileExtensionColor(c, ext);
-                      const dragLeft = this._dragActive?.targetKey === k && !this._dragActive.after;
-                      const dragRight = this._dragActive?.targetKey === k && this._dragActive.after;
-                      const draggingSelf = this._dragActive?.key === k;
+                  },
+                }).children(
+                  files.map((ft, idx) => {
+                    const k = fileTabKey(ft.path, ft.machine);
+                    const isAct = k === activeKey;
+                    const ext = fileExtensionOf(ft.name);
+                    const ec = fileExtensionColor(c, ext);
+                    const dragLeft = this._dragActive?.targetKey === k && !this._dragActive.after;
+                    const dragRight = this._dragActive?.targetKey === k && this._dragActive.after;
+                    const draggingSelf = this._dragActive?.key === k;
 
-                      qaNode({
-                        id: `fv-tab-${mySlot}-${idx}`,
-                        role: "tab",
-                        label: ft.name,
-                        selected: isAct,
-                        handlers: {
-                          onClick: (_ev, c2) => {
-                            activateFileTab(tabId, ft.path, ft.machine, { focusFiles: true });
-                            this.focusHandle?.focus();
-                            c2?.notify?.();
-                          },
-                          onDoubleClick: (_ev, c2) => {
-                            if (ft.preview) pinFileTab(tabId, ft.path, ft.machine);
-                            else activateFileTab(tabId, ft.path, ft.machine, { focusFiles: true });
-                            this.focusHandle?.focus();
-                            c2?.notify?.();
-                          },
-                        },
-                      });
-
-                      return h_flex()
-                        .id(`fv-tab-${mySlot}-${idx}`)
+                    return zedTab(
+                      h_flex()
                         .h_full()
                         .flex_none()
                         .pl(9)
                         .pr(6)
                         .gap(6)
                         .items_center()
-                        .cursor_pointer()
                         .bg(isAct ? c.raised : c.chrome)
                         .when(draggingSelf, (el) => el.opacity(0.5))
                         .border_b(2)
@@ -1253,28 +1227,6 @@ export default class KeepFileViewer extends View {
                           if (Math.abs(wLog - (this._tabWidths[k] ?? -1)) > 0.5) {
                             this._tabWidths[k] = wLog;
                           }
-                        })
-                        .on_mouse_down("left", (ev, c2) => {
-                          this._dragCandidate = { key: k, startX: ev.position.x, startY: ev.position.y };
-                          if (ev.click_count >= 2 && ft.preview) {
-                            pinFileTab(tabId, ft.path, ft.machine);
-                            c2.notify();
-                          }
-                        })
-                        .on_mouse_down("middle", (_ev, c2) => {
-                          const nextStage = closeFileTab(tabId, ft.path, ft.machine);
-                          if (nextStage.files.length === 0) this.returnTerminalFocus(tabId);
-                          c2.notify();
-                        })
-                        .on_click((ev, c2) => {
-                          if (Date.now() - this._lastDragCommitAt < 120) return;
-                          if (ev.click_count >= 2 && ft.preview) {
-                            pinFileTab(tabId, ft.path, ft.machine);
-                          } else {
-                            activateFileTab(tabId, ft.path, ft.machine, { focusFiles: true });
-                          }
-                          this.focusHandle?.focus();
-                          c2.notify();
                         })
                         .child(
                           div()
@@ -1316,30 +1268,43 @@ export default class KeepFileViewer extends View {
                               c2.notify();
                             },
                           })
-                        );
-                    })
-                  );
+                        ),
+                      {
+                        id: `fv-tab-${mySlot}-${idx}`,
+                        label: ft.name,
+                        selected: isAct,
+                        onMouseDownLeft: (ev, c2) => {
+                          this._dragCandidate = { key: k, startX: ev.position.x, startY: ev.position.y };
+                          if (ev.click_count >= 2 && ft.preview) {
+                            pinFileTab(tabId, ft.path, ft.machine);
+                            c2.notify();
+                          }
+                        },
+                        onMiddleClick: (_ev, c2) => {
+                          const nextStage = closeFileTab(tabId, ft.path, ft.machine);
+                          if (nextStage.files.length === 0) this.returnTerminalFocus(tabId);
+                          c2.notify();
+                        },
+                        onClick: (_ev, c2) => {
+                          if (Date.now() - this._lastDragCommitAt < 120) return;
+                          activateFileTab(tabId, ft.path, ft.machine, { focusFiles: true });
+                          this.focusHandle?.focus();
+                          c2.notify();
+                        },
+                        onDoubleClick: (_ev, c2) => {
+                          if (Date.now() - this._lastDragCommitAt < 120) return;
+                          if (ft.preview) pinFileTab(tabId, ft.path, ft.machine);
+                          else activateFileTab(tabId, ft.path, ft.machine, { focusFiles: true });
+                          this.focusHandle?.focus();
+                          c2.notify();
+                        },
+                      }
+                    );
+                  })
+                );
               })()
             )
             .when(ov.showStepCtrls, (el) => {
-              qaNode({
-                id: `fv-ov-count-${mySlot}`,
-                role: "button",
-                label: `+${ov.estHidden}`,
-                handlers: {
-                  onClick: (_ev, c2) => {
-                    toggleAnchoredPopup({
-                      triggerId: `fv-ov-count-${mySlot}`,
-                      pressState: { bounds: null, suppressOpen: false },
-                      mod: "keep-file-picker",
-                      props: { tabId, mode: "stage" },
-                      width: 280,
-                      align: "right",
-                    });
-                    c2?.notify?.();
-                  },
-                },
-              });
               return el.child(
                 h_flex()
                   .id(`fv-overflow-${mySlot}`)
@@ -1349,35 +1314,39 @@ export default class KeepFileViewer extends View {
                   .gap(2)
                   .child(div().w(1).h(16).mx(2).bg(c.border))
                   .child(
-                    h_flex()
-                      .id(`fv-ov-count-${mySlot}`)
-                      .h(20)
-                      .px(6)
-                      .items_center()
-                      .bg(c.raised)
-                      .cursor_pointer()
-                      .tooltip(t("files.openFilesSwitch"))
-                      .hover((sh) => sh.bg(c.hover))
-                      .on_mouse_down("left", (ev, c2) => {
-                        c2.stop_propagation();
-                        this._ovPickerPress = capturePopupTriggerPress(`fv-ov-count-${mySlot}`, ev);
-                      })
-                      .on_click((_ev, c2) => {
-                        c2.stop_propagation();
-                        const press = this._ovPickerPress || { bounds: null, suppressOpen: false };
-                        this._ovPickerPress = null;
-                        if (press.suppressOpen) return;
-                        toggleAnchoredPopup({
-                          triggerId: `fv-ov-count-${mySlot}`,
-                          pressState: press,
-                          mod: "keep-file-picker",
-                          props: { tabId, mode: "stage" },
-                          width: 280,
-                          align: "right",
-                        });
-                        c2.notify();
-                      })
-                      .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(`+${ov.estHidden}`))
+                    zedInteractive(
+                      h_flex()
+                        .h(20)
+                        .px(6)
+                        .items_center()
+                        .bg(c.raised)
+                        .tooltip(t("files.openFilesSwitch"))
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(`+${ov.estHidden}`)),
+                      {
+                        id: `fv-ov-count-${mySlot}`,
+                        role: "button",
+                        label: `+${ov.estHidden}`,
+                        stopProp: true,
+                        onMouseDownLeft: (ev) => {
+                          this._ovPickerPress = capturePopupTriggerPress(`fv-ov-count-${mySlot}`, ev);
+                        },
+                        onClick: (_ev, c2) => {
+                          const press = this._ovPickerPress || { bounds: null, suppressOpen: false };
+                          this._ovPickerPress = null;
+                          if (press.suppressOpen) return;
+                          toggleAnchoredPopup({
+                            triggerId: `fv-ov-count-${mySlot}`,
+                            pressState: press,
+                            mod: "keep-file-picker",
+                            props: { tabId, mode: "stage" },
+                            width: 280,
+                            align: "right",
+                          });
+                          c2.notify();
+                        },
+                      }
+                    )
                   )
                   .child(
                     zedIconBtn(c, {
@@ -1425,81 +1394,58 @@ export default class KeepFileViewer extends View {
             .child(
               (() => {
                 const splitAct = fileStage.mode === "split";
-                qaNode({
-                  id: `fv-mode-split-${mySlot}`,
-                  role: "tab",
-                  label: t("files.splitView"),
-                  selected: splitAct,
-                  handlers: {
+                return zedTab(
+                  h_flex()
+                    .h(24)
+                    .px(compactViewBtns ? 6 : 8)
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .bg(splitAct ? c.selected : TRANSPARENT)
+                    .border_b(2)
+                    .border_color(splitAct ? c.accent : TRANSPARENT)
+                    .hover((sh) => {
+                      if (!splitAct) sh.bg(c.hover);
+                    })
+                    .tooltip(t("files.splitView"))
+                    .child(
+                      svg(I(isColSplit ? "panel-bottom" : "panel-right"))
+                        .w(12)
+                        .h(12)
+                        .flex_none()
+                        .text_color(splitAct ? c.accentText : c.muted)
+                    )
+                    .when(!compactViewBtns, (el) =>
+                      el.child(
+                        div()
+                          .text_size(UI.fsSub)
+                          .when(splitAct, (lbl) => lbl.font_semibold())
+                          .when(!splitAct, (lbl) => lbl.font_medium())
+                          .text_color(splitAct ? c.fg : c.muted)
+                          .child(t("files.splitView"))
+                      )
+                    ),
+                  {
+                    id: `fv-mode-split-${mySlot}`,
+                    label: t("files.splitView"),
+                    selected: splitAct,
+                    stopProp: true,
                     onClick: (_ev, c2) => {
                       setFileStageMode(tabId, "split");
-                      c2?.notify?.();
+                      c2.notify();
                     },
-                  },
-                });
-                return h_flex()
-                  .id(`fv-mode-split-${mySlot}`)
-                  .h(24)
-                  .px(compactViewBtns ? 6 : 8)
-                  .gap(4)
-                  .flex_none()
-                  .items_center()
-                  .cursor_pointer()
-                  .bg(splitAct ? c.selected : TRANSPARENT)
-                  .border_b(2)
-                  .border_color(splitAct ? c.accent : TRANSPARENT)
-                  .hover((sh) => {
-                    if (!splitAct) sh.bg(c.hover);
-                  })
-                  .tooltip(t("files.splitView"))
-                  .on_mouse_down("left", (_ev, c2) => c2.stop_propagation())
-                  .on_click((_ev, c2) => {
-                    c2.stop_propagation();
-                    setFileStageMode(tabId, "split");
-                    c2.notify();
-                  })
-                  .child(
-                    svg(I(isColSplit ? "panel-bottom" : "panel-right"))
-                      .w(12)
-                      .h(12)
-                      .flex_none()
-                      .text_color(splitAct ? c.accentText : c.muted)
-                  )
-                  .when(!compactViewBtns, (el) =>
-                    el.child(
-                      div()
-                        .text_size(UI.fsSub)
-                        .when(splitAct, (lbl) => lbl.font_semibold())
-                        .when(!splitAct, (lbl) => lbl.font_medium())
-                        .text_color(splitAct ? c.fg : c.muted)
-                        .child(t("files.splitView"))
-                    )
-                  );
+                  }
+                );
               })()
             )
             .child(
-              (() => {
-                qaNode({
-                  id: `fv-mode-full-${mySlot}`,
-                  role: "tab",
-                  label: t("files.fullView"),
-                  selected: isFull,
-                  handlers: {
-                    onClick: (_ev, c2) => {
-                      setFileStageMode(tabId, "file_full");
-                      this.focusHandle?.focus();
-                      c2?.notify?.();
-                    },
-                  },
-                });
-                return h_flex()
-                  .id(`fv-mode-full-${mySlot}`)
+              zedTab(
+                h_flex()
                   .h(24)
                   .px(compactViewBtns ? 6 : 8)
                   .gap(4)
                   .flex_none()
                   .items_center()
-                  .cursor_pointer()
                   .bg(isFull ? c.selected : TRANSPARENT)
                   .border_b(2)
                   .border_color(isFull ? c.accent : TRANSPARENT)
@@ -1507,13 +1453,6 @@ export default class KeepFileViewer extends View {
                     if (!isFull) sh.bg(c.hover);
                   })
                   .tooltip(t("files.fullView"))
-                  .on_mouse_down("left", (_ev, c2) => c2.stop_propagation())
-                  .on_click((_ev, c2) => {
-                    c2.stop_propagation();
-                    setFileStageMode(tabId, "file_full");
-                    this.focusHandle?.focus();
-                    c2.notify();
-                  })
                   .child(
                     svg(I("arrow-up-right"))
                       .w(12)
@@ -1530,8 +1469,19 @@ export default class KeepFileViewer extends View {
                         .text_color(isFull ? c.fg : c.muted)
                         .child(t("files.fullView"))
                     )
-                  );
-              })()
+                  ),
+                {
+                  id: `fv-mode-full-${mySlot}`,
+                  label: t("files.fullView"),
+                  selected: isFull,
+                  stopProp: true,
+                  onClick: (_ev, c2) => {
+                    setFileStageMode(tabId, "file_full");
+                    this.focusHandle?.focus();
+                    c2.notify();
+                  },
+                }
+              )
             )
             .child(div().w(1).h(14).mx(2).bg(c.borderSubtle))
             .child(
@@ -1786,20 +1736,25 @@ export default class KeepFileViewer extends View {
             .text_size(UI.fsControl)
             .text_color(c.fg)
             .child(
-              TextView.markdown(`fv-md-${paneId}-${this._primaryGen}`, doc.spec.value)
-                .selectable(true)
-                .scrollable(true)
-                .size_full()
+              zedMarkdownView({
+                id: `fv-md-view-${paneId}`,
+                viewKey: `fv-md-${paneId}-${this._primaryGen}`,
+                markdown: doc.spec.value,
+                label: doc.path || paneId,
+                selectable: true,
+                scrollable: true,
+              })
             );
         }
         if (es) {
-          qaEditor(paneId, es, { label: doc.path || paneId });
-          return Editor.new(es)
-            .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
-            .text_size(cf.size)
-            .flex_1()
-            .min_h(0)
-            .w_full();
+          return zedCodeEditor({
+            id: paneId,
+            editorState: es,
+            label: doc.path || paneId,
+            fontFamily: cf.family,
+            fontSize: cf.size,
+            flex: true,
+          });
         }
         return div()
           .id(paneId)
@@ -1860,40 +1815,32 @@ export default class KeepFileViewer extends View {
                     .items_center()
                     .justify_between()
                     .child(
-                      (() => {
-                        qaNode({
-                          id: `fv-sec-picker-trigger-${mySlot}`,
-                          role: "button",
-                          label: secTab?.name || t("files.comparePickSecond"),
-                          handlers: {
-                            onClick: (_ev, c2) => {
-                              toggleAnchoredPopup({
-                                triggerId: `fv-sec-picker-trigger-${mySlot}`,
-                                pressState: { bounds: null, suppressOpen: false },
-                                mod: "keep-file-picker",
-                                props: { tabId, mode: "secondary" },
-                                width: 280,
-                                align: "left",
-                              });
-                              c2?.notify?.();
-                            },
-                          },
-                        });
-                        return h_flex()
-                          .id(`fv-sec-picker-trigger-${mySlot}`)
+                      zedInteractive(
+                        h_flex()
                           .flex_1()
                           .min_w(0)
                           .h(22)
                           .px(6)
                           .gap(5)
                           .items_center()
-                          .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
                           .tooltip(t("files.comparePickSecond"))
-                          .on_mouse_down("left", (ev) => {
+                          .child(
+                            flexTruncateText(secTab?.name || t("files.comparePickSecond"), {
+                              size: UI.fsMeta,
+                              weight: "medium",
+                              color: c.muted,
+                            })
+                          )
+                          .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim)),
+                        {
+                          id: `fv-sec-picker-trigger-${mySlot}`,
+                          role: "button",
+                          label: secTab?.name || t("files.comparePickSecond"),
+                          onMouseDownLeft: (ev) => {
                             this._secTriggerPress = capturePopupTriggerPress(`fv-sec-picker-trigger-${mySlot}`, ev);
-                          })
-                          .on_click((_ev, c2) => {
+                          },
+                          onClick: (_ev, c2) => {
                             const press = this._secTriggerPress || { bounds: null, suppressOpen: false };
                             this._secTriggerPress = null;
                             if (press.suppressOpen) return;
@@ -1906,16 +1853,9 @@ export default class KeepFileViewer extends View {
                               align: "left",
                             });
                             c2.notify();
-                          })
-                          .child(
-                            flexTruncateText(secTab?.name || t("files.comparePickSecond"), {
-                              size: UI.fsMeta,
-                              weight: "medium",
-                              color: c.muted,
-                            })
-                          )
-                          .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim));
-                      })()
+                          },
+                        }
+                      )
                     )
                     .child(
                       zedIconBtn(c, {
@@ -1936,12 +1876,24 @@ export default class KeepFileViewer extends View {
             )
         : renderDocBody(this.primaryDoc, this.editorState, `fv-body-primary-${mySlot}`, primaryMdActive);
 
-      qaNode({
-        id: `keep-file-viewer-${mySlot}`,
-        role: "region",
-        label: activeTab.name,
-        focused: focusIsFiles,
-        handlers: {
+      return zedInteractive(
+        v_flex()
+          .size_full()
+          .min_w(0)
+          .min_h(0)
+          .bg(c.surface)
+          .overflow_hidden()
+          .child(tabBarEl)
+          .child(toolbarEl)
+          .when(Boolean(findBarEl), (el) => el.child(findBarEl!))
+          .child(contentEl),
+        {
+          id: `keep-file-viewer-${mySlot}`,
+          role: "region",
+          label: activeTab.name,
+          focused: focusIsFiles,
+          focusHandle: this.focusHandle,
+          cursorPointer: false,
           onClick: (_ev, c2) => {
             if (fileStage.focus !== "files") setFileStageFocus(tabId, "files");
             this.focusHandle?.focus();
@@ -1960,64 +1912,41 @@ export default class KeepFileViewer extends View {
               c2?.notify?.();
             }
           },
-          onKey: (key, c2) => {
-            const nk = normalizeKey({ key });
+          onMouseDownLeft: () => {
+            if (fileStage.focus !== "files") {
+              setFileStageFocus(tabId, "files");
+            }
+          },
+          onMouseDownOut: (_ev, c2) => {
+            const popupOpen = Boolean((shared("keep.activePopup") as Record<string, any> | null)?.open);
+            if (popupOpen) return;
+            if (fileStage.focus === "files") {
+              this.editorState?.blur?.();
+              this.secondaryEditorState?.blur?.();
+              this.findInput?.blur?.();
+              setFileStageFocus(tabId, "terminal");
+              c2.notify();
+            }
+          },
+          onKeyDown: (ev, c2) => {
+            const nk = normalizeKey(ev);
+            if ((nk.key === "f" && (ev.modifiers?.platform || ev.modifiers?.control)) || false) {
+              c2.stop_propagation();
+              this.openFind(c2);
+              return;
+            }
             if (nk.key === "escape" && nk.unmodified) {
-              if (this.findOpen) this.closeFind(c2);
-              else {
+              c2?.stop_propagation?.();
+              if (this.findOpen) {
+                this.closeFind(c2);
+              } else {
                 this.returnTerminalFocus(tabId);
                 c2?.notify?.();
               }
             }
           },
-        },
-      });
-
-      return v_flex()
-        .id(`keep-file-viewer-${mySlot}`)
-        .size_full()
-        .min_w(0)
-        .min_h(0)
-        .bg(c.surface)
-        .overflow_hidden()
-        .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle!))
-        .on_mouse_down("left", () => {
-          if (fileStage.focus !== "files") {
-            setFileStageFocus(tabId, "files");
-          }
-        })
-        .on_mouse_down_out((_ev, c2) => {
-          const popupOpen = Boolean((shared("keep.activePopup") as Record<string, any> | null)?.open);
-          if (popupOpen) return;
-          if (fileStage.focus === "files") {
-            this.editorState?.blur?.();
-            this.secondaryEditorState?.blur?.();
-            this.findInput?.blur?.();
-            setFileStageFocus(tabId, "terminal");
-            c2.notify();
-          }
-        })
-        .on_key_down((ev, c2) => {
-          const nk = normalizeKey(ev);
-          if ((nk.key === "f" && (ev.modifiers?.platform || ev.modifiers?.control)) || false) {
-            c2.stop_propagation();
-            this.openFind(c2);
-            return;
-          }
-          if (nk.key === "escape" && nk.unmodified) {
-            c2.stop_propagation();
-            if (this.findOpen) {
-              this.closeFind(c2);
-            } else {
-              this.returnTerminalFocus(tabId);
-              c2.notify();
-            }
-          }
-        })
-        .child(tabBarEl)
-        .child(toolbarEl)
-        .when(Boolean(findBarEl), (el) => el.child(findBarEl!))
-        .child(contentEl);
+        }
+      );
     }, this._scope);
   }
 }
