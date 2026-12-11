@@ -412,12 +412,10 @@ impl LiveTerminalForest {
         self.live_epoch = self.live_epoch.saturating_add(1);
 
         let mut live_tab_space: HashMap<String, (String, String)> = HashMap::new();
-        let mut space_by_id: HashMap<String, (&str, &str)> = HashMap::new();
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
             }
-            space_by_id.insert(sp.id.clone(), (&sp.folder, &sp.name));
             for tab in &sp.tabs {
                 live_tab_space.insert(tab.id.clone(), (sp.id.clone(), sp.folder.clone()));
             }

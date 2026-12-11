@@ -3948,7 +3948,80 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }),
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 75));
+    // Unsequenced session.upserted with stale lower revision must be ignored (both inside 50ms coalesce burst & across windows)
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 10,
+          shelf: "pinned",
+          title: "Rev 10 Title",
+        },
+      },
+    });
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 8,
+          shelf: "active",
+          title: "Burst Stale Clobber",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.revision, 10);
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.shelf, "pinned");
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 9,
+          shelf: "active",
+          title: "Stale Clobber",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(
+      core.getState().sessions["remote-a/tb-ra1"]?.shelf,
+      "pinned",
+      "unsequenced lower revision must be ignored"
+    );
+    assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.title, "Rev 10 Title");
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "session.upserted",
+      data: {
+        machine: "remote-a",
+        session: {
+          ...core.getState().sessions["remote-a/tb-ra1"],
+          revision: 11,
+          shelf: "active",
+          title: "Remote A Thread",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(
+      core.getState().sessions["remote-a/tb-ra1"]?.shelf,
+      "active",
+      "unsequenced higher revision must apply"
+    );
     host.panes = [{ tab: "remote-a/tb-ra1", pane: "remote-a/p1", terminal: "remote-a/t1" }];
     host.terminals = [{ address: "t5" }, { address: "remote-a/t5" }];
     const remoteView = core.getSessionView("remote-a/tb-ra1");
@@ -8717,10 +8790,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     { address: "qa-peer/t2", parent: "qa-peer/t1", state: "live", status: "working" },
   ];
 
-  // Even with empty liveViews, requestSettleThread opens 3-button confirm for active local children (t-work + t-grand = 2)
+  // Even with empty sessions, requestSettleThread opens 3-button confirm for active local children (t-work + t-grand = 2)
   host.overlays.length = 0;
   core.requestSettleThread("tb1", true, "manual");
-  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "empty liveViews + working child opens keep-confirm");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "empty sessions + working child opens keep-confirm");
   assert.equal(host.overlays.at(-1)?.spec?.props?.secondaryAction?.cascade, "keep_children");
   assert.equal(host.overlays.at(-1)?.spec?.props?.action?.cascade, "kill_children");
   assert.ok(
@@ -8775,7 +8848,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "idle/finished/killed/plan/error/promoted/cycle children settle without confirm"
   );
 
-  // Sibling archiveThread blocks when liveViews is empty/stale and an idle live child exists
+  // Sibling archiveThread blocks when sessions is empty/stale and an idle live child exists
   host.notifications.length = 0;
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.at(-1)?.level, "warning", "archiveThread blocks when live child exists in Core");
@@ -8791,7 +8864,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.length, 0, "archiveThread allows archiving when no live pane-less child exists");
 
-  console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when liveViews is empty or stale");
+  console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when sessions is empty or stale");
 }
 
 // ---------------------------------------------------------------------------
@@ -10533,6 +10606,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.deepEqual(pDarkA, pDarkB, "Part V: deriveProjectPlateColors memoizes identically across curated index");
       assert.deepEqual(pHex1, pHex2, "Part V: deriveProjectPlateColors memoizes normalized custom hex");
       assert.ok(pDarkA.plateBg && pDarkA.plateBorder && pDarkA.ink, "Part V: plate colors populated");
+
+      // Review regression: resolveSessionView statusSince preserves hostStatusSince when primaryAttention comes from child/wake
+      const tabStatusSince = { id: "tb-since", space: "sp-since", active: true };
+      const termStatusSince = { address: "t-since", status: { state: "blocked", kind: "plan" }, state: "live" };
+      const agentStatusSince = { address: "t-since", status: "blocked", kind: "plan", since: 4200 };
+      const paneStatusSince = { id: "p-since", tab: "tb-since", terminal: "t-since" };
+      const sessChildAttn = mkSessionView({
+        id: "tb-since",
+        spaceId: "sp-since",
+        ownActivity: "plan_ready",
+        effectiveActivity: "pending_approval",
+        primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, sinceMs: 9999 },
+      });
+      const resolvedSince = core.resolveSessionView(
+        tabStatusSince,
+        { id: "sp-since", folder: "/tmp/since", name: "since" },
+        sessChildAttn,
+        core.getSettings(),
+        core.getState(),
+        [paneStatusSince],
+        new Map([["t-since", termStatusSince]]),
+        new Map([["t-since", agentStatusSince]])
+      );
+      assert.equal(
+        core.threadStateSince(resolvedSince),
+        4200,
+        "parent badge statusSince must not use child primaryAttention.sinceMs"
+      );
 
       host.spaces = savedSpacesV;
       core.mutateState((d) => {

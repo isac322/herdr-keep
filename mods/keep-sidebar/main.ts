@@ -1676,7 +1676,7 @@ export default class KeepSidebar extends View {
                                 .w(6)
                                 .h(6)
                                 .rounded_full()
-                                .bg(item.liveStatus === "awaiting_input" ? c.indigo : c.blocked)
+                                .bg(item.effectiveActivity === "awaiting_input" ? c.indigo : c.blocked)
                                 .loop("opacity", { from: 0.45, to: 1, period: 1200 })
                             )
                           )

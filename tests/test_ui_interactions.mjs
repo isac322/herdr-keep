@@ -11020,7 +11020,7 @@ console.log(
 
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
     core.mutateState((d) => {
-      d.liveViews = {};
+      d.sessions = {};
     });
 
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
@@ -14631,6 +14631,89 @@ assert.equal(
       !collectText(dt27.view.render(dt27.cx)).join(" ").includes(core.t("details.wokeTimerExpired")),
       "27c: keep-details hides details.woke row when wake == null"
     );
+
+    // Regression checks for Escalated wake (not timer_expired), banner SessionView activity, and slimRow indigo dot
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        shelf: "active",
+        residency: "unloaded",
+        wake: { seq: 8, origin: { kind: "escalated" }, wokeAtMs: 5000 },
+        primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, sinceMs: 5000 },
+        snapshot: { tabId: "tb1", agent: "codex", transcriptId: "sid-esc", cwd: "/tmp/p1", previewLines: [] },
+      });
+    });
+    const dm27Esc = mountView("keep-dormant", { tabId: "tb1", spaceId: "sp1" });
+    views27.push(dm27Esc.view);
+    const dm27EscText = collectText(dm27Esc.view.render(dm27Esc.cx)).join(" ");
+    assert.ok(
+      !dm27EscText.includes(core.t("dormant.statusWoke")),
+      "27b: escalated wake never shows dormant.statusWoke"
+    );
+    const cm27Esc = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", overlay: "ov-cm-esc-27" });
+    views27.push(cm27Esc.view);
+    assert.ok(
+      !collectIds(cm27Esc.view.render(cm27Esc.cx)).some((id) => id.startsWith("cm-dismiss-woke-")),
+      "27d: context menu hides cm-dismiss-woke-* for escalated wake"
+    );
+    assert.ok(
+      !collectText(dt27.view.render(dt27.cx)).join(" ").includes(core.t("details.wokeTimerExpired")),
+      "27c: keep-details hides details.wokeTimerExpired for escalated wake"
+    );
+
+    // keep-banner reads sess.effectiveActivity directly (not masked by idle host pane)
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        shelf: "settled",
+        residency: "live",
+        settledAt: Date.now() - 1000,
+        ownActivity: "idle",
+        effectiveActivity: "pending_approval",
+        wake: null,
+        primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, sinceMs: Date.now() },
+      });
+    });
+    const bn27Settled = mountView("keep-banner");
+    views27.push(bn27Settled.view);
+    const bn27Text = collectText(bn27Settled.view.render(bn27Settled.cx)).join(" ");
+    assert.ok(
+      bn27Text.includes(core.t("banner.settledSuffixApproval")),
+      `27e: keep-banner uses SessionView effectiveActivity instead of idle pane mask (got: ${bn27Text})`
+    );
+
+    // keep-sidebar slimRow (mode="folder") renders c.indigo dot on effectiveActivity="awaiting_input"
+    core.mutateState((d) => {
+      d.sessions.tb1 = mkSessionView({
+        ...d.sessions.tb1,
+        shelf: "active",
+        residency: "live",
+        ownActivity: "awaiting_input",
+        effectiveActivity: "awaiting_input",
+        primaryAttention: { kind: "awaiting_input", source: "self", urgencyRank: 5, sinceMs: Date.now() },
+      });
+    });
+    const sb27Slim = mountView("keep-sidebar");
+    views27.push(sb27Slim.view);
+    const slimResolved = core.resolveSessionView(
+      { id: "tb1", space: "sp1", active: true },
+      { id: "sp1", folder: "/tmp/p1", name: "p1" },
+      core.getState().sessions.tb1,
+      core.getSettings(),
+      core.getState(),
+      [],
+      new Map(),
+      new Map()
+    );
+    const slimDots = [];
+    (function walk(node) {
+      if (!node || typeof node !== "object") return;
+      const meta = node._meta || node;
+      if (meta?.props?.bg === core.C().indigo) slimDots.push(node);
+      if (Array.isArray(meta?.children)) meta.children.forEach(walk);
+    })(sb27Slim.view.slimRow(core.C(), slimResolved, core.getSettings(), "tb1", "folder", Date.now(), false));
+    assert.ok(slimDots.length > 0, "27f: slimRow awaiting_input dot uses c.indigo");
+
     console.log(
       "PASS (27): 4-Surface Session SSOT UI/UX contract (keep-header, keep-dormant, keep-details, keep-context-menu)"
     );

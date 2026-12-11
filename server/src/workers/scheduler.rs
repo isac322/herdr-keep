@@ -1155,8 +1155,18 @@ async fn evaluate_deadlines_inner(
                     );
                     f.build_all_views(&tables.sessions, Some(&tables.tracked_prs), fresh_now)
                 };
+                let is_stale_rev = |tid: &str, rev: i64| {
+                    store
+                        .cached_tables_for_snapshot()
+                        .ok()
+                        .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
+                        .is_some_and(|r| r > rev)
+                };
                 if let Some(prev_map) = last_live_views.take() {
                     for (tid, next_v) in &next_live_views {
+                        if is_stale_rev(tid, next_v.revision) {
+                            continue;
+                        }
                         let changed = !prev_map
                             .get(tid)
                             .is_some_and(|p| session_views_equal_ignoring_epoch(p, next_v));
@@ -1171,7 +1181,10 @@ async fn evaluate_deadlines_inner(
                     }
                     *prev_map = next_live_views;
                 } else {
-                    for next_v in next_live_views.values() {
+                    for (tid, next_v) in &next_live_views {
+                        if is_stale_rev(tid, next_v.revision) {
+                            continue;
+                        }
                         coordinator.emit_upserted(None, next_v.clone());
                     }
                 }

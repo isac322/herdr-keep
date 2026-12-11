@@ -257,7 +257,7 @@ export default class KeepDetails extends View {
         )
       );
     }
-    if (info.session?.wake != null) {
+    if (info.session?.wake?.origin?.kind === "timer_expired") {
       stateRows.push((alt) =>
         this.kv(c, t("details.woke"), t("details.wokeTimerExpired"), {
           valColor: c.blocked,

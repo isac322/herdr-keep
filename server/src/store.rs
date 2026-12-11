@@ -6,9 +6,9 @@ use crate::domain::settings::{
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    ChildAgentView, DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot,
-    PaneLayoutNode, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SessionSnapshot,
-    SessionView, SyncSinceOutcome, TrackedPr, WakeOrigin,
+    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode, PrInfoRecord,
+    ProjectRecord, SecondaryPaneSnapshot, SessionSnapshot, SessionView, SyncSinceOutcome,
+    TrackedPr, WakeOrigin,
 };
 use crate::protocol::EventBus;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -871,7 +871,6 @@ impl Store {
                 seen_turn: adj_seen_turn,
                 last_turn,
                 turn_starts: r.get(37)?,
-                unacked_child_failures: BTreeMap::new(),
                 snapshot: None,
                 last_known_agent: r.get(31)?,
                 live_agent: r.get(33)?,
@@ -931,7 +930,6 @@ impl Store {
                 seen_turn                     INTEGER NOT NULL DEFAULT 0,
                 last_turn                     INTEGER NOT NULL DEFAULT 0,
                 turn_starts                   INTEGER NOT NULL DEFAULT 0,
-                unacked_child_failures_json   TEXT NOT NULL DEFAULT '{}',
                 last_known_agent              TEXT,
                 live_agent                    TEXT,
                 transcript_id                 TEXT,
@@ -1636,7 +1634,7 @@ impl Store {
                     dormant, unloaded_at,
                     last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
-                    unread, seen_turn, last_turn, turn_starts, unacked_child_failures_json,
+                    unread, seen_turn, last_turn, turn_starts,
                     last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision
              FROM sessions";
 
@@ -1722,10 +1720,6 @@ impl Store {
             _ => None,
         };
 
-        let unacked_json: String = r.get(38)?;
-        let unacked_child_failures: BTreeMap<String, ChildAgentView> =
-            serde_json::from_str(&unacked_json).unwrap_or_default();
-
         Ok(StoredSessionRow {
             id: r.get(0)?,
             space_id: r.get(1)?,
@@ -1761,14 +1755,13 @@ impl Store {
             seen_turn: r.get(35)?,
             last_turn: r.get(36)?,
             turn_starts: r.get(37)?,
-            unacked_child_failures,
             snapshot: None,
-            last_known_agent: r.get(39)?,
-            live_agent: r.get(40)?,
-            transcript_id: r.get(41)?,
-            transcript_file: r.get(42)?,
-            agent_started_at_ms: r.get(43)?,
-            revision: r.get(44)?,
+            last_known_agent: r.get(38)?,
+            live_agent: r.get(39)?,
+            transcript_id: r.get(40)?,
+            transcript_file: r.get(41)?,
+            agent_started_at_ms: r.get(42)?,
+            revision: r.get(43)?,
         })
     }
 
@@ -3285,7 +3278,6 @@ impl Store {
                 0_i64
             };
         let wake_restore_grace_until_ms = row.wake.as_ref().and_then(|w| w.restore_grace_until_ms);
-        let unacked_json = serde_json::to_string(&row.unacked_child_failures)?;
 
         let mut stmt = tx.prepare_cached(
             "INSERT INTO sessions(
@@ -3296,7 +3288,7 @@ impl Store {
                 dormant, unloaded_at,
                 last_status, working_since, working_left_at, status_kind, status_msg, status_progress,
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
-                unread, seen_turn, last_turn, turn_starts, unacked_child_failures_json,
+                unread, seen_turn, last_turn, turn_starts,
                 last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
@@ -3306,8 +3298,8 @@ impl Store {
                 ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32, ?33, ?34,
-                ?35, ?36, ?37, ?38, ?39,
-                ?40, ?41, ?42, ?43, ?44, ?45
+                ?35, ?36, ?37, ?38,
+                ?39, ?40, ?41, ?42, ?43, ?44
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -3346,7 +3338,6 @@ impl Store {
                 seen_turn = excluded.seen_turn,
                 last_turn = excluded.last_turn,
                 turn_starts = excluded.turn_starts,
-                unacked_child_failures_json = excluded.unacked_child_failures_json,
                 last_known_agent = excluded.last_known_agent,
                 live_agent = excluded.live_agent,
                 transcript_id = excluded.transcript_id,
@@ -3393,7 +3384,6 @@ impl Store {
             row.seen_turn,
             row.last_turn,
             row.turn_starts,
-            unacked_json,
             row.last_known_agent,
             row.live_agent,
             row.transcript_id,
@@ -4672,7 +4662,6 @@ impl Store {
                                     seen_turn: 0,
                                     last_turn: 0,
                                     turn_starts: 0,
-                                    unacked_child_failures: BTreeMap::new(),
                                     snapshot: None,
                                     last_known_agent: None,
                                     live_agent: None,
@@ -4938,7 +4927,6 @@ mod tests {
             seen_turn: 0,
             last_turn: 0,
             turn_starts: 0,
-            unacked_child_failures: BTreeMap::new(),
             snapshot: None,
             last_known_agent: None,
             live_agent: None,
@@ -5010,7 +4998,6 @@ mod tests {
             seen_turn: 2,
             last_turn: 2,
             turn_starts: 0,
-            unacked_child_failures: BTreeMap::new(),
             snapshot: Some(SessionSnapshot {
                 tab_id: "tab_1".into(),
                 agent: "claude".into(),

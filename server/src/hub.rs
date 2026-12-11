@@ -1618,9 +1618,13 @@ impl Hub {
                     .delete_session_locked(&_tab_guard, &tab_id, false)
                     .await
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let updated = self.refresh_live_sessions().await;
-                if let Some(parent_view) = updated.get(&parent_tab) {
-                    self.coordinator.emit_upserted(None, parent_view.clone());
+                drop(_tab_guard);
+                {
+                    let _parent_guard = self.tab_locks.lock(&parent_tab).await;
+                    let updated = self.refresh_live_sessions().await;
+                    if let Some(parent_view) = updated.get(&parent_tab) {
+                        self.coordinator.emit_upserted(None, parent_view.clone());
+                    }
                 }
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "reattached": true, "terminal": lead_term_id }))

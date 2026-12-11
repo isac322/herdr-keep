@@ -122,7 +122,7 @@ export default class KeepSnooze extends View {
       const id = this.tabId();
       const sess = id ? lookupSessionView(st.sessions, id) : null;
       const snoozedUntil = typeof sess?.snoozedUntil === "number" ? sess.snoozedUntil : null;
-      const isSnoozed = sess?.shelf === "snoozed" && snoozedUntil != null && snoozedUntil > Date.now();
+      const isSnoozed = sess?.shelf === "snoozed";
       const options = buildSnoozePresetOptions(s.snoozePresets, Date.now(), s.timestampFormat);
 
       return zedPopupFrame(c, {

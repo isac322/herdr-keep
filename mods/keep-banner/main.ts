@@ -1,6 +1,6 @@
 import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout } from "herdr";
+import { focused, spaces, panes, layout } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -14,7 +14,6 @@ import {
   mutateUi,
   findLayoutNode,
   resolveBannerViewModel,
-  pickHighestStatus,
   formatTimeLeft,
   formatTimeClock,
   formatRelativeAge,
@@ -218,11 +217,7 @@ export default class KeepBanner extends View {
           if (sess.residency === "unloaded") {
             suffix = t("banner.settledSuffixUnloaded");
           } else {
-            const tabPanes = panes().filter((p) => p.tab === tabId);
-            const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
-            const agentMap = new Map(agents().map((a) => [a.address, a]));
-            const { status: liveStatus } = pickHighestStatus(tabPanes, termMap, agentMap, null);
-            const effAct = liveStatus || sess.effectiveActivity;
+            const effAct = sess.effectiveActivity;
             if (effAct === "working" || sess.isWorkingEffective) suffix = t("banner.settledSuffixWorking");
             else if (effAct === "pending_approval") suffix = t("banner.settledSuffixApproval");
             else if (effAct === "awaiting_input") suffix = t("banner.settledSuffixInput");

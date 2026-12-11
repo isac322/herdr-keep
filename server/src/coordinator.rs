@@ -440,7 +440,6 @@ mod tests {
             seen_turn: 0,
             last_turn: 0,
             turn_starts: 0,
-            unacked_child_failures: BTreeMap::new(),
             snapshot: None,
             last_known_agent: None,
             live_agent: None,

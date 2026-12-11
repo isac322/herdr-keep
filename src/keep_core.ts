@@ -5228,6 +5228,14 @@ function applySessionUpsertedEvent(ev: Record<string, any>): void {
 
   const tabKey = norm.id;
   const prevSession = rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] || null;
+  if (
+    seq == null &&
+    Number.isFinite(prevSession?.revision) &&
+    Number.isFinite(norm.revision) &&
+    norm.revision < prevSession.revision
+  ) {
+    return;
+  }
   if (norm.residency === "unloaded" || norm.shelf === "settled") {
     markKeepDocWrite({ machine: mAlias });
   }
@@ -5980,6 +5988,7 @@ function flushLiveCoalesceQueue(): void {
   // stopping if `session.removed` or a sequenced mutation intervenes.
   const compacted: KeepRpcEvent[] = [];
   for (const ev of queued) {
+    let dropEv = false;
     if (ev.event === "session.upserted" && ev.seq == null) {
       const kCore = ev.core_id || "";
       const kMach = ev.data?.machine ?? "";
@@ -6002,13 +6011,19 @@ function flushLiveCoalesceQueue(): void {
             (prev.data?.machine ?? "") === kMach &&
             (prev.data?.session?.id || "") === kTab
           ) {
-            compacted.splice(i, 1);
+            const prevRev = prev.data?.session?.revision;
+            const nextRev = ev.data?.session?.revision;
+            if (Number.isFinite(prevRev) && Number.isFinite(nextRev) && nextRev < prevRev) {
+              dropEv = true;
+            } else {
+              compacted.splice(i, 1);
+            }
             break;
           }
         }
       }
     }
-    compacted.push(ev);
+    if (!dropEv) compacted.push(ev);
   }
   withStateBatch(() => {
     for (const ev of compacted) {
@@ -11063,7 +11078,11 @@ export function resolveSessionView(
   const machineLabel = machine || getLocalHostLabel();
   const workingSince = session.workingSince || tab?.working_since || (isWorkingNow ? hostStatusSince : null) || null;
   const statusSince =
-    session.primaryAttention?.sinceMs ?? (effectiveActivity !== "idle" ? hostStatusSince : null) ?? null;
+    (session.primaryAttention?.source === "self" && session.primaryAttention.kind === ownActivity
+      ? session.primaryAttention.sinceMs
+      : null) ??
+    (ownActivity !== "idle" ? hostStatusSince : null) ??
+    null;
 
   const isManualTitle = session.titleSource === "manual";
   const cleanOpts = { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" };

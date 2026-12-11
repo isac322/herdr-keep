@@ -258,7 +258,7 @@ export default class KeepContextMenu extends View {
     const isSnoozed = sess?.shelf === "snoozed";
     const isSettled = sess?.shelf === "settled";
     const isArchived = sess?.shelf === "archived" || sess?.archivedAt != null;
-    const isWoke = sess?.wake != null;
+    const isWoke = sess?.wake?.origin?.kind === "timer_expired";
     const tabPanes = panes().filter((x) => x.tab === tabId);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");

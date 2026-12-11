@@ -308,15 +308,7 @@ pub fn evaluate_tab_live(
     tab: &CoreTab,
     now: i64,
 ) -> TabLiveSummary {
-    let rank = |s: &str| match s {
-        "pending_approval" => 6,
-        "awaiting_input" => 5,
-        "working" => 4,
-        "failed" => 3,
-        "plan_ready" => 2,
-        "completed" => 1,
-        _ => 0,
-    };
+    let rank = |s: &str| crate::domain::session::ActivityKind::from_wire(s).severity();
     let mut best = "idle".to_string();
     let mut best_term: Option<&CoreTerminal> = None;
     let mut max_turn: i64 = 0;
@@ -3556,6 +3548,14 @@ pub async fn reconcile_local_with_coordinator(
             f.build_all_views(&fresh_sessions, Some(&fresh_tracked_prs), fresh_now)
         };
         for (tid, next_view) in &next_live_views {
+            if store
+                .cached_tables_for_snapshot()
+                .ok()
+                .and_then(|t| t.sessions.get(tid).map(|s| s.revision()))
+                .is_some_and(|r| r > next_view.revision)
+            {
+                continue;
+            }
             let changed = !state
                 .last_live_views
                 .get(tid)
@@ -6893,6 +6893,36 @@ mod tests {
         );
         let s3 = evaluate_tab_live(&[&p3], &terms3, &tab, 1000);
         assert_eq!(s3.best_agent.as_deref(), Some("agy"));
+
+        // 4. Multi-pane Working + Failed ranks failed above working while preserving has_working_pane
+        let mut p_work = mk_pane("t-w");
+        p_work.terminal = Some("t-w".into());
+        let mut p_fail = mk_pane("t-f");
+        p_fail.terminal = Some("t-f".into());
+        let mut terms4 = BTreeMap::new();
+        terms4.insert(
+            "t-w".into(),
+            CoreTerminal {
+                address: "t-w".into(),
+                status: "working".into(),
+                has_live_agent_status: true,
+                term_state: "live".into(),
+                ..Default::default()
+            },
+        );
+        terms4.insert(
+            "t-f".into(),
+            CoreTerminal {
+                address: "t-f".into(),
+                status: "failed".into(),
+                exit_code: Some(1),
+                term_state: "finished".into(),
+                ..Default::default()
+            },
+        );
+        let s4 = evaluate_tab_live(&[&p_work, &p_fail], &terms4, &tab, 1000);
+        assert_eq!(s4.status, "failed");
+        assert!(s4.has_working_pane);
 
         // sid change resets 15s throttle immediately
         let mut state = ReconcileState::default();

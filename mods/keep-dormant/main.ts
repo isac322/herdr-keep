@@ -159,8 +159,8 @@ export default class KeepDormant extends View {
       const now = Date.now();
       const shelf = sess ? sess.shelf : tabObj?.settled ? "settled" : "active";
       const settled = shelf === "settled";
-      const snoozed = shelf === "snoozed" && sess?.snoozedUntil != null && sess.snoozedUntil > now;
-      const woke = Boolean(sess?.wake != null && shelf === "active");
+      const snoozed = shelf === "snoozed";
+      const woke = Boolean(sess?.wake?.origin?.kind === "timer_expired" && shelf === "active");
       const isResuming = Boolean(
         sess?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
       );
@@ -197,7 +197,7 @@ export default class KeepDormant extends View {
         el.when(Boolean(cf.family), (e2: Element) => e2.font_family(cf.family!));
       const triggerResume = (keepShelf = false): void => {
         if (!tabId || isResuming) return;
-        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed ? { wake: true } : null) : null;
+        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed || woke ? { wake: true } : null) : null;
         resumeThread(tabId, snap, opts);
       };
       const renderSpecRow = (label: string, valueEl: Element): Element =>

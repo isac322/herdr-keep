@@ -564,7 +564,6 @@ pub struct AttentionLedger {
     pub seen_turn: i64,
     pub last_turn: i64,
     pub turn_starts: i64,
-    pub unacked_child_failures: BTreeMap<String, ChildAgentView>,
 }
 
 impl AttentionLedger {
@@ -738,7 +737,6 @@ pub struct StoredSessionRow {
     pub seen_turn: i64,
     pub last_turn: i64,
     pub turn_starts: i64,
-    pub unacked_child_failures: BTreeMap<String, ChildAgentView>,
     pub snapshot: Option<SessionSnapshot>,
     pub last_known_agent: Option<String>,
     pub live_agent: Option<String>,
@@ -932,7 +930,6 @@ impl SessionAggregate {
                 seen_turn,
                 last_turn: row.last_turn,
                 turn_starts: row.turn_starts,
-                unacked_child_failures: row.unacked_child_failures,
             },
             snapshot: row.snapshot,
             last_known_agent: row.last_known_agent,
@@ -1041,7 +1038,6 @@ impl SessionAggregate {
             seen_turn: self.attention.seen_turn,
             last_turn: self.attention.last_turn,
             turn_starts: self.attention.turn_starts,
-            unacked_child_failures: self.attention.unacked_child_failures.clone(),
             snapshot: self.snapshot.clone(),
             last_known_agent: self.last_known_agent.clone(),
             live_agent: self.transcript.agent.clone(),
@@ -1086,13 +1082,13 @@ impl SessionAggregate {
     pub fn last_activity_at(&self) -> i64 {
         self.last_activity_at
     }
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
 }
 
 #[cfg(test)]
 impl SessionAggregate {
-    pub fn revision(&self) -> i64 {
-        self.revision
-    }
     pub fn shelf_wire(&self) -> &'static str {
         self.shelf.as_wire()
     }
@@ -1365,14 +1361,22 @@ impl SessionAggregate {
             )
         };
 
-        // If `Working -> Idle` hysteresis is still active in persisted state, project effective Working cleanly.
+        // If `Working -> Idle | Completed | PlanReady` hysteresis is still active in persisted state,
+        // promote any lower-severity state cleanly to `Working` so `isWorkingEffective` and activity match.
         let is_working_effective = self.is_working_effective(rt, now_ms);
-        let resolved_effective_kind =
-            if effective_kind == ActivityKind::Idle && is_working_effective {
+        let resolved_own_kind =
+            if is_working_effective && own_kind.severity() < ActivityKind::Working.severity() {
                 ActivityKind::Working
             } else {
-                effective_kind
+                own_kind
             };
+        let resolved_effective_kind = if is_working_effective
+            && effective_kind.severity() < ActivityKind::Working.severity()
+        {
+            ActivityKind::Working
+        } else {
+            effective_kind
+        };
 
         let activity_candidate = if resolved_effective_kind.is_attention_state() {
             let since_ms = if attention_source == "child" {
@@ -1540,7 +1544,7 @@ impl SessionAggregate {
             archived_at,
             unloaded_at: self.dormancy.unloaded_at(),
             snapshot: self.snapshot.clone(),
-            own_activity: own_kind.as_wire().to_string(),
+            own_activity: resolved_own_kind.as_wire().to_string(),
             effective_activity: resolved_effective_kind.as_wire().to_string(),
             is_working_effective,
             has_busy_pane: rt.has_busy_pane || own_busy,
@@ -2867,8 +2871,6 @@ fn apply_compound_resume_into(
         } else if !preserve_woke {
             next.attention.clear_wake();
         }
-    } else if !preserve_woke && matches!(next.shelf, Shelf::Active) {
-        next.attention.clear_wake();
     }
 
     let merged = merge_resume_snapshot(
@@ -3586,6 +3588,84 @@ mod tests {
                 .as_ref()
                 .map(|a| (a.kind.as_str(), a.urgency_rank)),
             Some(("pending_approval", 6))
+        );
+    }
+
+    #[test]
+    fn hysteresis_promotes_completed_and_plan_ready_to_working_consistently() {
+        let mut s = SessionAggregate::new_default("t-hyst", 1_000);
+        s.activity.state = ActivityState::Working {
+            since_ms: 1_000,
+            progress: None,
+            msg: None,
+        };
+        s.activity.working_since = Some(1_000);
+        s.activity.working_left_at = Some(2_000);
+
+        for pane_act in [ActivityState::Done, ActivityState::PlanReady] {
+            let rt = LiveRuntime::from_panes_and_children(
+                vec![PaneObservation {
+                    pane_id: "p0".into(),
+                    terminal: Some("t0".into()),
+                    activity: pane_act,
+                    since_ms: Some(2_000),
+                    turn: 1,
+                    agent: Some("claude".into()),
+                    is_bare_shell: false,
+                }],
+                ChildrenRollup::default(),
+                vec![],
+                false,
+                None,
+                0,
+            );
+            let view = s.project(&rt, None, 2_500);
+            assert!(view.is_working_effective);
+            assert_eq!(view.own_activity, "working");
+            assert_eq!(view.effective_activity, "working");
+            assert!(view.primary_attention.is_none());
+        }
+    }
+
+    #[test]
+    fn compound_resume_wake_false_preserves_timer_expired_wake() {
+        let mut s = SessionAggregate::new_default("t-res-wake", 1_000);
+        s.shelf = Shelf::Active;
+        s.dormancy = Dormancy::Dormant { unloaded_at: 1_500 };
+        s.attention.wake = Some(WakeSignal {
+            seq: 4,
+            origin: WakeOrigin::TimerExpired {
+                snoozed_at: 1_000,
+                until_ms: 2_000,
+            },
+            woke_at_ms: 2_000,
+            awaiting_restore_settle: true,
+            restore_grace_until_ms: Some(10_000),
+        });
+        let out = apply_event(
+            &s,
+            SessionEvent::CompoundResume {
+                unsettle: false,
+                unarchive: false,
+                wake: false,
+                pin: false,
+                preserve_woke: false,
+                snooze_expired: false,
+                space_id: Some("sp-1".into()),
+                fallback_snapshot: None,
+                sync_resolved_snapshot: false,
+                home_cwd: "/tmp".into(),
+                extra_panes: vec![],
+            },
+            &ctx(3_000),
+        )
+        .expect("compound resume");
+        assert!(
+            matches!(
+                out.next.attention.wake.as_ref().map(|w| &w.origin),
+                Some(WakeOrigin::TimerExpired { .. })
+            ),
+            "wake: false on Active session must preserve TimerExpired wake"
         );
     }
 }
