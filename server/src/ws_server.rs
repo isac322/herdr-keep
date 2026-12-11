@@ -162,6 +162,7 @@ fn event_coalesce_key(ev: &DomainEvent) -> Option<CoalesceKey<'_>> {
             peer.core_id.as_str(),
             peer.name.as_str(),
         )),
+        DomainEvent::HandoffUpdated { .. } => None,
         // Never coalesce sequenced events, removals, snapshots, or notifications.
         DomainEvent::SessionUpserted { seq: Some(_), .. }
         | DomainEvent::SessionRemoved { .. }
@@ -408,6 +409,7 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
         DomainEvent::DocSynced { .. } => "doc_synced",
         DomainEvent::CoreDisconnected { .. } => "core_disconnected",
         DomainEvent::SyncResetRequired { .. } => "sync_reset_required",
+        DomainEvent::HandoffUpdated { .. } => "handoff_updated",
     }
 }
 
@@ -732,6 +734,11 @@ async fn negotiate_first_frame(
                         "local_core_id": local_cid,
                         "local_version": SERVER_RELEASE_VERSION,
                         "schema_range": { "min": range.min, "max": range.max },
+                        "os": crate::workers::handoff::agents::current_os_name(),
+                        "arch": crate::workers::handoff::agents::current_arch_name(),
+                        "installed_agents": crate::workers::handoff::agents::probe_installed_agents_fast(),
+                        "keeps_running_after_logout": crate::workers::handoff::check_keeps_running_after_logout(),
+                        "gh_authenticated": crate::workers::handoff::agents::check_gh_authenticated_fast(),
                     });
                     Ok((
                         codec,

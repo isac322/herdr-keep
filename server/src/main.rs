@@ -122,6 +122,13 @@ enum Commands {
     },
     /// Agent session discovery helper
     Session { agent: String, cwd: Option<String> },
+    /// Receive binary tar.gz/bundle payload over stdin pipe into staged handoff directory
+    StreamRecv {
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 #[cfg(any(debug_assertions, feature = "ui-bridge"))]
@@ -1144,6 +1151,19 @@ fn main() {
             );
             Some(0)
         }
+        Commands::StreamRecv { token, session } => {
+            let paths = config::DaemonPaths::resolve(session.as_deref(), None);
+            match workers::handoff::stream::run_stream_recv_cli(&paths, token) {
+                Ok(v) => {
+                    println!("{}", v);
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("herdr-keepd stream-recv failed: {}", e);
+                    Some(1)
+                }
+            }
+        }
         Commands::Serve { .. }
         | Commands::Connect { .. }
         | Commands::Status { .. }
@@ -1225,7 +1245,8 @@ fn main() {
             | Commands::Dirs { .. }
             | Commands::Files { .. }
             | Commands::Repos { .. }
-            | Commands::Session { .. } => unreachable!(),
+            | Commands::Session { .. }
+            | Commands::StreamRecv { .. } => unreachable!(),
         };
         telemetry_guard.shutdown();
         code

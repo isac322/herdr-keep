@@ -28,6 +28,8 @@ pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "projectsBaseDir",
     "worktreeBaseDir",
     "scratchBaseDir",
+    "sessionHandoff",
+    "projectHandoffOverrides",
 ];
 
 /// Keys eligible for cross-machine Fleet Common replication via `uhlc` (`machine` overrides layer on top).
@@ -50,6 +52,7 @@ pub const FLEET_SYNCED_KEYS: &[&str] = &[
     "projectsBaseDir",
     "worktreeBaseDir",
     "scratchBaseDir",
+    "sessionHandoff",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,8 +149,11 @@ pub fn compute_effective_settings(
     out
 }
 
-pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] =
-    &["projectCleanupOverrides", "projectGitAutoFetchOverrides"];
+pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] = &[
+    "projectCleanupOverrides",
+    "projectGitAutoFetchOverrides",
+    "projectHandoffOverrides",
+];
 
 pub const VALID_SETTLED_CLEANUP_ACTIONS: &[&str] =
     &["delete_thread", "archive_thread", "worktree_only"];
@@ -227,6 +233,229 @@ pub fn normalize_snooze_wake_policy(raw: Option<&str>) -> &'static str {
     }
 }
 
+pub const VALID_HANDOFF_MODES: &[&str] =
+    &["auto", "native_only", "handoff_only", "offline_summary"];
+
+pub const VALID_HANDOFF_DISPOSITIONS: &[&str] = &["settle_unload", "archive", "keep_live"];
+
+pub const VALID_HANDOFF_CODE_SCOPES: &[&str] = &["working_tree", "committed_only"];
+
+pub const VALID_HANDOFF_GITIGNORED_POLICIES: &[&str] = &["prompt", "exclude"];
+
+const SESSION_HANDOFF_SUBKEYS: &[&str] = &[
+    "mode",
+    "sourceDisposition",
+    "codeScope",
+    "crossAgentFallback",
+    "gitignoredPolicy",
+    "gitignoredPatterns",
+    "overrideMode",
+];
+
+pub fn default_session_handoff_map() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("mode".into(), json!("auto"));
+    m.insert("sourceDisposition".into(), json!("settle_unload"));
+    m.insert("codeScope".into(), json!("working_tree"));
+    m.insert("crossAgentFallback".into(), Value::Bool(true));
+    m.insert("gitignoredPolicy".into(), json!("prompt"));
+    m.insert("gitignoredPatterns".into(), Value::Array(Vec::new()));
+    m
+}
+
+pub fn normalize_handoff_override_key(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("remote:") {
+        let rest_tr = rest.trim();
+        if rest_tr.is_empty() {
+            return None;
+        }
+        return Some(format!("remote:{}", rest_tr));
+    }
+    normalize_override_key(trimmed)
+}
+
+pub fn validate_session_handoff_rule(
+    val: &Value,
+    is_project_override: bool,
+) -> Result<Map<String, Value>, DomainError> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| DomainError::InvalidInput("sessionHandoff rule must be an object".into()))?;
+    let mut out = Map::new();
+    for (k, v) in obj {
+        if !SESSION_HANDOFF_SUBKEYS.contains(&k.as_str()) {
+            return Err(DomainError::InvalidInput(format!(
+                "Unknown sessionHandoff key: {}",
+                k
+            )));
+        }
+        match k.as_str() {
+            "overrideMode" => {
+                if !is_project_override {
+                    return Err(DomainError::InvalidInput(
+                        "sessionHandoff.overrideMode is only valid per project".into(),
+                    ));
+                }
+                out.insert(
+                    k.clone(),
+                    expect_enum("sessionHandoff.overrideMode", v, &["inherit", "custom"])?,
+                );
+            }
+            "mode" => {
+                out.insert(
+                    k.clone(),
+                    expect_enum("sessionHandoff.mode", v, VALID_HANDOFF_MODES)?,
+                );
+            }
+            "sourceDisposition" => {
+                out.insert(
+                    k.clone(),
+                    expect_enum(
+                        "sessionHandoff.sourceDisposition",
+                        v,
+                        VALID_HANDOFF_DISPOSITIONS,
+                    )?,
+                );
+            }
+            "codeScope" => {
+                out.insert(
+                    k.clone(),
+                    expect_enum("sessionHandoff.codeScope", v, VALID_HANDOFF_CODE_SCOPES)?,
+                );
+            }
+            "crossAgentFallback" => {
+                out.insert(
+                    k.clone(),
+                    expect_bool("sessionHandoff.crossAgentFallback", v)?,
+                );
+            }
+            "gitignoredPolicy" => {
+                out.insert(
+                    k.clone(),
+                    expect_enum(
+                        "sessionHandoff.gitignoredPolicy",
+                        v,
+                        VALID_HANDOFF_GITIGNORED_POLICIES,
+                    )?,
+                );
+            }
+            "gitignoredPatterns" => {
+                let arr = expect_string_array("sessionHandoff.gitignoredPatterns", v)?;
+                if let Some(items) = arr.as_array() {
+                    if items.len() > 64 {
+                        return Err(DomainError::InvalidInput(
+                            "sessionHandoff.gitignoredPatterns exceeds max 64 patterns".into(),
+                        ));
+                    }
+                }
+                out.insert(k.clone(), arr);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn validate_project_handoff_overrides(val: &Value) -> Result<Map<String, Value>, DomainError> {
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::InvalidInput("projectHandoffOverrides must be an object".into())
+    })?;
+    let mut out = Map::new();
+    for (raw_key, rule_val) in obj {
+        let key = normalize_handoff_override_key(raw_key).ok_or_else(|| {
+            DomainError::InvalidInput("projectHandoffOverrides key must be non-empty".into())
+        })?;
+        if rule_val.is_null() {
+            continue;
+        }
+        let clean_rule = validate_session_handoff_rule(rule_val, true)?;
+        if clean_rule.get("overrideMode").and_then(|v| v.as_str()) == Some("inherit")
+            && clean_rule.len() == 1
+        {
+            continue;
+        }
+        out.insert(key, Value::Object(clean_rule));
+    }
+    Ok(out)
+}
+
+fn normalize_session_handoff_map(
+    raw: Option<&Map<String, Value>>,
+    is_project_override: bool,
+) -> Map<String, Value> {
+    let mut out = if is_project_override {
+        Map::new()
+    } else {
+        default_session_handoff_map()
+    };
+    let Some(obj) = raw else {
+        return out;
+    };
+    if is_project_override {
+        if let Some(om) = obj.get("overrideMode").and_then(|v| v.as_str()) {
+            let norm = if om == "custom" { "custom" } else { "inherit" };
+            out.insert("overrideMode".into(), json!(norm));
+        }
+    }
+    if let Some(m) = obj.get("mode").and_then(|v| v.as_str()) {
+        if VALID_HANDOFF_MODES.contains(&m) {
+            out.insert("mode".into(), json!(m));
+        }
+    }
+    if let Some(d) = obj.get("sourceDisposition").and_then(|v| v.as_str()) {
+        if VALID_HANDOFF_DISPOSITIONS.contains(&d) {
+            out.insert("sourceDisposition".into(), json!(d));
+        }
+    }
+    if let Some(cs) = obj.get("codeScope").and_then(|v| v.as_str()) {
+        if VALID_HANDOFF_CODE_SCOPES.contains(&cs) {
+            out.insert("codeScope".into(), json!(cs));
+        }
+    }
+    if let Some(b) = obj.get("crossAgentFallback").and_then(|v| v.as_bool()) {
+        out.insert("crossAgentFallback".into(), Value::Bool(b));
+    }
+    if let Some(gp) = obj.get("gitignoredPolicy").and_then(|v| v.as_str()) {
+        if VALID_HANDOFF_GITIGNORED_POLICIES.contains(&gp) {
+            out.insert("gitignoredPolicy".into(), json!(gp));
+        }
+    }
+    if let Some(arr) = obj.get("gitignoredPatterns").and_then(|v| v.as_array()) {
+        let cleaned: Vec<Value> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .take(64)
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        out.insert("gitignoredPatterns".into(), Value::Array(cleaned));
+    }
+    out
+}
+
+fn normalize_project_handoff_overrides_map(raw: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(obj) = raw else {
+        return out;
+    };
+    for (k, v) in obj {
+        let Some(ckey) = normalize_handoff_override_key(k) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let norm_rule = normalize_session_handoff_map(v.as_object(), true);
+        if !norm_rule.is_empty() {
+            out.insert(ckey, Value::Object(norm_rule));
+        }
+    }
+    out
+}
+
 /// Validates and canonicalizes an incoming `settings.update` RPC patch.
 /// Rejects unknown top-level keys, unknown subkeys, invalid enums, or out-of-range numbers
 /// with `DomainError::InvalidInput` (`-32602 invalid_params`).
@@ -262,6 +491,8 @@ pub fn validate_settings_patch(
             "projectGitAutoFetchOverrides" => {
                 Value::Object(validate_project_auto_fetch_overrides(val)?)
             }
+            "sessionHandoff" => Value::Object(validate_session_handoff_rule(val, false)?),
+            "projectHandoffOverrides" => Value::Object(validate_project_handoff_overrides(val)?),
             _ => unreachable!(),
         };
         out.insert(key.clone(), clean);
@@ -322,6 +553,13 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         "projectGitAutoFetchOverrides" => Some(Value::Object(
             normalize_project_auto_fetch_overrides_map(val),
         )),
+        "sessionHandoff" => Some(Value::Object(normalize_session_handoff_map(
+            val.as_object(),
+            false,
+        ))),
+        "projectHandoffOverrides" => Some(Value::Object(normalize_project_handoff_overrides_map(
+            val.as_object(),
+        ))),
         _ => None,
     }
 }
@@ -1230,5 +1468,71 @@ mod tests {
         );
         assert!(!rule_is_active(&close_only["worktreeCleanup"]));
         assert!(!any_cleanup_rule_active(&close_only));
+    }
+
+    #[test]
+    fn validates_and_normalizes_session_handoff_settings() {
+        assert!(FLEET_SYNCED_KEYS.contains(&"sessionHandoff"));
+        assert!(SYNCED_SETTINGS_KEYS.contains(&"sessionHandoff"));
+        assert!(SYNCED_SETTINGS_KEYS.contains(&"projectHandoffOverrides"));
+        assert!(!FLEET_SYNCED_KEYS.contains(&"projectHandoffOverrides"));
+
+        let mut patch = Map::new();
+        patch.insert(
+            "sessionHandoff".into(),
+            json!({
+                "mode": "handoff_only",
+                "sourceDisposition": "archive",
+                "codeScope": "committed_only",
+                "crossAgentFallback": false,
+                "gitignoredPolicy": "exclude",
+                "gitignoredPatterns": [".env.local"]
+            }),
+        );
+        let clean = validate_fleet_settings_patch(&patch).unwrap();
+        assert_eq!(clean["sessionHandoff"]["mode"], json!("handoff_only"));
+        assert_eq!(
+            clean["sessionHandoff"]["gitignoredPatterns"],
+            json!([".env.local"])
+        );
+
+        let mut ov_patch = Map::new();
+        ov_patch.insert(
+            "projectHandoffOverrides".into(),
+            json!({
+                "remote:github.com/isac322/herdr-keep": {
+                    "overrideMode": "custom",
+                    "mode": "native_only"
+                },
+                "local::/tmp/drop": {
+                    "overrideMode": "inherit"
+                }
+            }),
+        );
+        let clean_ov = validate_settings_patch(&ov_patch).unwrap();
+        assert_eq!(
+            clean_ov["projectHandoffOverrides"]["remote:github.com/isac322/herdr-keep"]["mode"],
+            json!("native_only")
+        );
+        assert!(clean_ov["projectHandoffOverrides"]
+            .as_object()
+            .unwrap()
+            .get("local::/tmp/drop")
+            .is_none());
+
+        let mut bad = Map::new();
+        bad.insert("sessionHandoff".into(), json!({ "mode": "bogus" }));
+        assert!(matches!(
+            validate_settings_patch(&bad),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        let norm = normalize_stored_setting_entry(
+            "sessionHandoff",
+            json!({ "mode": "invalid", "sourceDisposition": "keep_live" }),
+        )
+        .unwrap();
+        assert_eq!(norm["mode"], json!("auto"));
+        assert_eq!(norm["sourceDisposition"], json!("keep_live"));
     }
 }

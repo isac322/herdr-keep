@@ -4,7 +4,7 @@ import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps } from "./
 
 let activeDrv = null;
 afterEach(() => {
-  activeDrv?.dispose({ checkLeaks: false });
+  activeDrv?.dispose({ checkLeaks: true });
   activeDrv = null;
 });
 
@@ -214,10 +214,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal("border_b" in nodeProps(fieldQuiet), false, "quiet unfocused zedInputField omits border_b");
         silentInput.release();
 
-        // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all 3 popup mods)
+        // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all popup mods)
         for (const [modName, frameId, viewProps] of [
           ["keep-project-filter", "keep-project-filter-popup", {}],
           ["keep-snooze", "keep-snooze-popup", { tabId: "t1" }],
+          ["keep-handoff", "keep-handoff-popup", { tabId: "t1" }],
           ["keep-context-menu", "keep-context-menu-popup", { tabId: "t1" }],
         ]) {
           const { view, cx } = mountView(modName, viewProps);

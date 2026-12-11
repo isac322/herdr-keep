@@ -4,7 +4,7 @@ import { createUiDriver, nodeChildren, nodeHandler, nodeProps } from "./driver.m
 
 let activeDrv = null;
 afterEach(() => {
-  activeDrv?.dispose({ checkLeaks: false });
+  activeDrv?.dispose({ checkLeaks: true });
   activeDrv = null;
 });
 

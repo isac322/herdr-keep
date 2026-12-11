@@ -384,6 +384,110 @@ impl WireCodec for V3Codec {
                 target,
                 force: opt_bool(&params, &["force"]).unwrap_or(false),
             }),
+            "session.handoff.preflight" => Ok(DomainRequest::SessionHandoffPreflight {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                src_machine: opt_str(&params, &["src_machine", "srcMachine"]),
+                target_machine: req_str(&params, &["target_machine", "targetMachine"])?,
+                mode: opt_str(&params, &["mode"]),
+                code_scope: opt_str(&params, &["code_scope", "codeScope"]),
+                cross_agent_fallback: opt_bool(
+                    &params,
+                    &["cross_agent_fallback", "crossAgentFallback"],
+                ),
+                include_gitignored: opt_str_vec(
+                    &params,
+                    &["include_gitignored", "includeGitignored"],
+                ),
+            }),
+            "session.handoff.start" => Ok(DomainRequest::SessionHandoffStart {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                src_machine: opt_str(&params, &["src_machine", "srcMachine"]),
+                target_machine: req_str(&params, &["target_machine", "targetMachine"])?,
+                mode: opt_str(&params, &["mode"]),
+                source_disposition: opt_str(&params, &["source_disposition", "sourceDisposition"]),
+                code_scope: opt_str(&params, &["code_scope", "codeScope"]),
+                cross_agent_fallback: opt_bool(
+                    &params,
+                    &["cross_agent_fallback", "crossAgentFallback"],
+                ),
+                target_agent: opt_str(&params, &["target_agent", "targetAgent"]),
+                include_gitignored: opt_str_vec(
+                    &params,
+                    &["include_gitignored", "includeGitignored"],
+                ),
+                wait_for_idle: opt_bool(&params, &["wait_for_idle", "waitForIdle"])
+                    .unwrap_or(false),
+                clean_handoff: opt_bool(&params, &["clean_handoff", "cleanHandoff"])
+                    .unwrap_or(false),
+            }),
+            "session.handoff.cancel" => Ok(DomainRequest::SessionHandoffCancel {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+            }),
+            "session.handoff.retry" => Ok(DomainRequest::SessionHandoffRetry {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+            }),
+            "session.handoff.status" => Ok(DomainRequest::SessionHandoffStatus {
+                target,
+                transfer_id: opt_str(&params, &["transfer_id", "transferId"]),
+            }),
+            "session.handoff.dismiss_banner" => Ok(DomainRequest::SessionHandoffDismissBanner {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "handoff.peer.probe" => Ok(DomainRequest::HandoffPeerProbe {
+                target,
+                payload: params
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or_else(|| params.clone()),
+            }),
+            "handoff.peer.capture" => Ok(DomainRequest::HandoffPeerCapture {
+                target,
+                payload: params
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or_else(|| params.clone()),
+            }),
+            "handoff.peer.prepare_stream" => Ok(DomainRequest::HandoffPeerPrepareStream {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+                kind: req_str(&params, &["kind"])?,
+                expected_sha256: opt_str(&params, &["expected_sha256", "expectedSha256"])
+                    .unwrap_or_default(),
+                total_bytes: opt_i64(&params, &["total_bytes", "totalBytes"])
+                    .unwrap_or(0)
+                    .max(0) as u64,
+            }),
+            "handoff.peer.stage_chunk" => Ok(DomainRequest::HandoffPeerStageChunk {
+                target,
+                token: req_str(&params, &["token"])?,
+                offset: opt_i64(&params, &["offset"]).unwrap_or(0).max(0) as u64,
+                data_hex: opt_str(&params, &["data_hex", "dataHex"]).unwrap_or_default(),
+                is_last: opt_bool(&params, &["is_last", "isLast"]).unwrap_or(false),
+            }),
+            "handoff.peer.materialize" => Ok(DomainRequest::HandoffPeerMaterialize {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+                payload: params.get("payload").cloned().unwrap_or_else(|| json!({})),
+            }),
+            "handoff.peer.activate" => Ok(DomainRequest::HandoffPeerActivate {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+                payload: params.get("payload").cloned().unwrap_or_else(|| json!({})),
+            }),
+            "handoff.peer.finalize_source" => Ok(DomainRequest::HandoffPeerFinalizeSource {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+                payload: params.get("payload").cloned().unwrap_or_else(|| json!({})),
+            }),
+            "handoff.peer.rollback" => Ok(DomainRequest::HandoffPeerRollback {
+                target,
+                transfer_id: req_str(&params, &["transfer_id", "transferId"])?,
+            }),
             "peer.refresh" => Ok(DomainRequest::PeerRefresh),
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             "ui.instances" => Ok(DomainRequest::UiInstances),
@@ -530,6 +634,20 @@ impl WireCodec for V3Codec {
                 "git.refresh",
                 "pr.list",
                 "cleanup.run",
+                "session.handoff.preflight",
+                "session.handoff.start",
+                "session.handoff.cancel",
+                "session.handoff.retry",
+                "session.handoff.status",
+                "session.handoff.dismiss_banner",
+                "handoff.peer.probe",
+                "handoff.peer.capture",
+                "handoff.peer.prepare_stream",
+                "handoff.peer.stage_chunk",
+                "handoff.peer.materialize",
+                "handoff.peer.activate",
+                "handoff.peer.finalize_source",
+                "handoff.peer.rollback",
                 "peer.refresh"
             ],
             "events": [
@@ -543,7 +661,8 @@ impl WireCodec for V3Codec {
                 "machines.updated",
                 "doc.synced",
                 "core.disconnected",
-                "sync.reset_required"
+                "sync.reset_required",
+                "handoff.updated"
             ],
         })
     }
@@ -841,6 +960,152 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
         DomainRequest::CleanupRun { force, .. } => {
             ("cleanup.run".into(), json!({ "force": force }))
         }
+        DomainRequest::SessionHandoffPreflight {
+            tab_id,
+            src_machine,
+            target_machine,
+            mode,
+            code_scope,
+            cross_agent_fallback,
+            include_gitignored,
+            ..
+        } => {
+            let mut p = json!({ "tab_id": tab_id, "target_machine": target_machine, "include_gitignored": include_gitignored });
+            if let Some(v) = src_machine {
+                p["src_machine"] = json!(v);
+            }
+            if let Some(v) = mode {
+                p["mode"] = json!(v);
+            }
+            if let Some(v) = code_scope {
+                p["code_scope"] = json!(v);
+            }
+            if let Some(v) = cross_agent_fallback {
+                p["cross_agent_fallback"] = json!(v);
+            }
+            ("session.handoff.preflight".into(), p)
+        }
+        DomainRequest::SessionHandoffStart {
+            tab_id,
+            src_machine,
+            target_machine,
+            mode,
+            source_disposition,
+            code_scope,
+            cross_agent_fallback,
+            target_agent,
+            include_gitignored,
+            wait_for_idle,
+            clean_handoff,
+            ..
+        } => {
+            let mut p = json!({
+                "tab_id": tab_id,
+                "target_machine": target_machine,
+                "include_gitignored": include_gitignored,
+                "wait_for_idle": wait_for_idle,
+                "clean_handoff": clean_handoff,
+            });
+            if let Some(v) = src_machine {
+                p["src_machine"] = json!(v);
+            }
+            if let Some(v) = mode {
+                p["mode"] = json!(v);
+            }
+            if let Some(v) = source_disposition {
+                p["source_disposition"] = json!(v);
+            }
+            if let Some(v) = code_scope {
+                p["code_scope"] = json!(v);
+            }
+            if let Some(v) = cross_agent_fallback {
+                p["cross_agent_fallback"] = json!(v);
+            }
+            if let Some(v) = target_agent {
+                p["target_agent"] = json!(v);
+            }
+            ("session.handoff.start".into(), p)
+        }
+        DomainRequest::SessionHandoffCancel { transfer_id, .. } => (
+            "session.handoff.cancel".into(),
+            json!({ "transfer_id": transfer_id }),
+        ),
+        DomainRequest::SessionHandoffRetry { transfer_id, .. } => (
+            "session.handoff.retry".into(),
+            json!({ "transfer_id": transfer_id }),
+        ),
+        DomainRequest::SessionHandoffStatus { transfer_id, .. } => (
+            "session.handoff.status".into(),
+            json!({ "transfer_id": transfer_id }),
+        ),
+        DomainRequest::SessionHandoffDismissBanner { tab_id, .. } => (
+            "session.handoff.dismiss_banner".into(),
+            json!({ "tab_id": tab_id }),
+        ),
+        DomainRequest::HandoffPeerProbe { payload, .. } => {
+            ("handoff.peer.probe".into(), json!({ "payload": payload }))
+        }
+        DomainRequest::HandoffPeerCapture { payload, .. } => {
+            ("handoff.peer.capture".into(), json!({ "payload": payload }))
+        }
+        DomainRequest::HandoffPeerPrepareStream {
+            transfer_id,
+            kind,
+            expected_sha256,
+            total_bytes,
+            ..
+        } => (
+            "handoff.peer.prepare_stream".into(),
+            json!({
+                "transfer_id": transfer_id,
+                "kind": kind,
+                "expected_sha256": expected_sha256,
+                "total_bytes": total_bytes,
+            }),
+        ),
+        DomainRequest::HandoffPeerStageChunk {
+            token,
+            offset,
+            data_hex,
+            is_last,
+            ..
+        } => (
+            "handoff.peer.stage_chunk".into(),
+            json!({
+                "token": token,
+                "offset": offset,
+                "data_hex": data_hex,
+                "is_last": is_last,
+            }),
+        ),
+        DomainRequest::HandoffPeerMaterialize {
+            transfer_id,
+            payload,
+            ..
+        } => (
+            "handoff.peer.materialize".into(),
+            json!({ "transfer_id": transfer_id, "payload": payload }),
+        ),
+        DomainRequest::HandoffPeerActivate {
+            transfer_id,
+            payload,
+            ..
+        } => (
+            "handoff.peer.activate".into(),
+            json!({ "transfer_id": transfer_id, "payload": payload }),
+        ),
+        DomainRequest::HandoffPeerFinalizeSource {
+            transfer_id,
+            payload,
+            ..
+        } => (
+            "handoff.peer.finalize_source".into(),
+            json!({ "transfer_id": transfer_id, "payload": payload }),
+        ),
+        DomainRequest::HandoffPeerRollback { transfer_id, .. } => (
+            "handoff.peer.rollback".into(),
+            json!({ "transfer_id": transfer_id }),
+        ),
         DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
         #[cfg(any(debug_assertions, feature = "ui-bridge"))]
         DomainRequest::UiInstances => ("ui.instances".into(), json!({})),

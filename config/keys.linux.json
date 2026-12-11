@@ -11,6 +11,7 @@
     "alt-shift-h": "keep-header.open_project_home",
     "alt-shift-s": "keep-header.toggle_settle",
     "alt-shift-z": "keep-header.open_snooze",
+    "alt-shift-m": "keep-header.open_handoff",
     "alt-shift-p": "keep-header.toggle_pin"
   }
 }

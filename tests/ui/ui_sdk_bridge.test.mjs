@@ -5,7 +5,7 @@ import { JS_ROOT, assertTreeBridgeParity, createUiDriver } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
-  activeDrv?.dispose({ checkLeaks: false });
+  activeDrv?.dispose({ checkLeaks: true });
   activeDrv = null;
 });
 
@@ -945,7 +945,7 @@ describe("UI SDK primitives & QA bridge", () => {
     assert.equal(stepN, 3);
   });
 
-  test("27b: all 23 mods QA bridge matrix, confirmRequired, revealHover primitive parent & parity", async () => {
+  test("27b: all 24 mods QA bridge matrix, confirmRequired, revealHover primitive parent & parity", async () => {
     const drv = createUiDriver({ qaBridge: true, enableUiBridge: true });
     activeDrv = drv;
     drv.host.checking = false;
@@ -1333,6 +1333,21 @@ describe("UI SDK primitives & QA bridge", () => {
       assert.equal((await m.act({ id: "fp-close-all", action: "click" })).ok, true);
     }
 
+    // 15. keep-handoff
+    {
+      const m = await track("keep-handoff", { tabId: "tb1" });
+      m.render();
+      const snap = await assertSnap(m, "keep-handoff", 1);
+      if (snap.nodes.some((n) => n.id === "ho-opt-toggle")) {
+        const optRes = await m.act({ id: "ho-opt-toggle", action: "click" });
+        assert.equal(optRes.ok, true, "27b (keep-handoff): toggle options disclosure");
+        assert.equal(m.view.showOptions, true);
+      } else {
+        const machRes = await m.act({ id: "ho-open-machines", action: "click" });
+        assert.equal(machRes.ok, true, "27b (keep-handoff): click ho-open-machines in empty peer state");
+      }
+    }
+
     // 16. keep-confirm
     {
       const m = await track("keep-confirm", {
@@ -1446,7 +1461,7 @@ describe("UI SDK primitives & QA bridge", () => {
       drv.host.layout.root = savedLayoutRoot;
     }
 
-    assert.equal(mountedMods.size, 23, `27b: covered ${mountedMods.size}/23 mods`);
+    assert.equal(mountedMods.size, 24, `27b: covered ${mountedMods.size}/24 mods`);
 
     // 120-thread warm FFI OFF (<30 gets, 0 sets) & ON snapshot/query perf (<1500ms)
     drv.host.spaces = Array.from({ length: 30 }, (_, pi) => ({

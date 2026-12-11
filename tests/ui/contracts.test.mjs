@@ -37,7 +37,7 @@ function assertZeroPaneRadius(node, loc = "layouts/keep.json") {
 
 describe("UI structural contracts & SDK architectural lint", () => {
   test("manifest, layout topology, theme & harness icon assets invariants", () => {
-    assert.equal(manifest.mods.length, 23, "Expected exactly 23 mods");
+    assert.equal(manifest.mods.length, 24, "Expected exactly 24 mods");
     assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
     assert.ok(
       manifest.mods.some((m) => m.name === "keep-subtabs"),
@@ -103,6 +103,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
       ["keep-snooze", { kind: "popup", frame: "none", width: 264 }],
+      ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
       ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
       ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
     ]) {
@@ -161,17 +162,17 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
   });
 
-  test("27a: strict UI SDK architectural lint across all 23 mods + FolderBrowserController", () => {
+  test("27a: strict UI SDK architectural lint across all 24 mods + FolderBrowserController", () => {
     const modDirs = fs
       .readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
       .filter((d) => d.isDirectory() && d.name.startsWith("keep-"))
       .map((d) => d.name)
       .sort();
-    assert.equal(modDirs.length, 23, `27a: expected 23 keep-* mod dirs, got ${modDirs.length}`);
+    assert.equal(modDirs.length, 24, `27a: expected 24 keep-* mod dirs, got ${modDirs.length}`);
     assert.deepEqual(
       manifest.mods.map((m) => m.name).sort(),
       modDirs,
-      "27a: manifest.json matches all 23 keep-* mod dirs"
+      "27a: manifest.json matches all 24 keep-* mod dirs"
     );
 
     const FORBIDDEN_LEGACY =
@@ -235,7 +236,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(FORBIDDEN_RAW_HANDLER.test(fbSrc), false, "27a (keep_folder_browser): no raw .on_* handlers");
   });
 
-  test("UI interactive controls across all 23 mods provide semantic labels", () => {
+  test("UI interactive controls across all 24 mods provide semantic labels", () => {
     const findCallEnd = (s, openIdx) => {
       let depth = 0;
       let inStr = null;

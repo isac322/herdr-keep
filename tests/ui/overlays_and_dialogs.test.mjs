@@ -7,7 +7,7 @@ import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, nodeTag }
 
 let activeDrv = null;
 afterEach(() => {
-  activeDrv?.dispose({ checkLeaks: false });
+  activeDrv?.dispose({ checkLeaks: true });
   activeDrv = null;
 });
 
@@ -3034,6 +3034,17 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             "Unverified favicon falls back to Bauhaus instead of blank image box"
           );
           await flushAsync();
+          for (let i = 0; i < 10; i++) {
+            await new Promise((r) => setTimeout(r, 10));
+            await flushAsync();
+            if (
+              JSON.stringify(
+                core.renderProjectIcon("real-fav", { size: 16, faviconPath: "keep-favicons/ui1234.svg" })
+              ).includes("keep-favicons/ui1234.svg")
+            ) {
+              break;
+            }
+          }
           const readyPass = core.renderProjectIcon("real-fav", { size: 16, faviconPath: "keep-favicons/ui1234.svg" });
           assert.ok(
             JSON.stringify(readyPass).includes("keep-favicons/ui1234.svg"),

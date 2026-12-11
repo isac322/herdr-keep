@@ -57,6 +57,11 @@ import {
   capturePopupTriggerPress,
   toggleAnchoredPopup,
   closeActivePopup,
+  openHandoffPopup,
+  getActiveHandoffForTab,
+  handoffCancel,
+  formatLocalMachineScope,
+  getLocalHostLabel,
   zedIconBtn,
   zedBtn,
   zedInputBar,
@@ -103,6 +108,7 @@ export default class KeepHeader extends View {
   _cancelFocusRetainTimer!: (() => void) | null;
   _scope!: ViewScope | null;
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
+  _handoffPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _morePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _lastSyncSig!: string;
   _lastCollapseAt!: number;
@@ -131,6 +137,7 @@ export default class KeepHeader extends View {
     this._cancelFocusRetainTimer = null;
     this._scope = createViewScope(this, cx, { modName: "keep-header", slot: "header" });
     this._snoozePress = null;
+    this._handoffPress = null;
     this._morePress = null;
     this._lastSyncSig = "";
     this._lastCollapseAt = 0;
@@ -220,6 +227,10 @@ export default class KeepHeader extends View {
                 width: UI.popupSnoozeW,
                 props: { tabId: curTab, title: sess?.title || "" },
               });
+              cCmd.notify();
+            } else if (cmd === "open_handoff") {
+              const sess = lookupSessionView(getState().sessions, curTab);
+              openHandoffPopup(null, { tabId: curTab, title: sess?.title || "" });
               cCmd.notify();
             } else if (cmd === "toggle_pin") {
               const sess = lookupSessionView(getState().sessions, curTab);
@@ -985,11 +996,11 @@ export default class KeepHeader extends View {
                 );
               })
           )
-          // Right: Zero-shift 28x28 icon toolbar
+          // Right: Handoff chip + Zero-shift 28x28 icon toolbar
           .child(
             h_flex()
               .flex_none()
-              .gap(3)
+              .gap(5)
               .items_center()
               .when(Boolean(info.canAwaitChildren || info.isAwaitingChildren), (el) =>
                 el.child(
@@ -1012,6 +1023,142 @@ export default class KeepHeader extends View {
                       })
                     )
                 )
+              )
+              .child(
+                (() => {
+                  const activeHo = getActiveHandoffForTab(tab.id, st);
+                  const hostName = sp.machine || getLocalHostLabel() || formatLocalMachineScope() || "local";
+                  if (activeHo && !["completed", "cancelled"].includes(activeHo.status)) {
+                    const isFailed = activeHo.status === "failed";
+                    const canCancel = !isFailed && activeHo.stageIdx < 3 && !activeHo.commitLocked;
+                    const pct = Math.max(0, Math.min(100, Math.round(activeHo.stagePct || 0)));
+                    const activeHandoffLabel = isFailed
+                      ? t("toast.handoffFailed", { target: activeHo.targetMachine })
+                      : activeHo.commitLocked || activeHo.stageIdx >= 3
+                        ? t("handoff.stage3")
+                        : `${t("header.handoffInProgress")} ${pct}%`;
+                    return zedInteractive(
+                      h_flex()
+                        .flex_none()
+                        .h(28)
+                        .rounded(0)
+                        .border_1()
+                        .border_color(isFailed ? c.error : c.accent)
+                        .bg(isFailed ? c.errorSurface : c.accentSurface)
+                        .items_center()
+                        .gap(6)
+                        .px(8)
+                        .tooltip(t("handoff.frozenBannerTitle", { target: activeHo.targetMachine }))
+                        .child(
+                          svg(I(isFailed ? "alert-circle" : "spinner"))
+                            .w(12)
+                            .h(12)
+                            .flex_none()
+                            .text_color(isFailed ? c.error : c.accentText)
+                            .when(!isFailed, (x) => x.spin(900))
+                        )
+                        .child(
+                          div()
+                            .text_size(UI.fsSub)
+                            .font_medium()
+                            .text_color(isFailed ? c.error : c.accentText)
+                            .child(activeHandoffLabel)
+                        )
+                        .when(canCancel, (x) =>
+                          x.child(
+                            zedInteractive(
+                              h_flex()
+                                .w(18)
+                                .h(18)
+                                .items_center()
+                                .justify_center()
+                                .hover((sh) => sh.bg(c.hover))
+                                .tooltip(t("handoff.cancelBtn"))
+                                .child(svg(I("x")).w(11).h(11).text_color(c.accentText)),
+                              {
+                                id: "hdr-handoff-cancel",
+                                role: "button",
+                                label: t("handoff.cancelBtn"),
+                                stopProp: true,
+                                onClick: () => {
+                                  void handoffCancel(activeHo.id);
+                                },
+                              }
+                            )
+                          )
+                        ),
+                      {
+                        id: "hdr-handoff-btn",
+                        role: "region",
+                        label: activeHandoffLabel,
+                        cursorPointer: false,
+                        stopProp: true,
+                      }
+                    );
+                  }
+                  const tip = tipWithKey(
+                    t("header.handoffTooltip", { shortcut: "⇧M" }).replace(/\s*\([^)]*\)\s*$/, ""),
+                    "keep-header.open_handoff"
+                  );
+                  return zedInteractive(
+                    h_flex()
+                      .flex_none()
+                      .h(28)
+                      .rounded(0)
+                      .border_1()
+                      .border_color(activePopupTrigger === "hdr-handoff-btn" ? c.accent : c.borderSubtle)
+                      .bg(activePopupTrigger === "hdr-handoff-btn" ? c.selected : c.surface)
+                      .items_center()
+                      .hover((sh) => sh.bg(c.hover))
+                      .tooltip(activePopupTrigger === "hdr-handoff-btn" ? "" : tip)
+                      .child(
+                        h_flex()
+                          .px(7)
+                          .h_full()
+                          .items_center()
+                          .gap(4)
+                          .child(
+                            svg(I(sp.machine ? "server" : "monitor"))
+                              .w(12)
+                              .h(12)
+                              .flex_none()
+                              .text_color(c.muted)
+                          )
+                          .when(!compactSm, (x) =>
+                            x.child(
+                              flexTruncateText(hostName, { size: UI.fsSub, color: c.muted, flex: false, maxW: 112 })
+                            )
+                          )
+                      )
+                      .child(div().w(1).h(14).bg(c.borderSubtle))
+                      .child(
+                        h_flex()
+                          .px(7)
+                          .h_full()
+                          .items_center()
+                          .gap(4)
+                          .child(svg(I("arrow-up-right")).w(12).h(12).flex_none().text_color(c.fg))
+                          .when(!compactXs, (x) =>
+                            x.child(
+                              div().text_size(UI.fsSub).font_medium().text_color(c.fg).child(t("header.handoffLabel"))
+                            )
+                          )
+                      ),
+                    {
+                      id: "hdr-handoff-btn",
+                      role: "button",
+                      label: t("header.handoffLabel"),
+                      stopProp: true,
+                      onMouseDownLeft: (ev) => {
+                        this._handoffPress = capturePopupTriggerPress("hdr-handoff-btn", ev);
+                      },
+                      onClick: () => {
+                        openHandoffPopup(this._handoffPress, { tabId: tab.id, title: info.title });
+                        this._handoffPress = null;
+                      },
+                    }
+                  );
+                })()
               )
               .child(
                 h_flex()

@@ -1,14 +1,14 @@
 # herdr-keep Agent Guide
 
-Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), themes, and 23 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
+Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), themes, and 24 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
 
 Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema versioning (`CLIENT_SCHEMA_VERSION = 3`), Frame-1 negotiation, and v3 Session SSOT protocol rules—do not restate them here.
 
 ## Repository Map
 
-- `server/` — Standalone Rust daemon (`herdr-keepd`): SQLite WAL state (`store.rs`), domain state machine (`server/src/domain/`), Per-tab lock registry (`tab_locks.rs`), Herdr Core client (`core_client.rs`), Hub/RPC (`hub.rs`), background workers (`server/src/workers/{reconciler,scheduler,git_pr,fs_api,sessions}.rs`), and QA-only UI Bridge (`ui_bridge.rs`, compiled with `--features ui-bridge` on dev builds and excluded from `--release`).
+- `server/` — Standalone Rust daemon (`herdr-keepd`): SQLite WAL state (`store.rs`), domain state machine (`server/src/domain/`), Per-tab lock registry (`tab_locks.rs`), Herdr Core client (`core_client.rs`), Hub/RPC (`hub.rs`), background workers (`server/src/workers/{reconciler,scheduler,git_pr,fs_api,sessions}.rs`, `server/src/workers/handoff/`), and QA-only UI Bridge (`ui_bridge.rs`, compiled with `--features ui-bridge` on dev builds and excluded from `--release`).
 - `src/` — Shared TypeScript QuickJS runtime SDK (`keep_client.ts`, `keep_core.ts`, `keep_file_stage.ts`, `keep_i18n.ts`, `keep_schema_version.ts`, `keep_session_semantics.ts`, `keep_folder_browser.ts`, `keep_ui_sdk.ts` 3-layer UI primitive core, `keep_ui.ts`, `keep_types.ts`, `icons/`, plus QA-only `keep_ui_bridge.ts` installed only with `scripts/install.py --qa-bridge`), compiled to `dist/` via `bun run build`.
-- `mods/keep-*` — 23 Herdr layout and popup mods (`main.ts` -> compiled `dist/mods/*/main.js`). Bind interactions strictly through `zed*` SDK adapters from `keep_core.ts` (never raw `.on_click`/`.on_*` handlers or manual `qa*` registration calls). **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py` after `bun run build`.
+- `mods/keep-*` — 24 Herdr layout and popup mods (`main.ts` -> compiled `dist/mods/*/main.js`). Bind interactions strictly through `zed*` SDK adapters from `keep_core.ts` (never raw `.on_click`/`.on_*` handlers or manual `qa*` registration calls). **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py` after `bun run build`.
 - `protocol/` — Schema manifests (`schema_version.json`, `session_semantics.json`, `session_transitions.golden.json`, `v3.schema.json`).
 - `layouts/`, `themes/`, `config/` — `layouts/keep.json`, dark/light themes, keybinds (`keys.{macos,linux,windows}.json`), agent program hooks.
 - `scripts/` & `tests/` — Transpiler build (`scripts/build.ts`), installer/uninstaller, Rust/Bun/Python verification suites.

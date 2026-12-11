@@ -518,6 +518,8 @@ mod tests {
             transcript_id: None,
             transcript_file: None,
             agent_started_at_ms: None,
+            handoff_lineage: None,
+            handoff_banner: None,
             revision: 0,
         });
         coord.store().upsert_session(&agg).unwrap();

@@ -90,6 +90,8 @@ export function mkSessionView(overrides = {}) {
     liveAgent: overrides.liveAgent ?? null,
     transcriptId: overrides.transcriptId ?? overrides.snapshot?.transcriptId ?? null,
     transcriptFile: overrides.transcriptFile ?? overrides.snapshot?.transcriptFile ?? null,
+    handoffLineage: overrides.handoffLineage ?? null,
+    handoffBanner: overrides.handoffBanner ?? null,
     agentStartedAtMs: overrides.agentStartedAtMs ?? null,
     createdAt: overrides.createdAt ?? now,
     updatedAt: overrides.updatedAt ?? now,

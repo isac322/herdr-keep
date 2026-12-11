@@ -1,7 +1,8 @@
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    ChildAgentView, ChildrenRollup, SecondaryPaneSnapshot, SessionAttention, SessionGuards,
-    SessionSnapshot, SessionView, TrackedPr, WakeOrigin, WakeSignalView,
+    ChildAgentView, ChildrenRollup, HandoffBanner, HandoffLineage, SecondaryPaneSnapshot,
+    SessionAttention, SessionGuards, SessionSnapshot, SessionView, TrackedPr, WakeOrigin,
+    WakeSignalView,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -698,6 +699,8 @@ pub struct SessionAggregate {
     snapshot: Option<SessionSnapshot>,
     last_known_agent: Option<String>,
     transcript: AgentTranscript,
+    handoff_lineage: Option<HandoffLineage>,
+    handoff_banner: Option<HandoffBanner>,
     revision: i64,
 }
 
@@ -749,6 +752,10 @@ pub struct StoredSessionRow {
     pub transcript_id: Option<String>,
     pub transcript_file: Option<String>,
     pub agent_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_lineage: Option<HandoffLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_banner: Option<HandoffBanner>,
     pub revision: i64,
 }
 
@@ -807,6 +814,8 @@ impl SessionAggregate {
             snapshot: None,
             last_known_agent: None,
             transcript: AgentTranscript::default(),
+            handoff_lineage: None,
+            handoff_banner: None,
             revision: 0,
         }
     }
@@ -964,6 +973,8 @@ impl SessionAggregate {
                 transcript_file: row.transcript_file,
                 started_at_ms: row.agent_started_at_ms,
             },
+            handoff_lineage: row.handoff_lineage,
+            handoff_banner: row.handoff_banner,
             revision: row.revision,
         }
     }
@@ -1071,6 +1082,8 @@ impl SessionAggregate {
             transcript_id: self.transcript.transcript_id.clone(),
             transcript_file: self.transcript.transcript_file.clone(),
             agent_started_at_ms: self.transcript.started_at_ms,
+            handoff_lineage: self.handoff_lineage.clone(),
+            handoff_banner: self.handoff_banner.clone(),
             revision: self.revision,
         }
     }
@@ -1230,6 +1243,14 @@ impl SessionAggregate {
     }
     pub fn agent_started_at_ms(&self) -> Option<i64> {
         self.transcript.started_at_ms
+    }
+    #[allow(dead_code)]
+    pub fn handoff_lineage(&self) -> Option<&HandoffLineage> {
+        self.handoff_lineage.as_ref()
+    }
+    #[allow(dead_code)]
+    pub fn handoff_banner(&self) -> Option<&HandoffBanner> {
+        self.handoff_banner.as_ref()
     }
 
     // ---- Domain Policy & Deadline Queries (Zero external raw field re-derivation) ----
@@ -1636,6 +1657,8 @@ impl SessionAggregate {
             detached_terminal: rt.detached_terminal.clone(),
             guards,
             tracked_prs,
+            handoff_lineage: self.handoff_lineage.clone(),
+            handoff_banner: self.handoff_banner.clone(),
         }
     }
 
@@ -1855,6 +1878,11 @@ pub enum SessionEvent {
         jsonl_title_checked_at: i64,
         session_discovery_checked_at: Option<i64>,
     },
+    SetHandoffMeta {
+        handoff_lineage: Option<Option<HandoffLineage>>,
+        handoff_banner: Option<Option<HandoffBanner>>,
+    },
+    DismissHandoffBanner,
     RuntimeTick(Box<RuntimeTickInput>),
 }
 
@@ -1893,6 +1921,8 @@ fn fields_semantically_equal(a: &SessionAggregate, b: &SessionAggregate) -> bool
         && a.snapshot == b.snapshot
         && a.last_known_agent == b.last_known_agent
         && a.transcript == b.transcript
+        && a.handoff_lineage == b.handoff_lineage
+        && a.handoff_banner == b.handoff_banner
 }
 
 pub fn merge_resume_snapshot(
@@ -2571,6 +2601,22 @@ pub fn apply_event(
             next.enrichment.jsonl_title_checked_at = jsonl_title_checked_at;
             if let Some(sd) = session_discovery_checked_at {
                 next.enrichment.session_discovery_checked_at = sd;
+            }
+        }
+        SessionEvent::SetHandoffMeta {
+            handoff_lineage,
+            handoff_banner,
+        } => {
+            if let Some(lin) = handoff_lineage {
+                next.handoff_lineage = lin;
+            }
+            if let Some(ban) = handoff_banner {
+                next.handoff_banner = ban;
+            }
+        }
+        SessionEvent::DismissHandoffBanner => {
+            if let Some(ref mut ban) = next.handoff_banner {
+                ban.dismissed = true;
             }
         }
         SessionEvent::RuntimeTick(tick) => {

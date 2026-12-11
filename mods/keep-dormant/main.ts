@@ -1,8 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { checking, focused, nextCommand, props, spaces } from "herdr";
-import type { ViewScope } from "../../src/keep_types.ts";
+import type { HandoffTransferView, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -21,6 +21,12 @@ import {
   formatTimeClock,
   resumeThread,
   deleteThread,
+  selectThread,
+  resolveHandoffTabKey,
+  getActiveHandoffForTab,
+  getHandoffTransfer,
+  handoffCancel,
+  handoffRetry,
   copyToClipboard,
   getSessionView,
   normalizeTabId,
@@ -33,12 +39,24 @@ import {
 export default class KeepDormant extends View {
   _scope!: ViewScope | null;
   handle!: FocusHandle;
+  logScroll!: ScrollHandle | null;
   copied!: boolean;
+  _copiedContext!: boolean;
+  showLogDrawer!: boolean;
+  _lastLogCount!: number;
+  _lastTransferId!: string | null;
+  _autoExpandedTransferId!: string | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
     this.handle = cx.focus_handle();
+    this.logScroll = ScrollHandle.new();
     this.copied = false;
+    this._copiedContext = false;
+    this.showLogDrawer = false;
+    this._lastLogCount = 0;
+    this._lastTransferId = null;
+    this._autoExpandedTransferId = null;
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
         while (!isClosed()) {
@@ -56,6 +74,8 @@ export default class KeepDormant extends View {
   close(): void {
     this._scope?.close();
     this._scope = null;
+    this.logScroll?.release?.();
+    this.logScroll = null;
     this.handle?.release();
   }
 
@@ -178,26 +198,48 @@ export default class KeepDormant extends View {
               until: formatTimeClock(sess.snoozedUntil, s.timestampFormat),
             })
           : t("dormant.stripSnoozed");
-      const statusLabel = settled
-        ? t("dormant.statusSettled")
-        : snoozed
-          ? t("dormant.statusSnoozed")
-          : woke
-            ? t("dormant.statusWoke")
-            : t("dormant.statusSleeping");
-      const stripDetail = settled
-        ? t("dormant.stripSettled")
-        : snoozed
-          ? snoozedDetail
-          : woke
-            ? t("dormant.stripWoke")
-            : t("dormant.stripSuspended");
+      const backup = sess?.handoffLineage?.toMachine ? sess.handoffLineage : null;
+      const statusLabel = backup
+        ? t("handoff.backupTitle", { target: backup.toMachine })
+        : settled
+          ? t("dormant.statusSettled")
+          : snoozed
+            ? t("dormant.statusSnoozed")
+            : woke
+              ? t("dormant.statusWoke")
+              : t("dormant.statusSleeping");
+      const stripDetail = backup
+        ? t("handoff.backupSub", { machine: backup.toMachine, method: backup.method || "auto" })
+        : settled
+          ? t("dormant.stripSettled")
+          : snoozed
+            ? snoozedDetail
+            : woke
+              ? t("dormant.stripWoke")
+              : t("dormant.stripSuspended");
       const displayTitle = snap.title || sess?.title || t("common.thread");
+      const propHandoff = (p?.handoff as HandoffTransferView | undefined) || null;
+      const liveFromProp = propHandoff?.id ? getHandoffTransfer(propHandoff.id, st) : null;
+      const liveForTab = tabId ? getActiveHandoffForTab(tabId, st) : null;
+      const activeHandoff: HandoffTransferView | null =
+        liveForTab || liveFromProp || (settled && backup ? null : propHandoff);
+      const isFrozen = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
+      if (activeHandoff && isFrozen) {
+        if (this._lastTransferId !== activeHandoff.id) {
+          this._lastTransferId = activeHandoff.id;
+          this._lastLogCount = 0;
+        }
+        const elapsedMs = Math.max(0, now - (activeHandoff.startedAtMs || now));
+        if (elapsedMs >= 2500 && this._autoExpandedTransferId !== activeHandoff.id) {
+          this.showLogDrawer = true;
+          this._autoExpandedTransferId = activeHandoff.id;
+        }
+      }
       const cf = hostCodeFont();
       const withMonoFont = (el: Element): Element =>
         el.when(Boolean(cf.family), (e2: Element) => e2.font_family(cf.family!));
       const triggerResume = (keepShelf = false): void => {
-        if (!tabId || isResuming) return;
+        if (!tabId || isResuming || isFrozen) return;
         const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed || woke ? { wake: true } : null) : null;
         resumeThread(tabId, snap, opts);
       };
@@ -211,10 +253,290 @@ export default class KeepDormant extends View {
 
       const onPaneKey = (ev: any): void => {
         const nk = normalizeKey(ev);
-        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming) {
+        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming && !isFrozen) {
           triggerResume(false);
         }
       };
+
+      if (isFrozen && activeHandoff) {
+        const logs = Array.isArray(activeHandoff.logs) ? activeHandoff.logs : [];
+        if (this.showLogDrawer && logs.length > this._lastLogCount && logs.length > 0) {
+          this.logScroll?.scroll_to_item?.(logs.length - 1);
+          this._lastLogCount = logs.length;
+        }
+        const stageNames = [t("handoff.stage0"), t("handoff.stage1"), t("handoff.stage2"), t("handoff.stage3")];
+        const stageIdx = Math.max(0, Math.min(3, Number(activeHandoff.stageIdx || 0)));
+        const pct = Math.max(4, Math.min(100, Math.round(activeHandoff.stagePct || 0)));
+        const isFailed = activeHandoff.status === "failed";
+        const canCancel = !isFailed && stageIdx < 3 && !activeHandoff.commitLocked;
+
+        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
+          id: "keep-dormant-pane",
+          role: "region",
+          label: displayTitle,
+          focusHandle: this.handle,
+          cx: _cx,
+          cursorPointer: false,
+          onKeyDown: (ev) => onPaneKey(ev),
+        })
+          .child(
+            v_flex()
+              .id("dormant-frozen-strip")
+              .flex_none()
+              .w_full()
+              .bg(c.chrome)
+              .border_b(1)
+              .border_color(c.borderSubtle)
+              .child(
+                h_flex()
+                  .id("dormant-status-strip")
+                  .w_full()
+                  .min_h(40)
+                  .px(12)
+                  .py(4)
+                  .items_center()
+                  .justify_between()
+                  .gap(10)
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .items_center()
+                      .gap(8)
+                      .child(
+                        svg(I(isFailed ? "alert-circle" : "spinner"))
+                          .w(14)
+                          .h(14)
+                          .flex_none()
+                          .text_color(isFailed ? c.error : c.accentText)
+                          .when(!isFailed, (x) => x.spin(900))
+                      )
+                      .child(
+                        div()
+                          .flex_none()
+                          .text_size(UI.fsControl)
+                          .font_semibold()
+                          .text_color(isFailed ? c.error : c.fg)
+                          .child(
+                            activeHandoff.status === "queued_busy"
+                              ? t("handoff.frozenQueuedBusy")
+                              : isFailed
+                                ? t("toast.handoffFailed", { target: activeHandoff.targetMachine })
+                                : t("handoff.frozenBannerTitle", { target: activeHandoff.targetMachine })
+                          )
+                      )
+                      .child(
+                        h_flex()
+                          .flex_none()
+                          .gap(6)
+                          .items_center()
+                          .children(
+                            stageNames.map((lbl, idx) => {
+                              const done = idx < stageIdx;
+                              const cur = idx === stageIdx && !isFailed;
+                              return h_flex()
+                                .id(`dormant-stage-${idx}`)
+                                .gap(4)
+                                .items_center()
+                                .child(
+                                  div()
+                                    .size(6)
+                                    .rounded_full()
+                                    .bg(
+                                      done ? c.done : cur ? c.accent : isFailed && idx === stageIdx ? c.error : c.border
+                                    )
+                                )
+                                .child(
+                                  div()
+                                    .text_size(UI.fsMeta)
+                                    .font_medium()
+                                    .text_color(done || cur ? c.fg : c.dim)
+                                    .child(lbl)
+                                );
+                            })
+                          )
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .items_center()
+                      .gap(6)
+                      .when(logs.length > 0, (x) =>
+                        x.child(
+                          zedBtn(c, {
+                            id: "dormant-log-toggle",
+                            label: this.showLogDrawer
+                              ? t("handoff.logToggleHide")
+                              : t("handoff.logToggleShow", { n: logs.length }),
+                            size: "xs",
+                            onClick: (_e, cx) => {
+                              this.showLogDrawer = !this.showLogDrawer;
+                              if (this.showLogDrawer) this._lastLogCount = 0;
+                              cx.notify();
+                            },
+                          })
+                        )
+                      )
+                      .when(isFailed, (x) =>
+                        x.child(
+                          zedBtn(c, {
+                            id: "dormant-handoff-retry",
+                            label: t("handoff.retryBtn"),
+                            icon: "rotate-ccw",
+                            variant: "primary",
+                            size: "sm",
+                            onClick: () => {
+                              void handoffRetry(activeHandoff.id);
+                            },
+                          })
+                        )
+                      )
+                      .when(!isFailed && !canCancel, (x) =>
+                        x.child(
+                          zedPill(c, {
+                            id: "dormant-commit-locked",
+                            label: t("handoff.commitLockedBadge", { target: activeHandoff.targetMachine }),
+                            tone: "accent",
+                            size: "xs",
+                          })
+                        )
+                      )
+                      .when(canCancel, (x) =>
+                        x.child(
+                          zedBtn(c, {
+                            id: "dormant-handoff-cancel",
+                            label: t("handoff.cancelBtn"),
+                            variant: "dangerGhost",
+                            size: "sm",
+                            onClick: () => {
+                              void handoffCancel(activeHandoff.id);
+                            },
+                          })
+                        )
+                      )
+                  )
+              )
+              .child(
+                div()
+                  .w_full()
+                  .h(2)
+                  .bg(c.borderSubtle)
+                  .child(
+                    div()
+                      .h_full()
+                      .w(`${pct}%`)
+                      .bg(isFailed ? c.error : c.accent)
+                  )
+              )
+          )
+          .when(Boolean(isFailed && activeHandoff.failReason), (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .w_full()
+                .px(14)
+                .py(8)
+                .bg(c.errorSurface)
+                .border_b(1)
+                .border_color(c.borderSubtle)
+                .child(div().text_size(UI.fsSub).text_color(c.error).child(activeHandoff.failReason!))
+            )
+          )
+          .when(this.showLogDrawer, (el) =>
+            el.child(
+              v_flex()
+                .id("handoff-log-scroll")
+                .track_scroll(this.logScroll!)
+                .flex_none()
+                .w_full()
+                .max_h(160)
+                .overflow_y_scroll()
+                .bg(c.surface)
+                .border_b(1)
+                .border_color(c.borderSubtle)
+                .px(14)
+                .py(8)
+                .gap(3)
+                .children(
+                  logs.map((entry, idx) =>
+                    h_flex()
+                      .id(`ho-log-${idx}`)
+                      .w_full()
+                      .gap(8)
+                      .items_center()
+                      .child(
+                        withMonoFont(div())
+                          .flex_none()
+                          .text_size(UI.fsMeta)
+                          .text_color(c.dim)
+                          .child(formatTimeClock(entry.atMs, s.timestampFormat))
+                      )
+                      .child(
+                        withMonoFont(div())
+                          .flex_1()
+                          .min_w(0)
+                          .truncate()
+                          .text_size(UI.fsMeta)
+                          .text_color(entry.level === "error" ? c.error : entry.level === "warn" ? c.blocked : c.muted)
+                          .child(entry.text)
+                      )
+                  )
+                )
+            )
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_h(0)
+              .w_full()
+              .px(24)
+              .py(18)
+              .gap(10)
+              .overflow_hidden()
+              .child(
+                h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(div().text_size(UI.fsSub).text_color(c.dim).child(t("handoff.frozenSubtitle")))
+                  .when(lines.length > 0, (x) =>
+                    x.child(
+                      zedBtn(c, {
+                        id: "dormant-copy-context",
+                        label: this._copiedContext ? t("common.copied") : t("common.copy"),
+                        size: "xs",
+                        onClick: (_e, cx) => {
+                          copyToClipboard(lines.join("\n"), cx);
+                          this._copiedContext = true;
+                          cx.notify();
+                        },
+                      })
+                    )
+                  )
+              )
+              .when(lines.length > 0, (x) =>
+                x.child(
+                  v_flex()
+                    .w_full()
+                    .gap(3)
+                    .children(
+                      lines.map((line: string) =>
+                        flexTruncateText(line, {
+                          flex: false,
+                          childEl: withMonoFont(div())
+                            .text_size(Math.min(cf.size, UI.fsBody))
+                            .text_color(c.muted)
+                            .truncate()
+                            .child(line),
+                        })
+                      )
+                    )
+                )
+              )
+          );
+      }
       return (
         zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg), {
           id: "keep-dormant-pane",
@@ -276,7 +598,37 @@ export default class KeepDormant extends View {
                       },
                     })
                   )
-                  .when(settled || snoozed, (el) =>
+                  .when(Boolean(backup), (el) =>
+                    el
+                      .child(
+                        zedBtn(c, {
+                          id: "dormant-resume-primary",
+                          label: t("handoff.resumeLocalCopyBtn"),
+                          icon: "play",
+                          variant: "default",
+                          size: "sm",
+                          disabled: isResuming,
+                          onClick: () => triggerResume(false),
+                        })
+                      )
+                      .when(Boolean(backup?.toTabId), (el2) =>
+                        el2.child(
+                          zedBtn(c, {
+                            id: "dormant-open-target",
+                            label: t("handoff.openOnTargetBtn", { target: backup!.toMachine! }),
+                            icon: "arrow-up-right",
+                            variant: "primary",
+                            size: "sm",
+                            onClick: () => {
+                              if (backup?.toTabId) {
+                                selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
+                              }
+                            },
+                          })
+                        )
+                      )
+                  )
+                  .when(!backup && (settled || snoozed), (el) =>
                     el.child(
                       zedBtn(c, {
                         id: "dormant-resume-keep",
@@ -288,22 +640,24 @@ export default class KeepDormant extends View {
                       })
                     )
                   )
-                  .child(
-                    zedBtn(c, {
-                      id: "dormant-resume-primary",
-                      label: isResuming
-                        ? t("common.loading")
-                        : settled
-                          ? t("dormant.unsettleAndResume")
-                          : snoozed
-                            ? t("dormant.wakeAndResume")
-                            : t("dormant.resumeSession"),
-                      icon: "play",
-                      variant: snoozed ? "warn" : "primary",
-                      size: "sm",
-                      disabled: isResuming,
-                      onClick: () => triggerResume(false),
-                    })
+                  .when(!backup, (el) =>
+                    el.child(
+                      zedBtn(c, {
+                        id: "dormant-resume-primary",
+                        label: isResuming
+                          ? t("common.loading")
+                          : settled
+                            ? t("dormant.unsettleAndResume")
+                            : snoozed
+                              ? t("dormant.wakeAndResume")
+                              : t("dormant.resumeSession"),
+                        icon: "play",
+                        variant: snoozed ? "warn" : "primary",
+                        size: "sm",
+                        disabled: isResuming,
+                        onClick: () => triggerResume(false),
+                      })
+                    )
                   )
               )
           )
