@@ -10,7 +10,7 @@ import {
   t,
   getSettings,
   getState,
-  lookupThreadMeta,
+  lookupSessionView,
   buildSnoozePresetOptions,
   snoozeThread,
   wakeThread,
@@ -120,9 +120,9 @@ export default class KeepSnooze extends View {
       const s = getSettings();
       const st = getState();
       const id = this.tabId();
-      const meta = id ? lookupThreadMeta(st.threads, id) : null;
-      const snoozedUntil = typeof meta?.snoozedUntil === "number" ? meta.snoozedUntil : null;
-      const isSnoozed = snoozedUntil != null && snoozedUntil > Date.now() && !meta?.wokeFromSnooze;
+      const sess = id ? lookupSessionView(st.sessions, id) : null;
+      const snoozedUntil = typeof sess?.snoozedUntil === "number" ? sess.snoozedUntil : null;
+      const isSnoozed = sess?.shelf === "snoozed" && snoozedUntil != null && snoozedUntil > Date.now();
       const options = buildSnoozePresetOptions(s.snoozePresets, Date.now(), s.timestampFormat);
 
       return zedPopupFrame(c, {

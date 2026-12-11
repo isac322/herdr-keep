@@ -9,6 +9,7 @@ const DIST_MODS = path.join(DIST_ROOT, "mods");
 
 const RUNTIME_SRC_MODULES = [
   "keep_schema_version",
+  "keep_session_semantics",
   "keep_client",
   "keep_i18n",
   "keep_ui",

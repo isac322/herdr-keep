@@ -4570,8 +4570,8 @@ export default class KeepSettings extends View {
 
     // Archived Card
     const st = getState();
-    const archList = Object.values(st.threads || {})
-      .filter((m) => m.archivedAt != null && !isTabPendingDeletion(m.id))
+    const archList = Object.values(st.sessions || {})
+      .filter((m) => (m.shelf === "archived" || m.archivedAt != null) && !isTabPendingDeletion(m.id))
       .sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
 
     const archivedCard = this.bentoCard(c, {

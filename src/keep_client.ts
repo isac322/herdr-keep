@@ -1639,7 +1639,7 @@ export class KeepClient {
     );
   }
 
-  pinThread(
+  pinSession(
     tabId: string,
     pinned = true,
     target: KeepTarget = null,
@@ -1649,13 +1649,13 @@ export class KeepClient {
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
     return this.request(
-      "thread.pin",
+      "session.pin",
       { ...toTargetParams(target), tab_id: tabId, pinned, ...extra },
       { timeoutMs: this._rpcTimeout(target, base) }
     );
   }
 
-  settleThread(
+  settleSession(
     tabId: string,
     settled = true,
     reason: string | null = "manual",
@@ -1667,39 +1667,39 @@ export class KeepClient {
     if (opts && typeof opts.cascade === "string" && opts.cascade) extra.cascade = opts.cascade;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
     return this.request(
-      "thread.settle",
+      "session.settle",
       { ...toTargetParams(target), tab_id: tabId, settled, reason, ...extra },
       { timeoutMs: this._rpcTimeout(target, base) }
     );
   }
 
-  killChild(tabId: string, terminal: string, target: KeepTarget = null): Promise<any> {
+  killChild(tabId: string, address: string, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.kill_child",
-      { ...toTargetParams(target), tab_id: tabId, terminal },
+      "session.kill_child",
+      { ...toTargetParams(target), tab_id: tabId, address },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  detachChild(tabId: string, terminal: string, spaceId: string | null = null, target: KeepTarget = null): Promise<any> {
+  detachChild(tabId: string, address: string, spaceId: string | null = null, target: KeepTarget = null): Promise<any> {
     const extra: Record<string, string> = {};
     if (spaceId) extra.space_id = spaceId;
     return this.request(
-      "thread.detach_child",
-      { ...toTargetParams(target), tab_id: tabId, terminal, ...extra },
+      "session.detach_child",
+      { ...toTargetParams(target), tab_id: tabId, address, ...extra },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
   reattachChild(tabId: string, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.reattach_child",
+      "session.reattach_child",
       { ...toTargetParams(target), tab_id: tabId },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  snoozeThread(
+  snoozeSession(
     tabId: string,
     untilMs: number,
     target: KeepTarget = null,
@@ -1708,13 +1708,13 @@ export class KeepClient {
     const extra: Record<string, boolean> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     return this.request(
-      "thread.snooze",
+      "session.snooze",
       { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs, ...extra },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  wakeThread(
+  wakeSession(
     tabId: string,
     target: KeepTarget = null,
     opts: { resumeIfUnloaded?: boolean } | null = null
@@ -1723,7 +1723,7 @@ export class KeepClient {
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
     return this.request(
-      "thread.wake",
+      "session.wake",
       { ...toTargetParams(target), tab_id: tabId, ...extra },
       { timeoutMs: this._rpcTimeout(target, base) }
     );
@@ -1731,7 +1731,7 @@ export class KeepClient {
 
   dismissWoke(tabId: string, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.dismiss_woke",
+      "session.dismiss_woke",
       { ...toTargetParams(target), tab_id: tabId },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
@@ -1739,7 +1739,7 @@ export class KeepClient {
 
   markUnread(tabId: string, unread = true, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.mark_unread",
+      "session.mark_unread",
       { ...toTargetParams(target), tab_id: tabId, unread },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
@@ -1747,21 +1747,21 @@ export class KeepClient {
 
   markSeen(tabId: string, seenTurn = 0, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.mark_seen",
+      "session.mark_seen",
       { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  renameThread(tabId: string, title: string | null = null, target: KeepTarget = null): Promise<any> {
+  renameSession(tabId: string, title: string | null = null, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.rename",
+      "session.rename",
       { ...toTargetParams(target), tab_id: tabId, title },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  archiveThread(
+  archiveSession(
     tabId: string,
     archived = true,
     target: KeepTarget = null,
@@ -1771,23 +1771,23 @@ export class KeepClient {
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
     return this.request(
-      "thread.archive",
+      "session.archive",
       { ...toTargetParams(target), tab_id: tabId, archived, ...extra },
       { timeoutMs: this._rpcTimeout(target, base) }
     );
   }
 
-  deleteThread(tabId: string, target: KeepTarget = null): Promise<any> {
+  deleteSession(tabId: string, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.delete",
+      "session.delete",
       { ...toTargetParams(target), tab_id: tabId },
       { timeoutMs: this._rpcTimeout(target, 45000) }
     );
   }
 
-  unloadThread(tabId: string, force = false, target: KeepTarget = null): Promise<any> {
+  unloadSession(tabId: string, force = false, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.unload",
+      "session.unload",
       { ...toTargetParams(target), tab_id: tabId, force },
       { timeoutMs: this._rpcTimeout(target, 45000) }
     );
@@ -1795,13 +1795,13 @@ export class KeepClient {
 
   ackDormantPane(tabId: string, target: KeepTarget = null): Promise<any> {
     return this.request(
-      "thread.ack_dormant_pane",
+      "session.ack_dormant_pane",
       { ...toTargetParams(target), tab_id: tabId },
       { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 
-  resumeThread(
+  resumeSession(
     tabId: string,
     fallbackSnapshot: Record<string, any> | null = null,
     target: KeepTarget = null,
@@ -1813,7 +1813,7 @@ export class KeepClient {
     if (opts && typeof opts.wake === "boolean") extra.wake = opts.wake;
     if (opts && typeof opts.pin === "boolean") extra.pin = opts.pin;
     return this.request(
-      "thread.resume",
+      "session.resume",
       { ...toTargetParams(target), tab_id: tabId, fallback_snapshot: fallbackSnapshot, ...extra },
       { timeoutMs: this._rpcTimeout(target, 45000) }
     );

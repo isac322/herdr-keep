@@ -10,7 +10,7 @@ import {
   getState,
   getSettings,
   getMachineSettings,
-  lookupThreadMeta,
+  lookupSessionView,
   updateMachineSettings,
   projectOverrideKeyForProject,
   spaceMachine,
@@ -18,6 +18,7 @@ import {
   unpinThread,
   requestSettleThread,
   wakeThread,
+  dismissWoke,
   markUnread,
   archiveThread,
   unarchiveThread,
@@ -148,10 +149,10 @@ export default class KeepContextMenu extends View {
     const p = props() || {};
     const tabId = p.tabId;
     if (!tabId) return;
-    const meta = getState().threads?.[tabId];
+    const sess = lookupSessionView(getState().sessions, tabId);
     const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
     const tb = sp?.tabs?.find((x) => x.id === tabId);
-    const curTitle = meta?.title || (tb?.name && tb.name !== String(tb?.index) ? tb.name : "") || "";
+    const curTitle = sess?.title || (tb?.name && tb.name !== String(tb?.index) ? tb.name : "") || "";
     if (!this.renameInput) {
       this.renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }));
       this.renameInput.on("submit", (_e, c2) => this.commitThreadRename(c2));
@@ -252,30 +253,30 @@ export default class KeepContextMenu extends View {
     const tabId = p.tabId;
     const s = getSettings();
     const st = getState();
-    const meta = tabId ? lookupThreadMeta(st.threads, tabId) : null;
-    const now = Date.now();
-    const isPinned = meta?.pinnedAt != null;
-    const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;
-    const isSettled = Boolean(meta?.settled);
-    const isArchived = meta?.archivedAt != null;
+    const sess = tabId ? lookupSessionView(st.sessions, tabId) : null;
+    const isPinned = sess?.shelf === "pinned" || sess?.pinnedAt != null;
+    const isSnoozed = sess?.shelf === "snoozed";
+    const isSettled = sess?.shelf === "settled";
+    const isArchived = sess?.shelf === "archived" || sess?.archivedAt != null;
+    const isWoke = sess?.wake != null;
     const tabPanes = panes().filter((x) => x.tab === tabId);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");
     const isUnloaded =
       !hasLiveTerm &&
-      (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
-    const isUnread = Boolean(meta?.unread);
-    const memBusyLabel = meta?.checkingResult
+      (sess?.residency === "unloaded" || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
+    const isUnread = Boolean(sess?.unread);
+    const memBusyLabel = sess?.checkingResult
       ? t("toast.checkingResult")
-      : meta?.resuming
+      : sess?.resuming
         ? t("ctx.memResuming")
-        : meta?.unloading
+        : sess?.unloading
           ? t("ctx.memUnloading")
           : null;
     const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
     return {
-      title: meta?.title || t("common.thread"),
+      title: sess?.title || t("common.thread"),
       isPinned,
       items: [
         {
@@ -301,7 +302,7 @@ export default class KeepContextMenu extends View {
               triggerId: "cm-snooze",
               mod: "keep-snooze",
               width: UI.popupSnoozeW,
-              props: { tabId, title: meta?.title || "" },
+              props: { tabId, title: sess?.title || "" },
             });
           },
         },
@@ -324,6 +325,16 @@ export default class KeepContextMenu extends View {
           run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
         },
         { sep: true },
+        ...(isWoke
+          ? [
+              {
+                id: "dismiss-woke",
+                label: t("ctx.dismissWoke"),
+                icon: "bell",
+                run: () => dismissWoke(tabId),
+              },
+            ]
+          : []),
         {
           id: "unread",
           label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
@@ -338,7 +349,7 @@ export default class KeepContextMenu extends View {
           keepOpen: true,
           run: (c2) => this.startThreadRename(c2),
         },
-        ...(meta?.titleSource === "manual"
+        ...(sess?.titleSource === "manual"
           ? [
               {
                 id: "reset-title",

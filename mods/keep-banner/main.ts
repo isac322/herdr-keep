@@ -13,7 +13,7 @@ import {
   getSettings,
   mutateUi,
   findLayoutNode,
-  computeBannerModel,
+  resolveBannerViewModel,
   pickHighestStatus,
   formatTimeLeft,
   formatTimeClock,
@@ -54,7 +54,7 @@ export default class KeepBanner extends View {
       const st = getState();
       const allSpaces = spaces();
       const f = focused();
-      const model = computeBannerModel(st, f, allSpaces, panes());
+      const model = resolveBannerViewModel(st, f, allSpaces, panes());
       if (!model.visible) return div();
 
       const localHost = formatLocalMachineScope();
@@ -187,19 +187,19 @@ export default class KeepBanner extends View {
           minW: 84,
           onClick: () => openSettingsDialog({ tab: "machines" }),
         });
-      } else if (model.threadBanner) {
-        const tb = model.threadBanner;
+      } else if (model.sessionBanner) {
+        const sb = model.sessionBanner;
         const now = Date.now();
-        const tabId = tb.tabId;
-        const meta = tb.meta || {};
+        const tabId = sb.tabId;
+        const sess = sb.session;
         if (model.kind === "snoozed") {
           bg = c.blockedSurface;
           iconName = "alarm-clock";
           iconColor = c.blocked;
           textColor = c.blocked;
           msg = t("banner.snoozed", {
-            left: formatTimeLeft((tb.until || meta.snoozedUntil) - now),
-            until: formatTimeClock(tb.until || meta.snoozedUntil, fmt),
+            left: formatTimeLeft((sb.until || sess.snoozedUntil || 0) - now),
+            until: formatTimeClock(sb.until || sess.snoozedUntil || 0, fmt),
           });
           primaryBtn = zedBtn(c, {
             id: "banner-primary-act",
@@ -213,18 +213,19 @@ export default class KeepBanner extends View {
           bg = c.workingSurface;
           iconName = "moon";
           iconColor = c.muted;
-          const settledAgo = meta.settledAt ? formatRelativeAge(meta.settledAt, fmt, now) : "";
+          const settledAgo = sess.settledAt ? formatRelativeAge(sess.settledAt, fmt, now) : "";
           let suffix = t("banner.settledSuffixIdle");
-          if (meta.unloaded) {
+          if (sess.residency === "unloaded") {
             suffix = t("banner.settledSuffixUnloaded");
           } else {
             const tabPanes = panes().filter((p) => p.tab === tabId);
             const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
             const agentMap = new Map(agents().map((a) => [a.address, a]));
             const { status: liveStatus } = pickHighestStatus(tabPanes, termMap, agentMap, null);
-            if (liveStatus === "working") suffix = t("banner.settledSuffixWorking");
-            else if (liveStatus === "pending_approval") suffix = t("banner.settledSuffixApproval");
-            else if (liveStatus === "awaiting_input") suffix = t("banner.settledSuffixInput");
+            const effAct = liveStatus || sess.effectiveActivity;
+            if (effAct === "working" || sess.isWorkingEffective) suffix = t("banner.settledSuffixWorking");
+            else if (effAct === "pending_approval") suffix = t("banner.settledSuffixApproval");
+            else if (effAct === "awaiting_input") suffix = t("banner.settledSuffixInput");
           }
           msg = t("banner.settled", { age: settledAgo, suffix });
           primaryBtn = zedBtn(c, {
@@ -235,7 +236,7 @@ export default class KeepBanner extends View {
             minW: 78,
             onClick: () => unsettleThread(tabId),
           });
-          if (meta.unloaded) {
+          if (sess.residency === "unloaded") {
             secondaryBtn = zedBtn(c, {
               id: "banner-resume-keep",
               label: t("common.resume"),
