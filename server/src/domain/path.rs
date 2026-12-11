@@ -85,9 +85,14 @@ pub fn canonical_worktree_key(raw: &str) -> String {
     if norm.is_empty() {
         return String::new();
     }
-    canonicalize_existing_ancestor(&norm)
+    let resolved = canonicalize_existing_ancestor(&norm)
         .or_else(|| canonical_folder_key(&norm))
-        .unwrap_or(norm)
+        .unwrap_or(norm);
+    if cfg!(windows) {
+        resolved.to_ascii_lowercase()
+    } else {
+        resolved
+    }
 }
 
 /// A display key that can safely be used to identify an existing native path.

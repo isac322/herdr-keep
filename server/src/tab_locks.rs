@@ -32,14 +32,40 @@ struct ReservationState {
     groups: HashMap<String, WorktreeReservationGroup>,
 }
 
+struct WorktreeReservation {
+    owner_id: Option<u64>,
+    baseline_tab_ids: HashSet<String>,
+    baseline_term_ids: HashSet<String>,
+}
+
 #[derive(Default)]
 struct WorktreeReservationGroup {
-    pending_count: usize,
+    reservations: Vec<WorktreeReservation>,
     owner_slots: HashMap<Option<u64>, usize>,
-    baseline_tab_ids: HashSet<String>,
-    claimed_tab_ids: HashSet<String>,
-    baseline_term_ids: HashSet<String>,
+    /// Tracks tabs claimed by reservations:
+    /// - `Some(baseline_term_ids)`: tab was observed before its initial attached terminal, so its first non-baseline terminal pairs with this tab without consuming an extra slot.
+    /// - `None`: tab already paired with its initial terminal, so later new terminals in that tab can consume remaining overlapping reservations.
+    claimed_tabs: HashMap<String, Option<HashSet<String>>>,
     claimed_term_ids: HashSet<String>,
+}
+
+fn trim_group_reservations_for_owner(group: &mut WorktreeReservationGroup, owner_id: Option<u64>) {
+    let remaining_slots: usize = group.owner_slots.values().sum();
+    let mut excess = group.reservations.len().saturating_sub(remaining_slots);
+    if excess == 0 {
+        return;
+    }
+    group.reservations.retain(|r| {
+        if excess > 0 && r.owner_id == owner_id {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+    if group.reservations.len() > remaining_slots {
+        group.reservations.truncate(remaining_slots);
+    }
 }
 
 /// Per-`tab_id` asynchronous mutex registry shared across `Hub`, `scheduler`,
@@ -120,9 +146,8 @@ impl TabLockRegistry {
         st.active_owners.remove(&owner_id);
         st.groups.retain(|_, group| {
             group.owner_slots.remove(&Some(owner_id));
-            let remaining_slots: usize = group.owner_slots.values().sum();
-            group.pending_count = group.pending_count.min(remaining_slots);
-            group.pending_count > 0
+            trim_group_reservations_for_owner(group, Some(owner_id));
+            !group.reservations.is_empty()
         });
     }
 
@@ -147,10 +172,12 @@ impl TabLockRegistry {
             }
         }
         let group = st.groups.entry(key).or_default();
-        group.pending_count += 1;
+        group.reservations.push(WorktreeReservation {
+            owner_id,
+            baseline_tab_ids,
+            baseline_term_ids,
+        });
         *group.owner_slots.entry(owner_id).or_insert(0) += 1;
-        group.baseline_tab_ids.extend(baseline_tab_ids);
-        group.baseline_term_ids.extend(baseline_term_ids);
         true
     }
 
@@ -169,10 +196,9 @@ impl TabLockRegistry {
                         group.owner_slots.remove(&None);
                     }
                 }
-                let remaining_slots: usize = group.owner_slots.values().sum();
-                group.pending_count = group.pending_count.min(remaining_slots);
+                trim_group_reservations_for_owner(group, None);
             }
-            group.pending_count > 0
+            !group.reservations.is_empty()
         });
     }
 
@@ -182,7 +208,7 @@ impl TabLockRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.groups.iter().any(|(group_key, group)| {
-            group.pending_count > 0 && paths_overlap_or_same(canon_root, group_key)
+            !group.reservations.is_empty() && paths_overlap_or_same(canon_root, group_key)
         })
     }
 
@@ -203,16 +229,20 @@ impl TabLockRegistry {
                     .push(path.as_str());
             }
         }
-        let mut terms_by_tab: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut terms_by_tab: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
         let mut term_refs: Vec<(&str, Option<&str>, &str)> = Vec::new();
         for (addr, tab_opt, path) in live_terms {
             if addr.trim().is_empty() || path.trim().is_empty() {
                 continue;
             }
-            if let Some(tid) = tab_opt.as_deref().filter(|t| !t.trim().is_empty()) {
-                terms_by_tab.entry(tid).or_default().push(addr.as_str());
+            let clean_tab = tab_opt.as_deref().filter(|t| !t.trim().is_empty());
+            if let Some(tid) = clean_tab {
+                terms_by_tab
+                    .entry(tid)
+                    .or_default()
+                    .push((addr.as_str(), path.as_str()));
             }
-            term_refs.push((addr.as_str(), tab_opt.as_deref(), path.as_str()));
+            term_refs.push((addr.as_str(), clean_tab, path.as_str()));
         }
         let mut st = self
             .reservation_state
@@ -220,17 +250,37 @@ impl TabLockRegistry {
             .unwrap_or_else(|e| e.into_inner());
         for (tid, paths) in paths_by_tab {
             for (group_key, group) in st.groups.iter_mut() {
-                if group.pending_count > 0
-                    && !group.baseline_tab_ids.contains(tid)
-                    && !group.claimed_tab_ids.contains(tid)
-                    && paths.iter().any(|p| paths_overlap_or_same(p, group_key))
+                if group.reservations.is_empty()
+                    || group.claimed_tabs.contains_key(tid)
+                    || !paths.iter().any(|p| paths_overlap_or_same(p, group_key))
                 {
-                    group.pending_count -= 1;
-                    group.claimed_tab_ids.insert(tid.to_string());
-                    if let Some(addrs) = terms_by_tab.get(tid) {
-                        for addr in addrs {
-                            group.claimed_term_ids.insert((*addr).to_string());
+                    continue;
+                }
+                if let Some(pos) = group
+                    .reservations
+                    .iter()
+                    .position(|r| !r.baseline_tab_ids.contains(tid))
+                {
+                    let matched = group.reservations.remove(pos);
+                    let mut paired_term: Option<String> = None;
+                    if let Some(terms) = terms_by_tab.get(tid) {
+                        for &(addr, tpath) in terms {
+                            if !matched.baseline_term_ids.contains(addr)
+                                && !group.claimed_term_ids.contains(addr)
+                                && paths_overlap_or_same(tpath, group_key)
+                            {
+                                paired_term = Some(addr.to_string());
+                                break;
+                            }
                         }
+                    }
+                    if let Some(addr) = paired_term {
+                        group.claimed_term_ids.insert(addr);
+                        group.claimed_tabs.insert(tid.to_string(), None);
+                    } else {
+                        group
+                            .claimed_tabs
+                            .insert(tid.to_string(), Some(matched.baseline_term_ids));
                     }
                     break;
                 }
@@ -238,30 +288,41 @@ impl TabLockRegistry {
         }
         for (addr, tab_opt, path) in term_refs {
             for (group_key, group) in st.groups.iter_mut() {
-                if group.pending_count == 0
-                    || group.baseline_term_ids.contains(addr)
+                if group.reservations.is_empty()
                     || group.claimed_term_ids.contains(addr)
                     || !paths_overlap_or_same(path, group_key)
                 {
                     continue;
                 }
-                let attached_already_claimed =
-                    tab_opt.is_some_and(|tid| group.claimed_tab_ids.contains(tid));
-                if attached_already_claimed {
-                    group.claimed_term_ids.insert(addr.to_string());
-                    continue;
-                }
-                group.pending_count -= 1;
-                group.claimed_term_ids.insert(addr.to_string());
-                if let Some(tid) = tab_opt.filter(|t| !t.trim().is_empty()) {
-                    if !group.baseline_tab_ids.contains(tid) {
-                        group.claimed_tab_ids.insert(tid.to_string());
+                if let Some(tid) = tab_opt {
+                    if let Some(pending_base) = group.claimed_tabs.get_mut(tid) {
+                        if let Some(ref base_terms) = *pending_base {
+                            if base_terms.contains(addr) {
+                                continue;
+                            }
+                            *pending_base = None;
+                            group.claimed_term_ids.insert(addr.to_string());
+                            break;
+                        }
                     }
                 }
-                break;
+                if let Some(pos) = group
+                    .reservations
+                    .iter()
+                    .position(|r| !r.baseline_term_ids.contains(addr))
+                {
+                    let matched = group.reservations.remove(pos);
+                    group.claimed_term_ids.insert(addr.to_string());
+                    if let Some(tid) = tab_opt {
+                        if !matched.baseline_tab_ids.contains(tid) {
+                            group.claimed_tabs.entry(tid.to_string()).or_insert(None);
+                        }
+                    }
+                    break;
+                }
             }
         }
-        st.groups.retain(|_, group| group.pending_count > 0);
+        st.groups.retain(|_, group| !group.reservations.is_empty());
     }
 
     pub fn mark_worktree_removing(&self, canon_root: &str) {
@@ -474,5 +535,125 @@ mod tests {
             reg.find_removing_worktree_root("/tmp/wts/repo/wt-del"),
             None
         );
+    }
+
+    #[test]
+    fn overlapping_reservations_acknowledge_later_terminals_in_claimed_tab_and_preserve_owner_order(
+    ) {
+        let reg = TabLockRegistry::new();
+        reg.register_reservation_owner(1);
+        reg.register_reservation_owner(2);
+
+        // Scenario 1: Two overlapping reservations; tb-1 + initial tm-1 consume only 1 slot,
+        // and a later new terminal tm-2 attached to claimed tb-1 consumes the second slot.
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-1",
+            Some(1),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-1",
+            Some(2),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-1".to_string(), "/tmp/wts/repo/wt-overlap-1".to_string())],
+            &[(
+                "tm-1".to_string(),
+                Some("tb-1".to_string()),
+                "/tmp/wts/repo/wt-overlap-1".to_string(),
+            )],
+        );
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-1"));
+
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-1".to_string(), "/tmp/wts/repo/wt-overlap-1".to_string())],
+            &[
+                (
+                    "tm-1".to_string(),
+                    Some("tb-1".to_string()),
+                    "/tmp/wts/repo/wt-overlap-1".to_string(),
+                ),
+                (
+                    "tm-2".to_string(),
+                    Some("tb-1".to_string()),
+                    "/tmp/wts/repo/wt-overlap-1".to_string(),
+                ),
+            ],
+        );
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-1"));
+
+        // Scenario 2: Delayed initial terminal after claimed tab still pairs without double-decrementing,
+        // then the second terminal on that tab consumes the second reservation.
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-2",
+            Some(1),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-2",
+            Some(2),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        // Snapshot 1: tab observed before its initial terminal.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-2".to_string(), "/tmp/wts/repo/wt-overlap-2".to_string())],
+            &[],
+        );
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-2"));
+        // Snapshot 2: initial terminal tm-2a arrives and pairs with tb-2, keeping slot 2 reserved.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-2".to_string(), "/tmp/wts/repo/wt-overlap-2".to_string())],
+            &[(
+                "tm-2a".to_string(),
+                Some("tb-2".to_string()),
+                "/tmp/wts/repo/wt-overlap-2".to_string(),
+            )],
+        );
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-2"));
+        // Snapshot 3: second terminal tm-2b on tb-2 consumes slot 2 and clears the group.
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-2".to_string(), "/tmp/wts/repo/wt-overlap-2".to_string())],
+            &[
+                (
+                    "tm-2a".to_string(),
+                    Some("tb-2".to_string()),
+                    "/tmp/wts/repo/wt-overlap-2".to_string(),
+                ),
+                (
+                    "tm-2b".to_string(),
+                    Some("tb-2".to_string()),
+                    "/tmp/wts/repo/wt-overlap-2".to_string(),
+                ),
+            ],
+        );
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-2"));
+
+        // Scenario 3: Reverse-order owner disconnect preserves surviving owner's slot even after index-0 was popped.
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-3",
+            Some(2),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        assert!(reg.reserve_worktree(
+            "/tmp/wts/repo/wt-overlap-3",
+            Some(1),
+            HashSet::new(),
+            HashSet::new(),
+        ));
+        reg.acknowledge_worktree_reservations_for_live_refs(
+            &[("tb-3".to_string(), "/tmp/wts/repo/wt-overlap-3".to_string())],
+            &[],
+        );
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-3"));
+        reg.release_worktree_reservations_for_owner(1);
+        assert!(reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-3"));
+        reg.release_worktree_reservations_for_owner(2);
+        assert!(!reg.is_worktree_reserved("/tmp/wts/repo/wt-overlap-3"));
     }
 }
