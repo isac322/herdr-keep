@@ -28,7 +28,7 @@ paths:
 
 ## 3. Isolated Domain State Machine (`server/src/domain/` & `server/src/coordinator.rs`)
 
-- Keep pure `SessionAggregate` transitions (`reduce`) and all 19 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
+- Keep pure `SessionAggregate` transitions (`reduce`) and all 22 settings-key validations inside `server/src/domain/{session,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v3.rs`).
 - Execute all cross-cutting session mutations through `Coordinator` (`server/src/coordinator.rs`) so SQLite commit, terminal forest projection, and `session.upserted`/`session.removed` bus emission stay atomic under `TabLockRegistry`.
 - Enforce **shelf mutual exclusion** (`active` / `pinned` / `snoozed` / `settled` / `archived`). `SessionResidency::Unloaded` is orthogonal to `shelf` and `wake` (`WakeOrigin::TimerExpired` is preserved across `blocked`/`failed` masks until consumed by `turn_started`, `Working`, `DismissWoke`, or shelf change; `WakeOrigin::Escalated` auto-clears when its trigger clears).
 - Never auto-unsettle a `settled` session on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
