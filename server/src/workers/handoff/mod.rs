@@ -17,13 +17,14 @@ use tokio::sync::{Mutex, Notify};
 use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
 use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
+use crate::domain::DomainError;
 use crate::hub::{Hub, RpcErr};
 use crate::protocol::domain::{
     AgentRuntimeInfo, DomainEvent, DomainRequest, HandoffBanner, HandoffGitignoredCandidate,
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
-use crate::store::{now_ms, MutationPolicy, PendingPrRow};
+use crate::store::{now_ms, MutationPolicy, PendingPrRow, StoreMutationError};
 use crate::workers::reconciler::{
     build_keep_dormant_root, build_terminal_spawn_labels, collect_doc_terminal_ids,
     detect_terminal_agent_kind, insert_tab_into_doc_or_recreate_space, normalize_tab_id,
@@ -38,8 +39,8 @@ use agents::{
 };
 use git_bundle::{
     canonicalize_path_or_self, capture_git_bundle_zero_mutation, collect_candidate_shas,
-    detect_git_common_dir, detect_git_root, filter_existing_shas, git_stdout,
-    is_clean_existing_worktree, list_gitignored_candidates, pack_selected_gitignored,
+    detect_git_common_dir, detect_git_root, ensure_git_info_exclude, filter_existing_shas,
+    git_stdout, is_clean_existing_worktree, list_gitignored_candidates, pack_selected_gitignored,
     restore_git_bundle_on_target, GitCaptureManifest,
 };
 use preflight::evaluate_preflight;
@@ -107,10 +108,20 @@ struct TargetRollbackRecord {
     created_repo_dir: Option<String>,
     created_worktree: Option<String>,
     main_repo: Option<String>,
+    reused_worktree: Option<String>,
+    reused_prev_ref: Option<String>,
     handoff_dir: Option<String>,
     spawned_terminal: Option<String>,
     target_tab_id: Option<String>,
     recreated_space_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnconfirmedTargetRecord {
+    transfer_id: String,
+    src_machine: String,
+    target_machine: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -652,11 +663,37 @@ impl HandoffManager {
                 RpcErr::not_found(format!("Unknown handoff transfer {}", transfer_id))
             })?;
 
-        if prev.target_tab_id.is_some()
-            && transfer_work_dir(&hub.paths.state_dir, transfer_id)
-                .join("pending_source_finalize.json")
-                .is_file()
-        {
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, transfer_id);
+        let unconfirmed_path = work_dir.join("unconfirmed_target.json");
+        if unconfirmed_path.is_file() {
+            let rec_bytes = fs::read(&unconfirmed_path).map_err(|e| {
+                RpcErr::internal_error(format!("read unconfirmed_target.json: {}", e))
+            })?;
+            let rec: UnconfirmedTargetRecord = serde_json::from_slice(&rec_bytes).map_err(|e| {
+                RpcErr::internal_error(format!("corrupt unconfirmed_target.json: {}", e))
+            })?;
+            if let Err(rb_err) = rollback_peer_or_local(hub, &rec.target_machine, transfer_id).await
+            {
+                return Err(RpcErr::new(
+                    "target_rollback_unconfirmed",
+                    format!(
+                        "Cannot retry {} while target rollback on {} is unconfirmed: {}",
+                        transfer_id, rec.target_machine, rb_err.message
+                    ),
+                ));
+            }
+            let _ = fs::remove_file(&unconfirmed_path);
+            rollback_peer_or_local(hub, &rec.src_machine, transfer_id)
+                .await
+                .map_err(|e| {
+                    RpcErr::internal_error(format!(
+                        "Restoring source {} after target cleanup failed: {}",
+                        rec.src_machine, e.message
+                    ))
+                })?;
+        }
+
+        if prev.target_tab_id.is_some() && work_dir.join("pending_source_finalize.json").is_file() {
             let updated = self.retry_pending_source_finalize(hub, transfer_id).await?;
             return Ok(json!({ "transfer": updated }));
         }
@@ -880,6 +917,16 @@ impl HandoffManager {
             if !view.commit_locked || dst_rb_res.is_ok() {
                 let _ = rollback_peer_or_local(hub, &rt.src_machine, &view.id).await;
             } else {
+                let work_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
+                let _ = fs::create_dir_all(&work_dir);
+                let unconfirmed = UnconfirmedTargetRecord {
+                    transfer_id: view.id.clone(),
+                    src_machine: rt.src_machine.clone(),
+                    target_machine: rt.target_machine.clone(),
+                };
+                if let Ok(b) = serde_json::to_vec_pretty(&unconfirmed) {
+                    let _ = write_atomic_private(&work_dir.join("unconfirmed_target.json"), &b);
+                }
                 let guard_note =
                     "Target rollback unconfirmed — Source A kept frozen to prevent split-brain";
                 push_log(view, "warn", guard_note);
@@ -1552,31 +1599,7 @@ impl HandoffManager {
                 target_tab_id, dst_machine
             ),
         );
-        let _ = hub.store.upsert_handoff_transfer(view);
-        emit_transfer_event(hub, view).await;
-
-        // Coordinator has recorded target_tab_id; now acknowledge cutover so Target B clears rollback.json
-        if is_dst_local {
-            let _ = self
-                .handle_peer_activate(hub, view.id.clone(), json!({ "action": "ack" }))
-                .await;
-        } else {
-            let _ = hub
-                .call_peer_domain_request(
-                    &dst_machine,
-                    DomainRequest::HandoffPeerActivate {
-                        target: TargetSpec {
-                            target_core: None,
-                            machine: Some(dst_machine.clone()),
-                        },
-                        transfer_id: view.id.clone(),
-                        payload: json!({ "action": "ack" }),
-                    },
-                )
-                .await;
-        }
-
-        // Persist pending source finalization BEFORE invoking Source A finalization (F7)
+        // F7: Persist pending source finalization AND coordinator transfer state BEFORE acking Target B
         let source_disp = req
             .source_disposition
             .as_deref()
@@ -1599,10 +1622,48 @@ impl HandoffManager {
             payload: finalize_payload.clone(),
         };
         let hub_work_dir = transfer_work_dir(&hub.paths.state_dir, &view.id);
-        let _ = fs::create_dir_all(&hub_work_dir);
+        let pre_ack_res: Result<(), String> = (|| {
+            fs::create_dir_all(&hub_work_dir)
+                .map_err(|e| format!("mkdir {}: {}", hub_work_dir.display(), e))?;
+            let pending_bytes = serde_json::to_vec_pretty(&pending_rec)
+                .map_err(|e| format!("serialize pending_source_finalize: {}", e))?;
+            write_atomic_private(
+                &hub_work_dir.join("pending_source_finalize.json"),
+                &pending_bytes,
+            )
+            .map_err(|e| format!("persist pending_source_finalize.json: {}", e))?;
+            hub.store
+                .upsert_handoff_transfer(view)
+                .map_err(|e| format!("persist handoff target_tab_id: {}", e))?;
+            Ok(())
+        })();
+        if let Err(err) = pre_ack_res {
+            view.target_tab_id = None;
+            view.target_space_id = None;
+            return Err(err);
+        }
         let pending_path = hub_work_dir.join("pending_source_finalize.json");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&pending_rec) {
-            let _ = write_atomic_private(&pending_path, &bytes);
+        emit_transfer_event(hub, view).await;
+
+        // Coordinator has durably persisted target_tab_id & pending_source_finalize; now ack Target B
+        if is_dst_local {
+            let _ = self
+                .handle_peer_activate(hub, view.id.clone(), json!({ "action": "ack" }))
+                .await;
+        } else {
+            let _ = hub
+                .call_peer_domain_request(
+                    &dst_machine,
+                    DomainRequest::HandoffPeerActivate {
+                        target: TargetSpec {
+                            target_core: None,
+                            machine: Some(dst_machine.clone()),
+                        },
+                        transfer_id: view.id.clone(),
+                        payload: json!({ "action": "ack" }),
+                    },
+                )
+                .await;
         }
 
         let finalize_res = if is_src_local {
@@ -1974,11 +2035,43 @@ impl HandoffManager {
             snapshot: Some(snapshot_for_dormant.clone()),
         };
 
-        // Swap Source A doc tab into Frozen Viewport (`keep-dormant` with `props.handoff`)
-        // WITHOUT killing the backing PTY yet, preserving `prev_doc_root` for rollback!
+        // F3: Persist & verify source_capture.json strictly BEFORE mutating herdr-app doc!
         let mut prev_doc_root: Option<Value> = None;
         let tid_bare = normalize_tab_id(&tab_id);
         if core_snap.connected && core_snap.doc_loaded {
+            let pre_doc = hub
+                .core_client
+                .doc_get_raw("herdr-app")
+                .await
+                .map_err(|e| {
+                    RpcErr::internal_error(format!("read herdr-app doc before swap: {}", e))
+                })?;
+            let pre_root = pre_doc.as_ref().and_then(|(val, _)| {
+                val.get("spaces")
+                    .and_then(|v| v.as_array())
+                    .and_then(|spaces| {
+                        spaces.iter().find_map(|sp| {
+                            sp.get("tabs").and_then(|v| v.as_array()).and_then(|tabs| {
+                                tabs.iter()
+                                    .find(|tb| {
+                                        tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                            s == tab_id || normalize_tab_id(s) == tid_bare
+                                        })
+                                    })
+                                    .and_then(|tb| tb.get("root").cloned())
+                            })
+                        })
+                    })
+            });
+            early_state.prev_doc_root = pre_root.clone();
+            let cap_path = work_dir.join("source_capture.json");
+            let pre_bytes = serde_json::to_vec_pretty(&early_state).map_err(|e| {
+                RpcErr::internal_error(format!("serialize early source_capture: {}", e))
+            })?;
+            write_atomic_private(&cap_path, &pre_bytes).map_err(|e| {
+                RpcErr::internal_error(format!("persist source_capture.json before swap: {}", e))
+            })?;
+
             let snap_json = serde_json::to_value(&snapshot_for_dormant).unwrap_or(json!({}));
             let tv_json = transfer_view
                 .as_ref()
@@ -2002,7 +2095,16 @@ impl HandoffManager {
                                 .and_then(|v| v.as_str())
                                 .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare);
                             if matched {
-                                prev_doc_root = tb.get("root").cloned();
+                                let cas_root = tb.get("root").cloned();
+                                if cas_root != pre_root {
+                                    let mut refreshed = early_state.clone();
+                                    refreshed.prev_doc_root = cas_root.clone();
+                                    let b = serde_json::to_vec_pretty(&refreshed)
+                                        .map_err(|e| format!("serialize source_capture: {}", e))?;
+                                    write_atomic_private(&cap_path, &b)
+                                        .map_err(|e| format!("write source_capture.json: {}", e))?;
+                                }
+                                prev_doc_root = cas_root;
                                 let mut dormant_root = build_keep_dormant_root(
                                     &tab_id,
                                     snap_json.clone(),
@@ -2025,10 +2127,6 @@ impl HandoffManager {
                 })
                 .await
                 .map_err(|e| RpcErr::internal_error(format!("swap source dormant doc: {}", e)))?;
-            early_state.prev_doc_root = prev_doc_root.clone();
-            if let Ok(bytes) = serde_json::to_vec_pretty(&early_state) {
-                let _ = write_atomic_private(&work_dir.join("source_capture.json"), &bytes);
-            }
         }
         drop(guard);
 
@@ -2165,9 +2263,10 @@ impl HandoffManager {
             pr_cache_records,
             snapshot: Some(snapshot_for_dormant),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-            let _ = write_atomic_private(&work_dir.join("source_capture.json"), &bytes);
-        }
+        let full_bytes = serde_json::to_vec_pretty(&state)
+            .map_err(|e| RpcErr::internal_error(format!("serialize capture state: {}", e)))?;
+        write_atomic_private(&work_dir.join("source_capture.json"), &full_bytes)
+            .map_err(|e| RpcErr::internal_error(format!("persist source_capture.json: {}", e)))?;
         serde_json::to_value(state)
             .map_err(|e| RpcErr::internal_error(format!("serialize capture state: {}", e)))
     }
@@ -2280,8 +2379,17 @@ impl HandoffManager {
                     &transfer_id[5..11.min(transfer_id.len())]
                 ));
 
-            // Reuse existing clean managed worktree on Target B when available (round-trip support)
-            let reuse_clean = find_clean_reusable_worktree(&target_repo, branch);
+            // Reuse existing clean handoff-owned worktree on Target B when not in active use (F2)
+            let active_cwds = collect_active_worktree_cwds(hub).await;
+            let reuse_clean =
+                find_clean_reusable_worktree(&active_cwds, &target_repo, branch, repo_id);
+            if let Some(ref rw) = reuse_clean {
+                let prev_ref = git_stdout(rw, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .or_else(|| git_stdout(rw, &["rev-parse", "--verify", "HEAD"]));
+                rb.reused_worktree = Some(rw.to_string_lossy().into_owned());
+                rb.reused_prev_ref = prev_ref;
+                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+            }
             let existed_before = reuse_clean.is_some()
                 || (!target_repo.join(".git").exists() && preferred_wt.exists());
             let final_wt = restore_git_bundle_on_target(
@@ -2298,6 +2406,9 @@ impl HandoffManager {
             if !existed_before && final_wt != target_repo {
                 rb.created_worktree = Some(final_wt.to_string_lossy().into_owned());
                 rb.main_repo = Some(target_repo.to_string_lossy().into_owned());
+            }
+            if final_wt != target_repo {
+                let _ = mark_handoff_managed_worktree(&final_wt, &transfer_id, repo_id);
             }
             let sf = target_repo.to_string_lossy().into_owned();
             (final_wt, sf, true)
@@ -2759,8 +2870,7 @@ impl HandoffManager {
                 // Restore original live terminal layout in herdr-app doc!
                 if let Some(ref cap) = capture_opt {
                     if let Some(ref prev_root) = cap.prev_doc_root {
-                        let _ = hub
-                            .core_client
+                        hub.core_client
                             .update_herdr_app_doc(|existed, val| {
                                 if !existed {
                                     return Ok(((), false));
@@ -2790,7 +2900,13 @@ impl HandoffManager {
                                 }
                                 Ok(((), false))
                             })
-                            .await;
+                            .await
+                            .map_err(|e| {
+                                RpcErr::internal_error(format!(
+                                    "restore keep_live doc failed: {}",
+                                    e
+                                ))
+                            })?;
                     }
                 }
             }
@@ -2799,8 +2915,7 @@ impl HandoffManager {
                     .as_ref()
                     .map(|c| c.live_terminal_ids.clone())
                     .unwrap_or_default();
-                let _ = hub
-                    .core_client
+                hub.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
                             return Ok(((), false));
@@ -2848,12 +2963,29 @@ impl HandoffManager {
                         }
                         Ok(((), changed))
                     })
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        RpcErr::internal_error(format!("archive doc update failed: {}", e))
+                    })?;
                 for tid_rm in doc_terms {
-                    let _ = hub.core_client.kill_terminal(&tid_rm).await;
-                    let _ = hub.core_client.rm_terminal(&tid_rm).await;
+                    if let Err(e) = hub.core_client.kill_terminal(&tid_rm).await {
+                        if !is_already_gone_error(&e) {
+                            return Err(RpcErr::internal_error(format!(
+                                "kill source terminal {} failed: {}",
+                                tid_rm, e
+                            )));
+                        }
+                    }
+                    if let Err(e) = hub.core_client.rm_terminal(&tid_rm).await {
+                        if !is_already_gone_error(&e) {
+                            return Err(RpcErr::internal_error(format!(
+                                "rm source terminal {} failed: {}",
+                                tid_rm, e
+                            )));
+                        }
+                    }
                 }
-                let _ = hub
+                if let Err(e) = hub
                     .coordinator
                     .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
                         Ok((
@@ -2865,7 +2997,15 @@ impl HandoffManager {
                             },
                         ))
                     })
-                    .await;
+                    .await
+                {
+                    if !matches!(e, StoreMutationError::Domain(DomainError::NotFound(_))) {
+                        return Err(RpcErr::internal_error(format!(
+                            "archive session failed: {}",
+                            e
+                        )));
+                    }
+                }
             }
             _ => {
                 // Default: `"settle_unload"` — kill Source A PTY & settle/unload backup card
@@ -2883,8 +3023,7 @@ impl HandoffManager {
                         ..Default::default()
                     });
                 let snap_val = serde_json::to_value(&snap).unwrap_or(json!({}));
-                let _ = hub
-                    .core_client
+                hub.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
                             return Ok(((), false));
@@ -2914,12 +3053,29 @@ impl HandoffManager {
                         }
                         Ok(((), false))
                     })
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        RpcErr::internal_error(format!("settle_unload doc update failed: {}", e))
+                    })?;
                 for tid_rm in doc_terms {
-                    let _ = hub.core_client.kill_terminal(&tid_rm).await;
-                    let _ = hub.core_client.rm_terminal(&tid_rm).await;
+                    if let Err(e) = hub.core_client.kill_terminal(&tid_rm).await {
+                        if !is_already_gone_error(&e) {
+                            return Err(RpcErr::internal_error(format!(
+                                "kill source terminal {} failed: {}",
+                                tid_rm, e
+                            )));
+                        }
+                    }
+                    if let Err(e) = hub.core_client.rm_terminal(&tid_rm).await {
+                        if !is_already_gone_error(&e) {
+                            return Err(RpcErr::internal_error(format!(
+                                "rm source terminal {} failed: {}",
+                                tid_rm, e
+                            )));
+                        }
+                    }
                 }
-                let _ = hub
+                if let Err(e) = hub
                     .coordinator
                     .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
                         Ok((
@@ -2934,8 +3090,16 @@ impl HandoffManager {
                             },
                         ))
                     })
-                    .await;
-                let _ = hub
+                    .await
+                {
+                    if !matches!(e, StoreMutationError::Domain(DomainError::NotFound(_))) {
+                        return Err(RpcErr::internal_error(format!(
+                            "settle session failed: {}",
+                            e
+                        )));
+                    }
+                }
+                if let Err(e) = hub
                     .coordinator
                     .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
                         Ok((
@@ -2948,7 +3112,15 @@ impl HandoffManager {
                             },
                         ))
                     })
-                    .await;
+                    .await
+                {
+                    if !matches!(e, StoreMutationError::Domain(DomainError::NotFound(_))) {
+                        return Err(RpcErr::internal_error(format!(
+                            "unload session failed: {}",
+                            e
+                        )));
+                    }
+                }
             }
         }
 
@@ -2957,7 +3129,7 @@ impl HandoffManager {
             .as_ref()
             .map(|c| c.src_cwd.clone())
             .unwrap_or_default();
-        let _ = hub
+        if let Err(e) = hub
             .coordinator
             .apply_locked(&guard, &tab_id, MutationPolicy::ExistingOnly, &ctx, |_| {
                 Ok((
@@ -2976,9 +3148,18 @@ impl HandoffManager {
                     },
                 ))
             })
-            .await;
+            .await
+        {
+            if !matches!(e, StoreMutationError::Domain(DomainError::NotFound(_))) {
+                return Err(RpcErr::internal_error(format!(
+                    "update source handoff lineage failed: {}",
+                    e
+                )));
+            }
+        }
 
-        let _ = fs::create_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", work_dir.display(), e)))?;
         let marker = json!({
             "ok": true,
             "transferId": transfer_id,
@@ -2986,9 +3167,10 @@ impl HandoffManager {
             "targetTabId": target_tab_id,
             "sourceDisposition": source_disposition,
         });
-        if let Ok(b) = serde_json::to_vec_pretty(&marker) {
-            let _ = write_atomic_private(&finalized_marker, &b);
-        }
+        let marker_bytes = serde_json::to_vec_pretty(&marker)
+            .map_err(|e| RpcErr::internal_error(format!("serialize source_finalized: {}", e)))?;
+        write_atomic_private(&finalized_marker, &marker_bytes)
+            .map_err(|e| RpcErr::internal_error(format!("persist source_finalized.json: {}", e)))?;
         let _ = fs::remove_file(work_dir.join("source_capture.json"));
         if let Ok(rd) = fs::read_dir(&work_dir) {
             for ent in rd.flatten() {
@@ -3010,16 +3192,25 @@ impl HandoffManager {
         transfer_id: String,
     ) -> Result<Value, RpcErr> {
         let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        let mut rb_errs: Vec<String> = Vec::new();
 
-        // 1. If acting as Target B: clean up spawned terminal, created space/tab, .herdr-handoff dir, and newly created worktree
+        // 1. If acting as Target B: clean up spawned terminal, created space/tab, .herdr-handoff dir, and newly created or reused worktree
         let rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
         if let Some(ref tid_term) = rb.spawned_terminal {
-            let _ = hub.core_client.kill_terminal(tid_term).await;
-            let _ = hub.core_client.rm_terminal(tid_term).await;
+            if let Err(e) = hub.core_client.kill_terminal(tid_term).await {
+                if !is_already_gone_error(&e) {
+                    rb_errs.push(format!("kill target terminal {}: {}", tid_term, e));
+                }
+            }
+            if let Err(e) = hub.core_client.rm_terminal(tid_term).await {
+                if !is_already_gone_error(&e) {
+                    rb_errs.push(format!("rm target terminal {}: {}", tid_term, e));
+                }
+            }
         }
         if let Some(ref t_tab) = rb.target_tab_id {
             let bare = normalize_tab_id(t_tab);
-            let _ = hub
+            if let Err(e) = hub
                 .core_client
                 .update_herdr_app_doc(|existed, val| {
                     if !existed {
@@ -3059,26 +3250,65 @@ impl HandoffManager {
                     }
                     Ok(((), changed))
                 })
-                .await;
+                .await
+            {
+                rb_errs.push(format!("remove target tab {} from doc: {}", t_tab, e));
+            }
             let guard = hub.tab_locks.lock(t_tab).await;
-            let _ = hub
+            if let Err(e) = hub
                 .coordinator
                 .delete_session_locked(&guard, t_tab, false)
-                .await;
+                .await
+            {
+                rb_errs.push(format!("delete target session {}: {}", t_tab, e));
+            }
         }
         if let Some(ref hdir) = rb.handoff_dir {
             let p = Path::new(hdir);
             if p.exists() {
-                let _ = fs::remove_dir_all(p);
+                if let Err(e) = fs::remove_dir_all(p) {
+                    rb_errs.push(format!("remove handoff dir {}: {}", p.display(), e));
+                }
             }
         }
         if let (Some(ref wt), Some(ref repo)) = (&rb.created_worktree, &rb.main_repo) {
-            let _ = git_bundle::remove_worktree_safe(Path::new(repo), Path::new(wt));
+            if let Err(e) = git_bundle::remove_worktree_safe(Path::new(repo), Path::new(wt)) {
+                rb_errs.push(format!("remove created worktree {}: {}", wt, e));
+            }
+        }
+        if let Some(ref rw) = rb.reused_worktree {
+            let rw_path = Path::new(rw);
+            if rw_path.is_dir() {
+                if let Some(ref prev_ref) = rb.reused_prev_ref {
+                    if let Err(e) = crate::workers::git_cmd::run_git_blocking(
+                        Some(rw_path),
+                        &["checkout", "--force", prev_ref],
+                        Duration::from_secs(10),
+                    )
+                    .map_err(|ge| ge.best_message())
+                    .and_then(|out| {
+                        if out.status.success() {
+                            Ok(())
+                        } else {
+                            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                        }
+                    }) {
+                        rb_errs.push(format!("restore reused worktree {}: {}", rw, e));
+                    }
+                }
+                let _ = crate::workers::git_cmd::run_git_blocking(
+                    Some(rw_path),
+                    &["clean", "-fd"],
+                    Duration::from_secs(10),
+                );
+            }
         }
         if let Some(ref created_repo) = rb.created_repo_dir {
             let p = Path::new(created_repo);
             if p.exists() {
-                let _ = fs::remove_dir_all(p);
+                if let Err(e) = fs::remove_dir_all(p) {
+                    rb_errs.push(format!("remove created repo {}: {}", p.display(), e));
+                }
             }
         }
 
@@ -3088,7 +3318,7 @@ impl HandoffManager {
                 if let Some(ref prev_root) = cap.prev_doc_root {
                     let tid_bare = normalize_tab_id(&cap.tab_id);
                     let guard = hub.tab_locks.lock(&cap.tab_id).await;
-                    let _ = hub
+                    if let Err(e) = hub
                         .core_client
                         .update_herdr_app_doc(|existed, val| {
                             if !existed {
@@ -3117,10 +3347,17 @@ impl HandoffManager {
                             }
                             Ok(((), false))
                         })
-                        .await;
+                        .await
+                    {
+                        rb_errs.push(format!("restore source doc tab {}: {}", cap.tab_id, e));
+                    }
                     drop(guard);
                 }
             }
+        }
+
+        if !rb_errs.is_empty() {
+            return Err(RpcErr::internal_error(rb_errs.join("; ")));
         }
 
         cleanup_staged_transfer_dir(&hub.paths.state_dir, &transfer_id);
@@ -3324,9 +3561,10 @@ impl HandoffManager {
         } else {
             Vec::new()
         };
+        let active_cwds = collect_active_worktree_cwds(hub).await;
         let reuse_wt = local_repo
             .as_ref()
-            .and_then(|r| find_clean_reusable_worktree(r, branch));
+            .and_then(|r| find_clean_reusable_worktree(&active_cwds, r, branch, repo_identity));
         let target_cwd_preview = reuse_wt
             .as_ref()
             .or(local_repo.as_ref())
@@ -3658,7 +3896,61 @@ fn infer_target_cwd_preview(
     }
 }
 
-fn find_clean_reusable_worktree(main_repo: &Path, branch: Option<&str>) -> Option<PathBuf> {
+fn is_already_gone_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("not found")
+        || low.contains("no running")
+        || low.contains("no such")
+        || low.contains("does not exist")
+        || low.contains("unknown terminal")
+}
+
+fn mark_handoff_managed_worktree(
+    wt_dir: &Path,
+    transfer_id: &str,
+    repo_identity: Option<&str>,
+) -> Result<(), String> {
+    ensure_git_info_exclude(wt_dir, ".herdr-handoff/")?;
+    let meta_dir = wt_dir.join(".herdr-handoff");
+    fs::create_dir_all(&meta_dir).map_err(|e| format!("mkdir {}: {}", meta_dir.display(), e))?;
+    let owner_bytes = serde_json::to_vec_pretty(&json!({
+        "transferId": transfer_id,
+        "repoIdentity": repo_identity,
+    }))
+    .map_err(|e| format!("serialize .owner: {}", e))?;
+    write_atomic_private(&meta_dir.join(".owner"), &owner_bytes)
+        .map_err(|e| format!("write .owner: {}", e))
+}
+
+async fn collect_active_worktree_cwds(hub: &Arc<Hub>) -> Vec<PathBuf> {
+    let mut active = Vec::new();
+    let snap = hub.core_client.snapshot().await;
+    for term in snap.terminals.values() {
+        if term.term_state != "finished" && !term.cwd.trim().is_empty() {
+            active.push(canonicalize_path_or_self(Path::new(term.cwd.trim())));
+        }
+    }
+    if let Ok(sessions) = hub.store.list_sessions() {
+        for sess in sessions.values() {
+            if sess.is_archived() || sess.is_settled() {
+                continue;
+            }
+            if let Some(sn) = sess.snapshot() {
+                if !sn.cwd.trim().is_empty() {
+                    active.push(canonicalize_path_or_self(Path::new(sn.cwd.trim())));
+                }
+            }
+        }
+    }
+    active
+}
+
+fn find_clean_reusable_worktree(
+    active_cwds: &[PathBuf],
+    main_repo: &Path,
+    branch: Option<&str>,
+    expected_repo_identity: Option<&str>,
+) -> Option<PathBuf> {
     let br = branch.map(str::trim).filter(|s| !s.is_empty())?;
     let canon_main = canonicalize_path_or_self(main_repo);
     let is_managed_worktree = |cp: &Path| -> bool {
@@ -3666,7 +3958,33 @@ fn find_clean_reusable_worktree(main_repo: &Path, branch: Option<&str>) -> Optio
         if canon_cp == canon_main {
             return false;
         }
-        cp.components().any(|c| c.as_os_str() == ".herdr-worktrees")
+        if !cp.components().any(|c| c.as_os_str() == ".herdr-worktrees") {
+            return false;
+        }
+        if active_cwds.contains(&canon_cp) {
+            return false;
+        }
+        let owner_path = cp.join(".herdr-handoff/.owner");
+        let Ok(bytes) = fs::read(&owner_path) else {
+            return false;
+        };
+        let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        if let (Some(exp), Some(got)) = (
+            expected_repo_identity
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            meta.get("repoIdentity")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            if exp != got {
+                return false;
+            }
+        }
+        true
     };
     let out = git_stdout(main_repo, &["worktree", "list", "--porcelain"])?;
     let mut cur_path: Option<PathBuf> = None;
@@ -4063,11 +4381,21 @@ mod tests {
         let _ = fs::remove_file(restored.join(".gitignore"));
         let _ = fs::remove_file(restored.join(".env"));
         assert!(
-            find_clean_reusable_worktree(&dst_repo, Some("main")).is_none(),
+            find_clean_reusable_worktree(&[], &dst_repo, Some("main"), None).is_none(),
             "F2: Main checkout on main must never be reused"
         );
         let wt_br = git_stdout(&restored, &["branch", "--show-current"]).unwrap();
-        let reused = find_clean_reusable_worktree(&dst_repo, Some(&wt_br));
+        assert!(
+            find_clean_reusable_worktree(&[], &dst_repo, Some(&wt_br), None).is_none(),
+            "F2: Worktree without handoff .owner marker must never be reused"
+        );
+        mark_handoff_managed_worktree(&restored, "hoff_t1", Some("github.com/test/repo")).unwrap();
+        let reused = find_clean_reusable_worktree(
+            &[],
+            &dst_repo,
+            Some(&wt_br),
+            Some("github.com/test/repo"),
+        );
         assert_eq!(
             reused.map(|p| canonicalize_path_or_self(&p)),
             Some(canonicalize_path_or_self(&restored))
@@ -4611,7 +4939,7 @@ mod tests {
         run_git(&main_repo, &["commit", "-m", "init"]);
 
         assert!(
-            find_clean_reusable_worktree(&main_repo, Some("main")).is_none(),
+            find_clean_reusable_worktree(&[], &main_repo, Some("main"), None).is_none(),
             "F2: Main primary checkout must never be reused by handoff"
         );
 
@@ -4627,19 +4955,54 @@ mod tests {
                 managed_wt.to_str().unwrap(),
             ],
         );
-        let reused = find_clean_reusable_worktree(&main_repo, Some("feat/reuse"));
+        assert!(
+            find_clean_reusable_worktree(&[], &main_repo, Some("feat/reuse"), None).is_none(),
+            "F2: Unmarked .herdr-worktrees checkout must never be reused"
+        );
+        mark_handoff_managed_worktree(&managed_wt, "hoff_f2", Some("github.com/test/f2")).unwrap();
+        assert!(
+            find_clean_reusable_worktree(
+                &[canonicalize_path_or_self(&managed_wt)],
+                &main_repo,
+                Some("feat/reuse"),
+                Some("github.com/test/f2"),
+            )
+            .is_none(),
+            "F2: Worktree actively held by a live terminal/session must never be reused"
+        );
+        let reused = find_clean_reusable_worktree(
+            &[],
+            &main_repo,
+            Some("feat/reuse"),
+            Some("github.com/test/f2"),
+        );
         assert_eq!(
             reused.map(|p| canonicalize_path_or_self(&p)),
             Some(canonicalize_path_or_self(&managed_wt))
         );
     }
 
+    struct MockCoreHarness {
+        doc: Value,
+        calls: Vec<(String, Value)>,
+        fail_methods: BTreeMap<String, String>,
+        watch_capture_file: Option<PathBuf>,
+        saw_capture_before_doc_set: bool,
+    }
+
     async fn spawn_handoff_mock_core(
         sock_path: &Path,
         initial_doc: Value,
-    ) -> Arc<std::sync::Mutex<(Value, Vec<(String, Value)>)>> {
+        watch_capture_file: Option<PathBuf>,
+    ) -> Arc<std::sync::Mutex<MockCoreHarness>> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let state = Arc::new(std::sync::Mutex::new((initial_doc, Vec::new())));
+        let state = Arc::new(std::sync::Mutex::new(MockCoreHarness {
+            doc: initial_doc,
+            calls: Vec::new(),
+            fail_methods: BTreeMap::new(),
+            watch_capture_file,
+            saw_capture_before_doc_set: false,
+        }));
         let mut listener = crate::platform::LocalListener::bind(sock_path).unwrap();
         let st_outer = Arc::clone(&state);
         tokio::spawn(async move {
@@ -4662,33 +5025,42 @@ mod tests {
                             .unwrap_or("")
                             .to_string();
                         let params = req.get("params").cloned().unwrap_or(json!({}));
-                        let result = {
+                        let frame = {
                             let mut g = st.lock().unwrap();
-                            g.1.push((method.clone(), params.clone()));
-                            match method.as_str() {
-                                "hello" => {
-                                    json!({ "core_id": "core-test", "core_name": "core-test" })
+                            g.calls.push((method.clone(), params.clone()));
+                            if let Some(err_msg) = g.fail_methods.get(&method).cloned() {
+                                json!({ "id": id, "ok": false, "error": err_msg })
+                            } else {
+                                if method == "doc.set" {
+                                    if let Some(ref wf) = g.watch_capture_file {
+                                        if wf.is_file() {
+                                            g.saw_capture_before_doc_set = true;
+                                        }
+                                    }
                                 }
-                                "doc.get" => json!({ "value": g.0, "version": 1 }),
-                                "doc.set" => {
-                                    g.0 = params
-                                        .get("value")
-                                        .or_else(|| params.get("data"))
-                                        .cloned()
-                                        .unwrap_or_else(|| g.0.clone());
-                                    json!({ "version": 2 })
-                                }
-                                "terminal.run" => json!({ "address": "term-new-1" }),
-                                "terminal.get" => {
-                                    json!({ "record": { "address": "term-new-1", "term_state": "running" } })
-                                }
-                                _ => json!({ "ok": true }),
+                                let result = match method.as_str() {
+                                    "hello" => {
+                                        json!({ "core_id": "core-test", "core_name": "core-test" })
+                                    }
+                                    "doc.get" => json!({ "value": g.doc, "version": 1 }),
+                                    "doc.set" => {
+                                        g.doc = params
+                                            .get("value")
+                                            .or_else(|| params.get("data"))
+                                            .cloned()
+                                            .unwrap_or_else(|| g.doc.clone());
+                                        json!({ "version": 2 })
+                                    }
+                                    "terminal.run" => json!({ "address": "term-new-1" }),
+                                    "terminal.get" => {
+                                        json!({ "record": { "address": "term-new-1", "term_state": "running" } })
+                                    }
+                                    _ => json!({ "ok": true }),
+                                };
+                                json!({ "id": id, "ok": true, "result": result })
                             }
                         };
-                        let resp = serde_json::to_string(
-                            &json!({ "id": id, "ok": true, "result": result }),
-                        )
-                        .unwrap();
+                        let resp = serde_json::to_string(&frame).unwrap();
                         let _ = w.write_all(format!("{}\n", resp).as_bytes()).await;
                     }
                 });
@@ -4722,7 +5094,10 @@ mod tests {
                 }]
             }]
         });
-        let mock_state = spawn_handoff_mock_core(&sock_path, doc).await;
+        let f3_cap_watch = tmp
+            .path()
+            .join("state/handoff-transfers/hoff_f3/source_capture.json");
+        let mock_state = spawn_handoff_mock_core(&sock_path, doc, Some(f3_cap_watch)).await;
 
         let store = Arc::new(Store::open_in_memory().unwrap());
         let events = EventBus::new(32);
@@ -4793,7 +5168,11 @@ mod tests {
             .await
             .expect_err("capture on unborn repo must fail");
         assert!(cap_err.message.contains("HEAD"));
-        let doc_during_fail = mock_state.lock().unwrap().0.clone();
+        assert!(
+            mock_state.lock().unwrap().saw_capture_before_doc_set,
+            "F3: source_capture.json MUST be persisted & verified on disk BEFORE doc.set runs"
+        );
+        let doc_during_fail = mock_state.lock().unwrap().doc.clone();
         assert_eq!(
             doc_during_fail["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["mod"],
             "keep-dormant"
@@ -4802,7 +5181,7 @@ mod tests {
             .handle_peer_rollback(&hub, "hoff_f3".into())
             .await
             .expect("rollback after early capture error");
-        let doc_restored = mock_state.lock().unwrap().0.clone();
+        let doc_restored = mock_state.lock().unwrap().doc.clone();
         assert_eq!(doc_restored["spaces"][0]["tabs"][0]["root"], orig_root);
 
         // F4: activate when doc_loaded == false must fail closed and clean up spawned terminal
@@ -4829,7 +5208,7 @@ mod tests {
         let calls: Vec<String> = mock_state
             .lock()
             .unwrap()
-            .1
+            .calls
             .iter()
             .map(|(m, _)| m.clone())
             .collect();
@@ -4851,7 +5230,8 @@ mod tests {
             serde_json::to_vec(&cap_f5).unwrap(),
         )
         .unwrap();
-        mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"] = json!({ "mod": "dormant" });
+        mock_state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"] =
+            json!({ "mod": "dormant" });
         let mut view_f5_local = HandoffTransferView {
             id: "hoff_f5".into(),
             src_tab_id: "tb_f3".into(),
@@ -4878,11 +5258,11 @@ mod tests {
             .await;
         assert_eq!(view_f5_local.status, "failed");
         assert_eq!(
-            mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"],
+            mock_state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"],
             orig_root
         );
 
-        // Unreachable target with commit_locked == true MUST preserve dormant Source A (F6 split-brain guard)
+        // Unreachable target with commit_locked == true MUST preserve dormant Source A and block retry (F6)
         let sw_dir_u = transfer_work_dir(&hub.paths.state_dir, "hoff_f6_unreach");
         fs::create_dir_all(&sw_dir_u).unwrap();
         let cap_u = LocalCaptureState {
@@ -4897,7 +5277,7 @@ mod tests {
         )
         .unwrap();
         let dormant_marker = json!({ "mod": "dormant" });
-        mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"] = dormant_marker.clone();
+        mock_state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"] = dormant_marker.clone();
         let mut view_f6_unreach = HandoffTransferView {
             id: "hoff_f6_unreach".into(),
             src_tab_id: "tb_f3".into(),
@@ -4928,9 +5308,45 @@ mod tests {
             .unwrap_or("")
             .contains("split-brain"));
         assert_eq!(
-            mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"],
+            mock_state.lock().unwrap().doc["spaces"][0]["tabs"][0]["root"],
             dormant_marker
         );
+        assert!(sw_dir_u.join("unconfirmed_target.json").is_file());
+        let retry_blocked = hub
+            .handoff
+            .retry(&hub, "hoff_f6_unreach")
+            .await
+            .expect_err("F6: retry must refuse while target rollback is unconfirmed");
+        assert_eq!(retry_blocked.code, "target_rollback_unconfirmed");
+
+        // F6: rollback MUST fail closed and preserve rollback.json if terminal kill fails
+        let mut rb_fail = TargetRollbackRecord {
+            transfer_id: "hoff_f6_rberr".into(),
+            spawned_terminal: Some("term-rb-err".into()),
+            ..Default::default()
+        };
+        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail);
+        mock_state
+            .lock()
+            .unwrap()
+            .fail_methods
+            .insert("terminal.kill".into(), "kill denied".into());
+        let rb_err = hub
+            .handoff
+            .handle_peer_rollback(&hub, "hoff_f6_rberr".into())
+            .await
+            .expect_err("F6: handle_peer_rollback must propagate terminal kill failure");
+        assert!(rb_err.message.contains("kill denied"));
+        assert!(transfer_work_dir(&hub.paths.state_dir, "hoff_f6_rberr")
+            .join("rollback.json")
+            .is_file());
+        mock_state.lock().unwrap().fail_methods.clear();
+        rb_fail.spawned_terminal = Some("term-rb-err".into());
+        save_target_rollback(&hub.paths.state_dir, "hoff_f6_rberr", &rb_fail);
+        hub.handoff
+            .handle_peer_rollback(&hub, "hoff_f6_rberr".into())
+            .await
+            .expect("rollback succeeds once terminal kill works");
 
         // F6: handle_peer_activate retains rollback.json & activation_result.json until ack
         let mut snap2 = (*hub.core_client.snapshot().await).clone();
@@ -5072,6 +5488,27 @@ mod tests {
             "transcriptFile": "",
             "transcriptId": "sid-rich-123",
         });
+        // F7: finalize error propagates instead of silently returning Ok (so pending recovery stays active)
+        {
+            let mut st = mock_state.lock().unwrap();
+            st.doc["spaces"][0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": "tb_f8_src", "root": { "mod": "terminal" } }));
+            st.fail_methods
+                .insert("doc.set".into(), "doc CAS unavailable".into());
+        }
+        let f8_fail_err = hub
+            .handoff
+            .handle_peer_finalize_source(&hub, "hoff_f8_err".into(), f8_payload.clone())
+            .await
+            .expect_err("F7: finalize must fail when settle_unload doc update fails");
+        assert!(f8_fail_err.message.contains("doc CAS unavailable"));
+        assert!(!transfer_work_dir(&hub.paths.state_dir, "hoff_f8_err")
+            .join("source_finalized.json")
+            .is_file());
+        mock_state.lock().unwrap().fail_methods.clear();
+
         let fin1 = hub
             .handoff
             .handle_peer_finalize_source(&hub, "hoff_f8".into(), f8_payload.clone())
