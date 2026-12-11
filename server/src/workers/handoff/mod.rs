@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
 
+use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
 use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
 use crate::hub::{Hub, RpcErr};
@@ -38,8 +39,8 @@ use agents::{
 use git_bundle::{
     canonicalize_path_or_self, capture_git_bundle_zero_mutation, collect_candidate_shas,
     detect_git_common_dir, detect_git_root, filter_existing_shas, git_stdout,
-    is_clean_existing_worktree, list_checked_out_branches, list_gitignored_candidates,
-    pack_selected_gitignored, restore_git_bundle_on_target, GitCaptureManifest,
+    is_clean_existing_worktree, list_gitignored_candidates, pack_selected_gitignored,
+    restore_git_bundle_on_target, GitCaptureManifest,
 };
 use preflight::evaluate_preflight;
 use stream::{
@@ -103,6 +104,7 @@ struct LocalCaptureState {
 #[serde(rename_all = "camelCase")]
 struct TargetRollbackRecord {
     transfer_id: String,
+    created_repo_dir: Option<String>,
     created_worktree: Option<String>,
     main_repo: Option<String>,
     handoff_dir: Option<String>,
@@ -258,8 +260,14 @@ impl HandoffManager {
             .unwrap_or_default();
 
         // Read handoff settings (global + project override)
-        let (mode, source_disposition, code_scope, cross_agent_fallback, include_gitignored_cfg) =
-            resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd_str, &req);
+        let (
+            mode,
+            source_disposition,
+            code_scope,
+            cross_agent_fallback,
+            include_gitignored_cfg,
+            gitignored_policy,
+        ) = resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd_str, &req);
 
         // Probe target peer (also discovers existing project folder / worktree reuse on Target B)
         let is_dst_local = is_machine_local(hub, &target_machine).await;
@@ -338,15 +346,19 @@ impl HandoffManager {
             &include_gitignored_cfg,
         );
         report.estimated_bytes = report.estimated_bytes.max(estimated_payload_bytes);
-        report.gitignored_candidates = gitignored_candidates
-            .into_iter()
-            .map(|mut c| {
-                if include_gitignored_cfg.iter().any(|p| p == &c.path) {
-                    c.selected = true;
-                }
-                c
-            })
-            .collect();
+        report.gitignored_candidates = if gitignored_policy == "exclude" {
+            Vec::new()
+        } else {
+            gitignored_candidates
+                .into_iter()
+                .map(|mut c| {
+                    if include_gitignored_cfg.iter().any(|p| p == &c.path) {
+                        c.selected = true;
+                    }
+                    c
+                })
+                .collect()
+        };
 
         serde_json::to_value(report)
             .map_err(|e| RpcErr::internal_error(format!("serialize preflight: {}", e)))
@@ -457,8 +469,19 @@ impl HandoffManager {
             .get("repoIdentity")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let (mode, source_disposition, code_scope, cross_agent_fallback, include_gitignored) =
-            resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd, &start_req);
+        let (
+            mode,
+            source_disposition,
+            code_scope,
+            cross_agent_fallback,
+            include_gitignored,
+            gitignored_policy,
+        ) = resolve_effective_settings(hub, repo_identity.as_deref(), &src_cwd, &start_req);
+        let include_gitignored = if gitignored_policy == "exclude" {
+            Vec::new()
+        } else {
+            include_gitignored
+        };
 
         // Save start_params for retry
         let transfer_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
@@ -722,25 +745,33 @@ impl HandoffManager {
         }
 
         if let Err(err_msg) = outcome {
-            let cancelled = rt.cancel_requested.load(Ordering::SeqCst);
-            let final_status = if cancelled { "cancelled" } else { "failed" };
-            push_log(
-                &mut view,
-                if cancelled { "warn" } else { "error" },
-                &err_msg,
-            );
-            view.status = final_status.into();
-            if !cancelled {
-                view.fail_reason = Some(err_msg.clone());
-            }
-            view.updated_at_ms = now_ms();
-            let _ = rollback_peer_or_local(&hub, &rt.target_machine, &view.id).await;
-            if !view.commit_locked {
-                let _ = rollback_peer_or_local(&hub, &rt.src_machine, &view.id).await;
-            }
-            let _ = hub.store.upsert_handoff_transfer(&view);
-            emit_transfer_event(&hub, &view).await;
+            self.handle_pipeline_failure(&hub, &mut view, &rt, err_msg)
+                .await;
         }
+    }
+
+    async fn handle_pipeline_failure(
+        &self,
+        hub: &Arc<Hub>,
+        view: &mut HandoffTransferView,
+        rt: &Arc<TransferRuntime>,
+        err_msg: String,
+    ) {
+        let cancelled = rt.cancel_requested.load(Ordering::SeqCst);
+        let final_status = if cancelled { "cancelled" } else { "failed" };
+        push_log(view, if cancelled { "warn" } else { "error" }, &err_msg);
+        view.status = final_status.into();
+        if !cancelled {
+            view.fail_reason = Some(err_msg);
+        }
+        view.updated_at_ms = now_ms();
+        let _ = rollback_peer_or_local(hub, &rt.target_machine, &view.id).await;
+        if view.target_tab_id.is_none() {
+            let _ = rollback_peer_or_local(hub, &rt.src_machine, &view.id).await;
+        }
+        cleanup_relay_artifacts(&hub.paths.state_dir, &view.id);
+        let _ = hub.store.upsert_handoff_transfer(view);
+        emit_transfer_event(hub, view).await;
     }
 
     async fn run_pipeline_inner(
@@ -1160,6 +1191,9 @@ impl HandoffManager {
                         .await?;
                         tokio::fs::read(&tmp_file)
                             .await
+                            .inspect(|_| {
+                                let _ = fs::remove_file(&tmp_file);
+                            })
                             .map_err(|e| format!("read relay {}: {}", kind, e))?
                     };
                     send_bytes_via_stage_chunks(
@@ -1373,10 +1407,11 @@ impl HandoffManager {
             "transcriptFile": capture.transcript_file,
             "transcriptId": capture.transcript_id,
         });
-        if is_src_local {
+        let finalize_res = if is_src_local {
             self.handle_peer_finalize_source(hub, view.id.clone(), finalize_payload)
                 .await
-                .map_err(|e| e.message)?;
+                .map(|_| ())
+                .map_err(|e| e.message)
         } else {
             hub.call_peer_domain_request(
                 &src_machine,
@@ -1390,11 +1425,20 @@ impl HandoffManager {
                 },
             )
             .await
-            .map_err(|e| e.message)?;
+            .map(|_| ())
+            .map_err(|e| e.message)
+        };
+        if let Err(fin_err) = finalize_res {
+            push_log(
+                view,
+                "warn",
+                &format!("Target live; Source A finalize warning: {}", fin_err),
+            );
         }
 
-        // Clean Hub staging if any
+        // Clean Hub staging & relay artifacts if any
         cleanup_staged_transfer_dir(&hub.paths.state_dir, &view.id);
+        cleanup_relay_artifacts(&hub.paths.state_dir, &view.id);
 
         view.status = "completed".into();
         view.stage_idx = 4;
@@ -1684,6 +1728,42 @@ impl HandoffManager {
             pane_layout: None,
         };
 
+        // Prepare transfer staging dir BEFORE mutating Source A doc so rollback always has prev_doc_root
+        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", work_dir.display(), e)))?;
+        let mut early_state = LocalCaptureState {
+            transfer_id: transfer_id.clone(),
+            tab_id: tab_id.clone(),
+            space_id: space_info.map(|s| s.id.clone()).unwrap_or_default(),
+            prev_doc_root: None,
+            live_terminal_ids: live_terminal_ids.clone(),
+            git_manifest: None,
+            agent_manifest: AgentCaptureManifest::default(),
+            bundle_path: None,
+            bundle_sha256: String::new(),
+            bundle_bytes: 0,
+            gitignored_path: None,
+            gitignored_sha256: String::new(),
+            gitignored_bytes: 0,
+            agent_tgz_path: None,
+            agent_tgz_sha256: String::new(),
+            agent_tgz_bytes: 0,
+            transcript_id: transcript_id.clone(),
+            transcript_file: transcript_file.clone(),
+            agent: agent.clone(),
+            title: title.clone(),
+            branch: branch.clone(),
+            src_cwd: src_cwd.clone(),
+            space_name: space_info
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Workspace".into()),
+            space_folder: space_info.map(|s| s.folder.clone()).unwrap_or_default(),
+            tracked_prs: Vec::new(),
+            pr_cache_records: Vec::new(),
+            snapshot: Some(snapshot_for_dormant.clone()),
+        };
+
         // Swap Source A doc tab into Frozen Viewport (`keep-dormant` with `props.handoff`)
         // WITHOUT killing the backing PTY yet, preserving `prev_doc_root` for rollback!
         let mut prev_doc_root: Option<Value> = None;
@@ -1694,8 +1774,7 @@ impl HandoffManager {
                 .as_ref()
                 .and_then(|v| serde_json::to_value(v).ok())
                 .unwrap_or(json!({ "id": transfer_id, "status": "running", "stageIdx": 0 }));
-            let _ = hub
-                .core_client
+            hub.core_client
                 .update_herdr_app_doc_detailed(|existed, val| {
                     if !existed {
                         return Ok(((), false));
@@ -1734,14 +1813,16 @@ impl HandoffManager {
                     }
                     Ok(((), false))
                 })
-                .await;
+                .await
+                .map_err(|e| RpcErr::internal_error(format!("swap source dormant doc: {}", e)))?;
+            early_state.prev_doc_root = prev_doc_root.clone();
+            if let Ok(bytes) = serde_json::to_vec_pretty(&early_state) {
+                let _ = write_atomic_private(&work_dir.join("source_capture.json"), &bytes);
+            }
         }
         drop(guard);
 
         // Capture git bundle & selected gitignored files (ZERO mutation to Source A repo!)
-        let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
-        fs::create_dir_all(&work_dir)
-            .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", work_dir.display(), e)))?;
 
         let src_cwd_path = PathBuf::from(&src_cwd);
         let git_root = detect_git_root(&src_cwd_path);
@@ -1875,7 +1956,7 @@ impl HandoffManager {
             snapshot: Some(snapshot_for_dormant),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-            let _ = fs::write(work_dir.join("source_capture.json"), bytes);
+            let _ = write_atomic_private(&work_dir.join("source_capture.json"), &bytes);
         }
         serde_json::to_value(state)
             .map_err(|e| RpcErr::internal_error(format!("serialize capture state: {}", e)))
@@ -1964,10 +2045,15 @@ impl HandoffManager {
                 .find_local_repo_for_identity(hub, repo_id)
                 .unwrap_or_else(|| default_target_repo_path(hub, space_name, space_folder));
             let repo_was_existing = target_repo.join(".git").exists();
+            let repo_dir_existed_before = target_repo.exists();
             if !repo_was_existing {
                 fs::create_dir_all(&target_repo).map_err(|e| {
                     RpcErr::internal_error(format!("mkdir {}: {}", target_repo.display(), e))
                 })?;
+                if !repo_dir_existed_before {
+                    rb.created_repo_dir = Some(target_repo.to_string_lossy().into_owned());
+                    save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
+                }
                 git_bundle::init_empty_repo(&target_repo).map_err(RpcErr::internal_error)?;
             }
             let src_base = Path::new(&gm.src_cwd)
@@ -1984,7 +2070,7 @@ impl HandoffManager {
                     &transfer_id[5..11.min(transfer_id.len())]
                 ));
 
-            // Reuse existing clean worktree on Target B when available (round-trip support)
+            // Reuse existing clean managed worktree on Target B when available (round-trip support)
             let reuse_clean = find_clean_reusable_worktree(&target_repo, branch);
             let existed_before = reuse_clean.is_some()
                 || (!target_repo.join(".git").exists() && preferred_wt.exists());
@@ -2007,14 +2093,19 @@ impl HandoffManager {
             (final_wt, sf, true)
         } else {
             let dir = default_target_non_git_path(hub, space_name, src_cwd);
+            let dir_existed = dir.exists();
             fs::create_dir_all(&dir)
                 .map_err(|e| RpcErr::internal_error(format!("mkdir {}: {}", dir.display(), e)))?;
+            if !dir_existed {
+                rb.created_repo_dir = Some(dir.to_string_lossy().into_owned());
+            }
             let ds = dir.to_string_lossy().into_owned();
             (dir, ds, false)
         };
 
         let handoff_dir = dest_cwd.join(".herdr-handoff").join(&transfer_id);
         rb.handoff_dir = Some(handoff_dir.to_string_lossy().into_owned());
+        save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
 
         let mat: AgentMaterializeResult = materialize_agent_on_target(
             &transfer_id,
@@ -2177,37 +2268,59 @@ impl HandoffManager {
 
         let mut final_space_id = new_space_id.clone();
         let core_snap = hub.core_client.snapshot().await;
-        if core_snap.connected && core_snap.doc_loaded {
-            let tid_ins = target_tab_id.clone();
-            let sp_ins = new_space_id.clone();
-            let sf_ins = space_folder.clone();
-            let sn_ins = space_name.clone();
-            let br_ins = branch.clone();
-            let title_ins = title.clone();
-            let mut created_sp = false;
-            let _ = hub
-                .core_client
-                .update_herdr_app_doc_detailed(|_existed, val| {
-                    let (fsid, changed, new_sp) = insert_tab_into_doc_or_recreate_space(
-                        val,
-                        &tid_ins,
-                        "",
-                        &sp_ins,
-                        &sf_ins,
-                        &sn_ins,
-                        br_ins.as_deref(),
-                        &title_ins,
-                        root_val.clone(),
-                    );
-                    final_space_id = fsid;
-                    created_sp = new_sp;
-                    Ok(((), changed))
-                })
-                .await;
-            if created_sp {
-                rb.recreated_space_id = Some(final_space_id.clone());
-                save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
-            }
+        if !core_snap.connected || !core_snap.doc_loaded {
+            let _ = hub.core_client.kill_terminal(&term_addr).await;
+            let _ = hub.core_client.rm_terminal(&term_addr).await;
+            return Err(RpcErr::internal_error(
+                "Target herdr-app doc is disconnected or not loaded",
+            ));
+        }
+        let tid_ins = target_tab_id.clone();
+        let sp_ins = new_space_id.clone();
+        let sf_ins = space_folder.clone();
+        let sn_ins = space_name.clone();
+        let br_ins = branch.clone();
+        let title_ins = title.clone();
+        let mut created_sp = false;
+        let mut inserted_tab = false;
+        let doc_res = hub
+            .core_client
+            .update_herdr_app_doc_detailed(|_existed, val| {
+                let (fsid, changed, new_sp) = insert_tab_into_doc_or_recreate_space(
+                    val,
+                    &tid_ins,
+                    "",
+                    &sp_ins,
+                    &sf_ins,
+                    &sn_ins,
+                    br_ins.as_deref(),
+                    &title_ins,
+                    root_val.clone(),
+                );
+                final_space_id = fsid;
+                created_sp = new_sp;
+                inserted_tab = changed;
+                Ok(((), changed))
+            })
+            .await;
+        if let Err(err) = doc_res {
+            let _ = hub.core_client.kill_terminal(&term_addr).await;
+            let _ = hub.core_client.rm_terminal(&term_addr).await;
+            return Err(RpcErr::internal_error(format!(
+                "Insert target tab into herdr-app doc failed: {}",
+                err
+            )));
+        }
+        if !inserted_tab {
+            let _ = hub.core_client.kill_terminal(&term_addr).await;
+            let _ = hub.core_client.rm_terminal(&term_addr).await;
+            return Err(RpcErr::internal_error(
+                "Insert target tab into herdr-app doc produced no change",
+            ));
+        }
+        if created_sp {
+            rb.recreated_space_id = Some(final_space_id.clone());
+            save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb);
         }
 
         let mut final_labels = build_terminal_spawn_labels(&final_space_id, &target_tab_id);
@@ -2666,6 +2779,12 @@ impl HandoffManager {
         }
         if let (Some(ref wt), Some(ref repo)) = (&rb.created_worktree, &rb.main_repo) {
             let _ = git_bundle::remove_worktree_safe(Path::new(repo), Path::new(wt));
+        }
+        if let Some(ref created_repo) = rb.created_repo_dir {
+            let p = Path::new(created_repo);
+            if p.exists() {
+                let _ = fs::remove_dir_all(p);
+            }
         }
 
         // 2. If acting as Source A: restore prev_doc_root back into herdr-app doc
@@ -3142,7 +3261,7 @@ fn resolve_effective_settings(
     repo_identity: Option<&str>,
     src_cwd: &str,
     req: &StartParams,
-) -> (String, String, String, bool, Vec<String>) {
+) -> (String, String, String, bool, Vec<String>, String) {
     let settings = hub.store.get_settings_map().unwrap_or_default();
     let global = settings.get("sessionHandoff").and_then(|v| v.as_object());
     let overrides = settings
@@ -3211,13 +3330,20 @@ fn resolve_effective_settings(
     let cross = req
         .cross_agent_fallback
         .unwrap_or_else(|| get_bool("crossAgentFallback", true));
-    let mut gi = get_vec("gitignoredPatterns");
-    for extra in &req.include_gitignored {
-        if !gi.contains(extra) {
-            gi.push(extra.clone());
+    let gi_policy = get_str("gitignoredPolicy", "prompt");
+    let mut gi = if gi_policy == "exclude" {
+        Vec::new()
+    } else {
+        get_vec("gitignoredPatterns")
+    };
+    if gi_policy != "exclude" {
+        for extra in &req.include_gitignored {
+            if !gi.contains(extra) {
+                gi.push(extra.clone());
+            }
         }
     }
-    (mode, disp, scope, cross, gi)
+    (mode, disp, scope, cross, gi, gi_policy)
 }
 
 fn infer_target_cwd_preview(
@@ -3239,13 +3365,21 @@ fn infer_target_cwd_preview(
 
 fn find_clean_reusable_worktree(main_repo: &Path, branch: Option<&str>) -> Option<PathBuf> {
     let br = branch.map(str::trim).filter(|s| !s.is_empty())?;
+    let canon_main = canonicalize_path_or_self(main_repo);
+    let is_managed_worktree = |cp: &Path| -> bool {
+        let canon_cp = canonicalize_path_or_self(cp);
+        if canon_cp == canon_main {
+            return false;
+        }
+        cp.components().any(|c| c.as_os_str() == ".herdr-worktrees")
+    };
     let out = git_stdout(main_repo, &["worktree", "list", "--porcelain"])?;
     let mut cur_path: Option<PathBuf> = None;
     let mut cur_branch: Option<String> = None;
     for line in out.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             if let (Some(cp), Some(cb)) = (cur_path.take(), cur_branch.take()) {
-                if cb == br && is_clean_existing_worktree(&cp) {
+                if cb == br && is_managed_worktree(&cp) && is_clean_existing_worktree(&cp) {
                     return Some(cp);
                 }
             }
@@ -3256,11 +3390,10 @@ fn find_clean_reusable_worktree(main_repo: &Path, branch: Option<&str>) -> Optio
         }
     }
     if let (Some(cp), Some(cb)) = (cur_path, cur_branch) {
-        if cb == br && is_clean_existing_worktree(&cp) {
+        if cb == br && is_managed_worktree(&cp) && is_clean_existing_worktree(&cp) {
             return Some(cp);
         }
     }
-    let _ = list_checked_out_branches;
     None
 }
 
@@ -3320,7 +3453,23 @@ fn save_target_rollback(state_dir: &Path, transfer_id: &str, rb: &TargetRollback
     let dir = transfer_work_dir(state_dir, transfer_id);
     let _ = fs::create_dir_all(&dir);
     if let Ok(b) = serde_json::to_vec_pretty(rb) {
-        let _ = fs::write(dir.join("rollback.json"), b);
+        let _ = write_atomic_private(&dir.join("rollback.json"), &b);
+    }
+}
+
+fn cleanup_relay_artifacts(state_dir: &Path, transfer_id: &str) {
+    let dir = transfer_work_dir(state_dir, transfer_id);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("relay_"))
+        {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 
@@ -3408,7 +3557,8 @@ async fn pull_remote_artifact_to_local(
             kind, expected_sha, actual_sha
         ));
     }
-    fs::write(&tmp_path, &out).map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
+    write_atomic_private(&tmp_path, &out)
+        .map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
     fs::rename(&tmp_path, dst_path).map_err(|e| format!("rename {}: {}", dst_path.display(), e))?;
     Ok(())
 }
@@ -3546,7 +3696,7 @@ mod tests {
         // Restore onto empty target repo
         fs::create_dir_all(&dst_repo).unwrap();
         git_bundle::init_empty_repo(&dst_repo).unwrap();
-        let wt_pref = tmp.path().join("dst_wt");
+        let wt_pref = tmp.path().join(".herdr-worktrees").join("dst_wt");
         let restored = restore_git_bundle_on_target(
             &dst_repo,
             &wt_pref,
@@ -3581,13 +3731,23 @@ mod tests {
         let have = filter_existing_shas(&restored, &cands).await;
         assert!(have.contains(&gm.head_sha));
 
-        // Clean round-trip reuse when target worktree is clean
+        // Main checkout must never be returned by find_clean_reusable_worktree; only managed .herdr-worktrees worktree
         run_git(&restored, &["checkout", "--", "base.txt"]);
         run_git(&restored, &["reset", "HEAD", "staged.txt"]);
         let _ = fs::remove_file(restored.join("staged.txt"));
         let _ = fs::remove_file(restored.join("new_untracked.txt"));
-        let reused = find_clean_reusable_worktree(&dst_repo, Some("main"));
-        assert!(reused.is_some());
+        let _ = fs::remove_file(restored.join(".gitignore"));
+        let _ = fs::remove_file(restored.join(".env"));
+        assert!(
+            find_clean_reusable_worktree(&dst_repo, Some("main")).is_none(),
+            "F2: Main checkout on main must never be reused"
+        );
+        let wt_br = git_stdout(&restored, &["branch", "--show-current"]).unwrap();
+        let reused = find_clean_reusable_worktree(&dst_repo, Some(&wt_br));
+        assert_eq!(
+            reused.map(|p| canonicalize_path_or_self(&p)),
+            Some(canonicalize_path_or_self(&restored))
+        );
     }
 
     #[tokio::test]
@@ -3883,7 +4043,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let (eff_mode, _disp, eff_scope, _cross, _gi) = resolve_effective_settings(
+        let (eff_mode, _disp, eff_scope, _cross, _gi, eff_gi_policy) = resolve_effective_settings(
             &hub,
             None,
             &ov_path.to_string_lossy(),
@@ -3891,6 +4051,26 @@ mod tests {
         );
         assert_eq!(eff_mode, "handoff_only");
         assert_eq!(eff_scope, "committed_only");
+        assert_eq!(eff_gi_policy, "prompt");
+
+        // Verify gitignoredPolicy="exclude" suppresses include_gitignored
+        let excl_start = StartParams {
+            include_gitignored: vec![".env".into()],
+            ..Default::default()
+        };
+        hub.store
+            .update_settings_patch(
+                serde_json::json!({
+                    "sessionHandoff": { "gitignoredPolicy": "exclude" }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let (_m2, _d2, _s2, _c2, eff_gi2, eff_gi_policy2) =
+            resolve_effective_settings(&hub, None, &ov_path.to_string_lossy(), &excl_start);
+        assert_eq!(eff_gi_policy2, "exclude");
+        assert!(eff_gi2.is_empty());
     }
 
     #[tokio::test]
@@ -4010,5 +4190,425 @@ mod tests {
             .expect("resolve main worktree root");
         assert_eq!(canonicalize_path_or_self(&resolved), canon_main);
         assert_ne!(resolved.file_name().and_then(|n| n.to_str()), Some(".git"));
+    }
+
+    #[test]
+    fn restore_git_bundle_preserves_existing_unchecked_out_branch_f1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_repo = tmp.path().join("src");
+        let dst_repo = tmp.path().join("dst");
+        fs::create_dir_all(&src_repo).unwrap();
+        run_git(&src_repo, &["init", "-b", "main"]);
+        run_git(&src_repo, &["config", "user.email", "qa@example.com"]);
+        run_git(&src_repo, &["config", "user.name", "QA"]);
+        run_git(&src_repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(src_repo.join("f.txt"), "base\n").unwrap();
+        run_git(&src_repo, &["add", "f.txt"]);
+        run_git(&src_repo, &["commit", "-m", "init"]);
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                src_repo.to_str().unwrap(),
+                dst_repo.to_str().unwrap(),
+            ],
+        );
+
+        // Target B already has local unchecked-out branch `feat/existing`
+        run_git(&dst_repo, &["branch", "feat/existing"]);
+        let orig_dst_sha = git_stdout(
+            &dst_repo,
+            &["rev-parse", "--verify", "refs/heads/feat/existing"],
+        )
+        .unwrap();
+
+        // Source A advances on its own branch named `feat/existing`
+        run_git(&src_repo, &["checkout", "-b", "feat/existing"]);
+        fs::write(src_repo.join("f.txt"), "from-source-a\n").unwrap();
+        run_git(&src_repo, &["add", "f.txt"]);
+        run_git(&src_repo, &["commit", "-m", "source advance"]);
+
+        let bundle_path = tmp.path().join("f1.bundle");
+        let gm = capture_git_bundle_zero_mutation(
+            &src_repo,
+            "hoff_f1_1234",
+            "working_tree",
+            Some("feat/existing".into()),
+            None,
+            std::slice::from_ref(&orig_dst_sha),
+            &bundle_path,
+        )
+        .unwrap();
+
+        let wt_pref = tmp.path().join(".herdr-worktrees/f1-wt");
+        let restored = restore_git_bundle_on_target(
+            &dst_repo,
+            &wt_pref,
+            None,
+            &gm,
+            Some(&bundle_path),
+            None,
+            "macbook",
+        )
+        .expect("restore on target with existing unchecked-out branch");
+
+        let dst_sha_after = git_stdout(
+            &dst_repo,
+            &["rev-parse", "--verify", "refs/heads/feat/existing"],
+        )
+        .unwrap();
+        assert_eq!(
+            dst_sha_after, orig_dst_sha,
+            "F1: Target B's existing unchecked-out branch must never be overwritten by -B"
+        );
+        let wt_branch = git_stdout(&restored, &["branch", "--show-current"]).unwrap();
+        assert!(wt_branch.starts_with("feat/existing-from-macbook-"));
+        assert_eq!(
+            fs::read_to_string(restored.join("f.txt")).unwrap(),
+            "from-source-a\n"
+        );
+    }
+
+    #[test]
+    fn find_clean_reusable_worktree_never_returns_main_checkout_f2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        run_git(&main_repo, &["init", "-b", "main"]);
+        run_git(&main_repo, &["config", "user.email", "qa@example.com"]);
+        run_git(&main_repo, &["config", "user.name", "QA"]);
+        run_git(&main_repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(main_repo.join("a.txt"), "hi\n").unwrap();
+        run_git(&main_repo, &["add", "a.txt"]);
+        run_git(&main_repo, &["commit", "-m", "init"]);
+
+        assert!(
+            find_clean_reusable_worktree(&main_repo, Some("main")).is_none(),
+            "F2: Main primary checkout must never be reused by handoff"
+        );
+
+        let managed_wt = tmp.path().join(".herdr-worktrees/wt-clean");
+        fs::create_dir_all(managed_wt.parent().unwrap()).unwrap();
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/reuse",
+                managed_wt.to_str().unwrap(),
+            ],
+        );
+        let reused = find_clean_reusable_worktree(&main_repo, Some("feat/reuse"));
+        assert_eq!(
+            reused.map(|p| canonicalize_path_or_self(&p)),
+            Some(canonicalize_path_or_self(&managed_wt))
+        );
+    }
+
+    async fn spawn_handoff_mock_core(
+        sock_path: &Path,
+        initial_doc: Value,
+    ) -> Arc<std::sync::Mutex<(Value, Vec<(String, Value)>)>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let state = Arc::new(std::sync::Mutex::new((initial_doc, Vec::new())));
+        let mut listener = crate::platform::LocalListener::bind(sock_path).unwrap();
+        let st_outer = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let st = Arc::clone(&st_outer);
+                tokio::spawn(async move {
+                    let (r, mut w) = crate::platform::split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req
+                            .get("method")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let params = req.get("params").cloned().unwrap_or(json!({}));
+                        let result = {
+                            let mut g = st.lock().unwrap();
+                            g.1.push((method.clone(), params.clone()));
+                            match method.as_str() {
+                                "hello" => {
+                                    json!({ "core_id": "core-test", "core_name": "core-test" })
+                                }
+                                "doc.get" => json!({ "value": g.0, "version": 1 }),
+                                "doc.set" => {
+                                    g.0 = params
+                                        .get("value")
+                                        .or_else(|| params.get("data"))
+                                        .cloned()
+                                        .unwrap_or_else(|| g.0.clone());
+                                    json!({ "version": 2 })
+                                }
+                                "terminal.run" => json!({ "address": "term-new-1" }),
+                                "terminal.get" => {
+                                    json!({ "record": { "address": "term-new-1", "term_state": "running" } })
+                                }
+                                _ => json!({ "ok": true }),
+                            }
+                        };
+                        let resp = serde_json::to_string(
+                            &json!({ "id": id, "ok": true, "result": result }),
+                        )
+                        .unwrap();
+                        let _ = w.write_all(format!("{}\n", resp).as_bytes()).await;
+                    }
+                });
+            }
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn capture_error_preserves_early_rollback_state_and_f4_f5_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("mock-core.sock");
+        let empty_repo = tmp.path().join("unborn-repo");
+        fs::create_dir_all(&empty_repo).unwrap();
+        run_git(&empty_repo, &["init", "-b", "main"]);
+
+        let orig_root = json!({
+            "id": "p_orig",
+            "type": "block",
+            "content": { "terminal": "term-src-1" }
+        });
+        let doc = json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "Demo",
+                "folder": empty_repo.to_string_lossy(),
+                "tabs": [{
+                    "id": "tb_f3",
+                    "name": "T1",
+                    "root": orig_root
+                }]
+            }]
+        });
+        let mock_state = spawn_handoff_mock_core(&sock_path, doc).await;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let core_client = CoreClient::new(sock_path.clone());
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("test-f345"), Some(0));
+        paths.state_dir = tmp.path().join("state");
+        paths.app_home = tmp.path().to_path_buf();
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let hub = Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events));
+
+        // Seed CoreSnapshot with connected + doc_loaded + space/tab/terminal
+        let mut snap = (*hub.core_client.snapshot().await).clone();
+        snap.connected = true;
+        snap.doc_loaded = true;
+        snap.spaces.push(crate::core_client::CoreSpace {
+            id: "sp1".into(),
+            name: "Demo".into(),
+            folder: empty_repo.to_string_lossy().into_owned(),
+            tabs: vec![crate::core_client::CoreTab {
+                id: "tb_f3".into(),
+                space_id: "sp1".into(),
+                index: 0,
+                name: "T1".into(),
+                active: true,
+                changed_at: None,
+                working_since: None,
+            }],
+            ..Default::default()
+        });
+        snap.panes.push(crate::core_client::CorePane {
+            pane: "p_orig".into(),
+            tab: "tb_f3".into(),
+            space: "sp1".into(),
+            terminal: Some("term-src-1".into()),
+            ..Default::default()
+        });
+        snap.terminals.insert(
+            "term-src-1".into(),
+            crate::core_client::CoreTerminal {
+                address: "term-src-1".into(),
+                cwd: empty_repo.to_string_lossy().into_owned(),
+                term_state: "running".into(),
+                ..Default::default()
+            },
+        );
+        hub.core_client.set_snapshot_for_test(snap.clone()).await;
+
+        // F3: capture on repo with no HEAD fails in git capture AFTER doc swap,
+        // and source_capture.json must already hold prev_doc_root so rollback restores orig_root
+        let cap_err = hub
+            .handoff
+            .handle_peer_capture(
+                &hub,
+                json!({
+                    "transferId": "hoff_f3",
+                    "tabId": "tb_f3",
+                    "dstMachine": "remote-b",
+                    "targetOs": "linux",
+                    "targetAgent": "claude",
+                    "codeScope": "working_tree",
+                }),
+            )
+            .await
+            .expect_err("capture on unborn repo must fail");
+        assert!(cap_err.message.contains("HEAD"));
+        let doc_during_fail = mock_state.lock().unwrap().0.clone();
+        assert_eq!(
+            doc_during_fail["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["mod"],
+            "keep-dormant"
+        );
+        hub.handoff
+            .handle_peer_rollback(&hub, "hoff_f3".into())
+            .await
+            .expect("rollback after early capture error");
+        let doc_restored = mock_state.lock().unwrap().0.clone();
+        assert_eq!(doc_restored["spaces"][0]["tabs"][0]["root"], orig_root);
+
+        // F4: activate when doc_loaded == false must fail closed and clean up spawned terminal
+        snap.doc_loaded = false;
+        hub.core_client.set_snapshot_for_test(snap).await;
+        let act_err = hub
+            .handoff
+            .handle_peer_activate(
+                &hub,
+                "hoff_f4".into(),
+                json!({
+                    "destCwd": empty_repo.to_string_lossy(),
+                    "isGit": true,
+                    "launchArgv": [],
+                    "agent": "shell",
+                    "title": "T1",
+                    "spaceName": "Demo",
+                    "spaceFolder": empty_repo.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect_err("F4: activate without loaded doc must fail closed");
+        assert!(act_err.message.contains("not loaded") || act_err.message.contains("disconnected"));
+        let calls: Vec<String> = mock_state
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert!(calls.iter().any(|m| m == "terminal.kill"));
+        assert!(calls.iter().any(|m| m == "terminal.rm"));
+
+        // F5: verify view.target_tab_id.is_none() triggers Source A rollback even with commit_locked == true
+        let mut view_f5 = HandoffTransferView {
+            id: "hoff_f5".into(),
+            src_tab_id: "tb_f3".into(),
+            src_machine: "local".into(),
+            target_machine: "unreachable-b".into(),
+            commit_locked: true,
+            target_tab_id: None,
+            stage_idx: 3,
+            ..Default::default()
+        };
+        let sw_dir = transfer_work_dir(&hub.paths.state_dir, "hoff_f5");
+        fs::create_dir_all(&sw_dir).unwrap();
+        let cap_f5 = LocalCaptureState {
+            transfer_id: "hoff_f5".into(),
+            tab_id: "tb_f3".into(),
+            prev_doc_root: Some(orig_root.clone()),
+            ..Default::default()
+        };
+        fs::write(
+            sw_dir.join("source_capture.json"),
+            serde_json::to_vec(&cap_f5).unwrap(),
+        )
+        .unwrap();
+        mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"] = json!({ "mod": "dormant" });
+        let rt_f5 = Arc::new(TransferRuntime {
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            src_machine: "local".into(),
+            target_machine: "unreachable-b".into(),
+        });
+        hub.handoff
+            .handle_pipeline_failure(&hub, &mut view_f5, &rt_f5, "activate failed".into())
+            .await;
+        assert_eq!(view_f5.status, "failed");
+        assert_eq!(
+            mock_state.lock().unwrap().0["spaces"][0]["tabs"][0]["root"],
+            orig_root
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_gitignored_and_unpack_block_symlinks_and_windows_quotes_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let secret_dir = tmp.path().join("outside-secrets");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(secret_dir.join("id_rsa"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&secret_dir, repo.join("link_out")).unwrap();
+
+        let out_tgz = tmp.path().join("gi.tar.gz");
+        let packed = pack_selected_gitignored(
+            &repo,
+            &[
+                "link_out".into(),
+                "link_out/id_rsa".into(),
+                "../outside-secrets/id_rsa".into(),
+            ],
+            &out_tgz,
+        )
+        .unwrap();
+        assert!(
+            packed.is_none(),
+            "Symlink escape and traversal paths must never be packed"
+        );
+
+        // Verify unpack_tar_gz_safe refuses to overwrite an existing symlink
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let payload_src = tmp.path().join("payload.txt");
+        fs::write(&payload_src, b"GOOD").unwrap();
+        let tgz = tmp.path().join("ok.tar.gz");
+        stream::pack_tar_gz(
+            &[stream::ArchiveEntrySpec {
+                rel_path: "sub/evil.txt".into(),
+                src_path: payload_src,
+                mode: 0o600,
+            }],
+            &tgz,
+        )
+        .unwrap();
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        let target_victim = tmp.path().join("victim.txt");
+        fs::write(&target_victim, b"UNTOUCHED").unwrap();
+        std::os::unix::fs::symlink(&target_victim, dest.join("sub/evil.txt")).unwrap();
+        let err = stream::unpack_tar_gz_safe(&tgz, &dest, Some(0o600)).unwrap_err();
+        assert!(err.contains("symlink"));
+        assert_eq!(fs::read_to_string(&target_victim).unwrap(), "UNTOUCHED");
+
+        // Windows PowerShell argv quoting check
+        let ps = agents::format_windows_handoff_argv(
+            r"C:\Users\O'Brien\My Repo",
+            Some(&[
+                "claude".into(),
+                "--resume".into(),
+                "id with spaces; & $env:SECRET".into(),
+            ]),
+        );
+        assert_eq!(ps[0], "powershell.exe");
+        assert!(ps[4].contains("Set-Location -LiteralPath 'C:\\Users\\O''Brien\\My Repo'; & 'claude' '--resume' 'id with spaces; & $env:SECRET'"));
     }
 }

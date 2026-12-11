@@ -41,6 +41,7 @@ export default class KeepHandoff extends View {
   peerScroll!: ScrollHandle | null;
   _preflightSeq!: number;
   _lastTabId!: string | null;
+  _lastPreflightKey!: string | null;
   targetMachine!: string | null;
   preflight!: HandoffPreflightReport | null;
   preflightLoading!: boolean;
@@ -57,6 +58,7 @@ export default class KeepHandoff extends View {
     this.peerScroll = ScrollHandle.new();
     this._preflightSeq = 0;
     this._lastTabId = this.tabId();
+    this._lastPreflightKey = null;
     this.targetMachine = null;
     this.preflight = null;
     this.preflightLoading = false;
@@ -74,6 +76,9 @@ export default class KeepHandoff extends View {
     const firstOnline = candidates.find((c) => c.online) || candidates[0] || null;
     if (firstOnline) {
       this.targetMachine = firstOnline.key;
+      if (this._lastTabId) {
+        this._lastPreflightKey = `${this._lastTabId}::${firstOnline.key}`;
+      }
       this.refreshPreflight(cx);
     }
   }
@@ -179,6 +184,7 @@ export default class KeepHandoff extends View {
     const id = this.tabId();
     const target = this.targetMachine;
     if (!id || !target) return;
+    this._lastPreflightKey = `${id}::${target}`;
     const src = this.srcMachine(getState());
     const seq = ++this._preflightSeq;
     this.preflightLoading = true;
@@ -251,13 +257,14 @@ export default class KeepHandoff extends View {
       });
   }
 
-  render(_cx: Context): Element {
+  render(cx: Context): Element {
     return withFrameSnapshot(() => {
       const c = C();
       const st = getState();
       const id = this.tabId();
       if (id !== this._lastTabId) {
         this._lastTabId = id;
+        this._lastPreflightKey = null;
         this.preflight = null;
         this.preflightErr = null;
       }
@@ -269,6 +276,17 @@ export default class KeepHandoff extends View {
       if (!selectedCand && candidates.length > 0 && !this.preflightLoading) {
         const nextFirst = candidates.find((cand) => cand.online) || candidates[0];
         this.targetMachine = nextFirst.key;
+      }
+      const nextPfKey = id && this.targetMachine ? `${id}::${this.targetMachine}` : null;
+      if (
+        nextPfKey &&
+        nextPfKey !== this._lastPreflightKey &&
+        !this.preflightLoading &&
+        this._scope &&
+        !this._scope.closed
+      ) {
+        this._lastPreflightKey = nextPfKey;
+        this._scope.after(1, () => this.refreshPreflight(cx as KeepCx), cx as KeepCx);
       }
       const pf = this.preflight;
       const blockers = (pf?.issues || []).filter((iss) => iss.severity === "block");

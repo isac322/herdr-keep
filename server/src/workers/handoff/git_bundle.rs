@@ -72,6 +72,12 @@ pub fn is_sensitive_gitignored(rel_path: &str) -> bool {
         || leaf.starts_with("id_ed25519")
 }
 
+const GIT_NO_HOOKS_CONFIG: &str = if cfg!(windows) {
+    "core.hooksPath=NUL"
+} else {
+    "core.hooksPath=/dev/null"
+};
+
 fn run_git_env(
     dir: &Path,
     extra_env: &[(&str, &str)],
@@ -381,7 +387,7 @@ fn collect_untracked_empty_dirs(repo_dir: &Path) -> Vec<String> {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if let Ok(out) = run_git_blocking(
                 Some(repo_dir),
-                &["check-ignore", "-q", "--no-index", &rel_str],
+                &["check-ignore", "-q", "--no-index", "--", &rel_str],
                 Duration::from_secs(2),
             ) {
                 if out.status.success() {
@@ -410,6 +416,33 @@ impl Drop for RefCleanupGuard<'_> {
                 &[],
                 &["-c", "core.logAllRefUpdates=false", "update-ref", "-d", r],
             );
+        }
+    }
+}
+
+struct WorktreeCleanupGuard<'a> {
+    main_repo: &'a Path,
+    wt_dir: Option<PathBuf>,
+    created_branch: Option<String>,
+}
+
+impl Drop for WorktreeCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref wt) = self.wt_dir {
+            let wt_str = wt.to_string_lossy().into_owned();
+            if run_git_env(
+                self.main_repo,
+                &[],
+                &["worktree", "remove", "--force", "--", &wt_str],
+            )
+            .is_err()
+            {
+                let _ = fs::remove_dir_all(wt);
+                let _ = run_git_env(self.main_repo, &[], &["worktree", "prune"]);
+            }
+        }
+        if let Some(ref br) = self.created_branch {
+            let _ = run_git_env(self.main_repo, &[], &["branch", "-D", "--", br]);
         }
     }
 }
@@ -727,40 +760,63 @@ pub fn pack_selected_gitignored(
     if selected_paths.is_empty() {
         return Ok(None);
     }
+    let canon_repo = canonicalize_path_or_self(repo_dir);
     let mut specs = Vec::new();
     for raw in selected_paths {
-        let rel = raw.trim().replace('\\', "/");
-        if rel.is_empty() || is_auto_excluded_cache(&rel) {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || is_auto_excluded_cache(trimmed) {
             continue;
         }
-        let abs = repo_dir.join(rel.trim_end_matches('/'));
-        if abs.is_file() {
+        let Ok(safe_rel) = crate::workers::handoff::stream::validate_archive_rel_path(trimmed)
+        else {
+            continue;
+        };
+        let rel = safe_rel.to_string_lossy().replace('\\', "/");
+        if is_auto_excluded_cache(&rel) {
+            continue;
+        }
+        let abs = canon_repo.join(&safe_rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let canon_entry = canonicalize_path_or_self(&abs);
+        if !canon_entry.starts_with(&canon_repo) {
+            continue;
+        }
+        if meta.is_file() {
             specs.push(ArchiveEntrySpec {
                 rel_path: rel,
-                src_path: abs,
+                src_path: canon_entry,
                 mode: 0o600,
             });
-        } else if abs.is_dir() {
-            let mut stack = vec![(PathBuf::from(rel.trim_end_matches('/')), abs)];
+        } else if meta.is_dir() {
+            let mut stack = vec![(PathBuf::from(&rel), canon_entry)];
             while let Some((r, a)) = stack.pop() {
                 let Ok(rd) = fs::read_dir(&a) else {
                     continue;
                 };
                 for ent in rd.flatten() {
                     let p = ent.path();
-                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                    let Ok(emeta) = fs::symlink_metadata(&p) else {
                         continue;
                     };
-                    if meta.file_type().is_symlink() {
+                    if emeta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let canon_p = canonicalize_path_or_self(&p);
+                    if !canon_p.starts_with(&canon_repo) {
                         continue;
                     }
                     let next_r = r.join(ent.file_name());
-                    if meta.is_dir() {
-                        stack.push((next_r, p));
-                    } else if meta.is_file() {
+                    if emeta.is_dir() {
+                        stack.push((next_r, canon_p));
+                    } else if emeta.is_file() {
                         specs.push(ArchiveEntrySpec {
                             rel_path: next_r.to_string_lossy().replace('\\', "/"),
-                            src_path: p,
+                            src_path: canon_p,
                             mode: 0o600,
                         });
                     }
@@ -772,6 +828,20 @@ pub fn pack_selected_gitignored(
         return Ok(None);
     }
     pack_tar_gz(&specs, out_tgz).map(Some)
+}
+
+pub fn branch_ref_exists(main_repo: &Path, branch: &str) -> bool {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let ref_name = format!("refs/heads/{}", trimmed);
+    run_git_env(
+        main_repo,
+        &[],
+        &["show-ref", "--verify", "--quiet", &ref_name],
+    )
+    .is_ok()
 }
 
 pub fn list_checked_out_branches(main_repo: &Path) -> BTreeSet<String> {
@@ -832,9 +902,10 @@ pub fn restore_git_bundle_on_target(
             &[],
             &[
                 "-c",
-                "core.hooksPath=/dev/null",
+                GIT_NO_HOOKS_CONFIG,
                 "fetch",
                 "--no-tags",
+                "--",
                 &bp_str,
                 &refspec,
             ],
@@ -865,6 +936,12 @@ pub fn restore_git_bundle_on_target(
         manifest.head_sha.clone()
     };
 
+    let mut wt_cleanup = WorktreeCleanupGuard {
+        main_repo,
+        wt_dir: None,
+        created_branch: None,
+    };
+
     let wt_dir = if let Some(existing) =
         reuse_clean_existing.filter(|p| is_clean_existing_worktree(p))
     {
@@ -873,7 +950,7 @@ pub fn restore_git_bundle_on_target(
             &[],
             &[
                 "-c",
-                "core.hooksPath=/dev/null",
+                GIT_NO_HOOKS_CONFIG,
                 "checkout",
                 "--detach",
                 &head_target,
@@ -882,11 +959,10 @@ pub fn restore_git_bundle_on_target(
         .or_else(|_| {
             run_git_env(
                 existing,
-                &[],
+                &[("GIT_LFS_SKIP_SMUDGE", "1")],
                 &[
                     "-c",
-                    "core.hooksPath=/dev/null",
-                    "GIT_LFS_SKIP_SMUDGE=1",
+                    GIT_NO_HOOKS_CONFIG,
                     "checkout",
                     "--detach",
                     &head_target,
@@ -913,9 +989,11 @@ pub fn restore_git_bundle_on_target(
             .branch
             .as_deref()
             .map(str::trim)
-            .filter(|b| !b.is_empty() && *b != "HEAD");
+            .filter(|b| !b.is_empty() && *b != "HEAD" && !b.starts_with('-'));
+        let mut created_br: Option<String> = None;
         let add_res = if let Some(br) = desired_branch {
-            let target_branch = if checked_out.contains(br) {
+            let mut target_branch = if checked_out.contains(br) || branch_ref_exists(main_repo, br)
+            {
                 let short = &manifest.transfer_id[..manifest.transfer_id.len().min(6)];
                 let clean_src: String = src_machine
                     .chars()
@@ -931,51 +1009,75 @@ pub fn restore_git_bundle_on_target(
             } else {
                 br.to_string()
             };
-            run_git_env(
+            let mut suffix = 1u32;
+            while checked_out.contains(&target_branch)
+                || branch_ref_exists(main_repo, &target_branch)
+            {
+                target_branch = format!(
+                    "{}-from-{}",
+                    br,
+                    &manifest.transfer_id[..manifest.transfer_id.len().min(6)]
+                );
+                if suffix > 1 {
+                    target_branch = format!("{}-{}", target_branch, suffix);
+                }
+                suffix += 1;
+            }
+            let r = run_git_env(
                 main_repo,
                 &[],
                 &[
                     "-c",
-                    "core.hooksPath=/dev/null",
+                    GIT_NO_HOOKS_CONFIG,
                     "worktree",
                     "add",
-                    "-B",
+                    "-b",
                     &target_branch,
+                    "--",
                     &target_str,
                     &head_target,
                 ],
-            )
+            );
+            if r.is_ok() {
+                created_br = Some(target_branch);
+            }
+            r
         } else {
             run_git_env(
                 main_repo,
                 &[],
                 &[
                     "-c",
-                    "core.hooksPath=/dev/null",
+                    GIT_NO_HOOKS_CONFIG,
                     "worktree",
                     "add",
                     "--detach",
+                    "--",
                     &target_str,
                     &head_target,
                 ],
             )
         };
         if let Err(err1) = add_res {
+            created_br = None;
             run_git_env(
                 main_repo,
                 &[("GIT_LFS_SKIP_SMUDGE", "1")],
                 &[
                     "-c",
-                    "core.hooksPath=/dev/null",
+                    GIT_NO_HOOKS_CONFIG,
                     "worktree",
                     "add",
                     "--detach",
+                    "--",
                     &target_str,
                     &head_target,
                 ],
             )
             .map_err(|_| err1)?;
         }
+        wt_cleanup.wt_dir = Some(target_wt.clone());
+        wt_cleanup.created_branch = created_br;
         target_wt
     };
 
@@ -986,7 +1088,7 @@ pub fn restore_git_bundle_on_target(
             &[],
             &[
                 "-c",
-                "core.hooksPath=/dev/null",
+                GIT_NO_HOOKS_CONFIG,
                 "read-tree",
                 "--reset",
                 "-u",
@@ -999,13 +1101,7 @@ pub fn restore_git_bundle_on_target(
         run_git_env(
             &wt_dir,
             &[],
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "read-tree",
-                "--reset",
-                &idx_ref,
-            ],
+            &["-c", GIT_NO_HOOKS_CONFIG, "read-tree", "--reset", &idx_ref],
         )?;
     }
     if manifest.has_untracked_ref {
@@ -1041,6 +1137,8 @@ pub fn restore_git_bundle_on_target(
             let _ = unpack_tar_gz_safe(tgz, &wt_dir, Some(0o600))?;
         }
     }
+    wt_cleanup.wt_dir = None;
+    wt_cleanup.created_branch = None;
     Ok(wt_dir)
 }
 

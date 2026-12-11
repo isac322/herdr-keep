@@ -15897,6 +15897,16 @@ assert.equal(
       if ("rounded_full" in (n._meta?.props || {}) && n._meta?.props?.bg) tstInfoDots.push(n._meta.props.bg);
     });
     assert.ok(tstInfoDots.includes(core.C().accent), "28f: handoff_info toast renders Option A blue c.accent dot");
+    assert.equal(
+      core.resolveHandoffTabKey("server-b", "tb-remote-1"),
+      "server-b/tb-remote-1",
+      "28f: remote handoff target scopes tab ID with machine prefix"
+    );
+    assert.equal(
+      core.resolveHandoffTabKey("local", "tb-local-1"),
+      "tb-local-1",
+      "28f: local handoff target keeps bare tab ID"
+    );
     host.props = originalProps;
 
     console.log("PASS (29): Cross-Machine Session Handoff UI/UX & 0-leak ScrollHandle contracts");

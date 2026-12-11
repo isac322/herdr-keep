@@ -22,6 +22,7 @@ import {
   resumeThread,
   deleteThread,
   selectThread,
+  resolveHandoffTabKey,
   getActiveHandoffForTab,
   getHandoffTransfer,
   handoffCancel,
@@ -614,7 +615,9 @@ export default class KeepDormant extends View {
                             variant: "primary",
                             size: "sm",
                             onClick: () => {
-                              if (backup?.toTabId) selectThread(backup.toTabId);
+                              if (backup?.toTabId) {
+                                selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
+                              }
                             },
                           })
                         )

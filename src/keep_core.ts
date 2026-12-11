@@ -4409,7 +4409,7 @@ export function applySessionIntentToView(
   nowMs = Date.now(),
   patchHint?: Record<string, any> | null
 ): SessionView {
-  let next: SessionView = { ...base };
+  const next: SessionView = { ...base };
   switch (intent.kind) {
     case "pin": {
       if (intent.pinned) {
@@ -4702,6 +4702,14 @@ function resolveDaemonTarget(machine: string | null = null): { machine: string }
 function remoteScopedTabKey(machine: string | null | undefined, rawTabId: string): string {
   if (!machine || !rawTabId || String(rawTabId).includes("/")) return rawTabId;
   return `${machine}/${rawTabId}`;
+}
+
+export function resolveHandoffTabKey(machine: string | null | undefined, rawTabId: string | null | undefined): string {
+  const tid = String(rawTabId || "").trim();
+  if (!tid || tid.includes("/")) return tid;
+  const m = String(machine || "").trim();
+  if (!m || m === "local") return tid;
+  return remoteScopedTabKey(m, tid);
 }
 
 function wireTabIdForMachine(tabId: string, machine: string | null = null): string {
@@ -13669,10 +13677,12 @@ function applyHandoffUpdatedEvent(tr: HandoffTransferView): void {
   _handoffNotifiedIds.add(tr.id);
 
   const focusTab = typeof focused === "function" ? focused()?.tab : null;
-  const targetTab = tr.targetTabId || tr.srcTabId;
+  const targetTabRaw = tr.targetTabId || tr.srcTabId;
+  const targetTab = resolveHandoffTabKey(tr.targetTabId ? tr.targetMachine : tr.srcMachine, targetTabRaw);
+  const srcTab = resolveHandoffTabKey(tr.srcMachine, tr.srcTabId);
   if (tr.status === "completed") {
     const isInfo = Boolean(tr.usedFallback);
-    if (focusTab && focusTab === targetTab && hostWindow()?.active !== false) return;
+    if (focusTab && (focusTab === targetTab || focusTab === targetTabRaw) && hostWindow()?.active !== false) return;
     notify({
       title: isInfo
         ? t("toast.handoffInfo", { target: tr.targetMachine })
@@ -13693,9 +13703,9 @@ function applyHandoffUpdatedEvent(tr: HandoffTransferView): void {
       title: t("toast.handoffFailed", { target: tr.targetMachine }),
       body: tr.failReason || tr.title,
       level: "error",
-      action: { name: "tab.select", args: { id: tr.srcTabId } },
+      action: srcTab ? { name: "tab.select", args: { id: srcTab } } : undefined,
       keep: {
-        tabId: tr.srcTabId,
+        tabId: srcTab,
         handoffStatus: "handoff_failed",
         transferId: tr.id,
         targetMachine: tr.targetMachine,

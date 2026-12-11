@@ -1,3 +1,5 @@
+use crate::config::write_atomic_private;
+use crate::domain::path::clean_display_path;
 use crate::protocol::domain::AgentRuntimeInfo;
 use crate::workers::handoff::git_bundle::{ensure_git_info_exclude, git_stdout};
 use crate::workers::handoff::stream::{pack_tar_gz, unpack_tar_gz_safe, ArchiveEntrySpec};
@@ -51,7 +53,7 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn current_os_name() -> String {
@@ -392,7 +394,8 @@ pub fn transform_claude_jsonl(
     if let Some(parent) = dst_jsonl.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
     }
-    fs::write(dst_jsonl, format!("{}\n", out_lines.join("\n")))
+    let body = format!("{}\n", out_lines.join("\n"));
+    write_atomic_private(dst_jsonl, body.as_bytes())
         .map_err(|e| format!("write claude jsonl {}: {}", dst_jsonl.display(), e))?;
     Ok((
         plan_slugs.into_iter().collect(),
@@ -484,7 +487,8 @@ pub fn rewrite_codex_rollout(
     if let Some(parent) = dst_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
     }
-    fs::write(dst_path, format!("{}\n", lines.join("\n")))
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_private(dst_path, body.as_bytes())
         .map_err(|e| format!("write codex rollout {}: {}", dst_path.display(), e))?;
     Ok(())
 }
@@ -1045,9 +1049,9 @@ pub fn materialize_agent_on_target(
         }
         let hpath = handoff_dir.join("HANDOFF.md");
         let tpath = handoff_dir.join("transcript.md");
-        fs::write(&hpath, &manifest.handoff_md)
+        write_atomic_private(&hpath, manifest.handoff_md.as_bytes())
             .map_err(|e| format!("write {}: {}", hpath.display(), e))?;
-        fs::write(&tpath, &manifest.transcript_md)
+        write_atomic_private(&tpath, manifest.transcript_md.as_bytes())
             .map_err(|e| format!("write {}: {}", tpath.display(), e))?;
         Ok(hpath)
     };
@@ -1393,33 +1397,35 @@ fn build_fallback_launch_argv(
     wrap_unix_win(dest_cwd, agent_argv)
 }
 
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn format_windows_handoff_argv(cwd: &str, agent_argv: Option<&[String]>) -> Vec<String> {
+    let cd_stmt = format!("Set-Location -LiteralPath {}", ps_single_quote(cwd));
+    let script = match agent_argv {
+        Some(a) if !a.is_empty() => {
+            let mut invoke = format!("& {}", ps_single_quote(&a[0]));
+            for arg in &a[1..] {
+                invoke.push(' ');
+                invoke.push_str(&ps_single_quote(arg));
+            }
+            format!("{}; {}", cd_stmt, invoke)
+        }
+        _ => cd_stmt,
+    };
+    vec![
+        "powershell.exe".into(),
+        "-NoLogo".into(),
+        "-NoExit".into(),
+        "-Command".into(),
+        script,
+    ]
+}
+
 pub fn wrap_unix_win(cwd: &str, agent_argv: Option<Vec<String>>) -> Vec<String> {
     if cfg!(windows) {
-        let cmd = match agent_argv {
-            Some(a) => a.join(" "),
-            None => String::new(),
-        };
-        if cmd.is_empty() {
-            vec![
-                "powershell.exe".into(),
-                "-NoLogo".into(),
-                "-NoExit".into(),
-                "-Command".into(),
-                format!("Set-Location -LiteralPath '{}'", cwd.replace('\'', "''")),
-            ]
-        } else {
-            vec![
-                "powershell.exe".into(),
-                "-NoLogo".into(),
-                "-NoExit".into(),
-                "-Command".into(),
-                format!(
-                    "Set-Location -LiteralPath '{}'; {}",
-                    cwd.replace('\'', "''"),
-                    cmd
-                ),
-            ]
-        }
+        format_windows_handoff_argv(cwd, agent_argv.as_deref())
     } else {
         let mut argv = vec![
             "sh".into(),
@@ -1457,10 +1463,8 @@ pub fn fallback_discover_transcript(
     transcript_id: &str,
 ) -> Option<(String, String)> {
     let home = home_dir();
-    let canon_cwd = fs::canonicalize(cwd)
-        .unwrap_or_else(|_| PathBuf::from(cwd))
-        .to_string_lossy()
-        .into_owned();
+    let canon_cwd =
+        clean_display_path(&fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd)));
     match agent {
         "claude" => {
             let dir = claude_config_dir()
@@ -1575,10 +1579,8 @@ pub fn find_omp_transcript_in_home(
     cwd: &str,
     transcript_id: &str,
 ) -> Option<(String, String)> {
-    let canon_cwd = fs::canonicalize(cwd)
-        .unwrap_or_else(|_| PathBuf::from(cwd))
-        .to_string_lossy()
-        .into_owned();
+    let canon_cwd =
+        clean_display_path(&fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd)));
     let dirs = omp_session_dirs(home, &canon_cwd);
     let newest = find_newest_jsonl_in_dirs(&dirs)?;
     let sid = Path::new(&newest)
