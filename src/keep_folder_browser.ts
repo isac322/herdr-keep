@@ -18,6 +18,8 @@ import {
   normalizeKey,
   trackInputFocus,
   flexTruncateText,
+  qaVirtualList,
+  setQaScopeMeta,
   scheduleSafeTimer,
   setRememberedBrowsePath,
 } from "./keep_core.ts";
@@ -636,6 +638,7 @@ export class FolderBrowserController {
             )
             .child(
               zedInputField(c, this.pathInput, cx, {
+                id: "fb-path-input",
                 quiet: true,
                 flex: true,
                 px: 8,
@@ -832,8 +835,23 @@ export class FolderBrowserController {
                   .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
               )
             )
-            .when(showList, (el) =>
-              el
+            .when(showList, (el) => {
+              const onDirSelect = (key: string, c2: any) => {
+                if (key === "__LOAD_MORE__") {
+                  c2?.spawn?.(async (c3: any) => this.loadMore(c3));
+                } else if (key) {
+                  this._triggerNavigate(key, c2);
+                }
+              };
+              qaVirtualList(
+                "fb-dir-list",
+                displayItems.map((d, i) => ({ key: d.path || String(i), id: d.path, label: d.name })),
+                {
+                  onSelect: (val, c2) => onDirSelect(String(val ?? ""), c2),
+                }
+              );
+              setQaScopeMeta(this._scope, { busy: Boolean(this.showLoading) });
+              return el
                 .child(
                   v_virtual_list(
                     "fb-dir-list",
@@ -904,16 +922,10 @@ export class FolderBrowserController {
                   )
                     .size_full()
                     .opacity(this.showLoading ? 0.55 : 1)
-                    .on_item_click((key, c2) => {
-                      if (key === "__LOAD_MORE__") {
-                        c2.spawn(async (c3) => this.loadMore(c3));
-                      } else if (key) {
-                        this._triggerNavigate(key, c2);
-                      }
-                    })
+                    .on_item_click(onDirSelect)
                 )
-                .child(Scrollbar.vertical("fb-dir-list").viewport_from_layout().absolute().inset_0())
-            )
+                .child(Scrollbar.vertical("fb-dir-list").viewport_from_layout().absolute().inset_0());
+            })
         )
         // Clean Flush Footer
         .child(

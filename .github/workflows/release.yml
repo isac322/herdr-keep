@@ -203,6 +203,7 @@ jobs:
           mkdir -p dist/herdr-keep/src dist/herdr-keep/mods
           cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
           cp dist/src/*.js dist/herdr-keep/src/
+          rm -f dist/herdr-keep/src/keep_ui_bridge.js
           cp -R src/icons dist/herdr-keep/src/
           for m in dist/mods/*; do
             name=$(basename "$m")

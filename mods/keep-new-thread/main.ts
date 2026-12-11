@@ -55,6 +55,9 @@ import {
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
   t,
+  qaNode,
+  qaScroll,
+  setQaScopeMeta,
   withFrameSnapshot,
   type UnifiedBinding,
   type UnifiedProject,
@@ -108,15 +111,18 @@ export default class KeepNewThread extends View {
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-new-thread",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
-      this._scope = null;
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
     }
     this._keepLayoutRequired = false;
-    this._scope = createViewScope(this, cx);
     this.listScroll = ScrollHandle.new();
     this._submitting = false;
     this._seedGen = 0;
@@ -613,6 +619,7 @@ export default class KeepNewThread extends View {
       const c = C();
       const showFavicons = getSettings().showRepoFavicons !== false;
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+        setQaScopeMeta(this._scope, { busy: false });
         return renderKeepLayoutRequiredDialog(c, {
           id: "nt-keep-required",
           title: t("palette.newThread"),
@@ -620,6 +627,8 @@ export default class KeepNewThread extends View {
           onClose: () => closeOverlay(props()?.overlay),
         });
       }
+      setQaScopeMeta(this._scope, { busy: Boolean(this._submitting || this.branchesLoading) });
+      qaScroll("nt-list", this.listScroll);
       const st = getState();
       const filtered = this.getTargetItems();
       const noMatches = filtered.length === 0;
@@ -714,6 +723,7 @@ export default class KeepNewThread extends View {
               // 1. Flush Command Search Header (Monotone Step Bleed)
               .child(
                 zedInputBar(c, {
+                  id: "nt-search-bar",
                   input: this.searchInput,
                   cx,
                   h: 36,
@@ -759,6 +769,7 @@ export default class KeepNewThread extends View {
               // 2. Borderless Project List + Flush Add Project Row
               .child(
                 v_flex()
+                  .id("nt-list")
                   .flex_1()
                   .min_h(0)
                   .overflow_y_scrollbar()
@@ -811,6 +822,19 @@ export default class KeepNewThread extends View {
                           : null;
                       const label = item.isScratch ? t("common.noProject") : item.name;
                       const rowBg = on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000";
+                      qaNode({
+                        id: rowId,
+                        role: "row",
+                        label,
+                        selected: on,
+                        handlers: {
+                          onClick: (_act, c2) => this.selectItem(item, c2),
+                          onDoubleClick: (_act, c2) => {
+                            this.selectItem(item, c2);
+                            this.triggerSubmit(c2);
+                          },
+                        },
+                      });
 
                       return h_flex()
                         .id(rowId)
@@ -886,29 +910,42 @@ export default class KeepNewThread extends View {
                     })
                   )
                   .child(
-                    h_flex()
-                      .id("nt-add-proj-link")
-                      .w_full()
-                      .flex_none()
-                      .h(32)
-                      .px(11)
-                      .bg(filtered.length % 2 === 1 ? c.rowAlt : "#00000000")
-                      .items_center()
-                      .gap(8)
-                      .cursor_pointer()
-                      .hover((sh) => sh.bg(c.hover))
-                      .on_click(() => {
-                        closeOverlay(props()?.overlay);
-                        openNewProjectDialog({});
-                      })
-                      .child(svg(I("plus")).w(14).h(14).text_color(c.dim))
-                      .child(
-                        div()
-                          .text_size(UI.fsControl)
-                          .font_medium()
-                          .text_color(c.muted)
-                          .child(t("newThread.addProjectRow"))
-                      )
+                    (() => {
+                      qaNode({
+                        id: "nt-add-proj-link",
+                        role: "button",
+                        label: t("newThread.addProjectRow"),
+                        handlers: {
+                          onClick: () => {
+                            closeOverlay(props()?.overlay);
+                            openNewProjectDialog({});
+                          },
+                        },
+                      });
+                      return h_flex()
+                        .id("nt-add-proj-link")
+                        .w_full()
+                        .flex_none()
+                        .h(32)
+                        .px(11)
+                        .bg(filtered.length % 2 === 1 ? c.rowAlt : "#00000000")
+                        .items_center()
+                        .gap(8)
+                        .cursor_pointer()
+                        .hover((sh) => sh.bg(c.hover))
+                        .on_click(() => {
+                          closeOverlay(props()?.overlay);
+                          openNewProjectDialog({});
+                        })
+                        .child(svg(I("plus")).w(14).h(14).text_color(c.dim))
+                        .child(
+                          div()
+                            .text_size(UI.fsControl)
+                            .font_medium()
+                            .text_color(c.muted)
+                            .child(t("newThread.addProjectRow"))
+                        );
+                    })()
                   )
               )
               // 3. Zero-Shift Locked 2-Band Bottom Dock (Fixed 32px Band 1 + Fixed 36px Band 2)
@@ -935,6 +972,22 @@ export default class KeepNewThread extends View {
                             const bName = String(b?.name || "").trim();
                             const activePick = this.branchInput.value().trim() === bName;
                             const isRemote = b?.kind === "remote" || Boolean(b?.remote);
+                            qaNode({
+                              id: `nt-branch-opt-${bIdx}`,
+                              role: "button",
+                              label: bName,
+                              selected: activePick,
+                              handlers: {
+                                onClick: (_act, c2) => {
+                                  this.branchInput.set_value(bName);
+                                  setInputFocusTracked(this.branchInput, true);
+                                  setInputFocusTracked(this.searchInput, false);
+                                  this.branchInput.focus();
+                                  this.error = null;
+                                  c2?.notify?.();
+                                },
+                              },
+                            });
                             return h_flex()
                               .id(`nt-branch-opt-${bIdx}`)
                               .flex_none()
@@ -1001,44 +1054,60 @@ export default class KeepNewThread extends View {
                               .relative()
                               .flex_none()
                               .child(
-                                h_flex()
-                                  .id("nt-machine-toggle")
-                                  .w(120)
-                                  .h(22)
-                                  .px(6)
-                                  .gap(5)
-                                  .items_center()
-                                  .justify_between()
-                                  .bg(c.chrome)
-                                  .cursor_pointer()
-                                  .hover((sh) => sh.bg(c.hover))
-                                  .on_click((_e, c2) => {
-                                    this.showMachines = !this.showMachines;
-                                    this.showBasePicker = false;
-                                    this.showAgents = false;
-                                    c2.notify();
-                                  })
-                                  .child(
-                                    h_flex()
-                                      .flex_1()
-                                      .min_w(0)
-                                      .gap(4)
-                                      .items_center()
-                                      .child(
-                                        svg(I(this.machine ? "server" : "monitor"))
-                                          .w(11)
-                                          .h(11)
-                                          .flex_none()
-                                          .text_color(c.muted)
-                                      )
-                                      .child(
-                                        flexTruncateText(formatHostLabel(this.machine), {
-                                          size: UI.fsMeta,
-                                          color: getMachineHealth(this.machine).online ? c.fg : c.blocked,
-                                        })
-                                      )
-                                  )
-                                  .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim))
+                                (() => {
+                                  qaNode({
+                                    id: "nt-machine-toggle",
+                                    role: "button",
+                                    label: formatHostLabel(this.machine),
+                                    meta: { expanded: this.showMachines },
+                                    handlers: {
+                                      onClick: (_act, c2) => {
+                                        this.showMachines = !this.showMachines;
+                                        this.showBasePicker = false;
+                                        this.showAgents = false;
+                                        c2.notify();
+                                      },
+                                    },
+                                  });
+                                  return h_flex()
+                                    .id("nt-machine-toggle")
+                                    .w(120)
+                                    .h(22)
+                                    .px(6)
+                                    .gap(5)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(c.chrome)
+                                    .cursor_pointer()
+                                    .hover((sh) => sh.bg(c.hover))
+                                    .on_click((_e, c2) => {
+                                      this.showMachines = !this.showMachines;
+                                      this.showBasePicker = false;
+                                      this.showAgents = false;
+                                      c2.notify();
+                                    })
+                                    .child(
+                                      h_flex()
+                                        .flex_1()
+                                        .min_w(0)
+                                        .gap(4)
+                                        .items_center()
+                                        .child(
+                                          svg(I(this.machine ? "server" : "monitor"))
+                                            .w(11)
+                                            .h(11)
+                                            .flex_none()
+                                            .text_color(c.muted)
+                                        )
+                                        .child(
+                                          flexTruncateText(formatHostLabel(this.machine), {
+                                            size: UI.fsMeta,
+                                            color: getMachineHealth(this.machine).online ? c.fg : c.blocked,
+                                          })
+                                        )
+                                    )
+                                    .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim));
+                                })()
                               )
                               .when(this.showMachines && Boolean(selectedItem?.bindings?.length), (e2) =>
                                 e2.child(
@@ -1060,6 +1129,17 @@ export default class KeepNewThread extends View {
                                             (selectedItem!.bindings || []).map((bd) => {
                                               const onB = bd.bindingKey === this.selectedBindingKey;
                                               const bdOnline = getMachineHealth(bd.machine).online;
+                                              const bdLabel = formatBindingLabel(bd, selectedItem!.bindings || []);
+                                              qaNode({
+                                                id: `nt-bd-${bd.bindingKey}`,
+                                                role: "row",
+                                                label: bdLabel,
+                                                selected: onB,
+                                                handlers: {
+                                                  onClick: (_act, c2) =>
+                                                    this.applyBindingForProject(selectedItem!.key, bd, c2),
+                                                },
+                                              });
                                               return h_flex()
                                                 .id(`nt-bd-${bd.bindingKey}`)
                                                 .w_full()
@@ -1108,35 +1188,53 @@ export default class KeepNewThread extends View {
                               .relative()
                               .flex_none()
                               .child(
-                                h_flex()
-                                  .id("nt-base-toggle")
-                                  .h(22)
-                                  .px(6)
-                                  .gap(4)
-                                  .items_center()
-                                  .bg(c.chrome)
-                                  .cursor_pointer()
-                                  .hover((sh) => sh.bg(c.hover))
-                                  .on_click((_e, c2) => {
-                                    this.showBasePicker = !this.showBasePicker;
-                                    this.showMachines = false;
-                                    this.showAgents = false;
-                                    c2.notify();
-                                  })
-                                  .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom")))
-                                  .child(
-                                    flexTruncateText(
-                                      this.baseRef
-                                        ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
-                                        : this.defaultBranch || "HEAD",
-                                      {
-                                        size: UI.fsMeta,
-                                        color: c.fg,
-                                        maxW: 110,
-                                      }
+                                (() => {
+                                  qaNode({
+                                    id: "nt-base-toggle",
+                                    role: "button",
+                                    label: this.baseRef
+                                      ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
+                                      : this.defaultBranch || "HEAD",
+                                    meta: { expanded: this.showBasePicker },
+                                    handlers: {
+                                      onClick: (_act, c2) => {
+                                        this.showBasePicker = !this.showBasePicker;
+                                        this.showMachines = false;
+                                        this.showAgents = false;
+                                        c2.notify();
+                                      },
+                                    },
+                                  });
+                                  return h_flex()
+                                    .id("nt-base-toggle")
+                                    .h(22)
+                                    .px(6)
+                                    .gap(4)
+                                    .items_center()
+                                    .bg(c.chrome)
+                                    .cursor_pointer()
+                                    .hover((sh) => sh.bg(c.hover))
+                                    .on_click((_e, c2) => {
+                                      this.showBasePicker = !this.showBasePicker;
+                                      this.showMachines = false;
+                                      this.showAgents = false;
+                                      c2.notify();
+                                    })
+                                    .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom")))
+                                    .child(
+                                      flexTruncateText(
+                                        this.baseRef
+                                          ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
+                                          : this.defaultBranch || "HEAD",
+                                        {
+                                          size: UI.fsMeta,
+                                          color: c.fg,
+                                          maxW: 110,
+                                        }
+                                      )
                                     )
-                                  )
-                                  .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim))
+                                    .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim));
+                                })()
                               )
                               .when(this.showBasePicker, (e2) => {
                                 const nameCounts = new Map<string, number>();
@@ -1192,6 +1290,19 @@ export default class KeepNewThread extends View {
                                           .children(
                                             opts.map((optR) => {
                                               const onR = activeVal === optR.value || activeVal === optR.label;
+                                              qaNode({
+                                                id: `nt-br-${optR.id}`,
+                                                role: "row",
+                                                label: optR.label,
+                                                selected: onR,
+                                                handlers: {
+                                                  onClick: (_act, c2) => {
+                                                    this.baseRef = optR.value;
+                                                    this.showBasePicker = false;
+                                                    c2.notify();
+                                                  },
+                                                },
+                                              });
                                               return h_flex()
                                                 .id(`nt-br-${optR.id}`)
                                                 .w_full()
@@ -1219,6 +1330,7 @@ export default class KeepNewThread extends View {
                           )
                           .child(
                             zedInputField(c, this.branchInput, cx, {
+                              id: "nt-branch-input",
                               flex: true,
                               h: 22,
                               px: 6,
@@ -1239,8 +1351,21 @@ export default class KeepNewThread extends View {
                                 machineOpts.map((m) => {
                                   const on = (this.machine ?? null) === m.name;
                                   const icon = m.name ? "server" : "monitor";
+                                  const mId = `nt-m-${m.name || "local"}`;
+                                  qaNode({
+                                    id: mId,
+                                    role: "tab",
+                                    label: formatHostLabel(m.name),
+                                    selected: on,
+                                    handlers: {
+                                      onClick: (_act, c2) => {
+                                        this.selectMachine(m.name, c2);
+                                        this.searchInput.focus();
+                                      },
+                                    },
+                                  });
                                   return h_flex()
-                                    .id(`nt-m-${m.name || "local"}`)
+                                    .id(mId)
                                     .h(22)
                                     .px(7)
                                     .gap(4)
@@ -1342,43 +1467,58 @@ export default class KeepNewThread extends View {
                       .items_center()
                       // Slot 1: Fixed 140px Agent Dropdown Trigger
                       .child(
-                        h_flex()
-                          .id("nt-agent-toggle")
-                          .flex_none()
-                          .w(140)
-                          .h_full()
-                          .px(10)
-                          .gap(6)
-                          .items_center()
-                          .justify_between()
-                          .bg(this.showAgents ? c.selected : c.raised)
-                          .cursor_pointer()
-                          .hover((sh) => {
-                            if (!this.showAgents) sh.bg(c.hover);
-                          })
-                          .on_click((_e, c2) => {
-                            this.showAgents = !this.showAgents;
-                            if (!this.showAgents) this.searchInput.focus();
-                            c2.notify();
-                          })
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(6)
-                              .items_center()
-                              .child(renderAgentIcon(curDef, 14, { c }))
-                              .child(
-                                flexTruncateText(curDef.name, { size: UI.fsControl, weight: "medium", color: c.fg })
-                              )
-                          )
-                          .child(
-                            svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
-                              .w(11)
-                              .h(11)
-                              .flex_none()
-                              .text_color(c.dim)
-                          )
+                        (() => {
+                          qaNode({
+                            id: "nt-agent-toggle",
+                            role: "button",
+                            label: curDef.name,
+                            meta: { expanded: this.showAgents },
+                            handlers: {
+                              onClick: (_act, c2) => {
+                                this.showAgents = !this.showAgents;
+                                if (!this.showAgents) this.searchInput.focus();
+                                c2.notify();
+                              },
+                            },
+                          });
+                          return h_flex()
+                            .id("nt-agent-toggle")
+                            .flex_none()
+                            .w(140)
+                            .h_full()
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .justify_between()
+                            .bg(this.showAgents ? c.selected : c.raised)
+                            .cursor_pointer()
+                            .hover((sh) => {
+                              if (!this.showAgents) sh.bg(c.hover);
+                            })
+                            .on_click((_e, c2) => {
+                              this.showAgents = !this.showAgents;
+                              if (!this.showAgents) this.searchInput.focus();
+                              c2.notify();
+                            })
+                            .child(
+                              h_flex()
+                                .flex_1()
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .child(renderAgentIcon(curDef, 14, { c }))
+                                .child(
+                                  flexTruncateText(curDef.name, { size: UI.fsControl, weight: "medium", color: c.fg })
+                                )
+                            )
+                            .child(
+                              svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
+                                .w(11)
+                                .h(11)
+                                .flex_none()
+                                .text_color(c.dim)
+                            );
+                        })()
                       )
                       // Slot 2: Fixed 136px Local | Worktree Toggle (always mounted, disabled in place when !worktreeAllowed)
                       .child(
@@ -1398,6 +1538,36 @@ export default class KeepNewThread extends View {
                               { value: "worktree", label: t("newThread.modeWorktreeShort") },
                             ].map((opt) => {
                               const on = activeWorktreeMode === opt.value;
+                              qaNode({
+                                id: `nt-mode-${opt.value}`,
+                                role: "tab",
+                                label: opt.label,
+                                selected: on && worktreeAllowed,
+                                enabled: Boolean(worktreeAllowed),
+                                handlers: {
+                                  onClick: (_act, c2) => {
+                                    if (!worktreeAllowed) return;
+                                    this.worktreeMode = opt.value;
+                                    if (
+                                      !isScratch &&
+                                      this.folder &&
+                                      (opt.value === "local" || opt.value === "worktree")
+                                    ) {
+                                      setRememberedWorktreeMode(this.machine, this.folder, opt.value);
+                                    }
+                                    if (opt.value === "worktree") {
+                                      setInputFocusTracked(this.branchInput, true);
+                                      setInputFocusTracked(this.searchInput, false);
+                                      this.branchInput.focus();
+                                    } else {
+                                      setInputFocusTracked(this.searchInput, true);
+                                      setInputFocusTracked(this.branchInput, false);
+                                      this.searchInput.focus();
+                                    }
+                                    c2.notify();
+                                  },
+                                },
+                              });
                               return h_flex()
                                 .id(`nt-mode-${opt.value}`)
                                 .w(68)
@@ -1464,17 +1634,31 @@ export default class KeepNewThread extends View {
           .when(this.showAgents, (el) =>
             el
               .child(
-                div()
-                  .id("nt-agent-backdrop")
-                  .absolute()
-                  .top(0)
-                  .left(0)
-                  .size_full()
-                  .on_click((_e, c2) => {
-                    this.showAgents = false;
-                    this.searchInput.focus();
-                    c2.notify();
-                  })
+                (() => {
+                  qaNode({
+                    id: "nt-agent-backdrop",
+                    role: "button",
+                    label: "Close agent menu",
+                    handlers: {
+                      onClick: (_act, c2) => {
+                        this.showAgents = false;
+                        this.searchInput.focus();
+                        c2.notify();
+                      },
+                    },
+                  });
+                  return div()
+                    .id("nt-agent-backdrop")
+                    .absolute()
+                    .top(0)
+                    .left(0)
+                    .size_full()
+                    .on_click((_e, c2) => {
+                      this.showAgents = false;
+                      this.searchInput.focus();
+                      c2.notify();
+                    });
+                })()
               )
               .child(
                 div()
@@ -1503,6 +1687,20 @@ export default class KeepNewThread extends View {
                               tint: true,
                               color: c.muted,
                             };
+                            qaNode({
+                              id: `nt-ag-${k}`,
+                              role: "row",
+                              label: def.name,
+                              selected: on,
+                              handlers: {
+                                onClick: (_act, c2) => {
+                                  this.agent = k;
+                                  this.showAgents = false;
+                                  this.searchInput.focus();
+                                  c2.notify();
+                                },
+                              },
+                            });
                             return h_flex()
                               .id(`nt-ag-${k}`)
                               .w_full()
@@ -1555,6 +1753,6 @@ export default class KeepNewThread extends View {
               )
           ),
       });
-    });
+    }, this._scope);
   }
 }

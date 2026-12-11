@@ -3,9 +3,9 @@ FROM oven/bun:1.4.5-debian
 ENV DEBIAN_FRONTEND=noninteractive
 
 ARG TARGETARCH
-ARG HERDR_APP_VERSION=0.1.18
-ARG HERDR_CORE_VERSION=0.1.22
-ARG HERDR_KEEPD_VERSION=0.1.17
+ARG HERDR_APP_VERSION=0.1.21
+ARG HERDR_CORE_VERSION=0.1.23
+ARG HERDR_KEEPD_VERSION=0.7.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -76,8 +76,7 @@ RUN chmod 0755 /usr/local/lib/qa/mock-agent.py \
        done
 
 COPY qa-helper.sh /usr/local/bin/qa-helper
-COPY qa-instrument-runtime.py /usr/local/lib/qa/qa-instrument-runtime.py
-RUN chmod 0755 /usr/local/bin/qa-helper /usr/local/lib/qa/qa-instrument-runtime.py
+RUN chmod 0755 /usr/local/bin/qa-helper
 
 # Create non-root qa user with passwordless SSH keypair for loopback & peer tunnel tests
 RUN useradd -m -s /bin/zsh -u 1001 qa \

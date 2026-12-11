@@ -436,7 +436,7 @@ mkdir -p "$EMPTY_GIT_TMPL"
 # Isolate herdr-core / herdr-keepd / herdr-app / HOME+XDG while keeping display server vars intact.
 unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET HC_SCOPE \
       HERDR_CORE_SOCK HERDR_KEEPD_STATE_DIR HERDR_KEEPD_PORT \
-      HERDR_APP_HOME HERDR_APP_ID HERDR_RELEASES_URL
+      HERDR_APP_HOME HERDR_APP_ID HERDR_RELEASES_URL HERDR_KEEP_UI_BRIDGE
 
 export PATH="$SANDBOX_BIN_DIR:$PATH"
 hash -r 2>/dev/null || true

@@ -26,6 +26,12 @@ import {
   zedBtn,
   zedIconBtn,
   t,
+  getQaFrameCollector,
+  qaNode,
+  qaScroll,
+  qaVirtualList,
+  setQaScopeMeta,
+  withQaCollapsed,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -58,7 +64,7 @@ export default class KeepDiff extends View {
   filesScroll!: ScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-diff" });
     this._loader = new AsyncLoader({ view: this });
     this.filesScroll = ScrollHandle.new();
     this.cwd = null;
@@ -264,6 +270,18 @@ export default class KeepDiff extends View {
 
   sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
     const col = Boolean(this.collapsed[key]);
+    qaNode({
+      id: `diff-hdr-${key}`,
+      role: "button",
+      label,
+      meta: { expanded: !col },
+      handlers: {
+        onClick: (_ev, c2) => {
+          this.collapsed[key] = !this.collapsed[key];
+          c2?.notify?.();
+        },
+      },
+    });
     return h_flex()
       .id(`diff-hdr-${key}`)
       .flex_none()
@@ -310,8 +328,11 @@ export default class KeepDiff extends View {
           this._loader.cancel();
           this.stopWatch();
         }
+        setQaScopeMeta(this._scope, { visible: false, busy: false });
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this._loader.loading) });
+      qaScroll("diff-sec-files", this.filesScroll);
 
       const { cwd, on, tabPanes } = this.activeLoc();
       this.syncTargetLocation(cwd, on);
@@ -503,18 +524,20 @@ export default class KeepDiff extends View {
                   .transition("height", { duration: 160, easing: "ease-out" })
                   .transition("opacity", { duration: 130, easing: "ease-out" })
                   .when(filesOpen, (e2) =>
-                    e2.children(
-                      this.statusLines.map((l, idx) =>
-                        h_flex()
-                          .w_full()
-                          .h(26)
-                          .px(14)
-                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                          .flex_none()
-                          .items_center()
-                          .min_w(0)
-                          .overflow_hidden()
-                          .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                    withQaCollapsed(!filesOpen, () =>
+                      e2.children(
+                        this.statusLines.map((l, idx) =>
+                          h_flex()
+                            .w_full()
+                            .h(26)
+                            .px(14)
+                            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                            .flex_none()
+                            .items_center()
+                            .min_w(0)
+                            .overflow_hidden()
+                            .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                        )
                       )
                     )
                   )
@@ -534,43 +557,51 @@ export default class KeepDiff extends View {
                       .w_full()
                       .bg(c.codeBg)
                       .child(
-                        v_virtual_list(
-                          "keep-diff-patch",
-                          this.lines.length,
-                          lineH,
-                          (i) => String(i),
-                          (range) =>
-                            this.lines.slice(range.start, range.end).map((item) => {
-                              let fg = c.muted;
-                              if (item.kind === "+") fg = c.done;
-                              else if (item.kind === "-") fg = c.error;
-                              else if (item.kind === "@") fg = c.working;
-                              else if (item.kind === "d") fg = c.fg;
-                              return h_flex()
-                                .w_full()
-                                .h(lineH)
-                                .px(14)
-                                .items_center()
-                                .min_w(0)
-                                .overflow_hidden()
-                                .child(
-                                  flexTruncateText(item.text, {
-                                    childEl: div()
-                                      .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
-                                      .text_size(cf.size)
-                                      .text_color(fg)
-                                      .truncate()
-                                      .child(item.text),
-                                  })
-                                );
-                            })
-                        ).size_full()
+                        (() => {
+                          if (getQaFrameCollector()) {
+                            qaVirtualList(
+                              "keep-diff-patch",
+                              this.lines.map((l, i) => ({ key: String(i), label: l.text }))
+                            );
+                          }
+                          return v_virtual_list(
+                            "keep-diff-patch",
+                            this.lines.length,
+                            lineH,
+                            (i) => String(i),
+                            (range) =>
+                              this.lines.slice(range.start, range.end).map((item) => {
+                                let fg = c.muted;
+                                if (item.kind === "+") fg = c.done;
+                                else if (item.kind === "-") fg = c.error;
+                                else if (item.kind === "@") fg = c.working;
+                                else if (item.kind === "d") fg = c.fg;
+                                return h_flex()
+                                  .w_full()
+                                  .h(lineH)
+                                  .px(14)
+                                  .items_center()
+                                  .min_w(0)
+                                  .overflow_hidden()
+                                  .child(
+                                    flexTruncateText(item.text, {
+                                      childEl: div()
+                                        .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
+                                        .text_size(cf.size)
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(item.text),
+                                    })
+                                  );
+                              })
+                          ).size_full();
+                        })()
                       )
                       .child(Scrollbar.vertical("keep-diff-patch").viewport_from_layout().absolute().inset_0())
                   )
                 )
             )
         );
-    });
+    }, this._scope);
   }
 }

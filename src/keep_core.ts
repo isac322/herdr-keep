@@ -93,6 +93,17 @@ import {
   hasActiveModTimerEntries,
   bindModTimerContext,
   createViewScope,
+  getQaFrameCollector,
+  setQaScopeMeta,
+  qaNode,
+  qaInput,
+  qaVirtualList,
+  qaEditor,
+  qaScroll,
+  qaFocus,
+  withQaInert,
+  withQaCollapsed,
+  withQaHoverParent,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -179,6 +190,17 @@ export {
   hasLiveTimerProvider,
   closeSocketWithTimeout,
   createViewScope,
+  getQaFrameCollector,
+  setQaScopeMeta,
+  qaNode,
+  qaInput,
+  qaVirtualList,
+  qaEditor,
+  qaScroll,
+  qaFocus,
+  withQaInert,
+  withQaCollapsed,
+  withQaHoverParent,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -5694,6 +5716,9 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
 
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
     setShared("keep.daemonStatus", st);
+    const uiBridgeEnabled =
+      st.status === "connected" && Array.isArray(st.capabilities) && st.capabilities.includes("ui-bridge");
+    setShared("keep.ui_bridge.enabled", uiBridgeEnabled);
     if (st.status === "connected") {
       setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
       syncSnapshotFromDaemon(cx);

@@ -65,6 +65,7 @@ import {
   frameShared as shared,
   frameHostSettings as hostSettings,
   createViewScope,
+  qaNode,
   flexTruncateText,
   normalizeKey,
   trackInputFocus,
@@ -128,7 +129,7 @@ export default class KeepHeader extends View {
     this._focusHoldActive = false;
     this._asyncCx = null;
     this._cancelFocusRetainTimer = null;
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-header", slot: "header" });
     this._snoozePress = null;
     this._morePress = null;
     this._lastSyncSig = "";
@@ -280,6 +281,15 @@ export default class KeepHeader extends View {
 
   winControls(c: ThemePalette, w: ReturnType<typeof hostWindow>): Element | null {
     if (!w?.buttons) return null;
+    const onMin = () => run("window.minimize");
+    const onMax = () => run("window.maximize");
+    qaNode({ id: "hdr-win-min", role: "button", label: "Minimize window", handlers: { onClick: onMin } });
+    qaNode({
+      id: "hdr-win-max",
+      role: "button",
+      label: w.maximized ? "Restore window" : "Maximize window",
+      handlers: { onClick: onMax },
+    });
     return h_flex()
       .flex_none()
       .gap(2)
@@ -299,7 +309,7 @@ export default class KeepHeader extends View {
           .text_color(c.muted)
           .hover((sh) => sh.bg(c.hover).text_color(c.fg))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => run("window.minimize"))
+          .on_click(onMin)
           .child("−")
       )
       .child(
@@ -316,7 +326,7 @@ export default class KeepHeader extends View {
           .text_color(c.muted)
           .hover((sh) => sh.bg(c.hover).text_color(c.fg))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => run("window.maximize"))
+          .on_click(onMax)
           .child(w.maximized ? "❐" : "□")
       )
       .child(
@@ -326,6 +336,7 @@ export default class KeepHeader extends View {
           tip: t("header.closeWindow"),
           size: 28,
           iconSize: 14,
+          confirmRequired: true,
           onClick: () => run("window.close"),
         })
       );
@@ -773,6 +784,22 @@ export default class KeepHeader extends View {
                   const crumbName = proj.isScratch
                     ? t("common.noProject")
                     : crumbProj?.name || proj.name || sp.name || t("common.project");
+                  const onCrumbClick = () => {
+                    if (proj.isScratch) {
+                      openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
+                    } else {
+                      openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
+                        bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
+                        prevTabId: tab.id,
+                      });
+                    }
+                  };
+                  qaNode({
+                    id: "hdr-project-crumb",
+                    role: "button",
+                    label: crumbName,
+                    handlers: { onClick: onCrumbClick },
+                  });
                   return h_flex()
                     .id("hdr-project-crumb")
                     .when(!compactSm, (el) => el.flex_none())
@@ -786,16 +813,7 @@ export default class KeepHeader extends View {
                     .hover((sh) => sh.bg(c.hover))
                     .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
                     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click(() => {
-                      if (proj.isScratch) {
-                        openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
-                      } else {
-                        openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
-                          bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
-                          prevTabId: tab.id,
-                        });
-                      }
-                    })
+                    .on_click(onCrumbClick)
                     .child(
                       renderProjectIcon(crumbName, {
                         isScratch: Boolean(proj.isScratch),
@@ -874,8 +892,14 @@ export default class KeepHeader extends View {
                   })
                 )
               )
-              .when(!isRenamingCur, (el) =>
-                el.child(
+              .when(!isRenamingCur, (el) => {
+                qaNode({
+                  id: "hdr-thread-title-btn",
+                  role: "button",
+                  label: info.title,
+                  handlers: { onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2) },
+                });
+                return el.child(
                   h_flex()
                     .id("hdr-thread-title-btn")
                     .flex_initial()
@@ -896,8 +920,8 @@ export default class KeepHeader extends View {
                     .child(
                       flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
                     )
-                )
-              )
+                );
+              })
               .when(Boolean(info.branch) && !compactSm, (el) =>
                 el.child(
                   zedPill(c, {
@@ -1123,6 +1147,6 @@ export default class KeepHeader extends View {
               .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
           )
       );
-    });
+    }, this._scope);
   }
 }

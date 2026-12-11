@@ -289,7 +289,8 @@ function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
     .replace(
       /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
-    );
+    )
+    .replace(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g, (_m, mod) => `__importDynamic(${JSON.stringify(mod)})`);
 
   const exportNames = [];
   src = src
@@ -338,6 +339,8 @@ function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
       if (!(m in imports)) throw new Error(`Unexpected module import: ${m} in ${filePath}`);
       return imports[m];
     },
+    __importDynamic: (m) =>
+      m in imports ? Promise.resolve(imports[m]) : Promise.reject(new Error(`Optional module not loaded: ${m}`)),
     __exports: {},
     globalThis: {},
     Map,

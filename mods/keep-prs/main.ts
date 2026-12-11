@@ -29,6 +29,9 @@ import {
   renderKeepLayoutRequiredDialog,
   getSettings,
   t,
+  qaNode,
+  qaScroll,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -72,16 +75,19 @@ export default class KeepPullRequests extends View {
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-prs",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
-      this._scope = null;
       this.listScroll = null;
       return;
     }
     this._keepLayoutRequired = false;
-    this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
     this.listScroll = ScrollHandle.new();
     this.filter = "OPEN";
@@ -144,6 +150,7 @@ export default class KeepPullRequests extends View {
     return withFrameSnapshot(() => {
       const c = C();
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+        setQaScopeMeta(this._scope, { busy: false });
         return renderKeepLayoutRequiredDialog(c, {
           id: "prs-keep-required",
           title: t("palette.pullRequests"),
@@ -151,6 +158,8 @@ export default class KeepPullRequests extends View {
           onClose: () => closeOverlay(props()?.overlay),
         });
       }
+      setQaScopeMeta(this._scope, { busy: Boolean(this.loading) });
+      qaScroll("prs-list", this.listScroll);
       const st = getState();
       const allSpaces = spaces();
       const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
@@ -220,6 +229,20 @@ export default class KeepPullRequests extends View {
               .children(
                 FILTERS.map((f) => {
                   const on = this.filter === f;
+                  const fltLabel = t(FILTER_LABEL_KEYS[f] || "prs.filterAll");
+                  qaNode({
+                    id: `prs-flt-${f}`,
+                    role: "tab",
+                    label: fltLabel,
+                    checked: on,
+                    selected: on,
+                    handlers: {
+                      onClick: (_act, c2) => {
+                        this.filter = f;
+                        c2?.notify?.();
+                      },
+                    },
+                  });
                   return div()
                     .id(`prs-flt-${f}`)
                     .flex_1()
@@ -237,17 +260,18 @@ export default class KeepPullRequests extends View {
                     .hover((sh) => {
                       if (!on) sh.bg(c.hover).text_color(c.fg);
                     })
-                    .on_click((_e, cx) => {
+                    .on_click((_e, c2) => {
                       this.filter = f;
-                      cx.notify();
+                      c2.notify();
                     })
-                    .child(t(FILTER_LABEL_KEYS[f] || "prs.filterAll"));
+                    .child(fltLabel);
                 })
               )
           )
           // Borderless zebra list body
           .child(
             v_flex()
+              .id("prs-list")
               .flex_1()
               .min_h(0)
               .bg(c.popover)
@@ -415,6 +439,6 @@ export default class KeepPullRequests extends View {
             })
           ),
       });
-    });
+    }, this._scope);
   }
 }

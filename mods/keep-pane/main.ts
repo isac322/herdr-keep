@@ -1,11 +1,22 @@
 import { View, div, svg, image } from "gpui-kit";
-import type { Context, Element } from "gpui-kit";
+import type { AsyncContext, Context, Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, home, layout } from "herdr";
 import type { Color } from "gpui-kit";
 import type { PaneInfo, Program } from "herdr";
-import { C, I, UI, flexTruncateText, zedPill, withFrameSnapshot } from "../../src/keep_core.ts";
-import type { ThemePalette } from "../../src/keep_types.ts";
+import {
+  C,
+  I,
+  UI,
+  flexTruncateText,
+  zedPill,
+  createViewScope,
+  qaNode,
+  setQaScopeMeta,
+  withQaHoverParent,
+  withFrameSnapshot,
+} from "../../src/keep_core.ts";
+import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
 function paneFrame(node: Record<string, any> | null | undefined): Record<string, any> | null {
   if (!node || node.hidden) return null;
@@ -36,13 +47,22 @@ function formatFolder(cwd: string | null | undefined): string {
 }
 
 export default class KeepPane extends View {
+  _scope!: ViewScope | null;
   hovered!: boolean;
 
-  init(): void {
+  init(propsArg: Record<string, any> | undefined, cx: AsyncContext): void {
+    const pane = propsArg?.pane ?? props()?.pane;
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-pane",
+      instanceId: pane ? `keep-pane:${pane}` : "keep-pane",
+      slot: pane ?? null,
+    });
     this.hovered = false;
   }
 
   close(): void {
+    this._scope?.close();
+    this._scope = null;
     this.hovered = false;
   }
 
@@ -51,7 +71,27 @@ export default class KeepPane extends View {
     return panes().find((p) => p.pane === target);
   }
 
-  paneBtn(c: ThemePalette, id: string, iconPath: string, command: string, args: Record<string, unknown>): Element {
+  paneBtn(
+    c: ThemePalette,
+    id: string,
+    iconPath: string,
+    command: string,
+    args: Record<string, unknown>,
+    opts: { label?: string; confirmRequired?: boolean } = {}
+  ): Element {
+    qaNode({
+      id,
+      role: "button",
+      label: opts.label || command,
+      requiresHover: true,
+      confirmRequired: Boolean(opts.confirmRequired),
+      handlers: {
+        onClick: (_e, cx) => {
+          cx?.stop_propagation?.();
+          run(command, args);
+        },
+      },
+    });
     return div()
       .id(id)
       .w(24)
@@ -75,16 +115,60 @@ export default class KeepPane extends View {
     return withFrameSnapshot(() => {
       const c = C();
       const p = this.me();
-      if (!p) return div();
+      if (!p) {
+        setQaScopeMeta(this._scope, { visible: false });
+        return div();
+      }
+      setQaScopeMeta(this._scope, { visible: true, slot: p.pane });
       const prog = p.program as (Program & { agent?: unknown; shell?: unknown }) | null | undefined;
       const name = p.name || ((prog?.agent || prog?.shell) && prog?.name) || p.title || prog?.name || "shell";
       const pic = programIcon(p.program, 14, c.dim);
       const st = p.status;
       const pane = p.pane;
       const isBottom = paneFrame(layout() as Record<string, any> | null)?.header?.position === "bottom";
+      const headId = `pane-head-${pane}`;
+      qaNode({
+        id: headId,
+        role: "row",
+        label: name,
+        handlers: {
+          onHover: (hovered, c2) => {
+            this.hovered = hovered;
+            c2?.notify?.();
+          },
+          onClick: () => run("pane.focus", { pane }),
+        },
+      });
+      withQaHoverParent(headId, () => {
+        this.paneBtn(
+          c,
+          `ph-r-${pane}`,
+          "mods/pane/split-right.svg",
+          "pane.split",
+          { direction: "right", pane },
+          { label: "Split right" }
+        );
+        this.paneBtn(
+          c,
+          `ph-d-${pane}`,
+          "mods/pane/split-down.svg",
+          "pane.split",
+          { direction: "down", pane },
+          { label: "Split down" }
+        );
+        this.paneBtn(
+          c,
+          `ph-z-${pane}`,
+          `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`,
+          "pane.zoom",
+          { pane },
+          { label: p.zoomed ? "Unzoom pane" : "Zoom pane" }
+        );
+        this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }, { label: "Close pane", confirmRequired: true });
+      });
 
       return h_flex()
-        .id(`pane-head-${pane}`)
+        .id(headId)
         .size_full()
         .px(10)
         .gap(8)
@@ -108,18 +192,50 @@ export default class KeepPane extends View {
         )
         .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
         .when(this.hovered, (el) =>
-          el
-            .child(
-              this.paneBtn(c, `ph-r-${pane}`, "mods/pane/split-right.svg", "pane.split", { direction: "right", pane })
-            )
-            .child(
-              this.paneBtn(c, `ph-d-${pane}`, "mods/pane/split-down.svg", "pane.split", { direction: "down", pane })
-            )
-            .child(
-              this.paneBtn(c, `ph-z-${pane}`, `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`, "pane.zoom", { pane })
-            )
-            .child(this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }))
+          withQaHoverParent(headId, () =>
+            el
+              .child(
+                this.paneBtn(
+                  c,
+                  `ph-r-${pane}`,
+                  "mods/pane/split-right.svg",
+                  "pane.split",
+                  { direction: "right", pane },
+                  { label: "Split right" }
+                )
+              )
+              .child(
+                this.paneBtn(
+                  c,
+                  `ph-d-${pane}`,
+                  "mods/pane/split-down.svg",
+                  "pane.split",
+                  { direction: "down", pane },
+                  { label: "Split down" }
+                )
+              )
+              .child(
+                this.paneBtn(
+                  c,
+                  `ph-z-${pane}`,
+                  `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`,
+                  "pane.zoom",
+                  { pane },
+                  { label: p.zoomed ? "Unzoom pane" : "Zoom pane" }
+                )
+              )
+              .child(
+                this.paneBtn(
+                  c,
+                  `ph-x-${pane}`,
+                  I("x"),
+                  "pane.close",
+                  { pane },
+                  { label: "Close pane", confirmRequired: true }
+                )
+              )
+          )
         );
-    });
+    }, this._scope);
   }
 }

@@ -959,6 +959,8 @@ def preflight_install(
             ]
             if needs_fb:
                 req_sources.append(js_root / "src" / "keep_folder_browser.js")
+            if getattr(args, "qa_bridge", False):
+                req_sources.append(js_root / "src" / "keep_ui_bridge.js")
             for src_f in req_sources:
                 if not src_f.is_file():
                     errors.append(f"missing required helper file: {src_f}")
@@ -1369,6 +1371,7 @@ def main() -> int:
     parser.add_argument("--no-check", action="store_true", help="Do not run herdr-app check on installed mods")
     parser.add_argument("--reset-layout-state", action="store_true", help="Clear cached layouts/.state/<layout>.json before activating")
     parser.add_argument("--activate", action="store_true", help="Switch the running Herdr window to the keep layout")
+    parser.add_argument("--qa-bridge", action="store_true", help="Install optional QA/test UI bridge helper (keep_ui_bridge.js) alongside mods")
     args = parser.parse_args()
 
     root = repo_root()
@@ -1485,6 +1488,8 @@ def main() -> int:
             i18n_src = js_root / "src" / "keep_i18n.js"
             browser_src = js_root / "src" / "keep_folder_browser.js"
             links_src = js_root / "src" / "keep_links.js"
+            ui_bridge_src = js_root / "src" / "keep_ui_bridge.js"
+            install_qa_bridge = bool(getattr(args, "qa_bridge", False))
             rollback.track_dir(mods_dir)
             mods_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1509,6 +1514,8 @@ def main() -> int:
                     expected_js.add("keep_folder_browser.js")
                 if entry.get("linkHandler"):
                     expected_js.add("link.js")
+                if install_qa_bridge:
+                    expected_js.add("keep_ui_bridge.js")
                 for existing_js in mod_dest.glob("*.js"):
                     if existing_js.name not in expected_js:
                         existing_js.unlink(missing_ok=True)
@@ -1535,6 +1542,8 @@ def main() -> int:
                     copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
+                if install_qa_bridge and ui_bridge_src.is_file():
+                    copy_file_tracked(ui_bridge_src, mod_dest / "keep_ui_bridge.js", rollback)
                 copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
                 if entry.get("linkHandler"):
                     # Publish link_handlers only after link.js, helpers, and consuming main.js are all in place.

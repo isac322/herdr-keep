@@ -51,6 +51,9 @@ import {
   openFileInStage,
   pinFileTab,
   fileTabKey,
+  getQaFrameCollector,
+  qaVirtualList,
+  setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import { FILE_LINK_REQUEST_KEY, readFileLinkRequest, splitLinkParentAndName } from "../../src/keep_links.ts";
@@ -119,7 +122,7 @@ export default class KeepFiles extends View {
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-files" });
     this._loader = new AsyncLoader({
       view: this,
       fields: { loading: "loading", loadingMore: "loadingMore", showLoading: undefined, error: "loadError" },
@@ -429,8 +432,10 @@ export default class KeepFiles extends View {
           this.wasVisible = false;
           this.stopWatch();
         }
+        setQaScopeMeta(this._scope, { visible: false, busy: false });
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this.loading || this.loadingMore) });
 
       const { cwd, on } = this.activeLoc();
       const k = rootKeyFor(on, cwd);
@@ -669,84 +674,14 @@ export default class KeepFiles extends View {
                 .when(displayEntries.length > 0, (el) =>
                   el
                     .child(
-                      v_virtual_list(
-                        "keep-files-list",
-                        displayEntries.length,
-                        36,
-                        (i) => displayEntries[i] || String(i),
-                        (range) =>
-                          displayEntries.slice(range.start, range.end).map((entry, offset) => {
-                            const idx = range.start + offset;
-                            if (entry === "__LOAD_MORE__") {
-                              return h_flex()
-                                .w_full()
-                                .h(36)
-                                .px(14)
-                                .bg(c.raised)
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover((sh) => sh.bg(c.hover))
-                                .child(
-                                  div()
-                                    .text_size(UI.fsSub)
-                                    .font_medium()
-                                    .text_color(c.accentText)
-                                    .child(
-                                      this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")
-                                    )
-                                );
-                            }
-                            const isDir = entry.endsWith("/");
-                            const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
-                            const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
-                            const isActiveInStage = Boolean(fk && fk === activeStageKey);
-                            const isOpenInStage = Boolean(fk && openKeys.has(fk));
-                            return h_flex()
-                              .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .when(dragSafe, (el2) =>
-                                el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
-                              )
-                              .w_full()
-                              .h(36)
-                              .pr(12)
-                              .gap(9)
-                              .items_center()
-                              .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
-                              .cursor_pointer()
-                              .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
-                              .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
-                              .child(
-                                div()
-                                  .w(3)
-                                  .h_full()
-                                  .flex_none()
-                                  .mr(2)
-                                  .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
-                              )
-                              .child(
-                                svg(I(isDir ? "folder" : "files"))
-                                  .w(15)
-                                  .h(15)
-                                  .flex_none()
-                                  .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
-                              )
-                              .child(
-                                flexTruncateText(entry, { size: UI.fsControl, color: isActiveInStage ? c.fg : c.muted })
-                              )
-                              .when(isOpenInStage && !isActiveInStage, (el2) =>
-                                el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
-                              );
-                          })
-                      )
-                        .size_full()
-                        .on_item_click((entry, c2) => {
-                          if (!entry) return;
+                      (() => {
+                        const onItemClick = (entry: string, c2: KeepCx | Context | null | undefined) => {
+                          if (!entry || !c2) return;
                           if (entry === "__LOAD_MORE__") {
-                            c2.spawn(async (c3) => this.loadMore(c3));
+                            c2.spawn?.(async (c3: AsyncContext) => this.loadMore(c3));
                           } else if (entry.endsWith("/")) {
                             const sub = childPath(this.cwd || "/", entry);
-                            c2.spawn(async (c3) => {
+                            c2.spawn?.(async (c3: AsyncContext) => {
                               await this.loadFiles(sub, c3);
                               c3.notify();
                             });
@@ -757,7 +692,90 @@ export default class KeepFiles extends View {
                             this._lastClickAt = now;
                             this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);
                           }
-                        })
+                        };
+                        if (getQaFrameCollector()) {
+                          qaVirtualList(
+                            "keep-files-list",
+                            displayEntries.map((e) => ({ key: e, id: e, label: e })),
+                            { onSelect: (v, c2) => onItemClick(String(v ?? ""), c2) }
+                          );
+                        }
+                        return v_virtual_list(
+                          "keep-files-list",
+                          displayEntries.length,
+                          36,
+                          (i) => displayEntries[i] || String(i),
+                          (range) =>
+                            displayEntries.slice(range.start, range.end).map((entry, offset) => {
+                              const idx = range.start + offset;
+                              if (entry === "__LOAD_MORE__") {
+                                return h_flex()
+                                  .w_full()
+                                  .h(36)
+                                  .px(14)
+                                  .bg(c.raised)
+                                  .items_center()
+                                  .justify_center()
+                                  .cursor_pointer()
+                                  .hover((sh) => sh.bg(c.hover))
+                                  .child(
+                                    div()
+                                      .text_size(UI.fsSub)
+                                      .font_medium()
+                                      .text_color(c.accentText)
+                                      .child(
+                                        this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")
+                                      )
+                                  );
+                              }
+                              const isDir = entry.endsWith("/");
+                              const fullPath = !isDir && this.cwd ? childPath(this.cwd, entry) : "";
+                              const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
+                              const isActiveInStage = Boolean(fk && fk === activeStageKey);
+                              const isOpenInStage = Boolean(fk && openKeys.has(fk));
+                              return h_flex()
+                                .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
+                                .when(dragSafe, (el2) =>
+                                  el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                                )
+                                .w_full()
+                                .h(36)
+                                .pr(12)
+                                .gap(9)
+                                .items_center()
+                                .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                                .cursor_pointer()
+                                .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
+                                .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
+                                .child(
+                                  div()
+                                    .w(3)
+                                    .h_full()
+                                    .flex_none()
+                                    .mr(2)
+                                    .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
+                                )
+                                .child(
+                                  svg(I(isDir ? "folder" : "files"))
+                                    .w(15)
+                                    .h(15)
+                                    .flex_none()
+                                    .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
+                                )
+                                .child(
+                                  flexTruncateText(entry, {
+                                    size: UI.fsControl,
+                                    color: isActiveInStage ? c.fg : c.muted,
+                                  })
+                                )
+                                .when(isOpenInStage && !isActiveInStage, (el2) =>
+                                  el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
+                                );
+                            })
+                        )
+                          .size_full()
+                          .on_item_click(onItemClick);
+                      })()
                     )
                     .child(Scrollbar.vertical("keep-files-list").viewport_from_layout().absolute().inset_0())
                 )
@@ -794,6 +812,6 @@ export default class KeepFiles extends View {
               )
             )
         );
-    });
+    }, this._scope);
   }
 }

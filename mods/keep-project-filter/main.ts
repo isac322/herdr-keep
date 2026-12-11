@@ -31,6 +31,7 @@ import {
   createViewScope,
   normalizeKey,
   flexTruncateText,
+  qaScroll,
   type UnifiedProject,
 } from "../../src/keep_core.ts";
 import type { ViewScope } from "../../src/keep_types.ts";
@@ -45,7 +46,11 @@ export default class KeepProjectFilter extends View {
   _menuBounds!: AnchorBounds | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-project-filter",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     bindPopupEscapeKey(cx);
     this.at = -1;
     this.handle = cx.focus_handle();
@@ -117,6 +122,7 @@ export default class KeepProjectFilter extends View {
       const pfContentH = entries.length * 28 + 6;
       const pfMaxH = 340;
       const pfNeedsScroll = pfContentH > pfMaxH;
+      qaScroll("pf-list", this.scroll);
 
       return zedPopupFrame(c, {
         id: "keep-project-filter-popup",
@@ -336,6 +342,6 @@ export default class KeepProjectFilter extends View {
               )
           ),
       });
-    });
+    }, this._scope);
   }
 }

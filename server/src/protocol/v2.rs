@@ -75,6 +75,27 @@ impl WireCodec for V2Codec {
                         })?;
                 Ok(DomainRequest::SettingsSyncFleet { target, entries })
             }
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.instances" => Ok(DomainRequest::UiInstances),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.snapshot" => Ok(DomainRequest::UiSnapshot { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.query" => Ok(DomainRequest::UiQuery { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.act" => Ok(DomainRequest::UiAct { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.wait_settle" => Ok(DomainRequest::UiWaitSettle { params }),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            "ui.events" => Ok(DomainRequest::UiEvents {
+                since_seq: params
+                    .get("since_seq")
+                    .or_else(|| params.get("sinceSeq"))
+                    .and_then(|v| v.as_u64()),
+                limit: params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            }),
             _ => V1Codec.decode_request(method, params),
         }
     }
@@ -136,6 +157,21 @@ impl WireCodec for V2Codec {
             DomainRequest::SettingsSyncFleet { entries, .. } => {
                 ("settings.sync_fleet".into(), json!({ "entries": entries }))
             }
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiInstances => ("ui.instances".into(), json!({})),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiSnapshot { params } => ("ui.snapshot".into(), params.clone()),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiQuery { params } => ("ui.query".into(), params.clone()),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiAct { params } => ("ui.act".into(), params.clone()),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiWaitSettle { params } => ("ui.wait_settle".into(), params.clone()),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiEvents { since_seq, limit } => (
+                "ui.events".into(),
+                json!({ "since_seq": since_seq, "limit": limit }),
+            ),
             other => V1Codec.encode_request(other),
         }
     }

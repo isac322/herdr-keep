@@ -36,6 +36,10 @@ import {
   zedPill,
   flexTruncateText,
   createViewScope,
+  qaNode,
+  qaScroll,
+  setQaScopeMeta,
+  withQaCollapsed,
   t,
   withFrameSnapshot,
   sortTrackedPrs,
@@ -55,7 +59,7 @@ export default class KeepDetails extends View {
   bodyScroll!: ScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-details" });
     this.collapsed = { state: false, workspace: false };
     this._shownSince = null;
     this._cancelSinceTick = null;
@@ -102,8 +106,20 @@ export default class KeepDetails extends View {
 
   sectionHead(c: ThemePalette, key: "state" | "workspace", label: string, _borderTop: boolean): Element {
     const col = Boolean(this.collapsed[key]);
+    const headId = `dt-hdr-${key}`;
+    const toggle = (_e: any, c2: any) => {
+      this.collapsed[key] = !this.collapsed[key];
+      c2?.notify?.();
+    };
+    qaNode({
+      id: headId,
+      role: "button",
+      label,
+      selected: !col,
+      handlers: { onClick: toggle },
+    });
     return h_flex()
-      .id(`dt-hdr-${key}`)
+      .id(headId)
       .flex_none()
       .w_full()
       .h(32)
@@ -113,10 +129,7 @@ export default class KeepDetails extends View {
       .justify_between()
       .cursor_pointer()
       .hover((sh) => sh.bg(c.hover))
-      .on_click((_e, c2) => {
-        this.collapsed[key] = !this.collapsed[key];
-        c2.notify();
-      })
+      .on_click(toggle)
       .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
       .child(
         svg(I(col ? "chevron-right" : "chevron-down"))
@@ -167,7 +180,7 @@ export default class KeepDetails extends View {
       const el = this.renderDetails(now);
       this.syncSinceTick(now, cx);
       return el;
-    });
+    }, this._scope);
   }
 
   renderDetails(now: number): Element {
@@ -175,8 +188,10 @@ export default class KeepDetails extends View {
     const panelActive =
       findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
     if (!isPanelOpen("panel") || panelActive !== "details") {
+      setQaScopeMeta(this._scope, { visible: false });
       return div();
     }
+    setQaScopeMeta(this._scope, { visible: true });
 
     const c = C();
     const s = getSettings();
@@ -288,6 +303,7 @@ export default class KeepDetails extends View {
             label: info.isUnloaded ? t("common.resume") : t("common.unload"),
             size: "xs",
             disabled: knownOffline,
+            confirmRequired: !info.isUnloaded,
             onClick: () => {
               if (knownOffline) return;
               if (info.isUnloaded) resumeThread(tab.id, snap);
@@ -451,8 +467,9 @@ export default class KeepDetails extends View {
 
     const stateOpen = !this.collapsed.state;
     const wsOpen = !this.collapsed.workspace;
-    const renderedState = stateRows.map((fn, idx) => fn(idx % 2 === 1));
-    const renderedWs = wsRows.map((fn, idx) => fn(idx % 2 === 1));
+    qaScroll("dt-body-scroll", this.bodyScroll);
+    const renderedState = withQaCollapsed(!stateOpen, () => stateRows.map((fn, idx) => fn(idx % 2 === 1)));
+    const renderedWs = withQaCollapsed(!wsOpen, () => wsRows.map((fn, idx) => fn(idx % 2 === 1)));
 
     return div()
       .size_full()

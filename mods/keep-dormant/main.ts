@@ -27,6 +27,8 @@ import {
   normalizeTabId,
   zedBtn,
   zedPill,
+  qaNode,
+  qaFocus,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -36,7 +38,7 @@ export default class KeepDormant extends View {
   copied!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
     this.handle = cx.focus_handle();
     this.copied = false;
     if (!checking()) {
@@ -198,6 +200,23 @@ export default class KeepDormant extends View {
           .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
           .child(div().flex_1().min_w(0).overflow_hidden().child(valueEl));
 
+      const onPaneKey = (ev: any): void => {
+        const nk = normalizeKey(ev);
+        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming) {
+          triggerResume(false);
+        }
+      };
+      qaFocus("keep-dormant-pane", this.handle, _cx, { role: "region", label: displayTitle });
+      qaNode({
+        id: "keep-dormant-pane",
+        role: "region",
+        label: displayTitle,
+        handlers: {
+          onFocus: () => this.handle?.focus?.(),
+          onKey: (key) => onPaneKey({ key }),
+        },
+      });
+
       return (
         v_flex()
           .id("keep-dormant-pane")
@@ -206,12 +225,7 @@ export default class KeepDormant extends View {
           .overflow_hidden()
           .bg(c.codeBg)
           .track_focus(this.handle)
-          .on_key_down((ev, _cx) => {
-            const nk = normalizeKey(ev);
-            if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming) {
-              triggerResume(false);
-            }
-          })
+          .on_key_down((ev, _cx) => onPaneKey(ev))
           // 1) Top full-width 40px status strip
           .child(
             h_flex()
@@ -589,6 +603,6 @@ export default class KeepDormant extends View {
               )
           )
       );
-    });
+    }, this._scope);
   }
 }

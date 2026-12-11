@@ -97,6 +97,12 @@ import {
   zedPill,
   zedRailRow,
   zedBtn,
+  qaNode,
+  qaScroll,
+  qaFocus,
+  setQaScopeMeta,
+  withQaInert,
+  withQaHoverParent,
   t,
   getActiveLocale,
   withFrameSnapshot,
@@ -298,7 +304,7 @@ export default class KeepSidebar extends View {
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, { modName: "keep-sidebar", slot: "sidebar" });
     this._localeSyncPending = false;
     this.hoveredRow = null;
     this.searchQuery = "";
@@ -530,8 +536,16 @@ export default class KeepSidebar extends View {
 
   shelfHeader(c: ThemePalette, key: string, label: string, count: number, telemetryText = ""): Element {
     const collapsed = isSectionCollapsed(getState(), key);
+    const hdrId = `sec-hdr-${key}`;
+    qaNode({
+      id: hdrId,
+      role: "button",
+      label: String(label),
+      selected: !collapsed,
+      handlers: { onClick: () => this.toggleSection(key) },
+    });
     return h_flex()
-      .id(`sec-hdr-${key}`)
+      .id(hdrId)
       .w_full()
       .h(32)
       .px(12)
@@ -633,10 +647,12 @@ export default class KeepSidebar extends View {
     s: KeepSettings,
     activeTabId: string | null,
     now: number,
-    inert = false
+    inert = false,
+    rowIdOverride: string | null = null
   ): Element {
-    if (sec === "snoozed" || sec === "settled") return this.slimRow(c, item, s, activeTabId, sec, now, inert);
-    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert);
+    if (sec === "snoozed" || sec === "settled")
+      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, rowIdOverride);
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, rowIdOverride);
   }
 
   /**
@@ -758,7 +774,7 @@ export default class KeepSidebar extends View {
     if (view.spring) el = el.spring("top", { response: M.springResponse, damping: M.springDamping });
     if (opacity !== null) el = el.opacity(opacity);
     if (fadeMs !== null) el = el.transition("opacity", { duration: fadeMs, easing: "ease-out" });
-    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0));
+    el = el.child(withQaInert(opacity === 0, () => this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0)));
 
     if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
       const shown = move.kind !== "glide" || move.step >= 3;
@@ -826,7 +842,9 @@ export default class KeepSidebar extends View {
         .opacity(leaving ? 0 : 1)
         .transition("top", { duration: ms, easing: "ease-in" })
         .transition("opacity", { duration: ms, easing: "ease-in" })
-        .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
+        .child(
+          this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true, `th-ghost-${move.fromItem.tabId}`)
+        );
       // Every copy animates in its old viewport's coordinates (origin `vLo`), so its animation
       // target stays the same when it changes parent (its shelf closes mid-fade), when the shelf
       // stops scrolling, or when its clip moves. The clip keeps the old viewport's crop. If the
@@ -919,7 +937,7 @@ export default class KeepSidebar extends View {
             .size_full()
             .overflow_hidden()
             .bg(c.chrome)
-            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true))
+            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, `th-fly-${toItem.tabId}`))
         )
       );
     }
@@ -928,6 +946,13 @@ export default class KeepSidebar extends View {
 
   attnShelfHeader(c: ThemePalette, count: number): Element {
     const collapsed = isSectionCollapsed(getState(), "attn");
+    qaNode({
+      id: "sec-hdr-attn",
+      role: "button",
+      label: t("sidebar.needsAttention"),
+      selected: !collapsed,
+      handlers: { onClick: () => this.toggleSection("attn") },
+    });
     return h_flex()
       .id("sec-hdr-attn")
       .w_full()
@@ -972,7 +997,8 @@ export default class KeepSidebar extends View {
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
-    showHostInFolder = false
+    showHostInFolder = false,
+    rowIdOverride: string | null = null
   ): Element {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return this.slimRow(
@@ -982,7 +1008,9 @@ export default class KeepSidebar extends View {
         activeTabId,
         item.snoozedActive ? "snoozed" : item.settled ? "settled" : "compact",
         now,
-        inert
+        inert,
+        showHostInFolder,
+        rowIdOverride
       );
     }
 
@@ -1029,58 +1057,60 @@ export default class KeepSidebar extends View {
     };
     let rightSlot: Element | null = null;
     if (isHov) {
-      rightSlot = h_flex()
-        .h(24)
-        .gap(2)
-        .items_center()
-        .child(
-          zedIconBtn(c, {
-            id: `ra-pin-${item.tabId}`,
-            icon: item.pinned ? "pin-off" : "pin",
-            tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-            bg: c.raised,
-            active: item.pinned,
-            activeColor: c.fg,
-            size: 24,
-            iconSize: 13,
-            onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
-          })
-        )
-        .child(
-          zedIconBtn(c, {
-            id: snoozeTriggerId,
-            icon: "alarm-clock",
-            tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
-            bg: c.raised,
-            size: 24,
-            iconSize: 13,
-            onMouseDown: (ev) => {
-              this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
-            },
-            onClick: () => {
-              toggleAnchoredPopup({
-                triggerId: snoozeTriggerId,
-                pressState: this._snoozePress,
-                mod: "keep-snooze",
-                width: UI.popupSnoozeW,
-                align: "left",
-                props: { tabId: item.tabId, title: item.title },
-              });
-              this._snoozePress = null;
-            },
-          })
-        )
-        .child(
-          zedIconBtn(c, {
-            id: `ra-stl-${item.tabId}`,
-            icon: item.settled ? "rotate-ccw" : "circle-check",
-            tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-            bg: c.raised,
-            size: 24,
-            iconSize: 13,
-            onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
-          })
-        );
+      rightSlot = withQaHoverParent(rowIdOverride || `th-item-${item.tabId}`, () =>
+        h_flex()
+          .h(24)
+          .gap(2)
+          .items_center()
+          .child(
+            zedIconBtn(c, {
+              id: `ra-pin-${item.tabId}`,
+              icon: item.pinned ? "pin-off" : "pin",
+              tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+              bg: c.raised,
+              active: item.pinned,
+              activeColor: c.fg,
+              size: 24,
+              iconSize: 13,
+              onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: snoozeTriggerId,
+              icon: "alarm-clock",
+              tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
+              bg: c.raised,
+              size: 24,
+              iconSize: 13,
+              onMouseDown: (ev) => {
+                this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
+              },
+              onClick: () => {
+                toggleAnchoredPopup({
+                  triggerId: snoozeTriggerId,
+                  pressState: this._snoozePress,
+                  mod: "keep-snooze",
+                  width: UI.popupSnoozeW,
+                  align: "left",
+                  props: { tabId: item.tabId, title: item.title },
+                });
+                this._snoozePress = null;
+              },
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: `ra-stl-${item.tabId}`,
+              icon: item.settled ? "rotate-ccw" : "circle-check",
+              tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+              bg: c.raised,
+              size: 24,
+              iconSize: 13,
+              onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
+            })
+          )
+      );
     } else if (item.badge?.id === "pending_approval") {
       rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
     } else if (item.badge?.id === "awaiting_input") {
@@ -1141,8 +1171,16 @@ export default class KeepSidebar extends View {
         onClick: inert ? null : () => dismissWoke(item.tabId),
       });
     } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
+      const settleId = `ra-attn-stl-${item.tabId}`;
+      const onSettlePill = (_e: any, cx: any) => {
+        cx?.stop_propagation?.();
+        requestSettleThread(item.tabId, true, "manual");
+      };
+      if (!inert) {
+        qaNode({ id: settleId, role: "pill", label: t("common.settle"), handlers: { onClick: onSettlePill } });
+      }
       let settlePill = h_flex()
-        .id(`ra-attn-stl-${item.tabId}`)
+        .id(settleId)
         .h(20)
         .px(7)
         .bg(c.doneSurface)
@@ -1154,10 +1192,7 @@ export default class KeepSidebar extends View {
           .hover((sh) => sh.opacity(0.85))
           .tooltip(t("sidebar.settleUnreadTip"))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx?.stop_propagation?.();
-            requestSettleThread(item.tabId, true, "manual");
-          });
+          .on_click(onSettlePill);
       }
       rightSlot = settlePill;
     } else if (item.badge && item.badge.id !== "sleeping") {
@@ -1206,7 +1241,7 @@ export default class KeepSidebar extends View {
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
 
     return zedRailRow(c, {
-      id: `th-item-${item.tabId}`,
+      id: rowIdOverride || `th-item-${item.tabId}`,
       railW: 3,
       h: rowH,
       px: 12,
@@ -1406,7 +1441,8 @@ export default class KeepSidebar extends View {
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
-    showHostInFolder = false
+    showHostInFolder = false,
+    rowIdOverride: string | null = null
   ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1442,38 +1478,38 @@ export default class KeepSidebar extends View {
 
     let rightSlot: Element | null = null;
     if (isHov) {
-      if (mode === "snoozed") {
-        rightSlot = zedIconBtn(c, {
-          id: `ra-wake-${item.tabId}`,
-          icon: "bell",
-          tip: t("sidebar.wakeThread"),
-          bg: c.raised,
-          activeColor: c.blocked,
-          size: 24,
-          iconSize: 13,
-          onClick: () => wakeThread(item.tabId),
-        });
-      } else if (mode === "settled") {
-        rightSlot = zedIconBtn(c, {
-          id: `ra-unstl-${item.tabId}`,
-          icon: "rotate-ccw",
-          tip: t("sidebar.unsettleThread"),
-          bg: c.raised,
-          size: 24,
-          iconSize: 13,
-          onClick: () => requestSettleThread(item.tabId, false, "manual"),
-        });
-      } else {
-        rightSlot = zedIconBtn(c, {
-          id: `ra-stl-s-${item.tabId}`,
-          icon: "circle-check",
-          tip: t("sidebar.settleThread"),
-          bg: c.raised,
-          size: 24,
-          iconSize: 13,
-          onClick: () => requestSettleThread(item.tabId, true, "manual"),
-        });
-      }
+      rightSlot = withQaHoverParent(rowIdOverride || `th-item-${item.tabId}`, () =>
+        mode === "snoozed"
+          ? zedIconBtn(c, {
+              id: `ra-wake-${item.tabId}`,
+              icon: "bell",
+              tip: t("sidebar.wakeThread"),
+              bg: c.raised,
+              activeColor: c.blocked,
+              size: 24,
+              iconSize: 13,
+              onClick: () => wakeThread(item.tabId),
+            })
+          : mode === "settled"
+            ? zedIconBtn(c, {
+                id: `ra-unstl-${item.tabId}`,
+                icon: "rotate-ccw",
+                tip: t("sidebar.unsettleThread"),
+                bg: c.raised,
+                size: 24,
+                iconSize: 13,
+                onClick: () => requestSettleThread(item.tabId, false, "manual"),
+              })
+            : zedIconBtn(c, {
+                id: `ra-stl-s-${item.tabId}`,
+                icon: "circle-check",
+                tip: t("sidebar.settleThread"),
+                bg: c.raised,
+                size: 24,
+                iconSize: 13,
+                onClick: () => requestSettleThread(item.tabId, true, "manual"),
+              })
+      );
     } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -1558,7 +1594,7 @@ export default class KeepSidebar extends View {
       .opacity(dimOpacity)
       .child(
         zedRailRow(c, {
-          id: `th-item-${item.tabId}`,
+          id: rowIdOverride || `th-item-${item.tabId}`,
           railW: 3,
           h: sub.length > 0 ? 58 : 38,
           px: mode === "folder" ? 14 : 12,
@@ -1721,11 +1757,13 @@ export default class KeepSidebar extends View {
     return withFrameSnapshot(() => {
       const now = Date.now();
       if (isSidebarHidden()) {
+        setQaScopeMeta(this._scope, { visible: false });
         this.syncWorkingTimer([], [], now, cx);
         this._motionPrev = null;
         this.clearMoves();
         return div();
       }
+      setQaScopeMeta(this._scope, { visible: true });
 
       this._waitingRows = [];
       const s = getSettings();
@@ -2180,8 +2218,9 @@ export default class KeepSidebar extends View {
         countBadge: number,
         onClick: (ev: ClickEvent, cx: Context) => void,
         notifDot = false
-      ): Element =>
-        h_flex()
+      ): Element => {
+        qaNode({ id, role: "button", label: tip, value: countBadge || undefined, handlers: { onClick } });
+        return h_flex()
           .id(id)
           .relative()
           .h(28)
@@ -2202,6 +2241,7 @@ export default class KeepSidebar extends View {
             el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
           )
           .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked)));
+      };
 
       // Use normal-flow v_flex for Search & By-Project modes (zero position collision),
       // and deterministic .spring("top") canvas only for Inbox mode.
@@ -2375,6 +2415,7 @@ export default class KeepSidebar extends View {
             };
             const groupChildren = [
               h_flex()
+                .id(`pg-row-${pg.key}`)
                 .w_full()
                 .h(36)
                 .pr(12)
@@ -2385,50 +2426,76 @@ export default class KeepSidebar extends View {
                 .items_center()
                 .justify_between()
                 .gap(4)
-                .when(!pg.isScratch, (el) =>
-                  el.on_mouse_down("right", (ev, c2) => {
+                .when(!pg.isScratch, (el) => {
+                  qaNode({
+                    id: `pg-row-${pg.key}`,
+                    role: "row",
+                    label: pg.name,
+                    handlers: { onRightClick: (ev) => openProjMenuFromHdr(ev) },
+                  });
+                  return el.on_mouse_down("right", (ev, c2) => {
                     c2?.stop_propagation?.();
                     openProjMenuFromHdr(ev);
-                  })
+                  });
+                })
+                .child(
+                  (() => {
+                    const chevId = `pg-chevron-${pg.key}`;
+                    qaNode({
+                      id: chevId,
+                      role: "button",
+                      label: `Toggle ${pg.name}`,
+                      selected: !col,
+                      handlers: { onClick: () => this.toggleSection(pSecKey) },
+                    });
+                    return h_flex()
+                      .id(chevId)
+                      .w(26)
+                      .h_full()
+                      .flex_none()
+                      .items_center()
+                      .justify_center()
+                      .cursor_pointer()
+                      .hover((sh) => sh.bg(c.hover))
+                      .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
+                      .on_click(() => this.toggleSection(pSecKey));
+                  })().child(
+                    svg(I(col ? "chevron-right" : "chevron-down"))
+                      .w(13)
+                      .h(13)
+                      .flex_none()
+                      .text_color(c.dim)
+                  )
                 )
                 .child(
-                  h_flex()
-                    .id(`pg-chevron-${pg.key}`)
-                    .w(26)
-                    .h_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover((sh) => sh.bg(c.hover))
-                    .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
-                    .on_click(() => this.toggleSection(pSecKey))
-                    .child(
-                      svg(I(col ? "chevron-right" : "chevron-down"))
-                        .w(13)
-                        .h(13)
-                        .flex_none()
-                        .text_color(c.dim)
-                    )
-                )
-                .child(
-                  h_flex()
-                    .id(`pg-hdr-${pg.key}`)
-                    .flex_1()
-                    .h_full()
-                    .px(4)
-                    .gap(7)
-                    .items_center()
-                    .min_w(0)
-                    .cursor_pointer()
-                    .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
-                    .hover((sh) => {
-                      if (!isHomeActive) sh.bg(c.hover);
-                    })
-                    .on_click(() => {
+                  (() => {
+                    const hdrId = `pg-hdr-${pg.key}`;
+                    const onPgHdr = () => {
                       if (pg.isScratch) this.toggleSection(pSecKey);
                       else openProjectHome(pg.key);
-                    })
+                    };
+                    qaNode({
+                      id: hdrId,
+                      role: "button",
+                      label: pg.name,
+                      selected: isHomeActive,
+                      handlers: { onClick: onPgHdr },
+                    });
+                    return h_flex()
+                      .id(hdrId)
+                      .flex_1()
+                      .h_full()
+                      .px(4)
+                      .gap(7)
+                      .items_center()
+                      .min_w(0)
+                      .cursor_pointer()
+                      .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
+                      .hover((sh) => {
+                        if (!isHomeActive) sh.bg(c.hover);
+                      })
+                      .on_click(onPgHdr);
+                  })()
                     .child(
                       renderProjectIcon(pg.name, {
                         isScratch: Boolean(pg.isScratch),
@@ -2698,6 +2765,15 @@ export default class KeepSidebar extends View {
             contentH += h;
           }
           if (!colSet && hasMoreSettled) {
+            const moreLabel = t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) });
+            const onMore = () => {
+              if (settledLimit + 5 >= settledRows.length) {
+                setUi({ expandedOlderSettled: true });
+              } else {
+                setUi({ settledVisibleCount: settledLimit + 5 });
+              }
+            };
+            qaNode({ id: "sb-show-more-settled", role: "button", label: moreLabel, handlers: { onClick: onMore } });
             extras.push({
               key: "more",
               y: contentH,
@@ -2712,24 +2788,20 @@ export default class KeepSidebar extends View {
                 .items_center()
                 .cursor_pointer()
                 .hover((sh) => sh.bg(c.hover))
-                .on_click(() => {
-                  if (settledLimit + 5 >= settledRows.length) {
-                    setUi({ expandedOlderSettled: true });
-                  } else {
-                    setUi({ settledVisibleCount: settledLimit + 5 });
-                  }
-                })
+                .on_click(onMore)
                 .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
-                .child(
-                  div()
-                    .text_size(UI.fsMeta)
-                    .text_color(c.muted)
-                    .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
-                ),
+                .child(div().text_size(UI.fsMeta).text_color(c.muted).child(moreLabel)),
             });
             contentH += 34;
           }
           if (!colSet && expandedSettled && settledRows.length > 10) {
+            const onLess = () => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 });
+            qaNode({
+              id: "sb-collapse-settled",
+              role: "button",
+              label: t("sidebar.showLess"),
+              handlers: { onClick: onLess },
+            });
             extras.push({
               key: "less",
               y: contentH,
@@ -2742,7 +2814,7 @@ export default class KeepSidebar extends View {
                 .items_center()
                 .cursor_pointer()
                 .hover((sh) => sh.bg(c.hover))
-                .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
+                .on_click(onLess)
                 .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
             });
             contentH += 32;
@@ -3011,31 +3083,44 @@ export default class KeepSidebar extends View {
         if (tp) run("pane.focus", { pane: tp });
       };
 
+      const onRootKey = (ev: any, c2: any) => {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) {
+          c2?.stop_propagation?.();
+          if (closeActivePopup("escape")) {
+            if (q.length > 0) this.search?.focus?.();
+            c2?.notify?.();
+            return;
+          }
+          if (q.length > 0) {
+            this.searchQuery = "";
+            this.search.set_value("");
+            if (st.ui.searchQuery) setUi({ searchQuery: "" });
+            c2?.notify?.();
+            return;
+          }
+          focusActiveTerminal();
+        }
+      };
+      qaScroll("sb-top-scroll", this.topScroll);
+      qaFocus("keep-sidebar-root", this.handle, cx, { role: "region", label: "Sidebar" });
+      qaNode({
+        id: "keep-sidebar-root",
+        role: "region",
+        label: "Sidebar",
+        handlers: {
+          onFocus: () => this.handle?.focus?.(),
+          onKey: (key, c2) => onRootKey({ key }, c2),
+        },
+      });
+
       const tree = div()
         .id("keep-sidebar-root")
         .size_full()
         .track_focus(this.handle!)
         .bg(c.chrome)
         .overflow_hidden()
-        .on_key_down((ev, c2) => {
-          const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) {
-            c2?.stop_propagation?.();
-            if (closeActivePopup("escape")) {
-              if (q.length > 0) this.search?.focus?.();
-              c2?.notify?.();
-              return;
-            }
-            if (q.length > 0) {
-              this.searchQuery = "";
-              this.search.set_value("");
-              if (st.ui.searchQuery) setUi({ searchQuery: "" });
-              c2?.notify?.();
-              return;
-            }
-            focusActiveTerminal();
-          }
-        })
+        .on_key_down(onRootKey)
         .on_size_change((sz, c2) => {
           if (!sz || sz.height <= 0) return;
           const zoom = Number(hostSettings?.()?.zoom) || 1;
@@ -3087,24 +3172,33 @@ export default class KeepSidebar extends View {
                     leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
                     trailing:
                       q.length > 0
-                        ? div()
-                            .id("sb-search-clear")
-                            .w(22)
-                            .h(22)
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover((sh) => sh.bg(c.selected))
-                            .on_click((_e, c2) => {
+                        ? (() => {
+                            const onClearSearch = (_e: any, c2: any) => {
                               this.searchQuery = "";
                               this.search.set_value("");
                               if (st.ui.searchQuery) setUi({ searchQuery: "" });
                               focusActiveTerminal();
                               c2?.notify();
-                            })
-                            .child(svg(I("x")).w(13).h(13).text_color(c.muted))
+                            };
+                            qaNode({
+                              id: "sb-search-clear",
+                              role: "button",
+                              label: "Clear search",
+                              handlers: { onClick: onClearSearch },
+                            });
+                            return div()
+                              .id("sb-search-clear")
+                              .w(22)
+                              .h(22)
+                              .flex_none()
+                              .flex()
+                              .items_center()
+                              .justify_center()
+                              .cursor_pointer()
+                              .hover((sh) => sh.bg(c.selected))
+                              .on_click(onClearSearch)
+                              .child(svg(I("x")).w(13).h(13).text_color(c.muted));
+                          })()
                         : null,
                     onKeyDown: (ev, c2) => {
                       const nk = normalizeKey(ev);
@@ -3127,8 +3221,30 @@ export default class KeepSidebar extends View {
                     },
                   })
                 )
-                .when(projectsMap.size > 0, (el) =>
-                  el.child(
+                .when(projectsMap.size > 0, (el) => {
+                  const filterTip = projFilter
+                    ? t("sidebar.filterByProjectActive", { name: filterName })
+                    : t("sidebar.filterByProject");
+                  const onFilterClick = (_ev: any, cx: any) => {
+                    cx?.stop_propagation?.();
+                    toggleAnchoredPopup({
+                      triggerId: "sb-filter-proj",
+                      pressState: this._filterPress,
+                      mod: "keep-project-filter",
+                      width: UI.popupFilterW,
+                      align: "left",
+                      props: { projects: projectList },
+                    });
+                    this._filterPress = null;
+                  };
+                  qaNode({
+                    id: "sb-filter-proj",
+                    role: "button",
+                    label: filterTip,
+                    selected: Boolean(projFilter),
+                    handlers: { onClick: onFilterClick },
+                  });
+                  return el.child(
                     div()
                       .id("sb-filter-proj")
                       .relative()
@@ -3140,30 +3256,13 @@ export default class KeepSidebar extends View {
                       .items_center()
                       .justify_center()
                       .cursor_pointer()
-                      .when(activePopupTrigger !== "sb-filter-proj", (e2) =>
-                        e2.tooltip(
-                          projFilter
-                            ? t("sidebar.filterByProjectActive", { name: filterName })
-                            : t("sidebar.filterByProject")
-                        )
-                      )
+                      .when(activePopupTrigger !== "sb-filter-proj", (e2) => e2.tooltip(filterTip))
                       .hover((sh) => sh.bg(c.hover))
                       .on_mouse_down("left", (ev, cx) => {
                         cx.stop_propagation();
                         this._filterPress = capturePopupTriggerPress("sb-filter-proj", ev);
                       })
-                      .on_click((_ev, cx) => {
-                        cx?.stop_propagation?.();
-                        toggleAnchoredPopup({
-                          triggerId: "sb-filter-proj",
-                          pressState: this._filterPress,
-                          mod: "keep-project-filter",
-                          width: UI.popupFilterW,
-                          align: "left",
-                          props: { projects: projectList },
-                        });
-                        this._filterPress = null;
-                      })
+                      .on_click(onFilterClick)
                       .child(
                         projFilter
                           ? renderProjectIcon(filterName, {
@@ -3182,8 +3281,8 @@ export default class KeepSidebar extends View {
                       .when(Boolean(projFilter), (dotEl) =>
                         dotEl.child(div().absolute().right(3).bottom(3).w(6).h(6).rounded_full().bg(c.accent))
                       )
-                  )
-                )
+                  );
+                })
                 .child(
                   zedIconBtn(c, {
                     id: "sb-add-proj",
@@ -3458,23 +3557,34 @@ export default class KeepSidebar extends View {
                       )
                   )
                   .child(
-                    div()
-                      .id("sb-footer-mode")
-                      .flex_none()
-                      .h(24)
-                      .px(narrowFooter ? 6 : 8)
-                      .bg(c.raised)
-                      .flex()
-                      .items_center()
-                      .cursor_pointer()
-                      .tooltip(t("sidebar.toggleModeTip"))
-                      .text_size(UI.fsMeta)
-                      .font_medium()
-                      .text_color(c.muted)
-                      .hover((sh) => sh.text_color(c.fg).bg(c.hover))
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click(() => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }))
-                      .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"))
+                    (() => {
+                      const modeLabel = s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox");
+                      const onToggleMode = () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled });
+                      qaNode({
+                        id: "sb-footer-mode",
+                        role: "button",
+                        label: modeLabel,
+                        selected: Boolean(s.boringSidebarEnabled),
+                        handlers: { onClick: onToggleMode },
+                      });
+                      return div()
+                        .id("sb-footer-mode")
+                        .flex_none()
+                        .h(24)
+                        .px(narrowFooter ? 6 : 8)
+                        .bg(c.raised)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .tooltip(t("sidebar.toggleModeTip"))
+                        .text_size(UI.fsMeta)
+                        .font_medium()
+                        .text_color(c.muted)
+                        .hover((sh) => sh.text_color(c.fg).bg(c.hover))
+                        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                        .on_click(onToggleMode)
+                        .child(modeLabel);
+                    })()
                   );
               })()
             )
@@ -3490,13 +3600,13 @@ export default class KeepSidebar extends View {
                   .top(46)
                   .h(availH)
                   .overflow_hidden()
-                  .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
-                  .children(this.motionFlights(c, s, activeTabId, now, 46))
+                  .children(withQaInert(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 })))
+                  .children(withQaInert(true, () => this.motionFlights(c, s, activeTabId, now, 46)))
               )
             )
         );
       this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
       return tree;
-    });
+    }, this._scope);
   }
 }

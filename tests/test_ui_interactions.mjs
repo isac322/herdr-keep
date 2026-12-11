@@ -724,7 +724,8 @@ function loadModuleFile(filePath, extraImports = {}) {
     .replace(
       /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
-    );
+    )
+    .replace(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g, (_m, mod) => `__importDynamic(${JSON.stringify(mod)})`);
 
   const exportNames = [];
   let hasDefaultClass = null;
@@ -878,6 +879,8 @@ function loadModuleFile(filePath, extraImports = {}) {
       if (!(m in mods)) throw new Error(`Unexpected import ${m} in ${filePath}`);
       return mods[m];
     },
+    __importDynamic: (m) =>
+      m in mods ? Promise.resolve(mods[m]) : Promise.reject(new Error(`Optional import not installed: ${m}`)),
     __exports: {},
     globalThis: {},
     Map,
@@ -2014,7 +2017,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       removedFrom.absY - removedFrom.viewLo,
       "Top-list copy animates in its old viewport's coordinates, independent of its clip"
     );
-    assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
+    assert.equal(findById(ghost, "th-item-tb4").node, null, "Ghost copy must not collide with live th-item-tb4 id");
+    assert.equal(findById(ghost, "th-ghost-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
     fireUpTo(40);
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
     fireUpTo(2000);
@@ -13954,6 +13958,831 @@ assert.equal(
     if (savedHeaderOwner26 === undefined) host.shared.delete("keep.headerOwnerAlive");
     else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner26);
     core.updateSettings(savedSettings26);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 27. Opt-in UI Monitoring & Interaction Bridge (InMemoryQaTransport + keep_ui primitives)
+// ---------------------------------------------------------------------------
+{
+  const savedBridgeShared = host.shared.has("keep.ui_bridge.enabled")
+    ? host.shared.get("keep.ui_bridge.enabled")
+    : undefined;
+  const savedChecking26 = host.checking;
+  host.checking = false;
+  host.shared.delete("keep.ui_bridge.enabled");
+
+  const uiBridgeMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_bridge.js"), {
+    "./keep_client.js": clientMod,
+  });
+  const uiWithBridge = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
+    "./keep_i18n.js": i18nMod,
+    "./keep_client.js": clientMod,
+    "./keep_ui_bridge.js": uiBridgeMod,
+  });
+
+  // 26a: Default disabled (even with keep_ui_bridge loaded in loader) stays completely inert
+  let defaultNotifies = 0;
+  const offScope = uiWithBridge.createViewScope(
+    { _modName: "test-off" },
+    {
+      notify() {
+        defaultNotifies++;
+      },
+    }
+  );
+  const offRes = uiWithBridge.withFrameSnapshot(() => {
+    assert.equal(uiWithBridge.getQaFrameCollector(), null, "26a: _qaFrame is null when disabled");
+    return "ok-off";
+  }, offScope);
+  assert.equal(offRes, "ok-off");
+  await Promise.resolve();
+  assert.equal(defaultNotifies, 0, "26a: disabled bridge emits 0 notifications");
+  offScope.close();
+
+  // 26b: Opt-in session via InMemoryQaTransport covers primitives, actionability gates & stale refs
+  const transport = new uiBridgeMod.InMemoryQaTransport();
+  let bridgeNotifies = 0;
+  let btnClicks = 0;
+  let switchState = false;
+  let segVal = "a";
+  let stepVal = 10;
+  let keyPressed = null;
+  let btnLabel = "Save";
+  let hoverRevealedClicks = 0;
+  const inp = new MockInputState({ value: "" });
+  const mockCx = {
+    notify() {
+      bridgeNotifies++;
+    },
+    spawn() {
+      return null;
+    },
+  };
+  const brScope = uiWithBridge.createViewScope({ _modName: "test-bridge" }, mockCx, {
+    modName: "test-bridge",
+    instanceId: "test-bridge",
+    slot: "sidebar",
+    qaTransport: transport,
+  });
+
+  try {
+    // Allow lazy import("./keep_ui_bridge.js") microtask to settle
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(bridgeNotifies >= 1, "26b: session attachment triggers initial notify");
+
+    const renderBridgeFrame = () =>
+      uiWithBridge.withFrameSnapshot(() => {
+        const pal = uiWithBridge.C();
+        assert.ok(uiWithBridge.getQaFrameCollector(), "26b: collector active during render");
+        uiWithBridge.zedBtn(pal, {
+          id: "br-save",
+          label: btnLabel,
+          onClick: () => {
+            btnClicks++;
+          },
+        });
+        uiWithBridge.zedBtn(pal, {
+          id: "br-disabled",
+          label: "Disabled",
+          disabled: true,
+          onClick: () => {
+            btnClicks += 100;
+          },
+        });
+        uiWithBridge.zedInputBar(pal, {
+          id: "br-input",
+          input: inp,
+          cx: mockCx,
+          onKeyDown: (ev) => {
+            keyPressed = ev?.key ?? null;
+          },
+        });
+        uiWithBridge.zedSwitch(pal, "br-switch", switchState, () => {
+          switchState = !switchState;
+        });
+        uiWithBridge.zedSeg(
+          pal,
+          "br-seg",
+          [
+            { value: "a", label: "Alpha" },
+            { value: "b", label: "Beta" },
+          ],
+          segVal,
+          (v) => {
+            segVal = v;
+          }
+        );
+        uiWithBridge.zedStepper(
+          pal,
+          "br-step",
+          String(stepVal),
+          () => {
+            stepVal--;
+          },
+          () => {
+            stepVal++;
+          }
+        );
+        uiWithBridge.withQaInert(true, () => {
+          uiWithBridge.zedBtn(pal, { id: "br-inert", label: "Inert", onClick: () => {} });
+        });
+        uiWithBridge.withQaCollapsed(true, () => {
+          uiWithBridge.zedBtn(pal, { id: "br-collapsed", label: "Collapsed", onClick: () => {} });
+        });
+        uiWithBridge.zedRailRow(pal, {
+          id: "br-row-1",
+          onClick: () => {},
+        });
+        uiWithBridge.withQaHoverParent("br-row-1", () => {
+          uiWithBridge.qaNode({
+            id: "br-row-action",
+            role: "button",
+            label: "More",
+            requiresHover: true,
+            handlers: {
+              onClick: () => {
+                hoverRevealedClicks++;
+              },
+            },
+          });
+        });
+        return true;
+      }, brScope);
+
+    renderBridgeFrame();
+    const snap1 = await transport.snapshot();
+    assert.equal(snap1.treeVersion, 1, "26b: first populated render sets treeVersion=1");
+    assert.equal(snap1.renderEpoch, 1, "26b: renderEpoch=1");
+    const saveNode = snap1.nodes.find((n) => n.id === "br-save");
+    assert.equal(saveNode?.ref, "test-bridge@v1:br-save");
+
+    // Unchanged re-render must increment renderEpoch without bumping treeVersion
+    renderBridgeFrame();
+    const snap1b = await transport.snapshot();
+    assert.equal(snap1b.treeVersion, 1, "26b: unchanged frame keeps treeVersion=1");
+    assert.equal(snap1b.renderEpoch, 2, "26b: unchanged frame bumps renderEpoch");
+
+    // Query filters
+    const qDisabled = await transport.query({ state: "disabled" });
+    assert.equal(qDisabled.matches.length, 1);
+    assert.equal(qDisabled.matches[0].id, "br-disabled");
+    const qInput = await transport.query({ role: "input" });
+    assert.equal(qInput.matches[0]?.id, "br-input");
+
+    // Actionability gates
+    const resDis = await transport.act({ ref: "test-bridge@v1:br-disabled", action: "click" });
+    assert.equal(resDis.ok, false);
+    assert.equal(resDis.error?.code, "NODE_DISABLED");
+
+    const resInert = await transport.act({ ref: "test-bridge@v1:br-inert", action: "click" });
+    assert.equal(resInert.ok, false);
+    assert.equal(resInert.error?.code, "NODE_INERT");
+
+    const resCol = await transport.act({ ref: "test-bridge@v1:br-collapsed", action: "click" });
+    assert.equal(resCol.ok, false);
+    assert.equal(resCol.error?.code, "NODE_COLLAPSED");
+
+    const resHoverBlocked = await transport.act({ ref: "test-bridge@v1:br-row-action", action: "click" });
+    assert.equal(resHoverBlocked.ok, false);
+    assert.equal(resHoverBlocked.error?.code, "NOT_VISIBLE_UNTIL_HOVERED");
+
+    const resHover = await transport.act({ ref: "test-bridge@v1:br-row-1", action: "hover" });
+    assert.equal(resHover.ok, true);
+    const resAfterHover = await transport.act({ ref: "test-bridge@v1:br-row-action", action: "click" });
+    assert.equal(resAfterHover.ok, true);
+    assert.equal(hoverRevealedClicks, 1);
+
+    // Valid actions on primitives
+    const resClick = await transport.act({ ref: "test-bridge@v1:br-save", action: "click" });
+    assert.equal(resClick.ok, true);
+    assert.equal(btnClicks, 1);
+
+    const resType = await transport.act({ id: "br-input", action: "type", text: "hello" });
+    assert.equal(resType.ok, true);
+    assert.equal(inp.value(), "hello");
+    await transport.act({ id: "br-input", action: "key", key: "enter" });
+    assert.equal(keyPressed, "enter");
+    await transport.act({ id: "br-input", action: "clear" });
+    assert.equal(inp.value(), "");
+
+    await transport.act({ id: "br-switch", action: "toggle" });
+    assert.equal(switchState, true);
+    await transport.act({ id: "br-seg-b", action: "select", value: "b" });
+    assert.equal(segVal, "b");
+    await transport.act({ id: "br-step-plus", action: "click" });
+    assert.equal(stepVal, 11);
+
+    // Mutation bumps treeVersion -> old v1 ref rejected unless forceStale=true
+    btnLabel = "Save Now";
+    renderBridgeFrame();
+    const snap2 = await transport.snapshot();
+    assert.equal(snap2.treeVersion, 2, "26b: mutated label bumps treeVersion=2");
+    const resStale = await transport.act({ ref: "test-bridge@v1:br-save", action: "click" });
+    assert.equal(resStale.ok, false);
+    assert.equal(resStale.error?.code, "STALE_REF");
+    const resForce = await transport.act({
+      ref: "test-bridge@v1:br-save",
+      action: "click",
+      forceStale: true,
+    });
+    assert.equal(resForce.ok, true);
+    assert.equal(btnClicks, 2);
+
+    console.log("PASS (26): UI bridge unit tests (default-off inertness, actionability gates, stale refs, primitives)");
+  } finally {
+    brScope.close();
+    inp.release();
+    host.checking = savedChecking26;
+    if (savedBridgeShared === undefined) host.shared.delete("keep.ui_bridge.enabled");
+    else host.shared.set("keep.ui_bridge.enabled", savedBridgeShared);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 27a: Static coverage lint across all 23 mods
+// ---------------------------------------------------------------------------
+{
+  const modDirs = fs
+    .readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name.startsWith("keep-"))
+    .map((d) => d.name)
+    .sort();
+  assert.equal(modDirs.length, 23, `27a: expected 23 keep-* mod dirs, got ${modDirs.length}`);
+  assert.deepEqual(
+    manifest.mods.map((m) => m.name).sort(),
+    modDirs,
+    "27a: manifest.json matches all 23 keep-* mod dirs"
+  );
+
+  for (const modName of modDirs) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, "mods", modName, "main.ts"), "utf8");
+    const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+    assert.ok(src.includes("createViewScope("), `27a (${modName}): missing createViewScope call`);
+    assert.ok(
+      new RegExp(`modName:\\s*"${modName}"`).test(src),
+      `27a (${modName}): createViewScope must pass modName: "${modName}"`
+    );
+    assert.ok(
+      src.includes("withFrameSnapshot(") && /withFrameSnapshot\([\s\S]*,\s*this\._scope\s*\)/.test(src),
+      `27a (${modName}): render must pass this._scope to withFrameSnapshot`
+    );
+
+    const onClicks = stripped.match(/\.on_click\(/g) || [];
+    const qaNodes = stripped.match(/\bqaNode\(/g) || [];
+    if (onClicks.length > 0) {
+      assert.ok(
+        qaNodes.length >= onClicks.length,
+        `27a (${modName}): ${onClicks.length} raw .on_click() calls but only ${qaNodes.length} qaNode() calls`
+      );
+    }
+
+    // Check raw .on_mouse_down calls whose body does more than stop_propagation()
+    const mouseDownMatches = stripped.match(/\.on_mouse_down\([^;]*?\)\s*(?=\.|;|\)|,)/g) || [];
+    const nonTrivialMouseDown = mouseDownMatches.filter((m) => {
+      const compact = m.replace(/\s+/g, "");
+      if (/on_mouse_down\("[^"]+",\([^)]*\)=>\w+\.stop_propagation\(\)\)$/.test(compact)) return false;
+      if (/capturePopupTriggerPress\(/.test(compact) && onClicks.length > 0) return false;
+      if (/_dragCandidate=/.test(compact) && onClicks.length > 0) return false;
+      if (/on_mouse_down\("middle",/.test(compact) && onClicks.length > 0) return false;
+      return true;
+    });
+    if (nonTrivialMouseDown.length > 0) {
+      assert.ok(qaNodes.length > 0, `27a (${modName}): has non-trivial .on_mouse_down() without qaNode()`);
+    }
+
+    if (/\bv_virtual_list\s*\(/.test(stripped)) {
+      assert.ok(/\bqaVirtualList\s*\(/.test(stripped), `27a (${modName}): v_virtual_list without qaVirtualList`);
+      assert.ok(
+        /getQaFrameCollector\s*\(/.test(stripped),
+        `27a (${modName}): qaVirtualList should be guarded by getQaFrameCollector() to avoid idle allocations`
+      );
+    }
+    if (/\bEditor\.new\s*\(/.test(stripped)) {
+      assert.ok(/\bqaEditor\s*\(/.test(stripped), `27a (${modName}): Editor.new without qaEditor`);
+    }
+    if (/\bInput(?:State)?\.new\s*\(/.test(stripped)) {
+      assert.ok(
+        /\b(qaInput|zedInputBar|zedInputField)\s*\(/.test(stripped) || modName === "keep-files",
+        `27a (${modName}): Input creation without qaInput/zedInput*`
+      );
+    }
+  }
+  console.log("PASS (27a): static UI bridge coverage lint across all 23 mods");
+}
+
+// ---------------------------------------------------------------------------
+// SECTION 27b: All 23 mods InMemoryQaTransport + confirmRequired/revealHover + 120-thread/30-proj perf
+// ---------------------------------------------------------------------------
+{
+  const savedChecking27 = host.checking;
+  const savedBridge27 = host.shared.has("keep.ui_bridge.enabled")
+    ? host.shared.get("keep.ui_bridge.enabled")
+    : undefined;
+  const mountedQaViews = [];
+  const createdTransports = [];
+
+  try {
+    host.checking = false;
+    host.shared.set("keep.ui_bridge.enabled", true);
+    seedWorkspace();
+
+    const uiBridge27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_bridge.js"), {
+      "./keep_client.js": clientMod,
+    });
+    const uiBase27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
+      "./keep_i18n.js": i18nMod,
+      "./keep_client.js": clientMod,
+      "./keep_ui_bridge.js": uiBridge27,
+    });
+    const uiProxy27 = new Proxy(uiBase27, {
+      get(target, prop) {
+        if (prop === "createViewScope") {
+          return (view, cx, opts = {}) => {
+            const tr = new uiBridge27.InMemoryQaTransport();
+            const mergedOpts = { ...opts, qaTransport: opts?.qaTransport || tr };
+            createdTransports.push({
+              transport: mergedOpts.qaTransport,
+              modName: mergedOpts.modName || view?._modName || null,
+            });
+            return target.createViewScope(view, cx, mergedOpts);
+          };
+        }
+        return target[prop];
+      },
+    });
+    const core27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
+      "./keep_i18n.js": i18nMod,
+      "./keep_schema_version.js": schemaMod,
+      "./keep_client.js": clientMod,
+      "./keep_ui.js": uiProxy27,
+      "./keep_file_stage.js": fileStageMod,
+    });
+    const browser27 = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), {
+      "./keep_core.js": core27,
+    });
+    const qaModClasses = {};
+    for (const entry of manifest.mods) {
+      const loaded = loadModuleFile(path.join(JS_ROOT, "mods", entry.name, "main.js"), {
+        "./keep_core.js": core27,
+        "./keep_folder_browser.js": browser27,
+        "./keep_links.js": linksMod,
+        "./keep_file_stage.js": fileStageMod,
+        "./keep_i18n.js": i18nMod,
+        "./keep_schema_version.js": schemaMod,
+        "./keep_client.js": clientMod,
+        "./keep_ui.js": uiProxy27,
+      });
+      qaModClasses[entry.name] = loaded.default;
+    }
+
+    const mountQaMod = async (modName, propsObj = {}) => {
+      const prevLen = createdTransports.length;
+      host.props = { overlay: `qa-${modName}`, ...propsObj };
+      const cx = makeCx();
+      const Cls = qaModClasses[modName];
+      const view = new Cls();
+      view.init?.(host.props, cx);
+      mountedQaViews.push({ view, cx, modName });
+      await new Promise((r) => setTimeout(r, 15));
+      const tr = createdTransports.slice(prevLen).at(-1)?.transport || null;
+      assert.ok(tr, `27b (${modName}): InMemoryQaTransport connected`);
+      return { view, cx, transport: tr };
+    };
+
+    const assertSnap = async (tr, expectedMod, minNodes = 0) => {
+      const snap = await tr.snapshot();
+      assert.equal(snap.mod, expectedMod, `27b: snapshot.mod === ${expectedMod}`);
+      assert.ok(snap.nodes.length >= minNodes, `27b (${expectedMod}): nodes=${snap.nodes.length} >= ${minNodes}`);
+      return snap;
+    };
+
+    // 1. keep-side-head
+    resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
+    {
+      const { view, cx, transport } = await mountQaMod("keep-side-head");
+      view.render(cx);
+      await assertSnap(transport, "keep-side-head", 1);
+      const res = await transport.act({ id: "side-toggle-btn", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-side-head): toggle sidebar click");
+    }
+
+    // 2. keep-panel-head
+    {
+      const { view, cx, transport } = await mountQaMod("keep-panel-head");
+      view.render(cx);
+      await assertSnap(transport, "keep-panel-head", 3);
+      const res = await transport.act({ id: "ph-tab-files", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-panel-head): switch to files tab");
+    }
+
+    // 3. keep-pane + confirmRequired/revealHover on ph-x-p1
+    {
+      const { view, cx, transport } = await mountQaMod("keep-pane", { pane: "p1" });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-pane", 2);
+      const closeBtn = snap.nodes.find((n) => n.id === "ph-x-p1");
+      assert.ok(closeBtn?.confirmRequired, "27b (keep-pane): ph-x-p1 has confirmRequired");
+      assert.ok(closeBtn?.requiresHover, "27b (keep-pane): ph-x-p1 inherits requiresHover");
+      const rNoHover = await transport.act({ id: "ph-x-p1", action: "click" });
+      assert.equal(rNoHover.ok, false);
+      assert.equal(rNoHover.error?.code, "NOT_VISIBLE_UNTIL_HOVERED", "27b (keep-pane): requires hover first");
+      const rNoConfirm = await transport.act({ id: "ph-x-p1", action: "click", revealHover: true });
+      assert.equal(rNoConfirm.ok, false);
+      assert.equal(
+        rNoConfirm.error?.code,
+        "CONFIRM_REQUIRED",
+        "27b (keep-pane): revealHover unlocks hover, still requires confirm"
+      );
+      const rAllowed = await transport.act({
+        id: "ph-x-p1",
+        action: "click",
+        revealHover: true,
+        allowConfirm: true,
+      });
+      assert.equal(rAllowed.ok, true, "27b (keep-pane): revealHover + allowConfirm executes");
+    }
+
+    // 4. keep-banner
+    {
+      core27.mutateState((d) => {
+        if (d.threads?.tb1) d.threads.tb1.wokeFromSnooze = true;
+      });
+      const { view, cx, transport } = await mountQaMod("keep-banner");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-banner", 1);
+      const wakeAct = snap.nodes.find((n) => n.actions.includes("click"));
+      if (wakeAct) {
+        const res = await transport.act({ id: wakeAct.id, action: "click" });
+        assert.equal(res.ok, true, "27b (keep-banner): primary banner action");
+      }
+      core27.mutateState((d) => {
+        if (d.threads?.tb1) d.threads.tb1.wokeFromSnooze = false;
+      });
+    }
+
+    // 5. keep-toast
+    {
+      const { view, cx, transport } = await mountQaMod("keep-toast", {
+        overlay: "qa-toast-1",
+        toast: { id: "qa-t1", title: "Ready", agent: "claude", status: "done" },
+      });
+      view.render(cx);
+      await assertSnap(transport, "keep-toast", 1);
+      const res = await transport.act({ id: "keep-toast", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-toast): click toast");
+    }
+
+    // 6. keep-dormant
+    {
+      host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
+      const { view, cx, transport } = await mountQaMod("keep-dormant");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-dormant", 1);
+      assert.ok(snap.nodes.some((n) => n.id === "dormant-resume-primary" || n.id === "dormant-resume-keep"));
+      host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    }
+
+    // 7. keep-details
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "details", bannerHidden: false });
+      const { view, cx, transport } = await mountQaMod("keep-details");
+      view.render(cx);
+      await assertSnap(transport, "keep-details", 2);
+      const res = await transport.act({ id: "dt-hdr-state", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-details): collapse state section");
+      assert.equal(view.collapsed.state, true);
+    }
+
+    // 8. keep-subtabs & 15. keep-file-viewer (dual right/bottom slot instances)
+    {
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/README.md",
+        name: "README.md",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      const subM = await mountQaMod("keep-subtabs");
+      subM.view.render(subM.cx);
+      await assertSnap(subM.transport, "keep-subtabs", 1);
+      const subRes = await subM.transport.act({ id: "subtab-main", action: "click" });
+      assert.equal(subRes.ok, true, "27b (keep-subtabs): click subtab-main");
+
+      const fvRight = await mountQaMod("keep-file-viewer", { slot: "right" });
+      const fvBottom = await mountQaMod("keep-file-viewer", { slot: "bottom" });
+      host.props = { slot: "right" };
+      fvRight.view.render(fvRight.cx);
+      host.props = { slot: "bottom" };
+      fvBottom.view.render(fvBottom.cx);
+      const snapR = await assertSnap(fvRight.transport, "keep-file-viewer", 3);
+      const snapB = await assertSnap(fvBottom.transport, "keep-file-viewer", 0);
+      assert.equal(snapR.instanceId, "keep-file-viewer:right", "27b: right file viewer instanceId");
+      assert.equal(snapB.instanceId, "keep-file-viewer:bottom", "27b: bottom file viewer instanceId");
+      assert.equal(snapR.visible, true);
+      assert.equal(snapB.visible, false, "27b: inactive bottom slot reports visible=false");
+      host.props = { slot: "right" };
+      const modeRes = await fvRight.transport.act({ id: "fv-mode-full-right", action: "click" });
+      assert.equal(modeRes.ok, true, "27b (keep-file-viewer): switch to full view");
+      assert.equal(core27.getThreadFileStage("tb1").mode, "file_full");
+      core27.closeAllFileTabs("tb1");
+    }
+
+    // 9. keep-header
+    {
+      const { view, cx, transport } = await mountQaMod("keep-header");
+      view.render(cx);
+      await assertSnap(transport, "keep-header", 2);
+      const res = await transport.act({ id: "hdr-pin", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-header): toggle pin");
+    }
+
+    // 10. keep-sidebar + revealHover check
+    {
+      const { view, cx, transport } = await mountQaMod("keep-sidebar");
+      view.render(cx);
+      await assertSnap(transport, "keep-sidebar", 3);
+      const typeRes = await transport.act({ id: "sb-search-wrap", action: "type", text: "Active" });
+      assert.equal(typeRes.ok, true, "27b (keep-sidebar): type in search");
+      assert.equal(view.search.value(), "Active");
+      await transport.act({ id: "sb-search-wrap", action: "clear" });
+      assert.equal(view.search.value(), "");
+    }
+
+    // 11. keep-project-home
+    {
+      core27.openProjectHome("local::/tmp/alpha");
+      const { view, cx, transport } = await mountQaMod("keep-project-home");
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-project-home", 3);
+      const inpRes = await transport.act({ id: "ph-active-input", action: "type", text: "feat-branch" });
+      assert.equal(inpRes.ok, true, "27b (keep-project-home): type into ph-active-input");
+      assert.ok(snap.nodes.some((n) => n.id === "ph-cta-start"));
+      core27.closeProjectHome();
+    }
+
+    // 12. keep-diff
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
+      const { view, cx, transport } = await mountQaMod("keep-diff");
+      const loc = view.activeLoc();
+      view.cwd = loc.cwd;
+      view.machine = loc.on ?? null;
+      view.statusLines = ["M  src/keep_ui.ts"];
+      view.lines = [{ kind: "+", text: "+added line" }];
+      view.loadedLocKey = view.diffLocKey(loc.cwd, loc.on);
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-diff", 2);
+      assert.ok(
+        snap.nodes.some((n) => n.id === "keep-diff-patch"),
+        "27b (keep-diff): virtual diff list present"
+      );
+      const colRes = await transport.act({ id: "diff-hdr-files", action: "click" });
+      assert.equal(colRes.ok, true, "27b (keep-diff): toggle changed files header");
+      assert.equal(view.collapsed.files, true);
+    }
+
+    // 13. keep-files
+    {
+      resetLayout({ sideHidden: false, panelHidden: false, panelTab: "files", bannerHidden: false });
+      const { view, cx, transport } = await mountQaMod("keep-files");
+      const loc = view.activeLoc();
+      view.wasVisible = true;
+      view.cwd = loc.cwd;
+      view.machine = loc.on ?? null;
+      view.rootKey = loc.cwd ? `${loc.on || "local"}::${loc.cwd}` : "";
+      view.entries = ["README.md", "src/"];
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-files", 1);
+      assert.ok(
+        snap.nodes.some((n) => n.id === "keep-files-list"),
+        "27b (keep-files): virtual list present"
+      );
+      const selRes = await transport.act({ id: "keep-files-list", action: "select", value: "README.md" });
+      assert.equal(selRes.ok, true, "27b (keep-files): select entry");
+      core27.closeAllFileTabs("tb1");
+    }
+
+    // 14. keep-file-picker
+    {
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/a.ts",
+        name: "a.ts",
+        machine: null,
+        preview: true,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      core27.openFileInStage("tb1", {
+        path: "/tmp/alpha/b.ts",
+        name: "b.ts",
+        machine: null,
+        preview: false,
+        switchMode: "split_if_terminal",
+        focusFiles: true,
+      });
+      const { view, cx, transport } = await mountQaMod("keep-file-picker", { tabId: "tb1", mode: "stage" });
+      view.render(cx);
+      await assertSnap(transport, "keep-file-picker", 2);
+      const res = await transport.act({ id: "fp-close-all", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-file-picker): close all file tabs");
+    }
+
+    // 16. keep-confirm (modal:true + confirmRequired on destructive)
+    {
+      const { view, cx, transport } = await mountQaMod("keep-confirm", {
+        overlay: "qa-confirm-1",
+        destructive: true,
+        title: "Delete thread?",
+        action: { type: "archive", tabId: "tb4" },
+      });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-confirm", 3);
+      assert.equal(snap.modal, true, "27b (keep-confirm): modal=true");
+      const blocked = await transport.act({ id: "confirm-ok", action: "click" });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.error?.code, "CONFIRM_REQUIRED", "27b (keep-confirm): destructive requires allowConfirm");
+      const allowed = await transport.act({ id: "confirm-ok", action: "click", allowConfirm: true });
+      assert.equal(allowed.ok, true, "27b (keep-confirm): allowConfirm=true proceeds");
+    }
+
+    // 17. keep-snooze
+    {
+      const { view, cx, transport } = await mountQaMod("keep-snooze", { tabId: "tb1" });
+      view.render(cx);
+      await assertSnap(transport, "keep-snooze", 2);
+      const res = await transport.act({ id: "snz-custom-bar", action: "type", text: "20m", replace: true });
+      assert.equal(res.ok, true, "27b (keep-snooze): type custom snooze");
+      assert.equal(view.input.value(), "20m");
+    }
+
+    // 18. keep-project-filter
+    {
+      const { view, cx, transport } = await mountQaMod("keep-project-filter");
+      view.render(cx);
+      await assertSnap(transport, "keep-project-filter", 2);
+      const res = await transport.act({ id: "pf-all", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-project-filter): select all projects");
+    }
+
+    // 19. keep-prs
+    {
+      const { view, cx, transport } = await mountQaMod("keep-prs");
+      view.render(cx);
+      await assertSnap(transport, "keep-prs", 4);
+      const res = await transport.act({ id: "prs-flt-MERGED", action: "click" });
+      assert.equal(res.ok, true, "27b (keep-prs): switch filter to MERGED");
+      assert.equal(view.filter, "MERGED");
+    }
+
+    // 20. keep-context-menu
+    {
+      const { view, cx, transport } = await mountQaMod("keep-context-menu", { tabId: "tb1", mode: "thread" });
+      view.render(cx);
+      const snap = await assertSnap(transport, "keep-context-menu", 3);
+      const delRow = snap.nodes.find((n) => n.id.startsWith("cm-delete-"));
+      assert.ok(delRow?.confirmRequired, "27b (keep-context-menu): delete item marks confirmRequired");
+      const resDel = await transport.act({ id: delRow.id, action: "click" });
+      assert.equal(resDel.error?.code, "CONFIRM_REQUIRED");
+      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-grid-pin") || n.id.startsWith("cm-pin-"));
+      if (nonDanger) {
+        const resPin = await transport.act({ id: nonDanger.id, action: "click" });
+        assert.equal(resPin.ok, true, "27b (keep-context-menu): click pin item");
+      }
+    }
+
+    // 21. keep-new-project
+    {
+      const { view, cx, transport } = await mountQaMod("keep-new-project");
+      view.render(cx);
+      await assertSnap(transport, "keep-new-project", 3);
+      const beforeOpenTab = view.openTabNow;
+      const togRes = await transport.act({ id: "np-open-tab", action: "click" });
+      assert.equal(togRes.ok, true, "27b (keep-new-project): toggle np-open-tab");
+      assert.equal(view.openTabNow, !beforeOpenTab);
+    }
+
+    // 22. keep-new-thread
+    {
+      const { view, cx, transport } = await mountQaMod("keep-new-thread");
+      view.render(cx);
+      await assertSnap(transport, "keep-new-thread", 3);
+      const agRes = await transport.act({ id: "nt-agent-toggle", action: "click" });
+      assert.equal(agRes.ok, true, "27b (keep-new-thread): toggle agent popover");
+      assert.equal(view.showAgents, true);
+    }
+
+    // 23. keep-settings (tabs + confirmRequired + keep-required fallback safety)
+    {
+      const { view, cx, transport } = await mountQaMod("keep-settings", { tab: "display" });
+      view.render(cx);
+      await assertSnap(transport, "keep-settings", 4);
+      const navRes = await transport.act({ id: "set-nav-storage", action: "click" });
+      assert.equal(navRes.ok, true, "27b (keep-settings): switch to storage tab");
+      assert.equal(view._tab, "storage");
+      view.render(cx);
+      const snapStorage = await transport.snapshot();
+      if (snapStorage.nodes.some((n) => n.id === "set-delete-now")) {
+        const delBlocked = await transport.act({ id: "set-delete-now", action: "click" });
+        assert.equal(delBlocked.ok, false);
+        assert.equal(delBlocked.error?.code, "CONFIRM_REQUIRED");
+      }
+
+      // Inactive keep layout fallback safely closes without leaking
+      const savedLayoutRoot = host.layout.root;
+      host.layout.root = { type: "pane", children: [] };
+      const reqFallback = await mountQaMod("keep-settings", { overlay: "qa-settings-req" });
+      reqFallback.view.render(reqFallback.cx);
+      const reqSnap = await assertSnap(reqFallback.transport, "keep-settings", 1);
+      assert.ok(reqSnap.nodes.some((n) => n.id.includes("settings-keep-required")));
+      host.layout.root = savedLayoutRoot;
+    }
+
+    // Verify all 23 mods were covered via InMemoryQaTransport
+    const coveredMods = new Set(mountedQaViews.map((m) => m.modName));
+    assert.equal(coveredMods.size, 23, `27b: covered ${coveredMods.size}/23 mods`);
+
+    // Large scale perf + FFI budget check: 30 projects x 4 threads = 120 threads
+    host.spaces = Array.from({ length: 30 }, (_, pi) => ({
+      id: `perf30-sp-${pi}`,
+      name: `proj-${pi}`,
+      folder: `/tmp/perf30-${pi}`,
+      machine: null,
+      active: pi === 0,
+      tabs: Array.from({ length: 4 }, (_, ti) => ({
+        id: `perf30-tb-${pi}-${ti}`,
+        index: ti + 1,
+        name: `Thread ${pi}-${ti}`,
+        named: true,
+        active: pi === 0 && ti === 0,
+        settled: false,
+      })),
+    }));
+    host.panes = host.spaces.flatMap((sp, pi) =>
+      sp.tabs.map((tb, ti) => ({
+        pane: `perf30-p-${pi}-${ti}`,
+        tab: tb.id,
+        terminal: `perf30-term-${pi}-${ti}`,
+        status: ti === 1 ? "working" : "idle",
+        cwd: sp.folder,
+        program: "claude",
+      }))
+    );
+    host.focused = { space: "perf30-sp-0", tab: "perf30-tb-0-0", pane: "perf30-p-0-0" };
+
+    // With bridge OFF: sidebar preserves strict warm FFI budget & zero collector
+    host.shared.delete("keep.ui_bridge.enabled");
+    const sbOffM = mountView("keep-sidebar");
+    sbOffM.view.render(sbOffM.cx);
+    let getCallsOff = 0;
+    let setCallsOff = 0;
+    const origGet27 = host.shared.get.bind(host.shared);
+    const origSet27 = host.shared.set.bind(host.shared);
+    host.shared.get = (k) => {
+      getCallsOff++;
+      return origGet27(k);
+    };
+    host.shared.set = (k, v) => {
+      setCallsOff++;
+      return origSet27(k, v);
+    };
+    try {
+      sbOffM.view.render(sbOffM.cx);
+    } finally {
+      host.shared.get = origGet27;
+      host.shared.set = origSet27;
+    }
+    sbOffM.view.close();
+    assert.ok(getCallsOff < 30, `27b (120-thread OFF): sharedGet=${getCallsOff} < 30`);
+    assert.equal(setCallsOff, 0, "27b (120-thread OFF): sharedSet === 0");
+
+    // With bridge ON: 120-thread snapshot & query complete quickly and stay bounded
+    host.shared.set("keep.ui_bridge.enabled", true);
+    const sbOnM = await mountQaMod("keep-sidebar");
+    const t0 = performance.now();
+    sbOnM.view.render(sbOnM.cx);
+    const largeSnap = await sbOnM.transport.snapshot();
+    const rowMatches = await sbOnM.transport.query({ role: "row" });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(largeSnap.mod, "keep-sidebar");
+    assert.ok(rowMatches.matches.length >= 20, `27b (120-thread ON): rows=${rowMatches.matches.length}`);
+    assert.ok(elapsedMs < 1500, `27b (120-thread ON): snapshot+query took ${elapsedMs.toFixed(1)}ms < 1500ms`);
+
+    console.log(
+      `PASS (27b): 23-mod QA bridge matrix, dual-instance viewer, confirmRequired/revealHover, 120-thread perf (${elapsedMs.toFixed(1)}ms)`
+    );
+  } finally {
+    for (const item of mountedQaViews) {
+      try {
+        item.view?.close?.();
+      } catch {}
+    }
+    host.checking = savedChecking27;
+    if (savedBridge27 === undefined) host.shared.delete("keep.ui_bridge.enabled");
+    else host.shared.set("keep.ui_bridge.enabled", savedBridge27);
+    seedWorkspace();
   }
 }
 

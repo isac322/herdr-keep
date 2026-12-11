@@ -171,6 +171,15 @@ fn encode_direct_result<T: Serialize>(codec: &dyn WireCodec, payload: &T) -> Rpc
     RpcResult::Json(serde_json::to_value(payload).unwrap_or(Value::Null))
 }
 
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct ConnContext {
+    pub conn_id: u64,
+    pub client_kind: String,
+    pub is_peer: bool,
+    pub is_local_socket: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RpcErr {
     pub code: String,
@@ -325,6 +334,8 @@ pub struct Hub {
     saw_app_client: AtomicBool,
     app_client_notify: Arc<Notify>,
     live_forest: Arc<RwLock<LiveTerminalForest>>,
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    pub ui_bridge: Arc<crate::ui_bridge::UiBridgeHub>,
 }
 
 impl Hub {
@@ -387,6 +398,8 @@ impl Hub {
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
             live_forest: Arc::clone(&live_forest),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
         });
 
         core_client.spawn_listeners(shutdown_rx.clone());
@@ -577,12 +590,37 @@ impl Hub {
         }
     }
 
-    pub async fn handle_local_request(
+    pub async fn handle_local_request_with_ctx(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
         req: DomainRequest,
+        ctx: &ConnContext,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        if matches!(
+            req,
+            DomainRequest::UiInstances
+                | DomainRequest::UiSnapshot { .. }
+                | DomainRequest::UiQuery { .. }
+                | DomainRequest::UiAct { .. }
+                | DomainRequest::UiWaitSettle { .. }
+                | DomainRequest::UiEvents { .. }
+        ) {
+            if !self.ui_bridge.is_enabled() {
+                return Err(RpcErr::new(
+                    "unknown_method",
+                    format!("Unknown method: {}", method),
+                ));
+            }
+            if ctx.is_peer {
+                return Err(RpcErr::new(
+                    "forbidden_peer",
+                    "UI bridge RPCs are forbidden on SSH peer connections",
+                ));
+            }
+        }
+        let _ = ctx;
         let span = tracing::info_span!(
             "hub.handle_request",
             rpc.method = method,
@@ -3087,6 +3125,20 @@ impl Hub {
                 *self.last_cleanup.write().await = res.clone();
                 Ok(res)
             }
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiInstances => Ok(self.ui_bridge.list_instances()),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiSnapshot { params } => self.ui_bridge.snapshot(params).await,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiQuery { params } => self.ui_bridge.query(params).await,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiAct { params } => self.ui_bridge.act(params).await,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiWaitSettle { params } => self.ui_bridge.wait_settle(params).await,
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            DomainRequest::UiEvents { since_seq, limit } => {
+                Ok(self.ui_bridge.list_events(since_seq, limit))
+            }
         }
     }
 
@@ -5246,6 +5298,8 @@ impl Hub {
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
             live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
         }
     }
 }
@@ -5762,6 +5816,8 @@ mod tests {
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
             live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
         });
         let codec = codec_for(1).expect("codec v1");
         let res = hub
@@ -5870,6 +5926,8 @@ mod tests {
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
             live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            ui_bridge: crate::ui_bridge::UiBridgeHub::new(),
         });
         let codec = codec_for(1).expect("codec v1");
         let seq_before = store.head_seq().unwrap();

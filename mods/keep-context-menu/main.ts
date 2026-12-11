@@ -61,6 +61,7 @@ import {
   zedPopupFrame,
   bindPopupEscapeKey,
   t,
+  qaNode,
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
@@ -103,7 +104,11 @@ export default class KeepContextMenu extends View {
   renameInput!: InputState | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-context-menu",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     bindPopupEscapeKey(cx);
     this._closed = false;
     this.at = 0;
@@ -393,8 +398,9 @@ export default class KeepContextMenu extends View {
   renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number): Element {
     const sel = !item.disabled && actIdx === this.at;
     const fg = item.disabled ? c.dim : item.danger ? c.error : sel ? c.fg : c.muted;
-    return zedRailRow(c, {
-      id: `cm-${item.id}-${idx}`,
+    const rowId = `cm-${item.id}-${idx}`;
+    const el = zedRailRow(c, {
+      id: rowId,
       h: 28,
       px: 9,
       railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
@@ -433,6 +439,22 @@ export default class KeepContextMenu extends View {
         )
         .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!))),
     });
+    if (item.danger) {
+      qaNode({
+        id: rowId,
+        role: "row",
+        label: item.label,
+        enabled: !item.disabled,
+        selected: sel,
+        confirmRequired: true,
+        handlers: {
+          onClick: (_act, c2) => {
+            if (!item.disabled) this.invokeItem(item, c2);
+          },
+        },
+      });
+    }
+    return el;
   }
 
   renderProjectMenu(c: ThemePalette, p: Record<string, any>, cx: Context): Element {
@@ -691,6 +713,19 @@ export default class KeepContextMenu extends View {
                     .children(
                       PROJECT_QUICK_SWATCHES.map((hex, i) => {
                         const sel = isCustomColor && curColor && curColor.toLowerCase() === hex.toLowerCase();
+                        qaNode({
+                          id: `cm-proj-col-${i}`,
+                          role: "button",
+                          label: hex,
+                          selected: Boolean(sel),
+                          handlers: {
+                            onClick: (_act, c2) => {
+                              if (uProj) setUnifiedProjectColor(uProj.projectId, hex);
+                              else setProjectColor(p.projectKey, hex);
+                              c2?.notify?.();
+                            },
+                          },
+                        });
                         return div()
                           .id(`cm-proj-col-${i}`)
                           .w(16)
@@ -760,6 +795,19 @@ export default class KeepContextMenu extends View {
                   .children(
                     rowSlugs.map((slug) => {
                       const sel = curIcon === slug;
+                      qaNode({
+                        id: `cm-proj-icon-${slug}`,
+                        role: "button",
+                        label: slug,
+                        selected: sel,
+                        handlers: {
+                          onClick: (_act, c2) => {
+                            if (uProj) setUnifiedProjectIcon(uProj.projectId, slug);
+                            else setProjectIcon(targetProjectKey, slug);
+                            c2?.notify();
+                          },
+                        },
+                      });
                       return div()
                         .id(`cm-proj-icon-${slug}`)
                         .flex_1()
@@ -811,6 +859,15 @@ export default class KeepContextMenu extends View {
                       { id: "custom", label: t("settings.pcCustom") },
                     ].map((opt) => {
                       const active = curOvMode === opt.id;
+                      qaNode({
+                        id: `cm-proj-cl-${opt.id}`,
+                        role: "tab",
+                        label: opt.label,
+                        selected: active,
+                        handlers: {
+                          onClick: (_act, c2) => setProjCleanupMode(opt.id, c2),
+                        },
+                      });
                       const cell = div()
                         .id(`cm-proj-cl-${opt.id}`)
                         .flex_1()
@@ -849,6 +906,7 @@ export default class KeepContextMenu extends View {
               .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.renameProjectLabel")))
               .child(
                 zedInputBar(c, {
+                  id: "cm-proj-rename-bar",
                   input: this.renameInput!,
                   cx,
                   h: 28,
@@ -986,6 +1044,19 @@ export default class KeepContextMenu extends View {
                             const actIdx = actionable.indexOf(it);
                             const sel = !it.disabled && actIdx === this.at;
                             const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
+                            qaNode({
+                              id: `cm-grid-${it.id}`,
+                              role: "button",
+                              label: it.shortLabel || it.label,
+                              enabled: !it.disabled,
+                              selected: sel,
+                              confirmRequired: Boolean(it.danger),
+                              handlers: {
+                                onClick: (_act, c2) => {
+                                  if (!it.disabled) this.invokeItem(it, c2);
+                                },
+                              },
+                            });
                             return h_flex()
                               .id(`cm-grid-${it.id}`)
                               .flex_1()
@@ -1072,6 +1143,6 @@ export default class KeepContextMenu extends View {
               .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
           ),
       });
-    });
+    }, this._scope);
   }
 }

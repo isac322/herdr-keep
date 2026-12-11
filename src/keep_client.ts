@@ -139,6 +139,10 @@ export function setDefaultTimerProvider(provider: TimerProvider | null): void {
   _defaultTimerProvider = provider || null;
 }
 
+export function getDefaultTimerProvider(): TimerProvider | null {
+  return _defaultTimerProvider;
+}
+
 /**
  * Registers a callback returning active fallback timer providers from mounted mod scopes.
  */
@@ -495,6 +499,10 @@ export class KeepClient {
   _authProbeTimer: (() => void) | null;
   _authFailureKey: string | null;
   _backoffMs: number;
+  capabilities: string[];
+  _onServerRequest:
+    | ((msg: { id: string; method: string; params?: Record<string, unknown> }) => void | Promise<void>)
+    | null;
   statusInfo: KeepClientStatusInfo;
 
   constructor(opts: KeepClientOpts = {}) {
@@ -543,6 +551,8 @@ export class KeepClient {
     this._authProbeTimer = null;
     this._authFailureKey = null;
     this._backoffMs = MIN_RECONNECT_MS;
+    this.capabilities = [];
+    this._onServerRequest = typeof opts.onServerRequest === "function" ? opts.onServerRequest : null;
 
     this.statusInfo = {
       status: "disconnected", // disconnected | connecting | connected | incompatible | error
@@ -556,6 +566,7 @@ export class KeepClient {
       localCoreId: null,
       session: this.session,
       managedByApp: false,
+      capabilities: [],
     };
   }
 
@@ -565,6 +576,14 @@ export class KeepClient {
 
   isConnected(): boolean {
     return this.statusInfo.status === "connected" && Boolean(this._ws);
+  }
+
+  async sendFrame(payload: Record<string, unknown>, timeoutMs = 8000): Promise<void> {
+    const ws = this._ws;
+    if (this._closed || !ws || this.statusInfo.status !== "connected") {
+      throw new KeepClientError("disconnected", "Client is not connected");
+    }
+    await this._enqueueWrite(ws, payload, timeoutMs);
   }
 
   onEvent(fn: (ev: KeepRpcEvent) => void): () => void {
@@ -895,9 +914,10 @@ export class KeepClient {
         message: null,
         lastFailure: null,
         managedByApp: false,
+        capabilities: [],
       });
     } else {
-      this._setStatus({ status: "disconnected", managedByApp: false });
+      this._setStatus({ status: "disconnected", managedByApp: false, capabilities: [] });
     }
     if (ws) {
       await closeSocketWithTimeout(ws, 500, this.timerProvider);
@@ -1217,6 +1237,8 @@ export class KeepClient {
 
           this._backoffMs = MIN_RECONNECT_MS;
           this._authFailureKey = null;
+          const caps = Array.isArray(msg.capabilities) ? msg.capabilities.map((x: unknown) => String(x)) : [];
+          this.capabilities = caps;
           this._setStatus({
             status: "connected",
             errorCode: null,
@@ -1228,6 +1250,7 @@ export class KeepClient {
             localCoreId: msg.local_core_id || null,
             session: msg.session || this.session,
             managedByApp: Boolean(msg.managed_by_app),
+            capabilities: caps,
           });
           this._resolveConnectWaiters(null);
           continue;
@@ -1313,6 +1336,19 @@ export class KeepClient {
           if (!isTcp && msg.event === "peer.status") this._rememberWsPeer(msg.data);
           this._eventQueue.push({ gen, ev: msg as KeepRpcEvent });
           this._scheduleEventDrain();
+          continue;
+        }
+
+        if (msg.type === "ui_req" && typeof this._onServerRequest === "function") {
+          try {
+            Promise.resolve(
+              this._onServerRequest({
+                id: String(msg.id || ""),
+                method: String(msg.method || ""),
+                params: msg.params && typeof msg.params === "object" ? msg.params : {},
+              })
+            ).catch(() => {});
+          } catch {}
         }
       }
     } catch (e: any) {

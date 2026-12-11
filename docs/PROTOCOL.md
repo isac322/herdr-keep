@@ -40,6 +40,7 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
    - `hello.replace_slot` (`true` on `KeepClient` with `subscribeEvents && clientKind === "herdr-app"` when `slot_id` is supplied) evicts any stale connection carrying the same `(client.kind, local_core_id, slot_id)` tuple on reconnect without disturbing distinct app instances. Because Herdr's `WebSocket.connect` blocks `Authorization` headers, the 256-bit hex token is always sent inside Frame 1 (`hello.token`).
 2. **Local CLI / Hooks <-> Local Daemon**: `~/.local/state/herdr-keepd/<session>/daemon.sock` (`0600` Unix domain socket) speaking the same NDJSON `hello`/`req`/`res`/`event` protocol (trusted local UID, no token needed).
 3. **Local Hub <-> Remote Daemon**: `ssh -T -o BatchMode=yes <target> herdr-keepd connect` speaking NDJSON over stdin/stdout (0 open remote ports).
+4. **QA-Only UI Bridge (`ui-bridge` Cargo feature, excluded from `--release`)**: When compiled with `--features ui-bridge` and enabled via `--ui-bridge` / `HERDR_KEEP_UI_BRIDGE=1`, dev/QA mods installed with `--qa-bridge` connect via loopback WebSocket with `client.kind: "ui-bridge"`, register per-instance trees (`ui_register`/`ui_state`/`ui_event`), and serve `ui.instances`, `ui.snapshot`, `ui.query`, `ui.act`, `ui.wait_settle`, and `ui.events` RPCs (SSH `peer` connections are rejected from `ui.*` calls).
 
 ## 4. Evolving the Protocol (v1 -> v2)
 

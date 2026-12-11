@@ -56,11 +56,19 @@
     "git.refresh",
     "pr.list",
     "cleanup.run",
-    "peer.refresh"
+    "peer.refresh",
+    "ui.instances",
+    "ui.snapshot",
+    "ui.query",
+    "ui.act",
+    "ui.wait_settle",
+    "ui.events"
   ],
   "errors": [
     "handshake_required",
     "unauthorized",
+    "ui_bridge_disabled",
+    "forbidden_peer",
     "server_too_old",
     "client_too_old",
     "peer_version_incompatible",

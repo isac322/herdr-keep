@@ -26,6 +26,7 @@ import {
   fileTabKey,
   fileExtensionOf,
   fileExtensionColor,
+  qaScroll,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 import type { ViewScope } from "../../src/keep_types.ts";
@@ -37,7 +38,11 @@ export default class KeepFilePicker extends View {
   at!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
-    this._scope = createViewScope(this, cx);
+    this._scope = createViewScope(this, cx, {
+      modName: "keep-file-picker",
+      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      autoReconnect: false,
+    });
     bindPopupEscapeKey(cx);
     this.at = -1;
     this.handle = cx.focus_handle();
@@ -62,6 +67,7 @@ export default class KeepFilePicker extends View {
     return withFrameSnapshot(() => {
       const c = C();
       const p = props() || {};
+      qaScroll("fp-list", this.scroll);
       const tabId = typeof p.tabId === "string" ? p.tabId : "";
       const mode = p.mode === "secondary" ? "secondary" : "stage";
       const stage = getThreadFileStage(tabId);
@@ -250,6 +256,6 @@ export default class KeepFilePicker extends View {
             )
           ),
       });
-    });
+    }, this._scope);
   }
 }

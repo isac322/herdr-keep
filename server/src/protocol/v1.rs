@@ -744,6 +744,21 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
         DomainRequest::ThreadReattachChild { tab_id, .. } => {
             ("thread.reattach_child".into(), json!({ "tab_id": tab_id }))
         }
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiInstances => ("ui.instances".into(), json!({})),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiSnapshot { params } => ("ui.snapshot".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiQuery { params } => ("ui.query".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiAct { params } => ("ui.act".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiWaitSettle { params } => ("ui.wait_settle".into(), params.clone()),
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        DomainRequest::UiEvents { since_seq, limit } => (
+            "ui.events".into(),
+            json!({ "since_seq": since_seq, "limit": limit }),
+        ),
     }
 }
 

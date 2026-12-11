@@ -7,7 +7,20 @@ import { h_flex, v_flex, Input, type InputState } from "gpui-base";
 import { settings as hostSettings, theme, shared, checking } from "herdr";
 import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
 import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
-import type { KeepCx, NormalizedKey, ThemePalette, TimerProvider, ViewScope } from "./keep_types.ts";
+import type {
+  KeepCx,
+  NormalizedKey,
+  QaBridgePeerMeta,
+  QaBridgeSessionLike,
+  QaBridgeViewOpts,
+  QaFrameCollector,
+  QaNodeHandlers,
+  QaNodeInput,
+  QaNodeRole,
+  ThemePalette,
+  TimerProvider,
+  ViewScope,
+} from "./keep_types.ts";
 
 export interface FrameSnapshot {
   shared: Map<string, unknown>;
@@ -21,7 +34,336 @@ export interface FrameSnapshot {
   core: Record<string, any>;
 }
 
+interface QaScopeSlot {
+  view: Record<string, any> | null | undefined;
+  cx: KeepCx | Record<string, any> | null | undefined;
+  opts: QaBridgeViewOpts;
+  session: QaBridgeSessionLike | null;
+  loading: boolean;
+  missing: boolean;
+  closed: boolean;
+}
+
 let _frameSnap: FrameSnapshot | null = null;
+let _qaFrame: QaFrameCollector | null = null;
+const _qaSlots = new Map<ViewScope, QaScopeSlot>();
+
+function qaNowMs(): number {
+  const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+  return perf && typeof perf.now === "function" ? perf.now() : Date.now();
+}
+
+function notifyQaSlot(slot: QaScopeSlot): void {
+  if (slot.closed) return;
+  const cAny = slot.cx as Record<string, any> | null | undefined;
+  if (!cAny) return;
+  try {
+    cAny.notify?.();
+  } catch {}
+  if (typeof cAny.spawn === "function") {
+    try {
+      cAny.spawn(async (cAsync: Record<string, any>) => {
+        if (slot.closed) return;
+        try {
+          cAsync?.notify?.();
+        } catch {}
+      });
+    } catch {}
+  }
+}
+
+function startQaSessionLoad(slot: QaScopeSlot): void {
+  if (slot.loading || slot.missing || slot.closed || slot.session) return;
+  if (typeof checking === "function" && checking()) return;
+  slot.loading = true;
+  import("./keep_ui_bridge.ts")
+    .then((mod) => {
+      slot.loading = false;
+      if (slot.closed || slot.session) return;
+      const transport =
+        slot.opts.qaTransport ||
+        new mod.KeepClientQaTransport({
+          session: slot.opts.bridgeSession || "default",
+          clientName: slot.opts.modName || "herdr-keep",
+          autoReconnect: slot.opts.autoReconnect ?? true,
+        });
+      const modName =
+        slot.opts.modName ||
+        (slot.view && typeof slot.view === "object" ? String(slot.view._modName || "") : "") ||
+        "keep-mod";
+      const instanceId = slot.opts.instanceId || modName;
+      slot.session = new mod.UiBridgeSession({
+        instanceId,
+        modName,
+        slot: slot.opts.slot ?? null,
+        overlay: slot.opts.overlay ?? null,
+        modal: Boolean(slot.opts.modal),
+        visible: slot.opts.visible !== false,
+        transport,
+        notify: () => notifyQaSlot(slot),
+      });
+      notifyQaSlot(slot);
+    })
+    .catch(() => {
+      slot.loading = false;
+      slot.missing = true;
+    });
+}
+
+export function getQaFrameCollector(): QaFrameCollector | null {
+  return _qaFrame;
+}
+
+export function setQaScopeMeta(scope: ViewScope | null | undefined, patch: Partial<QaBridgePeerMeta>): void {
+  if (!scope) return;
+  const slot = _qaSlots.get(scope);
+  if (!slot) return;
+  if (patch.visible !== undefined) slot.opts.visible = patch.visible;
+  if (patch.modal !== undefined) slot.opts.modal = patch.modal;
+  if (patch.slot !== undefined) slot.opts.slot = patch.slot;
+  if (patch.overlay !== undefined) slot.opts.overlay = patch.overlay;
+  slot.session?.setMeta(patch);
+}
+
+export function qaNode(node: QaNodeInput): void {
+  if (_qaFrame && node.id) {
+    _qaFrame.register(node);
+  }
+}
+
+export function qaInput(
+  id: string | null | undefined,
+  input: InputState | null | undefined,
+  opts: {
+    cx?: KeepCx | Context | null;
+    focused?: boolean;
+    placeholder?: string | null;
+    label?: string | null;
+    onKeyDown?: ((ev: any, cx: any) => void) | null;
+    onChange?: ((value: string) => void) | null;
+    enabled?: boolean;
+    visible?: boolean;
+    meta?: Record<string, unknown>;
+  } = {}
+): void {
+  if (!_qaFrame || !id || !input) return;
+  let value = "";
+  try {
+    value = typeof input.value === "function" ? String(input.value() ?? "") : "";
+  } catch {}
+  const focused = opts.focused ?? isInputFocused(input, opts.cx ?? null);
+  _qaFrame.register({
+    id,
+    role: "input",
+    label: opts.label ?? null,
+    value,
+    placeholder: opts.placeholder ?? null,
+    focused,
+    enabled: opts.enabled ?? true,
+    visible: opts.visible ?? true,
+    meta: opts.meta,
+    handlers: {
+      onFocus: (c2) => {
+        try {
+          input.focus?.();
+          setInputFocusTracked(input, true);
+        } catch {}
+        c2?.notify?.();
+      },
+      onBlur: (c2) => {
+        try {
+          (input as any).blur?.();
+          setInputFocusTracked(input, false);
+        } catch {}
+        c2?.notify?.();
+      },
+      onType: (text, c2, typeOpts) => {
+        const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
+        const next = typeOpts?.replace ? text : cur + text;
+        input.set_value?.(next);
+        opts.onChange?.(next);
+        c2?.notify?.();
+      },
+      onClear: (c2) => {
+        input.set_value?.("");
+        opts.onChange?.("");
+        c2?.notify?.();
+      },
+      ...(opts.onKeyDown ? { onKey: (key, c2) => opts.onKeyDown?.({ key }, c2) } : {}),
+    },
+  });
+}
+
+export function qaVirtualList(
+  id: string | null | undefined,
+  items: Array<{ key?: string; id?: string; label?: string }>,
+  opts?: {
+    scrollToItem?: (index: number, key: string | undefined, cx: any) => void;
+    onSelect?: (value: string | number | boolean | undefined, cx: any) => void;
+    selectedKey?: string | null;
+    meta?: Record<string, unknown>;
+  }
+): void {
+  if (!_qaFrame || !id) return;
+  const handlers: QaNodeHandlers = {};
+  if (opts?.scrollToItem) handlers.onScrollToItem = opts.scrollToItem;
+  if (opts?.onSelect) handlers.onSelect = opts.onSelect;
+  _qaFrame.register({
+    id,
+    role: "list",
+    value: items.length,
+    meta: {
+      itemCount: items.length,
+      selectedKey: opts?.selectedKey ?? null,
+      ...opts?.meta,
+    },
+    ...(opts?.scrollToItem || opts?.onSelect ? { handlers } : {}),
+  });
+}
+
+export function qaEditor(
+  id: string | null | undefined,
+  editor: any,
+  opts: {
+    focused?: boolean;
+    label?: string | null;
+    onKeyDown?: ((ev: any, cx: any) => void) | null;
+    onChange?: ((value: string) => void) | null;
+    enabled?: boolean;
+    visible?: boolean;
+    meta?: Record<string, unknown>;
+  } = {}
+): void {
+  if (!_qaFrame || !id || !editor) return;
+  let value = "";
+  try {
+    value =
+      typeof editor.value === "function"
+        ? String(editor.value() ?? "")
+        : typeof editor.text === "function"
+          ? String(editor.text() ?? "")
+          : "";
+  } catch {}
+  _qaFrame.register({
+    id,
+    role: "editor",
+    label: opts.label ?? null,
+    value,
+    focused: Boolean(opts.focused),
+    enabled: opts.enabled ?? true,
+    visible: opts.visible ?? true,
+    meta: opts.meta,
+    handlers: {
+      onFocus: (c2) => {
+        editor.focus?.();
+        c2?.notify?.();
+      },
+      onBlur: (c2) => {
+        editor.blur?.();
+        c2?.notify?.();
+      },
+      onType: (text, c2, typeOpts) => {
+        const cur = typeof editor.value === "function" ? String(editor.value() ?? "") : "";
+        const next = typeOpts?.replace ? text : cur + text;
+        editor.set_value?.(next);
+        opts.onChange?.(next);
+        c2?.notify?.();
+      },
+      onClear: (c2) => {
+        editor.set_value?.("");
+        opts.onChange?.("");
+        c2?.notify?.();
+      },
+      ...(opts.onKeyDown ? { onKey: (key, c2) => opts.onKeyDown?.({ key }, c2) } : {}),
+    },
+  });
+}
+
+export function qaScroll(
+  id: string | null | undefined,
+  scrollHandle: any,
+  opts?: {
+    onScrollTo?: (offset: number, cx: any) => void;
+    meta?: Record<string, unknown>;
+  }
+): void {
+  if (!_qaFrame || !id) return;
+  _qaFrame.register({
+    id,
+    role: "scroll",
+    meta: opts?.meta,
+    handlers: {
+      onScrollTo:
+        opts?.onScrollTo ||
+        ((offset, c2) => {
+          scrollHandle?.scroll_to_item?.(offset);
+          c2?.notify?.();
+        }),
+    },
+  });
+}
+
+export function qaFocus(
+  id: string | null | undefined,
+  focusHandle: FocusHandle | null | undefined,
+  cx?: KeepCx | Context | null,
+  opts?: {
+    role?: QaNodeRole;
+    label?: string | null;
+    meta?: Record<string, unknown>;
+  }
+): void {
+  if (!_qaFrame || !id) return;
+  let focused = false;
+  try {
+    focused = Boolean(
+      cx && typeof (focusHandle as any)?.is_focused === "function" && (focusHandle as any).is_focused(cx)
+    );
+  } catch {}
+  _qaFrame.register({
+    id,
+    role: opts?.role ?? "region",
+    label: opts?.label ?? null,
+    focused,
+    meta: opts?.meta,
+    handlers: {
+      onFocus: (c2) => {
+        if (typeof focusHandle?.focus === "function") focusHandle.focus();
+        c2?.notify?.();
+      },
+    },
+  });
+}
+
+export function withQaInert<T>(inert: boolean, fn: () => T): T {
+  if (!_qaFrame) return fn();
+  _qaFrame.pushInert(inert);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popInert();
+  }
+}
+
+export function withQaCollapsed<T>(collapsed: boolean, fn: () => T): T {
+  if (!_qaFrame) return fn();
+  _qaFrame.pushCollapsed(collapsed);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popCollapsed();
+  }
+}
+
+export function withQaHoverParent<T>(parentId: string | null, fn: () => T): T {
+  if (!_qaFrame) return fn();
+  _qaFrame.pushHoverParent(parentId);
+  try {
+    return fn();
+  } finally {
+    _qaFrame.popHoverParent();
+  }
+}
 
 export function getActiveFrameSnapshot(): FrameSnapshot | null {
   return _frameSnap;
@@ -31,7 +373,7 @@ export function getActiveFrameSnapshot(): FrameSnapshot | null {
  * Pins Host FFI reads (`shared`, `settings`, `theme`, `window`, etc.) for the duration
  * of a single synchronous UI render pass. Re-entrant: nested calls share the outer snapshot.
  */
-export function withFrameSnapshot<T>(fn: () => T): T {
+export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
   if (_frameSnap !== null) return fn();
   _frameSnap = {
     shared: new Map<string, unknown>(),
@@ -44,9 +386,30 @@ export function withFrameSnapshot<T>(fn: () => T): T {
     raw: {},
     core: {},
   };
+  const slot = scope ? (_qaSlots.get(scope) ?? null) : null;
+  let activeSession: QaBridgeSessionLike | null = null;
+  let t0 = 0;
+  if (slot && !slot.closed && !(typeof checking === "function" && checking())) {
+    if (!slot.session && !slot.loading && !slot.missing) {
+      if (slot.opts.qaTransport || frameShared("keep.ui_bridge.enabled") === true) {
+        startQaSessionLoad(slot);
+      }
+    }
+    activeSession = slot.session;
+    if (activeSession) {
+      t0 = qaNowMs();
+      activeSession.beginFrame();
+      _qaFrame = activeSession.collector;
+    }
+  }
   try {
     return fn();
   } finally {
+    if (activeSession) {
+      _qaFrame = null;
+      const elapsedMs = Math.max(0, qaNowMs() - t0);
+      activeSession.endFrame(elapsedMs);
+    }
     _frameSnap = null;
   }
 }
@@ -380,7 +743,8 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
  */
 export function createViewScope(
   view: Record<string, any> | null | undefined,
-  cx: KeepCx | Record<string, any> | null | undefined
+  cx: KeepCx | Record<string, any> | null | undefined,
+  opts?: QaBridgeViewOpts | null
 ): ViewScope {
   if (view && typeof view === "object") {
     view._closed = false;
@@ -391,6 +755,18 @@ export function createViewScope(
   let closed = false;
   let gen = 0;
   const cxAny = cx as Record<string, any> | null | undefined;
+  const qaSlot: QaScopeSlot | null =
+    opts || (typeof shared === "function" && shared("keep.ui_bridge.enabled") === true)
+      ? {
+          view,
+          cx,
+          opts: opts || {},
+          session: null,
+          loading: false,
+          missing: false,
+          closed: false,
+        }
+      : null;
 
   const scope: ViewScope = {
     get closed() {
@@ -474,6 +850,14 @@ export function createViewScope(
       if (closed) return;
       closed = true;
       gen++;
+      if (qaSlot) {
+        qaSlot.closed = true;
+        _qaSlots.delete(scope);
+        try {
+          qaSlot.session?.dispose();
+        } catch {}
+        qaSlot.session = null;
+      }
       if (view && typeof view === "object") {
         view._closed = true;
       }
@@ -496,6 +880,15 @@ export function createViewScope(
       }
     },
   };
+  if (qaSlot) {
+    _qaSlots.set(scope, qaSlot);
+    if (
+      !(typeof checking === "function" && checking()) &&
+      (qaSlot.opts.qaTransport || (typeof shared === "function" && shared("keep.ui_bridge.enabled") === true))
+    ) {
+      startQaSessionLoad(qaSlot);
+    }
+  }
   return scope;
 }
 
@@ -1115,6 +1508,7 @@ export function zedIconBtn(
     iconSize = UI.icon,
     quiet = false,
     disabled = false,
+    confirmRequired = false,
   }: {
     id?: string | null;
     icon: string;
@@ -1130,32 +1524,54 @@ export function zedIconBtn(
     iconSize?: number;
     quiet?: boolean;
     disabled?: boolean;
+    confirmRequired?: boolean;
   }
 ): Element {
-  const fg = active ? activeColor || c.fg : c.muted;
+  const fg = disabled ? c.dim : active ? activeColor || c.fg : c.muted;
   const idleBg: Color = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
-    .opacity(quiet && !active ? 0.72 : 1)
+    .opacity(disabled ? 0.42 : quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
-    .cursor_pointer()
-    .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
-    .on_mouse_down("left", (ev, cx) => {
-      cx.stop_propagation();
-      onMouseDown?.(ev, cx);
-    })
-    .on_click((ev, cx) => {
-      cx?.stop_propagation?.();
-      onClick?.(ev, cx);
-    })
+    .role("button")
+    .accessibility_label(tip || icon)
+    .when(!disabled, (x) =>
+      x
+        .cursor_pointer()
+        .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          onMouseDown?.(ev, cx);
+        })
+        .on_click((ev, cx) => {
+          cx?.stop_propagation?.();
+          onClick?.(ev, cx);
+        })
+    )
     .child(svg(I(icon)).w(iconSize).h(iconSize).text_color(fg));
   if (id) el = el.id(id);
   el = flush ? el.w(size || 38).h_full() : el.w(size).h(size);
   if (tip) el = el.tooltip(tip);
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id,
+      role: "button",
+      label: tip || icon,
+      enabled: !disabled,
+      selected: Boolean(active),
+      ...(confirmRequired ? { confirmRequired: true } : {}),
+      handlers: disabled
+        ? undefined
+        : {
+            onClick: onClick ? (ev, cx2) => onClick(ev, cx2) : undefined,
+            onRightClick: onMouseDown ? (ev, cx2) => onMouseDown(ev, cx2) : undefined,
+          },
+    });
+  }
   return el;
 }
 
@@ -1174,6 +1590,7 @@ export function zedBtn(
     onMouseDown = null,
     tooltip = null,
     disabled = false,
+    confirmRequired,
   }: {
     id?: string | null;
     label?: string | null;
@@ -1187,6 +1604,7 @@ export function zedBtn(
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     tooltip?: string | null;
     disabled?: boolean;
+    confirmRequired?: boolean;
   }
 ): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
@@ -1222,7 +1640,9 @@ export function zedBtn(
     fg = c.dim;
   }
 
-  let el = h_flex().flex_none().px(px).rounded(0).bg(bg).gap(5).items_center().justify_center();
+  let el = h_flex().flex_none().px(px).rounded(0).bg(bg).gap(5).items_center().justify_center().role("button");
+  const accLabel = label || tooltip || icon;
+  if (accLabel) el = el.accessibility_label(accLabel);
 
   if (id) el = el.id(id);
   el = flush ? el.h_full() : el.h(h);
@@ -1262,6 +1682,20 @@ export function zedBtn(
   }
   if (kbd) {
     el = el.child(div().text_size(UI.fsMeta).opacity(0.72).text_color(fg).child(kbd));
+  }
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id,
+      role: "button",
+      label: label || tooltip || icon || id,
+      enabled: !disabled,
+      confirmRequired: confirmRequired ?? (variant === "danger" || variant === "dangerGhost"),
+      handlers: disabled
+        ? undefined
+        : {
+            onClick: onClick ? (ev, cx2) => onClick(ev, cx2) : undefined,
+          },
+    });
   }
   return el;
 }
@@ -1340,6 +1774,18 @@ export function zedRailRow(
       onRightClick(e, c2);
     });
   }
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id,
+      role: "row",
+      label: tooltip || undefined,
+      handlers: {
+        ...(onClick ? { onClick } : {}),
+        ...(onRightClick ? { onRightClick } : {}),
+        ...(onHover ? { onHover } : {}),
+      },
+    });
+  }
 
   if (railW > 0) row = row.child(div().w(railW).flex_none().self_stretch().bg(railColor));
   return row.child(content);
@@ -1350,6 +1796,7 @@ export function zedInputField(
   input: InputState,
   cx: KeepCx | Context | null = null,
   {
+    id = null,
     quiet = false,
     invalid = false,
     focused = null,
@@ -1360,6 +1807,7 @@ export function zedInputField(
     px = null,
     flex = false,
   }: {
+    id?: string | null;
     quiet?: boolean;
     invalid?: boolean;
     focused?: boolean | null;
@@ -1379,11 +1827,15 @@ export function zedInputField(
     .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
     .text_size(textSize)
     .text_color(c.fg);
+  if (id) el = el.id(id);
   if (flex) el = el.flex_1().min_w(0);
   if (w != null) el = el.w(w);
   if (hFull) el = el.h_full();
   else if (h != null) el = el.h(h);
   if (px != null) el = el.px(px);
+  if (_qaFrame && id) {
+    qaInput(id, input, { cx, focused: isFocused });
+  }
   return el;
 }
 
@@ -1465,6 +1917,9 @@ export function zedInputBar(
   for (const item of trailList) {
     if (item) wrap = wrap.child(item);
   }
+  if (_qaFrame && id) {
+    qaInput(id, input, { cx, focused: isFocused, onKeyDown });
+  }
   return wrap;
 }
 
@@ -1524,6 +1979,8 @@ export function zedPill(
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
     el = el
+      .role("button")
+      .accessibility_label(label)
       .cursor_pointer()
       .hover((sh) => sh.opacity(0.88))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1531,6 +1988,14 @@ export function zedPill(
         cx?.stop_propagation?.();
         onClick(ev, cx);
       });
+    if (_qaFrame) {
+      _qaFrame.register({
+        id,
+        role: "pill",
+        label,
+        handlers: { onClick },
+      });
+    }
   }
   if (dot) {
     let dotEl = div().w(5).h(5).rounded_full().bg(toneStyle.fg);
@@ -1855,6 +2320,25 @@ export function zedDialogFrame(
     child: Element;
   }
 ): Element {
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id: `${id}-wrap`,
+      role: "modal",
+      modal: Boolean(modal),
+      handlers: {
+        ...(onKeyDown ? { onKey: (key, c2) => onKeyDown({ key } as KeyEvent, c2) } : {}),
+        ...(focusHandle ? { onFocus: () => focusHandle.focus?.() } : {}),
+      },
+    });
+    if (!modal && onClose) {
+      _qaFrame.register({
+        id: `${id}-scrim`,
+        role: "button",
+        label: "Dismiss dialog scrim",
+        handlers: { onClick: (_ev, c2) => onClose(c2) },
+      });
+    }
+  }
   return div()
     .id(`${id}-wrap`)
     .relative()
@@ -1903,6 +2387,17 @@ export function zedPopupFrame(
     child: Element;
   }
 ): Element {
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id,
+      role: "modal",
+      handlers: {
+        ...(onKeyDown ? { onKey: (key, c2) => onKeyDown({ key } as KeyEvent, c2) } : {}),
+        ...(onEscape ? { onBlur: (c2) => onEscape(c2) } : {}),
+        ...(focusHandle ? { onFocus: () => focusHandle.focus?.() } : {}),
+      },
+    });
+  }
   let el = v_flex().id(id).relative().rounded(0).bg(c.popover).border_1().border_color(c.floatEdge).overflow_hidden();
   el = width != null ? el.w(width) : el.w_full();
   return el
@@ -1921,6 +2416,18 @@ export function zedSwitch(
   checked: boolean,
   onClick: (ev: ClickEvent, cx: Context) => void
 ): Element {
+  if (_qaFrame && id) {
+    _qaFrame.register({
+      id,
+      role: "toggle",
+      checked,
+      value: checked,
+      handlers: {
+        onToggle: (_next, c2) => onClick({} as ClickEvent, c2),
+        onClick,
+      },
+    });
+  }
   return div()
     .id(id)
     .relative()
@@ -1928,6 +2435,8 @@ export function zedSwitch(
     .w(40)
     .h(22)
     .rounded_full()
+    .role("switch")
+    .aria_selected(checked)
     .bg(checked ? c.accent : c.raised)
     .cursor_pointer()
     .hover((sh) => sh.opacity(0.9))
@@ -1959,10 +2468,26 @@ export function zedSeg<T extends string = string>(
   return box.children(
     options.map((opt) => {
       const on = opt.value === value;
+      const cellId = `${idPrefix}-${opt.value}`;
+      if (_qaFrame && idPrefix) {
+        _qaFrame.register({
+          id: cellId,
+          role: "segment",
+          label: opt.label,
+          selected: on,
+          value: opt.value,
+          handlers: {
+            onSelect: (_val, c2) => onSelect(opt.value, c2),
+            onClick: (_ev, c2) => onSelect(opt.value, c2),
+          },
+        });
+      }
       const cell = div()
-        .id(`${idPrefix}-${opt.value}`)
+        .id(cellId)
         .h_full()
         .px(12)
+        .role("button")
+        .aria_selected(on)
         .bg(on ? c.selected : "#00000000")
         .flex()
         .items_center()
@@ -1988,6 +2513,22 @@ export function zedStepper(
   onPlus: (ev: ClickEvent, cx: Context) => void,
   valueW = 84
 ): Element {
+  if (_qaFrame && idPrefix) {
+    _qaFrame.register({
+      id: `${idPrefix}-minus`,
+      role: "stepper",
+      label: `${label} -`,
+      value: label,
+      handlers: { onClick: onMinus },
+    });
+    _qaFrame.register({
+      id: `${idPrefix}-plus`,
+      role: "stepper",
+      label: `${label} +`,
+      value: label,
+      handlers: { onClick: onPlus },
+    });
+  }
   return h_flex()
     .flex_none()
     .h(32)

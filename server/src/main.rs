@@ -7,6 +7,8 @@ mod protocol;
 mod store;
 mod tab_locks;
 mod telemetry;
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+mod ui_bridge;
 mod workers;
 mod ws_server;
 
@@ -51,6 +53,18 @@ enum Commands {
         idle_exit_secs: Option<u64>,
         #[arg(long, hide = true)]
         watch_pid: Option<u32>,
+        /// Enable the QA/test UI monitoring & interaction bridge (also via HERDR_KEEP_UI_BRIDGE=1)
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        #[arg(long)]
+        ui_bridge: bool,
+    },
+    /// Query and drive mounted UI bridge instances over the daemon socket
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    Ui {
+        #[arg(long)]
+        session: Option<String>,
+        #[command(subcommand)]
+        action: UiAction,
     },
     /// Speak versioned NDJSON protocol over stdin/stdout (used by ssh <target> herdr-keepd connect)
     Connect {
@@ -109,11 +123,107 @@ enum Commands {
     Session { agent: String, cwd: Option<String> },
 }
 
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+#[derive(Subcommand)]
+enum UiAction {
+    /// List mounted UI bridge instances and active modals
+    Instances,
+    /// Capture an interactive UI snapshot across mounted mods/instances
+    Snapshot {
+        #[arg(long = "mod")]
+        mods: Vec<String>,
+        #[arg(long = "instance")]
+        instances: Vec<String>,
+        #[arg(long)]
+        all_items: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Query matching nodes across mounted UI bridge instances
+    Query {
+        #[arg(long = "mod")]
+        mods: Vec<String>,
+        #[arg(long = "instance")]
+        instances: Vec<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        text_contains: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        visible: Option<bool>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Dispatch a UI action by ref or (instance + id)
+    Act {
+        /// Node ref (`<instanceId>@v<treeVersion>:<nodeId>`)
+        #[arg(long = "ref")]
+        node_ref: Option<String>,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        /// Action (`click`, `double_click`, `right_click`, `hover`, `focus`, `blur`, `type`, `clear`, `key`, `toggle`, `select`, `scroll_to`, `scroll_to_item`)
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long)]
+        item_key: Option<String>,
+        #[arg(long)]
+        force_stale: bool,
+        #[arg(long)]
+        allow_confirm: bool,
+        #[arg(long)]
+        reveal_hover: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Wait until mounted UI bridge instances settle (and optional predicates pass)
+    Wait {
+        #[arg(long = "mod")]
+        mods: Vec<String>,
+        #[arg(long = "instance")]
+        instances: Vec<String>,
+        #[arg(long)]
+        expect_id: Option<String>,
+        #[arg(long)]
+        expect_absent: Option<String>,
+        #[arg(long)]
+        expect_text: Option<String>,
+        #[arg(long)]
+        quiet_ms: Option<u64>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Fetch buffered UI bridge events
+    Events {
+        #[arg(long)]
+        since_seq: Option<u64>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
 #[derive(Clone, Default)]
 struct ServeLifecycleOpts {
     managed_by_app: bool,
     idle_exit_secs: Option<u64>,
     watch_pid: Option<u32>,
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    ui_bridge: bool,
 }
 
 #[cfg(unix)]
@@ -330,6 +440,10 @@ fn spawn_detached_daemon(paths: &DaemonPaths, opts: &ServeLifecycleOpts) -> Resu
             cmd.arg("--watch-pid").arg(wp.to_string());
         }
     }
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    if opts.ui_bridge {
+        cmd.arg("--ui-bridge");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -452,6 +566,9 @@ async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
         }
     };
     hub.set_managed_by_app(opts.managed_by_app);
+    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+    hub.ui_bridge
+        .set_enabled(resolve_ui_bridge_enabled(opts.ui_bridge));
     let port = match ws_server::start_servers(hub.clone()).await {
         Ok(p) => p,
         Err(e) => {
@@ -623,6 +740,273 @@ async fn run_status(paths: DaemonPaths, as_json: bool) -> i32 {
     0
 }
 
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+fn resolve_ui_bridge_enabled(flag: bool) -> bool {
+    if flag {
+        return true;
+    }
+    std::env::var("HERDR_KEEP_UI_BRIDGE").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(any(debug_assertions, feature = "ui-bridge"))]
+async fn run_ui_cli(paths: &DaemonPaths, action: UiAction) -> i32 {
+    let (method, params) = match action {
+        UiAction::Instances => ("ui.instances", json!({})),
+        UiAction::Snapshot {
+            mods,
+            instances,
+            all_items,
+            timeout_ms,
+        } => {
+            let mut p = serde_json::Map::new();
+            if !mods.is_empty() {
+                p.insert("mods".to_string(), json!(mods));
+            }
+            if !instances.is_empty() {
+                p.insert("instances".to_string(), json!(instances));
+            }
+            if all_items {
+                p.insert("allItems".to_string(), json!(true));
+            }
+            if let Some(ms) = timeout_ms {
+                p.insert("timeoutMs".to_string(), json!(ms));
+            }
+            ("ui.snapshot", Value::Object(p))
+        }
+        UiAction::Query {
+            mods,
+            instances,
+            id,
+            role,
+            text_contains,
+            state,
+            visible,
+            enabled,
+            limit,
+        } => {
+            let mut p = serde_json::Map::new();
+            if !mods.is_empty() {
+                p.insert("mods".to_string(), json!(mods));
+            }
+            if !instances.is_empty() {
+                p.insert("instances".to_string(), json!(instances));
+            }
+            if let Some(v) = id {
+                p.insert("id".to_string(), json!(v));
+            }
+            if let Some(v) = role {
+                p.insert("role".to_string(), json!(v));
+            }
+            if let Some(v) = text_contains {
+                p.insert("textContains".to_string(), json!(v));
+            }
+            if let Some(v) = state {
+                p.insert("state".to_string(), json!(v));
+            }
+            if let Some(v) = visible {
+                p.insert("visible".to_string(), json!(v));
+            }
+            if let Some(v) = enabled {
+                p.insert("enabled".to_string(), json!(v));
+            }
+            if let Some(v) = limit {
+                p.insert("limit".to_string(), json!(v));
+            }
+            ("ui.query", Value::Object(p))
+        }
+        UiAction::Act {
+            node_ref,
+            instance,
+            id,
+            action,
+            text,
+            key,
+            value,
+            index,
+            item_key,
+            force_stale,
+            allow_confirm,
+            reveal_hover,
+            timeout_ms,
+        } => {
+            let mut p = serde_json::Map::new();
+            if let Some(v) = node_ref {
+                p.insert("ref".to_string(), json!(v));
+            }
+            if let Some(v) = instance {
+                p.insert("instance".to_string(), json!(v));
+            }
+            if let Some(v) = id {
+                p.insert("id".to_string(), json!(v));
+            }
+            p.insert("action".to_string(), json!(action));
+            if let Some(v) = text {
+                p.insert("text".to_string(), json!(v));
+            }
+            if let Some(v) = key {
+                p.insert("key".to_string(), json!(v));
+            }
+            if let Some(v) = value {
+                p.insert("value".to_string(), json!(v));
+            }
+            if let Some(v) = index {
+                p.insert("index".to_string(), json!(v));
+            }
+            if let Some(v) = item_key {
+                p.insert("itemKey".to_string(), json!(v));
+            }
+            if force_stale {
+                p.insert("forceStale".to_string(), json!(true));
+            }
+            if allow_confirm {
+                p.insert("allowConfirm".to_string(), json!(true));
+            }
+            if reveal_hover {
+                p.insert("revealHover".to_string(), json!(true));
+            }
+            if let Some(v) = timeout_ms {
+                p.insert("timeoutMs".to_string(), json!(v));
+            }
+            ("ui.act", Value::Object(p))
+        }
+        UiAction::Wait {
+            mods,
+            instances,
+            expect_id,
+            expect_absent,
+            expect_text,
+            quiet_ms,
+            timeout_ms,
+        } => {
+            let mut p = serde_json::Map::new();
+            if !mods.is_empty() {
+                p.insert("mods".to_string(), json!(mods));
+            }
+            if !instances.is_empty() {
+                p.insert("instances".to_string(), json!(instances));
+            }
+            if let Some(v) = expect_id {
+                p.insert("expectId".to_string(), json!(v));
+            }
+            if let Some(v) = expect_absent {
+                p.insert("expectAbsent".to_string(), json!(v));
+            }
+            if let Some(v) = expect_text {
+                p.insert("expectText".to_string(), json!(v));
+            }
+            if let Some(v) = quiet_ms {
+                p.insert("quietMs".to_string(), json!(v));
+            }
+            if let Some(v) = timeout_ms {
+                p.insert("timeoutMs".to_string(), json!(v));
+            }
+            ("ui.wait_settle", Value::Object(p))
+        }
+        UiAction::Events { since_seq, limit } => {
+            let mut p = serde_json::Map::new();
+            if let Some(v) = since_seq {
+                p.insert("sinceSeq".to_string(), json!(v));
+            }
+            if let Some(v) = limit {
+                p.insert("limit".to_string(), json!(v));
+            }
+            ("ui.events", Value::Object(p))
+        }
+    };
+
+    let stream = match platform::connect_local(&paths.daemon_sock_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to connect to daemon socket: {}", e);
+            return 1;
+        }
+    };
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let hello = json!({
+        "type": "hello",
+        "id": "ui-hello",
+        "client": {
+            "kind": "cli",
+            "name": "herdr-keepd-ui",
+            "version": SERVER_RELEASE_VERSION,
+            "schema_version": 2,
+            "subscribe_events": false,
+        },
+    });
+    let mut hello_line = serde_json::to_string(&hello).unwrap_or_default();
+    hello_line.push('\n');
+    if write_half.write_all(hello_line.as_bytes()).await.is_err()
+        || write_half.flush().await.is_err()
+    {
+        eprintln!("Failed to send hello frame");
+        return 1;
+    }
+
+    let mut welcome_line = String::new();
+    match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut welcome_line)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let val: Value = serde_json::from_str(welcome_line.trim()).unwrap_or(Value::Null);
+            if val.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                eprintln!("{}", welcome_line.trim());
+                return 1;
+            }
+        }
+        _ => {
+            eprintln!("Timed out waiting for daemon welcome frame");
+            return 1;
+        }
+    }
+
+    let req = json!({
+        "type": "req",
+        "id": "ui-1",
+        "method": method,
+        "params": params,
+    });
+    let mut req_line = serde_json::to_string(&req).unwrap_or_default();
+    req_line.push('\n');
+    if write_half.write_all(req_line.as_bytes()).await.is_err() || write_half.flush().await.is_err()
+    {
+        eprintln!("Failed to send {} request", method);
+        return 1;
+    }
+
+    loop {
+        let mut resp_line = String::new();
+        match tokio::time::timeout(Duration::from_secs(35), reader.read_line(&mut resp_line)).await
+        {
+            Ok(Ok(n)) if n > 0 => {
+                let Ok(val) = serde_json::from_str::<Value>(resp_line.trim()) else {
+                    continue;
+                };
+                if val.get("id").and_then(|x| x.as_str()) != Some("ui-1") {
+                    continue;
+                }
+                if val.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    let result = val.get("result").cloned().unwrap_or(Value::Null);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result)
+                            .unwrap_or_else(|_| "null".to_string())
+                    );
+                    return 0;
+                }
+                eprintln!("{}", resp_line.trim());
+                return 1;
+            }
+            _ => {
+                eprintln!("Timed out waiting for {} response", method);
+                return 1;
+            }
+        }
+    }
+}
+
 async fn run_stop(paths: &DaemonPaths) -> i32 {
     platform::stop_daemon(
         &paths.daemon_sock_path,
@@ -709,6 +1093,8 @@ fn main() {
         | Commands::Connect { .. }
         | Commands::Status { .. }
         | Commands::Stop { .. } => None,
+        #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+        Commands::Ui { .. } => None,
     };
 
     if let Some(code) = sync_exit {
@@ -729,12 +1115,18 @@ fn main() {
                 managed_by_app,
                 idle_exit_secs,
                 watch_pid,
+                #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+                ui_bridge,
             } => {
                 let paths = DaemonPaths::resolve(session.as_deref(), port);
+                #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+                let ui_bridge_resolved = resolve_ui_bridge_enabled(ui_bridge);
                 let opts = ServeLifecycleOpts {
                     managed_by_app,
                     idle_exit_secs,
                     watch_pid,
+                    #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+                    ui_bridge: ui_bridge_resolved,
                 };
                 if daemon {
                     let no_daemon_paths = DaemonPaths {
@@ -766,6 +1158,11 @@ fn main() {
             Commands::Stop { session } => {
                 let paths = DaemonPaths::resolve(session.as_deref(), None);
                 run_stop(&paths).await
+            }
+            #[cfg(any(debug_assertions, feature = "ui-bridge"))]
+            Commands::Ui { session, action } => {
+                let paths = DaemonPaths::resolve(session.as_deref(), None);
+                run_ui_cli(&paths, action).await
             }
             Commands::Version { .. }
             | Commands::Hook { .. }
