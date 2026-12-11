@@ -191,19 +191,21 @@ export default class KeepNewProject extends View {
         }
       });
       this._scope.spawn(async (c2, isClosed) => {
-        await refreshMachinesList();
-        if (isClosed()) return;
-        c2.notify();
         if (this.browsing) {
+          this.browser.open(this.machine, this.getBrowserStartDir(p.folder), c2);
+          this.browser.filterInput.focus();
+          c2.notify();
+          await refreshMachinesList();
+          if (isClosed()) return;
           const cfg = getMachineSettings(this.machine)?.projectsBaseDir?.trim() || "";
           if (!this.machine && cfg) {
             this.cloneBase = await resolveProjectsBaseDir(this.machine).catch(() => "");
           }
-          if (isClosed()) return;
-          this.browser.open(this.machine, this.getBrowserStartDir(p.folder), c2);
-          this.browser.filterInput.focus();
-          c2.notify();
+          if (!isClosed()) c2.notify();
         } else {
+          await refreshMachinesList();
+          if (isClosed()) return;
+          c2.notify();
           await this.loadHostData(c2);
         }
       });
@@ -346,6 +348,7 @@ export default class KeepNewProject extends View {
       await this.finishAdd({ folder: picked, machine: null });
       return;
     }
+    this._loader?.cancel();
     this.browsing = true;
     this.error = null;
     this.browser.open(this.machine, this.getBrowserStartDir(), cx);
@@ -648,7 +651,6 @@ export default class KeepNewProject extends View {
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
       const c = C();
-      const showFavicons = getSettings().showRepoFavicons !== false;
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
         return renderKeepLayoutRequiredDialog(c, {
           id: "np-keep-required",
@@ -657,7 +659,6 @@ export default class KeepNewProject extends View {
           onClose: () => closeOverlay(props()?.overlay),
         });
       }
-      const machineOpts = getMachineOptions();
 
       if (this.browsing) {
         return zedDialogFrame(c, {
@@ -665,6 +666,7 @@ export default class KeepNewProject extends View {
           width: 600,
           height: 440,
           onClose: () => {
+            this.browser.commitRememberedPath();
             this.browsing = false;
             this.queryInput.focus();
             cx.notify();
@@ -674,6 +676,7 @@ export default class KeepNewProject extends View {
             const nk = normalizeKey(ev);
             if (nk.key === "escape" && nk.unmodified) {
               c2?.stop_propagation?.();
+              this.browser.commitRememberedPath();
               this.browsing = false;
               this.queryInput.focus();
               (c2 || cx).notify();
@@ -683,11 +686,13 @@ export default class KeepNewProject extends View {
             c,
             {
               onCancel: (c2) => {
+                this.browser.commitRememberedPath();
                 this.browsing = false;
                 this.queryInput.focus();
                 (c2 || cx).notify();
               },
               onSelect: (chosen, c2) => {
+                this.browser.commitRememberedPath();
                 if (!isKeepLayoutActive()) {
                   this._keepLayoutRequired = true;
                   (c2 || cx).notify();
@@ -701,6 +706,9 @@ export default class KeepNewProject extends View {
           ),
         });
       }
+
+      const showFavicons = getSettings().showRepoFavicons !== false;
+      const machineOpts = getMachineOptions();
 
       const items = this.getItems();
       const safeIdx = items.length > 0 ? Math.max(0, Math.min(this.selectedIdx, items.length - 1)) : -1;

@@ -1907,6 +1907,8 @@ export class KeepClient {
     offset = 0,
     limit = 100,
     query = "",
+    prefetchChildren = false,
+    fallbackToHome = false,
     target = null,
   }: {
     path?: string;
@@ -1914,13 +1916,21 @@ export class KeepClient {
     offset?: number;
     limit?: number;
     query?: string;
+    prefetchChildren?: boolean;
+    fallbackToHome?: boolean;
     target?: KeepTarget;
   } = {}): Promise<any> {
-    return this.request(
-      "fs.dirs",
-      { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query },
-      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
-    );
+    const params: Record<string, any> = {
+      ...toTargetParams(target),
+      path,
+      show_hidden: showHidden,
+      offset,
+      limit,
+      query,
+    };
+    if (prefetchChildren) params.prefetch_children = true;
+    if (fallbackToHome) params.fallback_to_home = true;
+    return this.request("fs.dirs", params, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   fsFiles({

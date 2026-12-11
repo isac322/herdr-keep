@@ -1292,7 +1292,7 @@ try {
       fs.mkdirSync(path.join(remBRepoDir, ".git"), { recursive: true });
       fs.writeFileSync(path.join(remBRepoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
 
-      const [statRemA, reposRemA, dirsRemA, reposRemB] = await Promise.all([
+      const [statRemA, reposRemA, dirsRemA, dirsRemAFallback, reposRemB] = await Promise.all([
         hubClient1.fsStat("~", { machine: "remote-a" }),
         hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-a" } }),
         hubClient1.fsDirs({
@@ -1301,6 +1301,16 @@ try {
           offset: 0,
           limit: 50,
           query: "",
+          prefetchChildren: true,
+          target: { machine: "remote-a" },
+        }),
+        hubClient1.fsDirs({
+          path: "~/definitely-missing-browse-dir",
+          showHidden: false,
+          offset: 0,
+          limit: 50,
+          query: "",
+          fallbackToHome: true,
           target: { machine: "remote-a" },
         }),
         hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-b" } }),
@@ -1317,6 +1327,17 @@ try {
       assert.ok(
         dirsRemA.dirs?.some((d) => d.name === "projects"),
         "Remote fs.dirs lists directories on remote-a"
+      );
+      const remAProjPath = dirsRemA.dirs.find((d) => d.name === "projects")?.path;
+      assert.ok(
+        remAProjPath && dirsRemA.prefetched?.[remAProjPath]?.dirs?.some((d) => d.name === "rem-a-repo" && d.isGit),
+        "Remote fs.dirs prefetchChildren includes child directory contents in 1 RTT"
+      );
+      assert.equal(dirsRemAFallback.error, null, "Remote fs.dirs fallbackToHome recovers from missing dir in 1 RTT");
+      assert.equal(
+        canonPath(dirsRemAFallback.cwd),
+        canonPath(path.join(remARoot, "home")),
+        "Remote fs.dirs fallbackToHome resolves to remote-a home"
       );
       assert.ok(
         reposRemB.repos?.some((r) => r.name === "rem-b-repo"),

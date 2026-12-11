@@ -23,6 +23,16 @@ use tracing::Instrument;
 const MAX_SCAN_ENTRIES: usize = 20_000;
 const SCAN_BUDGET_MS: u64 = 1200;
 const GIT_BUDGET_MS: u64 = 300;
+const PREFETCH_BUDGET_MS: u64 = 25;
+const PREFETCH_MAX_CHILDREN: usize = 24;
+const PREFETCH_CHILD_LIMIT: usize = 100;
+const PREFETCH_CHILD_GIT_BUDGET_MS: u64 = 8;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListDirsOptions {
+    pub prefetch_children: bool,
+    pub fallback_to_home: bool,
+}
 
 struct DiscoveredRepoMeta {
     name: String,
@@ -56,6 +66,8 @@ pub struct DirsResult {
     pub truncated: bool,
     pub partial: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetched: Option<BTreeMap<String, DirsResult>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -109,6 +121,20 @@ fn format_dir_read_error(path: &Path, err: &std::io::Error) -> String {
     err.to_string()
 }
 
+fn should_skip_probe_dir(parent: &Path, name: &str) -> bool {
+    if parent != Path::new("/") {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if name == "home" {
+        return true;
+    }
+    matches!(
+        name,
+        "dev" | "proc" | "sys" | "net" | "Volumes" | "cores" | "System"
+    )
+}
+
 pub fn list_dirs(
     raw_path: &str,
     show_hidden: bool,
@@ -116,37 +142,136 @@ pub fn list_dirs(
     limit: usize,
     query: &str,
 ) -> DirsResult {
+    list_dirs_with_options(
+        raw_path,
+        show_hidden,
+        offset,
+        limit,
+        query,
+        ListDirsOptions::default(),
+    )
+}
+
+pub fn list_dirs_with_options(
+    raw_path: &str,
+    show_hidden: bool,
+    offset: usize,
+    limit: usize,
+    query: &str,
+    opts: ListDirsOptions,
+) -> DirsResult {
     let span = tracing::info_span!(
         "worker.fs.list_dirs",
         scanned = tracing::field::Empty,
         total = tracing::field::Empty,
-        partial = tracing::field::Empty
+        partial = tracing::field::Empty,
+        prefetched = tracing::field::Empty
     );
     let _g = span.enter();
+    let (mut res, real_opt, eff_lim) = list_dirs_internal(
+        raw_path,
+        show_hidden,
+        offset,
+        limit,
+        query,
+        opts,
+        Duration::from_millis(SCAN_BUDGET_MS),
+        Duration::from_millis(GIT_BUDGET_MS),
+    );
+    let mut prefetched_count = 0usize;
+    if opts.prefetch_children
+        && offset == 0
+        && query.trim().is_empty()
+        && res.error.is_none()
+        && !res.dirs.is_empty()
+    {
+        if let Some(real) = real_opt {
+            let prefetch_start = Instant::now();
+            let prefetch_budget = Duration::from_millis(PREFETCH_BUDGET_MS);
+            let child_limit = eff_lim.min(PREFETCH_CHILD_LIMIT);
+            let mut prefetched = BTreeMap::new();
+            for d in res.dirs.iter().take(PREFETCH_MAX_CHILDREN) {
+                let elapsed = prefetch_start.elapsed();
+                if elapsed >= prefetch_budget {
+                    break;
+                }
+                if should_skip_probe_dir(&real, &d.name) {
+                    continue;
+                }
+                let rem = prefetch_budget.saturating_sub(elapsed);
+                if rem < Duration::from_millis(2) {
+                    break;
+                }
+                let child_git_budget = rem.min(Duration::from_millis(PREFETCH_CHILD_GIT_BUDGET_MS));
+                let (child_res, _, _) = list_dirs_internal(
+                    &d.path,
+                    show_hidden,
+                    0,
+                    child_limit,
+                    "",
+                    ListDirsOptions::default(),
+                    rem,
+                    child_git_budget,
+                );
+                if child_res.error.is_none() {
+                    prefetched.insert(d.path.clone(), child_res);
+                }
+            }
+            prefetched_count = prefetched.len();
+            if !prefetched.is_empty() {
+                res.prefetched = Some(prefetched);
+            }
+        }
+    }
+    span.record("total", res.total as i64);
+    span.record("partial", res.partial);
+    span.record("prefetched", prefetched_count as i64);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_dirs_internal(
+    raw_path: &str,
+    show_hidden: bool,
+    offset: usize,
+    limit: usize,
+    query: &str,
+    opts: ListDirsOptions,
+    scan_budget: Duration,
+    git_budget: Duration,
+) -> (DirsResult, Option<PathBuf>, usize) {
     let eff_lim = limit.clamp(1, 1000);
     let q_lower = query.trim().to_lowercase();
     let expanded = expand_tilde_nonempty(raw_path).unwrap_or_else(home_dir);
 
+    let can_fallback = opts.fallback_to_home && raw_path.trim() != "~";
     if !expanded.is_dir() {
-        return DirsResult {
-            cwd: clean_display_path(&expanded),
-            is_git: false,
-            dirs: Vec::new(),
-            total: 0,
-            has_more: false,
-            truncated: false,
-            partial: false,
-            error: Some(format!(
-                "Not a directory: {}",
-                clean_display_path(&expanded)
-            )),
-        };
-    }
-
-    let real = match fs::canonicalize(&expanded) {
-        Ok(r) => r,
-        Err(err) => {
-            return DirsResult {
+        if can_fallback {
+            let is_perm_err = fs::metadata(&expanded).is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+                )
+            });
+            if !is_perm_err {
+                let home = clean_display_path(&home_dir());
+                return list_dirs_internal(
+                    &home,
+                    show_hidden,
+                    offset,
+                    limit,
+                    query,
+                    ListDirsOptions {
+                        prefetch_children: opts.prefetch_children,
+                        fallback_to_home: false,
+                    },
+                    scan_budget,
+                    git_budget,
+                );
+            }
+        }
+        return (
+            DirsResult {
                 cwd: clean_display_path(&expanded),
                 is_git: false,
                 dirs: Vec::new(),
@@ -155,34 +280,90 @@ pub fn list_dirs(
                 truncated: false,
                 partial: false,
                 error: Some(format!(
-                    "Permission denied or unreachable: {} ({})",
-                    expanded.display(),
-                    err
+                    "Not a directory: {}",
+                    clean_display_path(&expanded)
                 )),
-            };
+                prefetched: None,
+            },
+            None,
+            eff_lim,
+        );
+    }
+
+    let real = match fs::canonicalize(&expanded) {
+        Ok(r) => r,
+        Err(err) => {
+            if can_fallback
+                && !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+                )
+            {
+                let home = clean_display_path(&home_dir());
+                return list_dirs_internal(
+                    &home,
+                    show_hidden,
+                    offset,
+                    limit,
+                    query,
+                    ListDirsOptions {
+                        prefetch_children: opts.prefetch_children,
+                        fallback_to_home: false,
+                    },
+                    scan_budget,
+                    git_budget,
+                );
+            }
+            return (
+                DirsResult {
+                    cwd: clean_display_path(&expanded),
+                    is_git: false,
+                    dirs: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    truncated: false,
+                    partial: false,
+                    error: Some(format!(
+                        "Permission denied or unreachable: {} ({})",
+                        expanded.display(),
+                        err
+                    )),
+                    prefetched: None,
+                },
+                None,
+                eff_lim,
+            );
         }
     };
 
     let cwd_str = clean_display_path(&real);
-    let cur_git = real.join(".git").exists();
+    let cur_git = if real == Path::new("/") {
+        false
+    } else {
+        real.join(".git").exists()
+    };
     let rd = match fs::read_dir(&real) {
         Ok(r) => r,
         Err(err) => {
-            return DirsResult {
-                cwd: cwd_str,
-                is_git: cur_git,
-                dirs: Vec::new(),
-                total: 0,
-                has_more: false,
-                truncated: false,
-                partial: false,
-                error: Some(format_dir_read_error(&real, &err)),
-            };
+            return (
+                DirsResult {
+                    cwd: cwd_str,
+                    is_git: cur_git,
+                    dirs: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    truncated: false,
+                    partial: false,
+                    error: Some(format_dir_read_error(&real, &err)),
+                    prefetched: None,
+                },
+                Some(real),
+                eff_lim,
+            );
         }
     };
 
     let scan_start = Instant::now();
-    let scan_budget = Duration::from_millis(SCAN_BUDGET_MS);
     let mut names = Vec::new();
     let mut scanned = 0usize;
     let mut partial = false;
@@ -227,12 +408,11 @@ pub fn list_dirs(
 
     let base_prefix = if cwd_str == "/" { "" } else { &cwd_str };
     let git_start = Instant::now();
-    let git_budget = Duration::from_millis(GIT_BUDGET_MS);
     let mut git_timed_out = false;
     let mut dirs = Vec::with_capacity(page.len());
 
     for name in page {
-        let is_g = if !git_timed_out {
+        let is_g = if !git_timed_out && !should_skip_probe_dir(&real, name) {
             if git_start.elapsed() >= git_budget {
                 git_timed_out = true;
                 false
@@ -249,20 +429,23 @@ pub fn list_dirs(
         });
     }
 
-    span.record("scanned", scanned as i64);
-    span.record("total", total as i64);
-    span.record("partial", partial);
+    tracing::Span::current().record("scanned", scanned as i64);
 
-    DirsResult {
-        cwd: cwd_str,
-        is_git: cur_git,
-        dirs,
-        total,
-        has_more,
-        truncated: has_more,
-        partial,
-        error: None,
-    }
+    (
+        DirsResult {
+            cwd: cwd_str,
+            is_git: cur_git,
+            dirs,
+            total,
+            has_more,
+            truncated: has_more,
+            partial,
+            error: None,
+            prefetched: None,
+        },
+        Some(real),
+        eff_lim,
+    )
 }
 
 pub fn list_files(raw_path: &str, offset: usize, limit: usize, query: &str) -> FilesResult {
@@ -4019,5 +4202,98 @@ mod tests {
         bmp_ico.extend_from_slice(&22u32.to_le_bytes());
         bmp_ico.extend_from_slice(&[0u8; 40]);
         assert!(extract_largest_png_from_ico(&bmp_ico).is_none());
+    }
+
+    #[test]
+    fn list_dirs_prefetch_children_fallback_and_skip_probe_guard() {
+        let dir = TempDir::new().unwrap();
+        let root_canon = fs::canonicalize(dir.path()).unwrap();
+        let alpha = root_canon.join("alpha");
+        let beta = root_canon.join("beta");
+        fs::create_dir_all(alpha.join("sub_a")).unwrap();
+        fs::create_dir_all(alpha.join("sub_b/.git")).unwrap();
+        fs::create_dir_all(beta.join("sub_c")).unwrap();
+
+        let res = list_dirs_with_options(
+            &root_canon.to_string_lossy(),
+            false,
+            0,
+            50,
+            "",
+            ListDirsOptions {
+                prefetch_children: true,
+                fallback_to_home: false,
+            },
+        );
+        assert!(res.error.is_none());
+        let pref = res.prefetched.expect("expected prefetched child map");
+        let alpha_key = clean_display_path(&alpha);
+        let beta_key = clean_display_path(&beta);
+        let alpha_res = pref.get(&alpha_key).expect("alpha prefetched");
+        assert!(alpha_res.prefetched.is_none());
+        assert_eq!(alpha_res.dirs.len(), 2);
+        assert_eq!(alpha_res.dirs[0].name, "sub_a");
+        assert!(!alpha_res.dirs[0].is_git);
+        assert_eq!(alpha_res.dirs[1].name, "sub_b");
+        assert!(alpha_res.dirs[1].is_git);
+        let beta_res = pref.get(&beta_key).expect("beta prefetched");
+        assert_eq!(beta_res.dirs.len(), 1);
+        assert_eq!(beta_res.dirs[0].name, "sub_c");
+
+        // offset > 0 or non-empty query skips lookahead prefetch
+        let paged = list_dirs_with_options(
+            &root_canon.to_string_lossy(),
+            false,
+            1,
+            50,
+            "",
+            ListDirsOptions {
+                prefetch_children: true,
+                fallback_to_home: false,
+            },
+        );
+        assert!(paged.prefetched.is_none());
+
+        let filtered = list_dirs_with_options(
+            &root_canon.to_string_lossy(),
+            false,
+            0,
+            50,
+            "alp",
+            ListDirsOptions {
+                prefetch_children: true,
+                fallback_to_home: false,
+            },
+        );
+        assert!(filtered.prefetched.is_none());
+
+        // fallback_to_home resolves missing path in 1 call
+        let missing = root_canon.join("does-not-exist-xyz");
+        let fb = list_dirs_with_options(
+            &missing.to_string_lossy(),
+            false,
+            0,
+            50,
+            "",
+            ListDirsOptions {
+                prefetch_children: false,
+                fallback_to_home: true,
+            },
+        );
+        assert!(
+            fb.error.is_none(),
+            "expected home fallback, got {:?}",
+            fb.error
+        );
+        assert_eq!(
+            fb.cwd,
+            clean_display_path(&fs::canonicalize(home_dir()).unwrap_or_else(|_| home_dir()))
+        );
+
+        // Virtual/autofs probe guard applies only directly under '/'
+        assert!(should_skip_probe_dir(Path::new("/"), "dev"));
+        assert!(should_skip_probe_dir(Path::new("/"), "System"));
+        assert!(!should_skip_probe_dir(Path::new("/"), "data"));
+        assert!(!should_skip_probe_dir(Path::new("/data"), "dev"));
     }
 }

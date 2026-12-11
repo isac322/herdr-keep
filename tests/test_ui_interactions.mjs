@@ -13735,6 +13735,228 @@ assert.equal(
   }
 }
 
+// 26. Remote FolderBrowser: lookahead prefetch cache hit (0-RPC child/parent nav), 0-RPC local filter,
+// deferred remembered-path persistence, and host modal render isolation from keep.state
+{
+  const savedLayout26 = host.layout;
+  const savedMachines26 = [...host.machines];
+  const savedProps26 = host.props;
+  const savedSettings26 = core.getSettings();
+  const savedHeaderOwner26 = host.shared.get("keep.headerOwnerAlive");
+  const origSharedGet26 = host.shared.get.bind(host.shared);
+  const origSharedSet26 = host.shared.set.bind(host.shared);
+  const origRpc26 = host.rpcHandler;
+  const origWsMock26 = host.wsMockActive;
+  let fbSetView = null;
+  let fbNpView = null;
+  try {
+    host.layout = JSON.parse(JSON.stringify(layoutJson));
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "mbp", target: "dev@mbp", state: "connected", layout: "ready" },
+    ];
+    host.wsMockActive = true;
+    const dirCalls = [];
+    const tree = {
+      "/": {
+        cwd: "/",
+        isGit: false,
+        dirs: [{ name: "data", path: "/data", isGit: false }],
+        prefetched: {
+          "/data": {
+            cwd: "/data",
+            isGit: false,
+            dirs: [{ name: "workspace", path: "/data/workspace", isGit: false }],
+            total: 1,
+            hasMore: false,
+            truncated: false,
+            partial: false,
+            error: null,
+          },
+        },
+      },
+      "/data": {
+        cwd: "/data",
+        isGit: false,
+        dirs: [{ name: "workspace", path: "/data/workspace", isGit: false }],
+        prefetched: {
+          "/data/workspace": {
+            cwd: "/data/workspace",
+            isGit: false,
+            dirs: [
+              { name: "projects", path: "/data/workspace/projects", isGit: false },
+              { name: "rust", path: "/data/workspace/rust", isGit: true },
+            ],
+            total: 2,
+            hasMore: false,
+            truncated: false,
+            partial: false,
+            error: null,
+          },
+        },
+      },
+      "/data/workspace": {
+        cwd: "/data/workspace",
+        isGit: false,
+        dirs: [
+          { name: "projects", path: "/data/workspace/projects", isGit: false },
+          { name: "rust", path: "/data/workspace/rust", isGit: true },
+        ],
+        prefetched: {
+          "/data/workspace/projects": {
+            cwd: "/data/workspace/projects",
+            isGit: false,
+            dirs: [{ name: "herdr-keep", path: "/data/workspace/projects/herdr-keep", isGit: true }],
+            total: 1,
+            hasMore: false,
+            truncated: false,
+            partial: false,
+            error: null,
+          },
+        },
+      },
+    };
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.dirs") {
+        dirCalls.push({
+          path: params.path,
+          query: params.query || "",
+          prefetchChildren: Boolean(params.prefetch_children ?? params.prefetchChildren),
+        });
+        const entry = tree[params.path] || { cwd: params.path, isGit: false, dirs: [], prefetched: null };
+        const q = String(params.query || "").toLowerCase();
+        const filtered = q ? entry.dirs.filter((d) => d.name.toLowerCase().includes(q)) : entry.dirs;
+        return {
+          cwd: entry.cwd,
+          isGit: entry.isGit,
+          dirs: filtered,
+          total: filtered.length,
+          hasMore: false,
+          truncated: false,
+          partial: false,
+          error: null,
+          prefetched: params.prefetch_children && !q ? entry.prefetched || null : null,
+        };
+      }
+      if (method === "env.probe_agents") return { agents: [], home: "/home/dev" };
+      return {};
+    };
+
+    const settingsWrites = [];
+    let stateReadsDuringRender = 0;
+    let countingStateReads = false;
+    host.shared.get = (k) => {
+      if (countingStateReads && k === "keep.state") stateReadsDuringRender++;
+      return origSharedGet26(k);
+    };
+    host.shared.set = (k, v) => {
+      if (k === "keep.settings") settingsWrites.push(v);
+      return origSharedSet26(k, v);
+    };
+
+    const { view: setV, cx: setCx } = mountView("keep-settings");
+    fbSetView = setV;
+    await flushAsync();
+    setV.browsingLoc = { key: "projectsBaseDir", inputRef: setV.projectsDirInput, title: "Projects" };
+    setV.browser.open("mbp", "/", setCx);
+    await flushAsync();
+
+    // 1. Render isolation while keep-settings browser is active
+    countingStateReads = true;
+    setV.render(setCx);
+    countingStateReads = false;
+    assert.equal(
+      stateReadsDuringRender,
+      0,
+      "26: KeepSettings.render skips shared('keep.state') completely while folder browser is open"
+    );
+
+    assert.equal(dirCalls.length, 1, "26: initial open issues exactly 1 fs.dirs RPC with prefetch_children");
+    assert.equal(dirCalls[0].prefetchChildren, true);
+    settingsWrites.length = 0;
+
+    // 2. Navigate to prefetched child /data -> immediate synchronous update (0 blocking wait)
+    const navDataP = setV.browser.navigate("/data", setCx);
+    assert.equal(setV.browser.cwd, "/data", "26: prefetched child /data displays synchronously");
+    assert.equal(setV.browser.dirs[0]?.name, "workspace");
+    assert.equal(settingsWrites.length, 0, "26: intermediate navigate does not write keep.settings");
+    await navDataP;
+    await flushAsync();
+
+    // Background revalidation fetched /data with prefetch_children -> /data/workspace is now cached too
+    const navWsP = setV.browser.navigate("/data/workspace", setCx);
+    assert.equal(
+      setV.browser.cwd,
+      "/data/workspace",
+      "26: lookahead-prefetched /data/workspace displays synchronously"
+    );
+    assert.equal(setV.browser.dirs.length, 2);
+    assert.equal(settingsWrites.length, 0, "26: still zero keep.settings writes during drilldown");
+    await navWsP;
+    await flushAsync();
+
+    // 3. Local instant filtering on complete directory issues 0 RPCs
+    const callsBeforeFilter = dirCalls.length;
+    setV.browser.filterInput.set_value("rust");
+    setV.browser.filterInput.emit("change", {}, setCx);
+    assert.equal(setV.browser.dirs.length, 1, "26: local instant filter narrows dirs synchronously");
+    assert.equal(setV.browser.dirs[0]?.name, "rust");
+    setV.browser.clearFilter(setCx);
+    assert.equal(setV.browser.dirs.length, 2, "26: local clearFilter restores dirs synchronously");
+    await flushAsync();
+    assert.equal(dirCalls.length, callsBeforeFilter, "26: complete-dir filter & clear issue 0 remote RPCs");
+
+    // 4. Parent navigation (fb-up -> /data) hits cache immediately with 0 extra RPC when recent
+    const callsBeforeUp = dirCalls.length;
+    clickElement(setV.render(setCx), "fb-up");
+    assert.equal(setV.browser.cwd, "/data", "26: fb-up switches synchronously via cache");
+    await flushAsync();
+    assert.equal(dirCalls.length, callsBeforeUp, "26: recent parent directory fb-up issues 0 extra RPCs");
+
+    // 5. Commit remembered path only once on select
+    clickElement(setV.render(setCx), "fb-select");
+    await flushAsync();
+    assert.equal(
+      core.getRememberedBrowsePath("mbp"),
+      "/data",
+      "26: fb-select commits final remembered browse path once"
+    );
+
+    // 6. KeepNewProject browser mode also skips shared('keep.state') during render
+    const { view: npB, cx: npBCx } = mountView("keep-new-project", { machine: "mbp", openBrowser: true });
+    fbNpView = npB;
+    await flushAsync();
+    countingStateReads = true;
+    npB.render(npBCx);
+    countingStateReads = false;
+    assert.equal(
+      stateReadsDuringRender,
+      0,
+      "26: KeepNewProject.render skips shared('keep.state') completely while folder browser is open"
+    );
+    clickElement(npB.render(npBCx), "fb-close");
+    await flushAsync();
+
+    console.log(
+      "PASS (26): Remote FolderBrowser lookahead prefetch cache, 0-RPC local filter, deferred settings commit & render isolation"
+    );
+  } finally {
+    fbSetView?.close?.();
+    fbNpView?.close?.();
+    host.shared.get = origSharedGet26;
+    host.shared.set = origSharedSet26;
+    host.rpcHandler = origRpc26;
+    host.wsMockActive = origWsMock26;
+    host.layout = savedLayout26;
+    host.machines = savedMachines26;
+    host.props = savedProps26;
+    if (savedHeaderOwner26 === undefined) host.shared.delete("keep.headerOwnerAlive");
+    else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner26);
+    core.updateSettings(savedSettings26);
+  }
+}
+
 assert.equal(
   stats.inputReleased,
   stats.inputCreated,

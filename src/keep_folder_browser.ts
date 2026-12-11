@@ -8,6 +8,7 @@ import {
   t,
   parentDir,
   listMachineDirectories,
+  type MachineDirsResult,
   zedIconBtn,
   zedBtn,
   zedInputField,
@@ -22,6 +23,9 @@ import {
 } from "./keep_core.ts";
 
 const PAGE_LIMIT = 100;
+const DIR_CACHE_TTL_MS = 30_000;
+const DIR_REVALIDATE_AFTER_MS = 10_000;
+const DIR_CACHE_MAX_ENTRIES = 128;
 
 export interface FolderBrowserDirItem {
   name: string;
@@ -30,8 +34,45 @@ export interface FolderBrowserDirItem {
   __loadMore?: boolean;
 }
 
+interface DirCacheEntry {
+  result: MachineDirsResult;
+  fetchedAt: number;
+  prefetchedChildren: boolean;
+}
+
+function normalizeCachePath(raw: string | null | undefined): string {
+  const s = String(raw || "").trim();
+  if (!s) return "~";
+  if (s === "/") return "/";
+  if (/^[a-zA-Z]:[\\/]?$/.test(s)) return `${s[0]}:/`;
+  return s.replace(/\/+$/, "");
+}
+
+function sameDirItems(a: FolderBrowserDirItem[], b: FolderBrowserDirItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name !== b[i].name || a[i].path !== b[i].path || Boolean(a[i].isGit) !== Boolean(b[i].isGit)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameDirsResult(a: MachineDirsResult, b: MachineDirsResult): boolean {
+  return (
+    a.cwd === b.cwd &&
+    Boolean(a.isGit) === Boolean(b.isGit) &&
+    a.total === b.total &&
+    Boolean(a.hasMore) === Boolean(b.hasMore) &&
+    Boolean(a.partial) === Boolean(b.partial) &&
+    (a.error || null) === (b.error || null) &&
+    sameDirItems(a.dirs || [], b.dirs || [])
+  );
+}
+
 /**
- * Shared GPUI remote/local folder browser controller with time-budgeted dynamic pagination and filter.
+ * Shared GPUI remote/local folder browser controller with lookahead prefetch cache,
+ * instant in-memory filtering, and deferred remembered-path persistence.
  */
 export class FolderBrowserController {
   _scope: ViewScope | null;
@@ -42,6 +83,9 @@ export class FolderBrowserController {
   prevCwd: string | null;
   isGit: boolean;
   dirs: FolderBrowserDirItem[];
+  _allDirs: FolderBrowserDirItem[];
+  _unfilteredComplete: boolean;
+  _unfilteredKey: string | null;
   total: number;
   hasMore: boolean;
   partial: boolean;
@@ -55,6 +99,10 @@ export class FolderBrowserController {
   error: string | null;
   showHidden: boolean;
   _loader: AsyncLoader;
+  _navGen: number;
+  _dirCache: Map<string, DirCacheEntry>;
+  _homeByMachine: Map<string, string>;
+  _pendingRemembered: { machine: string | null; cwd: string } | null;
   pathInput: InputState;
   filterInput: InputState;
 
@@ -67,6 +115,9 @@ export class FolderBrowserController {
     this.prevCwd = null;
     this.isGit = false;
     this.dirs = [];
+    this._allDirs = [];
+    this._unfilteredComplete = false;
+    this._unfilteredKey = null;
     this.total = 0;
     this.hasMore = false;
     this.partial = false;
@@ -80,6 +131,10 @@ export class FolderBrowserController {
     this.error = null;
     this.showHidden = false;
     this._loader = new AsyncLoader({ view: this as unknown as { notify?: () => void } & Record<string, any> });
+    this._navGen = 0;
+    this._dirCache = new Map();
+    this._homeByMachine = new Map();
+    this._pendingRemembered = null;
     this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }));
     this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }));
     this.filterInput.on("change", (_e, c2) => {
@@ -90,17 +145,16 @@ export class FolderBrowserController {
         this._cancelFilterTimer();
         this._cancelFilterTimer = null;
       }
+      if (this._canFilterLocally()) {
+        this._applyLocalFilter(this.filterQuery);
+        c2?.notify?.();
+        return;
+      }
       c2?.notify?.();
       const runFilterNav = () => {
         this._cancelFilterTimer = null;
         if (this._closed || this.filterGen !== fg) return;
-        if (this._scope && typeof this._scope.spawn === "function") {
-          this._scope.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
-        } else if (c2 && typeof c2.spawn === "function") {
-          c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
-        } else {
-          this.navigate(this.cwd, c2, { resetFilter: false });
-        }
+        this._spawnTask(c2, async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
       };
       if (this._scope && typeof this._scope.after === "function") {
         this._cancelFilterTimer = this._scope.after(120, runFilterNav, c2);
@@ -110,8 +164,150 @@ export class FolderBrowserController {
     });
   }
 
+  _spawnTask(cx: KeepCx | Record<string, any> | null | undefined, fn: (c: any) => Promise<void>): void {
+    if (this._scope && typeof this._scope.spawn === "function") {
+      this._scope.spawn(async (c3) => fn(c3));
+    } else if (cx && typeof cx.spawn === "function") {
+      cx.spawn(async (c3: any) => fn(c3));
+    } else {
+      void fn(cx ?? null);
+    }
+  }
+
+  _homeKey(machine: string | null): string {
+    return machine || "__local__";
+  }
+
+  _cacheKey(machine: string | null, showHidden: boolean, pathStr: string): string {
+    return `${machine || "__local__"}|${showHidden ? "1" : "0"}|${normalizeCachePath(pathStr)}`;
+  }
+
+  _setCacheEntry(key: string, entry: DirCacheEntry): void {
+    if (this._dirCache.has(key)) this._dirCache.delete(key);
+    this._dirCache.set(key, entry);
+    while (this._dirCache.size > DIR_CACHE_MAX_ENTRIES) {
+      const oldest = this._dirCache.keys().next().value;
+      if (oldest === undefined) break;
+      this._dirCache.delete(oldest);
+    }
+  }
+
+  _getCachedEntry(machine: string | null, showHidden: boolean, rawTarget: string): DirCacheEntry | null {
+    let norm = normalizeCachePath(rawTarget);
+    if (norm === "~") {
+      const resolvedHome = this._homeByMachine.get(this._homeKey(machine));
+      if (!resolvedHome) return null;
+      norm = normalizeCachePath(resolvedHome);
+    }
+    const key = this._cacheKey(machine, showHidden, norm);
+    const entry = this._dirCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.fetchedAt > DIR_CACHE_TTL_MS) {
+      this._dirCache.delete(key);
+      return null;
+    }
+    this._dirCache.delete(key);
+    this._dirCache.set(key, entry);
+    return entry;
+  }
+
+  _storeCacheFromResult(
+    machine: string | null,
+    showHidden: boolean,
+    requestedTarget: string,
+    res: MachineDirsResult,
+    prefetchedChildren: boolean
+  ): void {
+    if (res.error || !res.cwd) return;
+    const now = Date.now();
+    const { prefetched, ...rest } = res;
+    const baseResult: MachineDirsResult = { ...rest, prefetched: null };
+    const markChildrenPrefetched = prefetchedChildren || (baseResult.dirs?.length || 0) === 0;
+    this._setCacheEntry(this._cacheKey(machine, showHidden, baseResult.cwd), {
+      result: baseResult,
+      fetchedAt: now,
+      prefetchedChildren: markChildrenPrefetched,
+    });
+    if (normalizeCachePath(requestedTarget) === "~") {
+      this._homeByMachine.set(this._homeKey(machine), baseResult.cwd);
+    }
+    if (prefetched && typeof prefetched === "object") {
+      for (const [childPath, childRes] of Object.entries(prefetched)) {
+        if (!childRes || childRes.error) continue;
+        const cleanChild: MachineDirsResult = { ...childRes, cwd: childRes.cwd || childPath, prefetched: null };
+        this._setCacheEntry(this._cacheKey(machine, showHidden, cleanChild.cwd), {
+          result: cleanChild,
+          fetchedAt: now,
+          prefetchedChildren: false,
+        });
+      }
+    }
+  }
+
+  _canFilterLocally(): boolean {
+    return (
+      this._unfilteredComplete &&
+      !this.error &&
+      this._unfilteredKey === this._cacheKey(this.machine, this.showHidden, this.cwd)
+    );
+  }
+
+  _applyLocalFilter(query: string): void {
+    const q = query.trim().toLowerCase();
+    const filtered = q ? this._allDirs.filter((d) => d.name.toLowerCase().includes(q)) : this._allDirs;
+    this.dirs = filtered;
+    this.total = filtered.length;
+    this.hasMore = false;
+    this.partial = false;
+    this.error = null;
+  }
+
+  _applyResultState(
+    res: MachineDirsResult,
+    prev: string | null,
+    { isUnfiltered = false }: { isUnfiltered?: boolean } = {}
+  ): void {
+    const resolvedCwd = res.cwd || this.cwd;
+    if (prev && prev !== resolvedCwd) {
+      this.prevCwd = prev;
+    }
+    this.cwd = resolvedCwd;
+    this.cwdValid = Boolean((res as Record<string, any>).ok !== false && !res.error && resolvedCwd.trim());
+    this.isGit = Boolean(res.isGit);
+    if (this.cwdValid) {
+      this._pendingRemembered = { machine: this.machine, cwd: this.cwd };
+    }
+    this.dirs = res.dirs || [];
+    this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
+    this.hasMore = Boolean(res.hasMore);
+    this.partial = Boolean(res.partial);
+    this.error = res.error ? String(res.error) : null;
+    if (isUnfiltered && !res.error && !this.hasMore && !this.partial) {
+      this._allDirs = this.dirs;
+      this._unfilteredComplete = true;
+      this._unfilteredKey = this._cacheKey(this.machine, this.showHidden, this.cwd);
+    } else if (isUnfiltered) {
+      this._allDirs = [];
+      this._unfilteredComplete = false;
+      this._unfilteredKey = null;
+    }
+    if (this.pathInput.value() !== this.cwd) {
+      this.pathInput.set_value(this.cwd);
+    }
+  }
+
+  commitRememberedPath(): void {
+    const pending = this._pendingRemembered;
+    this._pendingRemembered = null;
+    if (pending?.cwd.trim()) {
+      setRememberedBrowsePath(pending.machine, pending.cwd);
+    }
+  }
+
   release(): void {
+    this.commitRememberedPath();
     this._closed = true;
+    this._navGen++;
     this._loader?.cancel();
     if (this._cancelFilterTimer) {
       this._cancelFilterTimer();
@@ -132,23 +328,27 @@ export class FolderBrowserController {
     this._settingFilter = true;
     this.filterInput.set_value("");
     this._settingFilter = false;
-    cx?.notify?.();
-    if (this._scope && typeof this._scope.spawn === "function") {
-      this._scope.spawn(async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
-    } else if (cx && typeof cx.spawn === "function") {
-      cx.spawn(async (c2: any) => this.navigate(this.cwd, c2, { resetFilter: false }));
-    } else {
-      this.navigate(this.cwd, cx, { resetFilter: false });
+    if (this._canFilterLocally()) {
+      this._applyLocalFilter("");
+      cx?.notify?.();
+      return;
     }
+    cx?.notify?.();
+    this._spawnTask(cx, async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
   }
 
   open(machine: string | null, initialPath: string | null | undefined, cx: KeepCx): void {
+    this.commitRememberedPath();
     this._closed = false;
+    this._navGen++;
     this._loader?.cancel();
     this.machine = machine || null;
     this.error = null;
     this.prevCwd = null;
     this.dirs = [];
+    this._allDirs = [];
+    this._unfilteredComplete = false;
+    this._unfilteredKey = null;
     this.total = 0;
     this.hasMore = false;
     this.partial = false;
@@ -165,74 +365,157 @@ export class FolderBrowserController {
     this.cwd = start;
     this.cwdValid = true;
     this.pathInput.set_value(start);
-    const openNav = (c2: KeepCx) => this.navigate(start, c2, { resetFilter: false, fallbackToHome: start !== "~" });
-    if (this._scope && typeof this._scope.spawn === "function") {
-      this._scope.spawn(async (c2) => openNav(c2));
-    } else {
-      cx.spawn(async (c2) => openNav(c2));
+    this._spawnTask(cx, async (c2) => this.navigate(start, c2, { resetFilter: false, fallbackToHome: start !== "~" }));
+  }
+
+  _revalidateInBackground(
+    targetCwd: string,
+    targetMachine: string | null,
+    targetShowHidden: boolean,
+    navGen: number,
+    prevEntry: DirCacheEntry,
+    cx: KeepCx | Record<string, any> | null
+  ): void {
+    this._spawnTask(cx, async (c2) => {
+      const res = await listMachineDirectories(targetCwd, targetMachine, targetShowHidden, {
+        offset: 0,
+        limit: PAGE_LIMIT,
+        query: "",
+        prefetchChildren: true,
+      });
+      if (this._closed || res.error) return;
+      if ((this.machine ?? null) !== (targetMachine ?? null) || this.showHidden !== targetShowHidden) return;
+      this._storeCacheFromResult(targetMachine, targetShowHidden, targetCwd, res, true);
+      if (this._navGen !== navGen || this.filterQuery) return;
+      if (normalizeCachePath(this.cwd) !== normalizeCachePath(res.cwd || targetCwd)) return;
+      if (sameDirsResult(prevEntry.result, res)) return;
+      this._applyResultState(res, null, { isUnfiltered: true });
+      (c2 || cx)?.notify?.();
+    });
+  }
+
+  _prepareNavigation(
+    targetPath: string | null | undefined,
+    cx: KeepCx | Record<string, any> | null,
+    { resetFilter = true, forceRefresh = false }: { resetFilter?: boolean; forceRefresh?: boolean } = {}
+  ): { nextTarget: string; prev: string; navGen: number } | null {
+    if (this._closed) return null;
+    const prev = this.cwd;
+    const navGen = ++this._navGen;
+    const nextTarget = targetPath && String(targetPath).trim() ? String(targetPath).trim() : "~";
+    if (resetFilter && this.filterQuery) {
+      this.filterQuery = "";
+      this.filterGen++;
+      if (this._cancelFilterTimer) {
+        this._cancelFilterTimer();
+        this._cancelFilterTimer = null;
+      }
+      this._settingFilter = true;
+      this.filterInput.set_value("");
+      this._settingFilter = false;
     }
+
+    if (forceRefresh) {
+      this._dirCache.delete(this._cacheKey(this.machine, this.showHidden, nextTarget));
+      this._dirCache.delete(this._cacheKey(this.machine, this.showHidden, this.cwd));
+      this._allDirs = [];
+      this._unfilteredComplete = false;
+      this._unfilteredKey = null;
+    } else if (!this.filterQuery) {
+      const resolvedTarget =
+        normalizeCachePath(nextTarget) === "~"
+          ? this._homeByMachine.get(this._homeKey(this.machine)) || null
+          : nextTarget;
+      const isSameCwd = Boolean(resolvedTarget && normalizeCachePath(resolvedTarget) === normalizeCachePath(this.cwd));
+      const hit = !isSameCwd ? this._getCachedEntry(this.machine, this.showHidden, nextTarget) : null;
+      if (hit) {
+        this._loader.cancel();
+        this._applyResultState(hit.result, prev, { isUnfiltered: true });
+        cx?.notify?.();
+        const age = Date.now() - hit.fetchedAt;
+        if (!hit.prefetchedChildren || age >= DIR_REVALIDATE_AFTER_MS || hit.result.partial) {
+          this._revalidateInBackground(hit.result.cwd, this.machine, this.showHidden, navGen, hit, cx);
+        }
+        return null;
+      }
+    }
+    return { nextTarget, prev, navGen };
+  }
+
+  async _fetchDirectory(
+    nextTarget: string,
+    prev: string,
+    navGen: number,
+    cx: KeepCx | Record<string, any> | null,
+    fallbackToHome = false
+  ): Promise<void> {
+    if (this._closed || this._navGen !== navGen) return;
+    const activeFilter = this.filterQuery;
+    const targetMachine = this.machine;
+    const targetShowHidden = this.showHidden;
+    await this._loader.run(
+      async (isStale) => {
+        let res = await listMachineDirectories(nextTarget, targetMachine, targetShowHidden, {
+          offset: 0,
+          limit: PAGE_LIMIT,
+          query: activeFilter,
+          prefetchChildren: !activeFilter,
+          fallbackToHome,
+        });
+        if (isStale() || this._closed || this._navGen !== navGen) return null;
+        if (fallbackToHome && nextTarget !== "~" && res.error && /^Not a directory:/i.test(String(res.error))) {
+          res = await listMachineDirectories("~", targetMachine, targetShowHidden, {
+            offset: 0,
+            limit: PAGE_LIMIT,
+            query: activeFilter,
+            prefetchChildren: !activeFilter,
+          });
+          if (isStale() || this._closed || this._navGen !== navGen) return null;
+        }
+        if (!activeFilter) {
+          this._storeCacheFromResult(targetMachine, targetShowHidden, nextTarget, res, true);
+        }
+        this._applyResultState(res, prev, { isUnfiltered: !activeFilter });
+        return res;
+      },
+      { cx: cx as KeepCx | null, showLoadingDelayMs: 180, notifyOnStart: false }
+    );
+  }
+
+  _triggerNavigate(
+    targetPath: string | null | undefined,
+    cx: KeepCx | Record<string, any> | null,
+    opts: { resetFilter?: boolean; fallbackToHome?: boolean; forceRefresh?: boolean } = {}
+  ): void {
+    const pending = this._prepareNavigation(targetPath, cx, opts);
+    if (!pending) return;
+    this._spawnTask(cx, async (c3) =>
+      this._fetchDirectory(pending.nextTarget, pending.prev, pending.navGen, c3, Boolean(opts.fallbackToHome))
+    );
   }
 
   async navigate(
     targetPath: string | null | undefined,
     cx: KeepCx | Record<string, any> | null,
-    { resetFilter = true, fallbackToHome = false }: { resetFilter?: boolean; fallbackToHome?: boolean } = {}
+    opts: { resetFilter?: boolean; fallbackToHome?: boolean; forceRefresh?: boolean } = {}
   ): Promise<void> {
-    if (this._closed) return;
-    const prev = this.cwd;
-    const nextTarget = targetPath && String(targetPath).trim() ? String(targetPath).trim() : "~";
-    if (resetFilter && this.filterQuery) {
-      this.filterQuery = "";
-      this.filterGen++;
-      this._settingFilter = true;
-      this.filterInput.set_value("");
-      this._settingFilter = false;
-    }
-    await this._loader.run(
-      async (isStale) => {
-        let res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
-          offset: 0,
-          limit: PAGE_LIMIT,
-          query: this.filterQuery,
-        });
-        if (isStale() || this._closed) return null;
-        if (fallbackToHome && nextTarget !== "~" && res.error && /^Not a directory:/i.test(String(res.error))) {
-          res = await listMachineDirectories("~", this.machine, this.showHidden, {
-            offset: 0,
-            limit: PAGE_LIMIT,
-            query: this.filterQuery,
-          });
-          if (isStale() || this._closed) return null;
-        }
-        const resolvedCwd = res.cwd || nextTarget;
-        if (prev && prev !== resolvedCwd) {
-          this.prevCwd = prev;
-        }
-        this.cwd = resolvedCwd;
-        this.cwdValid = Boolean((res as Record<string, any>).ok !== false && !res.error && resolvedCwd.trim());
-        this.isGit = Boolean(res.isGit);
-        if (this.cwdValid) {
-          setRememberedBrowsePath(this.machine, this.cwd);
-        }
-        this.dirs = res.dirs || [];
-        this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
-        this.hasMore = Boolean(res.hasMore);
-        this.partial = Boolean(res.partial);
-        this.pathInput.set_value(this.cwd);
-        return res;
-      },
-      { cx: cx as KeepCx | null, showLoadingDelayMs: 180 } as any
-    );
+    const pending = this._prepareNavigation(targetPath, cx, opts);
+    if (!pending) return;
+    await this._fetchDirectory(pending.nextTarget, pending.prev, pending.navGen, cx, Boolean(opts.fallbackToHome));
   }
 
   async loadMore(cx: KeepCx | Record<string, any> | null): Promise<void> {
     if (this._closed || !this.hasMore) return;
+    const targetMachine = this.machine;
+    const targetShowHidden = this.showHidden;
+    const activeFilter = this.filterQuery;
+    const targetCwd = this.cwd;
     await this._loader.runAppend(
       async (isStale) => {
-        const res = await listMachineDirectories(this.cwd, this.machine, this.showHidden, {
+        const res = await listMachineDirectories(targetCwd, targetMachine, targetShowHidden, {
           offset: this.dirs.length,
           limit: PAGE_LIMIT,
-          query: this.filterQuery,
+          query: activeFilter,
         });
         if (isStale() || this._closed) return null;
         if (!res.error && Array.isArray(res.dirs) && res.dirs.length > 0) {
@@ -248,6 +531,27 @@ export class FolderBrowserController {
           this.total = Number.isFinite(res.total) ? Math.max(this.total, res.total) : merged.length;
           this.hasMore = Boolean(res.hasMore);
           this.partial = Boolean(res.partial);
+          if (!activeFilter && !this.hasMore && !this.partial) {
+            this._allDirs = merged;
+            this._unfilteredComplete = true;
+            this._unfilteredKey = this._cacheKey(targetMachine, targetShowHidden, targetCwd);
+            this._storeCacheFromResult(
+              targetMachine,
+              targetShowHidden,
+              targetCwd,
+              {
+                cwd: targetCwd,
+                isGit: this.isGit,
+                dirs: merged,
+                total: this.total,
+                hasMore: false,
+                truncated: false,
+                partial: false,
+                error: null,
+              },
+              true
+            );
+          }
         } else if (!res.error) {
           this.hasMore = false;
         }
@@ -311,7 +615,7 @@ export class FolderBrowserController {
                 flush: true,
                 size: 32,
                 iconSize: 14,
-                onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate("~", c3)),
+                onClick: (_e, c2) => this._triggerNavigate("~", c2),
               })
             )
             .child(
@@ -322,9 +626,11 @@ export class FolderBrowserController {
                 flush: true,
                 size: 32,
                 iconSize: 14,
+                disabled: this.cwd === "/",
                 onClick: (_e, c2) => {
                   const up = parentDir(this.cwd);
-                  c2.spawn(async (c3) => this.navigate(up, c3));
+                  if (!up || up === this.cwd) return;
+                  this._triggerNavigate(up, c2);
                 },
               })
             )
@@ -344,7 +650,7 @@ export class FolderBrowserController {
                 minW: 44,
                 onClick: (_e, c2) => {
                   const target = this.pathInput.value().trim() || "~";
-                  c2.spawn(async (c3) => this.navigate(target, c3));
+                  this._triggerNavigate(target, c2);
                 },
               })
             )
@@ -359,7 +665,7 @@ export class FolderBrowserController {
                 iconSize: 14,
                 onClick: (_e, c2) => {
                   this.showHidden = !this.showHidden;
-                  c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+                  this._triggerNavigate(this.cwd, c2, { resetFilter: false });
                 },
               })
             )
@@ -371,7 +677,7 @@ export class FolderBrowserController {
                 flush: true,
                 size: 32,
                 iconSize: 14,
-                onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false })),
+                onClick: (_e, c2) => this._triggerNavigate(this.cwd, c2, { resetFilter: false, forceRefresh: true }),
               })
             )
             .child(
@@ -383,7 +689,10 @@ export class FolderBrowserController {
                 bg: c.raised,
                 size: 36,
                 iconSize: 14,
-                onClick: (_e, c2) => onCancel?.(c2),
+                onClick: (_e, c2) => {
+                  this.commitRememberedPath();
+                  onCancel?.(c2);
+                },
               })
             )
         )
@@ -475,7 +784,7 @@ export class FolderBrowserController {
                         label: t("browser.back"),
                         icon: "chevron-left",
                         size: "xs",
-                        onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate(this.prevCwd, c3)),
+                        onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
                       })
                     )
                   )
@@ -488,7 +797,7 @@ export class FolderBrowserController {
                       onClick: (_e, c2) =>
                         c2.spawn(async (c3) => {
                           if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
-                          else await this.navigate(this.cwd, c3, { resetFilter: false });
+                          else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
                         }),
                     })
                   )
@@ -599,7 +908,7 @@ export class FolderBrowserController {
                       if (key === "__LOAD_MORE__") {
                         c2.spawn(async (c3) => this.loadMore(c3));
                       } else if (key) {
-                        c2.spawn(async (c3) => this.navigate(key, c3));
+                        this._triggerNavigate(key, c2);
                       }
                     })
                 )
@@ -648,7 +957,10 @@ export class FolderBrowserController {
                   label: t("common.cancel"),
                   flush: true,
                   minW: 72,
-                  onClick: (_e, c2) => onCancel?.(c2),
+                  onClick: (_e, c2) => {
+                    this.commitRememberedPath();
+                    onCancel?.(c2);
+                  },
                 })
               )
               .child(
@@ -658,8 +970,12 @@ export class FolderBrowserController {
                   variant: "primary",
                   flush: true,
                   minW: 96,
-                  disabled: !this.cwdValid || Boolean(this.error) || this.loading,
-                  onClick: (_e, c2) => onSelect?.(this.cwd, c2),
+                  disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
+                  onClick: (_e, c2) => {
+                    if (!this.cwdValid || this.error || this.loading) return;
+                    this.commitRememberedPath();
+                    onSelect?.(this.cwd, c2);
+                  },
                 })
               ),
           })
