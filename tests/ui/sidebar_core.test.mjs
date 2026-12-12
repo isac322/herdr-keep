@@ -839,18 +839,15 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           const { view: sbOrdView, cx: sbOrdCx } = mountView("keep-sidebar");
           sbOrdView._modelCache = null;
           const ordTree1 = sbOrdView.render(sbOrdCx);
-          const topNew1 = nodeProps(findById(ordTree1, "sb-pos-tb-newer-act")?.node)?.top;
-          const topOld1 = nodeProps(findById(ordTree1, "sb-pos-tb-older-act")?.node)?.top;
-          assert.ok(
-            typeof topNew1 === "number" && typeof topOld1 === "number" && topNew1 < topOld1,
-            "Sidebar sorts unsettled awake threads by lastActivityAt desc"
-          );
+          const topNew1 = collectIds(ordTree1).indexOf("sb-pos-tb-newer-act");
+          const topOld1 = collectIds(ordTree1).indexOf("sb-pos-tb-older-act");
+          assert.ok(topNew1 >= 0 && topNew1 < topOld1, "Sidebar sorts unsettled awake threads by lastActivityAt desc");
           clickElement(ordTree1, "th-item-tb-older-act");
           await flushAsync();
           sbOrdView._modelCache = null;
           const ordTree2 = sbOrdView.render(sbOrdCx);
-          const topNew2 = nodeProps(findById(ordTree2, "sb-pos-tb-newer-act")?.node)?.top;
-          const topOld2 = nodeProps(findById(ordTree2, "sb-pos-tb-older-act")?.node)?.top;
+          const topNew2 = collectIds(ordTree2).indexOf("sb-pos-tb-newer-act");
+          const topOld2 = collectIds(ordTree2).indexOf("sb-pos-tb-older-act");
           assert.ok(topNew2 < topOld2, "Clicking an unsettled already-seen thread must NOT reorder sidebar rows");
 
           // Mark older thread unread=true + completed: must NOT jump above newer idle thread (#1A)
@@ -864,8 +861,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           });
           sbOrdView._modelCache = null;
           const ordTreeUnread = sbOrdView.render(sbOrdCx);
-          const topNewUnread = nodeProps(findById(ordTreeUnread, "sb-pos-tb-newer-act")?.node)?.top;
-          const topOldUnread = nodeProps(findById(ordTreeUnread, "sb-pos-tb-older-act")?.node)?.top;
+          const topNewUnread = collectIds(ordTreeUnread).indexOf("sb-pos-tb-newer-act");
+          const topOldUnread = collectIds(ordTreeUnread).indexOf("sb-pos-tb-older-act");
           assert.ok(
             topNewUnread < topOldUnread,
             "#1A (F-25): unread/completed must NOT jump older thread above newer active thread in Inbox"
@@ -875,8 +872,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           core.updateSettings({ sidebarProjectGroupingMode: "by_project" });
           sbOrdView._modelCache = null;
           const ordTreeProj = sbOrdView.render(sbOrdCx);
-          const topNewProj = nodeProps(findById(ordTreeProj, "sb-pos-tb-newer-act")?.node)?.top;
-          const topOldProj = nodeProps(findById(ordTreeProj, "sb-pos-tb-older-act")?.node)?.top;
+          const topNewProj = collectIds(ordTreeProj).indexOf("sb-pos-tb-newer-act");
+          const topOldProj = collectIds(ordTreeProj).indexOf("sb-pos-tb-older-act");
           assert.ok(
             topNewProj < topOldProj,
             "#1A (F-25): By Project keeps lastActivityAt order without promoting unread/completed"
@@ -892,9 +889,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           });
           sbOrdView._modelCache = null;
           const ordTreeUrg = sbOrdView.render(sbOrdCx);
-          const topNewUrg = nodeProps(findById(ordTreeUrg, "sb-pos-tb-newer-act")?.node)?.top;
-          const topOldUrg = nodeProps(findById(ordTreeUrg, "sb-pos-tb-older-act")?.node)?.top;
-          assert.ok(topOldUrg < topNewUrg, "#1A (F-25): pending_approval stays promoted in By Project");
+          const topNewUrg = collectIds(ordTreeUrg).indexOf("sb-pos-tb-newer-act");
+          const topOldUrg = collectIds(ordTreeUrg).indexOf("sb-pos-tb-older-act");
+          assert.ok(
+            topOldUrg >= 0 && topOldUrg < topNewUrg,
+            "#1A (F-25): pending_approval stays promoted in By Project"
+          );
           core.updateSettings({ sidebarProjectGroupingMode: "flat" });
           sbOrdView.close?.();
         } finally {

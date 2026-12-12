@@ -116,6 +116,7 @@ import {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  placeSidebarFlip,
   sortTrackedPrs,
   settledByPrs,
   prVisual,
@@ -135,7 +136,7 @@ import type {
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
-import type { SidebarMovePlan, SidebarRowSlot, SidebarUserMove } from "../../src/keep_ui.ts";
+import type { SidebarFlip, SidebarMovePlan, SidebarRowSlot, SidebarUserMove } from "../../src/keep_ui.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
@@ -264,6 +265,10 @@ export default class KeepSidebar extends View {
   _moves!: Map<string, SidebarMove>;
   _moveTimers!: Map<string, Array<() => void>>;
   _moveSeq!: number;
+  /** Flow slots by `container:id`, and the ones this frame drew (see `flowSlot`). */
+  _flips!: Map<string, SidebarFlip>;
+  _flipSeen!: Set<string>;
+  _flipTimer!: (() => void) | null;
   _hoveredShelfHdr!: string | null;
   _userDockRatio!: number | null;
   _dragPreviewRatio!: number | null;
@@ -354,6 +359,9 @@ export default class KeepSidebar extends View {
     this._moves = new Map();
     this._moveTimers = new Map();
     this._moveSeq = 0;
+    this._flips = new Map();
+    this._flipSeen = new Set();
+    this._flipTimer = null;
     this._hoveredShelfHdr = null;
     this._userDockRatio = null;
     this._dragPreviewRatio = null;
@@ -504,6 +512,7 @@ export default class KeepSidebar extends View {
     for (const handle of Object.values(this.shelfScrolls || {})) handle?.release?.();
     this.shelfScrolls = {};
     this.clearMoves();
+    this.clearFlips();
     this._motionPrev = null;
   }
 
@@ -951,8 +960,83 @@ export default class KeepSidebar extends View {
     }
   }
 
+  /** This frame's flip for the flow slot `key` laid out at `y` (see `placeSidebarFlip`). */
+  flipFor(key: string, y: number, now: number): SidebarFlip {
+    const flip = placeSidebarFlip(this._flips.get(key), y, now);
+    this._flips.set(key, flip);
+    this._flipSeen.add(key);
+    return flip;
+  }
+
   /**
-   * Positions one row inside its container, applying the arrival half of a motion.
+   * Ends a frame's flips: drops slots this frame did not draw, and once the frame that drew a
+   * moved row at its old place is out, retargets its layer to 0 so the spring carries it home.
+   */
+  settleFlips(cx: Context): void {
+    for (const key of [...this._flips.keys()]) {
+      if (!this._flipSeen.has(key)) this._flips.delete(key);
+    }
+    this._flipSeen.clear();
+    if (this._flipTimer) return;
+    const held = (f: SidebarFlip) => f.armedAt === null && f.from !== 0;
+    if (![...this._flips.values()].some(held)) return;
+    this._flipTimer =
+      this._scope?.after(
+        SIDEBAR_MOTION.armMs,
+        () => {
+          this._flipTimer = null;
+          const at = Date.now();
+          for (const [key, f] of this._flips) {
+            if (held(f)) this._flips.set(key, { ...f, armedAt: at });
+          }
+          this._scope?.notify();
+        },
+        cx
+      ) ?? null;
+  }
+
+  clearFlips(): void {
+    this._flipTimer?.();
+    this._flipTimer = null;
+    this._flips?.clear();
+    this._flipSeen?.clear();
+  }
+
+  /**
+   * One slot of a flowing sidebar list. The slot holds the place, so it starts where the slot
+   * above it ends at any zoom; its layer draws `content`, offset by the slot's flip and `shift`.
+   * A new flip generation gives the layer a new id, so its spring adopts the start offset.
+   */
+  flowSlot(
+    id: string,
+    key: string,
+    y: number,
+    h: number,
+    view: { now: number; spring: boolean },
+    content: Element,
+    opts: { shift?: number; opacity?: number | null; fadeMs?: number | null; overlay?: Element | null } = {}
+  ): Element {
+    const M = SIDEBAR_MOTION;
+    const flip = view.spring ? this.flipFor(key, y, view.now) : null;
+    let layer = div()
+      .id(`${id}-l${flip?.gen ?? 0}`)
+      .absolute()
+      .left(0)
+      .right(0)
+      .top((flip && flip.armedAt === null ? flip.from : 0) + (opts.shift ?? 0))
+      .h(h)
+      .overflow_hidden();
+    if (view.spring) layer = layer.spring("top", { response: M.springResponse, damping: M.springDamping });
+    layer = layer.child(content);
+    if (opts.overlay) layer = layer.child(opts.overlay);
+    let slot = div().id(id).relative().w_full().flex_none().h(h);
+    if (opts.opacity != null) slot = slot.opacity(opts.opacity);
+    if (opts.fadeMs != null) slot = slot.transition("opacity", { duration: opts.fadeMs, easing: "ease-out" });
+    return slot.child(layer);
+  }
+
+  /**
+   * Places one row in its container's flow, applying the arrival half of a motion.
    * Every animated property declares its transition from step 0: GPUI creates a motion's
    * state on the first frame that declares it and adopts that frame's value without animating.
    * An arriving row stays transparent and inert until the step that starts its fade, so the
@@ -960,6 +1044,7 @@ export default class KeepSidebar extends View {
    */
   motionRowWrap(
     id: string,
+    key: string,
     y: number,
     h: number,
     item: ResolvedSession,
@@ -969,50 +1054,45 @@ export default class KeepSidebar extends View {
   ): Element {
     const M = SIDEBAR_MOTION;
     const { c, s, activeTabId, now } = view;
-    let top = y;
+    let shift = 0;
     let opacity: number | null = null;
     let fadeMs: number | null = null;
     if (move?.to && !move.to.hidden) {
       if (move.kind === "land") {
         fadeMs = M.landFadeMs;
         opacity = move.step < 2 ? 0 : 1;
-        if (move.step < 2) top = y - M.landShiftPx * move.dir;
+        if (move.step < 2) shift = -M.landShiftPx * move.dir;
       } else if (move.kind === "glide") {
         opacity = move.step < 3 ? 0 : 1;
       } else if (move.kind === "enter") {
         fadeMs = M.enterFadeMs;
         opacity = move.step === 0 ? 0 : 1;
-        if (move.step === 0) top = y - M.enterShiftPx;
+        if (move.step === 0) shift = -M.enterShiftPx;
       }
     }
-    let el = div().id(id).absolute().left(0).right(0).top(top).h(h).overflow_hidden();
-    if (view.spring) el = el.spring("top", { response: M.springResponse, damping: M.springDamping });
-    if (opacity !== null) el = el.opacity(opacity);
-    if (fadeMs !== null) el = el.transition("opacity", { duration: fadeMs, easing: "ease-out" });
-    el = el.child(
-      zedInertRegion(opacity === 0, () => this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0))
+    const content = zedInertRegion(opacity === 0, () =>
+      this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0)
     );
 
+    let overlay: Element | null = null;
     if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
       const shown = move.kind !== "glide" || move.step >= 3;
       const fading = move.kind === "glide" ? move.step >= 4 : move.step >= 1;
       const delay = move.kind === "land" ? M.landTintDelayMs : move.kind === "tint" ? M.tintDelayMs : 0;
       if (shown) {
-        el = el.child(
-          div()
-            .id(`sb-tint-${move.tabId}-${move.seq}`)
-            .absolute()
-            .left(0)
-            .right(0)
-            .top(0)
-            .h(h)
-            .bg(this.motionTintColor(c, item, move.to.sec))
-            .opacity(fading ? 0 : M.tintAlpha)
-            .transition("opacity", { duration: M.tintFadeMs, delay, easing: "ease-out" })
-        );
+        overlay = div()
+          .id(`sb-tint-${move.tabId}-${move.seq}`)
+          .absolute()
+          .left(0)
+          .right(0)
+          .top(0)
+          .h(h)
+          .bg(this.motionTintColor(c, item, move.to.sec))
+          .opacity(fading ? 0 : M.tintAlpha)
+          .transition("opacity", { duration: M.tintFadeMs, delay, easing: "ease-out" });
       }
     }
-    return el;
+    return this.flowSlot(id, key, y, h, view, content, { shift, opacity, fadeMs, overlay });
   }
 
   /**
@@ -2129,6 +2209,7 @@ export default class KeepSidebar extends View {
         this._dragPreviewRatio = null;
         this._motionPrev = null;
         this.clearMoves();
+        this.clearFlips();
         return div();
       }
       setQaScopeMeta(this._scope, { visible: true });
@@ -3503,59 +3584,37 @@ export default class KeepSidebar extends View {
       };
       const shadowMs = checking() ? 0 : SIDEBAR_MOTION.shelfShadowMs;
 
-      const buildHdrNodes = (entries: typeof topHdrEntries) =>
-        entries.map((hItem) =>
-          div()
-            .id(`sb-hdr-${hItem.key}`)
-            .absolute()
-            .left(0)
-            .right(0)
-            .top(hItem.y)
-            .h(hItem.h)
-            .overflow_hidden()
-            .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
-            .child(hItem.node)
-        );
       const rowView = { c, s, activeTabId, now, spring: !useFlowTop };
-      const buildRowNodes = (entries: typeof topRowEntries) =>
-        entries.map((r) =>
-          this.motionRowWrap(`sb-pos-${r.tabId}`, r.y, r.h, r.item, r.sec, moveIn(r.tabId, "top"), rowView)
-        );
-      // In By Project mode the shelves keep the static layout: no springs, no motion.
-      const buildShelfBody = (sh: BottomShelf) =>
-        div()
-          .relative()
+      // Lists flow in layout order (see `flowSlot`); `y` orders their headers, rows and extras.
+      const flowList = (slots: Array<{ y: number; node: Element }>) =>
+        v_flex()
           .w_full()
           .flex_none()
-          .h(Math.max(sh.contentH, 1))
-          .children(
-            sh.rows
-              .filter((r) => r.drawn)
-              .map((r) =>
-                this.motionRowWrap(
-                  `sb-spos-${sh.key}-${r.item.tabId}`,
-                  r.y,
-                  r.h,
-                  r.item,
-                  sh.key,
-                  moveIn(r.item.tabId, `shelf:${sh.key}`),
-                  rowView
-                )
-              )
-          )
-          .children(
-            sh.extras.map((x) => {
-              const extra = div().id(`sb-sx-${sh.key}-${x.key}`).absolute().left(0).right(0).top(x.y).h(x.h);
-              return (
-                useFlowTop
-                  ? extra
-                  : extra.spring("top", {
-                      response: SIDEBAR_MOTION.springResponse,
-                      damping: SIDEBAR_MOTION.springDamping,
-                    })
-              ).child(x.node);
-            })
-          );
+          .gap(0)
+          .children(slots.sort((a, b) => a.y - b.y).map((slot) => slot.node));
+      // In By Project mode the shelves keep the static layout: no springs, no motion.
+      const buildShelfBody = (sh: BottomShelf) =>
+        flowList([
+          ...sh.rows
+            .filter((r) => r.drawn)
+            .map((r) => ({
+              y: r.y,
+              node: this.motionRowWrap(
+                `sb-spos-${sh.key}-${r.item.tabId}`,
+                `shelf:${sh.key}:${r.item.tabId}`,
+                r.y,
+                r.h,
+                r.item,
+                sh.key,
+                moveIn(r.item.tabId, `shelf:${sh.key}`),
+                rowView
+              ),
+            })),
+          ...sh.extras.map((x) => ({
+            y: x.y,
+            node: this.flowSlot(`sb-sx-${sh.key}-${x.key}`, `shelf:${sh.key}:x:${x.key}`, x.y, x.h, rowView, x.node),
+          })),
+        ]);
 
       const buildClosingShelfBody = (shKey: string, snap: { rows: ShelfRow[]; contentH: number; scrollY: number }) =>
         div()
@@ -3563,32 +3622,48 @@ export default class KeepSidebar extends View {
           .w_full()
           .flex_none()
           .h(Math.max(snap.contentH, 1))
-          .children(
-            snap.rows
-              .filter((r) => r.drawn)
-              .map((r) =>
-                div()
-                  .id(`sb-closing-wrap-${shKey}-${r.item.tabId}`)
-                  .absolute()
-                  .left(0)
-                  .right(0)
-                  .top(r.y - (snap.scrollY || 0))
-                  .h(r.h)
-                  .overflow_hidden()
-                  .child(this.rowNodeFor(c, r.item, shKey, s, activeTabId, now, true, "sb-closing-"))
+          .child(
+            v_flex()
+              .absolute()
+              .left(0)
+              .right(0)
+              .top(-(snap.scrollY || 0))
+              .children(
+                snap.rows
+                  .filter((r) => r.drawn)
+                  .map((r) =>
+                    div()
+                      .id(`sb-closing-wrap-${shKey}-${r.item.tabId}`)
+                      .w_full()
+                      .flex_none()
+                      .h(r.h)
+                      .overflow_hidden()
+                      .child(this.rowNodeFor(c, r.item, shKey, s, activeTabId, now, true, "sb-closing-"))
+                  )
               )
           );
 
       const topListNode = useFlowTop
         ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
-        : div()
-            .relative()
-            .w_full()
-            .flex_none()
-            .h(Math.max(topCursorY, 1))
-            .overflow_hidden()
-            .children(buildHdrNodes(topHdrEntries))
-            .children(buildRowNodes(topRowEntries));
+        : flowList([
+            ...topHdrEntries.map((hItem) => ({
+              y: hItem.y,
+              node: this.flowSlot(`sb-hdr-${hItem.key}`, `top:hdr:${hItem.key}`, hItem.y, hItem.h, rowView, hItem.node),
+            })),
+            ...topRowEntries.map((r) => ({
+              y: r.y,
+              node: this.motionRowWrap(
+                `sb-pos-${r.tabId}`,
+                `top:${r.tabId}`,
+                r.y,
+                r.h,
+                r.item,
+                r.sec,
+                moveIn(r.tabId, "top"),
+                rowView
+              ),
+            })),
+          ]).overflow_hidden();
 
       const focusActiveTerminal = () => {
         const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
@@ -4291,6 +4366,7 @@ export default class KeepSidebar extends View {
           )
       );
       this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
+      this.settleFlips(cx);
       return tree;
     }, this._scope);
   }

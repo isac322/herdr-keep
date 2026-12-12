@@ -314,6 +314,130 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       console.log("PASS (4b): keep-sidebar row motion (background land, user flight, search stays static)");
     }
   });
+  test("3-(4d): Inbox rows flow edge to edge and a reorder springs from the old place (FLIP)", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { patchSessionView, mountView, core, findById } = drv;
+    drv.seedWorkspace();
+    const { view, cx } = mountView("keep-sidebar");
+    const pending = [];
+    const motionCx = {
+      ...cx,
+      timer: {
+        after(ms, fn) {
+          pending.push({ ms, fn });
+        },
+      },
+    };
+    const getTree = () => view.render(motionCx);
+    const fireUpTo = (ms) => {
+      pending.sort((a, b) => a.ms - b.ms);
+      while (pending.length > 0 && pending[0].ms <= ms) pending.shift().fn(motionCx);
+    };
+    const prevSessions = JSON.parse(JSON.stringify(core.getState().sessions));
+    // Top-list rows in layout order, with their laid-out place from the motion slots.
+    const topRows = () =>
+      [...view._motionPrev]
+        .filter(([, slot]) => slot.container === "top" && !slot.hidden)
+        .sort((a, b) => a[1].y - b[1].y)
+        .map(([tabId, slot]) => ({ tabId, y: slot.y }));
+    try {
+      core.mutateState((d) => {
+        for (const id of ["tb1", "tb2", "tb3", "tb4"]) {
+          d.sessions[id] = patchSessionView(d.sessions[id], {
+            shelf: "active",
+            settledAt: null,
+            snoozedUntil: null,
+            pinnedAt: null,
+            archivedAt: null,
+            wake: null,
+            primaryAttention: null,
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            isWorkingEffective: false,
+            lastActivityAt: Date.now() - 60_000 * Number(id.slice(2)),
+          });
+        }
+      });
+      let tree = getTree();
+      getTree();
+      const before = topRows();
+      assert.ok(before.length >= 3, "Several threads sit in the top list");
+
+      // Rows stack in flow: each slot holds its place without an absolute top, so adjacent rows
+      // share their edge whatever device-pixel rounding a zoom brings.
+      tree = getTree();
+      const firstPath = findById(tree, `sb-pos-${before[0].tabId}`).path;
+      const list = firstPath[firstPath.length - 2];
+      const slotIds = nodeChildren(list).map(nodeId);
+      assert.deepEqual(
+        slotIds.filter((id) => id.startsWith("sb-pos-")),
+        before.map((r) => `sb-pos-${r.tabId}`),
+        "Top-list rows are consecutive flow children in layout order"
+      );
+      for (const r of before) {
+        const slot = findById(tree, `sb-pos-${r.tabId}`).node;
+        assert.equal("absolute" in nodeProps(slot), false, `${r.tabId} slot is in flow`);
+        assert.equal("top" in nodeProps(slot), false, `${r.tabId} slot has no authored top`);
+        const layer = nodeChildren(slot)[0];
+        assert.equal(nodeId(layer), `sb-pos-${r.tabId}-l0`, `${r.tabId} draws in its first layer`);
+        assert.equal(nodeProps(layer).top, 0, `${r.tabId} rests on its place`);
+      }
+
+      // The bottom row becomes the newest: it moves to the top, the rest move down one place.
+      const moved = before[before.length - 1];
+      core.mutateState((d) => {
+        d.sessions[moved.tabId] = patchSessionView(d.sessions[moved.tabId], { lastActivityAt: Date.now() });
+      });
+      tree = getTree();
+      const after = topRows();
+      assert.equal(after[0].tabId, moved.tabId, "The newest thread now leads the top list");
+      for (const r of after) {
+        const old = before.find((b) => b.tabId === r.tabId);
+        const layer = nodeChildren(findById(tree, `sb-pos-${r.tabId}`).node)[0];
+        assert.equal(nodeId(layer), `sb-pos-${r.tabId}-l1`, `${r.tabId} starts a new spring`);
+        assert.equal(nodeProps(layer).top, old.y - r.y, `${r.tabId} is first drawn where it was`);
+        assert.equal(nodeProps(layer).spring?.[0], "top", `${r.tabId} layer springs its top`);
+      }
+      fireUpTo(core.SIDEBAR_MOTION.armMs);
+      tree = getTree();
+      for (const r of after) {
+        const layer = nodeChildren(findById(tree, `sb-pos-${r.tabId}`).node)[0];
+        assert.equal(nodeId(layer), `sb-pos-${r.tabId}-l1`, `${r.tabId} keeps its spring`);
+        assert.equal(nodeProps(layer).top, 0, `${r.tabId} springs to its new place`);
+      }
+      assert.equal(pending.length, 0, "No flip waits once every moved row is armed");
+
+      // A move interrupting a spring starts from where the row is drawn, not where it was laid out.
+      const flip = core.placeSidebarFlip({ y: 84, gen: 1, from: 168, armedAt: 1000 }, 0, 1000 + 60);
+      assert.equal(flip.gen, 2, "Interrupting move takes a new layer");
+      assert.equal(
+        flip.from,
+        core.sidebarSpringOffset(168, 60) + 84,
+        "Start offset adds what is left of the running spring"
+      );
+      assert.ok(
+        core.sidebarSpringOffset(168, 60) > 0 && core.sidebarSpringOffset(168, 60) < 168,
+        "A running spring is between its start and its target"
+      );
+      assert.equal(core.sidebarSpringOffset(168, 2000), 0, "A spring long past its response rests on 0");
+      assert.equal(
+        core.placeSidebarFlip({ y: 84, gen: 1, from: 0, armedAt: null }, 84, 5000).gen,
+        1,
+        "A row that keeps its place keeps its layer"
+      );
+
+      view.close();
+      assert.equal(view._flipTimer, null, "Closing the sidebar drops its flip timer");
+      assert.equal(view._flips.size, 0, "Closing the sidebar drops its flips");
+    } finally {
+      pending.length = 0;
+      core.mutateState((d) => {
+        d.sessions = prevSessions;
+      });
+    }
+  });
+
   test("3-(4c): keep-sidebar 1-A Sash, P2-A Physical Ledge shadows, M4 close-linger & zero-leak", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

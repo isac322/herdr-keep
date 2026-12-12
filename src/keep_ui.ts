@@ -3417,6 +3417,49 @@ export interface SidebarRowSlot {
   status?: string;
 }
 
+/**
+ * Where a sidebar row is drawn relative to its place in a flowing list. Rows stack in normal
+ * flow, so each row starts where GPUI ended the one above it and adjacent rows share an edge at
+ * any zoom (absolute `top`s and heights are rounded to device pixels separately and can leave
+ * a 1px seam). When the layout moves a row, its content layer starts where the row was drawn
+ * and springs to 0 (FLIP).
+ */
+export interface SidebarFlip {
+  /** The row's place in its list, as laid out this frame. */
+  y: number;
+  /** Bumped when a move starts: the layer takes a new id, so its spring adopts `from` instead of travelling to it. */
+  gen: number;
+  /** Offset the layer starts at: where the row was drawn, relative to its new place. */
+  from: number;
+  /** When the layer's target became 0; null while it still holds `from`. */
+  armedAt: number | null;
+}
+
+/**
+ * Offset of a sidebar row spring `ms` after it started at rest `from` away from its target:
+ * gpui-kit's damped spring (mass 1, ω = 2π / response, ζ = damping < 1). Sub-pixel rests are 0.
+ */
+export function sidebarSpringOffset(from: number, ms: number): number {
+  if (from === 0 || ms <= 0) return from;
+  const w = (2 * Math.PI * 1000) / SIDEBAR_MOTION.springResponse;
+  const z = SIDEBAR_MOTION.springDamping;
+  const wd = w * Math.sqrt(1 - z * z);
+  const t = ms / 1000;
+  const x = from * Math.exp(-z * w * t) * (Math.cos(wd * t) + ((z * w) / wd) * Math.sin(wd * t));
+  return Math.abs(x) < 0.5 ? 0 : x;
+}
+
+/**
+ * This frame's flip for a row laid out at `y`. A row the layout moved starts from where it is
+ * drawn now, including what is left of a spring still under way.
+ */
+export function placeSidebarFlip(prev: SidebarFlip | undefined, y: number, now: number): SidebarFlip {
+  if (!prev) return { y, gen: 0, from: 0, armedAt: null };
+  if (prev.y === y) return prev;
+  const drawn = prev.armedAt === null ? prev.from : sidebarSpringOffset(prev.from, now - prev.armedAt);
+  return { y, gen: prev.gen + 1, from: drawn + prev.y - y, armedAt: null };
+}
+
 export type SidebarMoveKind = "glide" | "land" | "tint" | "enter" | "exit";
 
 export interface SidebarMovePlan {

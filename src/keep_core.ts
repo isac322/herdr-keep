@@ -174,6 +174,8 @@ import {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  placeSidebarFlip,
+  sidebarSpringOffset,
   fileExtensionColor,
 } from "./keep_ui.ts";
 import {
@@ -318,6 +320,8 @@ export {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  placeSidebarFlip,
+  sidebarSpringOffset,
   fileExtensionColor,
 };
 export type { ZedInteractiveSpec };
