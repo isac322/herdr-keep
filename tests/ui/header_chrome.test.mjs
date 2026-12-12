@@ -83,6 +83,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       collectTooltips,
       clickElement,
       assertPopupToggleBothOrders,
+      flushAsync,
     } = drv;
     drv.seedWorkspace();
     // --- (3) keep-header: all buttons, window controls, breadcrumb (regular dialog), popup toggles BOTH orders ---
@@ -99,6 +100,32 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       // Popup toggles on header buttons: hdr-more, hdr-snooze
       assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
       assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
+
+      // Shortcut-opened popups have no trigger press: they hang centered under the header bar
+      // instead of opening wherever the pointer happens to be.
+      // The driver's command loop ends once its queue is empty, so each command gets a fresh header.
+      host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+      for (const [cmd, mod] of [
+        ["open_snooze", "keep-snooze"],
+        ["open_handoff", "keep-handoff"],
+      ]) {
+        const pre = host.overlays.length;
+        host.commandQueue.push(cmd);
+        const { view: cmdView } = mountView("keep-header");
+        await flushAsync();
+        cmdView.close?.();
+        assert.equal(host.overlays.length, pre + 1, `${cmd} opens ${mod}`);
+        const spec = host.overlays.at(-1).spec;
+        assert.equal(spec.mod, mod);
+        assert.equal(spec.at, "top", `${cmd} uses the host drop-down placement, not the pointer`);
+        assert.equal(spec.offset, core.UI.barH + 4, `${cmd} hangs just below the header bar`);
+        core.closeActivePopup("action");
+      }
+      const preClick = host.overlays.length;
+      clickElement(getTree(), "hdr-snooze");
+      assert.equal(host.overlays.length, preClick + 1);
+      assert.equal(typeof host.overlays.at(-1).spec.at?.x, "number", "a clicked trigger still anchors to its bounds");
+      core.closeActivePopup("action");
 
       // Double-click title opens inline rename InputState & commits title into keep.state
       clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });

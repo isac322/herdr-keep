@@ -861,13 +861,16 @@ export function toggleAnchoredPopup({
   if (cur?.open && cur.triggerId !== triggerId) {
     closeActivePopup("switch");
   }
+  // A popup opened by a shortcut has no trigger press to hang from, and the host would otherwise
+  // open it wherever the pointer happens to be. Use the host's drop-down placement instead
+  // (centered, under the header bar), as its own keyboard-opened palette and picker do.
   const at = popupAnchor(pressState?.bounds, width, align);
   const overlayId = openOverlay({
     mod,
     kind: "popup",
     frame: "none",
     width,
-    ...(at ? { at } : {}),
+    ...(at ? { at } : { at: "top", offset: UI.barH + 4 }),
     props: { ...props, triggerId },
   });
   markPopupOpened(triggerId, overlayId);
