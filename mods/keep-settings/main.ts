@@ -652,8 +652,15 @@ export default class KeepSettings extends View {
     this.browsingLoc = null;
     if (!this._targetScope) this.scopeOnlyOverrides = false;
     if (this._targetScope && this.agentInspectScope !== this._targetScope) {
+      const nextMachine = this._targetScope === LOCAL_SCOPE_ID ? null : this._targetScope;
       this.agentInspectScope = this._targetScope;
       this.agentsLoaded = false;
+      this.agentsInfo = [];
+      this.cliAgentSet = new Set<string>();
+      this._agentPinLimitHit = false;
+      this.agentMachine = nextMachine;
+      this.agentEntries =
+        getCachedMachineAgents(nextMachine) || resolveMachineAgentCatalog(nextMachine, [], [], { reconcile: false });
       this._agentProbeGen = (this._agentProbeGen || 0) + 1;
       this._agentProbeScope = null;
     }
@@ -703,9 +710,11 @@ export default class KeepSettings extends View {
     this._agentProbeInFlight = true;
     this._agentProbeScope = inspectScope;
     try {
-      const [ka, probeRes] = await Promise.all([
-        knownAgents({ on: reqMachine }).catch(() => []),
-        probeMachineAgents(reqMachine).catch(() => null),
+      const [kaRes, probeRes] = await Promise.all([
+        knownAgents({ on: reqMachine })
+          .then((r) => ({ ok: true, list: Array.isArray(r) ? r : [] }))
+          .catch(() => ({ ok: false, list: [] as any[] })),
+        probeMachineAgents(reqMachine),
       ]);
       if (
         this._closed ||
@@ -715,9 +724,9 @@ export default class KeepSettings extends View {
       ) {
         return;
       }
-      this.agentsInfo = Array.isArray(ka) ? ka : [];
+      this.agentsInfo = kaRes.list;
       const nextCli = new Set<string>();
-      for (const k of probeRes?.agents || []) {
+      for (const k of probeRes.agents || []) {
         const clean = String(k || "")
           .trim()
           .toLowerCase();
@@ -725,7 +734,10 @@ export default class KeepSettings extends View {
       }
       this.cliAgentSet = nextCli;
       this.agentMachine = reqMachine;
-      this.agentEntries = resolveMachineAgentCatalog(reqMachine, this.agentsInfo, Array.from(nextCli));
+      const reconcileMode = kaRes.ok && probeRes.ok ? true : kaRes.ok || probeRes.ok ? "additive" : false;
+      this.agentEntries = resolveMachineAgentCatalog(reqMachine, this.agentsInfo, Array.from(nextCli), {
+        reconcile: reconcileMode,
+      });
       this.agentsLoaded = true;
     } finally {
       if (this._agentProbeGen === probeGen && this._agentProbeScope === inspectScope) {
@@ -4906,9 +4918,15 @@ export default class KeepSettings extends View {
 
     const selectAgentHost = (nextScope: string, c2: KeepCx | null) => {
       if (nextScope === activeInspect) return;
+      const nextMachine = nextScope === LOCAL_SCOPE_ID ? null : nextScope;
       this.agentInspectScope = nextScope;
       this.agentsLoaded = false;
+      this.agentsInfo = [];
+      this.cliAgentSet = new Set<string>();
       this._agentPinLimitHit = false;
+      this.agentMachine = nextMachine;
+      this.agentEntries =
+        getCachedMachineAgents(nextMachine) || resolveMachineAgentCatalog(nextMachine, [], [], { reconcile: false });
       this._agentProbeGen = (this._agentProbeGen || 0) + 1;
       this._agentProbeScope = null;
       this._scope?.spawn(async (c3, isClosed) => {

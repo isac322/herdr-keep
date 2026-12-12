@@ -302,11 +302,28 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             assert.ok(collectIds(nt6Tree).includes("nt-ag-goose"), "Expanding More reveals unpinned installed agents");
             clickElement(nt6Tree, "nt-ag-goose");
             assert.equal(nt6View.agent, "goose");
+
+            // Switching to an unprobed offline remote clears local custom agents & exposes no uninstalled entries pre-probe
+            const savedCacheBeforeSwitch = host.shared.get("keep.machineAgentsCache");
+            host.shared.set("keep.machineAgentsCache", {});
+            try {
+              nt6View.selectMachine("unprobed-box", nt6Cx);
+              assert.equal(nt6View.agentsProbed, false, "Machine switch resets agentsProbed when uncached");
+              assert.deepEqual(
+                Array.from(nt6View.getLauncherAgentBuckets().allAvailable),
+                ["shell"],
+                "Pre-probe uncached machine never leaks previous machine agents or fake built-ins"
+              );
+            } finally {
+              if (savedCacheBeforeSwitch === undefined) host.shared.delete("keep.machineAgentsCache");
+              else host.shared.set("keep.machineAgentsCache", savedCacheBeforeSwitch);
+            }
           } finally {
             nt6View.close?.();
           }
         } finally {
           host.knownAgents = prevKaNt;
+          host.shared.delete("keep.machineAgentsCache");
           core.updateSettings({
             pinnedAgentsByMachine: prevPinsNt || {},
             seenInstalledAgentsByMachine: prevSeenNt || {},

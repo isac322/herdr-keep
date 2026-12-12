@@ -980,6 +980,8 @@ export function getCachedMachineAgents(machine: string | null | undefined): Reso
 }
 
 function matchKnownAgentToCatalog(rawKnown: any): string | null {
+  const idHit = detectAgentKind(rawKnown?.id);
+  if (idHit) return idHit;
   const nameHit = detectAgentKind(rawKnown?.name);
   if (nameHit) return nameHit;
   if (Array.isArray(rawKnown?.run) && rawKnown.run.length > 0) {
@@ -992,7 +994,7 @@ function matchKnownAgentToCatalog(rawKnown: any): string | null {
       if (hit) return hit;
     }
   }
-  return detectAgentKind(JSON.stringify(rawKnown || {}));
+  return null;
 }
 
 function applyPinState(
@@ -1015,7 +1017,8 @@ function applyPinState(
 
 export function reconcileMachineAgentPins(
   machine: string | null | undefined,
-  entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">>
+  entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">>,
+  opts?: { pruneMissing?: boolean }
 ): ResolvedMachineAgent[] {
   const mk = normalizeMachineKey(machine);
   const s = getSettings();
@@ -1025,9 +1028,10 @@ export function reconcileMachineAgentPins(
   const installedIds = entries.filter((e) => e.installed).map((e) => e.id);
   const installedSet = new Set(installedIds);
 
-  // Drop agents that are no longer installed so reinstalling them triggers fresh auto-pinning when < MAX_PINNED_AGENTS.
-  const nextPinned = prevPinned.filter((id) => installedSet.has(id));
-  const nextSeen = prevSeen.filter((id) => installedSet.has(id));
+  // Drop agents that are no longer installed unless pruneMissing is false (partial/failed probe protection).
+  const pruneMissing = opts?.pruneMissing !== false;
+  const nextPinned = pruneMissing ? prevPinned.filter((id) => installedSet.has(id)) : [...prevPinned];
+  const nextSeen = pruneMissing ? prevSeen.filter((id) => installedSet.has(id)) : [...prevSeen];
   const seenSet = new Set(nextSeen);
 
   for (const id of installedIds) {
@@ -1066,7 +1070,7 @@ export function resolveMachineAgentCatalog(
   machine: string | null | undefined,
   knownAgentsList: Array<Record<string, any>> = [],
   probeAgentIds: readonly string[] = [],
-  opts?: { reconcile?: boolean }
+  opts?: { reconcile?: boolean | "additive" }
 ): ResolvedMachineAgent[] {
   const probeSet = new Set<string>();
   for (const rawId of probeAgentIds || []) {
@@ -1134,7 +1138,7 @@ export function resolveMachineAgentCatalog(
     return applyPinState(entries, prevPinned);
   }
 
-  return reconcileMachineAgentPins(machine, entries);
+  return reconcileMachineAgentPins(machine, entries, { pruneMissing: opts?.reconcile !== "additive" });
 }
 
 export function toggleMachineAgentPin(
@@ -9482,9 +9486,11 @@ export async function readMachineFile(
   return { path: target, truncated: false, binary: false, error: formatDaemonError(null, on) };
 }
 
-export async function probeMachineAgents(on: string | null = null): Promise<{ agents: any[]; home: string }> {
+export async function probeMachineAgents(
+  on: string | null = null
+): Promise<{ agents: any[]; home: string; ok: boolean }> {
   if (typeof checking === "function" && checking()) {
-    return { agents: [], home: "" };
+    return { agents: [], home: "", ok: false };
   }
   try {
     const res = (await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)))) as Record<string, any> | null;
@@ -9493,10 +9499,11 @@ export async function probeMachineAgents(on: string | null = null): Promise<{ ag
       return {
         agents: Array.isArray(res.agents) ? res.agents : [],
         home: res.home || "",
+        ok: true,
       };
     }
   } catch {}
-  return { agents: [], home: "" };
+  return { agents: [], home: "", ok: false };
 }
 
 export type MachinePrListResult = any[] & { errors: Array<{ machine: string | null; message: string }> };

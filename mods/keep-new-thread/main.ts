@@ -8,7 +8,6 @@ import {
   I,
   UI,
   AGENT_DEFS,
-  AGENT_PICKER_CHOICES,
   SCRATCH_PROJECT_KEY,
   getCachedMachineAgents,
   partitionMachineLauncherAgents,
@@ -70,8 +69,6 @@ import {
 } from "../../src/keep_core.ts";
 import type { KeepCx, ProjectMeta, ResolvedMachineAgent, ViewScope } from "../../src/keep_types.ts";
 
-const AGENT_CHOICES = AGENT_PICKER_CHOICES;
-
 type NewThreadTargetItem = ProjectMeta & {
   key: string;
   projectId?: string;
@@ -98,7 +95,7 @@ export default class KeepNewThread extends View {
   showAgents!: boolean;
   showMachines!: boolean;
   showBasePicker!: boolean;
-  installedMap!: Record<string, boolean>;
+  _agentProbeGen!: number;
   agentEntries!: ResolvedMachineAgent[];
   agentsProbed!: boolean;
   showMoreAgents!: boolean;
@@ -130,6 +127,7 @@ export default class KeepNewThread extends View {
       this._keepLayoutRequired = true;
       this.listScroll = null;
       this.agentPopScroll = null;
+      this._agentProbeGen = 0;
       this.agentEntries = [];
       this.agentsProbed = false;
       this.showMoreAgents = false;
@@ -143,6 +141,7 @@ export default class KeepNewThread extends View {
     this._submitting = false;
     this._seedGen = 0;
     this._branchGen = 0;
+    this._agentProbeGen = 0;
     this.branches = [];
     this.branchesLoading = false;
     this.error = null;
@@ -153,7 +152,6 @@ export default class KeepNewThread extends View {
     this.baseRef = null;
     this.defaultBranch = null;
     this.selectedBindingKey = null;
-    this.installedMap = {};
     this.agentEntries = [];
     this.agentsProbed = false;
     this.showMoreAgents = false;
@@ -182,11 +180,7 @@ export default class KeepNewThread extends View {
       folder: p.folder,
       curSpace,
     });
-    const cachedInit = getCachedMachineAgents(this.machine);
-    if (cachedInit) {
-      this.agentEntries = cachedInit;
-      this.agentsProbed = true;
-    }
+    this.syncAgentStateForMachine(this.machine);
 
     this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
     this.searchInput.on("change", (_e, c2) => {
@@ -323,6 +317,7 @@ export default class KeepNewThread extends View {
   }
 
   applyBindingForProject(projKey: string, binding: UnifiedBinding, cx: KeepCx | null = null): void {
+    const prevMachine = this.machine ?? null;
     this.selectedBindingKey = binding.bindingKey;
     this.machine = binding.machine ?? null;
     this.folder = binding.folder;
@@ -335,6 +330,9 @@ export default class KeepNewThread extends View {
     this.branchesLoading = false;
     this.showMachines = false;
     this.showBasePicker = false;
+    if ((this.machine ?? null) !== prevMachine) {
+      this.syncAgentStateForMachine(this.machine);
+    }
     if (binding.online) {
       setRememberedProjectMachine(projKey, binding.bindingKey);
     }
@@ -380,23 +378,40 @@ export default class KeepNewThread extends View {
     });
   }
 
+  syncAgentStateForMachine(machine: string | null | undefined): void {
+    this.showMoreAgents = false;
+    const cached = getCachedMachineAgents(machine);
+    this.agentEntries = cached || [];
+    this.agentsProbed = Boolean(cached && cached.length > 0);
+    if (this.agentsProbed) {
+      const { pinned, more } = partitionMachineLauncherAgents(this.agentEntries);
+      const availableIds = [...pinned.map((e) => e.id), ...more.map((e) => e.id), "shell"];
+      if (!availableIds.includes(this.agent)) {
+        this.agent = availableIds[0] || "shell";
+      }
+    }
+  }
+
   async refreshAgents(): Promise<void> {
-    const reqMachine = this.machine;
-    const [ka, probeRes] = await Promise.all([
-      knownAgents({ on: reqMachine }).catch(() => []),
-      probeMachineAgents(reqMachine).catch(() => null),
+    const reqMachine = this.machine ?? null;
+    if (reqMachine && !getMachineHealth(reqMachine).online) {
+      this.syncAgentStateForMachine(reqMachine);
+      return;
+    }
+    const gen = ++this._agentProbeGen;
+    const [kaRes, probeRes] = await Promise.all([
+      knownAgents({ on: reqMachine })
+        .then((r) => ({ ok: true, list: Array.isArray(r) ? r : [] }))
+        .catch(() => ({ ok: false, list: [] as any[] })),
+      probeMachineAgents(reqMachine),
     ]);
-    if (this._closed || (reqMachine ?? null) !== (this.machine ?? null)) return;
-    const resolved = resolveMachineAgentCatalog(
-      reqMachine,
-      Array.isArray(ka) ? ka : [],
-      Array.isArray(probeRes?.agents) ? probeRes.agents : []
-    );
+    if (this._closed || gen !== this._agentProbeGen || (this.machine ?? null) !== reqMachine) return;
+    const reconcileMode = kaRes.ok && probeRes.ok ? true : kaRes.ok || probeRes.ok ? "additive" : false;
+    const resolved = resolveMachineAgentCatalog(reqMachine, kaRes.list, probeRes.agents, {
+      reconcile: reconcileMode,
+    });
     this.agentEntries = resolved;
     this.agentsProbed = true;
-    const nextMap: Record<string, boolean> = {};
-    for (const e of resolved) nextMap[e.id] = e.installed;
-    this.installedMap = nextMap;
 
     const { pinned, more } = partitionMachineLauncherAgents(resolved);
     const availableIds = [...pinned.map((e) => e.id), ...more.map((e) => e.id), "shell"];
@@ -519,16 +534,21 @@ export default class KeepNewThread extends View {
     { skipNotify = false }: { skipNotify?: boolean } = {}
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
+    const prevMachine = this.machine ?? null;
     if (item.isScratch) {
       this.applyTarget(null, { forceScratch: true });
     } else {
       this.applyTarget(item, { forceScratch: false });
+    }
+    if ((this.machine ?? null) !== prevMachine) {
+      this.syncAgentStateForMachine(this.machine);
     }
     if (!skipNotify) cx?.notify?.();
     this.refreshAsync(cx);
   }
 
   selectMachine(name: string | null, cx: KeepCx): void {
+    const prevMachine = this.machine ?? null;
     this._branchGen++;
     this.machine = name || null;
     this.isScratch = true;
@@ -541,6 +561,9 @@ export default class KeepNewThread extends View {
     this.baseRef = null;
     this.branches = [];
     this.branchesLoading = false;
+    if ((this.machine ?? null) !== prevMachine) {
+      this.syncAgentStateForMachine(this.machine);
+    }
     setRememberedScratchMachine(this.machine);
     cx.notify();
     this.refreshAsync(cx);
@@ -549,34 +572,16 @@ export default class KeepNewThread extends View {
   getLauncherAgentBuckets(): {
     pinned: ResolvedMachineAgent[];
     more: ResolvedMachineAgent[];
+    installed: ResolvedMachineAgent[];
     allAvailable: string[];
   } {
-    if (this.agentsProbed) {
-      const { pinned, more } = partitionMachineLauncherAgents(this.agentEntries);
-      return {
-        pinned,
-        more,
-        allAvailable: [...pinned.map((e) => e.id), ...more.map((e) => e.id), "shell"],
-      };
-    }
-    const fallbackEntries: ResolvedMachineAgent[] = AGENT_CHOICES.filter((k) => k !== "shell").map((k, idx) => {
-      const def = AGENT_DEFS[k];
-      return {
-        id: k,
-        name: def?.name || k,
-        icon: def?.icon || I("terminal"),
-        tint: def?.tint ?? true,
-        color: def?.color ?? null,
-        installed: true,
-        pinned: idx < 5,
-        pinIndex: idx < 5 ? idx : -1,
-        run: null,
-      };
-    });
+    const entries = getCachedMachineAgents(this.machine) || this.agentEntries;
+    const { pinned, more, installed } = partitionMachineLauncherAgents(entries);
     return {
-      pinned: fallbackEntries,
-      more: [],
-      allAvailable: [...fallbackEntries.map((e) => e.id), "shell"],
+      pinned,
+      more,
+      installed,
+      allAvailable: [...pinned.map((e) => e.id), ...more.map((e) => e.id), "shell"],
     };
   }
 
@@ -647,7 +652,14 @@ export default class KeepNewThread extends View {
     }
     const ov = props()?.overlay;
     try {
-      const selectedEntry = this.agentEntries.find((e) => e.id === this.agent) || null;
+      const buckets = this.getLauncherAgentBuckets();
+      const selectedEntry = buckets.installed.find((e) => e.id === this.agent) || null;
+      const launchAgentKind =
+        this.agent === "shell" || selectedEntry
+          ? this.agent
+          : !this.agentsProbed
+            ? this.agent
+            : buckets.pinned[0]?.id || buckets.installed[0]?.id || "shell";
       const res = await createNewThread({
         projectSpaceId: effSpaceId,
         projectName: isScr ? "No project" : matched?.name || null,
@@ -657,7 +669,7 @@ export default class KeepNewThread extends View {
         worktreeMode: !isScr && this.isGit ? this.worktreeMode : "local",
         branchName: this.branchInput.value().trim(),
         baseRef: !isScr && this.isGit && this.worktreeMode === "worktree" ? this.baseRef : null,
-        agentKind: this.agent,
+        agentKind: launchAgentKind,
         customArgv: selectedEntry?.run || null,
         isScratch: isScr,
         shouldDispatch: () => !this._closed && isKeepLayoutActive(),
@@ -697,15 +709,22 @@ export default class KeepNewThread extends View {
       const filtered = this.getTargetItems();
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
-      const selectedAgentEntry = this.agentEntries.find((e) => e.id === this.agent) || null;
-      const curDef = selectedAgentEntry ||
-        AGENT_DEFS[this.agent] || {
-          id: this.agent,
-          name: t("newThread.shell"),
-          icon: I("terminal"),
-          tint: true,
-          color: c.muted,
-        };
+      const agentBuckets = this.getLauncherAgentBuckets();
+      const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
+      const shellFallback = {
+        id: "shell",
+        name: t("newThread.shell"),
+        icon: I("terminal"),
+        tint: true,
+        color: c.muted,
+      };
+      const curDef =
+        this.agent === "shell"
+          ? shellFallback
+          : selectedAgentEntry ||
+            (this.agentsProbed
+              ? agentBuckets.pinned[0] || agentBuckets.installed[0] || shellFallback
+              : AGENT_DEFS[this.agent] || shellFallback);
       const selectedItem = !noMatches ? filtered.find((it) => it.key === this.selectedProjKey) || filtered[0] : null;
       const isScratch = Boolean(this.isScratch || selectedItem?.isScratch);
       const worktreeAllowed = Boolean(!noMatches && !isScratch && this.isGit);
@@ -739,6 +758,7 @@ export default class KeepNewThread extends View {
             c2?.stop_propagation?.();
             if (this.showAgents) {
               this.showAgents = false;
+              this.showMoreAgents = false;
               this.searchInput.focus();
               c2.notify();
             } else if (this.query.length > 0) {
@@ -1667,7 +1687,7 @@ export default class KeepNewThread extends View {
               );
             };
             const listRows: Element[] = [
-              ...pinnedAgents.map((ag, idx) => renderAgentOption(ag, idx, String(idx + 1))),
+              ...pinnedAgents.map((ag, idx) => renderAgentOption(ag, idx)),
               ...(moreAgents.length > 0
                 ? [
                     zedInteractive(
@@ -1732,6 +1752,7 @@ export default class KeepNewThread extends View {
                   cursorPointer: false,
                   onClick: (_e, c2) => {
                     this.showAgents = false;
+                    this.showMoreAgents = false;
                     this.searchInput.focus();
                     c2.notify();
                   },
@@ -1755,7 +1776,10 @@ export default class KeepNewThread extends View {
                         .gap(0)
                         .child(listBody)
                         .child(
-                          div().w_full().border_t(1).border_color(c.borderSubtle).child(renderAgentOption(shellDef, 0))
+                          div()
+                            .w_full()
+                            .when(listRows.length > 0, (el2) => el2.border_t(1).border_color(c.borderSubtle))
+                            .child(renderAgentOption(shellDef, 0))
                         ),
                     })
                   )

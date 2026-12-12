@@ -305,16 +305,17 @@ export default class KeepProjectHome extends View {
     const gen = ++this._agentProbeGen;
     this._agentProbeMachine = reqMachine;
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
-      const [ka, probeRes] = await Promise.all([
-        knownAgents({ on: reqMachine }).catch(() => []),
-        probeMachineAgents(reqMachine).catch(() => null),
+      const [kaRes, probeRes] = await Promise.all([
+        knownAgents({ on: reqMachine })
+          .then((r) => ({ ok: true, list: Array.isArray(r) ? r : [] }))
+          .catch(() => ({ ok: false, list: [] as any[] })),
+        probeMachineAgents(reqMachine),
       ]);
       if (isClosed() || gen !== this._agentProbeGen) return;
-      const resolved = resolveMachineAgentCatalog(
-        reqMachine,
-        Array.isArray(ka) ? ka : [],
-        Array.isArray(probeRes?.agents) ? probeRes.agents : []
-      );
+      const reconcileMode = kaRes.ok && probeRes.ok ? true : kaRes.ok || probeRes.ok ? "additive" : false;
+      const resolved = resolveMachineAgentCatalog(reqMachine, kaRes.list, probeRes.agents, {
+        reconcile: reconcileMode,
+      });
       this.agentEntries = resolved;
       this.agentsProbed = true;
       const { pinned, more } = partitionMachineLauncherAgents(resolved);
@@ -482,7 +483,14 @@ export default class KeepProjectHome extends View {
         )?.id || null
       : binding.spaceIds?.[0] || null;
 
-    const selectedAgentEntry = this.getAgentEntries(binding).find((e) => e.id === this.agent) || null;
+    const agentBuckets = this.getAgentBuckets(binding);
+    const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
+    const launchAgentKind =
+      this.agent === "shell" || selectedAgentEntry
+        ? this.agent
+        : !this.agentsProbed && agentBuckets.entries.length === 0
+          ? this.agent
+          : agentBuckets.pinned[0]?.id || agentBuckets.installed[0]?.id || "shell";
     this._submitting = true;
     this._launchError = null;
     this.popover = null;
@@ -501,7 +509,7 @@ export default class KeepProjectHome extends View {
         branchName: attachPath ? null : isWt ? rawVal || null : null,
         baseRef: attachPath ? null : isWt ? explicitBase : null,
         skipWorktreeModeMemory: Boolean(attachPath),
-        agentKind: this.agent,
+        agentKind: launchAgentKind,
         customArgv: selectedAgentEntry?.run || null,
         isScratch: false,
       });
@@ -2011,14 +2019,14 @@ export default class KeepProjectHome extends View {
           ? matchedRemoteName
           : this.resolvedBase(binding);
       const agentBuckets = this.getAgentBuckets(binding);
-      const curAgent = agentBuckets.entries.find((e) => e.id === this.agent) ||
-        AGENT_DEFS[this.agent] || {
-          id: this.agent,
-          name: t("newThread.shell"),
-          icon: I("terminal"),
-          tint: true,
-          color: c.muted,
-        };
+      const installedMatch = agentBuckets.installed.find((e) => e.id === this.agent) || null;
+      const curAgent =
+        this.agent === "shell"
+          ? agentBuckets.shellDef
+          : installedMatch ||
+            (this.agentsProbed || agentBuckets.entries.length > 0
+              ? agentBuckets.pinned[0] || agentBuckets.installed[0] || agentBuckets.shellDef
+              : AGENT_DEFS[this.agent] || agentBuckets.shellDef);
       const activeInput = isWt ? this.branchInput : this.titleInput;
       const hasTyped = Boolean(activeInput.value().trim());
       const onlineFallback = proj.bindings.find((bd) => bd.online) || null;

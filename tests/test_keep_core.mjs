@@ -11243,6 +11243,42 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           "Reinstalled agent auto-pins again when pinned count < 5"
         );
 
+        // 6b. reconcile="additive" keeps prior pins/seen intact when only partial probe data succeeds
+        core.updateSettings({
+          pinnedAgentsByMachine: { "m-part": ["claude", "codex"] },
+          seenInstalledAgentsByMachine: { "m-part": ["claude", "codex"] },
+        });
+        core.resolveMachineAgentCatalog("m-part", [{ name: "omo", installed: true }], [], { reconcile: "additive" });
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["m-part"]),
+          ["claude", "codex", "omo"],
+          'reconcile="additive" preserves existing pins while auto-pinning newly discovered agent'
+        );
+        assert.deepEqual(
+          norm(core.getSettings().seenInstalledAgentsByMachine["m-part"]),
+          ["claude", "codex", "omo"],
+          'reconcile="additive" preserves existing seen entries'
+        );
+        core.cleanupRemovedMachineLocalPrefs("m-part");
+
+        // 6c. Custom knownAgents() entry whose args/extra fields mention built-in names stays custom
+        const catCustom = core.resolveMachineAgentCatalog(
+          "m-custom",
+          [
+            {
+              name: "my-wrapper",
+              installed: true,
+              run: ["my-wrapper", "--backend", "claude", "--fallback", "/usr/local/bin/omp"],
+              notes: "wraps claude and omo",
+            },
+          ],
+          []
+        );
+        const myWrap = catCustom.find((e) => e.id === "my-wrapper");
+        assert.ok(myWrap, "Custom agent mentioning built-in names in args/notes is not misclassified");
+        assert.equal(catCustom.find((e) => e.id === "claude")?.installed, false);
+        core.cleanupRemovedMachineLocalPrefs("m-custom");
+
         // 7. Machine removal cleanup & resetRememberedLocalPrefs clear agent prefs
         core.cleanupRemovedMachineLocalPrefs("m-ag");
         assert.equal(
