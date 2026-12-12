@@ -364,6 +364,15 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const snugWorkContent = findById(snugTree, "sb-shelf-content-working").node;
       assert.equal(nodeProps(snugWorkBody)?.h, 0, "Collapsed shelf keeps sb-shelf-body-working mounted at h=0");
       assert.equal(nodeProps(snugWorkContent)?.opacity, 0, "Collapsed shelf fades content to opacity 0");
+      // A shut shelf lays out empty; that height is not its rows', so reopening still opens to them.
+      nodeHandler(snugWorkContent, "size_change")({ width: 230, height: 0 }, cx);
+      clickElement(getTree(), "sec-hdr-working");
+      assert.equal(
+        nodeProps(findById(getTree(), "sb-shelf-body-working").node)?.h,
+        84,
+        "reopened shelf opens to its rows, not the empty height it had while shut"
+      );
+      clickElement(getTree(), "sec-hdr-working");
 
       // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
       const prevSpWork = [...host.spaces[0].tabs];

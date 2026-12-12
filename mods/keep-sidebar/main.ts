@@ -3374,6 +3374,9 @@ export default class KeepSidebar extends View {
             const wasCollapsed = this._prevShelfCollapsed[sh.key];
             if (wasCollapsed && !sh.collapsed && sh.allocH > 0) {
               anyExpanding = true;
+              // Rows may have changed while it was shut: open toward the summed estimate until
+              // the reopened body is measured.
+              delete this._shelfBodyH[sh.key];
               const closing = this._closingShelves.get(sh.key);
               if (closing) {
                 closing.cancel?.();
@@ -4036,7 +4039,8 @@ export default class KeepSidebar extends View {
                                     div().id(`sb-shelf-content-${sh.key}`).w_full().flex_none(),
                                     this._shelfBodyH,
                                     sh.key,
-                                    () => Boolean(this._closed)
+                                    // A shut shelf holds its closing snapshot or nothing: not its rows.
+                                    () => Boolean(this._closed) || !isOpen
                                   )
                                     .opacity(isOpen ? 1 : 0)
                                     .transition("opacity", { duration: fadeMs, easing: "ease-out" })

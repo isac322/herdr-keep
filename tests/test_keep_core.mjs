@@ -1550,7 +1550,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         { ...core.popupAnchor({ x: 1000, y: 10, width: 30, height: 30 }, 244, "right") },
         { x: 725, y: 45 }
       );
-      assert.deepEqual({ ...core.popupAnchor({ x: 2, y: 2, width: 30, height: 30 }, 244, "left") }, { x: 10, y: 37 });
+      assert.deepEqual({ ...core.popupAnchor({ x: 2, y: 2, width: 30, height: 30 }, 244, "left") }, { x: 8, y: 37 });
     } finally {
       host.settings.zoom = savedZoom;
     }

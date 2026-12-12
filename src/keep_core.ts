@@ -502,7 +502,8 @@ export function primaryEnterHint(): string {
 /**
  * Where to open a popup `popupW` wide under the trigger `bounds`. The host scales the popup's
  * `width` by the zoom but places `at` as given, and `bounds` are window pixels, so the anchor is
- * computed in window pixels with the popup's width and the margins scaled to match.
+ * computed in window pixels with the popup's width and the gap under the trigger scaled to match.
+ * The 8px edge margin mirrors the host's own clamp, which is in window pixels.
  */
 export function popupAnchor(
   bounds: { x?: number; y?: number; width?: number; height?: number } | null | undefined,
@@ -511,12 +512,11 @@ export function popupAnchor(
 ): { x: number; y: number } | undefined {
   if (!bounds || typeof bounds.x !== "number" || typeof bounds.y !== "number") return undefined;
   const z = hostZoom();
-  const margin = 8 * z;
   const x =
     align === "right"
-      ? Math.max(margin, Math.round(bounds.x + (bounds.width || 0) - popupW * z))
-      : Math.max(margin, Math.round(bounds.x));
-  const y = Math.max(margin, Math.round(bounds.y + (bounds.height || 0) + 4 * z));
+      ? Math.max(8, Math.round(bounds.x + (bounds.width || 0) - popupW * z))
+      : Math.max(8, Math.round(bounds.x));
+  const y = Math.max(8, Math.round(bounds.y + (bounds.height || 0) + 4 * z));
   return { x, y };
 }
 
