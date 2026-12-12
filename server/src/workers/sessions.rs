@@ -1536,6 +1536,8 @@ pub(crate) fn resolve_hook_labels_with_existing(
                 "conversation_id",
                 "thread_id",
                 "threadId",
+                "chat_id",
+                "chatId",
             ],
         );
         sfile = first_str_in_obj(
@@ -1548,8 +1550,11 @@ pub(crate) fn resolve_hook_labels_with_existing(
             ],
         );
         parent_cid = first_str_in_obj(&obj, &["parent_conversation_id", "parentConversationId"]);
-        explicit_subagent =
-            first_bool_in_obj(&obj, &["is_subagent", "isSubagent"]) || has_positive_depth(&obj);
+        let has_parent_agent =
+            !first_str_in_obj(&obj, &["parent_agent_id", "parentAgentId"]).is_empty();
+        explicit_subagent = first_bool_in_obj(&obj, &["is_subagent", "isSubagent"])
+            || has_positive_depth(&obj)
+            || (agent != "agy" && has_parent_agent);
 
         for nk in ["session", "conversation", "payload", "context"] {
             if let Some(Value::Object(nested)) = obj.get(nk) {
@@ -1563,6 +1568,8 @@ pub(crate) fn resolve_hook_labels_with_existing(
                             "conversation_id",
                             "id",
                             "thread_id",
+                            "chat_id",
+                            "chatId",
                         ],
                     );
                 }
@@ -1585,7 +1592,10 @@ pub(crate) fn resolve_hook_labels_with_existing(
                 }
                 if !explicit_subagent {
                     explicit_subagent = first_bool_in_obj(nested, &["is_subagent", "isSubagent"])
-                        || has_positive_depth(nested);
+                        || has_positive_depth(nested)
+                        || (agent != "agy"
+                            && !first_str_in_obj(nested, &["parent_agent_id", "parentAgentId"])
+                                .is_empty());
                 }
             }
         }
@@ -1640,6 +1650,8 @@ pub(crate) fn resolve_hook_labels_with_existing(
         }
         // `agy` never owns `keep.session_file`; clear any stale subagent transcript path.
         sfile.clear();
+    } else if explicit_subagent {
+        return None;
     }
 
     if sid.is_empty() && sfile.is_empty() && pending_sid.is_empty() {
@@ -1694,9 +1706,46 @@ fn read_own_terminal_session_id_hc(term_id: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn run_hook_cli(agent: &str) -> i32 {
-    let emit_agy = || {
-        if agent == "agy" {
+pub(crate) fn format_hook_osc7501(agent: &str, event: &str) -> Option<String> {
+    let ag = agent.trim();
+    if ag.is_empty() {
+        return None;
+    }
+    let norm = event.trim().to_ascii_lowercase().replace('-', "_");
+    let (state, extra) = match norm.as_str() {
+        "working"
+        | "before_agent"
+        | "before_tool"
+        | "pre_tool_use"
+        | "user_prompt_submitted"
+        | "before_submit_prompt" => ("working", ""),
+        "blocked" | "notification" | "permission_request" => ("blocked", ":kind=permission"),
+        "done" | "stop" | "agent_stop" | "after_agent" => ("done", ""),
+        "idle" | "session_start" | "session_end" => ("idle", ""),
+        _ => return None,
+    };
+    Some(format!("\x1b]7501;state={state}:app={ag}{extra}\x1b\\"))
+}
+
+fn emit_hook_osc7501(agent: &str, event: Option<&str>) {
+    let Some(ev) = event else {
+        return;
+    };
+    let Some(seq) = format_hook_osc7501(agent, ev) else {
+        return;
+    };
+    #[cfg(unix)]
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = tty.write_all(seq.as_bytes());
+        let _ = tty.flush();
+    }
+    #[cfg(not(unix))]
+    let _ = seq;
+}
+
+pub fn run_hook_cli(agent: &str, event: Option<&str>) -> i32 {
+    let emit_json_ack = || {
+        if matches!(agent, "agy" | "gemini" | "cursor" | "copilot" | "grok") {
             let _ = writeln!(io::stdout(), "{{}}");
             let _ = io::stdout().flush();
         }
@@ -1706,9 +1755,10 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     if term_id.is_empty() || agent.trim().is_empty() {
-        emit_agy();
+        emit_json_ack();
         return 0;
     }
+    emit_hook_osc7501(agent, event);
     #[cfg(unix)]
     if agent == "claude" {
         export_claude_git_hook_env();
@@ -1734,7 +1784,7 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         )
         .is_ok()
         {
-            emit_agy();
+            emit_json_ack();
             return 0;
         }
     }
@@ -1748,7 +1798,7 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         write_own_terminal_labels_hc(&term_id, &labels);
     }
 
-    emit_agy();
+    emit_json_ack();
     0
 }
 
@@ -2850,5 +2900,59 @@ mod tests {
                 ""
             );
         }
+    }
+
+    #[test]
+    fn format_hook_osc7501_and_multi_agent_session_capture() {
+        assert_eq!(
+            format_hook_osc7501("gemini", "before_agent").as_deref(),
+            Some("\x1b]7501;state=working:app=gemini\x1b\\")
+        );
+        assert_eq!(
+            format_hook_osc7501("copilot", "permission_request").as_deref(),
+            Some("\x1b]7501;state=blocked:app=copilot:kind=permission\x1b\\")
+        );
+        assert_eq!(
+            format_hook_osc7501("cursor", "stop").as_deref(),
+            Some("\x1b]7501;state=done:app=cursor\x1b\\")
+        );
+        assert_eq!(
+            format_hook_osc7501("gemini", "session_end").as_deref(),
+            Some("\x1b]7501;state=idle:app=gemini\x1b\\")
+        );
+        assert_eq!(format_hook_osc7501("", "working"), None);
+        assert_eq!(format_hook_osc7501("gemini", "unknown_ev"), None);
+
+        let copilot_labels = resolve_hook_labels("copilot", r#"{"sessionId":"cop-123"}"#, None)
+            .expect("copilot sessionId captured");
+        assert_eq!(
+            copilot_labels.get("keep.session_id").map(String::as_str),
+            Some("cop-123")
+        );
+        let gemini_labels = resolve_hook_labels(
+            "gemini",
+            r#"{"session_id":"gem-1","transcript_path":"/tmp/gem.json"}"#,
+            None,
+        )
+        .expect("gemini labels captured");
+        assert_eq!(
+            gemini_labels.get("keep.session_id").map(String::as_str),
+            Some("gem-1")
+        );
+        assert!(
+            resolve_hook_labels(
+                "copilot",
+                r#"{"sessionId":"sub-1","parentAgentId":"root-1"}"#,
+                None,
+            )
+            .is_none(),
+            "copilot subagent events must not overwrite parent keep.session_id"
+        );
+        assert!(resolve_hook_labels(
+            "cursor",
+            r#"{"conversation_id":"sub-2","parent_agent_id":"root-2"}"#,
+            None,
+        )
+        .is_none());
     }
 }

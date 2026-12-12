@@ -5,15 +5,22 @@ export interface AgentCatalogDetect {
   commands: readonly string[];
 }
 
+export interface AgentCatalogTitle {
+  prefixes: readonly string[];
+  genericTokens: readonly string[];
+}
+
 export interface AgentCatalogEntry {
   id: string;
   name: string;
   bin: string;
+  extraBins: readonly string[];
   icon: string;
   tint: boolean;
   color: string | null;
   settingsOrder: number;
   detect: AgentCatalogDetect;
+  title: AgentCatalogTitle;
   launchArgs: readonly string[];
 }
 
@@ -22,6 +29,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "claude",
     name: "Claude Code",
     bin: "claude",
+    extraBins: [],
     icon: "harness-claude",
     tint: true,
     color: "#d97757",
@@ -30,12 +38,17 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       substrings: ["claude"],
       commands: [],
     },
+    title: {
+      prefixes: ["claude"],
+      genericTokens: ["claude", "claude code"],
+    },
     launchArgs: ["claude"],
   },
   {
     id: "codex",
     name: "Codex",
     bin: "codex",
+    extraBins: [],
     icon: "harness-codex",
     tint: true,
     color: null,
@@ -44,19 +57,161 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       substrings: ["codex"],
       commands: [],
     },
+    title: {
+      prefixes: ["codex"],
+      genericTokens: ["codex", "openai codex"],
+    },
     launchArgs: ["codex", "--no-daemon"],
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    bin: "pi",
+    extraBins: [],
+    icon: "harness-pi",
+    tint: true,
+    color: null,
+    settingsOrder: 30,
+    detect: {
+      substrings: ["pi-coding-agent"],
+      commands: ["pi"],
+    },
+    title: {
+      prefixes: ["pi", "π"],
+      genericTokens: ["pi"],
+    },
+    launchArgs: ["pi"],
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    bin: "opencode",
+    extraBins: ["opencode2"],
+    icon: "harness-opencode",
+    tint: true,
+    color: null,
+    settingsOrder: 40,
+    detect: {
+      substrings: [],
+      commands: ["opencode", "opencode2"],
+    },
+    title: {
+      prefixes: ["opencode"],
+      genericTokens: ["opencode"],
+    },
+    launchArgs: ["opencode"],
+  },
+  {
+    id: "cursor",
+    name: "Cursor",
+    bin: "cursor-agent",
+    extraBins: [],
+    icon: "harness-cursor",
+    tint: true,
+    color: null,
+    settingsOrder: 50,
+    detect: {
+      substrings: ["cursor-agent"],
+      commands: ["cursor-agent"],
+    },
+    title: {
+      prefixes: ["cursor", "cursor-agent"],
+      genericTokens: ["cursor", "cursor-agent"],
+    },
+    launchArgs: ["cursor-agent"],
+  },
+  {
+    id: "copilot",
+    name: "Copilot",
+    bin: "copilot",
+    extraBins: [],
+    icon: "harness-copilot",
+    tint: true,
+    color: null,
+    settingsOrder: 60,
+    detect: {
+      substrings: ["github-copilot", "@github/copilot"],
+      commands: ["copilot"],
+    },
+    title: {
+      prefixes: ["copilot"],
+      genericTokens: ["copilot", "github copilot"],
+    },
+    launchArgs: ["copilot"],
+  },
+  {
+    id: "amp",
+    name: "Amp",
+    bin: "amp",
+    extraBins: [],
+    icon: "harness-amp",
+    tint: false,
+    color: "#f34e3f",
+    settingsOrder: 70,
+    detect: {
+      substrings: ["@sourcegraph/amp", "@ampcode/cli"],
+      commands: ["amp"],
+    },
+    title: {
+      prefixes: ["amp"],
+      genericTokens: ["amp"],
+    },
+    launchArgs: ["amp"],
+  },
+  {
+    id: "gemini",
+    name: "Gemini",
+    bin: "gemini",
+    extraBins: [],
+    icon: "harness-gemini",
+    tint: true,
+    color: null,
+    settingsOrder: 80,
+    detect: {
+      substrings: ["@google/gemini-cli", "gemini-cli"],
+      commands: ["gemini"],
+    },
+    title: {
+      prefixes: ["gemini"],
+      genericTokens: ["gemini", "gemini cli", "google gemini"],
+    },
+    launchArgs: ["gemini"],
+  },
+  {
+    id: "grok",
+    name: "Grok",
+    bin: "grok",
+    extraBins: ["gork"],
+    icon: "harness-grok",
+    tint: true,
+    color: null,
+    settingsOrder: 90,
+    detect: {
+      substrings: ["grok-build", ".grok/bin/"],
+      commands: ["grok", "gork"],
+    },
+    title: {
+      prefixes: ["grok"],
+      genericTokens: ["grok"],
+    },
+    launchArgs: ["grok"],
   },
   {
     id: "agy",
     name: "Antigravity",
     bin: "agy",
+    extraBins: [],
     icon: "harness-antigravity.png",
     tint: false,
     color: "#60a5fa",
-    settingsOrder: 30,
+    settingsOrder: 100,
     detect: {
       substrings: ["antigravity"],
       commands: ["agy"],
+    },
+    title: {
+      prefixes: ["agy"],
+      genericTokens: ["agy", "antigravity"],
     },
     launchArgs: ["agy"],
   },
@@ -64,13 +219,18 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "omp",
     name: "oh-my-pi",
     bin: "omp",
+    extraBins: [],
     icon: "harness-omp.png",
     tint: false,
     color: "#9b4dff",
-    settingsOrder: 40,
+    settingsOrder: 110,
     detect: {
       substrings: ["oh-my-pi"],
       commands: ["omp"],
+    },
+    title: {
+      prefixes: ["omp"],
+      genericTokens: ["omp", "oh-my-pi", "π"],
     },
     launchArgs: ["omp"],
   },
@@ -78,15 +238,172 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "omo",
     name: "OmO",
     bin: "omo",
+    extraBins: [],
     icon: "omo-native",
     tint: true,
     color: null,
-    settingsOrder: 50,
+    settingsOrder: 120,
     detect: {
-      substrings: ["oh-my-openagent", "oh-my-opencode", "omo-native", "opencode"],
+      substrings: ["oh-my-openagent", "oh-my-opencode", "omo-native"],
       commands: ["omo"],
     },
+    title: {
+      prefixes: ["omo"],
+      genericTokens: ["omo", "omo-native"],
+    },
     launchArgs: ["omo"],
+  },
+  {
+    id: "crush",
+    name: "Crush",
+    bin: "crush",
+    extraBins: [],
+    icon: "harness-crush",
+    tint: false,
+    color: "#ff6daa",
+    settingsOrder: 130,
+    detect: {
+      substrings: ["@charmland/crush"],
+      commands: ["crush"],
+    },
+    title: {
+      prefixes: ["crush"],
+      genericTokens: ["crush"],
+    },
+    launchArgs: ["crush"],
+  },
+  {
+    id: "dsh-tui",
+    name: "DeepSeek Harness",
+    bin: "dsh-tui",
+    extraBins: ["dst"],
+    icon: "harness-dsh-tui",
+    tint: true,
+    color: null,
+    settingsOrder: 140,
+    detect: {
+      substrings: ["@deepseek-harness-tui/dsh-tui"],
+      commands: ["dsh-tui", "dst"],
+    },
+    title: {
+      prefixes: ["dsh-tui", "dst"],
+      genericTokens: ["dsh-tui", "deepseek harness"],
+    },
+    launchArgs: ["dsh-tui"],
+  },
+  {
+    id: "goose",
+    name: "goose",
+    bin: "goose",
+    extraBins: [],
+    icon: "harness-goose",
+    tint: true,
+    color: null,
+    settingsOrder: 150,
+    detect: {
+      substrings: [],
+      commands: ["goose"],
+    },
+    title: {
+      prefixes: ["goose"],
+      genericTokens: ["goose"],
+    },
+    launchArgs: ["goose"],
+  },
+  {
+    id: "hermes",
+    name: "Hermes",
+    bin: "hermes",
+    extraBins: [],
+    icon: "harness-hermes",
+    tint: true,
+    color: null,
+    settingsOrder: 160,
+    detect: {
+      substrings: ["hermes-agent"],
+      commands: ["hermes"],
+    },
+    title: {
+      prefixes: ["hermes"],
+      genericTokens: ["hermes"],
+    },
+    launchArgs: ["hermes"],
+  },
+  {
+    id: "kimi",
+    name: "Kimi",
+    bin: "kimi",
+    extraBins: [],
+    icon: "harness-kimi",
+    tint: true,
+    color: "#1783ff",
+    settingsOrder: 170,
+    detect: {
+      substrings: ["kimi-code", "kimicodecli", ".kimi-code/bin/"],
+      commands: ["kimi"],
+    },
+    title: {
+      prefixes: ["kimi"],
+      genericTokens: ["kimi"],
+    },
+    launchArgs: ["kimi"],
+  },
+  {
+    id: "kiro",
+    name: "Kiro",
+    bin: "kiro-cli",
+    extraBins: [],
+    icon: "harness-kiro",
+    tint: false,
+    color: "#9046ff",
+    settingsOrder: 180,
+    detect: {
+      substrings: ["kiro-cli"],
+      commands: ["kiro-cli"],
+    },
+    title: {
+      prefixes: ["kiro", "kiro-cli"],
+      genericTokens: ["kiro", "kiro-cli"],
+    },
+    launchArgs: ["kiro-cli"],
+  },
+  {
+    id: "pig",
+    name: "PiG",
+    bin: "pig",
+    extraBins: [],
+    icon: "harness-pig",
+    tint: false,
+    color: "#48a381",
+    settingsOrder: 190,
+    detect: {
+      substrings: ["@pi-in-go/pig"],
+      commands: ["pig"],
+    },
+    title: {
+      prefixes: ["pig"],
+      genericTokens: ["pig"],
+    },
+    launchArgs: ["pig"],
+  },
+  {
+    id: "qoder",
+    name: "Qoder",
+    bin: "qodercli",
+    extraBins: ["qoder"],
+    icon: "harness-qoder",
+    tint: true,
+    color: null,
+    settingsOrder: 200,
+    detect: {
+      substrings: ["@qoder-ai/qodercli", "qodercli"],
+      commands: ["qodercli", "qoder"],
+    },
+    title: {
+      prefixes: ["qoder", "qodercli"],
+      genericTokens: ["qoder", "qodercli"],
+    },
+    launchArgs: ["qodercli"],
   },
 ];
 
@@ -97,9 +414,24 @@ export const AGENT_PICKER_CHOICES: readonly string[] = [...AGENT_IDS, "shell"];
 export const AGENT_SETTINGS_ROWS: ReadonlyArray<{ key: string; name: string }> = [
   { key: "claude", name: "Claude Code" },
   { key: "codex", name: "Codex" },
+  { key: "pi", name: "Pi" },
+  { key: "opencode", name: "OpenCode" },
+  { key: "cursor", name: "Cursor" },
+  { key: "copilot", name: "Copilot" },
+  { key: "amp", name: "Amp" },
+  { key: "gemini", name: "Gemini" },
+  { key: "grok", name: "Grok" },
   { key: "agy", name: "Antigravity" },
   { key: "omp", name: "oh-my-pi" },
   { key: "omo", name: "OmO" },
+  { key: "crush", name: "Crush" },
+  { key: "dsh-tui", name: "DeepSeek Harness" },
+  { key: "goose", name: "goose" },
+  { key: "hermes", name: "Hermes" },
+  { key: "kimi", name: "Kimi" },
+  { key: "kiro", name: "Kiro" },
+  { key: "pig", name: "PiG" },
+  { key: "qoder", name: "Qoder" },
 ];
 
 function matchesCommandBoundary(lower: string, leaf: string, cmd: string): boolean {
@@ -117,6 +449,8 @@ export function detectAgentKindFromCatalog(raw: unknown): string | null {
   const leaf = s.split(/[\\/]/).pop() || s;
   for (const entry of AGENT_CATALOG) {
     if (entry.detect.substrings.some((sub) => sub && s.includes(sub))) return entry.id;
+  }
+  for (const entry of AGENT_CATALOG) {
     if (entry.detect.commands.some((cmd) => matchesCommandBoundary(s, leaf, cmd))) return entry.id;
   }
   return null;

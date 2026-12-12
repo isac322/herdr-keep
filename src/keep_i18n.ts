@@ -637,8 +637,7 @@ const EN = {
   "settings.memSnzDesc":
     "Also free memory from snoozed threads after grace delay, and resume automatically when they wake.",
   "settings.memResTitle": "Auto-resume on Un-settle / Wake",
-  "settings.memResDesc":
-    "Automatically spawn the agent CLI resuming its captured session ID (agy, claude, codex, omp, omo) when unsettled.",
+  "settings.memResDesc": "Automatically spawn supported agent CLIs resuming their captured session ID when unsettled.",
   "settings.noArchived": "No archived threads.",
   "settings.archivedAt": "Archived {age}",
   "settings.connectedCore": "Connected · {ver}",
@@ -1542,8 +1541,7 @@ const KO = {
   "settings.memSnzTitle": "다시 알림 스레드도 메모리 해제",
   "settings.memSnzDesc": "다시 알림 상태인 유휴 스레드도 메모리를 해제하고 깨어날 때 자동으로 재개합니다.",
   "settings.memResTitle": "다시 열기/깨우기 시 자동 재개",
-  "settings.memResDesc":
-    "정리를 해제하면 저장된 세션 ID로 에이전트 CLI(agy, claude, codex, omp, omo)를 자동 재실행합니다.",
+  "settings.memResDesc": "정리를 해제하면 저장된 세션 ID로 지원되는 에이전트 CLI를 자동 재실행합니다.",
   "settings.noArchived": "보관된 스레드가 없습니다.",
   "settings.archivedAt": "{age} 전 보관",
   "settings.connectedCore": "연결됨 · {ver}",

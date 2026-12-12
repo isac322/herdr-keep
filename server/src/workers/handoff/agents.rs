@@ -70,42 +70,13 @@ pub fn current_arch_name() -> String {
     std::env::consts::ARCH.to_string()
 }
 
-fn bin_exists_in_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    #[cfg(windows)]
-    let exts: &[&str] = &["", ".exe", ".cmd", ".bat"];
-    #[cfg(not(windows))]
-    let exts: &[&str] = &[""];
-    for dir in std::env::split_paths(&path_var) {
-        for ext in exts {
-            let candidate = dir.join(format!("{bin}{ext}"));
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.is_file() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if meta.permissions().mode() & 0o111 != 0 {
-                            return true;
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Fast non-blocking probe for Frame-1 `peer_welcome` handshakes and `<100ms` preflight (zero child processes).
 pub fn probe_installed_agents_fast() -> Vec<AgentRuntimeInfo> {
     let mut out = Vec::new();
     let home = home_dir();
     for entry in crate::domain::agents::all_agents() {
         let ag = entry.id.as_str();
-        let installed = bin_exists_in_path(&entry.bin);
+        let installed = crate::domain::agents::is_agent_bin_installed(entry);
         let version: Option<String> = None;
         let mut providers = Vec::new();
         let mut default_model = None;
@@ -719,7 +690,7 @@ pub fn capture_agent_state(
         || mode == "handoff_only"
         || mode == "offline_summary"
         || agent != target_agent
-        || agent == "agy"
+        || !crate::domain::agents::is_handoff_native(agent)
         || agent == "shell";
 
     let (mut handoff_md, transcript_md, detected_mcps) = build_dual_layer_handoff_docs(

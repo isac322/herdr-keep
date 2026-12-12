@@ -11,7 +11,6 @@ use crate::workers::git_cmd::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1132,38 +1131,8 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
 
 pub fn probe_agents() -> Value {
     let mut found = Vec::new();
-    let path_var = env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
     for entry in crate::domain::agents::all_agents() {
-        let k = entry.bin.as_str();
-        #[cfg(unix)]
-        let ok = dirs.iter().any(|d| d.join(k).is_file())
-            || home_dir().join(".local/bin").join(k).is_file()
-            || home_dir().join(".nix-profile/bin").join(k).is_file()
-            || env::var("USER")
-                .ok()
-                .filter(|u| !u.is_empty())
-                .map(|u| {
-                    PathBuf::from("/etc/profiles/per-user")
-                        .join(u)
-                        .join("bin")
-                        .join(k)
-                        .is_file()
-                })
-                .unwrap_or(false)
-            || Path::new("/opt/homebrew/bin").join(k).is_file()
-            || Path::new("/usr/local/bin").join(k).is_file();
-        #[cfg(windows)]
-        let ok = {
-            let exe = format!("{k}.exe");
-            let cmd = format!("{k}.cmd");
-            let bat = format!("{k}.bat");
-            let cands = [k, exe.as_str(), cmd.as_str(), bat.as_str()];
-            dirs.iter()
-                .any(|d| cands.iter().any(|c| d.join(c).is_file()))
-                || home_dir().join(".local/bin").join(&exe).is_file()
-        };
-        if ok {
+        if crate::domain::agents::is_agent_bin_installed(entry) {
             found.push(entry.id.clone());
         }
     }

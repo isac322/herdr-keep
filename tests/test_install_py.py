@@ -2129,6 +2129,96 @@ class TestGitPushHook(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
                 self.inst.resolve_layout_preview_rel({"preview": bad})
 
+    def test_agent_hooks_install_idempotent_preserve_user_hooks_and_uninstall(self):
+        # Seed pre-existing user settings & hooks that must survive install/uninstall intact
+        gemini_dir = self.home / ".gemini"
+        gemini_dir.mkdir(parents=True, exist_ok=True)
+        gemini_settings_path = gemini_dir / "settings.json"
+        gemini_settings_path.write_text(
+            json.dumps(
+                {
+                    "selectedAuthType": "oauth-personal",
+                    "hooks": {
+                        "SessionStart": [
+                            {"hooks": [{"name": "user-custom", "type": "command", "command": "echo hi"}]}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        agy_hooks_path = gemini_dir / "config" / "hooks.json"
+        agy_hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        agy_hooks_path.write_text(json.dumps({"custom": {"SessionStart": []}}), encoding="utf-8")
+
+        cursor_path = self.home / ".cursor" / "hooks.json"
+        cursor_path.parent.mkdir(parents=True, exist_ok=True)
+        cursor_path.write_text(
+            json.dumps({"version": 1, "hooks": {"sessionStart": [{"command": "echo cursor-user"}]}}),
+            encoding="utf-8",
+        )
+
+        # Install with --agent-hooks=on (and --gemini-hooks=on) twice to verify idempotency
+        for _ in range(2):
+            proc = run_script(
+                INSTALL_PY,
+                [
+                    "--app-home",
+                    str(self.app_home),
+                    "--no-native",
+                    "--no-check",
+                    "--gemini-hooks=on",
+                    "--agent-hooks=on",
+                ],
+                home_dir=self.home,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        copilot_doc = json.loads((self.home / ".copilot" / "hooks" / "herdr-keep.json").read_text(encoding="utf-8"))
+        self.assertEqual(copilot_doc["version"], 1)
+        self.assertIn("sessionStart", copilot_doc["hooks"])
+        self.assertIn("--event session_start", copilot_doc["hooks"]["sessionStart"][0]["command"])
+
+        grok_doc = json.loads((self.home / ".grok" / "hooks" / "herdr-keep.json").read_text(encoding="utf-8"))
+        self.assertIn("SessionStart", grok_doc["hooks"])
+
+        gem_after = json.loads(gemini_settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(gem_after["selectedAuthType"], "oauth-personal")
+        gem_ss = gem_after["hooks"]["SessionStart"]
+        self.assertEqual(len(gem_ss), 2, f"Expected user hook + single idempotent herdr-keep hook, got {gem_ss}")
+        self.assertEqual(gem_ss[0]["hooks"][0]["name"], "user-custom")
+        self.assertEqual(gem_ss[1]["hooks"][0]["name"], "herdr-keep")
+        self.assertIn("AfterAgent", gem_after["hooks"])
+
+        # agy's ~/.gemini/config/hooks.json stays completely separate from Gemini CLI ~/.gemini/settings.json
+        agy_after = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+        self.assertIn("herdr-session", agy_after)
+        self.assertIn("custom", agy_after)
+
+        cur_after = json.loads(cursor_path.read_text(encoding="utf-8"))
+        cur_ss = cur_after["hooks"]["sessionStart"]
+        self.assertEqual(len(cur_ss), 2, f"Expected user cursor hook + single herdr-keep hook, got {cur_ss}")
+        self.assertEqual(cur_ss[0]["command"], "echo cursor-user")
+        self.assertEqual(cur_ss[1]["timeout"], 5)
+
+        # Uninstall restores pre-existing files with zero user hook loss and removes standalone hook files
+        u_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.home,
+        )
+        self.assertEqual(u_proc.returncode, 0, u_proc.stderr)
+        self.assertFalse((self.home / ".copilot" / "hooks" / "herdr-keep.json").exists())
+        self.assertFalse((self.home / ".grok" / "hooks" / "herdr-keep.json").exists())
+        gem_restored = json.loads(gemini_settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(gem_restored["selectedAuthType"], "oauth-personal")
+        self.assertEqual(
+            gem_restored["hooks"],
+            {"SessionStart": [{"hooks": [{"name": "user-custom", "type": "command", "command": "echo hi"}]}]},
+        )
+        cur_restored = json.loads(cursor_path.read_text(encoding="utf-8"))
+        self.assertEqual(cur_restored, {"version": 1, "hooks": {"sessionStart": [{"command": "echo cursor-user"}]}})
+
 
 if __name__ == "__main__":
     unittest.main()

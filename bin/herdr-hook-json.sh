@@ -2,6 +2,46 @@
 set -eu
 
 agent="${1:-}"
+if [ $# -gt 0 ]; then
+  shift
+fi
+event=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --event)
+      event="${2:-}"
+      shift 2 || break
+      ;;
+    --event=*)
+      event="${1#--event=}"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+emit_json_ack() {
+  case "$agent" in
+    agy|gemini|cursor|copilot|grok) printf '{}\n' ;;
+  esac
+}
+
+if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && [ -n "$event" ] && [ -w /dev/tty ]; then
+  osc_state=""
+  osc_extra=""
+  case "$event" in
+    working|before_agent|before_tool|pre_tool_use|user_prompt_submitted|before_submit_prompt) osc_state="working" ;;
+    blocked|notification|permission_request) osc_state="blocked"; osc_extra=":kind=permission" ;;
+    done|stop|agent_stop|after_agent) osc_state="done" ;;
+    idle|session_start|session_end) osc_state="idle" ;;
+  esac
+  if [ -n "$osc_state" ]; then
+    printf '\033]7501;state=%s:app=%s%s\033\\' "$osc_state" "$agent" "$osc_extra" >/dev/tty 2>/dev/null || true
+  fi
+fi
+
 raw=""
 if [ ! -t 0 ]; then
   raw="$(cat 2>/dev/null || true)"
@@ -11,7 +51,7 @@ sid=""
 sfile=""
 pending_sid=""
 if [ -n "$raw" ]; then
-  parsed="$(printf '%s' "$raw" | tr '\n' ' ' | awk '
+  parsed="$(printf '%s' "$raw" | tr '\n' ' ' | awk -v agent="$agent" '
     function find_key(k,   pat, m) {
       pat = "\"" k "\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
       if (match($0, pat)) {
@@ -29,6 +69,8 @@ if [ -n "$raw" ]; then
       if (sid == "") sid = find_key("conversation_id")
       if (sid == "") sid = find_key("thread_id")
       if (sid == "") sid = find_key("threadId")
+      if (sid == "") sid = find_key("chat_id")
+      if (sid == "") sid = find_key("chatId")
       if (sid == "") sid = find_key("id")
 
       sf = find_key("transcript_path")
@@ -38,7 +80,9 @@ if [ -n "$raw" ]; then
 
       pcid = find_key("parent_conversation_id")
       if (pcid == "") pcid = find_key("parentConversationId")
-      is_sub = ($0 ~ /"is_[sS]ubagent"[[:space:]]*:[[:space:]]*true/ || $0 ~ /"isSubagent"[[:space:]]*:[[:space:]]*true/) ? "1" : ""
+      paid = find_key("parent_agent_id")
+      if (paid == "") paid = find_key("parentAgentId")
+      is_sub = ($0 ~ /"is_[sS]ubagent"[[:space:]]*:[[:space:]]*true/ || $0 ~ /"isSubagent"[[:space:]]*:[[:space:]]*true/ || (agent != "agy" && paid != "")) ? "1" : ""
       printf "%s\n%s\n%s\n%s\n", sid, sf, pcid, is_sub
     }
   ' 2>/dev/null || true)"
@@ -139,11 +183,9 @@ EOF
   fi
 fi
 
-if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && { [ -n "$sid" ] || [ -n "$sfile" ] || [ -n "$pending_sid" ]; }; then
+if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && { [ "$agent" = "agy" ] || [ "${is_sub:-}" != "1" ]; } && { [ -n "$sid" ] || [ -n "$sfile" ] || [ -n "$pending_sid" ]; }; then
   script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
   "$script_dir/herdr-record-session.sh" "$agent" "$sid" "$sfile" "$pending_sid" </dev/null >/dev/null 2>&1 || true
 fi
 
-if [ "$agent" = "agy" ]; then
-  printf '{}\n'
-fi
+emit_json_ack

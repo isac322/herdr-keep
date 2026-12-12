@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +27,8 @@ pub struct AgentCatalogEntry {
     pub id: String,
     pub name: String,
     pub bin: String,
+    #[serde(default)]
+    pub extra_bins: Vec<String>,
     pub icon: String,
     pub handoff_native: bool,
     #[serde(default)]
@@ -137,6 +140,8 @@ pub fn detect_agent_kind(raw: &str) -> String {
         return String::new();
     }
     let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+    // Pass 1: substring rules across the whole catalog win over command tokens so specific wrapper/path
+    // hints (e.g., "oh-my-opencode", "antigravity", ".grok/bin/") outrank generic command boundaries.
     for entry in all_agents() {
         if entry
             .detect
@@ -146,6 +151,9 @@ pub fn detect_agent_kind(raw: &str) -> String {
         {
             return entry.id.clone();
         }
+    }
+    // Pass 2: command boundary rules across the catalog.
+    for entry in all_agents() {
         if entry
             .detect
             .commands
@@ -156,6 +164,85 @@ pub fn detect_agent_kind(raw: &str) -> String {
         }
     }
     "shell".to_string()
+}
+
+fn candidate_bin_is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn agent_probe_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let home = crate::config::home_dir();
+    #[cfg(unix)]
+    {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".grok/bin"));
+        dirs.push(home.join(".kimi-code/bin"));
+        dirs.push(home.join(".nix-profile/bin"));
+        if let Ok(user) = std::env::var("USER") {
+            if !user.is_empty() {
+                dirs.push(
+                    PathBuf::from("/etc/profiles/per-user")
+                        .join(user)
+                        .join("bin"),
+                );
+            }
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(windows)]
+    {
+        dirs.push(home.join(".local\\bin"));
+        dirs.push(home.join(".grok\\bin"));
+        dirs.push(home.join(".kimi-code\\bin"));
+    }
+    dirs
+}
+
+/// Checks if an agent's primary `bin` or any `extra_bins` exists as an executable in `PATH` or known user bins.
+pub fn is_agent_bin_installed(entry: &AgentCatalogEntry) -> bool {
+    let dirs = agent_probe_dirs();
+    let bins =
+        std::iter::once(entry.bin.as_str()).chain(entry.extra_bins.iter().map(String::as_str));
+    for bin in bins {
+        if bin.is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cands = [
+            bin.to_string(),
+            format!("{bin}.exe"),
+            format!("{bin}.cmd"),
+            format!("{bin}.bat"),
+        ];
+        #[cfg(not(windows))]
+        let cands = [bin];
+        for dir in &dirs {
+            for cand in &cands {
+                if candidate_bin_is_executable(&dir.join(cand)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn strip_agent_title_prefix(s: &str) -> &str {
@@ -247,20 +334,106 @@ mod tests {
     fn registry_parses_and_satisfies_invariants() {
         validate_entries(all_agents()).expect("agents.json invariants hold");
         let ids: Vec<&str> = all_agents().iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "codex", "agy", "omp", "omo"]);
+        assert_eq!(
+            ids,
+            vec![
+                "claude", "codex", "pi", "opencode", "cursor", "copilot", "amp", "gemini", "grok",
+                "agy", "omp", "omo", "crush", "dsh-tui", "goose", "hermes", "kimi", "kiro", "pig",
+                "qoder",
+            ]
+        );
     }
 
     #[test]
     fn detects_existing_agents_and_guards_command_boundaries() {
         assert_eq!(detect_agent_kind("claude"), "claude");
         assert_eq!(detect_agent_kind("codex --no-daemon"), "codex");
+        assert_eq!(detect_agent_kind("pi"), "pi");
+        assert_eq!(detect_agent_kind("opencode"), "opencode");
+        assert_eq!(detect_agent_kind("/usr/local/bin/opencode2"), "opencode");
+        assert_eq!(detect_agent_kind("cursor-agent"), "cursor");
+        assert_eq!(detect_agent_kind("copilot"), "copilot");
+        assert_eq!(detect_agent_kind("amp"), "amp");
+        assert_eq!(detect_agent_kind("gemini"), "gemini");
+        assert_eq!(detect_agent_kind("/data/gemini/antigravity"), "agy");
+        assert_eq!(detect_agent_kind("/root/.grok/bin/agent"), "grok");
+        assert_eq!(detect_agent_kind("grok"), "grok");
+        assert_eq!(detect_agent_kind("gork"), "grok");
         assert_eq!(detect_agent_kind("/usr/local/bin/omp"), "omp");
         assert_eq!(detect_agent_kind("oh-my-openagent"), "omo");
+        assert_eq!(detect_agent_kind("oh-my-opencode"), "omo");
+        assert_eq!(detect_agent_kind("omo"), "omo");
+        assert_eq!(detect_agent_kind("crush"), "crush");
+        assert_eq!(detect_agent_kind("dsh-tui"), "dsh-tui");
+        assert_eq!(detect_agent_kind("dst"), "dsh-tui");
+        assert_eq!(detect_agent_kind("goose"), "goose");
+        assert_eq!(detect_agent_kind("hermes"), "hermes");
+        assert_eq!(detect_agent_kind("/root/.kimi-code/bin/kimi"), "kimi");
+        assert_eq!(detect_agent_kind("kiro-cli"), "kiro");
+        assert_eq!(detect_agent_kind("pig"), "pig");
+        assert_eq!(detect_agent_kind("qodercli"), "qoder");
+        assert_eq!(detect_agent_kind("qoder"), "qoder");
         assert_eq!(detect_agent_kind("agy --conversation abc"), "agy");
         assert_eq!(detect_agent_kind("strategy"), "shell");
         assert_eq!(detect_agent_kind("promo-tool"), "shell");
         assert_eq!(detect_agent_kind("zsh"), "shell");
         assert_eq!(detect_agent_kind(""), "");
+    }
+
+    #[test]
+    fn resume_args_cover_all_new_agents() {
+        assert_eq!(
+            default_resume_args("pi", "s1", "", false),
+            Some(vec!["pi".into(), "--session".into(), "s1".into()])
+        );
+        assert_eq!(
+            default_resume_args("opencode", "s1", "", false),
+            Some(vec!["opencode".into(), "--session".into(), "s1".into()])
+        );
+        assert_eq!(
+            default_resume_args("cursor", "s1", "", false),
+            Some(vec!["cursor-agent".into(), "--resume".into(), "s1".into()])
+        );
+        assert_eq!(
+            default_resume_args("copilot", "s1", "", false),
+            Some(vec!["copilot".into(), "--resume=s1".into()])
+        );
+        assert_eq!(
+            default_resume_args("amp", "T-123", "", false),
+            Some(vec![
+                "amp".into(),
+                "threads".into(),
+                "continue".into(),
+                "T-123".into()
+            ])
+        );
+        assert_eq!(
+            default_resume_args("gemini", "s1", "", false),
+            Some(vec!["gemini".into(), "--resume".into(), "s1".into()])
+        );
+        assert_eq!(
+            default_resume_args("goose", "s1", "", false),
+            Some(vec![
+                "goose".into(),
+                "session".into(),
+                "--resume".into(),
+                "--session-id".into(),
+                "s1".into()
+            ])
+        );
+        assert_eq!(
+            default_resume_args("kiro", "s1", "", false),
+            Some(vec![
+                "kiro-cli".into(),
+                "chat".into(),
+                "--resume-id".into(),
+                "s1".into()
+            ])
+        );
+        assert_eq!(
+            default_resume_args("qoder", "s1", "", false),
+            Some(vec!["qodercli".into(), "--resume".into(), "s1".into()])
+        );
     }
 
     #[test]
@@ -271,6 +444,7 @@ mod tests {
         );
         assert_eq!(strip_agent_title_prefix("claude: fix"), "fix");
         assert_eq!(strip_agent_title_prefix("omo | task"), "task");
+        assert_eq!(strip_agent_title_prefix("opencode: build"), "build");
         assert!(is_agent_generic_title_token("claude code"));
         assert!(is_agent_generic_title_token("π"));
         assert!(!is_agent_generic_title_token("my task"));
@@ -279,7 +453,9 @@ mod tests {
             vec!["claude", "codex", "omp", "omo", "shell"]
         );
         assert!(!is_handoff_native("agy"));
+        assert!(!is_handoff_native("cursor"));
         assert!(is_handoff_native("claude"));
+        assert!(is_handoff_native("pi"));
         assert_eq!(
             handoff_prompt_args("agy", "hello"),
             Some(vec!["agy".into(), "-i".into(), "hello".into()])

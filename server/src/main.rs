@@ -93,7 +93,11 @@ enum Commands {
         json: bool,
     },
     /// Agent hook entry point
-    Hook { agent: String },
+    Hook {
+        agent: String,
+        #[arg(long)]
+        event: Option<String>,
+    },
     /// Git hook entry point (`pre-push`): records branches pushed from Herdr terminals as pending PRs
     GitHook {
         event: String,
@@ -1099,7 +1103,7 @@ fn main() {
             }
             Some(0)
         }
-        Commands::Hook { agent } => Some(run_hook_cli(agent)),
+        Commands::Hook { agent, event } => Some(run_hook_cli(agent, event.as_deref())),
         Commands::GitHook { event, args } => {
             Some(workers::pending_prs::run_git_hook_cli(event, args))
         }
