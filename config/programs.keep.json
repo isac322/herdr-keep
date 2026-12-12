@@ -10,8 +10,14 @@
       "tint": true,
       "tile": "#1c1d21",
       "color": "#d97757",
-      "match": ["claude-code"],
-      "run": ["claude", "--plugin-dir", "{{APP_HOME}}/agent-hooks/claude-plugin"]
+      "match": [
+        "claude-code"
+      ],
+      "run": [
+        "claude",
+        "--plugin-dir",
+        "{{APP_HOME}}/agent-hooks/claude-plugin"
+      ]
     },
     "codex": {
       "icon": "mods/keep-sidebar/icons/harness-codex.svg",
@@ -25,8 +31,14 @@
       "name": "OmO",
       "icon": "mods/keep-sidebar/icons/omo-native.svg",
       "tint": true,
-      "match": ["omo", "oh-my-opencode", "oh-my-openagent"],
-      "run": ["omo"]
+      "match": [
+        "omo",
+        "oh-my-opencode",
+        "oh-my-openagent"
+      ],
+      "run": [
+        "omo"
+      ]
     }
   }
 }

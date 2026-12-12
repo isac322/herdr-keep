@@ -785,11 +785,16 @@ export function createUiDriver(opts = {}) {
     settings: () => host.settings,
     window: () => host.window,
     keys: () => host.keys,
-    knownAgents: async () => [
-      { name: "claude", installed: true },
-      { name: "codex", installed: true },
-      { name: "omo", installed: true },
-    ],
+    knownAgents: async (opts) =>
+      typeof host.knownAgents === "function"
+        ? await host.knownAgents(opts)
+        : Array.isArray(host.knownAgents)
+          ? host.knownAgents
+          : [
+              { name: "claude", installed: true },
+              { name: "codex", installed: true },
+              { name: "omo", installed: true },
+            ],
     run: (cmd, args) => {
       host.runs.push({ cmd, args });
       if (cmd === "layout.select" && args?.stack && args?.child) {
@@ -1020,6 +1025,7 @@ export function createUiDriver(opts = {}) {
   });
   const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
   const semanticsMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_session_semantics.js"));
+  const agentsMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_agents.js"));
   const fileStageMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_file_stage.js"));
   const uiSdkMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_sdk.js"));
   const uiBridgeMod = qaBridge
@@ -1060,6 +1066,7 @@ export function createUiDriver(opts = {}) {
     "./keep_ui.js": uiMod,
     "./keep_file_stage.js": fileStageMod,
     "./keep_session_semantics.js": semanticsMod,
+    "./keep_agents.js": agentsMod,
   });
   const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
   const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
@@ -1073,6 +1080,7 @@ export function createUiDriver(opts = {}) {
       "./keep_i18n.js": i18nMod,
       "./keep_schema_version.js": schemaMod,
       "./keep_session_semantics.js": semanticsMod,
+      "./keep_agents.js": agentsMod,
       "./keep_client.js": clientMod,
       "./keep_ui_sdk.js": uiSdkMod,
       "./keep_ui.js": uiMod,

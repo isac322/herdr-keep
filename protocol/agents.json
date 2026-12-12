@@ -1,0 +1,147 @@
+{
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "bin": "claude",
+      "icon": "harness-claude",
+      "tint": true,
+      "color": "#d97757",
+      "settingsOrder": 10,
+      "handoffNative": true,
+      "handoffFallbackOrder": 10,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["claude"],
+        "commands": []
+      },
+      "title": {
+        "prefixes": ["claude"],
+        "genericTokens": ["claude", "claude code"]
+      },
+      "launchArgs": ["claude"],
+      "program": {
+        "key": "claude",
+        "order": 20,
+        "name": "Claude Code",
+        "icon": "mods/keep-sidebar/icons/harness-claude.svg",
+        "tint": true,
+        "tile": "#1c1d21",
+        "color": "#d97757",
+        "match": ["claude-code"],
+        "run": ["claude", "--plugin-dir", "{{APP_HOME}}/agent-hooks/claude-plugin"]
+      }
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "bin": "codex",
+      "icon": "harness-codex",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 20,
+      "handoffNative": true,
+      "handoffFallbackOrder": 20,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["codex"],
+        "commands": []
+      },
+      "title": {
+        "prefixes": ["codex"],
+        "genericTokens": ["codex", "openai codex"]
+      },
+      "launchArgs": ["codex", "--no-daemon"],
+      "program": {
+        "key": "codex",
+        "order": 30,
+        "icon": "mods/keep-sidebar/icons/harness-codex.svg",
+        "tint": true
+      }
+    },
+    {
+      "id": "agy",
+      "name": "Antigravity",
+      "bin": "agy",
+      "icon": "harness-antigravity.png",
+      "tint": false,
+      "color": "#60a5fa",
+      "settingsOrder": 30,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["-i", "{prompt}"],
+      "detect": {
+        "substrings": ["antigravity"],
+        "commands": ["agy"]
+      },
+      "title": {
+        "prefixes": ["agy"],
+        "genericTokens": ["agy", "antigravity"]
+      },
+      "launchArgs": ["agy"],
+      "program": {
+        "key": "antigravity",
+        "order": 10,
+        "icon": "mods/keep-sidebar/icons/harness-antigravity.png",
+        "tint": false
+      }
+    },
+    {
+      "id": "omp",
+      "name": "oh-my-pi",
+      "bin": "omp",
+      "icon": "harness-omp.png",
+      "tint": false,
+      "color": "#9b4dff",
+      "settingsOrder": 40,
+      "handoffNative": true,
+      "handoffFallbackOrder": 30,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["oh-my-pi"],
+        "commands": ["omp"]
+      },
+      "title": {
+        "prefixes": ["omp"],
+        "genericTokens": ["omp", "oh-my-pi", "π"]
+      },
+      "launchArgs": ["omp"],
+      "program": {
+        "key": "omp",
+        "order": 40,
+        "icon": "mods/keep-sidebar/icons/harness-omp.png",
+        "tint": false
+      }
+    },
+    {
+      "id": "omo",
+      "name": "OmO",
+      "bin": "omo",
+      "icon": "omo-native",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 50,
+      "handoffNative": true,
+      "handoffFallbackOrder": 40,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["oh-my-openagent", "oh-my-opencode", "omo-native", "opencode"],
+        "commands": ["omo"]
+      },
+      "title": {
+        "prefixes": ["omo", "opencode"],
+        "genericTokens": ["omo", "omo-native", "opencode"]
+      },
+      "launchArgs": ["omo"],
+      "program": {
+        "key": "omo",
+        "order": 50,
+        "name": "OmO",
+        "icon": "mods/keep-sidebar/icons/omo-native.svg",
+        "tint": true,
+        "match": ["omo", "oh-my-opencode", "oh-my-openagent"],
+        "run": ["omo"]
+      }
+    }
+  ]
+}

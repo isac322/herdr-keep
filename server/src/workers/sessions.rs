@@ -131,45 +131,7 @@ fn matching_omp_session_id(path: &Path, target_cwd: &Path) -> Option<String> {
 }
 
 pub fn detect_agent_kind(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
-    if lower.is_empty() {
-        return String::new();
-    }
-    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
-    if lower.contains("claude") {
-        "claude".into()
-    } else if lower.contains("codex") {
-        "codex".into()
-    } else if lower.contains("antigravity")
-        || leaf == "agy"
-        || lower == "agy"
-        || lower.contains("/agy")
-        || lower.contains("\\agy")
-        || lower.ends_with(" agy")
-    {
-        "agy".into()
-    } else if lower.contains("oh-my-openagent")
-        || lower.contains("oh-my-opencode")
-        || lower.contains("omo-native")
-        || lower.contains("opencode")
-        || leaf == "omo"
-        || lower == "omo"
-        || lower.contains("/omo")
-        || lower.contains("\\omo")
-        || lower.contains(" omo")
-    {
-        "omo".into()
-    } else if leaf == "omp"
-        || lower == "omp"
-        || lower.contains("/omp")
-        || lower.contains("\\omp")
-        || lower.contains("oh-my-pi")
-        || lower.ends_with(" omp")
-    {
-        "omp".into()
-    } else {
-        "shell".into()
-    }
+    crate::domain::agents::detect_agent_kind(raw)
 }
 
 pub fn detect_agent_from_argv(argv: &[String]) -> String {
@@ -214,23 +176,13 @@ fn strip_harness_prefix(s: &str) -> &str {
             }
         }
     }
-    for prefix in ["claude", "codex", "omp", "omo", "agy", "opencode"] {
-        if let Some(head) = s.get(..prefix.len()) {
-            if head.eq_ignore_ascii_case(prefix) {
-                let after_kw = &s[prefix.len()..];
-                let trimmed_kw = after_kw.trim_start();
-                if let Some(ch) = trimmed_kw.chars().next() {
-                    if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                        return trimmed_kw[ch.len_utf8()..].trim();
-                    }
-                }
-            }
-        }
-    }
-    s
+    crate::domain::agents::strip_agent_title_prefix(s)
 }
 
 fn is_generic_title_token(low: &str) -> bool {
+    if crate::domain::agents::is_agent_generic_title_token(low) {
+        return true;
+    }
     if matches!(
         low,
         "new thread"
@@ -251,18 +203,6 @@ fn is_generic_title_token(low: &str) -> bool {
             | "bun"
             | "tmux"
             | "login"
-            | "claude"
-            | "claude code"
-            | "codex"
-            | "openai codex"
-            | "agy"
-            | "antigravity"
-            | "omp"
-            | "oh-my-pi"
-            | "omo"
-            | "omo-native"
-            | "opencode"
-            | "π"
     ) {
         return true;
     }

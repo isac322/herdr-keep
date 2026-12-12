@@ -10,6 +10,7 @@ const DIST_MODS = path.join(DIST_ROOT, "mods");
 const RUNTIME_SRC_MODULES = [
   "keep_schema_version",
   "keep_session_semantics",
+  "keep_agents",
   "keep_client",
   "keep_i18n",
   "keep_ui_sdk",
@@ -63,8 +64,164 @@ function buildFile(srcPath: string, outPath: string): void {
   fs.writeFileSync(outPath, outCode, "utf8");
 }
 
+interface AgentCatalogJson {
+  agents: Array<{
+    id: string;
+    name: string;
+    bin: string;
+    icon: string;
+    tint: boolean;
+    color: string | null;
+    settingsOrder: number;
+    handoffNative: boolean;
+    handoffFallbackOrder: number | null;
+    handoffPromptArgs: string[];
+    detect: { substrings: string[]; commands: string[] };
+    title: { prefixes: string[]; genericTokens: string[] };
+    launchArgs: string[];
+    resumeArgs?: string[];
+    program: Record<string, unknown> & { key: string; order?: number };
+  }>;
+}
+
+function writeIfChanged(filePath: string, content: string): void {
+  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+  if (prev !== content) {
+    fs.writeFileSync(filePath, content, "utf8");
+  }
+}
+
+function formatTsValue(val: unknown, indent = 0): string {
+  if (val === null) return "null";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+    return JSON.stringify(val);
+  }
+  const pad = " ".repeat(indent);
+  const innerPad = " ".repeat(indent + 2);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "[]";
+    const inline = `[${val.map((item) => formatTsValue(item, 0)).join(", ")}]`;
+    if (val.every((item) => typeof item !== "object" || item === null) && indent + inline.length <= 100) {
+      return inline;
+    }
+    const lines = val.map((item) => `${innerPad}${formatTsValue(item, indent + 2)},`);
+    return `[\n${lines.join("\n")}\n${pad}]`;
+  }
+  if (typeof val === "object") {
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (entries.length === 0) return "{}";
+    const inlineParts = entries.map(([k, v]) => {
+      const key = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) ? k : JSON.stringify(k);
+      return `${key}: ${formatTsValue(v, 0)}`;
+    });
+    const inline = `{ ${inlineParts.join(", ")} }`;
+    if (entries.every(([, v]) => typeof v !== "object" || v === null) && indent + inline.length <= 100) {
+      return inline;
+    }
+    const lines = entries.map(([k, v]) => {
+      const key = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) ? k : JSON.stringify(k);
+      return `${innerPad}${key}: ${formatTsValue(v, indent + 2)},`;
+    });
+    return `{\n${lines.join("\n")}\n${pad}}`;
+  }
+  return String(val);
+}
+
+function syncAgentArtifacts(): void {
+  const catalogPath = path.join(REPO_ROOT, "protocol", "agents.json");
+  const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8")) as AgentCatalogJson;
+
+  const tsEntries = catalog.agents.map((a) => ({
+    id: a.id,
+    name: a.name,
+    bin: a.bin,
+    icon: a.icon,
+    tint: a.tint,
+    color: a.color,
+    settingsOrder: a.settingsOrder,
+    detect: a.detect,
+    launchArgs: a.launchArgs,
+  }));
+
+  const settingsRows = [...tsEntries]
+    .sort((a, b) => a.settingsOrder - b.settingsOrder)
+    .map((a) => ({ key: a.id, name: a.name }));
+
+  const tsContent = [
+    "// Auto-synced from protocol/agents.json by scripts/build.ts.",
+    "",
+    "export interface AgentCatalogDetect {",
+    "  substrings: readonly string[];",
+    "  commands: readonly string[];",
+    "}",
+    "",
+    "export interface AgentCatalogEntry {",
+    "  id: string;",
+    "  name: string;",
+    "  bin: string;",
+    "  icon: string;",
+    "  tint: boolean;",
+    "  color: string | null;",
+    "  settingsOrder: number;",
+    "  detect: AgentCatalogDetect;",
+    "  launchArgs: readonly string[];",
+    "}",
+    "",
+    `export const AGENT_CATALOG: readonly AgentCatalogEntry[] = ${formatTsValue(tsEntries)};`,
+    "",
+    "export const AGENT_IDS: readonly string[] = AGENT_CATALOG.map((a) => a.id);",
+    "",
+    'export const AGENT_PICKER_CHOICES: readonly string[] = [...AGENT_IDS, "shell"];',
+    "",
+    "export const AGENT_SETTINGS_ROWS: ReadonlyArray<{ key: string; name: string }> = " +
+      `${formatTsValue(settingsRows)};`,
+    "",
+    "function matchesCommandBoundary(lower: string, leaf: string, cmd: string): boolean {",
+    "  if (!cmd) return false;",
+    "  if (lower === cmd || leaf === cmd) return true;",
+    "  if (lower.startsWith(`${" + "cmd} `) || lower.endsWith(` ${" + "cmd}`)) return true;",
+    "  return lower.includes(`/${" + "cmd}`) || lower.includes(`\\\\${" + "cmd}`) || lower.includes(` ${" + "cmd} `);",
+    "}",
+    "",
+    "export function detectAgentKindFromCatalog(raw: unknown): string | null {",
+    '  const s = String(raw || "")',
+    "    .trim()",
+    "    .toLowerCase();",
+    "  if (!s) return null;",
+    "  const leaf = s.split(/[\\\\/]/).pop() || s;",
+    "  for (const entry of AGENT_CATALOG) {",
+    "    if (entry.detect.substrings.some((sub) => sub && s.includes(sub))) return entry.id;",
+    "    if (entry.detect.commands.some((cmd) => matchesCommandBoundary(s, leaf, cmd))) return entry.id;",
+    "  }",
+    "  return null;",
+    "}",
+    "",
+    "export function getAgentLaunchArgs(agentId: string | null | undefined): string[] | null {",
+    "  if (!agentId) return null;",
+    "  const entry = AGENT_CATALOG.find((a) => a.id === agentId);",
+    "  if (!entry || entry.launchArgs.length === 0) return null;",
+    "  return [...entry.launchArgs];",
+    "}",
+    "",
+  ].join("\n");
+
+  writeIfChanged(path.join(REPO_ROOT, "src", "keep_agents.ts"), tsContent);
+
+  const orderedPrograms = [...catalog.agents]
+    .map((a, idx) => ({ idx, program: a.program }))
+    .sort((a, b) => (a.program.order ?? a.idx) - (b.program.order ?? b.idx));
+  const programsObj: Record<string, Record<string, unknown>> = {};
+  for (const { program } of orderedPrograms) {
+    const { key, order: _order, ...rest } = program;
+    programsObj[key] = rest;
+  }
+  const programsJson = `${JSON.stringify({ programs: programsObj }, null, 2)}\n`;
+  writeIfChanged(path.join(REPO_ROOT, "config", "programs.keep.json"), programsJson);
+}
+
 function main(): void {
   const t0 = performance.now();
+  syncAgentArtifacts();
   const manifestPath = path.join(REPO_ROOT, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
     mods?: Array<{ name: string }>;

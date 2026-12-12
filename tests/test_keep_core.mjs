@@ -20,6 +20,7 @@ function resolveJsRoot() {
 const JS_ROOT = resolveJsRoot();
 const SCHEMA_PATH = path.join(JS_ROOT, "src", "keep_schema_version.js");
 const SEMANTICS_PATH = path.join(JS_ROOT, "src", "keep_session_semantics.js");
+const AGENTS_PATH = path.join(JS_ROOT, "src", "keep_agents.js");
 const CLIENT_PATH = path.join(JS_ROOT, "src", "keep_client.js");
 const UI_SDK_PATH = path.join(JS_ROOT, "src", "keep_ui_sdk.js");
 const UI_PATH = path.join(JS_ROOT, "src", "keep_ui.js");
@@ -375,6 +376,8 @@ const schemaMod = loadEsmInVm(SCHEMA_PATH);
 mockModules["./keep_schema_version.js"] = schemaMod;
 const semanticsMod = loadEsmInVm(SEMANTICS_PATH);
 mockModules["./keep_session_semantics.js"] = semanticsMod;
+const agentsMod = loadEsmInVm(AGENTS_PATH);
+mockModules["./keep_agents.js"] = agentsMod;
 const clientMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
 const uiSdkMod = loadEsmInVm(UI_SDK_PATH);
@@ -1632,6 +1635,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
   assert.equal(core.detectAgentKind("omo"), "omo");
   assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
+  assert.equal(core.detectAgentKind("strategy"), null, "command boundary guard must not misclassify strategy as agy");
+  assert.equal(
+    core.detectAgentKind("promo-tool"),
+    null,
+    "command boundary guard must not misclassify promo-tool as omo"
+  );
+
+  const agentsCatalog = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "protocol", "agents.json"), "utf8"));
+  const programsKeep = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
+  assert.deepEqual(
+    [...core.AGENT_IDS],
+    agentsCatalog.agents.map((a) => a.id),
+    "core.AGENT_IDS must match protocol/agents.json order"
+  );
+  assert.deepEqual(
+    [...core.AGENT_PICKER_CHOICES],
+    [...agentsCatalog.agents.map((a) => a.id), "shell"],
+    "core.AGENT_PICKER_CHOICES must match protocol/agents.json + shell"
+  );
+  assert.equal(
+    JSON.stringify(core.AGENT_SETTINGS_ROWS.map((r) => ({ key: r.key, name: r.name }))),
+    JSON.stringify(
+      [...agentsCatalog.agents]
+        .sort((a, b) => a.settingsOrder - b.settingsOrder)
+        .map((a) => ({ key: a.id, name: a.name }))
+    ),
+    "core.AGENT_SETTINGS_ROWS must match protocol/agents.json settingsOrder"
+  );
+  for (const a of agentsCatalog.agents) {
+    assert.ok(core.AGENT_DEFS[a.id], `AGENT_DEFS missing ${a.id}`);
+    assert.equal(core.AGENT_DEFS[a.id].name, a.name);
+    assert.equal(core.AGENT_DEFS[a.id].tint, a.tint);
+    assert.equal(core.AGENT_DEFS[a.id].color, a.color);
+    const { key, order: _ord, ...expectedProg } = a.program;
+    assert.equal(
+      JSON.stringify(programsKeep.programs[key]),
+      JSON.stringify(expectedProg),
+      `programs.keep.json parity for ${key}`
+    );
+  }
 
   // D5: Fast directory listing over daemon WebSocket RPC on 2,500 files + 10 subdirs
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fast-list-"));
@@ -9436,6 +9479,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             "lastScratchMachine",
             "lastBrowsePathByMachine",
             "lastCustomSnooze",
+            "pinnedAgentsByMachine",
+            "seenInstalledAgentsByMachine",
           ].includes(k)
         );
       });
@@ -11083,6 +11128,214 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         host.runs.push(...savedRunsY);
       }
       console.log("PASS Part Y: Attention SSOT helpers & resume terminal pane.focus restoration");
+    }
+
+    // --- Machine Agent Catalog, Auto-Pin (< 5), Pin Toggle & Custom Agent Union ---
+    {
+      const savedPins = core.getSettings().pinnedAgentsByMachine;
+      const savedSeen = core.getSettings().seenInstalledAgentsByMachine;
+      try {
+        core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
+
+        // 1. Offline / read-only resolve ({ reconcile: false }) leaves persisted pins untouched
+        core.updateSettings({
+          pinnedAgentsByMachine: { "gpu-ro": ["claude"] },
+          seenInstalledAgentsByMachine: { "gpu-ro": ["claude"] },
+        });
+        const norm = (v) => JSON.parse(JSON.stringify(v));
+        const roList = core.resolveMachineAgentCatalog("gpu-ro", [], [], { reconcile: false });
+        assert.equal(roList.length, 5, "Catalog includes all 5 manifest agents by default");
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["gpu-ro"]),
+          ["claude"],
+          "reconcile=false preserves persisted pinnedAgentsByMachine"
+        );
+        assert.deepEqual(
+          norm(core.getSettings().seenInstalledAgentsByMachine["gpu-ro"]),
+          ["claude"],
+          "reconcile=false preserves persisted seenInstalledAgentsByMachine"
+        );
+
+        // 2. First discovery with < 5 installed auto-pins in catalog order (claude, codex, omo)
+        const cat1 = core.resolveMachineAgentCatalog(
+          "m-ag",
+          [{ name: "goose", installed: true, run: ["goose", "acp"], icon: "invalid-non-svg" }],
+          ["claude", "codex", "omo"]
+        );
+        const customGoose = cat1.find((e) => e.id === "goose");
+        assert.ok(customGoose, "Custom knownAgents() entry merges into resolved catalog");
+        assert.equal(customGoose.icon, core.I("terminal"), "Non-.svg custom icon falls back to terminal icon");
+        assert.deepEqual(norm(customGoose.run), ["goose", "acp"]);
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["m-ag"]),
+          ["claude", "codex", "omo", "goose"],
+          "Newly discovered installed agents (< 5) auto-pin immediately"
+        );
+
+        // 3. Adding 5th & 6th installed agents: 5th auto-pins, 6th stays unpinned (seen)
+        const cat2 = core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: true, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        const buckets2 = core.partitionMachineLauncherAgents(cat2);
+        assert.deepEqual(
+          norm(buckets2.pinned.map((e) => e.id)),
+          ["claude", "codex", "omo", "goose", "agy"],
+          "Auto-pin preserves prior order and caps at MAX_PINNED_AGENTS=5"
+        );
+        assert.deepEqual(
+          norm(buckets2.more.map((e) => e.id)),
+          ["aider"],
+          "6th installed agent overflows into More bucket"
+        );
+
+        // 4. Empty installed list rejects pin toggle; at-cap rejects 6th pin with limitReached=true
+        const emptyToggle = core.toggleMachineAgentPin("m-ag", "claude", []);
+        assert.equal(emptyToggle.ok, false, "toggleMachineAgentPin rejects when installedIds is empty");
+        const limitToggle = core.toggleMachineAgentPin("m-ag", "aider");
+        assert.equal(limitToggle.ok, false);
+        assert.equal(limitToggle.limitReached, true, "toggleMachineAgentPin reports limitReached at 5 pins");
+
+        // 5. Explicit unpin preserves seen entry so re-probing does NOT re-pin even when < 5
+        const unpinRes = core.toggleMachineAgentPin("m-ag", "agy");
+        assert.equal(unpinRes.ok, true);
+        assert.equal(unpinRes.pinned, false);
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: true, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        assert.ok(
+          !core.getSettings().pinnedAgentsByMachine["m-ag"].includes("agy"),
+          "Unpinned agent stays unpinned across re-probes (< 5) while installed"
+        );
+
+        // 6. Uninstalling removes agent from seen+pinned; reinstalling triggers fresh auto-pin
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: false, run: ["aider"] },
+          ],
+          ["claude", "codex", "omo"]
+        );
+        assert.ok(
+          !core.getSettings().seenInstalledAgentsByMachine["m-ag"].includes("agy"),
+          "Uninstalling agent clears seen entry"
+        );
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: false, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        assert.ok(
+          core.getSettings().pinnedAgentsByMachine["m-ag"].includes("agy"),
+          "Reinstalled agent auto-pins again when pinned count < 5"
+        );
+
+        // 6b. reconcile="additive" keeps prior pins/seen AND previously cached installed entries when one discovery source fails
+        core.updateSettings({
+          pinnedAgentsByMachine: {},
+          seenInstalledAgentsByMachine: {},
+        });
+        core.resolveMachineAgentCatalog(
+          "m-part",
+          [{ name: "cached-custom", installed: true, run: ["cached-custom", "--flag"] }],
+          ["claude", "codex"]
+        );
+        const additiveResolved = core.resolveMachineAgentCatalog("m-part", [{ name: "omo", installed: true }], [], {
+          reconcile: "additive",
+        });
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["m-part"]),
+          ["claude", "codex", "cached-custom", "omo"],
+          'reconcile="additive" preserves existing pins while auto-pinning newly discovered agent'
+        );
+        assert.deepEqual(
+          norm(core.getSettings().seenInstalledAgentsByMachine["m-part"]),
+          ["claude", "codex", "cached-custom", "omo"],
+          'reconcile="additive" preserves existing seen entries'
+        );
+        assert.equal(
+          additiveResolved.find((e) => e.id === "claude")?.installed,
+          true,
+          'reconcile="additive" preserves cached built-in installed entry when daemon probe fails'
+        );
+        assert.deepEqual(
+          norm(additiveResolved.find((e) => e.id === "cached-custom")?.run),
+          ["cached-custom", "--flag"],
+          'reconcile="additive" preserves cached custom entry when knownAgents fails'
+        );
+        assert.equal(
+          core.getCachedMachineAgents("m-part")?.find((e) => e.id === "codex")?.installed,
+          true,
+          "Written cache preserves previously discovered installed entries across additive merges"
+        );
+        core.cleanupRemovedMachineLocalPrefs("m-part");
+
+        // 6c. Custom knownAgents() entry mentioning built-in names ("Claude Wrapper" or args) stays distinct custom
+        const catCustom = core.resolveMachineAgentCatalog(
+          "m-custom",
+          [
+            {
+              name: "my-wrapper",
+              installed: true,
+              run: ["my-wrapper", "--backend", "claude", "--fallback", "/usr/local/bin/omp"],
+              notes: "wraps claude and omo",
+            },
+            {
+              name: "Claude Wrapper",
+              installed: true,
+              run: ["claude-wrapper", "--fast"],
+            },
+          ],
+          []
+        );
+        const myWrap = catCustom.find((e) => e.id === "my-wrapper");
+        const claudeWrap = catCustom.find((e) => e.id === "claude-wrapper");
+        assert.ok(myWrap, "Custom agent mentioning built-in names in args/notes is not misclassified");
+        assert.ok(claudeWrap, '"Claude Wrapper" stays a distinct custom agent instead of folding into claude');
+        assert.deepEqual(norm(claudeWrap.run), ["claude-wrapper", "--fast"]);
+        assert.equal(catCustom.find((e) => e.id === "claude")?.installed, false);
+        core.cleanupRemovedMachineLocalPrefs("m-custom");
+
+        // 7. Machine removal cleanup & resetRememberedLocalPrefs clear agent prefs
+        core.cleanupRemovedMachineLocalPrefs("m-ag");
+        assert.equal(
+          core.getSettings().pinnedAgentsByMachine?.["m-ag"],
+          undefined,
+          "cleanupRemovedMachineLocalPrefs deletes pinnedAgentsByMachine entry"
+        );
+        assert.equal(
+          core.getSettings().seenInstalledAgentsByMachine?.["m-ag"],
+          undefined,
+          "cleanupRemovedMachineLocalPrefs deletes seenInstalledAgentsByMachine entry"
+        );
+        core.updateSettings({
+          pinnedAgentsByMachine: { local: ["claude"] },
+          seenInstalledAgentsByMachine: { local: ["claude"] },
+        });
+        core.resetRememberedLocalPrefs();
+        assert.deepEqual(norm(core.getSettings().pinnedAgentsByMachine), {});
+        assert.deepEqual(norm(core.getSettings().seenInstalledAgentsByMachine), {});
+
+        console.log("PASS Machine Agent Catalog, Auto-Pin, Toggle & Cleanup contracts");
+      } finally {
+        core.updateSettings({
+          pinnedAgentsByMachine: savedPins || {},
+          seenInstalledAgentsByMachine: savedSeen || {},
+        });
+      }
     }
   } finally {
     core.closeProjectHome();
