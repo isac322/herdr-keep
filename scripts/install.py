@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform as py_platform
+import re
 import shutil
 import stat
 import subprocess
@@ -646,6 +647,362 @@ def detect_release_asset(target_platform: str) -> str | None:
 def format_hook_cmd(exe: str, args: str) -> str:
     quoted = f'"{exe}"' if " " in exe and not (exe.startswith('"') and exe.endswith('"')) else exe
     return f"{quoted} {args}"
+
+
+_GEMINI_CLI_HOOK_EVENTS: tuple[tuple[str, str], ...] = (
+    ("SessionStart", "session_start"),
+    ("BeforeAgent", "before_agent"),
+    ("BeforeTool", "before_tool"),
+    ("AfterAgent", "after_agent"),
+    ("Notification", "notification"),
+    ("SessionEnd", "session_end"),
+)
+
+_CURSOR_HOOK_EVENTS: tuple[tuple[str, str], ...] = (
+    ("sessionStart", "session_start"),
+    ("beforeSubmitPrompt", "before_submit_prompt"),
+    ("preToolUse", "pre_tool_use"),
+    ("stop", "stop"),
+    ("sessionEnd", "session_end"),
+)
+
+_COPILOT_HOOK_EVENTS: tuple[tuple[str, str], ...] = (
+    ("sessionStart", "session_start"),
+    ("userPromptSubmitted", "working"),
+    ("preToolUse", "working"),
+    ("agentStop", "done"),
+    ("sessionEnd", "idle"),
+)
+
+
+def _is_herdr_keep_hook_cmd(command: object, agent: str) -> bool:
+    if not isinstance(command, str):
+        return False
+    pat = rf'(?:herdr-keepd(?:\.exe)?"?\s+hook|herdr-hook-json\.(?:sh|py)"?)\s+{re.escape(agent)}(?:\s|$)'
+    return bool(re.search(pat, command))
+
+
+def _agent_hook_cmd(hook_exe: str, has_daemon: bool, agent: str, event: str | None = None) -> str:
+    parts: list[str] = ["hook", agent] if has_daemon else [agent]
+    if event:
+        parts.extend(["--event", event])
+    return format_hook_cmd(hook_exe, " ".join(parts))
+
+
+def _strip_gemini_cli_herdr_hooks(hooks_obj: dict) -> dict:
+    cleaned: dict = {}
+    for ev, entries in hooks_obj.items():
+        if not isinstance(entries, list):
+            cleaned[ev] = entries
+            continue
+        kept = []
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                kept.append(entry)
+                continue
+            rem = [
+                h
+                for h in entry["hooks"]
+                if not (
+                    isinstance(h, dict)
+                    and (h.get("name") == "herdr-keep" or _is_herdr_keep_hook_cmd(h.get("command"), "gemini"))
+                )
+            ]
+            if rem:
+                kept.append({**entry, "hooks": rem})
+        if kept:
+            cleaned[ev] = kept
+    return cleaned
+
+
+def _strip_cursor_herdr_hooks(hooks_obj: dict) -> dict:
+    cleaned: dict = {}
+    for ev, entries in hooks_obj.items():
+        if not isinstance(entries, list):
+            cleaned[ev] = entries
+            continue
+        kept = [
+            entry
+            for entry in entries
+            if not (isinstance(entry, dict) and _is_herdr_keep_hook_cmd(entry.get("command"), "cursor"))
+        ]
+        if kept:
+            cleaned[ev] = kept
+    return cleaned
+
+
+def uninstall_agent_hooks(
+    ledger: dict,
+    rollback: RollbackManager | None = None,
+    *,
+    remove_gemini_cli: bool = True,
+    remove_cursor: bool = True,
+    remove_copilot: bool = True,
+    remove_grok: bool = True,
+) -> None:
+    meta = ledger.get("agentHooks")
+    if not isinstance(meta, dict):
+        return
+    home = Path.home()
+
+    if remove_copilot and meta.get("copilotHookFile"):
+        p = Path(str(meta["copilotHookFile"]))
+        if rollback is not None:
+            rollback.snapshot_file(p)
+        if "copilotHookBackup" in meta:
+            backup_val = meta["copilotHookBackup"]
+            if backup_val == ABSENT:
+                p.unlink(missing_ok=True)
+            else:
+                write_text_atomic(p, str(backup_val))
+        else:
+            p.unlink(missing_ok=True)
+        meta.pop("copilotHookFile", None)
+        meta.pop("copilotHookBackup", None)
+
+    if remove_grok and meta.get("grokHookFile"):
+        p = Path(str(meta["grokHookFile"]))
+        if rollback is not None:
+            rollback.snapshot_file(p)
+        if "grokHookBackup" in meta:
+            backup_val = meta["grokHookBackup"]
+            if backup_val == ABSENT:
+                p.unlink(missing_ok=True)
+            else:
+                write_text_atomic(p, str(backup_val))
+        else:
+            p.unlink(missing_ok=True)
+        meta.pop("grokHookFile", None)
+        meta.pop("grokHookBackup", None)
+
+    if remove_gemini_cli and "geminiSettingsExisted" in meta:
+        settings_path = Path(str(meta.get("geminiSettingsFile") or (home / ".gemini" / "settings.json")))
+        if settings_path.is_file():
+            try:
+                settings = load_json(settings_path, None)
+            except ValueError:
+                settings = None
+            if isinstance(settings, dict) and isinstance(settings.get("hooks"), dict):
+                if rollback is not None:
+                    rollback.snapshot_file(settings_path)
+                cleaned = _strip_gemini_cli_herdr_hooks(settings["hooks"])
+                if cleaned:
+                    settings["hooks"] = cleaned
+                elif not meta.get("geminiSettingsHadHooks", True):
+                    settings.pop("hooks", None)
+                else:
+                    settings["hooks"] = {}
+                if meta.get("geminiSettingsExisted") is False and not settings:
+                    settings_path.unlink(missing_ok=True)
+                else:
+                    if rollback is not None:
+                        write_json_tracked(settings_path, settings, rollback)
+                    else:
+                        write_json(settings_path, settings)
+        meta.pop("geminiSettingsExisted", None)
+        meta.pop("geminiSettingsHadHooks", None)
+        meta.pop("geminiSettingsFile", None)
+
+    if remove_cursor and "cursorHooksExisted" in meta:
+        cursor_path = Path(str(meta.get("cursorHooksFile") or (home / ".cursor" / "hooks.json")))
+        if cursor_path.is_file():
+            try:
+                data = load_json(cursor_path, None)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("hooks"), dict):
+                if rollback is not None:
+                    rollback.snapshot_file(cursor_path)
+                cleaned = _strip_cursor_herdr_hooks(data["hooks"])
+                if cleaned:
+                    data["hooks"] = cleaned
+                else:
+                    data.pop("hooks", None)
+                if not meta.get("cursorHooksHadVersion", True) and data == {"version": 1}:
+                    data.pop("version", None)
+                if meta.get("cursorHooksExisted") is False and not data:
+                    cursor_path.unlink(missing_ok=True)
+                else:
+                    if rollback is not None:
+                        write_json_tracked(cursor_path, data, rollback)
+                    else:
+                        write_json(cursor_path, data)
+        meta.pop("cursorHooksExisted", None)
+        meta.pop("cursorHooksHadVersion", None)
+        meta.pop("cursorHooksFile", None)
+
+    if not meta:
+        ledger.pop("agentHooks", None)
+
+
+def install_agent_hooks(
+    hook_exe: str,
+    has_daemon: bool,
+    mode: str,
+    app_home: Path,
+    ledger: dict,
+    rollback: RollbackManager,
+) -> None:
+    if mode == "off":
+        uninstall_agent_hooks(ledger, rollback)
+        return
+
+    auto_allowed = mode == "on" or (mode == "auto" and is_default_user_app_home(app_home))
+    if not auto_allowed:
+        return
+
+    home = Path.home()
+    meta = ledger.setdefault("agentHooks", {})
+    if not isinstance(meta, dict):
+        meta = {}
+        ledger["agentHooks"] = meta
+
+    # 1. GitHub Copilot CLI (~/.copilot/hooks/herdr-keep.json)
+    if mode == "on" or (home / ".copilot").exists() or bool(shutil.which("copilot")):
+        copilot_path = home / ".copilot" / "hooks" / "herdr-keep.json"
+        rollback.track_dir(home / ".copilot")
+        rollback.track_dir(copilot_path.parent)
+        rollback.snapshot_file(copilot_path)
+        if "copilotHookBackup" not in meta:
+            meta["copilotHookBackup"] = (
+                copilot_path.read_text(encoding="utf-8") if copilot_path.is_file() else ABSENT
+            )
+        desired_copilot = {
+            "version": 1,
+            "hooks": {
+                ev: [
+                    {
+                        "type": "command",
+                        "command": _agent_hook_cmd(hook_exe, has_daemon, "copilot", arg_ev),
+                        "timeoutSec": 5,
+                    }
+                ]
+                for ev, arg_ev in _COPILOT_HOOK_EVENTS
+            },
+        }
+        cur_copilot = None
+        if copilot_path.is_file():
+            try:
+                cur_copilot = load_json(copilot_path, None)
+            except ValueError:
+                cur_copilot = None
+        if cur_copilot != desired_copilot:
+            write_json_tracked(copilot_path, desired_copilot, rollback)
+        meta["copilotHookFile"] = str(copilot_path)
+
+    # 2. Grok CLI (~/.grok/hooks/herdr-keep.json — Grok has native OSC 7501; hook captures session ID)
+    if (
+        mode == "on"
+        or (home / ".grok").exists()
+        or bool(shutil.which("grok"))
+        or (home / ".grok" / "bin" / "grok").is_file()
+    ):
+        grok_path = home / ".grok" / "hooks" / "herdr-keep.json"
+        rollback.track_dir(home / ".grok")
+        rollback.track_dir(grok_path.parent)
+        rollback.snapshot_file(grok_path)
+        if "grokHookBackup" not in meta:
+            meta["grokHookBackup"] = (
+                grok_path.read_text(encoding="utf-8") if grok_path.is_file() else ABSENT
+            )
+        desired_grok = {
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _agent_hook_cmd(hook_exe, has_daemon, "grok"),
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        cur_grok = None
+        if grok_path.is_file():
+            try:
+                cur_grok = load_json(grok_path, None)
+            except ValueError:
+                cur_grok = None
+        if cur_grok != desired_grok:
+            write_json_tracked(grok_path, desired_grok, rollback)
+        meta["grokHookFile"] = str(grok_path)
+
+    # 3. Gemini CLI (~/.gemini/settings.json — distinct from agy's ~/.gemini/config/hooks.json)
+    gemini_settings_path = home / ".gemini" / "settings.json"
+    if mode == "on" or gemini_settings_path.is_file() or bool(shutil.which("gemini")):
+        existed = gemini_settings_path.is_file()
+        try:
+            settings = load_json(gemini_settings_path, {}) if existed else {}
+        except ValueError:
+            settings = None
+        if isinstance(settings, dict):
+            rollback.track_dir(gemini_settings_path.parent)
+            rollback.snapshot_file(gemini_settings_path)
+            if "geminiSettingsExisted" not in meta:
+                meta["geminiSettingsExisted"] = existed
+            if "geminiSettingsHadHooks" not in meta:
+                meta["geminiSettingsHadHooks"] = "hooks" in settings
+            meta["geminiSettingsFile"] = str(gemini_settings_path)
+            raw_hooks = settings.get("hooks") if isinstance(settings.get("hooks"), dict) else {}
+            next_hooks = _strip_gemini_cli_herdr_hooks(dict(raw_hooks))
+            for ev, arg_ev in _GEMINI_CLI_HOOK_EVENTS:
+                arr = list(next_hooks.get(ev, [])) if isinstance(next_hooks.get(ev), list) else []
+                arr.append(
+                    {
+                        "hooks": [
+                            {
+                                "name": "herdr-keep",
+                                "type": "command",
+                                "command": _agent_hook_cmd(hook_exe, has_daemon, "gemini", arg_ev),
+                                "timeout": 5000,
+                            }
+                        ]
+                    }
+                )
+                next_hooks[ev] = arr
+            if settings.get("hooks") != next_hooks:
+                settings["hooks"] = next_hooks
+                write_json_tracked(gemini_settings_path, settings, rollback)
+
+    # 4. Cursor CLI (~/.cursor/hooks.json)
+    cursor_path = home / ".cursor" / "hooks.json"
+    if mode == "on" or cursor_path.is_file() or (home / ".cursor").exists() or bool(shutil.which("cursor-agent")):
+        existed = cursor_path.is_file()
+        try:
+            data = load_json(cursor_path, {}) if existed else {}
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            rollback.track_dir(cursor_path.parent)
+            rollback.snapshot_file(cursor_path)
+            if "cursorHooksExisted" not in meta:
+                meta["cursorHooksExisted"] = existed
+            if "cursorHooksHadVersion" not in meta:
+                meta["cursorHooksHadVersion"] = "version" in data
+            meta["cursorHooksFile"] = str(cursor_path)
+            had_version = "version" in data
+            raw_hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+            next_hooks = _strip_cursor_herdr_hooks(dict(raw_hooks))
+            for ev, arg_ev in _CURSOR_HOOK_EVENTS:
+                arr = list(next_hooks.get(ev, [])) if isinstance(next_hooks.get(ev), list) else []
+                arr.append(
+                    {
+                        "command": _agent_hook_cmd(hook_exe, has_daemon, "cursor", arg_ev),
+                        "timeout": 5,
+                    }
+                )
+                next_hooks[ev] = arr
+            next_data = dict(data)
+            if not had_version:
+                next_data["version"] = 1
+            next_data["hooks"] = next_hooks
+            if next_data != data:
+                write_json_tracked(cursor_path, next_data, rollback)
+
+    if not meta:
+        ledger.pop("agentHooks", None)
 
 
 GIT_HOOK_NAME = "herdr-keep-pending-pr"
@@ -1357,7 +1714,13 @@ def main() -> int:
         "--gemini-hooks",
         choices=("auto", "on", "off"),
         default="auto",
-        help="Install ~/.gemini/config/hooks.json integration: auto (default, only default app-home when Gemini/agy detected), on, or off",
+        help="Install ~/.gemini/config/hooks.json integration for agy: auto (default, only default app-home when agy/Gemini dir detected), on, or off",
+    )
+    parser.add_argument(
+        "--agent-hooks",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Install non-invasive global hook configs for detected Copilot, Grok, Gemini CLI, and Cursor CLIs: auto (default, only default app-home), on, or off",
     )
     parser.add_argument(
         "--git-hooks",
@@ -2127,6 +2490,8 @@ def main() -> int:
                 if gemini_hooks.get("herdr-session") != desired_herdr_session:
                     gemini_hooks["herdr-session"] = desired_herdr_session
                     write_json_tracked(gemini_hooks_path, gemini_hooks, rollback)
+
+        install_agent_hooks(hook_exe, has_daemon, args.agent_hooks, app_home, ledger, rollback)
 
         # 4b. pre-push hook file that Herdr-launched agents include through GIT_CONFIG_* (never the global config)
         git_hook_warning = None

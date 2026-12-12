@@ -25,6 +25,7 @@ from install import (  # noqa: E402
     preserve_legacy_recovery_candidate,
     remove_durable_preview_backup,
     restore_layout_preview_backup,
+    uninstall_agent_hooks,
     write_owner_only_json_atomic,
 )
 
@@ -379,8 +380,10 @@ def main() -> int:
                 else:
                     write_json(codex_hooks_path, codex_hooks)
 
+    uninstall_agent_hooks(ledger)
+
     if args.daemon_only:
-        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted", "gitHookFile", "gitHookInclude", "gitConfigCreated"):
+        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted", "agentHooks", "gitHookFile", "gitHookInclude", "gitConfigCreated"):
             ledger.pop(k, None)
         if ledger.get("mods"):
             write_json(ledger_path, ledger)

@@ -69,6 +69,7 @@ interface AgentCatalogJson {
     id: string;
     name: string;
     bin: string;
+    extraBins?: string[];
     icon: string;
     tint: boolean;
     color: string | null;
@@ -80,7 +81,7 @@ interface AgentCatalogJson {
     title: { prefixes: string[]; genericTokens: string[] };
     launchArgs: string[];
     resumeArgs?: string[];
-    program: Record<string, unknown> & { key: string; order?: number };
+    program?: Record<string, unknown> & { key: string; order?: number };
   }>;
 }
 
@@ -135,11 +136,13 @@ function syncAgentArtifacts(): void {
     id: a.id,
     name: a.name,
     bin: a.bin,
+    extraBins: a.extraBins || [],
     icon: a.icon,
     tint: a.tint,
     color: a.color,
     settingsOrder: a.settingsOrder,
     detect: a.detect,
+    title: a.title,
     launchArgs: a.launchArgs,
   }));
 
@@ -155,15 +158,22 @@ function syncAgentArtifacts(): void {
     "  commands: readonly string[];",
     "}",
     "",
+    "export interface AgentCatalogTitle {",
+    "  prefixes: readonly string[];",
+    "  genericTokens: readonly string[];",
+    "}",
+    "",
     "export interface AgentCatalogEntry {",
     "  id: string;",
     "  name: string;",
     "  bin: string;",
+    "  extraBins: readonly string[];",
     "  icon: string;",
     "  tint: boolean;",
     "  color: string | null;",
     "  settingsOrder: number;",
     "  detect: AgentCatalogDetect;",
+    "  title: AgentCatalogTitle;",
     "  launchArgs: readonly string[];",
     "}",
     "",
@@ -176,11 +186,20 @@ function syncAgentArtifacts(): void {
     "export const AGENT_SETTINGS_ROWS: ReadonlyArray<{ key: string; name: string }> = " +
       `${formatTsValue(settingsRows)};`,
     "",
-    "function matchesCommandBoundary(lower: string, leaf: string, cmd: string): boolean {",
+    "function normalizeCmdTokenLeaf(rawTok: string): string {",
+    '  const unquoted = rawTok.replace(/^["\']|["\']$/g, "");',
+    '  const leaf = (unquoted.split(/[\\\\/]/).pop() || unquoted).replace(/\\.(exe|cmd|bat|ps1)$/i, "");',
+    "  return leaf;",
+    "}",
+    "",
+    "function matchesCommandBoundary(lower: string, _leaf: string, cmd: string): boolean {",
     "  if (!cmd) return false;",
-    "  if (lower === cmd || leaf === cmd) return true;",
-    "  if (lower.startsWith(`${" + "cmd} `) || lower.endsWith(` ${" + "cmd}`)) return true;",
-    "  return lower.includes(`/${" + "cmd}`) || lower.includes(`\\\\${" + "cmd}`) || lower.includes(` ${" + "cmd} `);",
+    "  const target = cmd.toLowerCase();",
+    "  for (const rawTok of lower.split(/\\s+/)) {",
+    "    if (!rawTok) continue;",
+    "    if (normalizeCmdTokenLeaf(rawTok) === target) return true;",
+    "  }",
+    "  return false;",
     "}",
     "",
     "export function detectAgentKindFromCatalog(raw: unknown): string | null {",
@@ -191,6 +210,8 @@ function syncAgentArtifacts(): void {
     "  const leaf = s.split(/[\\\\/]/).pop() || s;",
     "  for (const entry of AGENT_CATALOG) {",
     "    if (entry.detect.substrings.some((sub) => sub && s.includes(sub))) return entry.id;",
+    "  }",
+    "  for (const entry of AGENT_CATALOG) {",
     "    if (entry.detect.commands.some((cmd) => matchesCommandBoundary(s, leaf, cmd))) return entry.id;",
     "  }",
     "  return null;",
@@ -209,6 +230,9 @@ function syncAgentArtifacts(): void {
 
   const orderedPrograms = [...catalog.agents]
     .map((a, idx) => ({ idx, program: a.program }))
+    .filter((item): item is { idx: number; program: Record<string, unknown> & { key: string; order?: number } } =>
+      Boolean(item.program)
+    )
     .sort((a, b) => (a.program.order ?? a.idx) - (b.program.order ?? b.idx));
   const programsObj: Record<string, Record<string, unknown>> = {};
   for (const { program } of orderedPrograms) {

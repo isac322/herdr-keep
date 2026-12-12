@@ -130,22 +130,25 @@ pub fn evaluate_preflight(
             .any(|a| a.agent == target_agent && a.installed);
         if !same_installed {
             if cross_agent_fallback {
-                if let Some(alt) = target_agents.iter().find(|a| a.installed) {
-                    target_agent = alt.agent.clone();
-                    will_fallback = true;
+                if let Some(alt) = crate::workers::handoff::agents::pick_handoff_fallback_agent(
+                    &target_agents,
+                    &target_agent,
+                ) {
                     fallback_reason = Some(format!(
                         "{} not installed on target → switching to {} via HANDOFF.md",
-                        agent, alt.agent
+                        agent, alt
                     ));
                     issues.push(HandoffIssue {
                         severity: "info".into(),
                         code: "cross_agent_fallback".into(),
-                        title: format!("Using {} on target via HANDOFF.md", alt.agent),
+                        title: format!("Using {} on target via HANDOFF.md", alt),
                         detail: format!(
                             "{} is unavailable on @{}; context will continue cleanly via HANDOFF.md.",
                             agent, target_machine
                         ),
                     });
+                    target_agent = alt;
+                    will_fallback = true;
                 } else {
                     target_agent = "shell".into();
                     will_fallback = true;
@@ -164,6 +167,52 @@ pub fn evaluate_preflight(
                             .into(),
                 });
             }
+        }
+    }
+
+    if target_agent != "shell" && !crate::domain::agents::supports_handoff_prompt(&target_agent) {
+        if cross_agent_fallback {
+            if let Some(alt) = crate::workers::handoff::agents::pick_handoff_fallback_agent(
+                &target_agents,
+                &target_agent,
+            ) {
+                let prev = target_agent.clone();
+                fallback_reason = Some(format!(
+                    "{} does not accept a startup handoff prompt → switching to {} via HANDOFF.md",
+                    prev, alt
+                ));
+                issues.push(HandoffIssue {
+                    severity: "info".into(),
+                    code: "cross_agent_fallback".into(),
+                    title: format!("Using {} on target via HANDOFF.md", alt),
+                    detail: format!(
+                        "{} cannot take an automatic startup prompt on @{}; switching to {}.",
+                        prev, target_machine, alt
+                    ),
+                });
+                target_agent = alt;
+                will_fallback = true;
+            } else {
+                let prev = target_agent.clone();
+                target_agent = "shell".into();
+                will_fallback = true;
+                fallback_reason = Some(format!(
+                    "{} does not accept a startup handoff prompt → continuing with shell + HANDOFF.md",
+                    prev
+                ));
+            }
+        } else {
+            issues.push(HandoffIssue {
+                severity: "block".into(),
+                code: "target_agent_no_handoff_prompt".into(),
+                title: format!(
+                    "{} cannot receive a startup HANDOFF.md prompt automatically",
+                    target_agent
+                ),
+                detail:
+                    "Choose a target agent that supports initial handoff prompts or enable cross-agent fallback."
+                        .into(),
+            });
         }
     }
 
@@ -299,5 +348,95 @@ pub fn evaluate_preflight(
         reuse_worktree,
         issues,
         gitignored_candidates,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_peer(agents: &[(&str, bool)]) -> PeerStatusInfo {
+        PeerStatusInfo {
+            core_id: "core-b".into(),
+            name: "peer-b".into(),
+            target: "ssh://peer-b".into(),
+            state: "connected".into(),
+            os: Some("linux".into()),
+            installed_agents: Some(
+                agents
+                    .iter()
+                    .map(|(agent, installed)| AgentRuntimeInfo {
+                        agent: (*agent).into(),
+                        installed: *installed,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preflight_handles_promptless_target_agent_by_fallback_setting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = mk_peer(&[("kimi", true), ("claude", true)]);
+
+        let blocked = evaluate_preflight(
+            "tab_1",
+            "local",
+            "peer-b",
+            Some(&peer),
+            "linux",
+            tmp.path(),
+            "kimi",
+            "full_context",
+            "keep",
+            "working_tree",
+            false,
+            Some("kimi"),
+            false,
+            0,
+            &[],
+            tmp.path().to_string_lossy().into_owned(),
+            false,
+            None,
+            &[],
+            &[],
+        );
+        assert!(!blocked.can_move);
+        assert!(blocked
+            .issues
+            .iter()
+            .any(|i| i.code == "target_agent_no_handoff_prompt"));
+
+        let fallback = evaluate_preflight(
+            "tab_1",
+            "local",
+            "peer-b",
+            Some(&peer),
+            "linux",
+            tmp.path(),
+            "kimi",
+            "full_context",
+            "keep",
+            "working_tree",
+            true,
+            Some("kimi"),
+            false,
+            0,
+            &[],
+            tmp.path().to_string_lossy().into_owned(),
+            false,
+            None,
+            &[],
+            &[],
+        );
+        assert!(fallback.can_move);
+        assert_eq!(fallback.target_agent, "claude");
+        assert!(fallback.will_fallback);
+        assert!(fallback
+            .issues
+            .iter()
+            .any(|i| i.code == "cross_agent_fallback"));
     }
 }

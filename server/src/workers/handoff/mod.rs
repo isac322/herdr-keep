@@ -1428,8 +1428,13 @@ impl HandoffManager {
         )
         .ok_or_else(|| {
             format!(
-                "Target machine {} does not have agent '{}' installed and cross-agent fallback is disabled",
-                dst_machine, view.agent
+                "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts, and cross-agent fallback is disabled",
+                dst_machine,
+                req.target_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&view.agent),
             )
         })?;
 

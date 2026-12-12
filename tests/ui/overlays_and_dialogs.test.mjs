@@ -1088,13 +1088,33 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
       // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
       const setIds = collectIds(agTabTree);
+      for (const expectedId of [
+        "claude",
+        "codex",
+        "pi",
+        "opencode",
+        "cursor",
+        "copilot",
+        "amp",
+        "gemini",
+        "grok",
+        "agy",
+        "omp",
+        "omo",
+        "crush",
+        "dsh-tui",
+        "goose",
+        "hermes",
+        "kimi",
+        "kiro",
+        "pig",
+        "qoder",
+      ]) {
+        assert.ok(setIds.includes(`set-ag-tile-${expectedId}`), `System CLI Agents renders tile for ${expectedId}`);
+      }
       assert.ok(
-        setIds.includes("set-ag-tile-claude") &&
-          setIds.includes("set-ag-tile-codex") &&
-          setIds.includes("set-ag-tile-agy") &&
-          setIds.includes("set-ag-tile-omp") &&
-          setIds.includes("set-ag-tile-omo"),
-        "System CLI Agents renders 5-column lattice tiles for catalog agents"
+        !setIds.includes("set-ag-grid-scroll"),
+        "System CLI Agents renders 20 built-in agents as static 5x4 lattice without scroll wrapper"
       );
       // Click toggles pin on installed agent, keeps 0-leak grid scroll on 25 agents (> 4 rows)
       clickElement(agTabTree, "set-ag-tile-claude");

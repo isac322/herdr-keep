@@ -60,13 +60,169 @@
       }
     },
     {
+      "id": "pi",
+      "name": "Pi",
+      "bin": "pi",
+      "icon": "harness-pi",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 30,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["pi-coding-agent"],
+        "commands": ["pi"]
+      },
+      "title": {
+        "prefixes": ["pi", "π"],
+        "genericTokens": ["pi"]
+      },
+      "launchArgs": ["pi"],
+      "resumeArgs": ["pi", "--session", "{sid}"]
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "bin": "opencode",
+      "extraBins": ["opencode2"],
+      "icon": "harness-opencode",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 40,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["--prompt", "{prompt}"],
+      "detect": {
+        "substrings": [],
+        "commands": ["opencode", "opencode2"]
+      },
+      "title": {
+        "prefixes": ["opencode"],
+        "genericTokens": ["opencode"]
+      },
+      "launchArgs": ["opencode"],
+      "resumeArgs": ["opencode", "--session", "{sid}"]
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "bin": "cursor-agent",
+      "icon": "harness-cursor",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 50,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["cursor-agent"],
+        "commands": ["cursor-agent"]
+      },
+      "title": {
+        "prefixes": ["cursor-agent", "cursor"],
+        "genericTokens": ["cursor-agent", "cursor"]
+      },
+      "launchArgs": ["cursor-agent"],
+      "resumeArgs": ["cursor-agent", "--resume", "{sid}"]
+    },
+    {
+      "id": "copilot",
+      "name": "Copilot",
+      "bin": "copilot",
+      "icon": "harness-copilot",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 60,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["-i", "{prompt}"],
+      "detect": {
+        "substrings": ["github-copilot", "@github/copilot"],
+        "commands": ["copilot"]
+      },
+      "title": {
+        "prefixes": ["copilot"],
+        "genericTokens": ["copilot", "github copilot"]
+      },
+      "launchArgs": ["copilot"],
+      "resumeArgs": ["copilot", "--resume={sid}"]
+    },
+    {
+      "id": "amp",
+      "name": "Amp",
+      "bin": "amp",
+      "icon": "harness-amp",
+      "tint": false,
+      "color": "#f34e3f",
+      "settingsOrder": 70,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["@sourcegraph/amp", "@ampcode/cli"],
+        "commands": ["amp"]
+      },
+      "title": {
+        "prefixes": ["amp"],
+        "genericTokens": ["amp"]
+      },
+      "launchArgs": ["amp"],
+      "resumeArgs": ["amp", "threads", "continue", "{sid}"]
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "bin": "gemini",
+      "icon": "harness-gemini",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 80,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["-i", "{prompt}"],
+      "detect": {
+        "substrings": ["@google/gemini-cli", "gemini-cli"],
+        "commands": ["gemini"]
+      },
+      "title": {
+        "prefixes": ["gemini"],
+        "genericTokens": ["gemini", "gemini cli", "google gemini"]
+      },
+      "launchArgs": ["gemini"],
+      "resumeArgs": ["gemini", "--resume", "{sid}"]
+    },
+    {
+      "id": "grok",
+      "name": "Grok",
+      "bin": "grok",
+      "extraBins": ["gork"],
+      "icon": "harness-grok",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 90,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["grok-build", ".grok/bin/", "\\.grok\\bin\\"],
+        "commands": ["grok", "gork"]
+      },
+      "title": {
+        "prefixes": ["grok"],
+        "genericTokens": ["grok"]
+      },
+      "launchArgs": ["grok"],
+      "resumeArgs": ["grok", "--resume", "{sid}"]
+    },
+    {
       "id": "agy",
       "name": "Antigravity",
       "bin": "agy",
       "icon": "harness-antigravity.png",
       "tint": false,
       "color": "#60a5fa",
-      "settingsOrder": 30,
+      "settingsOrder": 100,
       "handoffNative": false,
       "handoffFallbackOrder": null,
       "handoffPromptArgs": ["-i", "{prompt}"],
@@ -93,7 +249,7 @@
       "icon": "harness-omp.png",
       "tint": false,
       "color": "#9b4dff",
-      "settingsOrder": 40,
+      "settingsOrder": 110,
       "handoffNative": true,
       "handoffFallbackOrder": 30,
       "handoffPromptArgs": ["{prompt}"],
@@ -120,17 +276,17 @@
       "icon": "omo-native",
       "tint": true,
       "color": null,
-      "settingsOrder": 50,
+      "settingsOrder": 120,
       "handoffNative": true,
       "handoffFallbackOrder": 40,
       "handoffPromptArgs": ["{prompt}"],
       "detect": {
-        "substrings": ["oh-my-openagent", "oh-my-opencode", "omo-native", "opencode"],
+        "substrings": ["oh-my-openagent", "oh-my-opencode", "omo-native"],
         "commands": ["omo"]
       },
       "title": {
-        "prefixes": ["omo", "opencode"],
-        "genericTokens": ["omo", "omo-native", "opencode"]
+        "prefixes": ["omo"],
+        "genericTokens": ["omo", "omo-native"]
       },
       "launchArgs": ["omo"],
       "program": {
@@ -142,6 +298,184 @@
         "match": ["omo", "oh-my-opencode", "oh-my-openagent"],
         "run": ["omo"]
       }
+    },
+    {
+      "id": "crush",
+      "name": "Crush",
+      "bin": "crush",
+      "icon": "harness-crush",
+      "tint": false,
+      "color": "#ff6daa",
+      "settingsOrder": 130,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["@charmland/crush"],
+        "commands": ["crush"]
+      },
+      "title": {
+        "prefixes": ["crush"],
+        "genericTokens": ["crush"]
+      },
+      "launchArgs": ["crush"],
+      "resumeArgs": ["crush", "--session", "{sid}"]
+    },
+    {
+      "id": "dsh-tui",
+      "name": "DeepSeek Harness",
+      "bin": "dsh-tui",
+      "extraBins": ["dst"],
+      "icon": "harness-dsh-tui",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 140,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["--", "{prompt}"],
+      "detect": {
+        "substrings": ["@deepseek-harness-tui/dsh-tui"],
+        "commands": ["dsh-tui", "dst"]
+      },
+      "title": {
+        "prefixes": ["dsh-tui", "dst"],
+        "genericTokens": ["dsh-tui", "deepseek harness"]
+      },
+      "launchArgs": ["dsh-tui"],
+      "resumeArgs": ["dsh-tui", "--resume", "{sid}"]
+    },
+    {
+      "id": "goose",
+      "name": "goose",
+      "bin": "goose",
+      "icon": "harness-goose",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 150,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["session", "--system", "{prompt}"],
+      "detect": {
+        "substrings": [],
+        "commands": ["goose"]
+      },
+      "title": {
+        "prefixes": ["goose"],
+        "genericTokens": ["goose"]
+      },
+      "launchArgs": ["goose"],
+      "resumeArgs": ["goose", "session", "--resume", "--session-id", "{sid}"]
+    },
+    {
+      "id": "hermes",
+      "name": "Hermes",
+      "bin": "hermes",
+      "icon": "harness-hermes",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 160,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["hermes-agent"],
+        "commands": ["hermes"]
+      },
+      "title": {
+        "prefixes": ["hermes"],
+        "genericTokens": ["hermes"]
+      },
+      "launchArgs": ["hermes"],
+      "resumeArgs": ["hermes", "--resume", "{sid}"]
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "bin": "kimi",
+      "icon": "harness-kimi",
+      "tint": true,
+      "color": "#1783ff",
+      "settingsOrder": 170,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": [],
+      "detect": {
+        "substrings": ["kimi-code", "kimicodecli", ".kimi-code/bin/", "\\.kimi-code\\bin\\"],
+        "commands": ["kimi"]
+      },
+      "title": {
+        "prefixes": ["kimi"],
+        "genericTokens": ["kimi"]
+      },
+      "launchArgs": ["kimi"],
+      "resumeArgs": ["kimi", "--session", "{sid}"]
+    },
+    {
+      "id": "kiro",
+      "name": "Kiro",
+      "bin": "kiro-cli",
+      "icon": "harness-kiro",
+      "tint": false,
+      "color": "#9046ff",
+      "settingsOrder": 180,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["chat", "{prompt}"],
+      "detect": {
+        "substrings": ["kiro-cli"],
+        "commands": ["kiro-cli"]
+      },
+      "title": {
+        "prefixes": ["kiro-cli", "kiro"],
+        "genericTokens": ["kiro-cli", "kiro"]
+      },
+      "launchArgs": ["kiro-cli"],
+      "resumeArgs": ["kiro-cli", "chat", "--resume-id", "{sid}"]
+    },
+    {
+      "id": "pig",
+      "name": "PiG",
+      "bin": "pig",
+      "icon": "harness-pig",
+      "tint": false,
+      "color": "#48a381",
+      "settingsOrder": 190,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["{prompt}"],
+      "detect": {
+        "substrings": ["@pi-in-go/pig"],
+        "commands": ["pig"]
+      },
+      "title": {
+        "prefixes": ["pig"],
+        "genericTokens": ["pig"]
+      },
+      "launchArgs": ["pig"],
+      "resumeArgs": ["pig", "--session", "{sid}"]
+    },
+    {
+      "id": "qoder",
+      "name": "Qoder",
+      "bin": "qodercli",
+      "extraBins": ["qoder"],
+      "icon": "harness-qoder",
+      "tint": true,
+      "color": null,
+      "settingsOrder": 200,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["-i", "{prompt}"],
+      "detect": {
+        "substrings": ["@qoder-ai/qodercli", "qodercli"],
+        "commands": ["qodercli", "qoder"]
+      },
+      "title": {
+        "prefixes": ["qoder", "qodercli"],
+        "genericTokens": ["qoder", "qodercli"]
+      },
+      "launchArgs": ["qodercli"],
+      "resumeArgs": ["qodercli", "--resume", "{sid}"]
     }
   ]
 }

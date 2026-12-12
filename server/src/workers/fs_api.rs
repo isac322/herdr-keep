@@ -11,7 +11,6 @@ use crate::workers::git_cmd::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1132,43 +1131,16 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
 
 pub fn probe_agents() -> Value {
     let mut found = Vec::new();
-    let path_var = env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+    let mut agent_bins = BTreeMap::new();
     for entry in crate::domain::agents::all_agents() {
-        let k = entry.bin.as_str();
-        #[cfg(unix)]
-        let ok = dirs.iter().any(|d| d.join(k).is_file())
-            || home_dir().join(".local/bin").join(k).is_file()
-            || home_dir().join(".nix-profile/bin").join(k).is_file()
-            || env::var("USER")
-                .ok()
-                .filter(|u| !u.is_empty())
-                .map(|u| {
-                    PathBuf::from("/etc/profiles/per-user")
-                        .join(u)
-                        .join("bin")
-                        .join(k)
-                        .is_file()
-                })
-                .unwrap_or(false)
-            || Path::new("/opt/homebrew/bin").join(k).is_file()
-            || Path::new("/usr/local/bin").join(k).is_file();
-        #[cfg(windows)]
-        let ok = {
-            let exe = format!("{k}.exe");
-            let cmd = format!("{k}.cmd");
-            let bat = format!("{k}.bat");
-            let cands = [k, exe.as_str(), cmd.as_str(), bat.as_str()];
-            dirs.iter()
-                .any(|d| cands.iter().any(|c| d.join(c).is_file()))
-                || home_dir().join(".local/bin").join(&exe).is_file()
-        };
-        if ok {
+        if let Some(resolved) = crate::domain::agents::resolve_agent_executable(entry) {
             found.push(entry.id.clone());
+            agent_bins.insert(entry.id.clone(), resolved);
         }
     }
     json!({
         "agents": found,
+        "agentBins": agent_bins,
         "home": clean_display_path(&home_dir()),
     })
 }
@@ -2009,20 +1981,26 @@ pub fn prepare_thread_workspace(
     let claude_plugin_dir = app_home.join("agent-hooks/claude-plugin");
     let has_claude_plugin = claude_plugin_dir.is_dir();
     let argv: Option<Vec<String>> = match agent.unwrap_or("") {
-        "claude" => Some(if has_claude_plugin {
-            vec![
-                "claude".into(),
-                "--plugin-dir".into(),
-                clean_display_path(&claude_plugin_dir),
-            ]
-        } else {
-            vec!["claude".into()]
-        }),
+        "claude" => {
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("claude");
+            Some(if has_claude_plugin {
+                vec![
+                    bin,
+                    "--plugin-dir".into(),
+                    clean_display_path(&claude_plugin_dir),
+                ]
+            } else {
+                vec![bin]
+            })
+        }
         "codex" => Some(
-            ["codex".to_string(), "--no-daemon".to_string()]
-                .into_iter()
-                .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
-                .collect(),
+            [
+                crate::domain::agents::resolve_agent_executable_or_bin("codex"),
+                "--no-daemon".to_string(),
+            ]
+            .into_iter()
+            .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
+            .collect(),
         ),
         other => crate::domain::agents::default_launch_args(other),
     };

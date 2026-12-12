@@ -3776,13 +3776,17 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
     let plugin_dir = clean_display_path(&plugin_dir_path);
 
     let agent_argv: Option<Vec<String>> = match agent {
-        "agy" => Some(if !sid.is_empty() {
-            vec!["agy".into(), "--conversation".into(), sid.into()]
-        } else {
-            vec!["agy".into(), "--continue".into()]
-        }),
+        "agy" => {
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("agy");
+            Some(if !sid.is_empty() {
+                vec![bin, "--conversation".into(), sid.into()]
+            } else {
+                vec![bin, "--continue".into()]
+            })
+        }
         "claude" => {
-            let mut v = vec!["claude".into()];
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("claude");
+            let mut v = vec![bin];
             if has_plugin_dir {
                 v.push("--plugin-dir".into());
                 v.push(plugin_dir);
@@ -3794,7 +3798,8 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
             Some(v)
         }
         "codex" => {
-            let mut v = vec!["codex".into(), "--no-daemon".into()];
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("codex");
+            let mut v = vec![bin, "--no-daemon".into()];
             v.extend(crate::workers::pending_prs::codex_git_hook_args(app_home));
             if !sid.is_empty() {
                 v.push("resume".into());
@@ -3802,16 +3807,22 @@ pub fn build_resume_command(snapshot: &SessionSnapshot, app_home: &Path) -> Vec<
             }
             Some(v)
         }
-        "omp" => Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-            vec!["omp".into(), format!("--resume={}", sfile)]
-        } else {
-            vec!["omp".into()]
-        }),
-        "omo" => Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
-            vec!["omo".into(), "--session".into(), sfile.into()]
-        } else {
-            vec!["omo".into()]
-        }),
+        "omp" => {
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("omp");
+            Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
+                vec![bin, format!("--resume={}", sfile)]
+            } else {
+                vec![bin]
+            })
+        }
+        "omo" => {
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("omo");
+            Some(if snapshot.transcript_file_exists && !sfile.is_empty() {
+                vec![bin, "--session".into(), sfile.into()]
+            } else {
+                vec![bin]
+            })
+        }
         other => crate::domain::agents::default_resume_args(
             other,
             sid,

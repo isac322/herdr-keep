@@ -1658,7 +1658,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.settings = prevHostSettings;
   }
   assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
+  assert.equal(core.detectAgentKind("oh-my-opencode"), "omo");
   assert.equal(core.detectAgentKind("omo"), "omo");
+  assert.equal(core.detectAgentKind("opencode"), "opencode");
+  assert.equal(core.detectAgentKind("opencode2"), "opencode");
+  assert.equal(core.detectAgentKind("/data/gemini/antigravity"), "agy");
+  assert.equal(core.detectAgentKind("gemini"), "gemini");
+  assert.equal(core.detectAgentKind("/root/.grok/bin/agent"), "grok");
+  assert.equal(core.detectAgentKind("C:\\Users\\alice\\.grok\\bin\\agent.exe"), "grok");
+  assert.equal(core.detectAgentKind("cursor-agent"), "cursor");
+  assert.equal(core.detectAgentKind("opencode.exe"), "opencode");
+  assert.equal(core.detectAgentKind("/usr/local/bin/pig"), "pig");
+  assert.equal(core.detectAgentKind("C:\\bin\\pig.exe"), "pig");
+  assert.equal(core.detectAgentKind("/home/pi/project/zsh"), null);
+  assert.equal(core.cleanHarnessTitle("cursor-agent: fix bug"), "fix bug");
+  assert.equal(core.cleanHarnessTitle("kiro-cli: fix bug"), "fix bug");
   assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
   assert.equal(core.detectAgentKind("strategy"), null, "command boundary guard must not misclassify strategy as agy");
   assert.equal(
@@ -1669,6 +1683,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   const agentsCatalog = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "protocol", "agents.json"), "utf8"));
   const programsKeep = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
+  assert.equal(agentsCatalog.agents.length, 20, "protocol/agents.json must define all 20 official agents");
   assert.deepEqual(
     [...core.AGENT_IDS],
     agentsCatalog.agents.map((a) => a.id),
@@ -1693,13 +1708,27 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.AGENT_DEFS[a.id].name, a.name);
     assert.equal(core.AGENT_DEFS[a.id].tint, a.tint);
     assert.equal(core.AGENT_DEFS[a.id].color, a.color);
-    const { key, order: _ord, ...expectedProg } = a.program;
-    assert.equal(
-      JSON.stringify(programsKeep.programs[key]),
-      JSON.stringify(expectedProg),
-      `programs.keep.json parity for ${key}`
-    );
+    const relIcon = a.icon.includes(".") ? a.icon : `${a.icon}.svg`;
+    const iconFile = path.join(REPO_ROOT, "src", "icons", relIcon);
+    assert.ok(fs.existsSync(iconFile), `Missing icon asset ${iconFile} for ${a.id}`);
+    if (relIcon.endsWith(".svg")) {
+      const svgTxt = fs.readFileSync(iconFile, "utf8");
+      assert.ok(svgTxt.includes("<svg") && svgTxt.includes("viewBox="), `${relIcon} must be valid SVG with viewBox`);
+      assert.ok(!/<script|<foreignObject/i.test(svgTxt), `${relIcon} must not contain script/foreignObject`);
+      if (a.tint) {
+        assert.ok(svgTxt.includes("currentColor"), `${relIcon} with tint=true must use currentColor`);
+      }
+    }
+    if (a.program) {
+      const { key, order: _ord, ...expectedProg } = a.program;
+      assert.equal(
+        JSON.stringify(programsKeep.programs[key]),
+        JSON.stringify(expectedProg),
+        `programs.keep.json parity for ${key}`
+      );
+    }
   }
+  assert.equal(Object.keys(programsKeep.programs).length, 5, "programs.keep.json holds only keep's 5 custom overrides");
 
   // D5: Fast directory listing over daemon WebSocket RPC on 2,500 files + 10 subdirs
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fast-list-"));
@@ -2320,12 +2349,27 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       host.rpcHandler = async () => ({});
     }
 
-    // Verify all 5 official harness icon assets exist on disk and OmO SVG uses valid currentColor artwork
+    // Verify all official harness icon assets exist on disk and OmO SVG uses valid currentColor artwork
     for (const rel of [
       "harness-antigravity.png",
       "harness-omp.png",
       "harness-claude.svg",
       "harness-codex.svg",
+      "harness-pi.svg",
+      "harness-opencode.svg",
+      "harness-cursor.svg",
+      "harness-copilot.svg",
+      "harness-amp.svg",
+      "harness-gemini.svg",
+      "harness-grok.svg",
+      "harness-crush.svg",
+      "harness-dsh-tui.svg",
+      "harness-goose.svg",
+      "harness-hermes.svg",
+      "harness-kimi.svg",
+      "harness-kiro.svg",
+      "harness-pig.svg",
+      "harness-qoder.svg",
       "omo-native.svg",
     ]) {
       const fp = path.join(REPO_ROOT, "src/icons", rel);
@@ -11147,7 +11191,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         });
         const norm = (v) => JSON.parse(JSON.stringify(v));
         const roList = core.resolveMachineAgentCatalog("gpu-ro", [], [], { reconcile: false });
-        assert.equal(roList.length, 5, "Catalog includes all 5 manifest agents by default");
+        assert.equal(roList.length, 20, "Catalog includes all 20 manifest agents by default");
+        const resolvedBinsList = core.resolveMachineAgentCatalog("gpu-ro", [], ["opencode", "grok"], {
+          reconcile: false,
+          agentBins: { opencode: "opencode2", grok: "/home/u/.grok/bin/agent" },
+        });
+        assert.deepEqual(
+          norm(resolvedBinsList.find((e) => e.id === "opencode")?.run),
+          ["opencode2"],
+          "resolveMachineAgentCatalog uses resolved probe agentBins when present"
+        );
+        assert.deepEqual(norm(resolvedBinsList.find((e) => e.id === "grok")?.run), ["/home/u/.grok/bin/agent"]);
         assert.deepEqual(
           norm(core.getSettings().pinnedAgentsByMachine["gpu-ro"]),
           ["claude"],
@@ -11162,16 +11216,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         // 2. First discovery with < 5 installed auto-pins in catalog order (claude, codex, omo)
         const cat1 = core.resolveMachineAgentCatalog(
           "m-ag",
-          [{ name: "goose", installed: true, run: ["goose", "acp"], icon: "invalid-non-svg" }],
+          [{ name: "my-custom-cli", installed: true, run: ["my-custom-cli", "acp"], icon: "invalid-non-svg" }],
           ["claude", "codex", "omo"]
         );
-        const customGoose = cat1.find((e) => e.id === "goose");
-        assert.ok(customGoose, "Custom knownAgents() entry merges into resolved catalog");
-        assert.equal(customGoose.icon, core.I("terminal"), "Non-.svg custom icon falls back to terminal icon");
-        assert.deepEqual(norm(customGoose.run), ["goose", "acp"]);
+        const customAgent = cat1.find((e) => e.id === "my-custom-cli");
+        assert.ok(customAgent, "Custom knownAgents() entry merges into resolved catalog");
+        assert.equal(customAgent.icon, core.I("terminal"), "Non-.svg custom icon falls back to terminal icon");
+        assert.deepEqual(norm(customAgent.run), ["my-custom-cli", "acp"]);
         assert.deepEqual(
           norm(core.getSettings().pinnedAgentsByMachine["m-ag"]),
-          ["claude", "codex", "omo", "goose"],
+          ["claude", "codex", "omo", "my-custom-cli"],
           "Newly discovered installed agents (< 5) auto-pin immediately"
         );
 
@@ -11179,7 +11233,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const cat2 = core.resolveMachineAgentCatalog(
           "m-ag",
           [
-            { name: "goose", installed: true, run: ["goose"] },
+            { name: "my-custom-cli", installed: true, run: ["my-custom-cli"] },
             { name: "aider", installed: true, run: ["aider"] },
           ],
           ["claude", "codex", "agy", "omo"]
@@ -11187,7 +11241,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const buckets2 = core.partitionMachineLauncherAgents(cat2);
         assert.deepEqual(
           norm(buckets2.pinned.map((e) => e.id)),
-          ["claude", "codex", "omo", "goose", "agy"],
+          ["claude", "codex", "omo", "my-custom-cli", "agy"],
           "Auto-pin preserves prior order and caps at MAX_PINNED_AGENTS=5"
         );
         assert.deepEqual(
@@ -11210,7 +11264,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         core.resolveMachineAgentCatalog(
           "m-ag",
           [
-            { name: "goose", installed: true, run: ["goose"] },
+            { name: "my-custom-cli", installed: true, run: ["my-custom-cli"] },
             { name: "aider", installed: true, run: ["aider"] },
           ],
           ["claude", "codex", "agy", "omo"]
@@ -11224,7 +11278,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         core.resolveMachineAgentCatalog(
           "m-ag",
           [
-            { name: "goose", installed: true, run: ["goose"] },
+            { name: "my-custom-cli", installed: true, run: ["my-custom-cli"] },
             { name: "aider", installed: false, run: ["aider"] },
           ],
           ["claude", "codex", "omo"]
@@ -11236,7 +11290,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         core.resolveMachineAgentCatalog(
           "m-ag",
           [
-            { name: "goose", installed: true, run: ["goose"] },
+            { name: "my-custom-cli", installed: true, run: ["my-custom-cli"] },
             { name: "aider", installed: false, run: ["aider"] },
           ],
           ["claude", "codex", "agy", "omo"]

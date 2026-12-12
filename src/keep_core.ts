@@ -999,6 +999,7 @@ const CATALOG_EXACT_ALIAS_MAP: Map<string, string> = (() => {
       entry.id,
       entry.name,
       entry.bin,
+      ...(entry.extraBins || []),
       entry.launchArgs[0],
       ...entry.detect.substrings,
       ...entry.detect.commands,
@@ -1117,7 +1118,7 @@ export function resolveMachineAgentCatalog(
   machine: string | null | undefined,
   knownAgentsList: Array<Record<string, any>> = [],
   probeAgentIds: readonly string[] = [],
-  opts?: { reconcile?: boolean | "additive" }
+  opts?: { reconcile?: boolean | "additive"; agentBins?: Record<string, string> | null }
 ): ResolvedMachineAgent[] {
   const probeSet = new Set<string>();
   for (const rawId of probeAgentIds || []) {
@@ -1169,9 +1170,19 @@ export function resolveMachineAgentCatalog(
     if (prev?.id) cachedById.set(prev.id, prev);
   }
 
+  const probeBins = opts?.agentBins && typeof opts.agentBins === "object" ? opts.agentBins : null;
   const entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">> = AGENT_CATALOG.map((entry) => {
     const def = AGENT_DEFS[entry.id];
-    const cachedInstalled = additive && Boolean(cachedById.get(entry.id)?.installed);
+    const cached = cachedById.get(entry.id);
+    const cachedInstalled = additive && Boolean(cached?.installed);
+    const resolvedBin =
+      typeof probeBins?.[entry.id] === "string" && probeBins[entry.id].trim() ? probeBins[entry.id].trim() : null;
+    const launchRun =
+      resolvedBin && entry.launchArgs.length > 0
+        ? [resolvedBin, ...entry.launchArgs.slice(1)]
+        : additive && cached?.run && cached.run.length > 0
+          ? cached.run
+          : null;
     return {
       id: entry.id,
       name: def?.name || entry.name,
@@ -1179,7 +1190,7 @@ export function resolveMachineAgentCatalog(
       tint: def?.tint ?? entry.tint,
       color: def?.color ?? (entry.color as Color | null),
       installed: Boolean(probeSet.has(entry.id) || knownInstalled.get(entry.id) || cachedInstalled),
-      run: null,
+      run: launchRun,
     };
   });
 
@@ -9560,22 +9571,29 @@ export async function readMachineFile(
 
 export async function probeMachineAgents(
   on: string | null = null
-): Promise<{ agents: any[]; home: string; ok: boolean }> {
+): Promise<{ agents: any[]; agentBins: Record<string, string>; home: string; ok: boolean }> {
   if (typeof checking === "function" && checking()) {
-    return { agents: [], home: "", ok: false };
+    return { agents: [], agentBins: {}, home: "", ok: false };
   }
   try {
     const res = (await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)))) as Record<string, any> | null;
     if (res && typeof res === "object") {
       if (on && res.home) cacheMachineHome(on, res.home);
+      const bins: Record<string, string> = {};
+      if (res.agentBins && typeof res.agentBins === "object" && !Array.isArray(res.agentBins)) {
+        for (const [k, v] of Object.entries(res.agentBins)) {
+          if (typeof v === "string" && v.trim()) bins[k] = v.trim();
+        }
+      }
       return {
         agents: Array.isArray(res.agents) ? res.agents : [],
+        agentBins: bins,
         home: res.home || "",
         ok: true,
       };
     }
   } catch {}
-  return { agents: [], home: "", ok: false };
+  return { agents: [], agentBins: {}, home: "", ok: false };
 }
 
 export type MachinePrListResult = any[] & { errors: Array<{ machine: string | null; message: string }> };
@@ -10950,10 +10968,31 @@ export function getSessionView(tabId: string | null | undefined, st: KeepState |
   return lookupSessionView(sessions, tabId);
 }
 
-const GENERIC_SHELL_OR_AGENT_TITLE_RE =
-  /^(?:Thread\s+\d+|New thread|keep-dormant|Terminal|zsh|bash|sh|fish|tmux|login|Claude Code|OpenAI Codex|Codex|Antigravity|oh-my-pi|OmO)$/i;
+function escapeTitleRegexToken(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const GENERIC_AGENT_TOKENS = Array.from(
+  new Set([
+    "Thread\\s+\\d+",
+    "New thread",
+    "keep-dormant",
+    "Terminal",
+    "zsh",
+    "bash",
+    "sh",
+    "fish",
+    "tmux",
+    "login",
+    ...AGENT_CATALOG.flatMap((entry) => entry.title.genericTokens.map(escapeTitleRegexToken)),
+  ])
+);
+const GENERIC_SHELL_OR_AGENT_TITLE_RE = new RegExp(`^(?:${GENERIC_AGENT_TOKENS.join("|")})$`, "i");
 const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?$/;
-const HARNESS_PREFIX_RE = /^(?:π|claude|codex|omp|omo|agy|opencode)\s*[>:|·-]\s*/i;
+const HARNESS_PREFIX_TOKENS = Array.from(new Set(AGENT_CATALOG.flatMap((entry) => entry.title.prefixes)))
+  .sort((a, b) => b.length - a.length)
+  .map(escapeTitleRegexToken);
+const HARNESS_PREFIX_RE = new RegExp(`^(?:${HARNESS_PREFIX_TOKENS.join("|")})\\s*[>:|·-]\\s*`, "i");
 const SPINNER_PREFIX_RE =
   /^(?:⚙\uFE0F|[\s\u2800-\u28ff\uE000-\uF8FF\u{F0000}-\u{FFFFD}✳✶✻✽✦✧✓✔✕✖✗✘⚙●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏])+/u;
 const WORKTREE_SLUG_TITLE_RE = /^(?:keep|t3)-(?:\d{8,}-[0-9a-f]{4,}(?:-[0-9a-f]{4,})?|[a-z0-9]{6,})$/i;
@@ -14127,13 +14166,20 @@ export async function createNewThread({
       }
     }
     if (agentKind === "claude") {
+      const cachedClaude = getCachedMachineAgents(targetMachine)?.find((a) => a.id === "claude");
+      const claudeBin = cachedClaude?.run?.[0] || "claude";
       argv = targetMachine
-        ? ["sh", "-lc", 'exec claude --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"']
-        : ["claude", "--plugin-dir", getClaudePluginDir()];
+        ? [
+            "sh",
+            "-lc",
+            `exec '${claudeBin.replace(/'/g, "'\\''")}' --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"`,
+          ]
+        : [claudeBin, "--plugin-dir", getClaudePluginDir()];
     } else if (Array.isArray(customArgv) && customArgv.length > 0) {
       argv = [...customArgv];
     } else {
-      argv = getAgentLaunchArgs(agentKind);
+      const cachedEntry = getCachedMachineAgents(targetMachine)?.find((a) => a.id === agentKind);
+      argv = cachedEntry?.run && cachedEntry.run.length > 0 ? [...cachedEntry.run] : getAgentLaunchArgs(agentKind);
     }
   } else if (!argv && Array.isArray(customArgv) && customArgv.length > 0) {
     argv = [...customArgv];
