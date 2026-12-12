@@ -224,6 +224,7 @@ export default class KeepHeader extends View {
               const sess = lookupSessionView(getState().sessions, curTab);
               toggleAnchoredPopup({
                 triggerId: `cmd-snz-${curTab}`,
+                fromShortcut: true,
                 mod: "keep-snooze",
                 width: UI.popupSnoozeW,
                 props: { tabId: curTab, title: sess?.title || "" },
@@ -231,7 +232,7 @@ export default class KeepHeader extends View {
               cCmd.notify();
             } else if (cmd === "open_handoff") {
               const sess = lookupSessionView(getState().sessions, curTab);
-              openHandoffPopup(null, { tabId: curTab, title: sess?.title || "" });
+              openHandoffPopup(null, { tabId: curTab, title: sess?.title || "" }, { fromShortcut: true });
               cCmd.notify();
             } else if (cmd === "toggle_pin") {
               const sess = lookupSessionView(getState().sessions, curTab);

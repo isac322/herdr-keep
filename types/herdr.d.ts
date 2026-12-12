@@ -440,8 +440,11 @@ export interface OverlaySpec {
   /** px, or up to 1: a share of the window. */
   width?: number;
   height?: number;
-  /** Window-relative pixels, such as a TextView selection's `position`. */
-  at?: "pointer" | { x: number; y: number };
+  /** Window-relative pixels, such as a TextView selection's `position`. `"top"`: a popup centered
+   *  horizontally, `offset` px below the window's top (a drop-down from a bar). */
+  at?: "pointer" | "top" | { x: number; y: number };
+  /** With `at: "top"`: how far below the window's top, in px (scaled by the zoom). */
+  offset?: number;
 }
 
 /** Shows a mod (or a layout) above everything. Returns its id. The mod gets `props().overlay` = that id. */

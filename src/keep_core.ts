@@ -695,11 +695,12 @@ export function openPrsDialog(props: Record<string, any> = {}): string {
 export function openHandoffPopup(
   pressState: { bounds?: any; suppressOpen?: boolean } | null | undefined,
   props: Record<string, any> = {},
-  triggerId = "hdr-handoff-btn"
+  { fromShortcut = false }: { fromShortcut?: boolean } = {}
 ): boolean {
   return toggleAnchoredPopup({
-    triggerId,
+    triggerId: "hdr-handoff-btn",
     pressState,
+    fromShortcut,
     mod: "keep-handoff",
     width: 288,
     align: "right",
@@ -827,6 +828,7 @@ export function capturePopupTriggerPress(triggerId: string, ev: any): { bounds: 
 export function toggleAnchoredPopup({
   triggerId,
   pressState = null,
+  fromShortcut = false,
   mod,
   width = 280,
   align = "left",
@@ -834,6 +836,8 @@ export function toggleAnchoredPopup({
 }: {
   triggerId: string;
   pressState?: { bounds?: any; suppressOpen?: boolean } | null;
+  /** Opened by a key binding: there is no trigger press, and the pointer may be anywhere. */
+  fromShortcut?: boolean;
   mod: string;
   width?: number;
   align?: string;
@@ -861,13 +865,17 @@ export function toggleAnchoredPopup({
   if (cur?.open && cur.triggerId !== triggerId) {
     closeActivePopup("switch");
   }
+  // A popup opened by a shortcut has no trigger press to hang from, and the host would otherwise
+  // open it wherever the pointer happens to be. Use the host's drop-down placement instead
+  // (centered, under the header bar), as its own keyboard-opened palette and picker do. Any other
+  // open without bounds came from a click, so the pointer is where the user is looking.
   const at = popupAnchor(pressState?.bounds, width, align);
   const overlayId = openOverlay({
     mod,
     kind: "popup",
     frame: "none",
     width,
-    ...(at ? { at } : {}),
+    ...(at ? { at } : fromShortcut ? { at: "top", offset: UI.barH + 4 } : {}),
     props: { ...props, triggerId },
   });
   markPopupOpened(triggerId, overlayId);
