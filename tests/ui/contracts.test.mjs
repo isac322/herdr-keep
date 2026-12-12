@@ -180,10 +180,12 @@ describe("UI structural contracts & SDK architectural lint", () => {
     const FORBIDDEN_RAW_HANDLER =
       /\.(on_click|on_mouse_down|on_key_down|on_hover|on_item_click|on_window_mouse_move|on_window_mouse_up|on_mouse_down_out|on_scroll_wheel|on_action)\s*\(/;
     const FORBIDDEN_CORNER = /\.rounded\s*\(\s*([4-9]|[1-9]\d+)\s*\)|\.rounded_(sm|md|lg|xl|2xl)\s*\(/;
+    const FORBIDDEN_TIMER = /\b(setTimeout|clearTimeout|setInterval|clearInterval)\b/;
 
     for (const modName of modDirs) {
-      const src = fs.readFileSync(path.join(REPO_ROOT, "mods", modName, "main.ts"), "utf8");
-      const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      const modPath = path.join(REPO_ROOT, "mods", modName);
+      const src = fs.readFileSync(path.join(modPath, "main.ts"), "utf8");
+      const strippedMain = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 
       assert.ok(src.includes("createViewScope("), `27a (${modName}): missing createViewScope call`);
       assert.ok(
@@ -195,42 +197,63 @@ describe("UI structural contracts & SDK architectural lint", () => {
         `27a (${modName}): render must pass this._scope to withFrameSnapshot`
       );
 
-      const legacyMatch = stripped.match(FORBIDDEN_LEGACY);
+      const tsFiles = fs
+        .readdirSync(modPath)
+        .filter((f) => f.endsWith(".ts"))
+        .sort();
+      for (const tsFile of tsFiles) {
+        const relFile = `${modName}/${tsFile}`;
+        const stripped =
+          tsFile === "main.ts"
+            ? strippedMain
+            : fs
+                .readFileSync(path.join(modPath, tsFile), "utf8")
+                .replace(/\/\*[\s\S]*?\*\//g, "")
+                .replace(/^\s*\/\/.*$/gm, "");
+
+        const legacyMatch = stripped.match(FORBIDDEN_LEGACY);
+        assert.equal(
+          legacyMatch,
+          null,
+          `27a (${relFile}): legacy instrumentation '${legacyMatch?.[0]}' must not appear in mods; use zed* SDK primitives`
+        );
+        const rawMatch = stripped.match(FORBIDDEN_RAW_HANDLER);
+        assert.equal(
+          rawMatch,
+          null,
+          `27a (${relFile}): raw GPUI handler '${rawMatch?.[0]}' must be routed through zed* SDK primitives`
+        );
+        const cornerMatch = stripped.match(FORBIDDEN_CORNER);
+        assert.equal(
+          cornerMatch,
+          null,
+          `27a (${relFile}): non-zero Option B corner radius '${cornerMatch?.[0]}' is forbidden in mods`
+        );
+        const timerMatch = stripped.match(FORBIDDEN_TIMER);
+        assert.equal(
+          timerMatch,
+          null,
+          `27a (${relFile}): global JS timer '${timerMatch?.[0]}' is forbidden in mods (use createViewScope/cx.sleep)`
+        );
+      }
       assert.equal(
-        legacyMatch,
-        null,
-        `27a (${modName}): legacy instrumentation '${legacyMatch?.[0]}' must not appear in mods; use zed* SDK primitives`
-      );
-      const rawMatch = stripped.match(FORBIDDEN_RAW_HANDLER);
-      assert.equal(
-        rawMatch,
-        null,
-        `27a (${modName}): raw GPUI handler '${rawMatch?.[0]}' must be routed through zed* SDK primitives`
-      );
-      const cornerMatch = stripped.match(FORBIDDEN_CORNER);
-      assert.equal(
-        cornerMatch,
-        null,
-        `27a (${modName}): non-zero Option B corner radius '${cornerMatch?.[0]}' is forbidden in mods`
-      );
-      assert.equal(
-        /\bv_virtual_list\s*\(/.test(stripped),
+        /\bv_virtual_list\s*\(/.test(strippedMain),
         false,
         `27a (${modName}): use zedVirtualList instead of raw v_virtual_list`
       );
       assert.equal(
-        /\bEditor\.new\s*\(/.test(stripped),
+        /\bEditor\.new\s*\(/.test(strippedMain),
         false,
         `27a (${modName}): use zedCodeEditor instead of raw Editor.new`
       );
       assert.equal(
-        /\bTextView\.markdown\s*\(/.test(stripped),
+        /\bTextView\.markdown\s*\(/.test(strippedMain),
         false,
         `27a (${modName}): use zedMarkdownView instead of raw TextView.markdown`
       );
-      if (/\bInput(?:State)?\.new\s*\(/.test(stripped)) {
+      if (/\bInput(?:State)?\.new\s*\(/.test(strippedMain)) {
         assert.ok(
-          /\b(zedInputBar|zedInputField)\s*\(/.test(stripped),
+          /\b(zedInputBar|zedInputField)\s*\(/.test(strippedMain),
           `27a (${modName}): InputState must be paired with zedInputBar/zedInputField`
         );
       }

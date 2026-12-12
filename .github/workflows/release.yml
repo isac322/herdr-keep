@@ -62,7 +62,7 @@ jobs:
             echo "Release binary unexpectedly exposes ui subcommand" >&2
             exit 1
           fi
-          if server/target/release/herdr-keepd --help | grep -q -- "--ui-bridge"; then
+          if server/target/release/herdr-keepd serve --help | grep -q -- "--ui-bridge"; then
             echo "Release binary unexpectedly exposes --ui-bridge flag" >&2
             exit 1
           fi

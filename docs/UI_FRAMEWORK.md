@@ -73,8 +73,8 @@ describe("my feature", () => {
 
 The live UI Bridge is **triple opt-in** and stripped from release production binaries:
 1. **Compile gate**: Debug builds include `ui-bridge` automatically (`cfg(any(debug_assertions, feature = "ui-bridge"))`); `--release` excludes it unless `--features ui-bridge` is passed.
-2. **Daemon gate**: Start `herdr-keepd serve --ui-bridge` or set `HERDR_KEEP_UI_BRIDGE=1` (e.g. via `scripts/install.py --qa-bridge` or env).
-3. **Client install gate**: Run `python3 scripts/install.py --qa-bridge ...` so `keep.ui_bridge.enabled` is seeded into `herdr-app`.
+2. **Daemon gate**: Start `herdr-keepd serve --ui-bridge` or set `HERDR_KEEP_UI_BRIDGE=1`.
+3. **Client install gate**: Run `python3 scripts/install.py --qa-bridge ...` so `keep_ui_bridge.js` is installed alongside the mods (`keep-header` enables `keep.ui_bridge.enabled` when `herdr-keepd` advertises `"ui-bridge"` in `welcome`).
 
 ```bash
 # Inspect and drive live mounted GPUI mods (same flags on `qa-helper ui ...` inside Docker QA)
