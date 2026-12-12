@@ -3,7 +3,6 @@ set -eu
 
 cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-cargo clippy --manifest-path server/Cargo.toml --features ui-bridge --all-targets -- -D warnings
 cargo clippy --manifest-path server/Cargo.toml --release --no-default-features --all-targets -- -D warnings
 
 bun run check:biome

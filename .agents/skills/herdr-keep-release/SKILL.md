@@ -18,10 +18,12 @@ description: >-
 Run `bun run build && python3 scripts/check_parity.py` to verify version, schema, mod count (**24**), and settings key parity.
 
 ## 2. Full Local Verification Gate
-Run `./scripts/verify.sh` and confirm `--release --no-default-features` excludes `ui` (`ui-bridge` excluded from production binaries):
+Run `./scripts/verify.sh` and confirm `--release --no-default-features` excludes both `ui` and `--ui-bridge` (`ui-bridge` excluded from production binaries):
 ```bash
 ./scripts/verify.sh
 cargo build --manifest-path server/Cargo.toml --release --locked --no-default-features
+! server/target/release/herdr-keepd ui --help >/dev/null 2>&1
+! server/target/release/herdr-keepd --help | grep -q -- "--ui-bridge"
 ```
 Also run `herdr-app check` across all **24** installed mods (via `herdr-keep-real-gui-qa` if headless) **plus** isolated real-GUI QA whenever UI or daemon behavior changed.
 

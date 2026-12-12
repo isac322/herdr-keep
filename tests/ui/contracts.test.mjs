@@ -179,6 +179,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
       /\b(qaNode|qaInput|qaVirtualList|qaEditor|qaScroll|qaFocus|withQaInert|withQaCollapsed|withQaHoverParent)\b/;
     const FORBIDDEN_RAW_HANDLER =
       /\.(on_click|on_mouse_down|on_key_down|on_hover|on_item_click|on_window_mouse_move|on_window_mouse_up|on_mouse_down_out|on_scroll_wheel|on_action)\s*\(/;
+    const FORBIDDEN_CORNER = /\.rounded\s*\(\s*([4-9]|[1-9]\d+)\s*\)|\.rounded_(sm|md|lg|xl|2xl)\s*\(/;
 
     for (const modName of modDirs) {
       const src = fs.readFileSync(path.join(REPO_ROOT, "mods", modName, "main.ts"), "utf8");
@@ -205,6 +206,12 @@ describe("UI structural contracts & SDK architectural lint", () => {
         rawMatch,
         null,
         `27a (${modName}): raw GPUI handler '${rawMatch?.[0]}' must be routed through zed* SDK primitives`
+      );
+      const cornerMatch = stripped.match(FORBIDDEN_CORNER);
+      assert.equal(
+        cornerMatch,
+        null,
+        `27a (${modName}): non-zero Option B corner radius '${cornerMatch?.[0]}' is forbidden in mods`
       );
       assert.equal(
         /\bv_virtual_list\s*\(/.test(stripped),
