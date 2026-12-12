@@ -25,7 +25,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     icon: "harness-claude",
     tint: true,
     color: "#d97757",
-    settingsOrder: 20,
+    settingsOrder: 10,
     detect: {
       substrings: ["claude"],
       commands: [],
@@ -39,12 +39,26 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     icon: "harness-codex",
     tint: true,
     color: null,
-    settingsOrder: 30,
+    settingsOrder: 20,
     detect: {
       substrings: ["codex"],
       commands: [],
     },
     launchArgs: ["codex", "--no-daemon"],
+  },
+  {
+    id: "agy",
+    name: "Antigravity",
+    bin: "agy",
+    icon: "harness-antigravity.png",
+    tint: false,
+    color: "#60a5fa",
+    settingsOrder: 30,
+    detect: {
+      substrings: ["antigravity"],
+      commands: ["agy"],
+    },
+    launchArgs: ["agy"],
   },
   {
     id: "omp",
@@ -74,20 +88,6 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     },
     launchArgs: ["omo"],
   },
-  {
-    id: "agy",
-    name: "Antigravity",
-    bin: "agy",
-    icon: "harness-antigravity.png",
-    tint: false,
-    color: "#60a5fa",
-    settingsOrder: 10,
-    detect: {
-      substrings: ["antigravity"],
-      commands: ["agy"],
-    },
-    launchArgs: ["agy"],
-  },
 ];
 
 export const AGENT_IDS: readonly string[] = AGENT_CATALOG.map((a) => a.id);
@@ -95,9 +95,9 @@ export const AGENT_IDS: readonly string[] = AGENT_CATALOG.map((a) => a.id);
 export const AGENT_PICKER_CHOICES: readonly string[] = [...AGENT_IDS, "shell"];
 
 export const AGENT_SETTINGS_ROWS: ReadonlyArray<{ key: string; name: string }> = [
-  { key: "agy", name: "Antigravity" },
   { key: "claude", name: "Claude Code" },
   { key: "codex", name: "Codex" },
+  { key: "agy", name: "Antigravity" },
   { key: "omp", name: "oh-my-pi" },
   { key: "omo", name: "OmO" },
 ];

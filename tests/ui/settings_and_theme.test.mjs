@@ -996,11 +996,17 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         ]);
         reView.render(reCx);
         await flushAsync();
-        const reOnlineText = collectText(reView.render(reCx)).join(" ");
+        const reOnlineTree = reView.render(reCx);
+        const reOnlineText = collectText(reOnlineTree).join(" ");
+        const reOnlineIds = collectIds(reOnlineTree);
         assert.equal(reView.agentsLoaded, true, "24 (Agent-online-reprobe): online recovery completes agent probe");
         assert.ok(
-          reOnlineText.includes(core.t("settings.agentReady")),
-          "24 (Agent-online-reprobe): re-probed online host shows Ready agents instead of stale Not found"
+          !reOnlineText.includes(core.t("settings.machineStateOffline")),
+          "24 (Agent-online-reprobe): re-probed online host clears Offline pill"
+        );
+        assert.ok(
+          reOnlineText.includes("3/5") && reOnlineIds.includes("set-ag-tile-claude"),
+          "24 (Agent-online-reprobe): re-probed online host displays 3/5 pin count and lattice tiles"
         );
         reView.close?.();
 

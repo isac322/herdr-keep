@@ -38,7 +38,7 @@ import {
   type AgentCatalogEntry,
 } from "./keep_agents.ts";
 export { AGENT_CATALOG, AGENT_IDS, AGENT_PICKER_CHOICES, AGENT_SETTINGS_ROWS };
-export type { AgentCatalogEntry };
+export type { AgentCatalogEntry, ResolvedMachineAgent };
 import type {
   AgentDef,
   AttentionKind,
@@ -60,6 +60,7 @@ import type {
   PendingIntent,
   PopupPressState,
   ProjectMeta,
+  ResolvedMachineAgent,
   ResolvedSession,
   SessionAttention,
   SessionGuards,
@@ -928,6 +929,279 @@ export function renderAgentIcon(
     el = image(iconPath).w(size).h(size).flex_none();
   }
   return opacity < 1 ? el.opacity(opacity) : el;
+}
+
+export const MAX_PINNED_AGENTS = 5;
+
+function cleanStringIdList(rawList: unknown, maxLen?: number): string[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const clean = typeof item === "string" ? item.trim() : "";
+    if (!clean || clean === "shell" || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (typeof maxLen === "number" && out.length >= maxLen) break;
+  }
+  return out;
+}
+
+function cloneStringArrayMap(rawMap: unknown, maxLen?: number): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+  for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+    const mk = normalizeMachineKey(k);
+    const cleaned = cleanStringIdList(v, maxLen);
+    if (cleaned.length > 0) out[mk] = cleaned;
+  }
+  return out;
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+function readMachineAgentsCache(): Record<string, ResolvedMachineAgent[]> {
+  const raw = shared("keep.machineAgentsCache");
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, ResolvedMachineAgent[]>) : {};
+}
+
+function writeMachineAgentsCache(machine: string | null | undefined, entries: ResolvedMachineAgent[]): void {
+  const mk = normalizeMachineKey(machine);
+  const cur = readMachineAgentsCache();
+  setShared("keep.machineAgentsCache", { ...cur, [mk]: entries });
+}
+
+export function getCachedMachineAgents(machine: string | null | undefined): ResolvedMachineAgent[] | null {
+  const mk = normalizeMachineKey(machine);
+  const list = readMachineAgentsCache()[mk];
+  return Array.isArray(list) ? list : null;
+}
+
+function matchKnownAgentToCatalog(rawKnown: any): string | null {
+  const nameHit = detectAgentKind(rawKnown?.name);
+  if (nameHit) return nameHit;
+  if (Array.isArray(rawKnown?.run) && rawKnown.run.length > 0) {
+    const runHit = detectAgentKind(rawKnown.run[0]);
+    if (runHit) return runHit;
+  }
+  if (Array.isArray(rawKnown?.match)) {
+    for (const m of rawKnown.match) {
+      const hit = detectAgentKind(m);
+      if (hit) return hit;
+    }
+  }
+  return detectAgentKind(JSON.stringify(rawKnown || {}));
+}
+
+function applyPinState(
+  entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">>,
+  pinnedIds: readonly string[]
+): ResolvedMachineAgent[] {
+  const pinOrder = new Map<string, number>();
+  pinnedIds.forEach((id, idx) => {
+    if (!pinOrder.has(id)) pinOrder.set(id, idx);
+  });
+  return entries.map((e) => {
+    const idx = e.installed ? (pinOrder.get(e.id) ?? -1) : -1;
+    return {
+      ...e,
+      pinned: idx >= 0,
+      pinIndex: idx,
+    };
+  });
+}
+
+export function reconcileMachineAgentPins(
+  machine: string | null | undefined,
+  entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">>
+): ResolvedMachineAgent[] {
+  const mk = normalizeMachineKey(machine);
+  const s = getSettings();
+  const prevPinned = cleanStringIdList(s.pinnedAgentsByMachine?.[mk], MAX_PINNED_AGENTS);
+  const prevSeen = cleanStringIdList(s.seenInstalledAgentsByMachine?.[mk]);
+
+  const installedIds = entries.filter((e) => e.installed).map((e) => e.id);
+  const installedSet = new Set(installedIds);
+
+  // Drop agents that are no longer installed so reinstalling them triggers fresh auto-pinning when < MAX_PINNED_AGENTS.
+  const nextPinned = prevPinned.filter((id) => installedSet.has(id));
+  const nextSeen = prevSeen.filter((id) => installedSet.has(id));
+  const seenSet = new Set(nextSeen);
+
+  for (const id of installedIds) {
+    if (!seenSet.has(id)) {
+      seenSet.add(id);
+      nextSeen.push(id);
+      if (nextPinned.length < MAX_PINNED_AGENTS && !nextPinned.includes(id)) {
+        nextPinned.push(id);
+      }
+    }
+  }
+
+  const patch: Partial<KeepSettings> = {};
+  if (!stringArraysEqual(prevPinned, nextPinned)) {
+    const map = cloneStringArrayMap(s.pinnedAgentsByMachine, MAX_PINNED_AGENTS);
+    if (nextPinned.length > 0) map[mk] = nextPinned;
+    else delete map[mk];
+    patch.pinnedAgentsByMachine = map;
+  }
+  if (!stringArraysEqual(prevSeen, nextSeen)) {
+    const map = cloneStringArrayMap(s.seenInstalledAgentsByMachine);
+    if (nextSeen.length > 0) map[mk] = nextSeen;
+    else delete map[mk];
+    patch.seenInstalledAgentsByMachine = map;
+  }
+  if (Object.keys(patch).length > 0) {
+    updateSettings(patch);
+  }
+
+  const resolved = applyPinState(entries, nextPinned);
+  writeMachineAgentsCache(machine, resolved);
+  return resolved;
+}
+
+export function resolveMachineAgentCatalog(
+  machine: string | null | undefined,
+  knownAgentsList: Array<Record<string, any>> = [],
+  probeAgentIds: readonly string[] = [],
+  opts?: { reconcile?: boolean }
+): ResolvedMachineAgent[] {
+  const probeSet = new Set<string>();
+  for (const rawId of probeAgentIds || []) {
+    const clean = String(rawId || "")
+      .trim()
+      .toLowerCase();
+    if (clean && clean !== "shell") probeSet.add(clean);
+  }
+
+  const knownInstalled = new Map<string, boolean>();
+  const customKnown = new Map<string, Omit<ResolvedMachineAgent, "pinned" | "pinIndex">>();
+  for (const ka of knownAgentsList || []) {
+    if (!ka || typeof ka !== "object") continue;
+    const matched = matchKnownAgentToCatalog(ka);
+    const installed = Boolean(ka.installed);
+    if (matched) {
+      knownInstalled.set(matched, Boolean(knownInstalled.get(matched) || installed));
+      continue;
+    }
+    const rawName = String(ka.name || "").trim();
+    const rawCmd = Array.isArray(ka.run) && ka.run.length > 0 ? String(ka.run[0] || "").trim() : "";
+    const baseKey = (rawName || rawCmd)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!baseKey || baseKey === "shell" || AGENT_DEFS[baseKey]) continue;
+    const runArgv = Array.isArray(ka.run)
+      ? ka.run.map((x: unknown) => String(x || "")).filter(Boolean)
+      : rawCmd
+        ? [rawCmd]
+        : null;
+    const rawIcon = typeof ka.icon === "string" && ka.icon.trim().endsWith(".svg") ? ka.icon.trim() : I("terminal");
+    const prev = customKnown.get(baseKey);
+    customKnown.set(baseKey, {
+      id: baseKey,
+      name: rawName || rawCmd || baseKey,
+      icon: rawIcon,
+      tint: ka.tint !== false,
+      color: typeof ka.color === "string" && ka.color.startsWith("#") ? (ka.color as Color) : null,
+      installed: Boolean(prev?.installed || installed),
+      run: runArgv || prev?.run || null,
+    });
+  }
+
+  const entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">> = AGENT_CATALOG.map((entry) => {
+    const def = AGENT_DEFS[entry.id];
+    return {
+      id: entry.id,
+      name: def?.name || entry.name,
+      icon: def?.icon || I(entry.icon),
+      tint: def?.tint ?? entry.tint,
+      color: def?.color ?? (entry.color as Color | null),
+      installed: Boolean(probeSet.has(entry.id) || knownInstalled.get(entry.id)),
+      run: null,
+    };
+  });
+
+  for (const extra of customKnown.values()) {
+    entries.push(extra);
+  }
+
+  if (opts?.reconcile === false) {
+    const mk = normalizeMachineKey(machine);
+    const prevPinned = cleanStringIdList(getSettings().pinnedAgentsByMachine?.[mk], MAX_PINNED_AGENTS);
+    return applyPinState(entries, prevPinned);
+  }
+
+  return reconcileMachineAgentPins(machine, entries);
+}
+
+export function toggleMachineAgentPin(
+  machine: string | null | undefined,
+  agentId: string,
+  installedIds?: readonly string[]
+): { ok: boolean; pinned: boolean; limitReached: boolean; pinnedIds: string[] } {
+  const mk = normalizeMachineKey(machine);
+  const id = String(agentId || "").trim();
+  const s = getSettings();
+  const cached = getCachedMachineAgents(machine);
+  const hasKnownInstallList = installedIds !== undefined || cached !== null;
+  const installedSet = new Set<string>(
+    installedIds
+      ? installedIds.map((x) => String(x || "").trim()).filter(Boolean)
+      : (cached || []).filter((e) => e.installed).map((e) => e.id)
+  );
+  if (!id || id === "shell" || (hasKnownInstallList && !installedSet.has(id))) {
+    const curPinned = cleanStringIdList(s.pinnedAgentsByMachine?.[mk], MAX_PINNED_AGENTS);
+    return { ok: false, pinned: curPinned.includes(id), limitReached: false, pinnedIds: curPinned };
+  }
+
+  const curPinned = cleanStringIdList(s.pinnedAgentsByMachine?.[mk], MAX_PINNED_AGENTS).filter((x) =>
+    hasKnownInstallList ? installedSet.has(x) : true
+  );
+  const curSeen = cleanStringIdList(s.seenInstalledAgentsByMachine?.[mk]);
+  let nextPinned: string[];
+  let pinnedNow = false;
+  if (curPinned.includes(id)) {
+    nextPinned = curPinned.filter((x) => x !== id);
+    pinnedNow = false;
+  } else if (curPinned.length >= MAX_PINNED_AGENTS) {
+    return { ok: false, pinned: false, limitReached: true, pinnedIds: curPinned };
+  } else {
+    nextPinned = [...curPinned, id];
+    pinnedNow = true;
+  }
+
+  const nextSeen = curSeen.includes(id) ? curSeen : [...curSeen, id];
+  const pinMap = cloneStringArrayMap(s.pinnedAgentsByMachine, MAX_PINNED_AGENTS);
+  if (nextPinned.length > 0) pinMap[mk] = nextPinned;
+  else delete pinMap[mk];
+
+  const seenMap = cloneStringArrayMap(s.seenInstalledAgentsByMachine);
+  if (nextSeen.length > 0) seenMap[mk] = nextSeen;
+  else delete seenMap[mk];
+
+  updateSettings({ pinnedAgentsByMachine: pinMap, seenInstalledAgentsByMachine: seenMap });
+  if (cached) {
+    writeMachineAgentsCache(machine, applyPinState(cached, nextPinned));
+  }
+  return { ok: true, pinned: pinnedNow, limitReached: false, pinnedIds: nextPinned };
+}
+
+export function partitionMachineLauncherAgents(entries: readonly ResolvedMachineAgent[]): {
+  pinned: ResolvedMachineAgent[];
+  more: ResolvedMachineAgent[];
+  installed: ResolvedMachineAgent[];
+} {
+  const installed = entries.filter((e) => e.installed);
+  const pinned = installed
+    .filter((e) => e.pinned)
+    .sort((a, b) => a.pinIndex - b.pinIndex)
+    .slice(0, MAX_PINNED_AGENTS);
+  const pinIds = new Set(pinned.map((e) => e.id));
+  const more = installed.filter((e) => !pinIds.has(e.id));
+  return { pinned, more, installed };
 }
 
 export const SCRATCH_PROJECT_KEY = "__no_project__";
@@ -1895,6 +2169,8 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "fileViewerSoftWrap",
   "lastScratchMachine",
   "lastBrowsePathByMachine",
+  "pinnedAgentsByMachine",
+  "seenInstalledAgentsByMachine",
   "lastCustomSnooze",
   "language",
 ]);
@@ -2077,6 +2353,8 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   fileViewerSoftWrap: true,
   lastScratchMachine: null,
   lastBrowsePathByMachine: {},
+  pinnedAgentsByMachine: {},
+  seenInstalledAgentsByMachine: {},
   lastCustomSnooze: "45m",
   prPollSeconds: 60,
   workingHysteresisMs: 2000,
@@ -2156,6 +2434,8 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   s.lastScratchMachine =
     typeof r?.lastScratchMachine === "string" && r.lastScratchMachine.trim() ? r.lastScratchMachine.trim() : null;
   s.lastBrowsePathByMachine = cloneStringMap(r?.lastBrowsePathByMachine);
+  s.pinnedAgentsByMachine = cloneStringArrayMap(r?.pinnedAgentsByMachine, MAX_PINNED_AGENTS);
+  s.seenInstalledAgentsByMachine = cloneStringArrayMap(r?.seenInstalledAgentsByMachine);
   s.lastCustomSnooze =
     typeof r?.lastCustomSnooze === "string" && r.lastCustomSnooze.trim() ? r.lastCustomSnooze.trim() : "45m";
   return s;
@@ -6793,6 +7073,8 @@ export function resetRememberedLocalPrefs(): KeepSettings {
     lastAddProjectMachine: null,
     lastScratchMachine: null,
     lastBrowsePathByMachine: {},
+    pinnedAgentsByMachine: {},
+    seenInstalledAgentsByMachine: {},
     lastAgent: null,
     lastCustomSnooze: "45m",
   });
@@ -9640,6 +9922,28 @@ export function cleanupRemovedMachineLocalPrefs(machine: string | null | undefin
       }
     }
     if (changed) patch.lastBrowsePathByMachine = nextBrowse;
+  }
+  if (s.pinnedAgentsByMachine && typeof s.pinnedAgentsByMachine === "object") {
+    const nextPinned = { ...s.pinnedAgentsByMachine };
+    let changed = false;
+    for (const k of Object.keys(nextPinned)) {
+      if (normalizeMachineKey(k) === mk || k === trimmed) {
+        delete nextPinned[k];
+        changed = true;
+      }
+    }
+    if (changed) patch.pinnedAgentsByMachine = nextPinned;
+  }
+  if (s.seenInstalledAgentsByMachine && typeof s.seenInstalledAgentsByMachine === "object") {
+    const nextSeen = { ...s.seenInstalledAgentsByMachine };
+    let changed = false;
+    for (const k of Object.keys(nextSeen)) {
+      if (normalizeMachineKey(k) === mk || k === trimmed) {
+        delete nextSeen[k];
+        changed = true;
+      }
+    }
+    if (changed) patch.seenInstalledAgentsByMachine = nextSeen;
   }
   if (s.worktreeModeByBinding && typeof s.worktreeModeByBinding === "object") {
     const nextWt = { ...s.worktreeModeByBinding };
@@ -13593,6 +13897,7 @@ export async function createNewThread({
   baseRef = null,
   skipWorktreeModeMemory = false,
   agentKind,
+  customArgv = null,
   promptText,
   isScratch = false,
   shouldDispatch = null,
@@ -13607,6 +13912,7 @@ export async function createNewThread({
   baseRef?: string | null;
   skipWorktreeModeMemory?: boolean;
   agentKind?: string | null;
+  customArgv?: string[] | null;
   promptText?: string | null;
   isScratch?: boolean;
   shouldDispatch?: (() => boolean) | null;
@@ -13747,9 +14053,13 @@ export async function createNewThread({
       argv = targetMachine
         ? ["sh", "-lc", 'exec claude --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"']
         : ["claude", "--plugin-dir", getClaudePluginDir()];
+    } else if (Array.isArray(customArgv) && customArgv.length > 0) {
+      argv = [...customArgv];
     } else {
       argv = getAgentLaunchArgs(agentKind);
     }
+  } else if (!argv && Array.isArray(customArgv) && customArgv.length > 0) {
+    argv = [...customArgv];
   }
 
   // Remember last used agent, machine, and workspace isolation locally

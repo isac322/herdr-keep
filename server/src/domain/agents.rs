@@ -247,7 +247,7 @@ mod tests {
     fn registry_parses_and_satisfies_invariants() {
         validate_entries(all_agents()).expect("agents.json invariants hold");
         let ids: Vec<&str> = all_agents().iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "codex", "omp", "omo", "agy"]);
+        assert_eq!(ids, vec!["claude", "codex", "agy", "omp", "omo"]);
     }
 
     #[test]

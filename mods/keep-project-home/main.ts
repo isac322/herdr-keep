@@ -1,8 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle, Popup } from "gpui-base";
-import { agents, checking, nextCommand, panes, settings as hostSettings, spaces, terminals } from "herdr";
-import type { Color, KeepCx, KeepUiState, ViewScope } from "../../src/keep_types.ts";
+import { v_flex, h_flex, InputState, ScrollHandle, Popup } from "gpui-base";
+import { agents, checking, knownAgents, nextCommand, panes, settings as hostSettings, spaces, terminals } from "herdr";
+import type { Color, KeepCx, KeepUiState, ResolvedMachineAgent, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -12,7 +12,7 @@ import {
   withFrameSnapshot,
   frameShared as shared,
   AGENT_DEFS,
-  AGENT_PICKER_CHOICES,
+  MAX_PINNED_AGENTS,
   agentMeta,
   renderAgentIcon,
   renderProjectIcon,
@@ -50,6 +50,10 @@ import {
   getRememberedWorktreeMode,
   setRememberedWorktreeMode,
   setRememberedProjectMachine,
+  probeMachineAgents,
+  getCachedMachineAgents,
+  resolveMachineAgentCatalog,
+  partitionMachineLauncherAgents,
   listMachineBranches,
   gitFetchMachine,
   createNewThread,
@@ -68,14 +72,14 @@ import {
   type UnifiedProject,
 } from "../../src/keep_core.ts";
 
-const AGENT_CHOICES = AGENT_PICKER_CHOICES;
-
 type PopoverKind = "machine" | "agent" | "base" | "worktrees" | "threads" | null;
 
 export default class KeepProjectHome extends View {
   _closed!: boolean;
   _scope!: ViewScope | null;
   _branchGenByKey!: Record<string, number>;
+  _agentProbeGen!: number;
+  _agentProbeMachine!: string | null;
   _lastKey!: string | null;
   _lastBindingTrack!: string | null;
   _submitting!: boolean;
@@ -94,6 +98,9 @@ export default class KeepProjectHome extends View {
   popScroll!: ScrollHandle;
 
   agent!: string;
+  agentEntries!: ResolvedMachineAgent[];
+  agentsProbed!: boolean;
+  showMoreAgents!: boolean;
   popover!: PopoverKind;
   popIdx!: number;
   threadHostFilter!: string;
@@ -117,6 +124,8 @@ export default class KeepProjectHome extends View {
     this._closed = false;
     this._scope = createViewScope(this, cx, { modName: "keep-project-home" });
     this._branchGenByKey = {};
+    this._agentProbeGen = 0;
+    this._agentProbeMachine = null;
     this._lastKey = null;
     this._lastBindingTrack = null;
     this._submitting = false;
@@ -131,14 +140,16 @@ export default class KeepProjectHome extends View {
 
     this.handle = cx.focus_handle();
     this.popScroll = ScrollHandle.new();
+    this.agentEntries = [];
+    this.agentsProbed = false;
+    this.showMoreAgents = false;
     this.popover = null;
     this.popIdx = -1;
     this.threadHostFilter = "all";
     this.baseByBinding = {};
     this.branchCache = {};
 
-    const savedAgent = getRememberedLastAgent() || "claude";
-    this.agent = AGENT_CHOICES.includes(savedAgent) ? savedAgent : "claude";
+    this.agent = getRememberedLastAgent() || "claude";
 
     this.branchInput = trackInputFocus(InputState.new({ placeholder: t("projectHome.branchPlaceholder") }), {
       onFocus: (_e, c2) => c2?.notify?.(),
@@ -276,6 +287,75 @@ export default class KeepProjectHome extends View {
     void cx;
   }
 
+  ensureAgentsLoaded(binding: UnifiedBinding | null, _cx: KeepCx | null = null, force = false): void {
+    if (!binding?.online || (typeof checking === "function" && checking())) {
+      return;
+    }
+    const reqMachine = binding.machine ?? null;
+    if ((this._agentProbeMachine ?? null) !== reqMachine) {
+      this.agentEntries = [];
+    }
+    const cached = getCachedMachineAgents(reqMachine);
+    if (cached && cached.length > 0) {
+      this.agentEntries = cached;
+    }
+    if (!force && this.agentsProbed && (this._agentProbeMachine ?? null) === reqMachine) {
+      return;
+    }
+    const gen = ++this._agentProbeGen;
+    this._agentProbeMachine = reqMachine;
+    this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
+      const [ka, probeRes] = await Promise.all([
+        knownAgents({ on: reqMachine }).catch(() => []),
+        probeMachineAgents(reqMachine).catch(() => null),
+      ]);
+      if (isClosed() || gen !== this._agentProbeGen) return;
+      const resolved = resolveMachineAgentCatalog(
+        reqMachine,
+        Array.isArray(ka) ? ka : [],
+        Array.isArray(probeRes?.agents) ? probeRes.agents : []
+      );
+      this.agentEntries = resolved;
+      this.agentsProbed = true;
+      const { pinned, more } = partitionMachineLauncherAgents(resolved);
+      const availableIds = [...pinned.map((e) => e.id), ...more.map((e) => e.id), "shell"];
+      if (!availableIds.includes(this.agent)) {
+        this.agent = availableIds[0] || "shell";
+      }
+      c2.notify();
+    });
+  }
+
+  getAgentEntries(binding: UnifiedBinding | null): ResolvedMachineAgent[] {
+    const reqMachine = binding?.machine ?? null;
+    const cached = getCachedMachineAgents(reqMachine);
+    if (cached && cached.length > 0) return cached;
+    if ((this._agentProbeMachine ?? null) === reqMachine && this.agentEntries.length > 0) {
+      return this.agentEntries;
+    }
+    return [];
+  }
+
+  getAgentBuckets(binding: UnifiedBinding | null): {
+    entries: ResolvedMachineAgent[];
+    pinned: ResolvedMachineAgent[];
+    more: ResolvedMachineAgent[];
+    installed: ResolvedMachineAgent[];
+    shellDef: { id: string; name: string; icon: string; tint: boolean; color: Color | null };
+  } {
+    const c = C();
+    const entries = this.getAgentEntries(binding);
+    const { pinned, more, installed } = partitionMachineLauncherAgents(entries);
+    const shellDef = {
+      id: "shell",
+      name: t("newThread.shell"),
+      icon: I("terminal"),
+      tint: true,
+      color: c.muted,
+    };
+    return { entries, pinned, more, installed, shellDef };
+  }
+
   triggerFetch(binding: UnifiedBinding | null, cx: KeepCx): void {
     if (!binding?.online || this._fetching || (typeof checking === "function" && checking())) {
       return;
@@ -402,10 +482,12 @@ export default class KeepProjectHome extends View {
         )?.id || null
       : binding.spaceIds?.[0] || null;
 
+    const selectedAgentEntry = this.getAgentEntries(binding).find((e) => e.id === this.agent) || null;
     this._submitting = true;
     this._launchError = null;
     this.popover = null;
     this.popIdx = -1;
+    this.showMoreAgents = false;
     cx.notify();
 
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
@@ -420,6 +502,7 @@ export default class KeepProjectHome extends View {
         baseRef: attachPath ? null : isWt ? explicitBase : null,
         skipWorktreeModeMemory: Boolean(attachPath),
         agentKind: this.agent,
+        customArgv: selectedAgentEntry?.run || null,
         isScratch: false,
       });
       if (isClosed()) return;
@@ -697,6 +780,9 @@ export default class KeepProjectHome extends View {
     if (justClosedSame) return;
     this.popover = this.popover === kind ? null : kind;
     this.popIdx = -1;
+    if (kind === "agent" && this.popover !== "agent") {
+      this.showMoreAgents = false;
+    }
     if (this.popover) {
       this._popScrollIndexMap = [];
       this.popScroll?.scroll_to_item?.(0);
@@ -722,6 +808,7 @@ export default class KeepProjectHome extends View {
           this._closedOutAt = Date.now();
           this.popover = null;
           this.popIdx = -1;
+          if (kind === "agent") this.showMoreAgents = false;
           c2?.notify?.();
         },
       }
@@ -773,12 +860,27 @@ export default class KeepProjectHome extends View {
       ];
     }
     if (this.popover === "agent") {
-      return AGENT_CHOICES.map((ag) => (c2: KeepCx) => {
-        this.agent = ag;
+      const { pinned, more } = this.getAgentBuckets(binding);
+      const selectAgent = (agId: string) => (c2: KeepCx) => {
+        this.agent = agId;
         this.popover = null;
         this.popIdx = -1;
+        this.showMoreAgents = false;
         c2.notify();
-      });
+      };
+      return [
+        ...pinned.map((e) => selectAgent(e.id)),
+        ...(more.length > 0
+          ? [
+              (c2: KeepCx) => {
+                this.showMoreAgents = !this.showMoreAgents;
+                c2.notify();
+              },
+              ...(this.showMoreAgents ? more.map((e) => selectAgent(e.id)) : []),
+            ]
+          : []),
+        selectAgent("shell"),
+      ];
     }
     if (this.popover === "base") {
       const { flatRows } = this.buildBaseGroups(binding, resolvedBaseDisplay);
@@ -1003,12 +1105,157 @@ export default class KeepProjectHome extends View {
     });
   }
 
-  renderAgentPopover(hEff = 700, flipUp = false): Element {
+  renderAgentPopover(binding: UnifiedBinding, hEff = 700, flipUp = false): Element {
     const c = C();
-    const estH = AGENT_CHOICES.length * 32 + 4;
+    const { pinned, more, shellDef } = this.getAgentBuckets(binding);
+    const listRows: Element[] = [];
+    const scrollMap: number[] = [];
+    let actionIdx = 0;
+
+    const pushAgentRow = (
+      ag: { id: string; name: string; icon: string; tint: boolean; color: Color | null },
+      kbdHint?: string,
+      borderTopColor?: Color | null
+    ) => {
+      const idx = actionIdx++;
+      scrollMap.push(listRows.length);
+      const on = this.agent === ag.id;
+      const kbdHi = this.popover === "agent" && this.popIdx === idx;
+      listRows.push(
+        zedRailRow(c, {
+          id: `ph-ag-${ag.id}`,
+          railW: 3,
+          railColor: on ? c.selRail : kbdHi ? c.borderStrong : "#00000000",
+          bg: on ? c.selected : kbdHi ? c.hover : "#00000000",
+          hoverBg: on ? null : c.hover,
+          borderTopColor: borderTopColor || null,
+          h: 32,
+          px: 10,
+          gap: 8,
+          onHover: (hov, c2) => {
+            if (hov && this.popIdx !== idx) {
+              this.popIdx = idx;
+              c2.notify();
+            } else if (!hov && this.popIdx === idx) {
+              this.popIdx = -1;
+              c2.notify();
+            }
+          },
+          onClick: (_e, c2) => {
+            this.agent = ag.id;
+            this.popover = null;
+            this.popIdx = -1;
+            this.showMoreAgents = false;
+            c2.notify();
+          },
+          child: h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .child(renderAgentIcon(ag, 15, { c }))
+                .child(
+                  flexTruncateText(ag.name, {
+                    size: UI.fsControl,
+                    weight: on ? "semibold" : "medium",
+                    color: c.fg,
+                  })
+                )
+            )
+            .when(on || Boolean(kbdHint), (e2) =>
+              e2.child(
+                h_flex()
+                  .w(16)
+                  .flex_none()
+                  .justify_end()
+                  .items_center()
+                  .child(
+                    on
+                      ? svg(I("check")).w(12).h(12).flex_none().text_color(c.accentText)
+                      : div()
+                          .text_size(UI.fsMeta)
+                          .text_color(c.dim)
+                          .child(kbdHint || "")
+                  )
+              )
+            ),
+        })
+      );
+    };
+
+    pinned.forEach((ag, i) => {
+      pushAgentRow(ag, String(i + 1));
+    });
+
+    if (more.length > 0) {
+      const toggleIdx = actionIdx++;
+      scrollMap.push(listRows.length);
+      const toggleHi = this.popover === "agent" && this.popIdx === toggleIdx;
+      listRows.push(
+        zedRailRow(c, {
+          id: "ph-ag-more-toggle",
+          railW: 3,
+          railColor: toggleHi ? c.borderStrong : "#00000000",
+          bg: toggleHi ? c.hover : c.chrome,
+          hoverBg: c.hover,
+          borderTopColor: c.floatEdge,
+          h: 28,
+          px: 10,
+          gap: 8,
+          onHover: (hov, c2) => {
+            if (hov && this.popIdx !== toggleIdx) {
+              this.popIdx = toggleIdx;
+              c2.notify();
+            } else if (!hov && this.popIdx === toggleIdx) {
+              this.popIdx = -1;
+              c2.notify();
+            }
+          },
+          onClick: (_e, c2) => {
+            this.showMoreAgents = !this.showMoreAgents;
+            c2.notify();
+          },
+          child: h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              div()
+                .text_size(UI.fsMeta)
+                .font_medium()
+                .text_color(c.muted)
+                .child(t("agents.moreCount", { count: more.length }))
+            )
+            .child(
+              svg(I(this.showMoreAgents ? "chevron-up" : "chevron-down"))
+                .w(11)
+                .h(11)
+                .flex_none()
+                .text_color(c.dim)
+            ),
+        })
+      );
+      if (this.showMoreAgents) {
+        more.forEach((ag) => {
+          pushAgentRow(ag);
+        });
+      }
+    }
+
+    pushAgentRow(shellDef, undefined, listRows.length > 0 ? c.floatEdge : null);
+
+    const estH = listRows.length * 32 + 8;
     const availH = flipUp ? Math.floor(hEff * 0.5) + 12 : Math.floor(hEff * 0.5) - 28;
-    const scrollMaxH = Math.min(240, Math.max(96, availH - 42));
-    this._popScrollIndexMap = AGENT_CHOICES.map((_, idx) => idx);
+    const scrollMaxH = Math.min(260, Math.max(96, availH - 16));
+    this._popScrollIndexMap = scrollMap;
+
     return zedFloatCard(c, {
       id: "ph-pop-agent",
       width: 196,
@@ -1018,98 +1265,18 @@ export default class KeepProjectHome extends View {
       stopProp: true,
       child: v_flex()
         .w_full()
-        .pb(4)
-        .children([
-          h_flex()
-            .flex_none()
-            .w_full()
-            .h(28)
-            .px(12)
-            .bg(c.chrome)
-            .border_b(1)
-            .border_color(c.floatEdge)
-            .items_center()
-            .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(t("projectHome.grpAgents"))),
-          v_flex()
-            .id("ph-pop-agent-scroll")
-            .track_scroll(this.popScroll)
-            .w_full()
-            .pt(4)
-            .when(estH > scrollMaxH, (el) => el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar())
-            .children(
-              AGENT_CHOICES.map((ag, idx) => {
-                const on = this.agent === ag;
-                const kbdHi = this.popover === "agent" && this.popIdx === idx;
-                const def = AGENT_DEFS[ag] || {
-                  id: ag,
-                  name: t("newThread.shell"),
-                  icon: I("terminal"),
-                  tint: true,
-                  color: c.muted,
-                };
-                return zedRailRow(c, {
-                  id: `ph-ag-${ag}`,
-                  railW: 3,
-                  railColor: on ? c.selRail : kbdHi ? c.borderStrong : "#00000000",
-                  bg: on ? c.selected : kbdHi ? c.hover : "#00000000",
-                  hoverBg: on ? null : c.hover,
-                  h: 32,
-                  px: 10,
-                  gap: 8,
-                  onHover: (hov, c2) => {
-                    if (hov && this.popIdx !== idx) {
-                      this.popIdx = idx;
-                      c2.notify();
-                    } else if (!hov && this.popIdx === idx) {
-                      this.popIdx = -1;
-                      c2.notify();
-                    }
-                  },
-                  onClick: (_e, c2) => {
-                    this.agent = ag;
-                    this.popover = null;
-                    this.popIdx = -1;
-                    c2.notify();
-                  },
-                  child: h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8)
-                    .child(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(8)
-                        .items_center()
-                        .child(renderAgentIcon(def, 15, { c }))
-                        .child(
-                          flexTruncateText(def.name, {
-                            size: UI.fsControl,
-                            weight: on ? "semibold" : "medium",
-                            color: c.fg,
-                          })
-                        )
-                    )
-                    .child(
-                      h_flex()
-                        .w(16)
-                        .flex_none()
-                        .justify_end()
-                        .items_center()
-                        .child(
-                          on
-                            ? svg(I("check")).w(12).h(12).flex_none().text_color(c.accentText)
-                            : div()
-                                .text_size(UI.fsMeta)
-                                .text_color(c.dim)
-                                .child(`${idx + 1}`)
-                        )
-                    ),
-                });
-              })
-            ),
-        ]),
+        .py(4)
+        .child(
+          zedScrollRegion(
+            v_flex()
+              .w_full()
+              .when(estH > scrollMaxH, (el) => el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar())
+              .children(listRows),
+            "ph-pop-agent-scroll",
+            this.popScroll,
+            { trackScroll: true }
+          )
+        ),
     });
   }
 
@@ -1820,11 +1987,14 @@ export default class KeepProjectHome extends View {
         if (switchedBinding) {
           this.popover = null;
           this.popIdx = -1;
+          this.showMoreAgents = false;
+          this.agentsProbed = false;
           this.threadHostFilter = "all";
           this._fetchError = null;
           this._launchError = null;
         }
         this.ensureBranchesLoaded(binding, cx);
+        this.ensureAgentsLoaded(binding, cx);
       }
 
       const health = getMachineHealth(binding.machine);
@@ -1840,13 +2010,15 @@ export default class KeepProjectHome extends View {
         !this.resolvedBaseValue(binding) && existingRemoteRef && matchedRemoteName
           ? matchedRemoteName
           : this.resolvedBase(binding);
-      const curAgent = AGENT_DEFS[this.agent] || {
-        id: this.agent,
-        name: t("newThread.shell"),
-        icon: I("terminal"),
-        tint: true,
-        color: c.muted,
-      };
+      const agentBuckets = this.getAgentBuckets(binding);
+      const curAgent = agentBuckets.entries.find((e) => e.id === this.agent) ||
+        AGENT_DEFS[this.agent] || {
+          id: this.agent,
+          name: t("newThread.shell"),
+          icon: I("terminal"),
+          tint: true,
+          color: c.muted,
+        };
       const activeInput = isWt ? this.branchInput : this.titleInput;
       const hasTyped = Boolean(activeInput.value().trim());
       const onlineFallback = proj.bindings.find((bd) => bd.online) || null;
@@ -2139,6 +2311,7 @@ export default class KeepProjectHome extends View {
               if (this.popover) {
                 this.popover = null;
                 this.popIdx = -1;
+                this.showMoreAgents = false;
                 c2?.notify?.();
                 return;
               }
@@ -2188,14 +2361,15 @@ export default class KeepProjectHome extends View {
                 this.launch(c2);
                 return;
               }
-              if (nk.key >= "1" && nk.key <= "6" && isOnline) {
-                const nextAg = AGENT_CHOICES[Number(nk.key) - 1];
+              if (nk.key >= "1" && nk.key <= String(MAX_PINNED_AGENTS) && isOnline) {
+                const nextAg = agentBuckets.pinned[Number(nk.key) - 1]?.id;
                 if (nextAg) {
                   c2?.stop_propagation?.();
                   this.agent = nextAg;
                   if (this.popover === "agent") {
                     this.popover = null;
                     this.popIdx = -1;
+                    this.showMoreAgents = false;
                   }
                   c2?.notify?.();
                 }
@@ -2425,7 +2599,7 @@ export default class KeepProjectHome extends View {
                                 this.wrapPopoverContent(
                                   "agent",
                                   flipHeroPopUp,
-                                  this.renderAgentPopover(hEff, flipHeroPopUp)
+                                  this.renderAgentPopover(binding, hEff, flipHeroPopUp)
                                 )
                               )
                             );

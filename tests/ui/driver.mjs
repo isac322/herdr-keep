@@ -785,11 +785,16 @@ export function createUiDriver(opts = {}) {
     settings: () => host.settings,
     window: () => host.window,
     keys: () => host.keys,
-    knownAgents: async () => [
-      { name: "claude", installed: true },
-      { name: "codex", installed: true },
-      { name: "omo", installed: true },
-    ],
+    knownAgents: async (opts) =>
+      typeof host.knownAgents === "function"
+        ? await host.knownAgents(opts)
+        : Array.isArray(host.knownAgents)
+          ? host.knownAgents
+          : [
+              { name: "claude", installed: true },
+              { name: "codex", installed: true },
+              { name: "omo", installed: true },
+            ],
     run: (cmd, args) => {
       host.runs.push({ cmd, args });
       if (cmd === "layout.select" && args?.stack && args?.child) {

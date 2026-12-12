@@ -27,6 +27,7 @@ import type {
   KeepCx,
   KeepSettings as KeepSettingsData,
   KeepState,
+  ResolvedMachineAgent,
   SnoozePreset,
   ThemePalette,
   ViewScope,
@@ -37,8 +38,11 @@ import {
   C,
   I,
   UI,
-  AGENT_DEFS,
-  AGENT_SETTINGS_ROWS,
+  MAX_PINNED_AGENTS,
+  getCachedMachineAgents,
+  reconcileMachineAgentPins,
+  resolveMachineAgentCatalog,
+  toggleMachineAgentPin,
   renderAgentIcon,
   renderProjectIcon,
   DEFAULT_SETTINGS,
@@ -54,7 +58,6 @@ import {
   normalizeMachineKey,
   getMachineHealth,
   formatHostLabel,
-  formatLocalMachineScope,
   getSettings,
   getFleetSettings,
   getScopeOverrides,
@@ -379,6 +382,9 @@ export default class KeepSettings extends View {
   _agentProbeScope!: string | null;
   cliAgentSet!: Set<string>;
   agentMachine!: string | null;
+  agentEntries!: ResolvedMachineAgent[];
+  _agentPinLimitHit!: boolean;
+  agentGridScroll!: ScrollHandle | null;
   machineNotice!: string | null;
   machineBusy!: Record<string, boolean>;
   confirmRmMachine!: string | null;
@@ -431,6 +437,9 @@ export default class KeepSettings extends View {
       this._keepLayoutRequired = true;
       this.tabScrolls = {};
       this.ddScroll = null;
+      this.agentGridScroll = null;
+      this.agentEntries = [];
+      this._agentPinLimitHit = false;
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
@@ -450,6 +459,10 @@ export default class KeepSettings extends View {
     this._agentProbeGen = 0;
     this.cliAgentSet = new Set<string>();
     this.agentMachine = this._targetScope && this._targetScope !== LOCAL_SCOPE_ID ? this._targetScope : null;
+    this.agentEntries =
+      getCachedMachineAgents(this.agentMachine) ||
+      resolveMachineAgentCatalog(this.agentMachine, [], [], { reconcile: false });
+    this._agentPinLimitHit = false;
     this.machineNotice = null;
     this.machineBusy = {};
     this.confirmRmMachine = null;
@@ -526,6 +539,7 @@ export default class KeepSettings extends View {
     this._revealH = {};
     this.tabScrolls = Object.fromEntries(SETTINGS_TABS.map((item) => [item.id, ScrollHandle.new()]));
     this.ddScroll = ScrollHandle.new();
+    this.agentGridScroll = ScrollHandle.new();
     this.browser.pathInput.on("submit", (_e, _c2) => {
       const target = this.browser.pathInput.value().trim() || "~";
       this._scope?.spawn(async (c3) => this.browser.navigate(target, c3));
@@ -675,6 +689,8 @@ export default class KeepSettings extends View {
     if (reqMachine && !getMachineHealth(reqMachine).online) {
       this.agentsInfo = [];
       this.cliAgentSet = new Set<string>();
+      this.agentEntries = resolveMachineAgentCatalog(reqMachine, [], [], { reconcile: false });
+      this._agentPinLimitHit = false;
       this.agentMachine = reqMachine;
       // Keep agentsLoaded=false so returning to System tab after the host reconnects triggers a fresh probe.
       this.agentsLoaded = false;
@@ -683,6 +699,7 @@ export default class KeepSettings extends View {
       return;
     }
     this.agentsLoaded = false;
+    this._agentPinLimitHit = false;
     this._agentProbeInFlight = true;
     this._agentProbeScope = inspectScope;
     try {
@@ -708,6 +725,7 @@ export default class KeepSettings extends View {
       }
       this.cliAgentSet = nextCli;
       this.agentMachine = reqMachine;
+      this.agentEntries = resolveMachineAgentCatalog(reqMachine, this.agentsInfo, Array.from(nextCli));
       this.agentsLoaded = true;
     } finally {
       if (this._agentProbeGen === probeGen && this._agentProbeScope === inspectScope) {
@@ -733,6 +751,8 @@ export default class KeepSettings extends View {
     this.handle?.release?.();
     this.ddScroll?.release?.();
     this.ddScroll = null;
+    this.agentGridScroll?.release?.();
+    this.agentGridScroll = null;
     for (const h of Object.values(this.tabScrolls || {})) {
       h?.release?.();
     }
@@ -4867,12 +4887,28 @@ export default class KeepSettings extends View {
         if (!isClosed()) c3.notify();
       });
     }
-    const agentRows = AGENT_SETTINGS_ROWS;
+    const rawEntries =
+      Array.isArray(this.agentEntries) && this.agentEntries.length > 0
+        ? this.agentEntries
+        : resolveMachineAgentCatalog(
+            activeInspect === LOCAL_SCOPE_ID ? null : activeInspect,
+            this.agentsInfo,
+            Array.from(this.cliAgentSet || []),
+            { reconcile: false }
+          );
+    const inspectMachine = activeInspect === LOCAL_SCOPE_ID ? null : activeInspect;
+    const pinnedCount = rawEntries.filter((e) => e.installed && e.pinned).length;
+    const gridCols = 5;
+    const gridRows: ResolvedMachineAgent[][] = [];
+    for (let i = 0; i < rawEntries.length; i += gridCols) {
+      gridRows.push(rawEntries.slice(i, i + gridCols));
+    }
 
     const selectAgentHost = (nextScope: string, c2: KeepCx | null) => {
       if (nextScope === activeInspect) return;
       this.agentInspectScope = nextScope;
       this.agentsLoaded = false;
+      this._agentPinLimitHit = false;
       this._agentProbeGen = (this._agentProbeGen || 0) + 1;
       this._agentProbeScope = null;
       this._scope?.spawn(async (c3, isClosed) => {
@@ -4882,104 +4918,160 @@ export default class KeepSettings extends View {
       c2?.notify?.();
     };
 
+    const gridInner = v_flex()
+      .w_full()
+      .gap(1)
+      .bg(c.border)
+      .children(
+        gridRows.map((rowItems, rowIdx) =>
+          h_flex()
+            .w_full()
+            .gap(1)
+            .children([
+              ...rowItems.map((entry) => {
+                const isReady = !offline && this.agentsLoaded && entry.installed;
+                const isPinned = isReady && entry.pinned;
+                const tileTip = offline
+                  ? `${entry.name} · ${t("settings.machineStateOffline")}`
+                  : !this.agentsLoaded
+                    ? `${entry.name} · ${t("settings.agentChecking")}`
+                    : isPinned
+                      ? t("agents.pinnedBadgeTip", { name: entry.name, index: entry.pinIndex + 1 })
+                      : entry.installed
+                        ? t("agents.installedClickPinTip", { name: entry.name })
+                        : t("agents.notInstalledTip", { name: entry.name });
+                const tileFace = v_flex()
+                  .relative()
+                  .flex_1()
+                  .min_w(0)
+                  .h(58)
+                  .px(4)
+                  .py(6)
+                  .gap(5)
+                  .items_center()
+                  .justify_center()
+                  .bg(isPinned ? c.selected : isReady ? c.raised : c.canvas)
+                  .when(isPinned, (el) => el.border_1().border_color(c.accent))
+                  .when(isReady && !isPinned, (el) => el.hover((sh) => sh.bg(c.hover)))
+                  .tooltip(tileTip)
+                  .when(isPinned, (el) =>
+                    el.child(
+                      div()
+                        .absolute()
+                        .top(3)
+                        .right(3)
+                        .px(4)
+                        .h(14)
+                        .bg(c.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(c.accentFg)
+                        .child(String(entry.pinIndex + 1))
+                    )
+                  )
+                  .when(isReady && !isPinned, (el) =>
+                    el.child(div().absolute().top(5).right(5).w(5).h(5).rounded_full().bg(c.done))
+                  )
+                  .child(renderAgentIcon(entry, 20, { c, opacity: isReady ? 1 : 0.24 }))
+                  .child(
+                    flexTruncateText(entry.name, {
+                      size: UI.fsMeta,
+                      weight: isPinned ? "semibold" : "medium",
+                      color: isReady ? c.fg : c.dim,
+                      flex: false,
+                    })
+                  )
+                  .when(!isReady, (el) => el.opacity(0.45));
+
+                return zedInteractive(tileFace, {
+                  id: `set-ag-tile-${entry.id}`,
+                  role: "button",
+                  label: entry.name,
+                  enabled: isReady,
+                  cursorPointer: isReady,
+                  meta: { selected: isPinned },
+                  onClick: (_e, c2) => {
+                    if (!isReady) return;
+                    const installedIds = rawEntries.filter((x) => x.installed).map((x) => x.id);
+                    const res = toggleMachineAgentPin(inspectMachine, entry.id, installedIds);
+                    this._agentPinLimitHit = res.limitReached;
+                    this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
+                    c2.notify();
+                  },
+                });
+              }),
+              ...Array.from({ length: Math.max(0, gridCols - rowItems.length) }, (_v, padIdx) =>
+                div().id(`set-ag-pad-${rowIdx}-${padIdx}`).flex_1().min_w(0).h(58).bg(c.canvas)
+              ),
+            ])
+        )
+      );
+
+    const needsGridScroll = gridRows.length > 4;
+    const agentsBody = needsGridScroll
+      ? zedScrollRegion(
+          v_flex().w_full().h(235).overflow_hidden().overflow_y_scrollbar().child(gridInner),
+          "set-ag-grid-scroll",
+          this.agentGridScroll,
+          { trackScroll: true }
+        )
+      : gridInner;
+
+    const statusBadge = offline
+      ? zedPill(c, { label: t("settings.machineStateOffline"), tone: "neutral", size: "xs" })
+      : !this.agentsLoaded
+        ? zedPill(c, { label: t("settings.agentChecking"), tone: "neutral", size: "xs" })
+        : zedPill(c, {
+            label: `${pinnedCount}/${MAX_PINNED_AGENTS}`,
+            tone: this._agentPinLimitHit ? "blocked" : "accent",
+            size: "xs",
+            tooltip: t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }),
+          });
+
+    const hostSwitcher =
+      machinesUi.length > 1
+        ? machinesUi.length <= 3
+          ? zedSeg(
+              c,
+              "set-ag-host",
+              machinesUi.map((m) => ({ value: m.scope, label: m.label })),
+              activeInspect,
+              selectAgentHost,
+              { h: 24 }
+            )
+          : h_flex()
+              .id("set-ag-host-wrap")
+              .flex_wrap()
+              .gap(4)
+              .items_center()
+              .children(
+                machinesUi.map((m, mIdx) =>
+                  zedBtn(c, {
+                    id: `set-ag-host-${mIdx}`,
+                    label: m.label,
+                    size: "xs",
+                    variant: m.scope === activeInspect ? "primary" : "default",
+                    onClick: (_e, c2) => selectAgentHost(m.scope, c2),
+                  })
+                )
+              )
+        : null;
+
     const agentsCard = this.bentoCard(c, {
       id: "set-card-agents",
       icon: "cpu",
       tone: "emerald",
       title: t("settings.cardAgentsTitle"),
       subtitle: t("settings.cardAgentsSub"),
-      rightEl:
-        machinesUi.length > 1
-          ? machinesUi.length <= 3
-            ? zedSeg(
-                c,
-                "set-ag-host",
-                machinesUi.map((m) => ({ value: m.scope, label: m.label })),
-                activeInspect,
-                selectAgentHost,
-                { h: 24 }
-              )
-            : h_flex()
-                .id("set-ag-host-wrap")
-                .flex_wrap()
-                .gap(4)
-                .items_center()
-                .children(
-                  machinesUi.map((m, mIdx) =>
-                    zedBtn(c, {
-                      id: `set-ag-host-${mIdx}`,
-                      label: m.label,
-                      size: "xs",
-                      variant: m.scope === activeInspect ? "primary" : "default",
-                      onClick: (_e, c2) => selectAgentHost(m.scope, c2),
-                    })
-                  )
-                )
-          : null,
-      bodyEl: v_flex()
-        .w_full()
-        .gap(0)
-        .children(
-          agentRows.map((ag, idx) => {
-            const found = this.agentsInfo.find((a) => {
-              const raw = JSON.stringify(a).toLowerCase();
-              return ag.key === "agy" ? raw.includes("agy") || raw.includes("antigravity") : raw.includes(ag.key);
-            });
-            const ok = Boolean((found && found.installed) || this.cliAgentSet?.has(ag.key));
-            const def = AGENT_DEFS[ag.key];
-            const statusLabel = offline
-              ? t("settings.machineStateOffline")
-              : !this.agentsLoaded
-                ? t("settings.agentChecking")
-                : ok
-                  ? t("settings.agentReady")
-                  : t("settings.agentNotFound");
-            const statusTone = offline ? "neutral" : !this.agentsLoaded ? "neutral" : ok ? "done" : "error";
-            return h_flex()
-              .w_full()
-              .px(14)
-              .py(9)
-              .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-              .border_b(1)
-              .border_color(c.borderSubtle)
-              .items_center()
-              .justify_between()
-              .gap(10)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(10)
-                  .items_center()
-                  .when(Boolean(def), (el) =>
-                    el.child(
-                      div()
-                        .w(26)
-                        .h(26)
-                        .flex_none()
-                        .bg(c.raised)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(renderAgentIcon(def, 15, { c }))
-                    )
-                  )
-                  .child(
-                    v_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(2)
-                      .child(
-                        flexTruncateText(ag.name, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false })
-                      )
-                      .child(
-                        flexTruncateText(t("settings.agentSessionSync"), { size: UI.fsMeta, color: c.dim, flex: false })
-                      )
-                  )
-              )
-              .child(zedPill(c, { label: statusLabel, tone: statusTone, size: "xs" }));
-          })
-        ),
+      rightEl: h_flex()
+        .gap(6)
+        .items_center()
+        .child(statusBadge)
+        .when(Boolean(hostSwitcher), (el) => el.child(hostSwitcher!)),
+      bodyEl: agentsBody,
     });
 
     // Archived Card

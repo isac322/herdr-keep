@@ -576,6 +576,8 @@ export type KeepSettings = Record<string, any> & {
   projectsBaseDir?: string;
   worktreeBaseDir?: string;
   scratchBaseDir?: string;
+  pinnedAgentsByMachine?: Record<string, string[]>;
+  seenInstalledAgentsByMachine?: Record<string, string[]>;
 };
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;
 export type DaemonPeer = Record<string, any>;
@@ -586,6 +588,13 @@ export interface AgentDef {
   tint: boolean;
   color: Color | null;
   tile?: Color;
+}
+
+export interface ResolvedMachineAgent extends AgentDef {
+  installed: boolean;
+  pinned: boolean;
+  pinIndex: number;
+  run?: string[] | null;
 }
 
 export type ResolvedSession = {

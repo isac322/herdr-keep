@@ -249,16 +249,69 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           collectIds(ntTree).includes("nt-agent-popover"),
           "Clicking nt-agent-toggle mounts floating nt-agent-popover"
         );
-        assert.ok(collectIds(ntTree).includes("nt-ag-omo"), "Floating agent popover contains all 6 agent choices");
+        assert.ok(
+          collectIds(ntTree).includes("nt-ag-claude") &&
+            collectIds(ntTree).includes("nt-ag-codex") &&
+            collectIds(ntTree).includes("nt-ag-omo") &&
+            collectIds(ntTree).includes("nt-ag-shell"),
+          "Floating agent popover lists installed agents + shell"
+        );
+        assert.ok(
+          !collectIds(ntTree).includes("nt-ag-agy") && !collectIds(ntTree).includes("nt-ag-omp"),
+          "Floating agent popover hides uninstalled agents"
+        );
+        assert.ok(
+          !collectIds(ntTree).includes("nt-ag-more-toggle"),
+          "Floating agent popover omits More disclosure when <= 5 installed agents"
+        );
         clickElement(ntTree, "nt-ag-omo");
         assert.equal(ntView.agent, "omo");
         assert.equal(ntView.showAgents, false, "Selecting an agent collapses floating agent popover");
 
-        // Tab cycles agents forward and back
+        // Tab cycles installed agents + shell forward and back
         pressKey(ntView.render(ntCx), null, "tab");
-        assert.equal(ntView.agent, "agy");
+        assert.equal(ntView.agent, "shell");
         pressKey(ntView.render(ntCx), null, "tab", { shift: true });
         assert.equal(ntView.agent, "omo");
+
+        // > 5 installed agents pin top 5 and collapse overflow into nt-ag-more-toggle
+        const prevKaNt = host.knownAgents;
+        const prevPinsNt = core.getSettings().pinnedAgentsByMachine;
+        const prevSeenNt = core.getSettings().seenInstalledAgentsByMachine;
+        try {
+          host.knownAgents = [
+            { name: "claude", installed: true },
+            { name: "codex", installed: true },
+            { name: "agy", installed: true },
+            { name: "omp", installed: true },
+            { name: "omo", installed: true },
+            { name: "goose", installed: true, run: ["goose", "session"] },
+            { name: "aider", installed: true, run: ["aider"] },
+          ];
+          const { view: nt6View, cx: nt6Cx } = mountView("keep-new-thread", {});
+          await flushAsync();
+          try {
+            clickElement(nt6View.render(nt6Cx), "nt-agent-toggle");
+            let nt6Tree = nt6View.render(nt6Cx);
+            const nt6Ids = collectIds(nt6Tree);
+            assert.ok(nt6Ids.includes("nt-ag-omo"), "First 5 installed agents remain pinned");
+            assert.ok(nt6Ids.includes("nt-ag-more-toggle"), "6+ installed agents show collapsible More row");
+            assert.ok(!nt6Ids.includes("nt-ag-goose"), "Unpinned overflow agents start collapsed");
+            clickElement(nt6Tree, "nt-ag-more-toggle");
+            nt6Tree = nt6View.render(nt6Cx);
+            assert.ok(collectIds(nt6Tree).includes("nt-ag-goose"), "Expanding More reveals unpinned installed agents");
+            clickElement(nt6Tree, "nt-ag-goose");
+            assert.equal(nt6View.agent, "goose");
+          } finally {
+            nt6View.close?.();
+          }
+        } finally {
+          host.knownAgents = prevKaNt;
+          core.updateSettings({
+            pinnedAgentsByMachine: prevPinsNt || {},
+            seenInstalledAgentsByMachine: prevSeenNt || {},
+          });
+        }
 
         // Git mode Local <-> Worktree toggles branchInput cleanly; Scratch disables Worktree in place (Zero-Shift)
         ntView.isGit = true;
@@ -1018,6 +1071,71 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
       // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
       const setIds = collectIds(agTabTree);
+      assert.ok(
+        setIds.includes("set-ag-tile-claude") &&
+          setIds.includes("set-ag-tile-codex") &&
+          setIds.includes("set-ag-tile-agy") &&
+          setIds.includes("set-ag-tile-omp") &&
+          setIds.includes("set-ag-tile-omo"),
+        "System CLI Agents renders 5-column lattice tiles for catalog agents"
+      );
+      // Click toggles pin on installed agent, keeps 0-leak grid scroll on 25 agents (> 4 rows)
+      clickElement(agTabTree, "set-ag-tile-claude");
+      assert.equal(
+        collectText(setView.render(setCx)).join(" ").includes("2/5"),
+        true,
+        "Unpinning one installed agent drops count from 3/5 to 2/5"
+      );
+      clickElement(setView.render(setCx), "set-ag-tile-claude");
+      assert.equal(
+        collectText(setView.render(setCx)).join(" ").includes("3/5"),
+        true,
+        "Re-pinning installed agent restores count to 3/5"
+      );
+
+      const prevKaSet = host.knownAgents;
+      const prevPinsSet = core.getSettings().pinnedAgentsByMachine;
+      const prevSeenSet = core.getSettings().seenInstalledAgentsByMachine;
+      try {
+        host.knownAgents = [
+          { name: "claude", installed: true },
+          { name: "codex", installed: true },
+          { name: "agy", installed: true },
+          { name: "omp", installed: true },
+          { name: "omo", installed: true },
+          ...Array.from({ length: 20 }, (_, i) => ({
+            name: `custom-agent-${i + 1}`,
+            installed: true,
+            run: [`custom-agent-${i + 1}`],
+          })),
+        ];
+        core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
+        const { view: sv25, cx: sv25Cx } = mountView("keep-settings", { tab: "system" });
+        await flushAsync();
+        try {
+          let sv25Tree = sv25.render(sv25Cx);
+          const sv25Ids = collectIds(sv25Tree);
+          assert.ok(sv25Ids.includes("set-ag-tile-custom-agent-20"), "Settings grid includes custom knownAgents()");
+          assert.ok(
+            sv25Ids.includes("set-ag-grid-scroll"),
+            "Settings grid wraps > 20 agents (5 rows > 4) in scrollable region"
+          );
+          assert.ok(
+            collectText(sv25Tree).join(" ").includes("5/5"),
+            "Auto-pinning caps at 5 pinned agents even when 25 are installed"
+          );
+          clickElement(sv25Tree, "set-ag-tile-custom-agent-1");
+          assert.equal(sv25._agentPinLimitHit, true, "Clicking a 6th installed agent triggers 5/5 pin cap indicator");
+        } finally {
+          sv25.close?.();
+        }
+      } finally {
+        host.knownAgents = prevKaSet;
+        core.updateSettings({
+          pinnedAgentsByMachine: prevPinsSet || {},
+          seenInstalledAgentsByMachine: prevSeenSet || {},
+        });
+      }
       assert.ok(
         setIds.includes("set-nav-display") &&
           setIds.includes("set-nav-automation") &&
@@ -2301,8 +2419,19 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.setInputFocusTracked(phView.branchInput, false);
         core.setInputFocusTracked(phView.titleInput, false);
         phView.branchInput.set_value("feat/");
+        phView.render(phCx);
+        await flushAsync();
         phView.popover = "agent";
         phTree = phView.render(phCx);
+        const phAgentPopIds = collectIds(phTree);
+        assert.ok(
+          phAgentPopIds.includes("ph-ag-claude") &&
+            phAgentPopIds.includes("ph-ag-codex") &&
+            phAgentPopIds.includes("ph-ag-omo") &&
+            phAgentPopIds.includes("ph-ag-shell") &&
+            !phAgentPopIds.includes("ph-ag-agy"),
+          "Project Home agent popover shows installed agents + shell only"
+        );
         const rootKd = nodeHandler(phTree, "keydown");
         assert.equal(typeof rootKd, "function");
         rootKd({ key: "2" }, phCx);
@@ -2733,19 +2862,39 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
 
         // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport hero popovers & tall threads popover
+        const prevPinsShort = core.getSettings().pinnedAgentsByMachine;
+        const prevSeenShort = core.getSettings().seenInstalledAgentsByMachine;
+        core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
+        phU2View.agentEntries = core.resolveMachineAgentCatalog(
+          null,
+          [
+            { name: "claude", installed: true },
+            { name: "codex", installed: true },
+            { name: "agy", installed: true },
+            { name: "omp", installed: true },
+            { name: "omo", installed: true },
+            { name: "goose", installed: true, run: ["goose"] },
+          ],
+          []
+        );
+        phU2View.agentsProbed = true;
         phU2View._viewW = 1024;
-        phU2View._viewH = 356; // triggers flipHeroPopUp (< 430): availH = 178 + 12 = 190
+        phU2View._viewH = 356; // triggers flipHeroPopUp (< 440): availH = 178 + 12 = 190 -> scrollMaxH = 174
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
         assert.equal(
           nodeProps(shortAgScroll)?.h,
-          148,
-          "Short-viewport agent popover sets explicit h(148) when estH > 148"
+          174,
+          "Short-viewport agent popover sets explicit h(174) when estH > 174"
         );
         assert.ok("overflow_hidden" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_hidden");
         assert.ok("overflow_y_scrollbar" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_y_scrollbar");
+        core.updateSettings({
+          pinnedAgentsByMachine: prevPinsShort || {},
+          seenInstalledAgentsByMachine: prevSeenShort || {},
+        });
 
         core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
         phU2View.popover = "base";

@@ -9479,6 +9479,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             "lastScratchMachine",
             "lastBrowsePathByMachine",
             "lastCustomSnooze",
+            "pinnedAgentsByMachine",
+            "seenInstalledAgentsByMachine",
           ].includes(k)
         );
       });
@@ -11126,6 +11128,148 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         host.runs.push(...savedRunsY);
       }
       console.log("PASS Part Y: Attention SSOT helpers & resume terminal pane.focus restoration");
+    }
+
+    // --- Machine Agent Catalog, Auto-Pin (< 5), Pin Toggle & Custom Agent Union ---
+    {
+      const savedPins = core.getSettings().pinnedAgentsByMachine;
+      const savedSeen = core.getSettings().seenInstalledAgentsByMachine;
+      try {
+        core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
+
+        // 1. Offline / read-only resolve ({ reconcile: false }) leaves persisted pins untouched
+        core.updateSettings({
+          pinnedAgentsByMachine: { "gpu-ro": ["claude"] },
+          seenInstalledAgentsByMachine: { "gpu-ro": ["claude"] },
+        });
+        const norm = (v) => JSON.parse(JSON.stringify(v));
+        const roList = core.resolveMachineAgentCatalog("gpu-ro", [], [], { reconcile: false });
+        assert.equal(roList.length, 5, "Catalog includes all 5 manifest agents by default");
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["gpu-ro"]),
+          ["claude"],
+          "reconcile=false preserves persisted pinnedAgentsByMachine"
+        );
+        assert.deepEqual(
+          norm(core.getSettings().seenInstalledAgentsByMachine["gpu-ro"]),
+          ["claude"],
+          "reconcile=false preserves persisted seenInstalledAgentsByMachine"
+        );
+
+        // 2. First discovery with < 5 installed auto-pins in catalog order (claude, codex, omo)
+        const cat1 = core.resolveMachineAgentCatalog(
+          "m-ag",
+          [{ name: "goose", installed: true, run: ["goose", "acp"], icon: "invalid-non-svg" }],
+          ["claude", "codex", "omo"]
+        );
+        const customGoose = cat1.find((e) => e.id === "goose");
+        assert.ok(customGoose, "Custom knownAgents() entry merges into resolved catalog");
+        assert.equal(customGoose.icon, core.I("terminal"), "Non-.svg custom icon falls back to terminal icon");
+        assert.deepEqual(norm(customGoose.run), ["goose", "acp"]);
+        assert.deepEqual(
+          norm(core.getSettings().pinnedAgentsByMachine["m-ag"]),
+          ["claude", "codex", "omo", "goose"],
+          "Newly discovered installed agents (< 5) auto-pin immediately"
+        );
+
+        // 3. Adding 5th & 6th installed agents: 5th auto-pins, 6th stays unpinned (seen)
+        const cat2 = core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: true, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        const buckets2 = core.partitionMachineLauncherAgents(cat2);
+        assert.deepEqual(
+          norm(buckets2.pinned.map((e) => e.id)),
+          ["claude", "codex", "omo", "goose", "agy"],
+          "Auto-pin preserves prior order and caps at MAX_PINNED_AGENTS=5"
+        );
+        assert.deepEqual(
+          norm(buckets2.more.map((e) => e.id)),
+          ["aider"],
+          "6th installed agent overflows into More bucket"
+        );
+
+        // 4. Empty installed list rejects pin toggle; at-cap rejects 6th pin with limitReached=true
+        const emptyToggle = core.toggleMachineAgentPin("m-ag", "claude", []);
+        assert.equal(emptyToggle.ok, false, "toggleMachineAgentPin rejects when installedIds is empty");
+        const limitToggle = core.toggleMachineAgentPin("m-ag", "aider");
+        assert.equal(limitToggle.ok, false);
+        assert.equal(limitToggle.limitReached, true, "toggleMachineAgentPin reports limitReached at 5 pins");
+
+        // 5. Explicit unpin preserves seen entry so re-probing does NOT re-pin even when < 5
+        const unpinRes = core.toggleMachineAgentPin("m-ag", "agy");
+        assert.equal(unpinRes.ok, true);
+        assert.equal(unpinRes.pinned, false);
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: true, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        assert.ok(
+          !core.getSettings().pinnedAgentsByMachine["m-ag"].includes("agy"),
+          "Unpinned agent stays unpinned across re-probes (< 5) while installed"
+        );
+
+        // 6. Uninstalling removes agent from seen+pinned; reinstalling triggers fresh auto-pin
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: false, run: ["aider"] },
+          ],
+          ["claude", "codex", "omo"]
+        );
+        assert.ok(
+          !core.getSettings().seenInstalledAgentsByMachine["m-ag"].includes("agy"),
+          "Uninstalling agent clears seen entry"
+        );
+        core.resolveMachineAgentCatalog(
+          "m-ag",
+          [
+            { name: "goose", installed: true, run: ["goose"] },
+            { name: "aider", installed: false, run: ["aider"] },
+          ],
+          ["claude", "codex", "agy", "omo"]
+        );
+        assert.ok(
+          core.getSettings().pinnedAgentsByMachine["m-ag"].includes("agy"),
+          "Reinstalled agent auto-pins again when pinned count < 5"
+        );
+
+        // 7. Machine removal cleanup & resetRememberedLocalPrefs clear agent prefs
+        core.cleanupRemovedMachineLocalPrefs("m-ag");
+        assert.equal(
+          core.getSettings().pinnedAgentsByMachine?.["m-ag"],
+          undefined,
+          "cleanupRemovedMachineLocalPrefs deletes pinnedAgentsByMachine entry"
+        );
+        assert.equal(
+          core.getSettings().seenInstalledAgentsByMachine?.["m-ag"],
+          undefined,
+          "cleanupRemovedMachineLocalPrefs deletes seenInstalledAgentsByMachine entry"
+        );
+        core.updateSettings({
+          pinnedAgentsByMachine: { local: ["claude"] },
+          seenInstalledAgentsByMachine: { local: ["claude"] },
+        });
+        core.resetRememberedLocalPrefs();
+        assert.deepEqual(norm(core.getSettings().pinnedAgentsByMachine), {});
+        assert.deepEqual(norm(core.getSettings().seenInstalledAgentsByMachine), {});
+
+        console.log("PASS Machine Agent Catalog, Auto-Pin, Toggle & Cleanup contracts");
+      } finally {
+        core.updateSettings({
+          pinnedAgentsByMachine: savedPins || {},
+          seenInstalledAgentsByMachine: savedSeen || {},
+        });
+      }
     }
   } finally {
     core.closeProjectHome();

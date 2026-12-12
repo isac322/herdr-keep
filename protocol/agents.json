@@ -7,7 +7,7 @@
       "icon": "harness-claude",
       "tint": true,
       "color": "#d97757",
-      "settingsOrder": 20,
+      "settingsOrder": 10,
       "handoffNative": true,
       "handoffFallbackOrder": 10,
       "handoffPromptArgs": [],
@@ -39,7 +39,7 @@
       "icon": "harness-codex",
       "tint": true,
       "color": null,
-      "settingsOrder": 30,
+      "settingsOrder": 20,
       "handoffNative": true,
       "handoffFallbackOrder": 20,
       "handoffPromptArgs": [],
@@ -57,6 +57,33 @@
         "order": 30,
         "icon": "mods/keep-sidebar/icons/harness-codex.svg",
         "tint": true
+      }
+    },
+    {
+      "id": "agy",
+      "name": "Antigravity",
+      "bin": "agy",
+      "icon": "harness-antigravity.png",
+      "tint": false,
+      "color": "#60a5fa",
+      "settingsOrder": 30,
+      "handoffNative": false,
+      "handoffFallbackOrder": null,
+      "handoffPromptArgs": ["-i", "{prompt}"],
+      "detect": {
+        "substrings": ["antigravity"],
+        "commands": ["agy"]
+      },
+      "title": {
+        "prefixes": ["agy"],
+        "genericTokens": ["agy", "antigravity"]
+      },
+      "launchArgs": ["agy"],
+      "program": {
+        "key": "antigravity",
+        "order": 10,
+        "icon": "mods/keep-sidebar/icons/harness-antigravity.png",
+        "tint": false
       }
     },
     {
@@ -114,33 +141,6 @@
         "tint": true,
         "match": ["omo", "oh-my-opencode", "oh-my-openagent"],
         "run": ["omo"]
-      }
-    },
-    {
-      "id": "agy",
-      "name": "Antigravity",
-      "bin": "agy",
-      "icon": "harness-antigravity.png",
-      "tint": false,
-      "color": "#60a5fa",
-      "settingsOrder": 10,
-      "handoffNative": false,
-      "handoffFallbackOrder": null,
-      "handoffPromptArgs": ["-i", "{prompt}"],
-      "detect": {
-        "substrings": ["antigravity"],
-        "commands": ["agy"]
-      },
-      "title": {
-        "prefixes": ["agy"],
-        "genericTokens": ["agy", "antigravity"]
-      },
-      "launchArgs": ["agy"],
-      "program": {
-        "key": "antigravity",
-        "order": 10,
-        "icon": "mods/keep-sidebar/icons/harness-antigravity.png",
-        "tint": false
       }
     }
   ]
