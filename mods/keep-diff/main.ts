@@ -32,6 +32,8 @@ import {
   zedVirtualList,
   setQaScopeMeta,
   withFrameSnapshot,
+  measureHeight,
+  measuredHeight,
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -61,11 +63,14 @@ export default class KeepDiff extends View {
   reloadTimer!: object | null;
   collapsed!: { files: boolean; diff: boolean };
   filesScroll!: ScrollHandle | null;
+  /** Laid-out height of the changed-files rows (`measureHeight`), so the open section closes around them. */
+  _filesBodyH!: Record<string, number>;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-diff" });
     this._loader = new AsyncLoader({ view: this });
     this.filesScroll = ScrollHandle.new();
+    this._filesBodyH = {};
     this.cwd = null;
     this.machine = null;
     this.lines = [];
@@ -357,7 +362,7 @@ export default class KeepDiff extends View {
       const mHealth = getMachineHealth(this.machine);
       const panelOut = getPanelAnim() !== "open";
       const filesOpen = !this.collapsed.files;
-      const filesBodyH = Math.min(200, this.statusLines.length * 26 + 12);
+      const filesBodyH = Math.min(200, measuredHeight(this._filesBodyH, "files", this.statusLines.length * 26 + 8));
       const diffOpen = !this.collapsed.diff;
       const hasTarget = Boolean(targetLocKey);
       const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
@@ -509,25 +514,27 @@ export default class KeepDiff extends View {
                     .h(filesOpen ? filesBodyH : 0)
                     .opacity(filesOpen ? 1 : 0)
                     .overflow_y_scrollbar()
-                    .px(0)
-                    .py(filesOpen ? 4 : 0)
                     .gap(0)
                     .transition("height", { duration: 160, easing: "ease-out" })
                     .transition("opacity", { duration: 130, easing: "ease-out" })
                     .when(filesOpen, (e2) =>
                       zedDisclosureBody(filesOpen, () =>
-                        e2.children(
-                          this.statusLines.map((l, idx) =>
-                            h_flex()
-                              .w_full()
-                              .h(26)
-                              .px(14)
-                              .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                              .flex_none()
-                              .items_center()
-                              .min_w(0)
-                              .overflow_hidden()
-                              .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                        e2.child(
+                          measureHeight(v_flex().w_full().flex_none().py(4).gap(0), this._filesBodyH, "files", () =>
+                            Boolean(this._closed)
+                          ).children(
+                            this.statusLines.map((l, idx) =>
+                              h_flex()
+                                .w_full()
+                                .h(26)
+                                .px(14)
+                                .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                                .flex_none()
+                                .items_center()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
+                            )
                           )
                         )
                       )

@@ -340,12 +340,39 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         false,
         "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
       );
+      {
+        // At zoom 1.1 the 84px row lays out 92 window px tall, not 92.4: a fitting shelf takes the
+        // measured height so its edge rounds to the row's edge instead of leaving a hairline.
+        const savedZoom = host.settings.zoom;
+        host.settings.zoom = 1.1;
+        try {
+          const content = findById(defBotTree, "sb-shelf-content-working").node;
+          nodeHandler(content, "size_change")({ width: 230, height: 92 }, cx);
+          const measuredBody = findById(getTree(), "sb-shelf-body-working").node;
+          assert.ok(Math.abs(nodeProps(measuredBody)?.h - 92 / 1.1) < 1e-9, "fitting shelf takes its measured height");
+        } finally {
+          host.settings.zoom = savedZoom;
+          nodeHandler(findById(getTree(), "sb-shelf-content-working").node, "size_change")(
+            { width: 230, height: 84 },
+            cx
+          );
+        }
+      }
       clickElement(getTree(), "sec-hdr-working");
       const snugTree = getTree();
       const snugWorkBody = findById(snugTree, "sb-shelf-body-working").node;
       const snugWorkContent = findById(snugTree, "sb-shelf-content-working").node;
       assert.equal(nodeProps(snugWorkBody)?.h, 0, "Collapsed shelf keeps sb-shelf-body-working mounted at h=0");
       assert.equal(nodeProps(snugWorkContent)?.opacity, 0, "Collapsed shelf fades content to opacity 0");
+      // A shut shelf lays out empty; that height is not its rows', so reopening still opens to them.
+      nodeHandler(snugWorkContent, "size_change")({ width: 230, height: 0 }, cx);
+      clickElement(getTree(), "sec-hdr-working");
+      assert.equal(
+        nodeProps(findById(getTree(), "sb-shelf-body-working").node)?.h,
+        84,
+        "reopened shelf opens to its rows, not the empty height it had while shut"
+      );
+      clickElement(getTree(), "sec-hdr-working");
 
       // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
       const prevSpWork = [...host.spaces[0].tabs];

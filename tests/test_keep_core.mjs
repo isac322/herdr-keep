@@ -1540,6 +1540,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.deepEqual({ ...core.popupAnchor({ x: 1886, y: 7, width: 24, height: 24 }, 256, "right") }, { x: 1654, y: 35 });
   assert.deepEqual({ ...core.popupAnchor({ x: 3806, y: 7, width: 24, height: 24 }, 256, "right") }, { x: 3574, y: 35 });
   assert.deepEqual({ ...core.popupAnchor({ x: 180, y: 40, width: 22, height: 22 }, 260, "left") }, { x: 180, y: 66 });
+  // Trigger bounds are window pixels and the host draws the popup `width × zoom` wide at `at` as
+  // given, so at zoom 1.25 a right-aligned 244px menu ends on the trigger's right edge.
+  {
+    const savedZoom = host.settings.zoom;
+    host.settings.zoom = 1.25;
+    try {
+      assert.deepEqual(
+        { ...core.popupAnchor({ x: 1000, y: 10, width: 30, height: 30 }, 244, "right") },
+        { x: 725, y: 45 }
+      );
+      assert.deepEqual({ ...core.popupAnchor({ x: 2, y: 2, width: 30, height: 30 }, 244, "left") }, { x: 8, y: 37 });
+    } finally {
+      host.settings.zoom = savedZoom;
+    }
+  }
 
   // D3: Cross-platform shortcuts (prefer layout:keep over global)
   host.keys = [
@@ -1557,6 +1572,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
   assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "⇧⌘N");
   assert.equal(core.titlebarLeftPadding(), 76);
+  {
+    // 76 window px of traffic lights at zoom 1.3 need 59 script px (58 × 1.3 = 75.4 falls short).
+    const savedZoom = host.settings.zoom;
+    host.settings.zoom = 1.3;
+    try {
+      assert.equal(core.titlebarLeftPadding(), 59);
+    } finally {
+      host.settings.zoom = savedZoom;
+    }
+  }
   host.window = {
     platform: "macos",
     titlebar: "none",
@@ -4850,7 +4875,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.UI.popupPadTop, 0);
     assert.equal(core.UI.popupPadBottom, 0);
     assert.deepEqual(
-      { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right", 0, 0) },
+      { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right") },
       { x: 80, y: 35 },
       "popupAnchor clears top bar using 0px outer gutter on compact native popups"
     );

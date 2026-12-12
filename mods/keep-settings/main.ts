@@ -122,6 +122,9 @@ import {
   detectSystemLocale,
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
+  hostZoom,
+  measureHeight,
+  measuredHeight,
 } from "../../src/keep_core.ts";
 
 const updateSettings: typeof _updateSettings = (...args) => {
@@ -401,6 +404,8 @@ export default class KeepSettings extends View {
   browser!: FolderBrowserController;
   handle!: FocusHandle;
   _revealH!: Record<string, number>;
+  /** Laid-out height of the dialog chrome (title + nav rows), which the body sits below. */
+  _chromeH!: Record<string, number>;
   tabScrolls!: Record<string, ScrollHandle>;
   ddScroll!: ScrollHandle | null;
 
@@ -537,6 +542,7 @@ export default class KeepSettings extends View {
     this.browser = new FolderBrowserController({ scope: this._scope });
     this.handle = cx.focus_handle();
     this._revealH = {};
+    this._chromeH = {};
     this.tabScrolls = Object.fromEntries(SETTINGS_TABS.map((item) => [item.id, ScrollHandle.new()]));
     this.ddScroll = ScrollHandle.new();
     this.agentGridScroll = ScrollHandle.new();
@@ -772,7 +778,8 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Auto-measures natural inner height via on_size_change and natively transitions height & opacity.
+   * Measures the natural inner height (`measureHeight`) and natively transitions height & opacity.
+   * Until the first layout the block has no authored height, so it opens at its natural size.
    */
   animatedReveal(
     id: string,
@@ -781,22 +788,10 @@ export default class KeepSettings extends View {
     { duration = 200, opacityDuration = 160 }: { duration?: number; opacityDuration?: number } = {}
   ): Element {
     const isOpen = Boolean(open);
-    const measured = Number(this._revealH?.[id] || 0);
-    const inner = v_flex()
-      .id(`${id}-inner`)
-      .w_full()
-      .flex_none()
-      .on_size_change((sz, c2) => {
-        if (this._closed || !sz) return;
-        const zoom = Number(hostSettings?.()?.zoom) || 1;
-        const nextH = Math.ceil(sz.height / zoom);
-        const prevH = Number(this._revealH?.[id] || 0);
-        if (nextH > 0 && Math.abs(nextH - prevH) >= 1) {
-          this._revealH[id] = nextH;
-          c2?.notify?.();
-        }
-      })
-      .child(contentEl);
+    const measured = measuredHeight(this._revealH, id, -1);
+    const inner = measureHeight(v_flex().id(`${id}-inner`).w_full().flex_none(), this._revealH, id, () =>
+      Boolean(this._closed)
+    ).child(contentEl);
 
     let outer = div()
       .id(id)
@@ -809,7 +804,7 @@ export default class KeepSettings extends View {
       .child(inner);
 
     if (!isOpen) outer = outer.h(0);
-    else if (measured > 0) outer = outer.h(measured);
+    else if (measured >= 0) outer = outer.h(measured);
     return outer;
   }
 
@@ -1671,7 +1666,7 @@ export default class KeepSettings extends View {
           .gap(2)
           .child(h_flex().gap(3).items_center().child(dot(c.blocked)).child(div().flex_1().h(3).bg(lineHi)))
           .child(h_flex().gap(3).items_center().child(dot(c.working)).child(bar(lineBg, 38))),
-        div().w_full().h(1).bg(c.borderSubtle),
+        div().w_full().border_t(1).border_color(c.borderSubtle),
         h_flex().px(3).py(2).gap(3).items_center().child(dot(c.done, 3)).child(bar(lineBg, 40)),
         h_flex().px(3).py(2).gap(3).bg(c.workingSurface).items_center().child(dot(c.working)).child(bar(c.working, 34)),
       ];
@@ -1788,8 +1783,8 @@ export default class KeepSettings extends View {
     const arrow = (solid: boolean) =>
       div()
         .w(14)
-        .h(1)
-        .bg(solid ? c.accentBorder : c.borderSubtle)
+        .border_t(1)
+        .border_color(solid ? c.accentBorder : c.borderSubtle)
         .mt(-12)
         .flex_none();
 
@@ -4936,95 +4931,104 @@ export default class KeepSettings extends View {
       c2?.notify?.();
     };
 
+    // Grid lines are borders, which GPUI keeps at least one device pixel wide at any zoom; a
+    // `gap(1)` over a colored backdrop rounds to nothing at zoom 0.5 on a 1x display.
+    const gridCell = (cell: Element, colIdx: number) =>
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .when(colIdx > 0, (el) => el.border_l(1).border_color(c.border))
+        .child(cell);
     const gridInner = v_flex()
       .w_full()
-      .gap(1)
       .bg(c.border)
       .children(
         gridRows.map((rowItems, rowIdx) =>
           h_flex()
             .w_full()
-            .gap(1)
-            .children([
-              ...rowItems.map((entry) => {
-                const isReady = !offline && this.agentsLoaded && entry.installed;
-                const isPinned = isReady && entry.pinned;
-                const tileTip = offline
-                  ? `${entry.name} · ${t("settings.machineStateOffline")}`
-                  : !this.agentsLoaded
-                    ? `${entry.name} · ${t("settings.agentChecking")}`
-                    : isPinned
-                      ? t("agents.pinnedBadgeTip", { name: entry.name, index: entry.pinIndex + 1 })
-                      : entry.installed
-                        ? t("agents.installedClickPinTip", { name: entry.name })
-                        : t("agents.notInstalledTip", { name: entry.name });
-                const tileFace = v_flex()
-                  .relative()
-                  .flex_1()
-                  .min_w(0)
-                  .h(58)
-                  .px(4)
-                  .py(6)
-                  .gap(5)
-                  .items_center()
-                  .justify_center()
-                  .bg(isPinned ? c.selected : isReady ? c.raised : c.canvas)
-                  .when(isPinned, (el) => el.border_1().border_color(c.accent))
-                  .when(isReady && !isPinned, (el) => el.hover((sh) => sh.bg(c.hover)))
-                  .tooltip(tileTip)
-                  .when(isPinned, (el) =>
-                    el.child(
-                      div()
-                        .absolute()
-                        .top(3)
-                        .right(3)
-                        .px(4)
-                        .h(14)
-                        .bg(c.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(10)
-                        .font_semibold()
-                        .text_color(c.accentFg)
-                        .child(String(entry.pinIndex + 1))
+            .when(rowIdx > 0, (el) => el.border_t(1).border_color(c.border))
+            .children(
+              [
+                ...rowItems.map((entry) => {
+                  const isReady = !offline && this.agentsLoaded && entry.installed;
+                  const isPinned = isReady && entry.pinned;
+                  const tileTip = offline
+                    ? `${entry.name} · ${t("settings.machineStateOffline")}`
+                    : !this.agentsLoaded
+                      ? `${entry.name} · ${t("settings.agentChecking")}`
+                      : isPinned
+                        ? t("agents.pinnedBadgeTip", { name: entry.name, index: entry.pinIndex + 1 })
+                        : entry.installed
+                          ? t("agents.installedClickPinTip", { name: entry.name })
+                          : t("agents.notInstalledTip", { name: entry.name });
+                  const tileFace = v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_w(0)
+                    .h(58)
+                    .px(4)
+                    .py(6)
+                    .gap(5)
+                    .items_center()
+                    .justify_center()
+                    .bg(isPinned ? c.selected : isReady ? c.raised : c.canvas)
+                    .when(isPinned, (el) => el.border_1().border_color(c.accent))
+                    .when(isReady && !isPinned, (el) => el.hover((sh) => sh.bg(c.hover)))
+                    .tooltip(tileTip)
+                    .when(isPinned, (el) =>
+                      el.child(
+                        div()
+                          .absolute()
+                          .top(3)
+                          .right(3)
+                          .px(4)
+                          .h(14)
+                          .bg(c.accent)
+                          .flex()
+                          .items_center()
+                          .justify_center()
+                          .text_size(10)
+                          .font_semibold()
+                          .text_color(c.accentFg)
+                          .child(String(entry.pinIndex + 1))
+                      )
                     )
-                  )
-                  .when(isReady && !isPinned, (el) =>
-                    el.child(div().absolute().top(5).right(5).w(5).h(5).rounded_full().bg(c.done))
-                  )
-                  .child(renderAgentIcon(entry, 20, { c, opacity: isReady ? 1 : 0.24 }))
-                  .child(
-                    flexTruncateText(entry.name, {
-                      size: UI.fsMeta,
-                      weight: isPinned ? "semibold" : "medium",
-                      color: isReady ? c.fg : c.dim,
-                      flex: false,
-                    })
-                  )
-                  .when(!isReady, (el) => el.opacity(0.45));
+                    .when(isReady && !isPinned, (el) =>
+                      el.child(div().absolute().top(5).right(5).w(5).h(5).rounded_full().bg(c.done))
+                    )
+                    .child(renderAgentIcon(entry, 20, { c, opacity: isReady ? 1 : 0.24 }))
+                    .child(
+                      flexTruncateText(entry.name, {
+                        size: UI.fsMeta,
+                        weight: isPinned ? "semibold" : "medium",
+                        color: isReady ? c.fg : c.dim,
+                        flex: false,
+                      })
+                    )
+                    .when(!isReady, (el) => el.opacity(0.45));
 
-                return zedInteractive(tileFace, {
-                  id: `set-ag-tile-${entry.id}`,
-                  role: "button",
-                  label: entry.name,
-                  enabled: isReady,
-                  cursorPointer: isReady,
-                  meta: { selected: isPinned },
-                  onClick: (_e, c2) => {
-                    if (!isReady) return;
-                    const installedIds = rawEntries.filter((x) => x.installed).map((x) => x.id);
-                    const res = toggleMachineAgentPin(inspectMachine, entry.id, installedIds);
-                    this._agentPinLimitHit = res.limitReached;
-                    this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
-                    c2.notify();
-                  },
-                });
-              }),
-              ...Array.from({ length: Math.max(0, gridCols - rowItems.length) }, (_v, padIdx) =>
-                div().id(`set-ag-pad-${rowIdx}-${padIdx}`).flex_1().min_w(0).h(58).bg(c.canvas)
-              ),
-            ])
+                  return zedInteractive(tileFace, {
+                    id: `set-ag-tile-${entry.id}`,
+                    role: "button",
+                    label: entry.name,
+                    enabled: isReady,
+                    cursorPointer: isReady,
+                    meta: { selected: isPinned },
+                    onClick: (_e, c2) => {
+                      if (!isReady) return;
+                      const installedIds = rawEntries.filter((x) => x.installed).map((x) => x.id);
+                      const res = toggleMachineAgentPin(inspectMachine, entry.id, installedIds);
+                      this._agentPinLimitHit = res.limitReached;
+                      this.agentEntries = reconcileMachineAgentPins(inspectMachine, rawEntries);
+                      c2.notify();
+                    },
+                  });
+                }),
+                ...Array.from({ length: Math.max(0, gridCols - rowItems.length) }, (_v, padIdx) =>
+                  div().id(`set-ag-pad-${rowIdx}-${padIdx}`).flex_1().min_w(0).h(58).bg(c.canvas)
+                ),
+              ].map(gridCell)
+            )
         )
       );
 
@@ -5402,102 +5406,22 @@ export default class KeepSettings extends View {
                 closeOverlay(props()?.overlay);
               }
             },
+            // The chrome paints over the body so the scope menu can hang from its own control
+            // (`top: 100%`) and still cover the body; a constant `top` from the dialog edge drifts
+            // a device pixel from the control at fractional zooms. The body starts below the
+            // measured chrome, which rounds to exactly the chrome's edge.
             child: v_flex()
               .relative()
               .size_full()
               .bg(c.chrome)
               .overflow_hidden()
               .child(
-                zedDlgHead(c, {
-                  icon: "settings",
-                  title: t(activeTabDef.labelKey),
-                  rightEl: shortcut("mod.open:keep-settings")
-                    ? div()
-                        .px(12)
-                        .child(zedKbd(c, shortcut("mod.open:keep-settings")))
-                    : null,
-                  onClose: () => closeOverlay(props()?.overlay),
-                  closeId: "set-close-btn",
-                })
-              )
-              .child(
-                h_flex()
-                  .w_full()
-                  .px(16)
-                  .py(8)
-                  .bg(c.chrome)
-                  .border_b(1)
-                  .border_color(c.borderSubtle)
-                  .items_center()
-                  .justify_between()
-                  .gap(10)
-                  .child(
-                    h_flex()
-                      .gap(4)
-                      .items_center()
-                      .children(
-                        SETTINGS_TABS.map((item) => {
-                          const on = this._tab === item.id;
-                          return zedTab(
-                            h_flex()
-                              .px(11)
-                              .py(6)
-                              .gap(6)
-                              .bg(on ? c.selected : "#00000000")
-                              .border_b(2)
-                              .border_color(on ? c.accent : "#00000000")
-                              .items_center()
-                              .hover((sh) => {
-                                if (!on) sh.bg(c.hover);
-                              })
-                              .child(
-                                svg(I(item.icon))
-                                  .w(14)
-                                  .h(14)
-                                  .flex_none()
-                                  .text_color(on ? c.accentText : c.muted)
-                              )
-                              .child(
-                                div()
-                                  .text_size(UI.fsControl)
-                                  .font_weight(on ? 600 : 500)
-                                  .text_color(on ? c.fg : c.muted)
-                                  .child(t(item.labelKey))
-                              ),
-                            {
-                              id: `set-nav-${item.id}`,
-                              label: t(item.labelKey),
-                              selected: on,
-                              onClick: (_e, c2) => {
-                                if (!isKeepLayoutActive()) {
-                                  this._keepLayoutRequired = true;
-                                  c2.notify();
-                                  return;
-                                }
-                                this.machineMenuOpen = false;
-                                this._tab = item.id;
-                                if (item.id === "system") {
-                                  this._scope?.spawn(async (c3, isClosed) => {
-                                    await refreshMachinesList();
-                                    if (!this.agentsLoaded) await this.refreshAgentsCheck();
-                                    if (!isClosed()) c3.notify();
-                                  });
-                                }
-                                c2.notify();
-                              },
-                            }
-                          );
-                        })
-                      )
-                  )
-                  .when(Boolean(scopeEl), (el) => el.child(scopeEl!))
-              )
-              .child(
                 zedScrollRegion(
                   div()
                     .flex_1()
                     .min_h(0)
                     .w_full()
+                    .mt(measuredHeight(this._chromeH, "chrome", 85))
                     .bg(c.chrome)
                     .overflow_y_scrollbar()
                     .child(
@@ -5507,7 +5431,7 @@ export default class KeepSettings extends View {
                         .p(16)
                         .on_size_change((sz, c2) => {
                           if (this._closed || !sz) return;
-                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          const zoom = hostZoom();
                           const nextW = Math.ceil(sz.width / zoom);
                           if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
                             this._bodyWidth = nextW;
@@ -5522,25 +5446,124 @@ export default class KeepSettings extends View {
                 )
               )
               .when(Boolean(ddMenu), (el) =>
-                el
+                el.child(
+                  zedInteractive(div().absolute().inset_0(), {
+                    id: "set-scope-dd-backdrop",
+                    role: "button",
+                    label: "Close scope menu",
+                    cursorPointer: false,
+                    stopProp: true,
+                    onMouseDownLeft: (_e, c2) => {
+                      this.machineMenuOpen = false;
+                      c2.notify();
+                    },
+                    onClick: (_e, c2) => {
+                      this.machineMenuOpen = false;
+                      c2?.notify?.();
+                    },
+                  })
+                )
+              )
+              .child(
+                measureHeight(
+                  v_flex().id("set-chrome").absolute().top(0).left(0).right(0),
+                  this._chromeH,
+                  "chrome",
+                  () => Boolean(this._closed)
+                )
                   .child(
-                    zedInteractive(div().absolute().inset_0(), {
-                      id: "set-scope-dd-backdrop",
-                      role: "button",
-                      label: "Close scope menu",
-                      cursorPointer: false,
-                      stopProp: true,
-                      onMouseDownLeft: (_e, c2) => {
-                        this.machineMenuOpen = false;
-                        c2.notify();
-                      },
-                      onClick: (_e, c2) => {
-                        this.machineMenuOpen = false;
-                        c2?.notify?.();
-                      },
+                    zedDlgHead(c, {
+                      icon: "settings",
+                      title: t(activeTabDef.labelKey),
+                      rightEl: shortcut("mod.open:keep-settings")
+                        ? div()
+                            .px(12)
+                            .child(zedKbd(c, shortcut("mod.open:keep-settings")))
+                        : null,
+                      onClose: () => closeOverlay(props()?.overlay),
+                      closeId: "set-close-btn",
                     })
                   )
-                  .child(div().id("set-scope-dd-anchor").absolute().top(78).right(16).child(ddMenu!))
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .px(16)
+                      .py(8)
+                      .bg(c.chrome)
+                      .border_b(1)
+                      .border_color(c.borderSubtle)
+                      .items_center()
+                      .justify_between()
+                      .gap(10)
+                      .child(
+                        h_flex()
+                          .gap(4)
+                          .items_center()
+                          .children(
+                            SETTINGS_TABS.map((item) => {
+                              const on = this._tab === item.id;
+                              return zedTab(
+                                h_flex()
+                                  .px(11)
+                                  .py(6)
+                                  .gap(6)
+                                  .bg(on ? c.selected : "#00000000")
+                                  .border_b(2)
+                                  .border_color(on ? c.accent : "#00000000")
+                                  .items_center()
+                                  .hover((sh) => {
+                                    if (!on) sh.bg(c.hover);
+                                  })
+                                  .child(
+                                    svg(I(item.icon))
+                                      .w(14)
+                                      .h(14)
+                                      .flex_none()
+                                      .text_color(on ? c.accentText : c.muted)
+                                  )
+                                  .child(
+                                    div()
+                                      .text_size(UI.fsControl)
+                                      .font_weight(on ? 600 : 500)
+                                      .text_color(on ? c.fg : c.muted)
+                                      .child(t(item.labelKey))
+                                  ),
+                                {
+                                  id: `set-nav-${item.id}`,
+                                  label: t(item.labelKey),
+                                  selected: on,
+                                  onClick: (_e, c2) => {
+                                    if (!isKeepLayoutActive()) {
+                                      this._keepLayoutRequired = true;
+                                      c2.notify();
+                                      return;
+                                    }
+                                    this.machineMenuOpen = false;
+                                    this._tab = item.id;
+                                    if (item.id === "system") {
+                                      this._scope?.spawn(async (c3, isClosed) => {
+                                        await refreshMachinesList();
+                                        if (!this.agentsLoaded) await this.refreshAgentsCheck();
+                                        if (!isClosed()) c3.notify();
+                                      });
+                                    }
+                                    c2.notify();
+                                  },
+                                }
+                              );
+                            })
+                          )
+                      )
+                      .when(Boolean(scopeEl), (el) =>
+                        el.child(
+                          scopeEl!.when(Boolean(ddMenu), (wrap) =>
+                            wrap.child(
+                              div().id("set-scope-dd-anchor").absolute().top("100%").mt(4).right(0).child(ddMenu!)
+                            )
+                          )
+                        )
+                      )
+                  )
               ),
           });
         } finally {

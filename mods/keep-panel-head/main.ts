@@ -20,6 +20,7 @@ import {
   zedTab,
   setQaScopeMeta,
   withFrameSnapshot,
+  hostZoom,
 } from "../../src/keep_core.ts";
 
 const TABS = [
@@ -57,7 +58,7 @@ export default class KeepPanelHead extends View {
       const panelOut = getPanelAnim() !== "open";
       const onHeadSize = (sz: Size, c2: Context): void => {
         if (!sz || sz.width <= 0) return;
-        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        const zoom = hostZoom();
         const wLog = sz.width / zoom;
         const nextCompact = wLog < 270;
         if (nextCompact !== this.compact) {

@@ -1502,6 +1502,28 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           Array.from(core.getThreadFileStage("tb1").files, (f) => f.name),
           ["beta.ts", "alpha.ts"]
         );
+        // 2b) The drag hit-test reads the pointer in window pixels and tab widths in script pixels:
+        // at zoom 1.25 a pointer 85 script px into the strip is over beta (100 wide), not past it.
+        {
+          const betaKey = core.fileTabKey("/w/beta.ts", null);
+          const alphaKey = core.fileTabKey("/w/alpha.ts", null);
+          const savedZoom = host.settings.zoom;
+          host.settings.zoom = 1.25;
+          try {
+            fvRight._tabWidths = { [betaKey]: 100, [alphaKey]: 100 };
+            fvRight._dragActive = { key: alphaKey, targetKey: null, after: false };
+            const strip = findById(renderRight(), "fv-tabs-strip-right").node;
+            nodeHandler(strip, "window_mouse_move")(
+              { pressed_button: "left", position: { x: 200, y: 10 }, local_position: { x: 85 * 1.25, y: 10 } },
+              fvRightM.cx
+            );
+            assert.equal(fvRight._dragActive.targetKey, betaKey, "zoomed pointer lands on the tab under it");
+            assert.equal(fvRight._dragActive.after, true);
+          } finally {
+            host.settings.zoom = savedZoom;
+            fvRight._dragActive = null;
+          }
+        }
 
         // 3) Internal 2-file compare split + keep-file-picker secondary & stage selection
         clickElement(renderRight(), "fv-compare-toggle-right");

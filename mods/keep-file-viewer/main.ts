@@ -71,6 +71,7 @@ import {
   zedMarkdownView,
   setQaScopeMeta,
   withFrameSnapshot,
+  hostZoom,
 } from "../../src/keep_core.ts";
 import {
   FILE_LINK_REQUEST_KEY,
@@ -1053,7 +1054,7 @@ export default class KeepFileViewer extends View {
         .bg(c.chrome)
         .on_size_change((sz: Size, c2: Context) => {
           if (!sz || sz.width <= 0) return;
-          const zoom = Number(hostSettings?.()?.zoom) || 1;
+          const zoom = hostZoom();
           const wLog = Math.round(sz.width / zoom);
           if (Math.abs(wLog - this._headerWidth) > 2) {
             this._headerWidth = wLog;
@@ -1099,7 +1100,7 @@ export default class KeepFileViewer extends View {
             .gap(2)
             .on_size_change((sz: Size, c2: Context) => {
               if (!sz || sz.width <= 0) return;
-              const zoom = Number(hostSettings?.()?.zoom) || 1;
+              const zoom = hostZoom();
               const wLog = sz.width / zoom;
               if (Math.abs(wLog - this._availSlotWidth) > 0.5) {
                 this._availSlotWidth = wLog;
@@ -1132,12 +1133,12 @@ export default class KeepFileViewer extends View {
                       return;
                     }
                     if (this._dragCandidate && !this._dragActive) {
-                      if (Math.abs(ev.position.x - this._dragCandidate.startX) < 6) return;
+                      if (Math.abs(ev.position.x - this._dragCandidate.startX) / hostZoom() < 6) return;
                       this._dragActive = { key: this._dragCandidate.key, targetKey: null, after: false };
                     }
                     if (this._dragActive && files.length > 1) {
                       const offX = Number(this.scroll?.offset()?.x) || 0;
-                      const relX = ev.local_position.x + offX;
+                      const relX = ev.local_position.x / hostZoom() + offX;
                       const dragIdx = files.findIndex(
                         (ft) => fileTabKey(ft.path, ft.machine) === this._dragActive!.key
                       );
@@ -1222,7 +1223,7 @@ export default class KeepFileViewer extends View {
                         })
                         .on_size_change((sz: Size) => {
                           if (!sz || sz.width <= 0) return;
-                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          const zoom = hostZoom();
                           const wLog = sz.width / zoom;
                           if (Math.abs(wLog - (this._tabWidths[k] ?? -1)) > 0.5) {
                             this._tabWidths[k] = wLog;
@@ -1312,7 +1313,7 @@ export default class KeepFileViewer extends View {
                   .h_full()
                   .items_center()
                   .gap(2)
-                  .child(div().w(1).h(16).mx(2).bg(c.border))
+                  .child(div().h(16).mx(2).border_l(1).border_color(c.border))
                   .child(
                     zedInteractive(
                       h_flex()
@@ -1483,7 +1484,7 @@ export default class KeepFileViewer extends View {
                 }
               )
             )
-            .child(div().w(1).h(14).mx(2).bg(c.borderSubtle))
+            .child(div().h(14).mx(2).border_l(1).border_color(c.borderSubtle))
             .child(
               zedIconBtn(c, {
                 id: `fv-minimize-${mySlot}`,
@@ -1776,8 +1777,6 @@ export default class KeepFileViewer extends View {
             .min_h(0)
             .min_w(0)
             .w_full()
-            .gap(1)
-            .bg(c.border)
             .child(
               v_flex()
                 .id(`fv-pane-left-${mySlot}`)
@@ -1805,6 +1804,8 @@ export default class KeepFileViewer extends View {
                 .min_h(0)
                 .h_full()
                 .bg(c.codeBg)
+                .border_l(1)
+                .border_color(c.border)
                 .child(
                   h_flex()
                     .flex_none()

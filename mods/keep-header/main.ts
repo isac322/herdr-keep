@@ -98,6 +98,7 @@ import {
   trackedPrTooltip,
   prRepoName,
   type TrackedPr,
+  hostZoom,
 } from "../../src/keep_core.ts";
 import type { ActivePopupState, KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -299,7 +300,7 @@ export default class KeepHeader extends View {
       .flex_none()
       .gap(2)
       .items_center()
-      .child(div().w(1).h(16).mx(4).bg(c.border))
+      .child(div().h(16).mx(4).border_l(1).border_color(c.border))
       .child(
         zedInteractive(
           div()
@@ -509,7 +510,7 @@ export default class KeepHeader extends View {
       const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
       const onHdrSize = (sz: { width: number; height: number }, c2: Context) => {
         if (!sz || sz.width <= 0) return;
-        const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
+        const zoom = hostZoom();
         const wLog = sz.width / zoom;
         const roundedW = Math.round(wLog);
         const prevHdrW = Number(shared("keep.hdrW") || 0);
@@ -1130,7 +1131,7 @@ export default class KeepHeader extends View {
                             )
                           )
                       )
-                      .child(div().w(1).h(14).bg(c.borderSubtle))
+                      .child(div().h(14).border_l(1).border_color(c.borderSubtle))
                       .child(
                         h_flex()
                           .px(7)
@@ -1247,7 +1248,7 @@ export default class KeepHeader extends View {
                     )
                   )
               )
-              .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
+              .child(div().id("hdr-state-divider").flex_none().h(18).mx(5).border_l(1).border_color(c.border))
               .when(!compactXs, (el) =>
                 el.child(
                   zedIconBtn(c, {

@@ -46,6 +46,8 @@ import {
   prVisual,
   prRepoName,
   type TrackedPr,
+  measureHeight,
+  measuredHeight,
 } from "../../src/keep_core.ts";
 
 export default class KeepDetails extends View {
@@ -57,8 +59,11 @@ export default class KeepDetails extends View {
   _cancelSinceTick!: (() => void) | null;
   _sinceTickAt!: number;
   bodyScroll!: ScrollHandle | null;
+  /** Laid-out height of each section's rows (`measureHeight`), so an open section closes around them. */
+  _sectionH!: Record<string, number>;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    this._sectionH = {};
     this._scope = createViewScope(this, cx, { modName: "keep-details" });
     this.collapsed = { state: false, workspace: false };
     this._shownSince = null;
@@ -498,13 +503,17 @@ export default class KeepDetails extends View {
                     .id("dt-sec-state")
                     .w_full()
                     .flex_none()
-                    .h(stateOpen ? renderedState.length * UI.rowH : 0)
+                    .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.rowH) : 0)
                     .opacity(stateOpen ? 1 : 0)
                     .overflow_hidden()
                     .gap(0)
                     .transition("height", { duration: 180, easing: "ease-out" })
                     .transition("opacity", { duration: 150, easing: "ease-out" })
-                    .children(renderedState)
+                    .child(
+                      measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "state", () =>
+                        Boolean(this._closed)
+                      ).children(renderedState)
+                    )
                 )
                 .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"), stateOpen))
                 .child(
@@ -512,13 +521,17 @@ export default class KeepDetails extends View {
                     .id("dt-sec-ws")
                     .w_full()
                     .flex_none()
-                    .h(wsOpen ? renderedWs.length * UI.rowH : 0)
+                    .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.rowH) : 0)
                     .opacity(wsOpen ? 1 : 0)
                     .overflow_hidden()
                     .gap(0)
                     .transition("height", { duration: 180, easing: "ease-out" })
                     .transition("opacity", { duration: 150, easing: "ease-out" })
-                    .children(renderedWs)
+                    .child(
+                      measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "workspace", () =>
+                        Boolean(this._closed)
+                      ).children(renderedWs)
+                    )
                 ),
               "dt-body-scroll",
               this.bodyScroll,

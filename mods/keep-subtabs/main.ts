@@ -40,6 +40,7 @@ import {
   zedReorderStrip,
   setQaScopeMeta,
   withFrameSnapshot,
+  hostZoom,
 } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -413,7 +414,7 @@ export default class KeepSubtabs extends View {
       };
 
       const notifyIfOverflowChanged = (szWidth: number | null, c2: Context): void => {
-        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        const zoom = hostZoom();
         const nextM = computeOverflowMetrics();
         const widthChanged = szWidth != null && Math.abs(szWidth / zoom - this._lastStripWidth) > 0.5;
         if (szWidth != null && widthChanged) {
@@ -427,7 +428,7 @@ export default class KeepSubtabs extends View {
 
       const onSlotSize = (sz: Size, c2: Context): void => {
         if (!sz || sz.width <= 0) return;
-        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        const zoom = hostZoom();
         const slotLogW = sz.width / zoom;
         const slotChanged = Math.abs(slotLogW - this._availSlotWidth) > 0.5;
         if (slotChanged) {
@@ -480,7 +481,7 @@ export default class KeepSubtabs extends View {
           })
           .on_size_change((sz: Size) => {
             if (!sz || sz.width <= 0) return;
-            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            const zoom = hostZoom();
             this._mainAnchorWidth = sz.width / zoom;
           })
           .child(statusDot(c, ownStatus))
@@ -516,7 +517,9 @@ export default class KeepSubtabs extends View {
               .h_full()
               .items_center()
               .gap(4)
-              .child(div().id("subtabs-file-zone-divider").flex_none().w(1).h(18).mx(4).bg(c.borderStrong))
+              .child(
+                div().id("subtabs-file-zone-divider").flex_none().h(18).mx(4).border_l(1).border_color(c.borderStrong)
+              )
               .when(compactFiles, (el) => {
                 const ext = fileExtensionOf(activeFileEntry.name);
                 const ec = fileExtensionColor(c, ext);
@@ -613,7 +616,7 @@ export default class KeepSubtabs extends View {
                               .hover((sh) => sh.bg(c.hover))
                               .on_size_change((sz: Size, c2: Context) => {
                                 if (!sz || sz.width <= 0) return;
-                                const zoom = Number(hostSettings?.()?.zoom) || 1;
+                                const zoom = hostZoom();
                                 const wLog = sz.width / zoom;
                                 if (Math.abs(wLog - (this._fileTabWidths[fk] ?? -1)) > 0.5) {
                                   this._fileTabWidths[fk] = wLog;
@@ -684,7 +687,7 @@ export default class KeepSubtabs extends View {
                   .items_center()
                   .on_size_change((sz: Size) => {
                     if (!sz || sz.width <= 0 || this._compactFiles) return;
-                    const zoom = Number(hostSettings?.()?.zoom) || 1;
+                    const zoom = hostZoom();
                     this._fileViewCtrlsWidth = sz.width / zoom;
                   })
                   .child(
@@ -727,7 +730,7 @@ export default class KeepSubtabs extends View {
         .bg(c.chrome)
         .on_size_change((sz: Size, c2: Context) => {
           if (!sz || sz.width <= 0) return;
-          const zoom = Number(hostSettings?.()?.zoom) || 1;
+          const zoom = hostZoom();
           const nextW = sz.width / zoom;
           if (Math.abs(nextW - this._barWidth) > 1) {
             this._barWidth = nextW;
@@ -736,7 +739,7 @@ export default class KeepSubtabs extends View {
         })
         .child(mainAnchor)
         .when(children.length > 0, (el) =>
-          el.child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
+          el.child(div().id("subtabs-anchor-divider").flex_none().h(16).mx(6).border_l(1).border_color(c.borderStrong))
         )
         .child(
           zedInteractive(h_flex().flex_1().min_w(0).h_full().items_center().on_size_change(onSlotSize), {
@@ -784,12 +787,12 @@ export default class KeepSubtabs extends View {
                       return;
                     }
                     if (this._dragCandidate && !this._dragActive) {
-                      if (Math.abs(ev.position.x - this._dragCandidate.startX) < 6) return;
+                      if (Math.abs(ev.position.x - this._dragCandidate.startX) / hostZoom() < 6) return;
                       this._dragActive = { key: this._dragCandidate.key, targetKey: null, after: false };
                     }
                     if (this._dragActive && children.length > 1) {
                       const offX = Number(this.scroll?.offset()?.x) || 0;
-                      const relX = ev.local_position.x + offX;
+                      const relX = ev.local_position.x / hostZoom() + offX;
                       const dragIdx = children.findIndex((ch) => ch.address === this._dragActive!.key);
                       let cursor = 0;
                       let nextTarget: string | null = null;
@@ -878,7 +881,7 @@ export default class KeepSubtabs extends View {
                     .h_full()
                     .on_size_change((sz, c2) => {
                       if (!sz || sz.width <= 0) return;
-                      const zoom = Number(hostSettings?.()?.zoom) || 1;
+                      const zoom = hostZoom();
                       const wLog = sz.width / zoom;
                       if (Math.abs(wLog - (this._childWidths[child.address] ?? -1)) > 0.5) {
                         this._childWidths[child.address] = wLog;
@@ -1048,7 +1051,9 @@ export default class KeepSubtabs extends View {
                   .h_full()
                   .items_center()
                   .gap(2)
-                  .child(div().id("subtabs-overflow-divider").flex_none().w(1).h(18).mx(4).bg(c.border))
+                  .child(
+                    div().id("subtabs-overflow-divider").flex_none().h(18).mx(4).border_l(1).border_color(c.border)
+                  )
                   .when(ov.estHidden > 0, (e2) =>
                     e2.child(
                       zedPill(c, {

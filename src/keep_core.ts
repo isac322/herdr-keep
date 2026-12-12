@@ -126,6 +126,9 @@ import {
   frameShared,
   invalidateFrameShared,
   frameHostSettings,
+  hostZoom,
+  measureHeight,
+  measuredHeight,
   t,
   registerTimerDisposeHook,
   registerTimerMountHook,
@@ -260,6 +263,9 @@ export {
   withFrameSnapshot,
   frameShared,
   frameHostSettings,
+  hostZoom,
+  measureHeight,
+  measuredHeight,
   t,
   bindModTimerContext,
   setSyncTimerProviderFromCx,
@@ -425,8 +431,8 @@ export function titlebarLeftPadding(): number {
   const root = layout() as Record<string, any> | null;
   const lights = root?.traffic_lights || root?.root?.traffic_lights;
   if (w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && Array.isArray(lights)) {
-    const zoom = Number((hostSettings() as Record<string, any> | null)?.zoom) || 1;
-    return Math.max(8, Math.round((lights[0] + 64) / zoom));
+    // Round up: the padding is a lower bound that must clear the buttons once zoomed back.
+    return Math.max(8, Math.ceil((lights[0] + 64) / hostZoom()));
   }
   return 8;
 }
@@ -493,24 +499,25 @@ export function primaryEnterHint(): string {
   return isMacPlatform() ? "⌘↵" : "Ctrl+↵";
 }
 
+/**
+ * Where to open a popup `popupW` wide under the trigger `bounds`. The host scales the popup's
+ * `width` by the zoom but places `at` as given, and `bounds` are window pixels, so the anchor is
+ * computed in window pixels with the popup's width and the gap under the trigger scaled to match.
+ * The 8px edge margin mirrors the host's own clamp, which is in window pixels.
+ */
 export function popupAnchor(
   bounds: { x?: number; y?: number; width?: number; height?: number } | null | undefined,
   popupW = 260,
-  align = "left",
-  gutter = 0,
-  topGutter = gutter
+  align = "left"
 ): { x: number; y: number } | undefined {
   if (!bounds || typeof bounds.x !== "number" || typeof bounds.y !== "number") return undefined;
-  const rawX =
+  const z = hostZoom();
+  const x =
     align === "right"
-      ? Math.max(8, Math.round(bounds.x + (bounds.width || 0) - popupW))
+      ? Math.max(8, Math.round(bounds.x + (bounds.width || 0) - popupW * z))
       : Math.max(8, Math.round(bounds.x));
-  const rawY = Math.max(8, Math.round(bounds.y + (bounds.height || 0) + 4));
-  if (!gutter && !topGutter) return { x: rawX, y: rawY };
-  return {
-    x: Math.max(4, Math.round(rawX - gutter)),
-    y: Math.max(4, Math.round(rawY - topGutter)),
-  };
+  const y = Math.max(8, Math.round(bounds.y + (bounds.height || 0) + 4 * z));
+  return { x, y };
 }
 
 export function openExternalUrl(url: string, cx: KeepCx | Record<string, any> | null = null): void {
@@ -854,7 +861,7 @@ export function toggleAnchoredPopup({
   if (cur?.open && cur.triggerId !== triggerId) {
     closeActivePopup("switch");
   }
-  const at = popupAnchor(pressState?.bounds, width, align, 0, 0);
+  const at = popupAnchor(pressState?.bounds, width, align);
   const overlayId = openOverlay({
     mod,
     kind: "popup",
@@ -902,21 +909,19 @@ export function renderAgentIcon(
   const iconPath = a.icon || I("terminal");
   let el: Element;
   if (a.tint && a.tile) {
-    const inner = Math.max(10, Math.round(size - 2));
+    // The glyph fills the plate inside one equal inset, so it stays centered after GPUI rounds
+    // the plate and the inset to device pixels; a separately sized glyph splits an odd remainder.
+    const inset = Math.max(0, (size - Math.max(10, Math.round(size - 2))) / 2);
     el = div()
       .w(size)
       .h(size)
       .flex_none()
+      .p(inset)
       .rounded(Math.max(3, Math.round(size * 0.25)))
       .bg(a.tile)
-      .flex()
-      .items_center()
-      .justify_center()
       .child(
         svg(iconPath)
-          .w(inner)
-          .h(inner)
-          .flex_none()
+          .size_full()
           .text_color(colorOverride || a.color || pal.fg)
       );
   } else if (a.tint) {
@@ -13726,10 +13731,8 @@ export function getPanelAnim(): string {
 
 export function logicalWindowWidth(): number {
   const win = hostWindow() as Record<string, any> | null | undefined;
-  const hs = hostSettings() as Record<string, any> | null | undefined;
-  const zoom = Number(hs?.zoom) || 1;
   const rawWinW = Number(win?.bounds?.width || win?.size?.width || win?.width || 0);
-  if (rawWinW > 0) return Math.round(rawWinW / zoom);
+  if (rawWinW > 0) return Math.round(rawWinW / hostZoom());
   const hdrW = Number(shared("keep.hdrW")) || 0;
   if (hdrW <= 0) return 0;
   if (isSidebarHidden()) return hdrW;
