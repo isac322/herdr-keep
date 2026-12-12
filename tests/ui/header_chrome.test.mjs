@@ -126,6 +126,10 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       assert.equal(host.overlays.length, preClick + 1);
       assert.equal(typeof host.overlays.at(-1).spec.at?.x, "number", "a clicked trigger still anchors to its bounds");
       core.closeActivePopup("action");
+      // A click with no trigger bounds (a menu item opening a popup) still opens at the pointer.
+      core.toggleAnchoredPopup({ triggerId: "cm-snooze", mod: "keep-snooze", width: core.UI.popupSnoozeW });
+      assert.equal(host.overlays.at(-1).spec.at, undefined, "a clicked menu item keeps the host pointer placement");
+      core.closeActivePopup("action");
 
       // Double-click title opens inline rename InputState & commits title into keep.state
       clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });

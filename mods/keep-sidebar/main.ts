@@ -402,6 +402,7 @@ export default class KeepSidebar extends View {
           } else if (cmd === "open_snooze" && tabId) {
             toggleAnchoredPopup({
               triggerId: `cmd-snz-${tabId}`,
+              fromShortcut: true,
               mod: "keep-snooze",
               width: UI.popupSnoozeW,
               props: { tabId },
@@ -458,6 +459,7 @@ export default class KeepSidebar extends View {
           } else if (cmd === "open_project_filter") {
             toggleAnchoredPopup({
               triggerId: "cmd-filter",
+              fromShortcut: true,
               mod: "keep-project-filter",
               width: UI.popupFilterW,
               props: {},
@@ -467,6 +469,7 @@ export default class KeepSidebar extends View {
           } else if (cmd === "open_context_menu" && tabId) {
             toggleAnchoredPopup({
               triggerId: `cmd-cm-${tabId}`,
+              fromShortcut: true,
               mod: "keep-context-menu",
               width: UI.popupMenuW,
               props: { tabId, spaceId: f?.space },
