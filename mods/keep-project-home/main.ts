@@ -70,6 +70,7 @@ import {
   locKey,
   type UnifiedBinding,
   type UnifiedProject,
+  hostZoom,
 } from "../../src/keep_core.ts";
 
 type PopoverKind = "machine" | "agent" | "base" | "worktrees" | "threads" | null;
@@ -1314,7 +1315,7 @@ export default class KeepProjectHome extends View {
     for (let gIdx = 0; gIdx < groups.length; gIdx++) {
       const g = groups[gIdx];
       if (gIdx > 0) {
-        scrollChildren.push(div().w_full().h(1).mt(4).bg(c.borderSubtle));
+        scrollChildren.push(div().w_full().mt(4).border_t(1).border_color(c.borderSubtle));
         childIdx++;
       }
       scrollChildren.push(
@@ -1663,7 +1664,7 @@ export default class KeepProjectHome extends View {
       for (let gIdx = 0; gIdx < groups.length; gIdx++) {
         const g = groups[gIdx];
         if (gIdx > 0) {
-          scrollChildren.push(div().w_full().h(1).mt(4).bg(c.borderSubtle));
+          scrollChildren.push(div().w_full().mt(4).border_t(1).border_color(c.borderSubtle));
           childIdx++;
           estH += 5;
         }
@@ -2286,7 +2287,7 @@ export default class KeepProjectHome extends View {
           .bg(c.canvas)
           .relative()
           .on_size_change((sz, c2) => {
-            const zoom = Number((hostSettings?.() as Record<string, any> | null)?.zoom) || 1;
+            const zoom = hostZoom();
             const w = Math.round((Number(sz?.width) || 0) / zoom);
             const h = Math.round((Number(sz?.height) || 0) / zoom);
             if (w > 0 && h > 0 && (w !== this._viewW || h !== this._viewH)) {

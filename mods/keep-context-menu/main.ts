@@ -925,7 +925,7 @@ export default class KeepContextMenu extends View {
             .gap(0)
             .children(
               actions.map((item, idx) => {
-                if (item.sep) return div().my(2).h(1).bg(c.raised);
+                if (item.sep) return div().my(2).border_t(1).border_color(c.raised);
                 return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
               })
             )
@@ -1102,7 +1102,7 @@ export default class KeepContextMenu extends View {
                   .gap(0)
                   .children(
                     utilityItems.map((item, idx) => {
-                      if (item.sep) return idx === 0 ? div() : div().my(2).h(1).bg(c.raised);
+                      if (item.sep) return idx === 0 ? div() : div().my(2).border_t(1).border_color(c.raised);
                       return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
                     })
                   )
@@ -1115,7 +1115,7 @@ export default class KeepContextMenu extends View {
                 .gap(0)
                 .children(
                   items.map((item, idx) => {
-                    if (item.sep) return div().my(2).h(1).bg(c.raised);
+                    if (item.sep) return div().my(2).border_t(1).border_color(c.raised);
                     return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
                   })
                 )

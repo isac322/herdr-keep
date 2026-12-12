@@ -126,6 +126,9 @@ import {
   resolveSessionAttentionTone,
   canShowUnreadSettlePill,
   type TrackedPr,
+  hostZoom,
+  measureHeight,
+  measuredHeight,
 } from "../../src/keep_core.ts";
 import type {
   ActivePopupState,
@@ -280,6 +283,8 @@ export default class KeepSidebar extends View {
   _prevShelfCollapsed!: Record<string, boolean> | null;
   _prevShelfSnapshots!: Record<string, { rows: any[]; contentH: number; allocH: number; scrollY: number }>;
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
+  /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
+  _shelfBodyH!: Record<string, number>;
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
@@ -373,6 +378,7 @@ export default class KeepSidebar extends View {
     this._prevShelfCollapsed = null;
     this._prevShelfSnapshots = {};
     this._closingShelves = new Map();
+    this._shelfBodyH = {};
     this._shelfBatchMs = 0;
     this._shelfBatchUntil = 0;
     this._scrollEdgeState = {};
@@ -603,7 +609,6 @@ export default class KeepSidebar extends View {
       .absolute()
       .left(0)
       .right(0)
-      .h(alphas.length * 2)
       .gap(0)
       .opacity(visible ? 1 : 0)
       .transition("opacity", { duration: checking() ? 0 : shadowMs, easing: "ease-out" });
@@ -715,8 +720,8 @@ export default class KeepSidebar extends View {
               .left(0)
               .right(0)
               .top(0)
-              .h(1)
-              .bg(c.isDark ? c.border : c.borderSubtle)
+              .border_t(1)
+              .border_color(c.isDark ? c.border : c.borderSubtle)
           )
         )
         .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.muted).child(String(label)))
@@ -764,8 +769,8 @@ export default class KeepSidebar extends View {
             .left(12)
             .right(12)
             .bottom(0)
-            .h(1)
-            .bg(insetRuleColor)
+            .border_b(1)
+            .border_color(insetRuleColor)
             .opacity(collapsed ? 0 : 1)
             .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
         ),
@@ -3705,7 +3710,7 @@ export default class KeepSidebar extends View {
           .overflow_hidden()
           .on_size_change((sz, c2) => {
             if (!sz || sz.height <= 0) return;
-            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            const zoom = hostZoom();
             const nextH = Math.round(sz.height / zoom);
             const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : this.viewW || 0;
             const prevSideW = Number(shared("keep.sideW") || 0);
@@ -3737,7 +3742,7 @@ export default class KeepSidebar extends View {
               return;
             }
             if (typeof ev?.position?.y !== "number") return;
-            const zoom = Number(hostSettings?.()?.zoom) || 1;
+            const zoom = hostZoom();
             const curY = ev.position.y / zoom;
             const dy = drag.startY - curY;
             const avail = Math.max(1, drag.avail);
@@ -4013,7 +4018,13 @@ export default class KeepSidebar extends View {
                               v_flex()
                                 .flex_none()
                                 .w_full()
-                                .h(isOpen ? sh.allocH : 0)
+                                .h(
+                                  !isOpen
+                                    ? 0
+                                    : sh.needsScroll
+                                      ? sh.allocH
+                                      : measuredHeight(this._shelfBodyH, sh.key, sh.allocH)
+                                )
                                 .transition("height", shelfResize)
                                 .overflow_hidden()
                                 .when(isOpen && sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
@@ -4021,10 +4032,12 @@ export default class KeepSidebar extends View {
                                 )
                                 .gap(0)
                                 .child(
-                                  div()
-                                    .id(`sb-shelf-content-${sh.key}`)
-                                    .w_full()
-                                    .flex_none()
+                                  measureHeight(
+                                    div().id(`sb-shelf-content-${sh.key}`).w_full().flex_none(),
+                                    this._shelfBodyH,
+                                    sh.key,
+                                    () => Boolean(this._closed)
+                                  )
                                     .opacity(isOpen ? 1 : 0)
                                     .transition("opacity", { duration: fadeMs, easing: "ease-out" })
                                     .child(
@@ -4140,7 +4153,7 @@ export default class KeepSidebar extends View {
                             return;
                           }
                           if (typeof ev?.position?.y !== "number") return;
-                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          const zoom = hostZoom();
                           this._sashDrag = {
                             startY: ev.position.y / zoom,
                             startBotH: botBoxH,

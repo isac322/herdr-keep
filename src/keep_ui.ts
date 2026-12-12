@@ -508,6 +508,48 @@ export function frameHostSettings(): Record<string, any> | null {
   return _frameSnap.hostSettings;
 }
 
+/**
+ * The host zoom (`Settings › zoom`). herdr-app multiplies every length a mod authors by it, while
+ * mouse positions, event bounds, and `on_size_change` sizes arrive in window pixels (already
+ * zoomed) and `ScrollHandle.offset()` in script pixels (divided back). Divide window pixels by
+ * this before mixing them with authored lengths or scroll offsets.
+ */
+export function hostZoom(): number {
+  const z = Number(frameHostSettings()?.zoom);
+  return z > 0 ? z : 1;
+}
+
+/**
+ * Records the laid-out height of `el` in `store[key]`, in script pixels, and re-renders when it changes.
+ *
+ * herdr-app scales each authored length by the zoom and GPUI rounds each one to whole device pixels
+ * on its own, so a box sized to a sum of row heights (`rows × rowH`) lands a pixel off the rows stacked
+ * inside it at a fractional zoom: the last row is clipped, or a strip shows below it. A height read back
+ * from layout rounds to exactly the edge it was measured from, so a box sized with
+ * `measuredHeight(store, key, estimate)` closes around the measured content at any zoom. `el` must
+ * size to its content (`flex_none`), not to the box being sized.
+ */
+export function measureHeight(
+  el: Element,
+  store: Record<string, number>,
+  key: string,
+  isClosed: () => boolean = () => false
+): Element {
+  return el.on_size_change((sz, cx) => {
+    if (isClosed() || !sz) return;
+    const h = sz.height / hostZoom();
+    if (!(h >= 0) || Math.abs(h - (store[key] ?? -1)) < 0.001) return;
+    store[key] = h;
+    cx?.notify?.();
+  });
+}
+
+/** The height `measureHeight` recorded for `key`, or `estimate` before the first layout. */
+export function measuredHeight(store: Record<string, number>, key: string, estimate: number): number {
+  const h = store[key];
+  return typeof h === "number" && h >= 0 ? h : estimate;
+}
+
 export function frameTheme(): Record<string, any> | null {
   if (typeof theme !== "function") return null;
   if (!_frameSnap) return (theme() as Record<string, any> | null) || null;
@@ -2952,7 +2994,7 @@ export function zedFloatCard(
     .rounded(radius)
     .overflow_hidden()
     .child(child)
-    .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
+    .child(div().absolute().top(0).left(0).right(0).border_t(1).border_color(c.rimTop));
   inner = fill(inner);
 
   let layer1 = div().relative().rounded(radius);
@@ -3114,7 +3156,7 @@ export function zedPopupFrame(
       })
     )
     .child(child)
-    .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
+    .child(div().absolute().top(0).left(0).right(0).border_t(1).border_color(c.rimTop));
 }
 
 export function zedSwitch(
@@ -3133,12 +3175,15 @@ export function zedSwitch(
     allow: opts?.allow,
     onToggle: (_next: boolean, m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context),
   });
-  let el = div()
+  // The knob fills the track's height inside one equal padding, so the space above and below it
+  // is the same rounded inset at any zoom; a knob with its own height and a `top` inset sits a
+  // device pixel off center whenever the leftover is odd. It slides by a relative `left` offset.
+  let el = h_flex()
     .id(id)
-    .relative()
     .flex_none()
     .w(40)
     .h(22)
+    .p(3)
     .rounded_full()
     .role("switch")
     .aria_selected(checked)
@@ -3154,11 +3199,11 @@ export function zedSwitch(
   return el.child(
     div()
       .id(`${id}-knob`)
-      .absolute()
-      .top(3)
-      .left(checked ? 21 : 3)
+      .relative()
+      .flex_none()
+      .left(checked ? 18 : 0)
       .w(16)
-      .h(16)
+      .h_full()
       .rounded_full()
       .bg(checked ? c.accentFg : c.switchKnobOff)
       .spring("left", { response: 180, damping: 0.88 })
