@@ -171,31 +171,27 @@ fn candidate_bin_is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
-fn agent_probe_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
+fn extra_agent_probe_dirs() -> Vec<PathBuf> {
     let home = crate::config::home_dir();
     #[cfg(unix)]
     {
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".grok/bin"));
-        dirs.push(home.join(".kimi-code/bin"));
-        dirs.push(home.join(".nix-profile/bin"));
+        let mut dirs = vec![
+            home.join(".local/bin"),
+            home.join(".grok/bin"),
+            home.join(".kimi-code/bin"),
+            home.join(".nix-profile/bin"),
+        ];
         if let Ok(user) = std::env::var("USER") {
             if !user.is_empty() {
                 dirs.push(
@@ -207,57 +203,83 @@ fn agent_probe_dirs() -> Vec<PathBuf> {
         }
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs
     }
     #[cfg(windows)]
     {
-        dirs.push(home.join(".local\\bin"));
-        dirs.push(home.join(".grok\\bin"));
-        dirs.push(home.join(".kimi-code\\bin"));
+        vec![
+            home.join(".local\\bin"),
+            home.join(".grok\\bin"),
+            home.join(".kimi-code\\bin"),
+        ]
     }
-    dirs
+}
+
+fn find_bin_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let cands = [
+        bin.to_string(),
+        format!("{bin}.exe"),
+        format!("{bin}.cmd"),
+        format!("{bin}.bat"),
+    ];
+    #[cfg(not(windows))]
+    let cands = [bin];
+    cands.iter().find_map(|cand| {
+        let p = dir.join(cand);
+        candidate_bin_is_executable(&p).then_some(p)
+    })
+}
+
+/// Resolves the command or full executable path for whichever installed binary backs `entry`.
+/// Returns a bare command name when matched on `PATH`, or the full path when found in extra probe dirs.
+pub fn resolve_agent_executable(entry: &AgentCatalogEntry) -> Option<String> {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let bins: Vec<&str> = std::iter::once(entry.bin.as_str())
+        .chain(entry.extra_bins.iter().map(String::as_str))
+        .filter(|b| !b.is_empty())
+        .collect();
+
+    for bin in &bins {
+        if path_dirs
+            .iter()
+            .any(|dir| find_bin_in_dir(dir, bin).is_some())
+        {
+            return Some((*bin).to_string());
+        }
+    }
+
+    for dir in extra_agent_probe_dirs() {
+        for bin in &bins {
+            if let Some(found) = find_bin_in_dir(&dir, bin) {
+                return Some(found.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    // Grok also installs an `agent` wrapper strictly under ~/.grok/bin/agent (kept isolated from Cursor).
+    if entry.id == "grok" {
+        let grok_bin_dir = crate::config::home_dir().join(".grok").join("bin");
+        if let Some(found) = find_bin_in_dir(&grok_bin_dir, "agent") {
+            return Some(found.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 /// Checks if an agent's primary `bin` or any `extra_bins` exists as an executable in `PATH` or known user bins.
 pub fn is_agent_bin_installed(entry: &AgentCatalogEntry) -> bool {
-    let dirs = agent_probe_dirs();
-    let bins =
-        std::iter::once(entry.bin.as_str()).chain(entry.extra_bins.iter().map(String::as_str));
-    for bin in bins {
-        if bin.is_empty() {
-            continue;
-        }
-        #[cfg(windows)]
-        let cands = [
-            bin.to_string(),
-            format!("{bin}.exe"),
-            format!("{bin}.cmd"),
-            format!("{bin}.bat"),
-        ];
-        #[cfg(not(windows))]
-        let cands = [bin];
-        for dir in &dirs {
-            for cand in &cands {
-                if candidate_bin_is_executable(&dir.join(cand)) {
-                    return true;
-                }
-            }
+    resolve_agent_executable(entry).is_some()
+}
+
+fn apply_resolved_executable(args: &mut [String], entry: &AgentCatalogEntry) {
+    if args.first().map(String::as_str) == Some(entry.bin.as_str()) {
+        if let Some(resolved) = resolve_agent_executable(entry) {
+            args[0] = resolved;
         }
     }
-    // Grok also installs an `agent` wrapper strictly under ~/.grok/bin/agent (kept isolated from Cursor).
-    if entry.id == "grok" {
-        let grok_bin_dir = crate::config::home_dir().join(".grok").join("bin");
-        #[cfg(windows)]
-        let grok_cands = ["agent", "agent.exe", "agent.cmd", "agent.bat"];
-        #[cfg(not(windows))]
-        let grok_cands = ["agent"];
-        if grok_cands
-            .iter()
-            .any(|cand| candidate_bin_is_executable(&grok_bin_dir.join(cand)))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn strip_agent_title_prefix(s: &str) -> &str {
@@ -290,7 +312,9 @@ pub fn default_launch_args(id: &str) -> Option<Vec<String>> {
     if entry.launch_args.is_empty() {
         None
     } else {
-        Some(entry.launch_args.clone())
+        let mut args = entry.launch_args.clone();
+        apply_resolved_executable(&mut args, entry);
+        Some(args)
     }
 }
 
@@ -309,11 +333,12 @@ pub fn default_resume_args(
     if (uses_sid && sid.is_empty()) || (uses_file && (!file_exists || sfile.is_empty())) {
         return default_launch_args(id);
     }
-    Some(
-        tmpl.iter()
-            .map(|a| a.replace("{sid}", sid).replace("{file}", sfile))
-            .collect(),
-    )
+    let mut args: Vec<String> = tmpl
+        .iter()
+        .map(|a| a.replace("{sid}", sid).replace("{file}", sfile))
+        .collect();
+    apply_resolved_executable(&mut args, entry);
+    Some(args)
 }
 
 pub fn is_handoff_native(id: &str) -> bool {
@@ -335,6 +360,7 @@ pub fn handoff_prompt_args(id: &str, prompt: &str) -> Option<Vec<String>> {
     } else {
         entry.launch_args.clone()
     };
+    apply_resolved_executable(&mut args, entry);
     for tmpl in &entry.handoff_prompt_args {
         args.push(tmpl.replace("{prompt}", prompt));
     }
@@ -488,6 +514,35 @@ mod tests {
         assert_eq!(
             handoff_prompt_args("omp", "hello"),
             Some(vec!["omp".into(), "hello".into()])
+        );
+        assert_eq!(
+            handoff_prompt_args("opencode", "hello"),
+            Some(vec!["opencode".into(), "--prompt".into(), "hello".into()])
+        );
+        assert_eq!(
+            handoff_prompt_args("copilot", "hello"),
+            Some(vec!["copilot".into(), "-i".into(), "hello".into()])
+        );
+        assert_eq!(
+            handoff_prompt_args("gemini", "hello"),
+            Some(vec!["gemini".into(), "-i".into(), "hello".into()])
+        );
+        assert_eq!(
+            handoff_prompt_args("dsh-tui", "hello"),
+            Some(vec!["dsh-tui".into(), "--".into(), "hello".into()])
+        );
+        assert_eq!(
+            handoff_prompt_args("goose", "hello"),
+            Some(vec![
+                "goose".into(),
+                "session".into(),
+                "--system".into(),
+                "hello".into()
+            ])
+        );
+        assert_eq!(
+            handoff_prompt_args("kiro", "hello"),
+            Some(vec!["kiro-cli".into(), "chat".into(), "hello".into()])
         );
     }
 }

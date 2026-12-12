@@ -1744,6 +1744,36 @@ fn emit_hook_osc7501(agent: &str, event: Option<&str>) {
     let _ = seq;
 }
 
+pub(crate) fn is_subagent_hook_payload(agent: &str, raw_stdin: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_stdin.trim()) else {
+        return false;
+    };
+    let parent_cid = first_str_in_obj(&obj, &["parent_conversation_id", "parentConversationId"]);
+    let has_parent_agent =
+        !first_str_in_obj(&obj, &["parent_agent_id", "parentAgentId"]).is_empty();
+    if first_bool_in_obj(&obj, &["is_subagent", "isSubagent"])
+        || has_positive_depth(&obj)
+        || (agent != "agy" && (has_parent_agent || !parent_cid.is_empty()))
+    {
+        return true;
+    }
+    for nk in ["session", "conversation", "payload", "context"] {
+        if let Some(Value::Object(nested)) = obj.get(nk) {
+            let nested_parent_cid =
+                first_str_in_obj(nested, &["parent_conversation_id", "parentConversationId"]);
+            let nested_parent_agent =
+                !first_str_in_obj(nested, &["parent_agent_id", "parentAgentId"]).is_empty();
+            if first_bool_in_obj(nested, &["is_subagent", "isSubagent"])
+                || has_positive_depth(nested)
+                || (agent != "agy" && (nested_parent_agent || !nested_parent_cid.is_empty()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn run_hook_cli(agent: &str, event: Option<&str>) -> i32 {
     let emit_json_ack = || {
         if matches!(agent, "agy" | "gemini" | "cursor" | "copilot" | "grok") {
@@ -1759,15 +1789,18 @@ pub fn run_hook_cli(agent: &str, event: Option<&str>) -> i32 {
         emit_json_ack();
         return 0;
     }
-    emit_hook_osc7501(agent, event);
-    #[cfg(unix)]
-    if agent == "claude" {
-        export_claude_git_hook_env();
-    }
 
     let mut raw = String::new();
     if !io::stdin().is_terminal() {
         let _ = io::stdin().read_to_string(&mut raw);
+    }
+
+    if !is_subagent_hook_payload(agent, &raw) {
+        emit_hook_osc7501(agent, event);
+    }
+    #[cfg(unix)]
+    if agent == "claude" {
+        export_claude_git_hook_env();
     }
 
     let agy_db = (agent == "agy")
@@ -2955,6 +2988,21 @@ mod tests {
             None,
         )
         .is_none());
+        assert!(
+            is_subagent_hook_payload(
+                "copilot",
+                r#"{"sessionId":"sub-1","parentAgentId":"root-1"}"#
+            ),
+            "subagent payload helper must suppress OSC 7501 status updates"
+        );
+        assert!(is_subagent_hook_payload(
+            "gemini",
+            r#"{"session_id":"sub-3","parent_conversation_id":"root-3"}"#
+        ));
+        assert!(!is_subagent_hook_payload(
+            "gemini",
+            r#"{"session_id":"root-3"}"#
+        ));
         assert!(
             resolve_hook_labels(
                 "gemini",

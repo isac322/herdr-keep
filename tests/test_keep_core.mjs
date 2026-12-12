@@ -11192,6 +11192,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const norm = (v) => JSON.parse(JSON.stringify(v));
         const roList = core.resolveMachineAgentCatalog("gpu-ro", [], [], { reconcile: false });
         assert.equal(roList.length, 20, "Catalog includes all 20 manifest agents by default");
+        const resolvedBinsList = core.resolveMachineAgentCatalog("gpu-ro", [], ["opencode", "grok"], {
+          reconcile: false,
+          agentBins: { opencode: "opencode2", grok: "/home/u/.grok/bin/agent" },
+        });
+        assert.deepEqual(
+          norm(resolvedBinsList.find((e) => e.id === "opencode")?.run),
+          ["opencode2"],
+          "resolveMachineAgentCatalog uses resolved probe agentBins when present"
+        );
+        assert.deepEqual(norm(resolvedBinsList.find((e) => e.id === "grok")?.run), ["/home/u/.grok/bin/agent"]);
         assert.deepEqual(
           norm(core.getSettings().pinnedAgentsByMachine["gpu-ro"]),
           ["claude"],

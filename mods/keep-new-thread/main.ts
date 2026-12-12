@@ -409,6 +409,7 @@ export default class KeepNewThread extends View {
     const reconcileMode = kaRes.ok && probeRes.ok ? true : kaRes.ok || probeRes.ok ? "additive" : false;
     const resolved = resolveMachineAgentCatalog(reqMachine, kaRes.list, probeRes.agents, {
       reconcile: reconcileMode,
+      agentBins: probeRes.agentBins,
     });
     this.agentEntries = resolved;
     this.agentsProbed = true;

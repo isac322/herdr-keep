@@ -749,15 +749,31 @@ def uninstall_agent_hooks(
         p = Path(str(meta["copilotHookFile"]))
         if rollback is not None:
             rollback.snapshot_file(p)
-        p.unlink(missing_ok=True)
+        if "copilotHookBackup" in meta:
+            backup_val = meta["copilotHookBackup"]
+            if backup_val == ABSENT:
+                p.unlink(missing_ok=True)
+            else:
+                write_text_atomic(p, str(backup_val))
+        else:
+            p.unlink(missing_ok=True)
         meta.pop("copilotHookFile", None)
+        meta.pop("copilotHookBackup", None)
 
     if remove_grok and meta.get("grokHookFile"):
         p = Path(str(meta["grokHookFile"]))
         if rollback is not None:
             rollback.snapshot_file(p)
-        p.unlink(missing_ok=True)
+        if "grokHookBackup" in meta:
+            backup_val = meta["grokHookBackup"]
+            if backup_val == ABSENT:
+                p.unlink(missing_ok=True)
+            else:
+                write_text_atomic(p, str(backup_val))
+        else:
+            p.unlink(missing_ok=True)
         meta.pop("grokHookFile", None)
+        meta.pop("grokHookBackup", None)
 
     if remove_gemini_cli and "geminiSettingsExisted" in meta:
         settings_path = Path(str(meta.get("geminiSettingsFile") or (home / ".gemini" / "settings.json")))
@@ -847,6 +863,10 @@ def install_agent_hooks(
         rollback.track_dir(home / ".copilot")
         rollback.track_dir(copilot_path.parent)
         rollback.snapshot_file(copilot_path)
+        if "copilotHookBackup" not in meta:
+            meta["copilotHookBackup"] = (
+                copilot_path.read_text(encoding="utf-8") if copilot_path.is_file() else ABSENT
+            )
         desired_copilot = {
             "version": 1,
             "hooks": {
@@ -881,6 +901,10 @@ def install_agent_hooks(
         rollback.track_dir(home / ".grok")
         rollback.track_dir(grok_path.parent)
         rollback.snapshot_file(grok_path)
+        if "grokHookBackup" not in meta:
+            meta["grokHookBackup"] = (
+                grok_path.read_text(encoding="utf-8") if grok_path.is_file() else ABSENT
+            )
         desired_grok = {
             "hooks": {
                 "SessionStart": [

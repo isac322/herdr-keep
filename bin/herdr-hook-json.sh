@@ -28,20 +28,6 @@ emit_json_ack() {
   esac
 }
 
-if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && [ -n "$event" ] && [ -w /dev/tty ]; then
-  osc_state=""
-  osc_extra=""
-  case "$event" in
-    working|before_agent|before_tool|pre_tool_use|user_prompt_submitted|before_submit_prompt) osc_state="working" ;;
-    blocked|notification|permission_request) osc_state="blocked"; osc_extra=":kind=permission" ;;
-    done|stop|agent_stop|after_agent) osc_state="done" ;;
-    idle|session_start|session_end) osc_state="idle" ;;
-  esac
-  if [ -n "$osc_state" ]; then
-    printf '\033]7501;state=%s:app=%s%s\033\\' "$osc_state" "$agent" "$osc_extra" >/dev/tty 2>/dev/null || true
-  fi
-fi
-
 raw=""
 if [ ! -t 0 ]; then
   raw="$(cat 2>/dev/null || true)"
@@ -181,6 +167,20 @@ EOF
         fi
       fi
     fi
+  fi
+fi
+
+if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && [ -n "$event" ] && [ "${is_sub:-}" != "1" ] && [ -w /dev/tty ]; then
+  osc_state=""
+  osc_extra=""
+  case "$event" in
+    working|before_agent|before_tool|pre_tool_use|user_prompt_submitted|before_submit_prompt) osc_state="working" ;;
+    blocked|notification|permission_request) osc_state="blocked"; osc_extra=":kind=permission" ;;
+    done|stop|agent_stop|after_agent) osc_state="done" ;;
+    idle|session_start|session_end) osc_state="idle" ;;
+  esac
+  if [ -n "$osc_state" ]; then
+    printf '\033]7501;state=%s:app=%s%s\033\\' "$osc_state" "$agent" "$osc_extra" >/dev/tty 2>/dev/null || true
   fi
 fi
 

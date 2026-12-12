@@ -1131,13 +1131,16 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
 
 pub fn probe_agents() -> Value {
     let mut found = Vec::new();
+    let mut agent_bins = BTreeMap::new();
     for entry in crate::domain::agents::all_agents() {
-        if crate::domain::agents::is_agent_bin_installed(entry) {
+        if let Some(resolved) = crate::domain::agents::resolve_agent_executable(entry) {
             found.push(entry.id.clone());
+            agent_bins.insert(entry.id.clone(), resolved);
         }
     }
     json!({
         "agents": found,
+        "agentBins": agent_bins,
         "home": clean_display_path(&home_dir()),
     })
 }

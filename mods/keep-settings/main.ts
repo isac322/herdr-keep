@@ -743,6 +743,7 @@ export default class KeepSettings extends View {
       const reconcileMode = kaRes.ok && probeRes.ok ? true : kaRes.ok || probeRes.ok ? "additive" : false;
       this.agentEntries = resolveMachineAgentCatalog(reqMachine, this.agentsInfo, Array.from(nextCli), {
         reconcile: reconcileMode,
+        agentBins: probeRes.agentBins,
       });
       this.agentsLoaded = true;
     } finally {

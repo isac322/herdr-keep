@@ -2158,6 +2158,10 @@ class TestGitPushHook(unittest.TestCase):
             encoding="utf-8",
         )
 
+        copilot_pre = self.home / ".copilot" / "hooks" / "herdr-keep.json"
+        copilot_pre.parent.mkdir(parents=True, exist_ok=True)
+        copilot_pre.write_text('{"custom":"keep-user-file"}\n', encoding="utf-8")
+
         # Install with --agent-hooks=on (and --gemini-hooks=on) twice to verify idempotency
         for _ in range(2):
             proc = run_script(
@@ -2208,7 +2212,11 @@ class TestGitPushHook(unittest.TestCase):
             home_dir=self.home,
         )
         self.assertEqual(u_proc.returncode, 0, u_proc.stderr)
-        self.assertFalse((self.home / ".copilot" / "hooks" / "herdr-keep.json").exists())
+        self.assertEqual(
+            copilot_pre.read_text(encoding="utf-8"),
+            '{"custom":"keep-user-file"}\n',
+            "Pre-existing copilot herdr-keep.json must be restored cleanly on uninstall",
+        )
         self.assertFalse((self.home / ".grok" / "hooks" / "herdr-keep.json").exists())
         gem_restored = json.loads(gemini_settings_path.read_text(encoding="utf-8"))
         self.assertEqual(gem_restored["selectedAuthType"], "oauth-personal")
