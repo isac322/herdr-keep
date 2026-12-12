@@ -41,7 +41,9 @@ export function normalizeRawHostStatus(rawStatus: unknown, statusKind?: unknown)
     .toLowerCase();
   if (s === "working" || s === "running" || s === "busy") return "working";
   if (s === "blocked" || s === "pending_approval" || s === "approval") {
-    return kind === "question" ? "awaiting_input" : "pending_approval";
+    if (kind === "question") return "awaiting_input";
+    if (kind === "plan" || kind === "plan_ready") return "plan_ready";
+    return "pending_approval";
   }
   if (s === "waiting" || s === "awaiting_input" || s === "input") return "awaiting_input";
   if (s === "failed" || s === "error") return "failed";

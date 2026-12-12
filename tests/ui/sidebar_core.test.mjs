@@ -110,6 +110,90 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           !attnIds.includes("sb-hdr-attn"),
           "Attention shelf omits settled/snoozed threads so empty header is hidden"
         );
+        // SSOT highlight check: settled/snoozed completed rows must NOT get done/doneSurface highlights
+        const settledVisuals = view.rowSelectionVisuals(
+          core.C(),
+          {
+            settled: true,
+            snoozedActive: false,
+            archived: false,
+            unread: true,
+            effectiveActivity: "completed",
+            primaryAttention: null,
+          },
+          core.getSettings(),
+          false
+        );
+        assert.equal(settledVisuals.bg, "#00000000", "Settled completed row never gets attention background highlight");
+        assert.equal(settledVisuals.railColor, "#00000000", "Settled completed row never gets attention rail");
+
+        // SSOT Defect #1 regression: Read completed rows (active, pinned, child-done rollup) must NEVER enter
+        // NEEDS ATTENTION or show ra-attn-stl-*, while failed and plan_ready DO enter NEEDS ATTENTION.
+        const savedTab1 = { ...host.spaces[0].tabs[0] };
+        const savedTerm1 = { ...host.terminals[0] };
+        const savedPane1 = { ...host.panes[0] };
+        const savedAg1 = { ...host.agents[0] };
+        const savedTb1Sess = core.getState().sessions.tb1 ? { ...core.getState().sessions.tb1 } : null;
+        try {
+          core.updateSettings({ uxGroupAttention: true, uxHighlightNeedsYou: true });
+          host.spaces[0].tabs[0].status = "done";
+          host.terminals[0].status = "done";
+          host.panes[0].status = "done";
+          host.agents[0].status = "done";
+          core.mutateState((d) => {
+            d.sessions.tb1 = mkSessionView({
+              ...(d.sessions.tb1 || { id: "tb1", spaceId: "sp1" }),
+              ownActivity: "completed",
+              effectiveActivity: "completed",
+              unread: false,
+              primaryAttention: null,
+              shelf: "active",
+            });
+          });
+          const readTree = getTree();
+          const readIds = collectIds(readTree);
+          assert.ok(!readIds.includes("sec-hdr-attn"), "Read completed active thread does NOT trigger NEEDS ATTENTION");
+          assert.ok(
+            !readIds.includes("ra-attn-stl-tb1"),
+            "Read completed active thread never renders unread Settle pill"
+          );
+
+          // Pinned read completed stays off NEEDS ATTENTION
+          core.mutateState((d) => {
+            d.sessions.tb1 = mkSessionView({
+              ...d.sessions.tb1,
+              shelf: "pinned",
+              pinnedAt: Date.now() - 1000,
+              unread: false,
+              primaryAttention: null,
+            });
+          });
+          assert.ok(!collectIds(getTree()).includes("sec-hdr-attn"), "Pinned read completed stays in Pinned");
+
+          // Failed & plan_ready DO elevate to NEEDS ATTENTION with proper highlight tones
+          core.mutateState((d) => {
+            d.sessions.tb1 = mkSessionView({
+              ...d.sessions.tb1,
+              shelf: "active",
+              pinnedAt: null,
+              ownActivity: "failed",
+              effectiveActivity: "failed",
+              primaryAttention: { kind: "failed", source: "self", urgencyRank: 4, elevatesInActive: true },
+            });
+          });
+          const failIds = collectIds(getTree());
+          assert.ok(failIds.includes("sec-hdr-attn"), "Failed session enters NEEDS ATTENTION");
+          assert.ok(!failIds.includes("ra-attn-stl-tb1"), "Failed session does not render green Settle pill");
+        } finally {
+          host.spaces[0].tabs[0] = savedTab1;
+          host.terminals[0] = savedTerm1;
+          host.panes[0] = savedPane1;
+          host.agents[0] = savedAg1;
+          core.updateSettings({ uxHighlightNeedsYou: false });
+          core.mutateState((d) => {
+            if (savedTb1Sess) d.sessions.tb1 = savedTb1Sess;
+          });
+        }
       } finally {
         core.updateSettings({ uxGroupAttention: false });
         host.spaces[0].tabs[2].status = prevTab3Status;

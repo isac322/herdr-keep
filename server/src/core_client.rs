@@ -2240,14 +2240,14 @@ fn parse_records(v: Option<&Value>) -> Vec<Value> {
 
 fn normalize_core_status(raw_state: &str, status_kind: &str) -> String {
     let low = raw_state.trim().to_ascii_lowercase();
+    let kind = status_kind.trim().to_ascii_lowercase();
     match low.as_str() {
-        "blocked" => {
-            if status_kind.trim().eq_ignore_ascii_case("question") {
-                "awaiting_input".to_string()
-            } else {
-                "pending_approval".to_string()
-            }
-        }
+        "blocked" | "pending_approval" | "approval" => match kind.as_str() {
+            "question" => "awaiting_input".to_string(),
+            "plan" | "plan_ready" => "plan_ready".to_string(),
+            _ => "pending_approval".to_string(),
+        },
+        "plan_ready" | "plan" => "plan_ready".to_string(),
         "error" => "failed".to_string(),
         _ => raw_state.to_string(),
     }
@@ -2568,21 +2568,38 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 } else if kind == "turn" && payload.get("status").is_none() {
                     if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
                         let prev_status = entry.status.clone();
-                        entry.status_kind = payload
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        entry.status_msg = payload
-                            .get("msg")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        entry.status_progress = payload
-                            .get("progress")
-                            .and_then(|v| v.as_u64())
-                            .and_then(|n| u8::try_from(n.min(100)).ok());
+                        let explicit_kind = payload.get("kind").and_then(|v| v.as_str());
+                        let is_blocked_state = st.trim().eq_ignore_ascii_case("blocked");
+                        let already_blocked = matches!(
+                            prev_status.as_str(),
+                            "pending_approval" | "awaiting_input" | "plan_ready"
+                        );
+                        // herdr-core emits a `status` event (e.g. `state=blocked, kind=question, msg=...`)
+                        // followed immediately by a `turn` event (`state=blocked, turn=N`) that omits `kind`/`msg`.
+                        // Preserve existing blocked sub-metadata when `turn` stays in the blocked family without
+                        // an explicit `kind` field; clear it on state transitions or when `kind` is explicit.
+                        let preserve_blocked_meta =
+                            is_blocked_state && already_blocked && explicit_kind.is_none();
+                        if let Some(k) = explicit_kind {
+                            entry.status_kind = k.to_string();
+                        } else if !preserve_blocked_meta {
+                            entry.status_kind.clear();
+                        }
+                        if let Some(msg_v) = payload.get("msg") {
+                            entry.status_msg = msg_v
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                        } else if !preserve_blocked_meta {
+                            entry.status_msg = None;
+                        }
+                        if let Some(prog_v) = payload.get("progress") {
+                            entry.status_progress =
+                                prog_v.as_u64().and_then(|n| u8::try_from(n.min(100)).ok());
+                        } else if !preserve_blocked_meta {
+                            entry.status_progress = None;
+                        }
                         let norm = normalize_core_status(st, &entry.status_kind);
                         entry.status = norm;
                         entry.has_live_agent_status = entry.status != "idle";
@@ -3985,22 +4002,88 @@ mod tests {
                 .insert("t-clear".into(), term);
         }
 
-        // Turn event without `kind` must clear stale `permission` status_kind instead of keeping sticky pending_approval
+        let question_term = parse_terminal(&json!({
+            "address": "t-question",
+            "status": {
+                "app": "omp",
+                "state": "blocked",
+                "kind": "question",
+                "msg": "Choose option?",
+                "progress": 60
+            },
+            "program": "-zsh",
+            "turn": 1
+        }))
+        .expect("parse question terminal");
+        {
+            let mut guard = client.snapshot.write().await;
+            Arc::make_mut(&mut *guard)
+                .terminals
+                .insert("t-question".into(), question_term);
+        }
+
+        // Real herdr-core sequence: `status(blocked, kind=question)` is followed by `turn(state=blocked)`
+        // without `kind`/`msg`. Blocked metadata and `awaiting_input` status MUST be preserved.
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "turn",
+                    "terminal": "t-question",
+                    "data": { "state": "blocked", "turn": 2 }
+                })
+            )
+            .await
+        );
+        {
+            let snap = client.snapshot.read().await;
+            let t = snap.terminals.get("t-question").unwrap();
+            assert_eq!(t.status, "awaiting_input");
+            assert_eq!(t.status_kind, "question");
+            assert_eq!(t.status_msg.as_deref(), Some("Choose option?"));
+            assert_eq!(t.status_progress, Some(60));
+        }
+
+        // Transitioning out of blocked via `turn(state=working)` clears blocked metadata.
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "turn",
+                    "terminal": "t-question",
+                    "data": { "state": "working", "turn": 2 }
+                })
+            )
+            .await
+        );
+        {
+            let snap = client.snapshot.read().await;
+            let t = snap.terminals.get("t-question").unwrap();
+            assert_eq!(t.status, "working");
+            assert_eq!(t.status_kind, "");
+            assert_eq!(t.status_msg, None);
+            assert_eq!(t.status_progress, None);
+        }
+
+        assert_eq!(normalize_core_status("blocked", "plan"), "plan_ready");
+        assert_eq!(normalize_core_status("plan_ready", ""), "plan_ready");
+
+        // Turn event WITH explicit empty `kind` resets `status_kind`/`msg`/`progress` even within `blocked`.
         assert!(
             apply_terminal_event_to_snapshot(
                 &client,
                 &json!({
                     "type": "turn",
                     "terminal": "t-clear",
-                    "data": { "state": "blocked", "turn": 2 }
+                    "data": { "state": "blocked", "kind": "", "msg": "", "turn": 2 }
                 })
             )
             .await
         );
-        // After blocked turn event with empty kind, status_kind must be cleared (defaults to permission if state=blocked, so test idle or question)
         {
-            let snap = client.snapshot.write().await;
+            let snap = client.snapshot.read().await;
             let t = snap.terminals.get("t-clear").unwrap();
+            assert_eq!(t.status, "pending_approval");
             assert_eq!(t.status_kind, "");
             assert_eq!(t.status_msg, None);
             assert_eq!(t.status_progress, None);

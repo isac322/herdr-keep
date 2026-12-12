@@ -601,6 +601,12 @@ export type ResolvedSession = {
   isOwnBlocked: boolean;
   isAwaitingChildren?: boolean;
   canAwaitChildren?: boolean;
+  settled?: boolean;
+  snoozedActive?: boolean;
+  archived?: boolean;
+  isWorkingNow?: boolean;
+  unread?: boolean;
+  primaryAttention?: SessionAttention | null;
   session: SessionView;
   [key: string]: any;
 };

@@ -10995,6 +10995,95 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       });
       console.log("PASS Part X: Cross-machine Session Handoff SDK & banner resolution contracts");
     }
+
+    // -------------------------------------------------------------------------
+    // Part Y: Attention SSOT presentation helpers & resume focus restoration
+    // -------------------------------------------------------------------------
+    {
+      const baseAttn = {
+        settled: false,
+        snoozedActive: false,
+        archived: false,
+        isWorkingNow: false,
+        unread: false,
+        primaryAttention: null,
+      };
+      assert.equal(core.isSessionInAttentionGroup(baseAttn), false, "read completed/idle stays out of Attention");
+      assert.equal(core.resolveSessionAttentionTone(baseAttn), null, "read completed/idle has no attention highlight");
+      assert.equal(core.canShowUnreadSettlePill(baseAttn, false), false);
+      assert.equal(core.canShowUnreadSettlePill(baseAttn, true), false, "read session never gets unread Settle pill");
+
+      const unreadOnly = { ...baseAttn, unread: true };
+      assert.equal(core.isSessionInAttentionGroup(unreadOnly), true);
+      assert.equal(core.resolveSessionAttentionTone(unreadOnly), "done");
+      assert.equal(core.resolveSessionAttentionTone(unreadOnly, { includeUnread: false }), null);
+      assert.equal(core.canShowUnreadSettlePill(unreadOnly, true), true);
+
+      const failedAttn = {
+        ...baseAttn,
+        primaryAttention: { kind: "failed", source: "self", urgencyRank: 4, elevatesInActive: true },
+      };
+      assert.equal(core.isSessionInAttentionGroup(failedAttn), true, "failed elevates into Attention");
+      assert.equal(core.resolveSessionAttentionTone(failedAttn), "error");
+      assert.equal(core.canShowUnreadSettlePill(failedAttn, true), false);
+
+      const planAttn = {
+        ...baseAttn,
+        primaryAttention: { kind: "plan_ready", source: "self", urgencyRank: 2, elevatesInActive: true },
+      };
+      assert.equal(core.isSessionInAttentionGroup(planAttn), true, "plan_ready elevates into Attention");
+      assert.equal(core.resolveSessionAttentionTone(planAttn), "violet");
+
+      const settledUnread = { ...unreadOnly, settled: true };
+      assert.equal(core.isSessionInAttentionGroup(settledUnread), false);
+      assert.equal(core.resolveSessionAttentionTone(settledUnread), null, "settled never gets highlight");
+      assert.equal(core.canShowUnreadSettlePill(settledUnread, true), false);
+
+      const snoozedBlocked = { ...failedAttn, snoozedActive: true };
+      assert.equal(core.resolveSessionAttentionTone(snoozedBlocked), null, "snoozed never gets highlight");
+
+      assert.equal(core.normalizeRawHostStatus("blocked", "plan"), "plan_ready");
+
+      // Resume focus restoration: even when activeFocused.tab already matches retain.tabId after
+      // keep-dormant -> live terminal swap, reconcileFocusRetain invokes pane.focus on livePane.
+      const savedRunsY = [...host.runs];
+      const savedFocusedY = host.focused;
+      const savedSpacesY = host.spaces;
+      const savedPanesY = host.panes;
+      const savedTermsY = host.terminals;
+      try {
+        host.runs.length = 0;
+        host.shared.set("keep.focusRetain", null);
+        host.shared.set("keep.focusTrack", null);
+        host.spaces = [{ id: "sp-y", name: "alpha", folder: "/tmp/alpha", tabs: [{ id: "tb-y", active: true }] }];
+        host.panes = [{ pane: "p-dorm-y", tab: "tb-y", mod: "keep-dormant" }];
+        host.terminals = [];
+        host.focused = { space: "sp-y", tab: "tb-y", pane: "p-dorm-y" };
+        core.reconcileFocusRetain(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+
+        core.armFocusRetain("tb-y", "resume");
+        host.panes = [{ pane: "p-live-y", tab: "tb-y", terminal: "term-y" }];
+        host.terminals = [{ address: "term-y", state: "live", status: "idle", turn: 1 }];
+        // Simulated swap where tab & even pane id stay on tb-y, while GPUI dropped handle focus
+        host.focused = { space: "sp-y", tab: "tb-y", pane: "p-dorm-y" };
+        core.reconcileFocusRetain(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+        assert.ok(
+          host.runs.some((r) => r.cmd === "pane.focus" && r.args?.pane === "p-live-y"),
+          "reconcileFocusRetain focuses resumed live terminal pane even when tab matches"
+        );
+        assert.equal(host.shared.get("keep.focusRetain"), null, "focusRetain clears after resume pane.focus");
+      } finally {
+        host.shared.set("keep.focusRetain", null);
+        host.shared.set("keep.focusTrack", null);
+        host.spaces = savedSpacesY;
+        host.panes = savedPanesY;
+        host.terminals = savedTermsY;
+        host.focused = savedFocusedY;
+        host.runs.length = 0;
+        host.runs.push(...savedRunsY);
+      }
+      console.log("PASS Part Y: Attention SSOT helpers & resume terminal pane.focus restoration");
+    }
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });

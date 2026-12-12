@@ -1785,7 +1785,7 @@ export default class KeepSettings extends View {
   }
 
   renderDisplayTab(c: ThemePalette, s: KeepSettingsData): Element {
-    const hl = s.uxHighlightNeedsYou !== false;
+    const hl = Boolean(s.uxHighlightNeedsYou);
     const appearance = getHerdrAppearance();
     const activeSidebarPreset = this.getActiveSidebarPreset(s);
     const projectGrouped = Boolean(s.boringSidebarEnabled);
@@ -2063,16 +2063,16 @@ export default class KeepSettings extends View {
             zedSwitch(
               c,
               "set-ux-hl",
-              s.uxHighlightNeedsYou !== false,
-              () => updateSettings({ uxHighlightNeedsYou: !(s.uxHighlightNeedsYou !== false) }),
+              Boolean(s.uxHighlightNeedsYou),
+              () => updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou }),
               { label: t("settings.hlTitle") }
             ),
             {
-              modified: (s.uxHighlightNeedsYou !== false) !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
-              dimOff: s.uxHighlightNeedsYou === false,
+              modified: Boolean(s.uxHighlightNeedsYou) !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
+              dimOff: !s.uxHighlightNeedsYou,
               highlightNeeds: hl,
               resetAction:
-                (s.uxHighlightNeedsYou !== false) !== DEFAULT_SETTINGS.uxHighlightNeedsYou
+                Boolean(s.uxHighlightNeedsYou) !== DEFAULT_SETTINGS.uxHighlightNeedsYou
                   ? () => resetSettingKey("uxHighlightNeedsYou")
                   : null,
             }
@@ -2389,7 +2389,7 @@ export default class KeepSettings extends View {
   }
 
   renderAutomationTab(c: ThemePalette, s: KeepSettingsData): Element {
-    const hl = s.uxHighlightNeedsYou !== false;
+    const hl = Boolean(s.uxHighlightNeedsYou);
     const ms = this.getScopeSettingsCached(this._targetScope);
     const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);
@@ -3050,7 +3050,7 @@ export default class KeepSettings extends View {
   }
 
   renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
-    const hl = s.uxHighlightNeedsYou !== false;
+    const hl = Boolean(s.uxHighlightNeedsYou);
     const ms = this.getScopeSettingsCached(this._targetScope);
     const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);

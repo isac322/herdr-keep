@@ -57,6 +57,7 @@ import {
   openNewProjectDialog,
   openSettingsDialog,
   resolveEffectiveProject,
+  resolveSessionAttentionTone,
   getSettings,
   lookupSessionView,
   normalizeFolderPath,
@@ -543,15 +544,7 @@ export default class KeepProjectHome extends View {
         if (cls.archived) continue;
         hostSet.add(owningBKey);
         const urgent = Boolean(cls.primaryAttention?.elevatesInActive);
-        const attnKind = cls.primaryAttention?.kind || cls.effectiveActivity;
-        const attentionTone =
-          attnKind === "awaiting_input"
-            ? "indigo"
-            : attnKind === "failed"
-              ? "error"
-              : attnKind === "plan_ready"
-                ? "violet"
-                : "blocked";
+        const attentionTone = resolveSessionAttentionTone(cls, { includeUnread: false }) || "blocked";
         rows.push({
           tabId: tab.id,
           title: cls.title || sess?.title || tab.name || t("thread.untitled"),
