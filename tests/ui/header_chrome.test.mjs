@@ -1222,8 +1222,10 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         host.runs.length = 0;
         hdrView.render(hdrCx);
         assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header initial render shows sub-tabs when hidden=true"
+          host.runs.some(
+            (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
+          ),
+          "keep-header initial render switches work-strip back to sub-tabs when no banner is needed"
         );
         assert.equal(
           host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),

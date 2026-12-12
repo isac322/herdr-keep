@@ -65,6 +65,14 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes.panel?.resizable, false, "panel must set resizable: false");
     assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
     assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
+    assert.equal(lNodes["work-strip"]?.type, "stack", "work-strip is a fixed-height stack hosting sub-tabs and banner");
+    assert.equal(lNodes["work-strip"]?.active, "sub-tabs", "work-strip defaults to sub-tabs");
+    assert.equal(
+      Boolean(lNodes["work-strip"]?.hidden),
+      false,
+      "work-strip must stay permanently visible to avoid terminal PTY resizes"
+    );
+    assert.ok(Number(lNodes["work-strip"]?.size?.px) > 0, "work-strip must have a fixed pixel height");
     assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
     assert.equal(Boolean(lNodes["sub-tabs"]?.hidden), false, "sub-tabs block must not be hidden inside work-strip");
     assert.equal(lNodes["banner"]?.content?.mod, "keep-banner", "banner block mounts keep-banner");

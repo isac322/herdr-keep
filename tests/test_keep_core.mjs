@@ -4500,8 +4500,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"),
-      "syncHostChrome hides banner once peer is connected"
+      host.runs.some(
+        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
+      ),
+      "syncHostChrome selects sub-tabs in work-strip once peer is connected"
     );
   } finally {
     core.stopDaemonSync({ disconnect: true });
@@ -4667,8 +4669,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"),
-      "syncHostChrome hides banner when recovered"
+      host.runs.some(
+        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
+      ),
+      "syncHostChrome selects sub-tabs in work-strip when recovered"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
@@ -9298,8 +9302,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-      "syncHostChrome shows sub-tabs via active-space tab + resolveSubtabChildren fallback"
+      host.runs.some(
+        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
+      ),
+      "syncHostChrome selects sub-tabs in work-strip via active-space tab fallback"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
