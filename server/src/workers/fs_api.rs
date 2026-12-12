@@ -1981,20 +1981,26 @@ pub fn prepare_thread_workspace(
     let claude_plugin_dir = app_home.join("agent-hooks/claude-plugin");
     let has_claude_plugin = claude_plugin_dir.is_dir();
     let argv: Option<Vec<String>> = match agent.unwrap_or("") {
-        "claude" => Some(if has_claude_plugin {
-            vec![
-                "claude".into(),
-                "--plugin-dir".into(),
-                clean_display_path(&claude_plugin_dir),
-            ]
-        } else {
-            vec!["claude".into()]
-        }),
+        "claude" => {
+            let bin = crate::domain::agents::resolve_agent_executable_or_bin("claude");
+            Some(if has_claude_plugin {
+                vec![
+                    bin,
+                    "--plugin-dir".into(),
+                    clean_display_path(&claude_plugin_dir),
+                ]
+            } else {
+                vec![bin]
+            })
+        }
         "codex" => Some(
-            ["codex".to_string(), "--no-daemon".to_string()]
-                .into_iter()
-                .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
-                .collect(),
+            [
+                crate::domain::agents::resolve_agent_executable_or_bin("codex"),
+                "--no-daemon".to_string(),
+            ]
+            .into_iter()
+            .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
+            .collect(),
         ),
         other => crate::domain::agents::default_launch_args(other),
     };

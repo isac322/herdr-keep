@@ -14166,9 +14166,15 @@ export async function createNewThread({
       }
     }
     if (agentKind === "claude") {
+      const cachedClaude = getCachedMachineAgents(targetMachine)?.find((a) => a.id === "claude");
+      const claudeBin = cachedClaude?.run?.[0] || "claude";
       argv = targetMachine
-        ? ["sh", "-lc", 'exec claude --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"']
-        : ["claude", "--plugin-dir", getClaudePluginDir()];
+        ? [
+            "sh",
+            "-lc",
+            `exec '${claudeBin.replace(/'/g, "'\\''")}' --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"`,
+          ]
+        : [claudeBin, "--plugin-dir", getClaudePluginDir()];
     } else if (Array.isArray(customArgv) && customArgv.length > 0) {
       argv = [...customArgv];
     } else {

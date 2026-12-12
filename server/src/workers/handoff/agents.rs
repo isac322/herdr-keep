@@ -163,8 +163,30 @@ pub fn check_gh_authenticated_fast() -> bool {
         .unwrap_or(false)
 }
 
+/// Picks the best installed fallback agent capable of receiving a startup HANDOFF.md prompt.
+pub fn pick_handoff_fallback_agent(
+    target_agents: &[AgentRuntimeInfo],
+    exclude: &str,
+) -> Option<String> {
+    let is_viable = |name: &str| {
+        name != exclude
+            && name != "shell"
+            && target_agents.iter().any(|a| a.agent == name && a.installed)
+            && crate::domain::agents::supports_handoff_prompt(name)
+    };
+    for cand in crate::domain::agents::handoff_fallback_candidates() {
+        if is_viable(cand) {
+            return Some((*cand).to_string());
+        }
+    }
+    target_agents
+        .iter()
+        .find(|a| is_viable(&a.agent))
+        .map(|a| a.agent.clone())
+}
+
 /// Resolves which agent to launch on Target B, returning `(effective_agent, fallback_reason_opt)`.
-/// Returns `None` if target lacks the source agent and `cross_agent_fallback` is disabled.
+/// Returns `None` if target lacks a viable agent and `cross_agent_fallback` is disabled.
 pub fn resolve_effective_handoff_agent(
     src_agent: &str,
     requested_target_agent: Option<&str>,
@@ -176,11 +198,13 @@ pub fn resolve_effective_handoff_agent(
         .filter(|s| !s.is_empty())
         .unwrap_or(src_agent);
 
-    let has_installed = |name: &str| {
-        name == "shell" || target_agents.iter().any(|a| a.agent == name && a.installed)
+    let is_handoff_viable = |name: &str| {
+        name == "shell"
+            || (target_agents.iter().any(|a| a.agent == name && a.installed)
+                && crate::domain::agents::supports_handoff_prompt(name))
     };
 
-    if has_installed(preferred) {
+    if is_handoff_viable(preferred) {
         let reason = if preferred != src_agent {
             Some(format!("cross_agent:{}->{}", src_agent, preferred))
         } else {
@@ -191,13 +215,11 @@ pub fn resolve_effective_handoff_agent(
     if !cross_agent_fallback {
         return None;
     }
-    for cand in crate::domain::agents::handoff_fallback_candidates() {
-        if cand != preferred && has_installed(cand) {
-            return Some((
-                cand.to_string(),
-                Some(format!("cross_agent_fallback:{}->{}", src_agent, cand)),
-            ));
-        }
+    if let Some(cand) = pick_handoff_fallback_agent(target_agents, preferred) {
+        return Some((
+            cand.clone(),
+            Some(format!("cross_agent_fallback:{}->{}", src_agent, cand)),
+        ));
     }
     Some((
         "shell".into(),
@@ -1034,6 +1056,14 @@ pub fn materialize_agent_on_target(
     };
 
     if manifest.used_fallback || agent_tgz.is_none() || manifest.archive_bytes == 0 {
+        if manifest.target_agent != "shell"
+            && !crate::domain::agents::supports_handoff_prompt(&manifest.target_agent)
+        {
+            return Err(format!(
+                "Target agent '{}' does not support a startup HANDOFF.md prompt parameter",
+                manifest.target_agent
+            ));
+        }
         let hpath = write_dual_layer()?;
         let hstr = hpath.to_string_lossy().into_owned();
         let handoff_md_path = Some(hstr.clone());
@@ -1066,9 +1096,10 @@ pub fn materialize_agent_on_target(
 
     match manifest.target_agent.as_str() {
         "omp" => {
+            let omp_bin = crate::domain::agents::resolve_agent_executable_or_bin("omp");
             let staged_tar = tmp.path().join("omp/session.tar");
             if staged_tar.is_file() {
-                let mut cmd = Command::new("omp");
+                let mut cmd = Command::new(&omp_bin);
                 cmd.args(["session", "unpack"])
                     .arg(&staged_tar)
                     .args(["--cwd", &dest_cwd_str])
@@ -1091,7 +1122,7 @@ pub fn materialize_agent_on_target(
                                 handoff_md_path: None,
                                 launch_argv: wrap_unix_win(
                                     &dest_cwd_str,
-                                    Some(vec!["omp".into(), format!("--resume={}", unpacked)]),
+                                    Some(vec![omp_bin.clone(), format!("--resume={}", unpacked)]),
                                 ),
                             });
                         }
@@ -1124,7 +1155,7 @@ pub fn materialize_agent_on_target(
                     handoff_md_path: None,
                     launch_argv: wrap_unix_win(
                         &dest_cwd_str,
-                        Some(vec!["omp".into(), format!("--resume={}", df_str)]),
+                        Some(vec![omp_bin, format!("--resume={}", df_str)]),
                     ),
                 });
             }
@@ -1167,7 +1198,8 @@ pub fn materialize_agent_on_target(
                             let _ = copy_dir_recursive(&sd, &root_sess.join(sidecar));
                         }
                     }
-                    let mut cmd = Command::new("omo");
+                    let omo_bin = crate::domain::agents::resolve_agent_executable_or_bin("omo");
+                    let mut cmd = Command::new(&omo_bin);
                     cmd.args(["--rebind"])
                         .arg(&dest_j)
                         .current_dir(dest_cwd)
@@ -1188,7 +1220,7 @@ pub fn materialize_agent_on_target(
                                 handoff_md_path: None,
                                 launch_argv: wrap_unix_win(
                                     &dest_cwd_str,
-                                    Some(vec!["omo".into(), "--session".into(), dj_str]),
+                                    Some(vec![omo_bin, "--session".into(), dj_str]),
                                 ),
                             });
                         }
@@ -1240,7 +1272,9 @@ pub fn materialize_agent_on_target(
                     if mem_src.is_dir() {
                         let _ = copy_dir_recursive(&mem_src, &dest_proj.join("memory"));
                     }
-                    let mut v = vec!["claude".to_string()];
+                    let mut v = vec![crate::domain::agents::resolve_agent_executable_or_bin(
+                        "claude",
+                    )];
                     let pdir = app_home.join("agent-hooks/claude-plugin");
                     if pdir.is_dir() {
                         v.push("--plugin-dir".into());
@@ -1285,7 +1319,10 @@ pub fn materialize_agent_on_target(
                         &manifest.src_cwd,
                         &dest_cwd_str,
                     )?;
-                    let mut v = vec!["codex".to_string(), "--no-daemon".into()];
+                    let mut v = vec![
+                        crate::domain::agents::resolve_agent_executable_or_bin("codex"),
+                        "--no-daemon".into(),
+                    ];
                     v.extend(crate::workers::pending_prs::codex_git_hook_args(app_home));
                     v.push("resume".into());
                     v.push(new_uuid.clone());
@@ -1308,6 +1345,14 @@ pub fn materialize_agent_on_target(
     }
 
     // Native materialization fell through safely -> Dual-Layer HANDOFF.md
+    if manifest.target_agent != "shell"
+        && !crate::domain::agents::supports_handoff_prompt(&manifest.target_agent)
+    {
+        return Err(format!(
+            "Target agent '{}' does not support a startup HANDOFF.md prompt parameter",
+            manifest.target_agent
+        ));
+    }
     let hpath = write_dual_layer()?;
     let hstr = hpath.to_string_lossy().into_owned();
     let pointer = format!(
@@ -1347,7 +1392,9 @@ fn build_fallback_launch_argv(
     let short_ptr: String = pointer_prompt.chars().take(280).collect();
     let agent_argv = match agent {
         "claude" => {
-            let mut v = vec!["claude".into()];
+            let mut v = vec![crate::domain::agents::resolve_agent_executable_or_bin(
+                "claude",
+            )];
             let pdir = app_home.join("agent-hooks/claude-plugin");
             if pdir.is_dir() {
                 v.push("--plugin-dir".into());
@@ -1359,7 +1406,10 @@ fn build_fallback_launch_argv(
             Some(v)
         }
         "codex" => {
-            let mut v = vec!["codex".into(), "--no-daemon".into()];
+            let mut v = vec![
+                crate::domain::agents::resolve_agent_executable_or_bin("codex"),
+                "--no-daemon".into(),
+            ];
             v.extend(crate::workers::pending_prs::codex_git_hook_args(app_home));
             v.push("-C".into());
             v.push(dest_cwd.to_string());
@@ -1632,4 +1682,55 @@ pub fn finalize_source_agent_state(
         dedup_claude_uuid(&claude_config_dir().join("projects"), transcript_id);
     }
     let _ = Duration::from_secs(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_runtime(agent: &str, installed: bool) -> AgentRuntimeInfo {
+        AgentRuntimeInfo {
+            agent: agent.to_string(),
+            installed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_effective_handoff_agent_skips_promptless_targets() {
+        let target_agents = vec![
+            mk_runtime("kimi", true),
+            mk_runtime("opencode", true),
+            mk_runtime("codex", true),
+        ];
+        let (chosen, reason) =
+            resolve_effective_handoff_agent("kimi", None, &target_agents, true).unwrap();
+        assert_eq!(chosen, "codex");
+        assert_eq!(reason.as_deref(), Some("cross_agent_fallback:kimi->codex"));
+        assert!(resolve_effective_handoff_agent("kimi", None, &target_agents, false).is_none());
+
+        let non_candidate_only = vec![mk_runtime("kimi", true), mk_runtime("opencode", true)];
+        let (fallback, _) =
+            resolve_effective_handoff_agent("kimi", None, &non_candidate_only, true).unwrap();
+        assert_eq!(fallback, "opencode");
+    }
+
+    #[test]
+    fn materialize_rejects_promptless_fallback_target_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("repo");
+        fs::create_dir_all(&dest).unwrap();
+        let manifest = AgentCaptureManifest {
+            agent: "kimi".into(),
+            target_agent: "kimi".into(),
+            transcript_id: "tx_kimi".into(),
+            method: "handoff_deterministic".into(),
+            used_fallback: true,
+            handoff_md: "# Handoff\n".into(),
+            ..Default::default()
+        };
+        let err = materialize_agent_on_target("tx_1", &dest, false, tmp.path(), None, &manifest)
+            .expect_err("promptless target agent must fail instead of dropping HANDOFF.md");
+        assert!(err.contains("kimi"));
+    }
 }

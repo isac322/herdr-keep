@@ -182,8 +182,7 @@ fn candidate_bin_is_executable(path: &Path) -> bool {
     }
 }
 
-fn extra_agent_probe_dirs() -> Vec<PathBuf> {
-    let home = crate::config::home_dir();
+fn extra_agent_probe_dirs(home: &Path) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         let mut dirs = vec![
@@ -231,12 +230,17 @@ fn find_bin_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     })
 }
 
-/// Resolves the command or full executable path for whichever installed binary backs `entry`.
-/// Returns a bare command name when matched on `PATH`, or the full path when found in extra probe dirs.
-pub fn resolve_agent_executable(entry: &AgentCatalogEntry) -> Option<String> {
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
+fn resolve_agent_executable_with_probe_dirs(
+    entry: &AgentCatalogEntry,
+    path_os: Option<&std::ffi::OsStr>,
+    probe_dirs: &[PathBuf],
+    home: &Path,
+) -> Option<String> {
+    let path_dirs: Vec<PathBuf> = path_os
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
     let bins: Vec<&str> = std::iter::once(entry.bin.as_str())
         .chain(entry.extra_bins.iter().map(String::as_str))
         .filter(|b| !b.is_empty())
@@ -251,9 +255,9 @@ pub fn resolve_agent_executable(entry: &AgentCatalogEntry) -> Option<String> {
         }
     }
 
-    for dir in extra_agent_probe_dirs() {
+    for dir in probe_dirs {
         for bin in &bins {
-            if let Some(found) = find_bin_in_dir(&dir, bin) {
+            if let Some(found) = find_bin_in_dir(dir, bin) {
                 return Some(found.to_string_lossy().into_owned());
             }
         }
@@ -261,12 +265,41 @@ pub fn resolve_agent_executable(entry: &AgentCatalogEntry) -> Option<String> {
 
     // Grok also installs an `agent` wrapper strictly under ~/.grok/bin/agent (kept isolated from Cursor).
     if entry.id == "grok" {
-        let grok_bin_dir = crate::config::home_dir().join(".grok").join("bin");
+        let grok_bin_dir = home.join(".grok").join("bin");
         if let Some(found) = find_bin_in_dir(&grok_bin_dir, "agent") {
             return Some(found.to_string_lossy().into_owned());
         }
     }
     None
+}
+
+fn resolve_agent_executable_with_env(
+    entry: &AgentCatalogEntry,
+    path_os: Option<&std::ffi::OsStr>,
+    home: &Path,
+) -> Option<String> {
+    resolve_agent_executable_with_probe_dirs(entry, path_os, &extra_agent_probe_dirs(home), home)
+}
+
+/// Resolves the command or full executable path for whichever installed binary backs `entry`.
+/// Returns a bare command name when matched on `PATH`, or the full path when found in extra probe dirs.
+pub fn resolve_agent_executable(entry: &AgentCatalogEntry) -> Option<String> {
+    resolve_agent_executable_with_env(
+        entry,
+        std::env::var_os("PATH").as_deref(),
+        &crate::config::home_dir(),
+    )
+}
+
+pub fn resolve_agent_executable_or_bin(id: &str) -> String {
+    let Some(entry) = find_agent(id) else {
+        return id.to_string();
+    };
+    resolve_agent_executable(entry).unwrap_or_else(|| entry.bin.clone())
+}
+
+pub fn supports_handoff_prompt(id: &str) -> bool {
+    find_agent(id).is_some_and(|e| e.handoff_native || !e.handoff_prompt_args.is_empty())
 }
 
 /// Checks if an agent's primary `bin` or any `extra_bins` exists as an executable in `PATH` or known user bins.
@@ -431,26 +464,27 @@ mod tests {
 
     #[test]
     fn resume_args_cover_all_new_agents() {
+        let b = resolve_agent_executable_or_bin;
         assert_eq!(
             default_resume_args("pi", "s1", "", false),
-            Some(vec!["pi".into(), "--session".into(), "s1".into()])
+            Some(vec![b("pi"), "--session".into(), "s1".into()])
         );
         assert_eq!(
             default_resume_args("opencode", "s1", "", false),
-            Some(vec!["opencode".into(), "--session".into(), "s1".into()])
+            Some(vec![b("opencode"), "--session".into(), "s1".into()])
         );
         assert_eq!(
             default_resume_args("cursor", "s1", "", false),
-            Some(vec!["cursor-agent".into(), "--resume".into(), "s1".into()])
+            Some(vec![b("cursor"), "--resume".into(), "s1".into()])
         );
         assert_eq!(
             default_resume_args("copilot", "s1", "", false),
-            Some(vec!["copilot".into(), "--resume=s1".into()])
+            Some(vec![b("copilot"), "--resume=s1".into()])
         );
         assert_eq!(
             default_resume_args("amp", "T-123", "", false),
             Some(vec![
-                "amp".into(),
+                b("amp"),
                 "threads".into(),
                 "continue".into(),
                 "T-123".into()
@@ -458,12 +492,12 @@ mod tests {
         );
         assert_eq!(
             default_resume_args("gemini", "s1", "", false),
-            Some(vec!["gemini".into(), "--resume".into(), "s1".into()])
+            Some(vec![b("gemini"), "--resume".into(), "s1".into()])
         );
         assert_eq!(
             default_resume_args("goose", "s1", "", false),
             Some(vec![
-                "goose".into(),
+                b("goose"),
                 "session".into(),
                 "--resume".into(),
                 "--session-id".into(),
@@ -473,7 +507,7 @@ mod tests {
         assert_eq!(
             default_resume_args("kiro", "s1", "", false),
             Some(vec![
-                "kiro-cli".into(),
+                b("kiro"),
                 "chat".into(),
                 "--resume-id".into(),
                 "s1".into()
@@ -481,12 +515,13 @@ mod tests {
         );
         assert_eq!(
             default_resume_args("qoder", "s1", "", false),
-            Some(vec!["qodercli".into(), "--resume".into(), "s1".into()])
+            Some(vec![b("qoder"), "--resume".into(), "s1".into()])
         );
     }
 
     #[test]
     fn title_prefixes_tokens_and_handoff_fallbacks_match_legacy() {
+        let b = resolve_agent_executable_or_bin;
         assert_eq!(
             strip_agent_title_prefix("Claude Code: fix"),
             "Claude Code: fix"
@@ -507,34 +542,38 @@ mod tests {
         assert!(!is_handoff_native("cursor"));
         assert!(is_handoff_native("claude"));
         assert!(!is_handoff_native("pi"));
+        assert!(supports_handoff_prompt("opencode"));
+        assert!(supports_handoff_prompt("copilot"));
+        assert!(!supports_handoff_prompt("amp"));
+        assert!(!supports_handoff_prompt("kimi"));
         assert_eq!(
             handoff_prompt_args("agy", "hello"),
-            Some(vec!["agy".into(), "-i".into(), "hello".into()])
+            Some(vec![b("agy"), "-i".into(), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("omp", "hello"),
-            Some(vec!["omp".into(), "hello".into()])
+            Some(vec![b("omp"), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("opencode", "hello"),
-            Some(vec!["opencode".into(), "--prompt".into(), "hello".into()])
+            Some(vec![b("opencode"), "--prompt".into(), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("copilot", "hello"),
-            Some(vec!["copilot".into(), "-i".into(), "hello".into()])
+            Some(vec![b("copilot"), "-i".into(), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("gemini", "hello"),
-            Some(vec!["gemini".into(), "-i".into(), "hello".into()])
+            Some(vec![b("gemini"), "-i".into(), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("dsh-tui", "hello"),
-            Some(vec!["dsh-tui".into(), "--".into(), "hello".into()])
+            Some(vec![b("dsh-tui"), "--".into(), "hello".into()])
         );
         assert_eq!(
             handoff_prompt_args("goose", "hello"),
             Some(vec![
-                "goose".into(),
+                b("goose"),
                 "session".into(),
                 "--system".into(),
                 "hello".into()
@@ -542,7 +581,72 @@ mod tests {
         );
         assert_eq!(
             handoff_prompt_args("kiro", "hello"),
-            Some(vec!["kiro-cli".into(), "chat".into(), "hello".into()])
+            Some(vec![b("kiro"), "chat".into(), "hello".into()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_executable_finds_aliases_and_extra_probe_dirs_without_cursor_collision() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let path_dir = tmp.path().join("pathbin");
+        let grok_bin = home.join(".grok/bin");
+        let kimi_bin = home.join(".kimi-code/bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&grok_bin).unwrap();
+        std::fs::create_dir_all(&kimi_bin).unwrap();
+
+        let mk_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+
+        mk_exec(&path_dir.join("opencode2"));
+        mk_exec(&grok_bin.join("agent"));
+        mk_exec(&kimi_bin.join("kimi"));
+
+        let empty_path = Some(std::ffi::OsStr::new(""));
+        let path_os = Some(path_dir.as_os_str());
+        let probe_dirs = [home.join(".local/bin"), grok_bin.clone(), kimi_bin.clone()];
+        assert_eq!(
+            resolve_agent_executable_with_probe_dirs(
+                find_agent("opencode").unwrap(),
+                path_os,
+                &probe_dirs,
+                &home,
+            ),
+            Some("opencode2".to_string())
+        );
+        assert_eq!(
+            resolve_agent_executable_with_probe_dirs(
+                find_agent("kimi").unwrap(),
+                empty_path,
+                &probe_dirs,
+                &home,
+            ),
+            Some(kimi_bin.join("kimi").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_agent_executable_with_probe_dirs(
+                find_agent("grok").unwrap(),
+                empty_path,
+                &probe_dirs,
+                &home,
+            ),
+            Some(grok_bin.join("agent").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_agent_executable_with_probe_dirs(
+                find_agent("cursor").unwrap(),
+                empty_path,
+                &probe_dirs,
+                &home,
+            ),
+            None
         );
     }
 }
