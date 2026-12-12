@@ -2077,7 +2077,7 @@ class TestGitPushHook(unittest.TestCase):
         self.assertGreater(len(options), 0)
 
         key_re = re.compile(r"^[a-z_][a-z0-9_]*$")
-        protected_nodes = {"sidebar", "panel", "banner", "sub-tabs"}
+        protected_nodes = {"sidebar", "panel", "work-strip", "banner", "sub-tabs"}
 
         for opt_key, opt in options.items():
             self.assertRegex(opt_key, key_re)

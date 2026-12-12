@@ -1177,13 +1177,20 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         ];
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 
-        // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
+        // keep-header syncSig reacts to work-strip.active & never calls layout.show/hide on sub-tabs or banner
         host.layout = {
           id: "root",
           children: [
             { id: "sidebar", hidden: false, px: 300 },
-            { id: "banner", hidden: true },
-            { id: "sub-tabs", hidden: true },
+            {
+              id: "work-strip",
+              type: "stack",
+              active: "banner",
+              children: [
+                { id: "sub-tabs", hidden: false },
+                { id: "banner", hidden: false },
+              ],
+            },
             { id: "panel", hidden: true },
           ],
         };
@@ -1218,18 +1225,15 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
           "keep-header initial render shows sub-tabs when hidden=true"
         );
-
-        // Simulate layout node staying hidden without state changing: syncSig detects subTabsNode.hidden!
-        host.runs.length = 0;
-        hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig re-runs syncHostChrome when sub-tabs.hidden remains true"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "keep-header never emits layout.show/hide for sub-tabs or banner"
         );
 
-        // Now set sub-tabs.hidden = false, clear shown, and mark child termState = "finished"
+        // Now mark child termState = "finished": zero layout.show/hide commands are emitted
+        host.layout.children[1].active = "sub-tabs";
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
-        host.layout.children[2].hidden = false;
         host.terminals = [{ address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" }];
         hdrView.render(hdrCx);
         host.runs.length = 0;
@@ -1237,12 +1241,14 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           d.sessions["mbp/tb-wt"].children.items[0].termState = "finished";
         });
         hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig detects child termState transition to finished and hides sub-tabs"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "child termState transition to finished never resizes terminal via layout.show/hide"
         );
 
         // Switching spaces with identical bare focused().tab ("tb-wt") & per-space tb.active triggers keep-header syncSig
+        // without emitting layout.show/hide on sub-tabs
         core.mutateState((d) => {
           d.sessions["mbp/tb-wt"].children.items[0].termState = "running";
         });
@@ -1272,23 +1278,18 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           { address: "t-loc", state: "running", status: "idle", cwd: "/tmp/local" },
           { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
         ];
-        host.layout.children[2].hidden = true;
         host.focused = { space: "sp-local", tab: "tb-wt", pane: "p-loc", shown: null };
         host.runs.length = 0;
         hdrView.render(hdrCx);
-        assert.equal(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          false,
-          "local bare focus leaves sub-tabs hidden when local tab has no children"
-        );
         host.spaces[0].active = false;
         host.spaces[1].active = true;
         host.focused = { space: "mbp/sp1", tab: "tb-wt", pane: "mbp/p1", shown: null };
         host.runs.length = 0;
         hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab and constant sub-tabs.hidden"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "space switch with identical bare focused().tab never emits layout.show/hide"
         );
 
         subView.close?.();

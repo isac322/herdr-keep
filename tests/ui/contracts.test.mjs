@@ -66,12 +66,14 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
     assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
     assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
-    assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
+    assert.equal(Boolean(lNodes["sub-tabs"]?.hidden), false, "sub-tabs block must not be hidden inside work-strip");
+    assert.equal(lNodes["banner"]?.content?.mod, "keep-banner", "banner block mounts keep-banner");
+    assert.equal(Boolean(lNodes["banner"]?.hidden), false, "banner block must not be hidden inside work-strip");
     assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps work-stage and project-home");
     assert.equal(lNodes["work-content"]?.active, "work-stage", "work-content defaults to work-stage");
     assert.equal(lNodes["work-stage"]?.type, "column", "work-stage wraps work-stage-row and file-stage-bottom");
     assert.equal(lNodes["work-stage-row"]?.type, "row", "work-stage-row wraps terminal-col and file-stage");
-    assert.equal(lNodes["terminal-col"]?.type, "column", "terminal-col wraps sub-tabs and active-tab");
+    assert.equal(lNodes["terminal-col"]?.type, "column", "terminal-col wraps active-tab");
     assert.equal(lNodes["file-stage"]?.content?.mod, "keep-file-viewer", "file-stage mounts keep-file-viewer");
     assert.equal(
       lNodes["file-stage-bottom"]?.content?.mod,

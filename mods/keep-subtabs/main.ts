@@ -184,7 +184,7 @@ export default class KeepSubtabs extends View {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-empty").w_full().h(0);
+        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
       }
       const f = focused();
       const allSpaces = spaces();
@@ -193,7 +193,7 @@ export default class KeepSubtabs extends View {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-empty").w_full().h(0);
+        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
       }
 
       const view = getSessionView(tab.id, st);
@@ -205,26 +205,16 @@ export default class KeepSubtabs extends View {
       const effStageMode = hasFiles ? fileStage.mode : "terminal_full";
       const effAxis = fileStage.splitAxis === "col" ? "col" : "row";
       const showRightFileZone = effStageMode === "terminal_full" && hasFiles;
-      const needsSubtabs =
-        effStageMode !== "file_full" &&
-        (children.length > 0 ||
-          Boolean(shownAddr) ||
-          (effModeNeedsRow(effStageMode, effAxis) && hasFiles) ||
-          showRightFileZone);
-      if (!needsSubtabs) {
+      if (effStageMode === "file_full") {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         this._fileTabWidths = {};
         this._dragCandidate = null;
         this._dragActive = null;
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-empty").w_full().h(0);
+        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
       }
       setQaScopeMeta(this._scope, { visible: true });
-
-      function effModeNeedsRow(m: string, ax: string): boolean {
-        return m === "split" && ax === "row";
-      }
 
       if (tab.id !== this._lastTabId) {
         this._lastTabId = tab.id;

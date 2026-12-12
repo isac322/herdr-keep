@@ -411,7 +411,15 @@ export function createUiDriver(opts = {}) {
       traffic_lights: [12, 14],
       children: [
         { id: "sidebar", hidden: sideHidden, anim: sideHidden ? "closed" : "open" },
-        { id: "banner", hidden: bannerHidden },
+        {
+          id: "work-strip",
+          type: "stack",
+          active: bannerHidden ? "sub-tabs" : "banner",
+          children: [
+            { id: "sub-tabs", hidden: false },
+            { id: "banner", hidden: bannerHidden },
+          ],
+        },
         {
           id: "work-content",
           type: "stack",

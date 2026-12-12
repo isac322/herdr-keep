@@ -541,6 +541,8 @@ def validate_or_clean_layout_state(
                 "sidebar",
                 "work",
                 "header",
+                "work-strip",
+                "banner",
                 "work-content",
                 "work-stage",
                 "work-stage-row",

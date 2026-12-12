@@ -13226,10 +13226,12 @@ export function syncHostChrome(
   const bannerModel = resolveBannerViewModel(nextState, activeFocused, allSpaces, panesArg);
   const bannerNeeded = Boolean(bannerModel.visible);
   const lTree = layout() as Record<string, any> | null | undefined;
-  const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
-  if (bannerNode) {
-    if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
-    else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
+  const workStripNode = findLayoutNode(lTree?.root || lTree, "work-strip");
+  if (workStripNode) {
+    const desiredStripChild = bannerNeeded ? "banner" : "sub-tabs";
+    if (workStripNode.active !== desiredStripChild) {
+      run("layout.select", { stack: "work-strip", child: desiredStripChild });
+    }
   }
   let homeOpen = Boolean(nextState.ui?.projectHomeKey);
   const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);
@@ -13292,20 +13294,8 @@ export function syncHostChrome(
     }
   }
 
-  const subtabChildren = activeTabId ? resolveSubtabChildren(activeTabId, nextState, panesArg, termsArg) : [];
-  const subTabsNeeded = Boolean(
-    !homeOpen &&
-      effStageMode !== "file_full" &&
-      (subtabChildren.length > 0 ||
-        (typeof activeFocused?.shown === "string" && activeFocused.shown) ||
-        (effStageMode === "split" && effSplitAxis === "row" && hasOpenFiles) ||
-        (effStageMode === "terminal_full" && hasOpenFiles))
-  );
-  const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
-  if (subTabsNode) {
-    if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });
-    else if (!subTabsNeeded && !subTabsNode.hidden) run("layout.hide", { id: "sub-tabs" });
-  }
+  // work-strip is a fixed-height stack hosting sub-tabs and banner, so neither ever
+  // toggles hidden/shown (preventing automatic terminal PTY height resizes / SIGWINCH).
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
     const desiredWorkChild = homeOpen ? "project-home" : workStageStackChildId(lTree);
