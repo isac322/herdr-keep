@@ -149,7 +149,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(xsClickCx._stopped, true, "zedPill onClick calls cx.stop_propagation()");
         const raisedDonePill = core.zedPill(c, { label: "main", tone: "done", surface: "raised", size: "xs" });
         assert.equal(nodeProps(raisedDonePill).bg, c.raised, "Option B: zedPill surface=raised uses c.raised fill");
-        const swEl = core.zedSwitch(c, "optb-sw", true, () => {});
+        const swEl = core.zedSwitch(c, "optb-sw", true, () => {}, { label: "Option B switch" });
         assert.ok("rounded_full" in nodeProps(swEl), "Option B: zedSwitch preserves rounded_full");
 
         // 1b. zedInputBar, zedInputField & trackInputFocus Option B invariants
