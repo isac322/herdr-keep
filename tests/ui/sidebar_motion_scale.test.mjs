@@ -408,6 +408,33 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       }
       assert.equal(pending.length, 0, "No flip waits once every moved row is armed");
 
+      // A second move before the first one's timer fires: the newly moved layers are drawn at
+      // their old place for a full `armMs` before they spring, rather than on the first deadline.
+      const order = topRows();
+      const second = order[order.length - 1];
+      core.mutateState((d) => {
+        d.sessions[second.tabId] = patchSessionView(d.sessions[second.tabId], { lastActivityAt: Date.now() + 1000 });
+      });
+      getTree();
+      const third = topRows();
+      const late = third[third.length - 1];
+      core.mutateState((d) => {
+        d.sessions[late.tabId] = patchSessionView(d.sessions[late.tabId], { lastActivityAt: Date.now() + 2000 });
+      });
+      tree = getTree();
+      const lateLayer = () => nodeChildren(findById(getTree(), `sb-pos-${late.tabId}`).node)[0];
+      const heldTop = nodeProps(lateLayer()).top;
+      assert.notEqual(heldTop, 0, "Re-moved row is first drawn away from its new place");
+      fireUpTo(core.SIDEBAR_MOTION.armMs);
+      assert.equal(
+        nodeProps(lateLayer()).top,
+        heldTop,
+        "The first move's timer leaves the re-moved layer at its start"
+      );
+      fireUpTo(core.SIDEBAR_MOTION.armMs);
+      assert.equal(nodeProps(lateLayer()).top, 0, "Its own timer then springs it home");
+      assert.equal(pending.length, 0, "No flip waits once the second move is armed");
+
       // A move interrupting a spring starts from where the row is drawn, not where it was laid out.
       const flip = core.placeSidebarFlip({ y: 84, gen: 1, from: 168, armedAt: 1000 }, 0, 1000 + 60);
       assert.equal(flip.gen, 2, "Interrupting move takes a new layer");

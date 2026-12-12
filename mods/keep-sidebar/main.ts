@@ -969,8 +969,10 @@ export default class KeepSidebar extends View {
   }
 
   /**
-   * Ends a frame's flips: drops slots this frame did not draw, and once the frame that drew a
-   * moved row at its old place is out, retargets its layer to 0 so the spring carries it home.
+   * Ends a frame's flips: drops slots this frame did not draw, and `armMs` after a frame drew
+   * moved rows at their old place, retargets those layers to 0 so the spring carries them home.
+   * A row that moves again meanwhile has a new layer that has not been drawn for `armMs`; it
+   * waits for the next timer, which the render after this one schedules.
    */
   settleFlips(cx: Context): void {
     for (const key of [...this._flips.keys()]) {
@@ -978,16 +980,19 @@ export default class KeepSidebar extends View {
     }
     this._flipSeen.clear();
     if (this._flipTimer) return;
-    const held = (f: SidebarFlip) => f.armedAt === null && f.from !== 0;
-    if (![...this._flips.values()].some(held)) return;
+    const due = [...this._flips]
+      .filter(([, f]) => f.armedAt === null && f.from !== 0)
+      .map(([key, f]) => ({ key, gen: f.gen }));
+    if (due.length === 0) return;
     this._flipTimer =
       this._scope?.after(
         SIDEBAR_MOTION.armMs,
         () => {
           this._flipTimer = null;
           const at = Date.now();
-          for (const [key, f] of this._flips) {
-            if (held(f)) this._flips.set(key, { ...f, armedAt: at });
+          for (const { key, gen } of due) {
+            const f = this._flips.get(key);
+            if (f?.gen === gen && f.armedAt === null) this._flips.set(key, { ...f, armedAt: at });
           }
           this._scope?.notify();
         },
