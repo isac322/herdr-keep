@@ -118,9 +118,15 @@ describe("UI SDK primitives & QA bridge", () => {
               keyPressed = ev?.key ?? null;
             },
           });
-          uiWithBridge.zedSwitch(pal, "br-switch", switchState, () => {
-            switchState = !switchState;
-          });
+          uiWithBridge.zedSwitch(
+            pal,
+            "br-switch",
+            switchState,
+            () => {
+              switchState = !switchState;
+            },
+            { label: "Bridge switch" }
+          );
           uiWithBridge.zedSeg(
             pal,
             "br-seg",
@@ -1531,5 +1537,37 @@ describe("UI SDK primitives & QA bridge", () => {
     assert.equal(largeSnap.mod, "keep-sidebar");
     assert.ok(rowMatches.matches.length >= 20, `27b (120-thread ON): rows=${rowMatches.matches.length}`);
     assert.ok(elapsedMs < 1500, `27b (120-thread ON): snapshot+query took ${elapsedMs.toFixed(1)}ms < 1500ms`);
+  });
+
+  test("28: driver mountReady, seedWorkspace bridge preservation & unwrapTree helpers", async () => {
+    const drv = createUiDriver({ qaBridge: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    assert.equal(
+      drv.host.shared.get("keep.ui_bridge.enabled"),
+      true,
+      "28: seedWorkspace preserves keep.ui_bridge.enabled when qaBridge/enableUiBridge is true"
+    );
+
+    // Unconnected transport / pre-attach snapshot fails loudly with an actionable hint
+    const premature = drv.mount("keep-side-head");
+    premature.render();
+    await assert.rejects(
+      () => premature.snapshot(),
+      /Call await drv\.mountReady/,
+      "28: snapshot() fails loudly when rendered before mountReady/flushMicrotasks"
+    );
+
+    const ready = await drv.mountReady("keep-side-head");
+    const frame = ready.render();
+    const snap = await ready.snapshot();
+    assert.ok(snap.renderEpoch >= 1, `28: mountReady snapshot renderEpoch=${snap.renderEpoch} >= 1`);
+    assertTreeBridgeParity(frame, snap);
+
+    // Dual-channel helpers unwrap { tree, ... } frames seamlessly
+    assert.ok(drv.findById(frame, "side-toggle-btn").node, "28: findById accepts wrapFrame object");
+    assert.ok(drv.collectIds(frame).includes("side-toggle-btn"), "28: collectIds accepts wrapFrame object");
+    const clickRes = drv.clickElement(frame, "side-toggle-btn");
+    assert.ok(clickRes.node, "28: clickElement accepts wrapFrame object");
   });
 });

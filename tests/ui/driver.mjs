@@ -1,3 +1,16 @@
+/**
+ * In-process GPUI / QuickJS UI test driver. Run `bun run build` before `bun test tests/ui`.
+ *
+ * Golden Dual-Channel template (see `docs/UI_FRAMEWORK.md`):
+ *   const drv = createUiDriver({ qaBridge: true, virtualClock: true });
+ *   drv.seedWorkspace();
+ *   const m = await drv.mountReady("keep-sidebar"); // wait for async bridge connect BEFORE m.render()
+ *   const frame = m.render();                       // frame has .has(), .find(), .text(), .click(), .tree
+ *   const snap = await m.snapshot();
+ *   drv.assertTreeBridgeParity(frame, snap);
+ *   await m.act({ id: "some-btn", action: "click" });
+ *   drv.dispose({ checkLeaks: true });              // put in afterEach
+ */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -102,7 +115,10 @@ function compileModuleScript(filePath) {
   return cached;
 }
 
+const unwrapTree = (x) => (x && typeof x === "object" && "tree" in x ? x.tree : x);
+
 export function walkTree(node, fn, parent = null) {
+  node = unwrapTree(node);
   if (!node || typeof node !== "object") return;
   fn(node, parent);
   const children = node._meta?.children || [];
@@ -133,7 +149,7 @@ export function findById(tree, id) {
       visit(ch, [...ancestors, node]);
     }
   };
-  visit(tree, []);
+  visit(unwrapTree(tree), []);
   return { node: found, path: foundPath };
 }
 
@@ -146,6 +162,7 @@ export function collectTooltips(tree) {
 }
 
 export function collectText(node, acc = []) {
+  node = unwrapTree(node);
   if (node == null || node === false) return acc;
   if (typeof node === "string" || typeof node === "number") {
     acc.push(String(node));
@@ -385,7 +402,7 @@ export function createUiDriver(opts = {}) {
     asyncTasks: [],
     watches: [],
     notifications: [],
-    checking: false,
+    checking: false, // false under tests/ui runner; production `herdr-app check` sets true
   };
 
   function resetLayout({ sideHidden = false, panelHidden = false, panelTab = "diff", bannerHidden = false } = {}) {
@@ -1145,7 +1162,8 @@ export function createUiDriver(opts = {}) {
   }
 
   function pressKey(tree, id, key, modifiers = {}) {
-    const target = id != null ? findById(tree, id).node || tree : tree;
+    const unwrapped = unwrapTree(tree);
+    const target = id != null ? findById(unwrapped, id).node || unwrapped : unwrapped;
     const cx = makeCx();
     target._meta?.handlers?.keydown?.({ key, modifiers }, cx);
     return cx;
@@ -1213,7 +1231,17 @@ export function createUiDriver(opts = {}) {
       render: (renderCx = cx) => wrapFrame(view.render(renderCx)),
       async snapshot() {
         assert.ok(transport, `Mod '${name}' has no connected InMemoryQaTransport`);
+        if (!transport.meta) {
+          throw new Error(
+            `UI Bridge transport for '${name}' is not connected yet. Call await drv.mountReady('${name}', ...) (or await drv.flushMicrotasks()) BEFORE m.render().`
+          );
+        }
         const snap = await transport.snapshot();
+        if (snap.renderEpoch === 0) {
+          throw new Error(
+            `UI Bridge snapshot for '${name}' has renderEpoch === 0 (m.render() ran before session attached). Call await drv.mountReady('${name}', ...) BEFORE m.render().`
+          );
+        }
         assert.ok(!snap.duplicateIds?.length, `Duplicate QA IDs in '${name}': ${snap.duplicateIds?.join(", ")}`);
         return snap;
       },
@@ -1223,6 +1251,11 @@ export function createUiDriver(opts = {}) {
       },
       async act(p) {
         assert.ok(transport, `Mod '${name}' has no connected InMemoryQaTransport`);
+        if (!transport.meta) {
+          throw new Error(
+            `UI Bridge transport for '${name}' is not connected yet. Call await drv.mountReady('${name}', ...) (or await drv.flushMicrotasks()) BEFORE m.render().`
+          );
+        }
         return await transport.act(p);
       },
       dispatchSizeChange(id, width, height, c2 = cx) {
@@ -1257,6 +1290,12 @@ export function createUiDriver(opts = {}) {
         }
       },
     };
+  }
+
+  async function mountReady(name, propsObj = {}, customCx = null) {
+    const m = mountView(name, propsObj, customCx);
+    await flushMicrotasks();
+    return m;
   }
 
   async function flushMicrotasks(ticks = 6) {
@@ -1344,11 +1383,15 @@ export function createUiDriver(opts = {}) {
     now: nowFn,
     makeCx,
     resetLayout,
-    seedWorkspace: () => seedWorkspace(drv),
+    seedWorkspace: () => {
+      seedWorkspace(drv);
+      if (enableUiBridge) host.shared.set("keep.ui_bridge.enabled", true);
+    },
     mkSessionView: (o = {}) => mkSessionView({ now: nowFn(), ...o }),
     patchSessionView,
     mount: mountView,
     mountView,
+    mountReady,
     wrapFrame,
     loadModuleFile,
     MockInputState,

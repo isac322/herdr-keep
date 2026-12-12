@@ -2,12 +2,16 @@
 
 Persistent workspace daemon (`herdr-keepd`), schema-versioned SDK (`KeepClient`), themes, and 24 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
 
-Read [RECIPE.md](RECIPE.md) for install/layout behavior and [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema `3` and v3 Session SSOT rules.
+Read [RECIPE.md](RECIPE.md) for install/layout, [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema `3` and v3 Session SSOT, and [docs/UI_FRAMEWORK.md](docs/UI_FRAMEWORK.md) for the 3-layer UI SDK, `tests/ui` cookbook, and live `herdr-keepd ui` bridge.
 
 ## Repository Map & Scoped Rules
 - `server/` — Rust daemon (`herdr-keepd`): SQLite WAL (`store.rs`), domain (`server/src/domain/`), `TabLockRegistry`, `CoreClient`, `Hub`, workers, opt-in `ui_bridge.rs` (debug/QA builds only; runtime `--ui-bridge` or `HERDR_KEEP_UI_BRIDGE=1`). **Read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md) before editing `server/**`.**
 - `src/` & `mods/keep-*` — Shared QuickJS SDK (`keep_client.ts`, `keep_core.ts`, `keep_ui_sdk.ts`, `keep_ui.ts`, `keep_i18n.ts`, `keep_types.ts`, QA-only `keep_ui_bridge.ts`) and 24 mods built via `bun run build` and installed atomically by `scripts/install.py` (never raw-copy `mods/keep-*`). **Read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md) before editing `mods/**`, `src/**`, `layouts/**`, `themes/**`, or `manifest.json`.**
 - `protocol/`, `layouts/`, `themes/`, `config/`, `scripts/`, `tests/` — Schema manifests, keybinds (`keys.{macos,linux,windows}.json`), parity checker (`scripts/check_parity.py`), and Rust/Bun/Python suites.
+- `tests/ui/` & QA tiers — In-process GPUI + UI Bridge verification uses `bun test tests/ui` (**read [.agents/rules/ui-testing-and-qa.md](.agents/rules/ui-testing-and-qa.md)**). Choose the right verification tier:
+  - **Tier 1 (fast, headless JS/GPUI mock + bridge parity)**: `bun run build && bun test tests/ui`
+  - **Tier 2 (local running daemon + UI Bridge CLI)**: `herdr-keepd serve --ui-bridge` (`--features ui-bridge` / debug build) + `herdr-keepd ui {instances,snapshot,query,act,wait,events}`
+  - **Tier 3 (full Linux Xvfb real GPUI + visual PNG + xdotool QA)**: follow `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`
 - Skills: `.agents/skills/herdr-keep-real-gui-qa/SKILL.md` (Linux Xvfb GUI + UI Bridge QA), `.agents/skills/herdr-keep-release/SKILL.md` (6-file release gate).
 
 ## Locked Behavior & Parity Contracts
@@ -20,4 +24,9 @@ Read [RECIPE.md](RECIPE.md) for install/layout behavior and [docs/PROTOCOL.md](d
 - **Option B (`0px`) & 3-layer UI SDK**: Keep `0px` corners (pills `rounded(2)`, switches/dots `rounded_full()`), dynamic `C()` WCAG AA colors, and `zed*` adapters on every mod control.
 
 ## Verification Entrypoint
-Always re-run checks after your final edit (fix Biome formatting errors with `bun run format`, never ignore `check:biome` exit code `1`): run `./scripts/verify.sh` (or `bun run verify`), or targeted checks during iteration (`bun run check:biome`, `bun check`, `bun run build`, `python3 scripts/check_parity.py`, `bun test tests/ui`, `HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs`, `cargo test --manifest-path server/Cargo.toml --locked`, `cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings`).
+Always re-run checks after your final edit (fix Biome formatting errors with `bun run format`, never ignore `check:biome` exit code `1`):
+- Full gate: `./scripts/verify.sh` (or `bun run verify`)
+- Fast targeted checks during iteration:
+  - Client/TS/Parity: `bun run check:biome`, `bun check`, `bun run build`, `python3 scripts/check_parity.py`
+  - UI & Core suites: `bun test tests/ui`, `HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs`
+  - Rust daemon: `cargo test --manifest-path server/Cargo.toml --locked`, `cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings`
