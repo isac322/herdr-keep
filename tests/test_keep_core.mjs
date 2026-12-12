@@ -11243,25 +11243,47 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           "Reinstalled agent auto-pins again when pinned count < 5"
         );
 
-        // 6b. reconcile="additive" keeps prior pins/seen intact when only partial probe data succeeds
+        // 6b. reconcile="additive" keeps prior pins/seen AND previously cached installed entries when one discovery source fails
         core.updateSettings({
-          pinnedAgentsByMachine: { "m-part": ["claude", "codex"] },
-          seenInstalledAgentsByMachine: { "m-part": ["claude", "codex"] },
+          pinnedAgentsByMachine: {},
+          seenInstalledAgentsByMachine: {},
         });
-        core.resolveMachineAgentCatalog("m-part", [{ name: "omo", installed: true }], [], { reconcile: "additive" });
+        core.resolveMachineAgentCatalog(
+          "m-part",
+          [{ name: "cached-custom", installed: true, run: ["cached-custom", "--flag"] }],
+          ["claude", "codex"]
+        );
+        const additiveResolved = core.resolveMachineAgentCatalog("m-part", [{ name: "omo", installed: true }], [], {
+          reconcile: "additive",
+        });
         assert.deepEqual(
           norm(core.getSettings().pinnedAgentsByMachine["m-part"]),
-          ["claude", "codex", "omo"],
+          ["claude", "codex", "cached-custom", "omo"],
           'reconcile="additive" preserves existing pins while auto-pinning newly discovered agent'
         );
         assert.deepEqual(
           norm(core.getSettings().seenInstalledAgentsByMachine["m-part"]),
-          ["claude", "codex", "omo"],
+          ["claude", "codex", "cached-custom", "omo"],
           'reconcile="additive" preserves existing seen entries'
+        );
+        assert.equal(
+          additiveResolved.find((e) => e.id === "claude")?.installed,
+          true,
+          'reconcile="additive" preserves cached built-in installed entry when daemon probe fails'
+        );
+        assert.deepEqual(
+          norm(additiveResolved.find((e) => e.id === "cached-custom")?.run),
+          ["cached-custom", "--flag"],
+          'reconcile="additive" preserves cached custom entry when knownAgents fails'
+        );
+        assert.equal(
+          core.getCachedMachineAgents("m-part")?.find((e) => e.id === "codex")?.installed,
+          true,
+          "Written cache preserves previously discovered installed entries across additive merges"
         );
         core.cleanupRemovedMachineLocalPrefs("m-part");
 
-        // 6c. Custom knownAgents() entry whose args/extra fields mention built-in names stays custom
+        // 6c. Custom knownAgents() entry mentioning built-in names ("Claude Wrapper" or args) stays distinct custom
         const catCustom = core.resolveMachineAgentCatalog(
           "m-custom",
           [
@@ -11271,11 +11293,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               run: ["my-wrapper", "--backend", "claude", "--fallback", "/usr/local/bin/omp"],
               notes: "wraps claude and omo",
             },
+            {
+              name: "Claude Wrapper",
+              installed: true,
+              run: ["claude-wrapper", "--fast"],
+            },
           ],
           []
         );
         const myWrap = catCustom.find((e) => e.id === "my-wrapper");
+        const claudeWrap = catCustom.find((e) => e.id === "claude-wrapper");
         assert.ok(myWrap, "Custom agent mentioning built-in names in args/notes is not misclassified");
+        assert.ok(claudeWrap, '"Claude Wrapper" stays a distinct custom agent instead of folding into claude');
+        assert.deepEqual(norm(claudeWrap.run), ["claude-wrapper", "--fast"]);
         assert.equal(catCustom.find((e) => e.id === "claude")?.installed, false);
         core.cleanupRemovedMachineLocalPrefs("m-custom");
 

@@ -979,18 +979,52 @@ export function getCachedMachineAgents(machine: string | null | undefined): Reso
   return Array.isArray(list) ? list : null;
 }
 
+const CATALOG_EXACT_ALIAS_MAP: Map<string, string> = (() => {
+  const m = new Map<string, string>();
+  for (const entry of AGENT_CATALOG) {
+    const aliases = [
+      entry.id,
+      entry.name,
+      entry.bin,
+      entry.launchArgs[0],
+      ...entry.detect.substrings,
+      ...entry.detect.commands,
+    ];
+    for (const raw of aliases) {
+      const k = String(raw || "")
+        .trim()
+        .toLowerCase();
+      if (k && !m.has(k)) m.set(k, entry.id);
+    }
+  }
+  return m;
+})();
+
+function matchExactCatalogToken(raw: unknown): string | null {
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase();
+  if (!s) return null;
+  const direct = CATALOG_EXACT_ALIAS_MAP.get(s);
+  if (direct) return direct;
+  const leaf = (s.split(/[\\/]/).pop() || "").replace(/\.(exe|cmd|bat|ps1)$/i, "");
+  return leaf ? CATALOG_EXACT_ALIAS_MAP.get(leaf) || null : null;
+}
+
 function matchKnownAgentToCatalog(rawKnown: any): string | null {
-  const idHit = detectAgentKind(rawKnown?.id);
+  const idHit = matchExactCatalogToken(rawKnown?.id);
   if (idHit) return idHit;
-  const nameHit = detectAgentKind(rawKnown?.name);
-  if (nameHit) return nameHit;
+  const rawName = String(rawKnown?.name || "").trim();
+  if (rawName) {
+    return matchExactCatalogToken(rawName);
+  }
   if (Array.isArray(rawKnown?.run) && rawKnown.run.length > 0) {
-    const runHit = detectAgentKind(rawKnown.run[0]);
+    const runHit = matchExactCatalogToken(rawKnown.run[0]);
     if (runHit) return runHit;
   }
   if (Array.isArray(rawKnown?.match)) {
     for (const m of rawKnown.match) {
-      const hit = detectAgentKind(m);
+      const hit = matchExactCatalogToken(m);
       if (hit) return hit;
     }
   }
@@ -1115,21 +1149,46 @@ export function resolveMachineAgentCatalog(
     });
   }
 
+  const additive = opts?.reconcile === "additive";
+  const cachedEntries = additive ? getCachedMachineAgents(machine) || [] : [];
+  const cachedById = new Map<string, ResolvedMachineAgent>();
+  for (const prev of cachedEntries) {
+    if (prev?.id) cachedById.set(prev.id, prev);
+  }
+
   const entries: Array<Omit<ResolvedMachineAgent, "pinned" | "pinIndex">> = AGENT_CATALOG.map((entry) => {
     const def = AGENT_DEFS[entry.id];
+    const cachedInstalled = additive && Boolean(cachedById.get(entry.id)?.installed);
     return {
       id: entry.id,
       name: def?.name || entry.name,
       icon: def?.icon || I(entry.icon),
       tint: def?.tint ?? entry.tint,
       color: def?.color ?? (entry.color as Color | null),
-      installed: Boolean(probeSet.has(entry.id) || knownInstalled.get(entry.id)),
+      installed: Boolean(probeSet.has(entry.id) || knownInstalled.get(entry.id) || cachedInstalled),
       run: null,
     };
   });
 
   for (const extra of customKnown.values()) {
     entries.push(extra);
+  }
+
+  if (additive) {
+    for (const prev of cachedEntries) {
+      if (!prev?.id || !prev.installed || prev.id === "shell" || AGENT_DEFS[prev.id] || customKnown.has(prev.id)) {
+        continue;
+      }
+      entries.push({
+        id: prev.id,
+        name: prev.name,
+        icon: prev.icon,
+        tint: prev.tint,
+        color: prev.color,
+        installed: true,
+        run: prev.run || null,
+      });
+    }
   }
 
   if (opts?.reconcile === false) {

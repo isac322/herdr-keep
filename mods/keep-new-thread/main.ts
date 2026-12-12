@@ -660,6 +660,7 @@ export default class KeepNewThread extends View {
           : !this.agentsProbed
             ? this.agent
             : buckets.pinned[0]?.id || buckets.installed[0]?.id || "shell";
+      const launchAgentEntry = buckets.installed.find((e) => e.id === launchAgentKind) || null;
       const res = await createNewThread({
         projectSpaceId: effSpaceId,
         projectName: isScr ? "No project" : matched?.name || null,
@@ -670,7 +671,7 @@ export default class KeepNewThread extends View {
         branchName: this.branchInput.value().trim(),
         baseRef: !isScr && this.isGit && this.worktreeMode === "worktree" ? this.baseRef : null,
         agentKind: launchAgentKind,
-        customArgv: selectedEntry?.run || null,
+        customArgv: launchAgentEntry?.run || null,
         isScratch: isScr,
         shouldDispatch: () => !this._closed && isKeepLayoutActive(),
       });

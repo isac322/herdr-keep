@@ -491,6 +491,7 @@ export default class KeepProjectHome extends View {
         : !this.agentsProbed && agentBuckets.entries.length === 0
           ? this.agent
           : agentBuckets.pinned[0]?.id || agentBuckets.installed[0]?.id || "shell";
+    const launchAgentEntry = agentBuckets.installed.find((e) => e.id === launchAgentKind) || null;
     this._submitting = true;
     this._launchError = null;
     this.popover = null;
@@ -510,7 +511,7 @@ export default class KeepProjectHome extends View {
         baseRef: attachPath ? null : isWt ? explicitBase : null,
         skipWorktreeModeMemory: Boolean(attachPath),
         agentKind: launchAgentKind,
-        customArgv: selectedAgentEntry?.run || null,
+        customArgv: launchAgentEntry?.run || null,
         isScratch: false,
       });
       if (isClosed()) return;
