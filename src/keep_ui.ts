@@ -1,5 +1,5 @@
 // Shared UI kit, palette tokens, layout helpers, and View lifecycle primitives for all keep-* mods.
-// Authoritative copy: src/keep_ui.js (synced into each mods/keep-* folder by scripts/install.py).
+// Authoritative copy: src/keep_ui.ts (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg } from "gpui-kit";
 import type { ClickEvent, Color, Context, Element, FocusHandle, KeyEvent, MouseButtonEvent } from "gpui-kit";
@@ -2188,7 +2188,7 @@ export function zedIconBtn(
     confirmRequired = false,
     allow,
   }: {
-    id?: string | null;
+    id: string;
     icon: string;
     tip?: string;
     active?: boolean;
@@ -2274,7 +2274,7 @@ export function zedBtn(
     confirmRequired,
     allow,
   }: {
-    id?: string | null;
+    id: string;
     label?: string | null;
     icon?: string | null;
     kbd?: string | null;
@@ -3164,7 +3164,7 @@ export function zedSwitch(
   id: string,
   checked: boolean,
   onClick: (ev: ClickEvent, cx: Context) => void,
-  opts?: { label?: string | null; disabled?: boolean; confirmRequired?: boolean; allow?: UiAllowFn<any> }
+  opts: { label: string; disabled?: boolean; confirmRequired?: boolean; allow?: UiAllowFn<any> }
 ): Element {
   const disabled = Boolean(opts?.disabled);
   const prim = mountPrimitive(id, createToggle, {

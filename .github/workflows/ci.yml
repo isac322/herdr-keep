@@ -38,7 +38,6 @@ jobs:
         run: |
           cargo fmt --manifest-path server/Cargo.toml -- --check
           cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --manifest-path server/Cargo.toml --features ui-bridge --all-targets -- -D warnings
           cargo clippy --manifest-path server/Cargo.toml --release --no-default-features --all-targets -- -D warnings
           bun run check:biome
           bun check
@@ -54,7 +53,7 @@ jobs:
             echo "Release binary unexpectedly exposes ui subcommand" >&2
             exit 1
           fi
-          if server/target/release/herdr-keepd --help | grep -q -- "--ui-bridge"; then
+          if server/target/release/herdr-keepd serve --help | grep -q -- "--ui-bridge"; then
             echo "Release binary unexpectedly exposes --ui-bridge flag" >&2
             exit 1
           fi

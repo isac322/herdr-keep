@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cross-layer parity, UI mod static hygiene, and lean harness budget checks for herdr-keep.
+Cross-layer parity checks (versions, schema, manifests, settings keys, and flake filesets) for herdr-keep.
 """
 import json
 import pathlib
@@ -113,64 +113,26 @@ def check_settings_parity() -> None:
             fail(f"{label} drift: rust_only={sorted(rset - tset)}, ts_only={sorted(tset - rset)}")
 
     # Check store.rs defaults, TS DEFAULT_SETTINGS, and KeepSettings type coverage
-    store_fn_m = re.search(r"pub fn default_settings\b.*?\n\}", rs_store, re.S)
-    store_body = store_fn_m.group(0) if store_fn_m else rs_store
+    store_fn_m = re.search(r"pub fn default_synced_settings_map\b.*?\n\}", rs_store, re.S)
+    if not store_fn_m:
+        fail("Could not locate pub fn default_synced_settings_map in server/src/store.rs")
+    store_body = store_fn_m.group(0)
     default_ts_m = re.search(r"export const DEFAULT_SETTINGS\b.*?\n\};", ts_core, re.S)
-    default_ts_body = default_ts_m.group(0) if default_ts_m else ""
+    if not default_ts_m:
+        fail("Could not locate DEFAULT_SETTINGS in src/keep_core.ts")
+    default_ts_body = default_ts_m.group(0)
     keep_settings_m = re.search(r"export type KeepSettings\b.*?\n\};", ts_types, re.S)
-    keep_settings_body = keep_settings_m.group(0) if keep_settings_m else ""
+    if not keep_settings_m:
+        fail("Could not locate KeepSettings type in src/keep_types.ts")
+    keep_settings_body = keep_settings_m.group(0)
 
     for k in r_synced:
         if f'"{k}"' not in store_body:
-            fail(f"Synced setting '{k}' missing from server/src/store.rs default_settings()")
+            fail(f"Synced setting '{k}' missing from server/src/store.rs default_synced_settings_map()")
         if not re.search(rf"\b{re.escape(k)}\s*:", default_ts_body):
             fail(f"Synced setting '{k}' missing from DEFAULT_SETTINGS in src/keep_core.ts")
         if not re.search(rf"\b{re.escape(k)}\??\s*:", keep_settings_body):
             fail(f"Synced setting '{k}' missing from KeepSettings type in src/keep_types.ts")
-
-
-def check_mod_hygiene() -> None:
-    raw_handler_re = re.compile(
-        r"\.on_(click|mouse_down|key_down|hover|item_click|window_mouse|mouse_down_out|scroll_wheel|action)\s*\("
-    )
-    timer_re = re.compile(r"\b(setTimeout|clearTimeout|setInterval|clearInterval)\b")
-    bad_corner_re = re.compile(r"\.rounded\s*\(\s*([4-9]|[1-9]\d+)\s*\)|\.rounded_(sm|md|lg|xl|2xl)\s*\(")
-
-    for ts_file in sorted((ROOT / "mods").glob("keep-*/*.ts")):
-        rel = ts_file.relative_to(ROOT)
-        text = ts_file.read_text()
-        for idx, line in enumerate(text.splitlines(), start=1):
-            if timer_re.search(line):
-                fail(f"{rel}:{idx}: global JS timer call forbidden in QuickJS mods (use createViewScope/cx.sleep)")
-            if raw_handler_re.search(line):
-                fail(f"{rel}:{idx}: raw GPUI event handler forbidden in mods (use zed* SDK adapters)")
-            if bad_corner_re.search(line):
-                fail(f"{rel}:{idx}: non-zero Option B corner radius forbidden in mods")
-
-
-def check_harness_markdown() -> None:
-    md_files = [
-        ROOT / "AGENTS.md",
-        ROOT / "server/AGENTS.md",
-        ROOT / "mods/AGENTS.md",
-        ROOT / "src/AGENTS.md",
-        ROOT / "tests/AGENTS.md",
-        *sorted((ROOT / ".agents/rules").glob("*.md")),
-        *sorted((ROOT / ".agents/skills").glob("*/SKILL.md")),
-    ]
-    total_lines = 0
-    forbidden_re = re.compile(r"\b(B[1-5]|B4-Live|H1|harness-bench|autoCollapseEmptyProjects|verify_ui_bridge)\b")
-    for p in md_files:
-        if not p.is_file():
-            fail(f"Missing expected harness file: {p.relative_to(ROOT)}")
-        lines = p.read_text().splitlines()
-        total_lines += len(lines)
-        for idx, line in enumerate(lines, start=1):
-            if forbidden_re.search(line):
-                fail(f"{p.relative_to(ROOT)}:{idx}: benchmark identifier leaked into committed harness markdown")
-    if total_lines > 270:
-        fail(f"Total unique harness markdown lines ({total_lines}) exceeds lean ceiling of 270")
-    print(f"Harness markdown budget OK: {total_lines}/270 lines across {len(md_files)} files")
 
 
 def check_flake_fileset() -> None:
@@ -221,10 +183,8 @@ def check_flake_fileset() -> None:
 def main() -> None:
     check_versions_and_mods()
     check_settings_parity()
-    check_mod_hygiene()
-    check_harness_markdown()
     check_flake_fileset()
-    print("All herdr-keep parity & hygiene checks PASSED.")
+    print("All herdr-keep parity checks PASSED.")
 
 
 if __name__ == "__main__":

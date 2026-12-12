@@ -126,6 +126,10 @@ PYEOF
   wait-ui)
     timeout_s="${2:-20}"
     keepd_bin="${QA_KEEPD_BIN:-/usr/local/bin/herdr-keepd}"
+    if ! "$keepd_bin" ui --help >/dev/null 2>&1; then
+      echo "ERROR: $keepd_bin lacks the 'ui' subcommand (build Linux QA binary with --features ui-bridge)." >&2
+      exit 2
+    fi
     deadline=$((SECONDS + timeout_s))
     while [ "$SECONDS" -lt "$deadline" ]; do
       if out=$("$keepd_bin" ui instances 2>/dev/null); then

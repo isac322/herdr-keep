@@ -1,0 +1,1 @@
+../../.agents/rules/ui-testing-and-qa.md
