@@ -1554,7 +1554,7 @@ pub(crate) fn resolve_hook_labels_with_existing(
             !first_str_in_obj(&obj, &["parent_agent_id", "parentAgentId"]).is_empty();
         explicit_subagent = first_bool_in_obj(&obj, &["is_subagent", "isSubagent"])
             || has_positive_depth(&obj)
-            || (agent != "agy" && has_parent_agent);
+            || (agent != "agy" && (has_parent_agent || !parent_cid.is_empty()));
 
         for nk in ["session", "conversation", "payload", "context"] {
             if let Some(Value::Object(nested)) = obj.get(nk) {
@@ -1594,8 +1594,9 @@ pub(crate) fn resolve_hook_labels_with_existing(
                     explicit_subagent = first_bool_in_obj(nested, &["is_subagent", "isSubagent"])
                         || has_positive_depth(nested)
                         || (agent != "agy"
-                            && !first_str_in_obj(nested, &["parent_agent_id", "parentAgentId"])
-                                .is_empty());
+                            && (!first_str_in_obj(nested, &["parent_agent_id", "parentAgentId"])
+                                .is_empty()
+                                || !parent_cid.is_empty()));
                 }
             }
         }
@@ -2954,5 +2955,14 @@ mod tests {
             None,
         )
         .is_none());
+        assert!(
+            resolve_hook_labels(
+                "gemini",
+                r#"{"session_id":"sub-3","parent_conversation_id":"root-3"}"#,
+                None,
+            )
+            .is_none(),
+            "non-agy subagent events with parent_conversation_id must not overwrite parent session"
+        );
     }
 }

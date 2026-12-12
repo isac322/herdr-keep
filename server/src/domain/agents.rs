@@ -115,23 +115,24 @@ pub fn find_agent(id: &str) -> Option<&'static AgentCatalogEntry> {
     all_agents().iter().find(|a| a.id == key)
 }
 
-fn matches_command_boundary(lower: &str, leaf: &str, cmd: &str) -> bool {
+fn normalize_cmd_token_leaf(tok: &str) -> &str {
+    let trimmed = tok.trim_matches(['"', '\'']);
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stripped) = leaf.strip_suffix(ext) {
+            return stripped;
+        }
+    }
+    leaf
+}
+
+fn matches_command_boundary(lower: &str, _leaf: &str, cmd: &str) -> bool {
     if cmd.is_empty() {
         return false;
     }
-    if lower == cmd || leaf == cmd {
-        return true;
-    }
-    if lower.starts_with(cmd) && lower[cmd.len()..].starts_with(' ') {
-        return true;
-    }
-    if lower.ends_with(cmd) && lower[..lower.len() - cmd.len()].ends_with(' ') {
-        return true;
-    }
-    let slash_cmd = format!("/{cmd}");
-    let backslash_cmd = format!("\\{cmd}");
-    let space_cmd_space = format!(" {cmd} ");
-    lower.contains(&slash_cmd) || lower.contains(&backslash_cmd) || lower.contains(&space_cmd_space)
+    lower
+        .split_whitespace()
+        .any(|tok| normalize_cmd_token_leaf(tok) == cmd)
 }
 
 pub fn detect_agent_kind(raw: &str) -> String {
@@ -240,6 +241,20 @@ pub fn is_agent_bin_installed(entry: &AgentCatalogEntry) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    // Grok also installs an `agent` wrapper strictly under ~/.grok/bin/agent (kept isolated from Cursor).
+    if entry.id == "grok" {
+        let grok_bin_dir = crate::config::home_dir().join(".grok").join("bin");
+        #[cfg(windows)]
+        let grok_cands = ["agent", "agent.exe", "agent.cmd", "agent.bat"];
+        #[cfg(not(windows))]
+        let grok_cands = ["agent"];
+        if grok_cands
+            .iter()
+            .any(|cand| candidate_bin_is_executable(&grok_bin_dir.join(cand)))
+        {
+            return true;
         }
     }
     false
@@ -371,6 +386,14 @@ mod tests {
         assert_eq!(detect_agent_kind("/root/.kimi-code/bin/kimi"), "kimi");
         assert_eq!(detect_agent_kind("kiro-cli"), "kiro");
         assert_eq!(detect_agent_kind("pig"), "pig");
+        assert_eq!(detect_agent_kind("/usr/local/bin/pig"), "pig");
+        assert_eq!(detect_agent_kind(r"C:\bin\pig.exe"), "pig");
+        assert_eq!(detect_agent_kind("opencode.exe"), "opencode");
+        assert_eq!(
+            detect_agent_kind(r"C:\Users\alice\.grok\bin\agent.exe"),
+            "grok"
+        );
+        assert_eq!(detect_agent_kind("/home/pi/project/zsh"), "shell");
         assert_eq!(detect_agent_kind("qodercli"), "qoder");
         assert_eq!(detect_agent_kind("qoder"), "qoder");
         assert_eq!(detect_agent_kind("agy --conversation abc"), "agy");
@@ -445,6 +468,8 @@ mod tests {
         assert_eq!(strip_agent_title_prefix("claude: fix"), "fix");
         assert_eq!(strip_agent_title_prefix("omo | task"), "task");
         assert_eq!(strip_agent_title_prefix("opencode: build"), "build");
+        assert_eq!(strip_agent_title_prefix("cursor-agent: fix"), "fix");
+        assert_eq!(strip_agent_title_prefix("kiro-cli: fix"), "fix");
         assert!(is_agent_generic_title_token("claude code"));
         assert!(is_agent_generic_title_token("π"));
         assert!(!is_agent_generic_title_token("my task"));
@@ -455,7 +480,7 @@ mod tests {
         assert!(!is_handoff_native("agy"));
         assert!(!is_handoff_native("cursor"));
         assert!(is_handoff_native("claude"));
-        assert!(is_handoff_native("pi"));
+        assert!(!is_handoff_native("pi"));
         assert_eq!(
             handoff_prompt_args("agy", "hello"),
             Some(vec!["agy".into(), "-i".into(), "hello".into()])

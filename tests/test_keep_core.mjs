@@ -1665,7 +1665,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.detectAgentKind("/data/gemini/antigravity"), "agy");
   assert.equal(core.detectAgentKind("gemini"), "gemini");
   assert.equal(core.detectAgentKind("/root/.grok/bin/agent"), "grok");
+  assert.equal(core.detectAgentKind("C:\\Users\\alice\\.grok\\bin\\agent.exe"), "grok");
   assert.equal(core.detectAgentKind("cursor-agent"), "cursor");
+  assert.equal(core.detectAgentKind("opencode.exe"), "opencode");
+  assert.equal(core.detectAgentKind("/usr/local/bin/pig"), "pig");
+  assert.equal(core.detectAgentKind("C:\\bin\\pig.exe"), "pig");
+  assert.equal(core.detectAgentKind("/home/pi/project/zsh"), null);
+  assert.equal(core.cleanHarnessTitle("cursor-agent: fix bug"), "fix bug");
+  assert.equal(core.cleanHarnessTitle("kiro-cli: fix bug"), "fix bug");
   assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
   assert.equal(core.detectAgentKind("strategy"), null, "command boundary guard must not misclassify strategy as agy");
   assert.equal(

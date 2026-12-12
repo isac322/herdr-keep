@@ -67,7 +67,7 @@
       "tint": true,
       "color": null,
       "settingsOrder": 30,
-      "handoffNative": true,
+      "handoffNative": false,
       "handoffFallbackOrder": null,
       "handoffPromptArgs": ["{prompt}"],
       "detect": {
@@ -120,8 +120,8 @@
         "commands": ["cursor-agent"]
       },
       "title": {
-        "prefixes": ["cursor", "cursor-agent"],
-        "genericTokens": ["cursor", "cursor-agent"]
+        "prefixes": ["cursor-agent", "cursor"],
+        "genericTokens": ["cursor-agent", "cursor"]
       },
       "launchArgs": ["cursor-agent"],
       "resumeArgs": ["cursor-agent", "--resume", "{sid}"]
@@ -205,7 +205,7 @@
       "handoffFallbackOrder": null,
       "handoffPromptArgs": [],
       "detect": {
-        "substrings": ["grok-build", ".grok/bin/"],
+        "substrings": ["grok-build", ".grok/bin/", "\\.grok\\bin\\"],
         "commands": ["grok", "gork"]
       },
       "title": {
@@ -400,7 +400,7 @@
       "handoffFallbackOrder": null,
       "handoffPromptArgs": [],
       "detect": {
-        "substrings": ["kimi-code", "kimicodecli", ".kimi-code/bin/"],
+        "substrings": ["kimi-code", "kimicodecli", ".kimi-code/bin/", "\\.kimi-code\\bin\\"],
         "commands": ["kimi"]
       },
       "title": {
@@ -426,8 +426,8 @@
         "commands": ["kiro-cli"]
       },
       "title": {
-        "prefixes": ["kiro", "kiro-cli"],
-        "genericTokens": ["kiro", "kiro-cli"]
+        "prefixes": ["kiro-cli", "kiro"],
+        "genericTokens": ["kiro-cli", "kiro"]
       },
       "launchArgs": ["kiro-cli"],
       "resumeArgs": ["kiro-cli", "chat", "--resume-id", "{sid}"]

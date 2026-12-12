@@ -115,8 +115,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       commands: ["cursor-agent"],
     },
     title: {
-      prefixes: ["cursor", "cursor-agent"],
-      genericTokens: ["cursor", "cursor-agent"],
+      prefixes: ["cursor-agent", "cursor"],
+      genericTokens: ["cursor-agent", "cursor"],
     },
     launchArgs: ["cursor-agent"],
   },
@@ -187,7 +187,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     color: null,
     settingsOrder: 90,
     detect: {
-      substrings: ["grok-build", ".grok/bin/"],
+      substrings: ["grok-build", ".grok/bin/", "\\.grok\\bin\\"],
       commands: ["grok", "gork"],
     },
     title: {
@@ -339,7 +339,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     color: "#1783ff",
     settingsOrder: 170,
     detect: {
-      substrings: ["kimi-code", "kimicodecli", ".kimi-code/bin/"],
+      substrings: ["kimi-code", "kimicodecli", ".kimi-code/bin/", "\\.kimi-code\\bin\\"],
       commands: ["kimi"],
     },
     title: {
@@ -362,8 +362,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       commands: ["kiro-cli"],
     },
     title: {
-      prefixes: ["kiro", "kiro-cli"],
-      genericTokens: ["kiro", "kiro-cli"],
+      prefixes: ["kiro-cli", "kiro"],
+      genericTokens: ["kiro-cli", "kiro"],
     },
     launchArgs: ["kiro-cli"],
   },
@@ -434,11 +434,20 @@ export const AGENT_SETTINGS_ROWS: ReadonlyArray<{ key: string; name: string }> =
   { key: "qoder", name: "Qoder" },
 ];
 
-function matchesCommandBoundary(lower: string, leaf: string, cmd: string): boolean {
+function normalizeCmdTokenLeaf(rawTok: string): string {
+  const unquoted = rawTok.replace(/^["']|["']$/g, "");
+  const leaf = (unquoted.split(/[\\/]/).pop() || unquoted).replace(/\.(exe|cmd|bat|ps1)$/i, "");
+  return leaf;
+}
+
+function matchesCommandBoundary(lower: string, _leaf: string, cmd: string): boolean {
   if (!cmd) return false;
-  if (lower === cmd || leaf === cmd) return true;
-  if (lower.startsWith(`${cmd} `) || lower.endsWith(` ${cmd}`)) return true;
-  return lower.includes(`/${cmd}`) || lower.includes(`\\${cmd}`) || lower.includes(` ${cmd} `);
+  const target = cmd.toLowerCase();
+  for (const rawTok of lower.split(/\s+/)) {
+    if (!rawTok) continue;
+    if (normalizeCmdTokenLeaf(rawTok) === target) return true;
+  }
+  return false;
 }
 
 export function detectAgentKindFromCatalog(raw: unknown): string | null {

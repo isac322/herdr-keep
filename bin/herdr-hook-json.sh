@@ -82,7 +82,8 @@ if [ -n "$raw" ]; then
       if (pcid == "") pcid = find_key("parentConversationId")
       paid = find_key("parent_agent_id")
       if (paid == "") paid = find_key("parentAgentId")
-      is_sub = ($0 ~ /"is_[sS]ubagent"[[:space:]]*:[[:space:]]*true/ || $0 ~ /"isSubagent"[[:space:]]*:[[:space:]]*true/ || (agent != "agy" && paid != "")) ? "1" : ""
+      has_depth = ($0 ~ /"nesting_[dD]epth"[[:space:]]*:[[:space:]]*[1-9][0-9]*/ || $0 ~ /"nestingDepth"[[:space:]]*:[[:space:]]*[1-9][0-9]*/)
+      is_sub = ($0 ~ /"is_[sS]ubagent"[[:space:]]*:[[:space:]]*true/ || $0 ~ /"isSubagent"[[:space:]]*:[[:space:]]*true/ || has_depth || (agent != "agy" && (paid != "" || pcid != ""))) ? "1" : ""
       printf "%s\n%s\n%s\n%s\n", sid, sf, pcid, is_sub
     }
   ' 2>/dev/null || true)"

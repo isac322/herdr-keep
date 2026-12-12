@@ -10972,9 +10972,9 @@ const GENERIC_AGENT_TOKENS = Array.from(
 );
 const GENERIC_SHELL_OR_AGENT_TITLE_RE = new RegExp(`^(?:${GENERIC_AGENT_TOKENS.join("|")})$`, "i");
 const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?$/;
-const HARNESS_PREFIX_TOKENS = Array.from(
-  new Set(AGENT_CATALOG.flatMap((entry) => entry.title.prefixes.map(escapeTitleRegexToken)))
-);
+const HARNESS_PREFIX_TOKENS = Array.from(new Set(AGENT_CATALOG.flatMap((entry) => entry.title.prefixes)))
+  .sort((a, b) => b.length - a.length)
+  .map(escapeTitleRegexToken);
 const HARNESS_PREFIX_RE = new RegExp(`^(?:${HARNESS_PREFIX_TOKENS.join("|")})\\s*[>:|·-]\\s*`, "i");
 const SPINNER_PREFIX_RE =
   /^(?:⚙\uFE0F|[\s\u2800-\u28ff\uE000-\uF8FF\u{F0000}-\u{FFFFD}✳✶✻✽✦✧✓✔✕✖✗✘⚙●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏])+/u;
