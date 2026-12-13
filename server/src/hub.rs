@@ -2565,6 +2565,28 @@ impl Hub {
                 let seq = self.store.head_seq().unwrap_or(0);
                 Ok(json!({ "seq": seq, "session": view }))
             }
+            DomainRequest::SessionPreview { tab_id, tail, .. } => {
+                let limit = tail.unwrap_or(14).clamp(1, 100);
+                let maybe_sess = self
+                    .store
+                    .get_session(&tab_id)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let (lines, captured_at) = match maybe_sess {
+                    Some((sess, _)) => match sess.snapshot() {
+                        Some(snap) => {
+                            let start = snap.preview_lines.len().saturating_sub(limit);
+                            (snap.preview_lines[start..].to_vec(), Some(snap.captured_at))
+                        }
+                        None => (Vec::new(), None),
+                    },
+                    None => (Vec::new(), None),
+                };
+                Ok(json!({
+                    "tabId": tab_id,
+                    "lines": lines,
+                    "capturedAt": captured_at,
+                }))
+            }
             DomainRequest::SessionResume {
                 tab_id,
                 unsettle,
@@ -9040,5 +9062,112 @@ mod tests {
         assert!(hub.tab_locks.is_worktree_leased(&canon));
         hub.tab_locks.clear_worktree_lease(&canon);
         assert!(!hub.tab_locks.is_worktree_leased(&canon));
+    }
+
+    #[tokio::test]
+    async fn session_preview_rpc_and_100_session_snapshot_stress_test() {
+        use crate::domain::session::{Dormancy, SessionAggregate};
+        use crate::protocol::domain::SessionSnapshot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(3).unwrap();
+
+        // Seed 100 unloaded sessions, each carrying 40 x ~160-byte preview lines (~640 KB total raw previews).
+        for i in 0..100 {
+            let tab_id = format!("tb-stress-{i}");
+            let lines: Vec<String> = (0..40)
+                .map(|l| format!("tab-{i}-line-{l}: {}", "x".repeat(140)))
+                .collect();
+            let agg = SessionAggregate::new_default(&tab_id, 1_700_000_000_000 + i as i64)
+                .with_snapshot_for_test(Some(SessionSnapshot {
+                    cwd: format!("/tmp/proj-{}", i % 10),
+                    title: format!("Stress Session {i}"),
+                    preview_lines: lines,
+                    captured_at: 1_700_000_005_000 + i as i64,
+                    ..Default::default()
+                }))
+                .with_dormancy_for_test(Dormancy::Dormant {
+                    unloaded_at: 1_700_000_005_000 + i as i64,
+                });
+            store.upsert_session(&agg).unwrap();
+        }
+
+        // 1. state.snapshot must strip previewLines/secondaryPanes/paneLayout from every session.
+        let snap_res = hub
+            .execute_local(
+                codec.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let snap_full: Value = match snap_res {
+            crate::protocol::RpcResult::Json(v) => v,
+            crate::protocol::RpcResult::Raw(raw) => serde_json::from_str(raw.get()).unwrap(),
+        };
+        let snap = snap_full["machines"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        let sessions = snap["sessions"].as_object().unwrap();
+        assert_eq!(sessions.len(), 100);
+        for (id, sv) in sessions {
+            if let Some(s) = sv.get("snapshot").and_then(|v| v.as_object()) {
+                assert!(
+                    !s.contains_key("previewLines"),
+                    "{id} snapshot must omit previewLines from broadcast"
+                );
+                assert!(
+                    !s.contains_key("secondaryPanes"),
+                    "{id} snapshot must omit secondaryPanes from broadcast"
+                );
+                assert!(
+                    !s.contains_key("paneLayout"),
+                    "{id} snapshot must omit paneLayout from broadcast"
+                );
+            }
+        }
+        let snap_bytes = serde_json::to_vec(&snap).unwrap().len();
+        assert!(
+            snap_bytes < 120_000,
+            "100-session state.snapshot should stay compact without previewLines (got {snap_bytes} bytes)"
+        );
+
+        // 2. session.preview RPC fetches only the requested tab's tail lines directly from SQLite.
+        let preview = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::SessionPreview {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-stress-42".into(),
+                    tail: Some(14),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["tabId"], json!("tb-stress-42"));
+        assert_eq!(preview["capturedAt"], json!(1_700_000_005_042i64));
+        let lines = preview["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 14);
+        assert!(lines[0].as_str().unwrap().starts_with("tab-42-line-26:"));
+        assert!(lines[13].as_str().unwrap().starts_with("tab-42-line-39:"));
+        let preview_bytes = serde_json::to_vec(&preview).unwrap().len();
+        assert!(
+            preview_bytes < 4_096,
+            "single-tab session.preview response should be small (got {preview_bytes} bytes)"
+        );
     }
 }

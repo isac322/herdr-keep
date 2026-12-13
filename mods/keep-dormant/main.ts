@@ -29,6 +29,7 @@ import {
   handoffRetry,
   copyToClipboard,
   getSessionView,
+  fetchSessionPreview,
   normalizeTabId,
   zedBtn,
   zedPill,
@@ -46,6 +47,11 @@ export default class KeepDormant extends View {
   _lastLogCount!: number;
   _lastTransferId!: string | null;
   _autoExpandedTransferId!: string | null;
+  _previewKey!: string | null;
+  _previewTabId!: string | null;
+  _previewLines!: string[];
+  _previewReqSeq!: number;
+  _closed!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
@@ -57,6 +63,11 @@ export default class KeepDormant extends View {
     this._lastLogCount = 0;
     this._lastTransferId = null;
     this._autoExpandedTransferId = null;
+    this._previewKey = null;
+    this._previewTabId = null;
+    this._previewLines = [];
+    this._previewReqSeq = 0;
+    this._closed = false;
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
         while (!isClosed()) {
@@ -72,6 +83,7 @@ export default class KeepDormant extends View {
   }
 
   close(): void {
+    this._closed = true;
     this._scope?.close();
     this._scope = null;
     this.logScroll?.release?.();
@@ -79,29 +91,76 @@ export default class KeepDormant extends View {
     this.handle?.release();
   }
 
+  ensurePreviewLoaded(
+    wireTabId: string | null,
+    machine: string | null,
+    capturedAt: number,
+    unloadedAt: number
+  ): string | null {
+    const id = wireTabId ? String(wireTabId) : null;
+    if (!id) return null;
+    const key = `${machine || "local"}::${id}::${capturedAt || 0}::${unloadedAt || 0}`;
+    if (key === this._previewKey) return key;
+    this._previewKey = key;
+    this._previewTabId = id;
+    this._previewLines = [];
+    const seq = ++this._previewReqSeq;
+    if (checking()) return key;
+    this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
+      let failed = false;
+      const res = await fetchSessionPreview(id, machine, 14).catch(() => {
+        failed = true;
+        return null;
+      });
+      if (isClosed() || this._closed || seq !== this._previewReqSeq) return;
+      if (failed || !res) {
+        // Allow retry on a future render/reconnect after transient failure.
+        if (this._previewKey === key) this._previewKey = null;
+        return;
+      }
+      if (capturedAt > 0 && typeof res.capturedAt === "number" && res.capturedAt < capturedAt) {
+        // SQLite snapshot commit may still lag behind the dormant pane layout; allow retry.
+        if (this._previewKey === key) this._previewKey = null;
+        return;
+      }
+      if (res.lines.length > 0) {
+        this._previewLines = res.lines;
+        c2.notify();
+      }
+    });
+    return key;
+  }
+
   resolveTabId(): string | null {
     const p = props();
     if (p?.tabId) {
-      const norm = normalizeTabId(p.tabId);
+      const rawId = String(p.tabId);
+      const norm = normalizeTabId(rawId);
       const all = spaces();
-      const exact = all.flatMap((sp) => sp.tabs || []).find((tb) => tb.id === p.tabId);
-      if (exact) return exact.id;
       const hintMachine = p?.snapshot?.machine ?? null;
       if (hintMachine) {
-        const byMachine = all
-          .filter((sp) => (sp.machine ?? null) === hintMachine)
-          .flatMap((sp) => sp.tabs || [])
-          .find((tb) => normalizeTabId(tb.id) === norm);
-        if (byMachine) return byMachine.id;
+        const machineSpaces = all.filter((sp) => (sp.machine ?? null) === hintMachine);
+        const exactByMachine = machineSpaces.flatMap((sp) => sp.tabs || []).find((tb) => tb.id === rawId);
+        if (exactByMachine) return exactByMachine.id;
+        const normByMachine = machineSpaces.flatMap((sp) => sp.tabs || []).find((tb) => normalizeTabId(tb.id) === norm);
+        if (normByMachine) return normByMachine.id;
+      }
+      if (rawId.includes("/")) {
+        const exactQualified = all.flatMap((sp) => sp.tabs || []).find((tb) => tb.id === rawId);
+        return exactQualified ? exactQualified.id : rawId;
       }
       const focusedSpaceId = focused()?.space || null;
       const inFocused = focusedSpaceId
-        ? all.find((sp) => sp.id === focusedSpaceId)?.tabs?.find((tb) => normalizeTabId(tb.id) === norm)
+        ? all
+            .find((sp) => sp.id === focusedSpaceId)
+            ?.tabs?.find((tb) => tb.id === rawId || normalizeTabId(tb.id) === norm)
         : null;
       if (inFocused) return inFocused.id;
+      const exact = all.flatMap((sp) => sp.tabs || []).find((tb) => tb.id === rawId);
+      if (exact) return exact.id;
       const anyMatched = all.flatMap((sp) => sp.tabs || []).find((tb) => normalizeTabId(tb.id) === norm);
       if (anyMatched) return anyMatched.id;
-      return p.tabId;
+      return rawId;
     }
     const f = focused();
     if (f?.tab) return f.tab;
@@ -122,12 +181,21 @@ export default class KeepDormant extends View {
       const sess = tabId ? getSessionView(tabId, st) : null;
       const normId = tabId ? normalizeTabId(tabId) : "";
       const allSpaces = spaces();
+      const isQualifiedTabId = Boolean(tabId && tabId.includes("/"));
       const sp =
-        allSpaces.find((x) => x.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normId)) || null;
-      const tabObj = sp?.tabs?.find((tb) => tb.id === tabId || normalizeTabId(tb.id) === normId) || null;
+        allSpaces.find((x) => x.tabs?.some((tb) => tb.id === tabId)) ||
+        (!isQualifiedTabId ? allSpaces.find((x) => x.tabs?.some((tb) => normalizeTabId(tb.id) === normId)) : null) ||
+        null;
+      const tabObj =
+        sp?.tabs?.find((tb) => tb.id === tabId) ||
+        (!isQualifiedTabId ? sp?.tabs?.find((tb) => normalizeTabId(tb.id) === normId) : null) ||
+        null;
       const propSnap: Record<string, any> = p.snapshot && typeof p.snapshot === "object" ? p.snapshot : {};
       const metaSnap: Record<string, any> = sess?.snapshot && typeof sess.snapshot === "object" ? sess.snapshot : {};
-      const effMachine = sp ? (sp.machine ?? null) : (sess?.machine ?? metaSnap.machine ?? propSnap.machine ?? null);
+      const qualifiedMachine = isQualifiedTabId && tabId ? tabId.slice(0, tabId.indexOf("/")) : null;
+      const effMachine = sp
+        ? (sp.machine ?? null)
+        : (qualifiedMachine ?? sess?.machine ?? metaSnap.machine ?? propSnap.machine ?? null);
       const effCwd = metaSnap.cwd || propSnap.cwd || sp?.folder || "";
       const spGit = effCwd
         ? st.gitCache?.[`${effMachine || "local"}::${effCwd}`] || st.gitCache?.[effCwd] || null
@@ -169,12 +237,23 @@ export default class KeepDormant extends View {
         transcriptId: metaSnap.transcriptId || sess?.transcriptId || propSnap.transcriptId || "",
         transcriptFile: metaSnap.transcriptFile || sess?.transcriptFile || propSnap.transcriptFile || "",
         capturedAt: metaSnap.capturedAt || propSnap.capturedAt || 0,
-        previewLines:
-          Array.isArray(metaSnap.previewLines) && metaSnap.previewLines.length > 0
-            ? metaSnap.previewLines
-            : Array.isArray(propSnap.previewLines)
-              ? propSnap.previewLines
-              : [],
+        previewLines: (() => {
+          const wireTabId = normId || tabId || null;
+          const expectedCapturedAt = Math.max(Number(metaSnap.capturedAt) || 0, Number(propSnap.capturedAt) || 0);
+          const reqKey = this.ensurePreviewLoaded(
+            wireTabId,
+            effMachine,
+            expectedCapturedAt,
+            Number(sess?.unloadedAt || 0)
+          );
+          if (reqKey && this._previewKey === reqKey && this._previewLines.length > 0) {
+            return this._previewLines;
+          }
+          if (Array.isArray(metaSnap.previewLines) && metaSnap.previewLines.length > 0) {
+            return metaSnap.previewLines;
+          }
+          return Array.isArray(propSnap.previewLines) ? propSnap.previewLines : [];
+        })(),
       };
       const am = agentMeta(snap.agent);
       const now = Date.now();

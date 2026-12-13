@@ -17,7 +17,11 @@
       },
       "title": {
         "prefixes": ["claude"],
-        "genericTokens": ["claude", "claude code"]
+        "genericTokens": ["claude", "claude code"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["claude"],
       "program": {
@@ -49,7 +53,11 @@
       },
       "title": {
         "prefixes": ["codex"],
-        "genericTokens": ["codex", "openai codex"]
+        "genericTokens": ["codex", "openai codex"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["codex", "--no-daemon"],
       "program": {
@@ -76,7 +84,11 @@
       },
       "title": {
         "prefixes": ["pi", "π"],
-        "genericTokens": ["pi"]
+        "genericTokens": ["pi", "π"],
+        "marks": ["π"],
+        "spinnerClasses": ["braille", "pua", "status"],
+        "configurableSpinner": true,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["pi"],
       "resumeArgs": ["pi", "--session", "{sid}"]
@@ -99,7 +111,11 @@
       },
       "title": {
         "prefixes": ["opencode"],
-        "genericTokens": ["opencode"]
+        "genericTokens": ["opencode"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["opencode"],
       "resumeArgs": ["opencode", "--session", "{sid}"]
@@ -121,7 +137,11 @@
       },
       "title": {
         "prefixes": ["cursor-agent", "cursor"],
-        "genericTokens": ["cursor-agent", "cursor"]
+        "genericTokens": ["cursor-agent", "cursor"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["cursor-agent"],
       "resumeArgs": ["cursor-agent", "--resume", "{sid}"]
@@ -143,7 +163,11 @@
       },
       "title": {
         "prefixes": ["copilot"],
-        "genericTokens": ["copilot", "github copilot"]
+        "genericTokens": ["copilot", "github copilot"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["copilot"],
       "resumeArgs": ["copilot", "--resume={sid}"]
@@ -165,7 +189,11 @@
       },
       "title": {
         "prefixes": ["amp"],
-        "genericTokens": ["amp"]
+        "genericTokens": ["amp"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["amp"],
       "resumeArgs": ["amp", "threads", "continue", "{sid}"]
@@ -187,7 +215,11 @@
       },
       "title": {
         "prefixes": ["gemini"],
-        "genericTokens": ["gemini", "gemini cli", "google gemini"]
+        "genericTokens": ["gemini", "gemini cli", "google gemini"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["gemini"],
       "resumeArgs": ["gemini", "--resume", "{sid}"]
@@ -210,7 +242,11 @@
       },
       "title": {
         "prefixes": ["grok"],
-        "genericTokens": ["grok"]
+        "genericTokens": ["grok"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["grok"],
       "resumeArgs": ["grok", "--resume", "{sid}"]
@@ -232,7 +268,11 @@
       },
       "title": {
         "prefixes": ["agy"],
-        "genericTokens": ["agy", "antigravity"]
+        "genericTokens": ["agy", "antigravity"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "transcript-over-osc"
       },
       "launchArgs": ["agy"],
       "program": {
@@ -258,8 +298,12 @@
         "commands": ["omp"]
       },
       "title": {
-        "prefixes": ["omp"],
-        "genericTokens": ["omp", "oh-my-pi", "π"]
+        "prefixes": ["omp", "π"],
+        "genericTokens": ["omp", "oh-my-pi", "π"],
+        "marks": ["π"],
+        "spinnerClasses": ["braille", "pua", "status"],
+        "configurableSpinner": true,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["omp"],
       "program": {
@@ -286,7 +330,11 @@
       },
       "title": {
         "prefixes": ["omo"],
-        "genericTokens": ["omo", "omo-native"]
+        "genericTokens": ["omo", "omo-native"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["omo"],
       "program": {
@@ -316,7 +364,11 @@
       },
       "title": {
         "prefixes": ["crush"],
-        "genericTokens": ["crush"]
+        "genericTokens": ["crush"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["crush"],
       "resumeArgs": ["crush", "--session", "{sid}"]
@@ -339,7 +391,11 @@
       },
       "title": {
         "prefixes": ["dsh-tui", "dst"],
-        "genericTokens": ["dsh-tui", "deepseek harness"]
+        "genericTokens": ["dsh-tui", "deepseek harness"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["dsh-tui"],
       "resumeArgs": ["dsh-tui", "--resume", "{sid}"]
@@ -361,7 +417,11 @@
       },
       "title": {
         "prefixes": ["goose"],
-        "genericTokens": ["goose"]
+        "genericTokens": ["goose"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["goose"],
       "resumeArgs": ["goose", "session", "--resume", "--session-id", "{sid}"]
@@ -383,7 +443,11 @@
       },
       "title": {
         "prefixes": ["hermes"],
-        "genericTokens": ["hermes"]
+        "genericTokens": ["hermes"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["hermes"],
       "resumeArgs": ["hermes", "--resume", "{sid}"]
@@ -405,7 +469,11 @@
       },
       "title": {
         "prefixes": ["kimi"],
-        "genericTokens": ["kimi"]
+        "genericTokens": ["kimi"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["kimi"],
       "resumeArgs": ["kimi", "--session", "{sid}"]
@@ -427,7 +495,11 @@
       },
       "title": {
         "prefixes": ["kiro-cli", "kiro"],
-        "genericTokens": ["kiro-cli", "kiro"]
+        "genericTokens": ["kiro-cli", "kiro"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["kiro-cli"],
       "resumeArgs": ["kiro-cli", "chat", "--resume-id", "{sid}"]
@@ -449,7 +521,11 @@
       },
       "title": {
         "prefixes": ["pig"],
-        "genericTokens": ["pig"]
+        "genericTokens": ["pig"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["pig"],
       "resumeArgs": ["pig", "--session", "{sid}"]
@@ -471,8 +547,12 @@
         "commands": ["qodercli", "qoder"]
       },
       "title": {
-        "prefixes": ["qoder", "qodercli"],
-        "genericTokens": ["qoder", "qodercli"]
+        "prefixes": ["qodercli", "qoder"],
+        "genericTokens": ["qoder", "qodercli"],
+        "marks": [],
+        "spinnerClasses": ["braille", "status"],
+        "configurableSpinner": false,
+        "priority": "osc-over-transcript"
       },
       "launchArgs": ["qodercli"],
       "resumeArgs": ["qodercli", "--resume", "{sid}"]

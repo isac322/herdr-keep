@@ -693,7 +693,56 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         nodeHandler(sbNodeR, "size_change")({ width: 320, height: 700 }, sbRM.cx);
         assert.deepEqual(sideWrites, [300, 320], "25: keep.sideW updates once resize delta >= 16px");
 
-        console.log("PASS (25): Frame snapshot FFI budget (<50), 15s cache fix & 16px resize deadband");
+        // 25e: Braille spinner title ticks (omp 8-30Hz) must hit KeepSidebar._modelCache with 0 rebuilds
+        host.spaces = [
+          { id: "sp-spin", name: "proj", folder: "/tmp/proj", tabs: [{ id: "tb-spin", name: "Task", active: true }] },
+        ];
+        host.panes = [
+          {
+            pane: "p-spin",
+            tab: "tb-spin",
+            terminal: "t-spin",
+            app: "omp",
+            title: "π ⠇ Fix render stalls",
+            cwd: "/tmp/proj",
+            active: true,
+          },
+        ];
+        host.terminals = [
+          { address: "t-spin", agent: "omp", title: "π ⠇ Fix render stalls", state: "running", status: "working" },
+        ];
+        host.agents = [
+          { address: "t-spin", terminal: "t-spin", app: "omp", status: "working", title: "π ⠇ Fix render stalls" },
+        ];
+        host.focused = { space: "sp-spin", tab: "tb-spin", pane: "p-spin" };
+        sbResize.render(sbRM.cx);
+        const cachedModelBeforeSpinner = sbResize._modelCache;
+        assert.ok(cachedModelBeforeSpinner, "25e: sidebar populates _modelCache");
+        for (const glyph of ["⠋", "⠙", "⠸", "⠴", "⠦", "|", "/", "-", "🚀"]) {
+          const nextTitle = `π ${glyph} Fix render stalls`;
+          host.panes = [{ ...host.panes[0], app: "omp", title: nextTitle }];
+          host.terminals = [{ ...host.terminals[0], agent: "omp", title: nextTitle }];
+          host.agents = [{ ...host.agents[0], app: "omp", title: nextTitle }];
+          sbResize.render(sbRM.cx);
+          assert.equal(
+            sbResize._modelCache,
+            cachedModelBeforeSpinner,
+            `25e: omp configurable spinner tick '${glyph}' must reuse KeepSidebar._modelCache without rebuilding`
+          );
+        }
+        host.panes = [{ ...host.panes[0], title: "π ⠙ New semantic title" }];
+        host.terminals = [{ ...host.terminals[0], title: "π ⠙ New semantic title" }];
+        host.agents = [{ ...host.agents[0], title: "π ⠙ New semantic title" }];
+        sbResize.render(sbRM.cx);
+        assert.notEqual(
+          sbResize._modelCache,
+          cachedModelBeforeSpinner,
+          "25e: semantic title change invalidates KeepSidebar._modelCache"
+        );
+
+        console.log(
+          "PASS (25): Frame snapshot FFI budget (<50), 15s cache fix, 16px resize deadband & spinner cache hit"
+        );
       } finally {
         Date.now = origDateNow25;
         sbPerf?.close?.();
@@ -728,6 +777,179 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         core.updateSettings(savedSettings25);
         core.mutateState((d) => {
           Object.assign(d, savedState25);
+        });
+      }
+    }
+
+    // 26. Scale & Spinner Storm Stress Test (100 sessions, 200 spinner ticks, single atomic setShared)
+    {
+      const savedSpaces26 = host.spaces;
+      const savedPanes26 = host.panes;
+      const savedTerms26 = host.terminals;
+      const savedAgents26 = host.agents;
+      const savedFocused26 = host.focused;
+      const savedProps26 = host.props;
+      const savedState26 = core.getState();
+      const origSharedSet26 = host.shared.set.bind(host.shared);
+      let sbStress = null;
+      let dmStress = null;
+      try {
+        const stressSpaces = [];
+        const stressPanes = [];
+        const stressTerms = [];
+        const stressAgents = [];
+        const stressSessions = {};
+        const stressGit = {};
+        const stressPr = {};
+        for (let i = 0; i < 100; i++) {
+          const spId = `sp-st-${i % 10}`;
+          const tbId = `tb-st-${i}`;
+          if (i < 10) {
+            stressSpaces.push({
+              id: spId,
+              name: `proj-${i}`,
+              folder: `/tmp/stress-proj-${i}`,
+              active: i === 0,
+              tabs: [],
+            });
+            stressGit[`local::/tmp/stress-proj-${i}`] = {
+              cwd: `/tmp/stress-proj-${i}`,
+              branch: `feat/s-${i}`,
+              isGit: true,
+              dirty: i % 2 === 0,
+            };
+            stressPr[`local::/tmp/stress-proj-${i}::feat/s-${i}`] = {
+              number: 100 + i,
+              state: "OPEN",
+              title: `Stress PR ${i}`,
+            };
+          }
+          stressSpaces[i % 10].tabs.push({ id: tbId, name: `Session ${i}`, active: i === 0 });
+          const isUnloaded = i >= 20;
+          stressSessions[tbId] = {
+            id: tbId,
+            spaceId: spId,
+            title: `Session ${i}`,
+            shelf: i % 5 === 0 ? "settled" : "active",
+            residency: isUnloaded ? "unloaded" : "live",
+            snapshot: isUnloaded
+              ? {
+                  cwd: `/tmp/stress-proj-${i % 10}`,
+                  title: `Session ${i}`,
+                  previewLines: Array.from({ length: 40 }, (_, l) => `heavy-line-${i}-${l}-${"z".repeat(120)}`),
+                  secondaryPanes: [{ cwd: `/tmp/stress-proj-${i % 10}` }],
+                  paneLayout: { type: "pane" },
+                }
+              : null,
+          };
+          if (!isUnloaded) {
+            stressPanes.push({
+              pane: `pn-st-${i}`,
+              tab: tbId,
+              terminal: `tm-st-${i}`,
+              app: "omp",
+              title: `π ⠇ Session ${i}`,
+              active: i === 0,
+            });
+            stressTerms.push({
+              address: `tm-st-${i}`,
+              state: "running",
+              status: "working",
+              agent: "omp",
+              title: `π ⠇ Session ${i}`,
+            });
+            stressAgents.push({
+              address: `ag-st-${i}`,
+              terminal: `tm-st-${i}`,
+              app: "omp",
+              status: "working",
+              title: `π ⠇ Session ${i}`,
+            });
+          }
+        }
+
+        let sharedWriteCount = 0;
+        const writtenKeys = [];
+        host.shared.set = (k, v) => {
+          sharedWriteCount++;
+          writtenKeys.push(k);
+          return origSharedSet26(k, v);
+        };
+
+        core.mutateState((d) => {
+          d.sessions = stressSessions;
+          d.gitCache = stressGit;
+          d.prCache = stressPr;
+        });
+        assert.equal(sharedWriteCount, 1, "26: 100-session state commit performs exactly 1 setShared call");
+        assert.deepEqual(writtenKeys, ["keep.state"], "26: only single keep.state key written (no shards)");
+
+        const storedStress = host.shared.get("keep.state");
+        const storedBytes = JSON.stringify(storedStress).length;
+        assert.ok(storedBytes < 45_000, `26: 100-session keep.state stayed compact (${storedBytes} bytes)`);
+        for (let i = 20; i < 100; i++) {
+          const snap = storedStress.sessions[`tb-st-${i}`]?.snapshot;
+          assert.equal("previewLines" in snap, false, `26: previewLines stripped for tb-st-${i}`);
+        }
+
+        // Identical mutation must trigger 0 writes
+        sharedWriteCount = 0;
+        core.mutateState(() => {});
+        assert.equal(sharedWriteCount, 0, "26: no-op mutation triggers 0 setShared writes");
+
+        // 200 omp spinner ticks across 20 live agents in a 100-session sidebar must reuse _modelCache 100%
+        host.spaces = stressSpaces;
+        host.panes = stressPanes;
+        host.terminals = stressTerms;
+        host.agents = stressAgents;
+        host.focused = { space: "sp-st-0", tab: "tb-st-0", pane: "pn-st-0" };
+
+        const sbSM = mountView("keep-sidebar");
+        sbStress = sbSM.view;
+        sbStress.render(sbSM.cx);
+        const baselineModel = sbStress._modelCache;
+        assert.ok(baselineModel, "26: 100-session sidebar built initial _modelCache");
+
+        const glyphs = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "|", "/", "-", "🚀"];
+        const t0 = performance.now();
+        for (let tick = 0; tick < 200; tick++) {
+          const g = glyphs[tick % glyphs.length];
+          host.panes = stressPanes.map((p, idx) => ({ ...p, title: `π ${g} Session ${idx}` }));
+          host.terminals = stressTerms.map((t, idx) => ({ ...t, title: `π ${g} Session ${idx}` }));
+          host.agents = stressAgents.map((a, idx) => ({ ...a, title: `π ${g} Session ${idx}` }));
+          sbStress.render(sbSM.cx);
+          assert.equal(sbStress._modelCache, baselineModel, `26: spinner tick ${tick} reused _modelCache`);
+        }
+        const elapsedMs = performance.now() - t0;
+        assert.ok(
+          elapsedMs < 2000,
+          `26: 200 spinner ticks across 100 sessions stayed fast (${elapsedMs.toFixed(1)}ms)`
+        );
+
+        // KeepDormant renders unloaded tab cleanly with props fallback and closes with 0 leaks
+        const dmSM = mountView("keep-dormant", {
+          tabId: "tb-st-25",
+          snapshot: { cwd: "/tmp/stress-proj-5", previewLines: ["fallback-line"] },
+        });
+        dmStress = dmSM.view;
+        dmStress.render(dmSM.cx);
+        assert.equal(dmStress._previewTabId, "tb-st-25", "26: keep-dormant initiated on-demand preview for active tab");
+
+        console.log(
+          `PASS (26): Stress test (100 sessions, ${storedBytes}B keep.state, 1 setShared, 200 spinner ticks in ${elapsedMs.toFixed(1)}ms)`
+        );
+      } finally {
+        sbStress?.close?.();
+        dmStress?.close?.();
+        host.shared.set = origSharedSet26;
+        host.spaces = savedSpaces26;
+        host.panes = savedPanes26;
+        host.terminals = savedTerms26;
+        host.agents = savedAgents26;
+        host.focused = savedFocused26;
+        host.props = savedProps26;
+        core.mutateState((d) => {
+          Object.assign(d, savedState26);
         });
       }
     }

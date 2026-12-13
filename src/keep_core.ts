@@ -492,19 +492,38 @@ export function formatShortcut(action: string, fallback = ""): string {
   return stroke ? formatStroke(stroke, mac) : "";
 }
 
+let _cachedShortcutMac: boolean | null = null;
+let _cachedShortcutSig = "";
+let _cachedShortcutMap: Map<string, string> | null = null;
+
 export function buildShortcutMap(): (action: string, fallback?: string) => string {
   const mac = isMacPlatform();
   const list = typeof hostKeys === "function" ? hostKeys() || [] : [];
-  const byAction = new Map<string, string>();
-  for (const b of list) {
+  let sig = `${list.length}`;
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
     if (!b?.action || !b?.keys) continue;
-    if (b.section === "layout:keep") {
-      byAction.set(b.action, formatStroke(b.keys, mac));
-    } else if (b.section === "global" && !byAction.has(b.action)) {
-      byAction.set(b.action, formatStroke(b.keys, mac));
+    if (b.section === "layout:keep" || b.section === "global") {
+      sig += `|${b.section}:${b.action}=${b.keys}`;
     }
   }
-  return (action: string, fallback = "") => byAction.get(action) || (fallback ? formatStroke(fallback, mac) : "");
+  let byAction = _cachedShortcutMap;
+  if (!byAction || _cachedShortcutMac !== mac || _cachedShortcutSig !== sig) {
+    byAction = new Map<string, string>();
+    for (const b of list) {
+      if (!b?.action || !b?.keys) continue;
+      if (b.section === "layout:keep") {
+        byAction.set(b.action, formatStroke(b.keys, mac));
+      } else if (b.section === "global" && !byAction.has(b.action)) {
+        byAction.set(b.action, formatStroke(b.keys, mac));
+      }
+    }
+    _cachedShortcutMac = mac;
+    _cachedShortcutSig = sig;
+    _cachedShortcutMap = byAction;
+  }
+  const mapRef = byAction;
+  return (action: string, fallback = "") => mapRef.get(action) || (fallback ? formatStroke(fallback, mac) : "");
 }
 
 export function primaryEnterHint(): string {
@@ -3462,6 +3481,7 @@ let _livePendingEvents: KeepRpcEvent[] = [];
 let _livePendingCx: KeepCx | Record<string, any> | null = null;
 let _stateBatchDepth = 0;
 let _stateBatchDraft: KeepDomainState | null = null;
+let _stateBatchDirty = false;
 let _cachedStateRev = 0;
 let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
@@ -6173,27 +6193,31 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
         : null;
   const prevSession = tabKey ? rawDomainState().sessions?.[tabKey] || getState().sessions?.[tabKey] : null;
 
-  mutateState((d) => {
-    if (kind === "upsert_project" && payload?.folder) {
-      const pKey = projectStorageKey(mAlias, payload.folder);
-      d.projects[pKey] = { ...payload, key: pKey, machine: mAlias };
-    } else if (kind === "remove_project") {
-      const remKey = normalizeDeletedProjectKey(entityId, mAlias);
-      delete d.projects[remKey];
-      delete d.projects[entityId];
-    } else if (kind === "upsert_session" && normSession && tabKey) {
-      d.sessions[tabKey] = normSession;
-      if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
-    } else if (kind === "delete_session" && tabKey) {
-      delete d.sessions[tabKey];
-      _pendingDeletedTabs.add(tabKey);
-      publishPendingDeletedTabs();
-    } else if (kind === "upsert_git_cache" && payload?.cwd) {
-      d.gitCache[locKey(mAlias, payload.cwd)] = { ...payload, machine: mAlias };
-    } else if (kind === "upsert_pr_cache" && payload?.root && payload?.branch) {
-      d.prCache[prCacheKey(mAlias, payload.root, payload.branch)] = { ...payload, machine: mAlias };
-    }
-  });
+  if (kind === "upsert_git_cache" && payload?.cwd) {
+    batchMutateCache({ gitUpdates: { [locKey(mAlias, payload.cwd)]: { ...payload, machine: mAlias } } });
+  } else if (kind === "upsert_pr_cache" && payload?.root && payload?.branch) {
+    batchMutateCache({
+      prUpdates: { [prCacheKey(mAlias, payload.root, payload.branch)]: { ...payload, machine: mAlias } },
+    });
+  } else {
+    mutateState((d) => {
+      if (kind === "upsert_project" && payload?.folder) {
+        const pKey = projectStorageKey(mAlias, payload.folder);
+        d.projects[pKey] = { ...payload, key: pKey, machine: mAlias };
+      } else if (kind === "remove_project") {
+        const remKey = normalizeDeletedProjectKey(entityId, mAlias);
+        delete d.projects[remKey];
+        delete d.projects[entityId];
+      } else if (kind === "upsert_session" && normSession && tabKey) {
+        d.sessions[tabKey] = normSession;
+        if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
+      } else if (kind === "delete_session" && tabKey) {
+        delete d.sessions[tabKey];
+        _pendingDeletedTabs.add(tabKey);
+        publishPendingDeletedTabs();
+      }
+    });
+  }
 
   if (kind === "delete_session" && tabKey) {
     clearFocusRetain(tabKey);
@@ -6643,6 +6667,17 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _daemonSyncOwner = true;
   _lastHandledReconnectTs = Number((shared("keep.daemonReconnectReq") as { ts?: number } | null)?.ts) || 0;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+  for (const legacyKey of [
+    "keep.stateRev",
+    "keep.gitCache",
+    "keep.gitCacheRev",
+    "keep.prCache",
+    "keep.prCacheRev",
+    "keep.previews",
+    "keep.previewsRev",
+  ]) {
+    if (shared(legacyKey) != null) setShared(legacyKey, null);
+  }
   _syncedMachines.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
@@ -6844,6 +6879,7 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _pendingForceFullResync = false;
   _stateBatchDepth = 0;
   _stateBatchDraft = null;
+  _stateBatchDirty = false;
   _cachedStateRev = 0;
   _cachedDomainState = null;
   _lastWrittenStateJson = null;
@@ -7234,26 +7270,27 @@ export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUi
   return next;
 }
 
-type KeepDomainState = {
+type KeepCoreDomainState = {
   sessions: Record<string, SessionView>;
   projects: Record<string, ProjectMeta>;
   cleanup: KeepState["cleanup"];
   cleanupByMachine: Record<string, any>;
-  prCache: Record<string, any>;
-  gitCache: Record<string, any>;
   machines: any[];
   activeHandoffs: Record<string, HandoffTransferView>;
 };
 
-function sanitizeDomainStateShape(raw: any): KeepDomainState {
+type KeepDomainState = KeepCoreDomainState & {
+  prCache: Record<string, any>;
+  gitCache: Record<string, any>;
+};
+
+function sanitizeCoreStateShape(raw: any): KeepCoreDomainState {
   if (raw && typeof raw === "object") {
     return {
       sessions: raw.sessions && typeof raw.sessions === "object" ? raw.sessions : {},
       projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
       cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
       cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
-      prCache: raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
-      gitCache: raw.gitCache && typeof raw.gitCache === "object" ? raw.gitCache : {},
       machines: Array.isArray(raw.machines) ? raw.machines : [],
       activeHandoffs: cloneShallowMap(raw.activeHandoffs),
     };
@@ -7263,22 +7300,88 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
     projects: {},
     cleanup: { lastRun: null, running: false },
     cleanupByMachine: {},
-    prCache: {},
-    gitCache: {},
     machines: [],
     activeHandoffs: {},
   };
+}
+
+function sanitizeDomainStateShape(raw: any): KeepDomainState {
+  const core = sanitizeCoreStateShape(raw);
+  return {
+    ...core,
+    prCache: raw && typeof raw === "object" && raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
+    gitCache: raw && typeof raw === "object" && raw.gitCache && typeof raw.gitCache === "object" ? raw.gitCache : {},
+  };
+}
+
+/**
+ * Reads the monotonic revision embedded inside `keep.state._rev` (falling back
+ * to legacy `keep.stateRev` if present). Allows views to cache derived models
+ * without requiring a second `setShared("keep.stateRev", ...)` write.
+ */
+export function readStateRev(): number {
+  const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
+  if (raw && typeof raw === "object") {
+    const embedded = Number(raw._rev) || 0;
+    if (embedded > 0) return embedded;
+  }
+  return Number(shared("keep.stateRev")) || 0;
+}
+
+/**
+ * Fetches dormant terminal preview lines on demand via `session.preview` RPC
+ * so multi-KB previews are never replicated into `shared.json`.
+ */
+export async function fetchSessionPreview(
+  tabId: string | null | undefined,
+  machine: string | null = null,
+  tail = 14
+): Promise<{ lines: string[]; capturedAt: number | null } | null> {
+  const id = String(tabId || "").trim();
+  if (!id) return { lines: [], capturedAt: null };
+  const params: Record<string, unknown> = { tabId: id, tail };
+  if (machine) params.machine = machine;
+  const res = await sendDaemonRpc<{ lines?: unknown; capturedAt?: unknown }>((client) =>
+    client.request("session.preview", params, { timeoutMs: 6000 })
+  );
+  if (!res) return null;
+  const lines = Array.isArray(res.lines) ? res.lines.map((l) => String(l)) : [];
+  const capturedAt = typeof res.capturedAt === "number" ? res.capturedAt : null;
+  return { lines, capturedAt };
+}
+
+function stripHeavySessionSnapshotFields(sessions: Record<string, SessionView>): Record<string, SessionView> {
+  const out: Record<string, SessionView> = {};
+  for (const [id, sess] of Object.entries(sessions || {})) {
+    if (!sess || typeof sess !== "object") {
+      out[id] = sess;
+      continue;
+    }
+    const snap = sess.snapshot;
+    if (snap && typeof snap === "object") {
+      const snapObj = snap as Record<string, unknown>;
+      if ("previewLines" in snapObj || "secondaryPanes" in snapObj || "paneLayout" in snapObj) {
+        const { previewLines: _p, secondaryPanes: _sp, paneLayout: _pl, ...restSnap } = snapObj;
+        out[id] = { ...sess, snapshot: restSnap as SessionView["snapshot"] };
+        continue;
+      }
+    }
+    out[id] = sess;
+  }
+  return out;
 }
 
 function rawDomainState(): KeepDomainState {
   if (_stateBatchDepth > 0 && _stateBatchDraft) {
     return _stateBatchDraft;
   }
-  const rev = Number(shared("keep.stateRev")) || 0;
+  const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
+  const rev =
+    raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : Number(shared("keep.stateRev")) || 0;
   if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
     return _cachedDomainState;
   }
-  const parsed = sanitizeDomainStateShape(shared("keep.state"));
+  const parsed = sanitizeDomainStateShape(raw);
   if (rev > 0) {
     _cachedStateRev = rev;
     _cachedDomainState = parsed;
@@ -7287,19 +7390,30 @@ function rawDomainState(): KeepDomainState {
 }
 
 function commitDomainStateToShared(cleanState: KeepDomainState): void {
-  const serialized = JSON.stringify(cleanState);
-  const curRev = Number(shared("keep.stateRev")) || 0;
+  const lightState: KeepDomainState = {
+    sessions: stripHeavySessionSnapshotFields(cleanState.sessions),
+    projects: cleanState.projects,
+    cleanup: cleanState.cleanup,
+    cleanupByMachine: cleanState.cleanupByMachine,
+    prCache: cleanState.prCache,
+    gitCache: cleanState.gitCache,
+    machines: cleanState.machines,
+    activeHandoffs: cleanState.activeHandoffs,
+  };
+  const serialized = JSON.stringify(lightState);
+  const curRev = readStateRev();
   if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
     return;
   }
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
   _nextStateRev = nextRev;
   _cachedStateRev = nextRev;
-  _cachedDomainState = cleanState;
+  _cachedDomainState = lightState;
   _lastWrittenStateJson = serialized;
   _lastWrittenStateRev = nextRev;
-  setShared("keep.state", cleanState);
-  setShared("keep.stateRev", nextRev);
+  // Single atomic setShared write with embedded _rev: avoids whole-file write
+  // amplification and multi-wake-up storms across mounted mods.
+  setShared("keep.state", { ...lightState, _rev: nextRev });
 }
 
 function withStateBatch(fn: () => void): void {
@@ -7315,6 +7429,7 @@ function withStateBatch(fn: () => void): void {
       machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
       activeHandoffs: cloneShallowMap(raw.activeHandoffs),
     };
+    _stateBatchDirty = false;
   }
   _stateBatchDepth++;
   try {
@@ -7323,8 +7438,10 @@ function withStateBatch(fn: () => void): void {
     _stateBatchDepth--;
     if (_stateBatchDepth === 0) {
       const finished = _stateBatchDraft;
+      const dirty = _stateBatchDirty;
       _stateBatchDraft = null;
-      if (finished) {
+      _stateBatchDirty = false;
+      if (finished && dirty) {
         commitDomainStateToShared(sanitizeDomainStateShape(finished));
       }
     }
@@ -7408,6 +7525,7 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
   const cleanState = sanitizeDomainStateShape(next);
   if (_stateBatchDepth > 0) {
     _stateBatchDraft = cleanState;
+    _stateBatchDirty = true;
     return { ...cleanState, ui: getUi() };
   }
   commitDomainStateToShared(cleanState);
@@ -7424,6 +7542,16 @@ export function batchMutateCache({
   const gitKeys = gitUpdates ? Object.keys(gitUpdates) : [];
   const prKeys = prUpdates ? Object.keys(prUpdates) : [];
   if (gitKeys.length === 0 && prKeys.length === 0) return null;
+  if (_stateBatchDepth > 0 && _stateBatchDraft) {
+    if (gitUpdates) {
+      for (const k of gitKeys) _stateBatchDraft.gitCache[k] = gitUpdates[k];
+    }
+    if (prUpdates) {
+      for (const k of prKeys) _stateBatchDraft.prCache[k] = prUpdates[k];
+    }
+    _stateBatchDirty = true;
+    return { ..._stateBatchDraft, ui: getUi() };
+  }
   return mutateState((d) => {
     if (gitUpdates) {
       for (const k of gitKeys) d.gitCache[k] = gitUpdates[k];
@@ -11012,9 +11140,109 @@ const HARNESS_PREFIX_TOKENS = Array.from(new Set(AGENT_CATALOG.flatMap((entry) =
   .sort((a, b) => b.length - a.length)
   .map(escapeTitleRegexToken);
 const HARNESS_PREFIX_RE = new RegExp(`^(?:${HARNESS_PREFIX_TOKENS.join("|")})\\s*[>:|·-]\\s*`, "i");
+const SPINNER_CLASS_SOURCES: Record<string, string> = {
+  braille: "\\u2800-\\u28ff",
+  pua: "\\uE000-\\uF8FF\\u{F0000}-\\u{FFFFD}",
+  status: "✳✶✻✽✦✧✓✔✕✖✗✘⚙●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏",
+};
 const SPINNER_PREFIX_RE =
   /^(?:⚙\uFE0F|[\s\u2800-\u28ff\uE000-\uF8FF\u{F0000}-\u{FFFFD}✳✶✻✽✦✧✓✔✕✖✗✘⚙●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏])+/u;
 const WORKTREE_SLUG_TITLE_RE = /^(?:keep|t3)-(?:\d{8,}-[0-9a-f]{4,}(?:-[0-9a-f]{4,})?|[a-z0-9]{6,})$/i;
+const AGENT_TITLE_ENTRY_BY_ID = new Map(AGENT_CATALOG.map((entry) => [entry.id, entry.title]));
+const AGENT_SPINNER_RE_CACHE = new Map<string, RegExp>();
+
+function spinnerRegexForAgent(agentId?: string | null): RegExp {
+  const key = String(agentId || "");
+  if (!key) return SPINNER_PREFIX_RE;
+  const cached = AGENT_SPINNER_RE_CACHE.get(key);
+  if (cached) return cached;
+  const spec = AGENT_TITLE_ENTRY_BY_ID.get(key);
+  if (!spec || !Array.isArray(spec.spinnerClasses) || spec.spinnerClasses.length === 0) {
+    return SPINNER_PREFIX_RE;
+  }
+  const chars = spec.spinnerClasses.map((cls) => SPINNER_CLASS_SOURCES[cls] || "").join("");
+  const re = new RegExp(`^(?:⚙\\uFE0F|[\\s${chars}])+`, "u");
+  AGENT_SPINNER_RE_CACHE.set(key, re);
+  return re;
+}
+
+function isConfigurableSpinnerToken(tok: string): boolean {
+  if (!tok) return false;
+  const cps = [...tok];
+  if (cps.length > 2) return false;
+  return !/[\p{L}\p{N}]/u.test(tok);
+}
+
+function stripOptionalConfigurableSpinner(s: string): string {
+  const trimmed = s.trimStart();
+  const m = /^(\S+)\s+([\s\S]+)$/.exec(trimmed);
+  if (m && isConfigurableSpinnerToken(m[1])) {
+    return m[2].trimStart();
+  }
+  return trimmed;
+}
+
+function stripAgentMarks(s: string, agentId?: string | null): string {
+  const entries =
+    agentId && AGENT_TITLE_ENTRY_BY_ID.has(agentId)
+      ? [AGENT_TITLE_ENTRY_BY_ID.get(agentId)!]
+      : AGENT_CATALOG.map((e) => e.title);
+  for (const spec of entries) {
+    for (const mark of spec.marks || []) {
+      if (!mark || !s.startsWith(mark)) continue;
+      const rest = s.slice(mark.length);
+      if (!rest) return "";
+      if (/^\s/.test(rest)) {
+        const trimmed = rest.trimStart();
+        if (spec.configurableSpinner) {
+          return stripOptionalConfigurableSpinner(trimmed);
+        }
+        if (/^[>:|·-]\s/.test(trimmed)) {
+          return trimmed.slice(1).trim();
+        }
+        return trimmed;
+      }
+      if (/^[>:|·-]/.test(rest)) {
+        const afterSep = rest.slice(1).trim();
+        return spec.configurableSpinner ? stripOptionalConfigurableSpinner(afterSep) : afterSep;
+      }
+    }
+  }
+  return s;
+}
+
+function stripTitleNoiseForAgent(raw: string | null | undefined, agentId?: string | null): string {
+  let s = String(raw || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  if (!s) return "";
+  const spinRe = spinnerRegexForAgent(agentId);
+  for (let i = 0; i < 4; i++) {
+    let next = s.replace(spinRe, "").trim();
+    next = stripAgentMarks(next, agentId);
+    next = next.replace(spinRe, "").trim();
+    next = next.replace(HARNESS_PREFIX_RE, "").trim();
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(spinRe, "").trim();
+}
+
+export function getAgentTitlePriority(
+  agentId: string | null | undefined
+): "osc-over-transcript" | "transcript-over-osc" {
+  const spec = agentId ? AGENT_TITLE_ENTRY_BY_ID.get(agentId) : null;
+  return spec?.priority === "transcript-over-osc" ? "transcript-over-osc" : "osc-over-transcript";
+}
+
+/**
+ * Normalizes terminal/agent titles using the per-agent SSOT rules from `protocol/agents.json`
+ * (including configurable spinners after marks like `π` for `omp`/`pi`) so cache signatures stay
+ * stable across 8-30Hz spinner ticks while invalidating immediately on semantic title changes.
+ */
+export function normalizeTitleForCacheSig(raw: string | null | undefined, agentId?: string | null): string {
+  return stripTitleNoiseForAgent(raw, agentId).replace(/\s+/g, " ").trim();
+}
 
 function folderLeafName(p: string | null | undefined): string {
   const norm = normalizeFolderPath(p || "").replace(/\/+$/, "");
@@ -11025,18 +11253,9 @@ function folderLeafName(p: string | null | undefined): string {
 
 export function cleanHarnessTitle(
   raw: string | null | undefined,
-  { cwd = "", spaceFolder = "" }: { cwd?: string; spaceFolder?: string } = {}
+  { cwd = "", spaceFolder = "", agentId = null }: { cwd?: string; spaceFolder?: string; agentId?: string | null } = {}
 ): string {
-  let s = String(raw || "")
-    .replace(/[\r\n\t]+/g, " ")
-    .trim();
-  if (!s) return "";
-  for (let i = 0; i < 4; i++) {
-    const next = s.replace(SPINNER_PREFIX_RE, "").replace(HARNESS_PREFIX_RE, "").trim();
-    if (next === s) break;
-    s = next;
-  }
-  s = s.replace(SPINNER_PREFIX_RE, "").trim();
+  const s = stripTitleNoiseForAgent(raw, agentId);
   if (!s || /^\d+$/.test(s)) return "";
   if (GENERIC_SHELL_OR_AGENT_TITLE_RE.test(s) || USER_HOST_TITLE_RE.test(s) || WORKTREE_SLUG_TITLE_RE.test(s))
     return "";
@@ -11847,7 +12066,7 @@ export function resolveSessionView(
       (tabNameUsable ? rawTabName : "") ||
       session.title ||
       ""
-    : agentKind === "agy"
+    : getAgentTitlePriority(agentKind) === "transcript-over-osc"
       ? cleanedJsonlTitle ||
         liveSessionTitle ||
         (tabNameUsable ? rawTabName : "") ||
