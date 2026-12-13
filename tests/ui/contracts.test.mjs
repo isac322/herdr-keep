@@ -37,7 +37,7 @@ function assertZeroPaneRadius(node, loc = "layouts/keep.json") {
 
 describe("UI structural contracts & SDK architectural lint", () => {
   test("manifest, layout topology, theme & harness icon assets invariants", () => {
-    assert.equal(manifest.mods.length, 24, "Expected exactly 24 mods");
+    assert.equal(manifest.mods.length, 25, "Expected exactly 25 mods");
     assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
     assert.ok(
       manifest.mods.some((m) => m.name === "keep-subtabs"),
@@ -65,18 +65,12 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes.panel?.resizable, false, "panel must set resizable: false");
     assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
     assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
-    assert.equal(lNodes["work-strip"]?.type, "stack", "work-strip is a fixed-height stack hosting sub-tabs and banner");
-    assert.equal(lNodes["work-strip"]?.active, "sub-tabs", "work-strip defaults to sub-tabs");
-    assert.equal(
-      Boolean(lNodes["work-strip"]?.hidden),
-      false,
-      "work-strip must stay permanently visible to avoid terminal PTY resizes"
-    );
-    assert.ok(Number(lNodes["work-strip"]?.size?.px) > 0, "work-strip must have a fixed pixel height");
-    assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
-    assert.equal(Boolean(lNodes["sub-tabs"]?.hidden), false, "sub-tabs block must not be hidden inside work-strip");
-    assert.equal(lNodes["banner"]?.content?.mod, "keep-banner", "banner block mounts keep-banner");
-    assert.equal(Boolean(lNodes["banner"]?.hidden), false, "banner block must not be hidden inside work-strip");
+    assert.equal(lNodes["work-strip"], undefined, "work-strip removed in favor of unified header tabs + frameless overlays");
+    assert.equal(lNodes["sub-tabs"], undefined, "sub-tabs moved to frameless window overlay (0 SIGWINCH)");
+    assert.equal(lNodes["banner"], undefined, "banner moved to frameless window overlay (0 SIGWINCH)");
+    assert.equal(lNodes.statusbar?.content?.mod, "keep-statusbar", "statusbar block mounts keep-statusbar");
+    assert.equal(Boolean(lNodes.statusbar?.hidden), false, "statusbar stays permanently visible (0 SIGWINCH)");
+    assert.equal(Number(lNodes.statusbar?.size?.px), 26, "statusbar has fixed 26px height");
     assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps work-stage and project-home");
     assert.equal(lNodes["work-content"]?.active, "work-stage", "work-content defaults to work-stage");
     assert.equal(lNodes["work-stage"]?.type, "column", "work-stage wraps work-stage-row and file-stage-bottom");
@@ -116,6 +110,8 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
       ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
       ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
+      ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],
+      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 36 }],
     ]) {
       assert.deepEqual(
         manifest.mods.find((m) => m.name === modName)?.manifest?.overlay,
@@ -178,7 +174,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
       .filter((d) => d.isDirectory() && d.name.startsWith("keep-"))
       .map((d) => d.name)
       .sort();
-    assert.equal(modDirs.length, 24, `27a: expected 24 keep-* mod dirs, got ${modDirs.length}`);
+    assert.equal(modDirs.length, 25, `27a: expected 25 keep-* mod dirs, got ${modDirs.length}`);
     assert.deepEqual(
       manifest.mods.map((m) => m.name).sort(),
       modDirs,

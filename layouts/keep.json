@@ -205,30 +205,6 @@
           }
         },
         {
-          "id": "work-strip",
-          "type": "stack",
-          "size": {
-            "px": 36
-          },
-          "active": "sub-tabs",
-          "children": [
-            {
-              "id": "sub-tabs",
-              "type": "block",
-              "content": {
-                "mod": "keep-subtabs"
-              }
-            },
-            {
-              "id": "banner",
-              "type": "block",
-              "content": {
-                "mod": "keep-banner"
-              }
-            }
-          ]
-        },
-        {
           "id": "work-body",
           "type": "row",
           "padding": 0,
@@ -418,6 +394,16 @@
               ]
             }
           ]
+        },
+        {
+          "id": "statusbar",
+          "type": "block",
+          "size": {
+            "px": 26
+          },
+          "content": {
+            "mod": "keep-statusbar"
+          }
         }
       ]
     }

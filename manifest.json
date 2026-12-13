@@ -29,8 +29,9 @@
         ]
       }
     },
-    { "name": "keep-subtabs", "manifest": { "place": "none" } },
-    { "name": "keep-banner", "manifest": { "place": "none" } },
+    { "name": "keep-subtabs", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 1, "height": 36 } } },
+    { "name": "keep-banner", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 1, "height": 36 } } },
+    { "name": "keep-statusbar", "manifest": { "place": "none" } },
     { "name": "keep-toast", "manifest": { "place": "none" } },
     { "name": "keep-dormant", "manifest": { "place": "none", "focusable": true } },
     { "name": "keep-panel-head", "manifest": { "place": "none" } },

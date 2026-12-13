@@ -552,8 +552,10 @@ export type KeepState = {
 
 export type GitAutoFetchOverride = { mode: "inherit" | "off" } | { mode: "custom"; minutes: number };
 export type SnoozeWakePolicy = "never" | "on_escalation";
+export type SubtabsPlacement = "auto" | "header" | "overlay";
 
 export type KeepSettings = Record<string, any> & {
+  subtabsPlacement?: SubtabsPlacement;
   sidebarAutoSettleOnMerge?: boolean;
   sidebarAutoSettleAfterDays?: any;
   sidebarAutoSettleKeepPullRequests?: boolean;

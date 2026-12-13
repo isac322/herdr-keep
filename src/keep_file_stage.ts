@@ -4,6 +4,9 @@ import { setShared, shared } from "herdr";
 
 export const FILE_STAGE_KEY = "keep.fileStage";
 export const SUBTAB_ORDER_KEY = "keep.subtabOrder";
+export const SUBTABS_RESOLVED_MODE_KEY = "keep.subtabsResolvedMode";
+export const SUBTABS_OVERLAY_OPEN_KEY = "keep.subtabsOverlayOpen";
+export const HEADER_BOUNDS_KEY = "keep.headerBounds";
 
 export type FileStageMode = "terminal_full" | "split" | "file_full";
 export type FileSplitAxis = "row" | "col";
@@ -21,8 +24,11 @@ export interface OpenFileTab {
 
 export interface ThreadFileStage {
   files: OpenFileTab[];
+  splitFiles: string[];
   activePath: string | null;
   activeMachine: string | null;
+  activeSplitPath: string | null;
+  activeSplitMachine: string | null;
   mode: FileStageMode;
   splitAxis: FileSplitAxis;
   focus: FileStageFocus;
@@ -59,8 +65,11 @@ export function basenameOfPath(filePath: string): string {
 export function emptyThreadFileStage(): ThreadFileStage {
   return {
     files: [],
+    splitFiles: [],
     activePath: null,
     activeMachine: null,
+    activeSplitPath: null,
+    activeSplitMachine: null,
     mode: "terminal_full",
     splitAxis: "row",
     focus: "terminal",
@@ -116,10 +125,34 @@ function normalizeThreadStage(raw: unknown): ThreadFileStage {
     ? files.find((f) => f.path === rawSecPath && (f.machine ?? null) === rawSecMachine) || null
     : null;
 
+  const validKeys = new Set(files.map((f) => fileTabKey(f.path, f.machine)));
+  const rawSplit = Array.isArray(r.splitFiles)
+    ? r.splitFiles.filter((x): x is string => typeof x === "string" && validKeys.has(x))
+    : [];
+  const splitFiles =
+    mode === "split" && rawSplit.length === 0 && activeHit
+      ? [fileTabKey(activeHit.path, activeHit.machine)]
+      : rawSplit;
+  const rawSplitPath = typeof r.activeSplitPath === "string" && r.activeSplitPath ? r.activeSplitPath : null;
+  const rawSplitMachine = typeof r.activeSplitMachine === "string" && r.activeSplitMachine ? r.activeSplitMachine : null;
+  const splitHit =
+    (rawSplitPath
+      ? files.find(
+          (f) =>
+            f.path === rawSplitPath &&
+            (f.machine ?? null) === rawSplitMachine &&
+            splitFiles.includes(fileTabKey(f.path, f.machine))
+        )
+      : null) ||
+    (splitFiles.length > 0 ? files.find((f) => splitFiles.includes(fileTabKey(f.path, f.machine))) || null : null);
+
   return {
     files,
+    splitFiles,
     activePath: activeHit?.path ?? null,
     activeMachine: activeHit?.machine ?? null,
+    activeSplitPath: splitHit?.path ?? null,
+    activeSplitMachine: splitHit?.machine ?? null,
     mode,
     splitAxis,
     focus,
@@ -236,10 +269,17 @@ export function openFileInStage(
   }
 
   let nextMode: FileStageMode = cur.mode;
-  const sw = entry.switchMode ?? "split_if_terminal";
+  const sw = entry.switchMode ?? "file_full";
   if (sw === "file_full") nextMode = "file_full";
   else if (sw === "split") nextMode = "split";
   else if (sw === "split_if_terminal" && cur.mode === "terminal_full") nextMode = "split";
+  const key = fileTabKey(entry.path, machine);
+  const nextSplitFiles =
+    nextMode === "split"
+      ? cur.splitFiles.includes(key)
+        ? cur.splitFiles
+        : [...cur.splitFiles, key]
+      : cur.splitFiles;
 
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : entry.focusFiles === false ? cur.focus : "files";
@@ -247,8 +287,11 @@ export function openFileInStage(
   return writeThreadFileStage(tabId, {
     ...cur,
     files,
+    splitFiles: nextSplitFiles,
     activePath: entry.path,
     activeMachine: machine,
+    activeSplitPath: nextMode === "split" ? entry.path : cur.activeSplitPath,
+    activeSplitMachine: nextMode === "split" ? machine : cur.activeSplitMachine,
     mode: nextMode,
     focus: nextFocus,
   });
@@ -287,13 +330,21 @@ export function activateFileTab(
   const hit = cur.files.find((f) => f.path === path && (f.machine ?? null) === (machine ?? null));
   if (!hit) return cur;
   const ensureVisible = options?.ensureVisible !== false;
-  const nextMode: FileStageMode = ensureVisible && cur.mode === "terminal_full" ? "split" : cur.mode;
+  const k = fileTabKey(hit.path, hit.machine);
+  const inSplit = cur.splitFiles.includes(k);
+  const nextMode: FileStageMode = inSplit
+    ? "split"
+    : ensureVisible
+      ? "file_full"
+      : cur.mode;
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : options?.focusFiles === false ? cur.focus : "files";
   return writeThreadFileStage(tabId, {
     ...cur,
     activePath: hit.path,
     activeMachine: hit.machine ?? null,
+    activeSplitPath: inSplit ? hit.path : cur.activeSplitPath,
+    activeSplitMachine: inSplit ? (hit.machine ?? null) : cur.activeSplitMachine,
     mode: nextMode,
     focus: nextFocus,
   });
@@ -335,11 +386,22 @@ export function closeFileTab(tabId: string, path: string, machine: string | null
     nextSecMachine = alt?.machine ?? null;
   }
   const nextCompare = cur.splitCompare && files.length >= 2;
+  const closedKey = fileTabKey(path, machine);
+  const nextSplitFiles = cur.splitFiles.filter((k) => k !== closedKey);
+  const nextMode: FileStageMode = cur.mode === "split" && nextSplitFiles.length === 0 ? "terminal_full" : cur.mode;
+  const nextSplitHit =
+    nextSplitFiles.length > 0
+      ? files.find((f) => nextSplitFiles.includes(fileTabKey(f.path, f.machine))) || null
+      : null;
   return writeThreadFileStage(tabId, {
     ...cur,
     files,
+    splitFiles: nextSplitFiles,
+    mode: nextMode,
     activePath: finalActivePath,
     activeMachine: finalActiveMachine,
+    activeSplitPath: nextSplitHit?.path ?? null,
+    activeSplitMachine: nextSplitHit?.machine ?? null,
     splitCompare: nextCompare,
     secondaryPath: nextSecPath,
     secondaryMachine: nextSecMachine,
@@ -432,6 +494,75 @@ export function setSecondaryFileTab(tabId: string, path: string, machine: string
   });
 }
 
+export function splitFileTab(
+  tabId: string,
+  path: string,
+  machine: string | null = null,
+  axis: FileSplitAxis = "row"
+): ThreadFileStage {
+  if (!tabId || !path) return getThreadFileStage(tabId);
+  const cur = getThreadFileStage(tabId);
+  const hit = cur.files.find((f) => f.path === path && (f.machine ?? null) === (machine ?? null));
+  if (!hit) return cur;
+  const k = fileTabKey(hit.path, hit.machine);
+  const splitFiles = cur.splitFiles.includes(k) ? cur.splitFiles : [...cur.splitFiles, k];
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    splitFiles,
+    activePath: hit.path,
+    activeMachine: hit.machine ?? null,
+    activeSplitPath: hit.path,
+    activeSplitMachine: hit.machine ?? null,
+    mode: "split",
+    splitAxis: axis,
+    focus: "files",
+  });
+}
+
+export function unsplitFileTab(tabId: string, path: string, machine: string | null = null): ThreadFileStage {
+  if (!tabId || !path) return getThreadFileStage(tabId);
+  const cur = getThreadFileStage(tabId);
+  const k = fileTabKey(path, machine);
+  const splitFiles = cur.splitFiles.filter((x) => x !== k);
+  const nextSplitHit =
+    splitFiles.length > 0 ? cur.files.find((f) => splitFiles.includes(fileTabKey(f.path, f.machine))) || null : null;
+  const nextMode: FileStageMode = splitFiles.length === 0 ? "file_full" : "split";
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    splitFiles,
+    activePath: path,
+    activeMachine: machine ?? null,
+    activeSplitPath: nextSplitHit?.path ?? null,
+    activeSplitMachine: nextSplitHit?.machine ?? null,
+    mode: nextMode,
+    focus: "files",
+  });
+}
+
+export function unsplitAllFileTabs(tabId: string): ThreadFileStage {
+  if (!tabId) return emptyThreadFileStage();
+  const cur = getThreadFileStage(tabId);
+  if (cur.splitFiles.length === 0 && cur.mode !== "split") return cur;
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    splitFiles: [],
+    activeSplitPath: null,
+    activeSplitMachine: null,
+    mode: "terminal_full",
+    focus: "terminal",
+  });
+}
+
+export function setHeaderSubtabsMode(mode: "header" | "overlay"): void {
+  if (shared(SUBTABS_RESOLVED_MODE_KEY) !== mode) {
+    setShared(SUBTABS_RESOLVED_MODE_KEY, mode);
+  }
+}
+
+export function getHeaderSubtabsMode(): "header" | "overlay" {
+  return shared(SUBTABS_RESOLVED_MODE_KEY) === "header" ? "header" : "overlay";
+}
+
 export function readSubtabOrderStore(): SubtabOrderStore {
   const raw = shared(SUBTAB_ORDER_KEY);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -503,5 +634,6 @@ export function fileStageSignature(stage: ThreadFileStage): string {
   const filesSig = stage.files
     .map((f) => `${f.machine || ""}:${f.path}:${f.line || 0}:${f.column || 0}:${f.revealNonce}:${f.preview ? 1 : 0}`)
     .join("|");
-  return `${stage.mode}:${stage.splitAxis}:${stage.focus}:${stage.activeMachine || ""}:${stage.activePath || ""}:${stage.splitCompare ? 1 : 0}:${stage.secondaryMachine || ""}:${stage.secondaryPath || ""}:${filesSig}`;
+  const splitSig = (stage.splitFiles || []).join(",");
+  return `${stage.mode}:${stage.splitAxis}:${stage.focus}:${stage.activeMachine || ""}:${stage.activePath || ""}:${stage.activeSplitMachine || ""}:${stage.activeSplitPath || ""}:${splitSig}:${stage.splitCompare ? 1 : 0}:${stage.secondaryMachine || ""}:${stage.secondaryPath || ""}:${filesSig}`;
 }

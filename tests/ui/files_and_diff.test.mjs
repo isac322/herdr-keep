@@ -1463,8 +1463,8 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           host.props = fvBottomM.props;
           return fvBottom.render(fvBottomM.cx);
         };
-        core.openFileInStage("tb1", { path: "/w/alpha.ts", name: "alpha.ts", preview: false });
-        core.openFileInStage("tb1", { path: "/w/beta.ts", name: "beta.ts", preview: false });
+        core.openFileInStage("tb1", { path: "/w/alpha.ts", name: "alpha.ts", preview: false, switchMode: "split" });
+        core.openFileInStage("tb1", { path: "/w/beta.ts", name: "beta.ts", preview: false, switchMode: "split" });
         syncChromeAndNodes();
         const rightTree1 = renderRight();
         assert.ok(findById(rightTree1, "keep-file-viewer-right")?.node);

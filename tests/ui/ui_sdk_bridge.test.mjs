@@ -1008,16 +1008,28 @@ describe("UI SDK primitives & QA bridge", () => {
       assert.equal(rAllowed.ok, true);
     }
 
-    // 4. keep-banner (hard assertion, no silent skip)
+    // 4. keep-banner (blocking daemon alert as frameless overlay)
+    {
+      const prevDs = drv.host.shared.get("keep.daemonStatus");
+      drv.host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+      const m = await track("keep-banner");
+      const snap = await assertSnap(m, "keep-banner", 1);
+      const recAct = snap.nodes.find((n) => n.actions.includes("click"));
+      assert.ok(recAct, "27b (keep-banner): must expose a clickable blocking banner action");
+      assert.equal((await m.act({ id: recAct.id, action: "click" })).ok, true);
+      drv.host.shared.set("keep.daemonStatus", prevDs);
+    }
+
+    // 4b. keep-statusbar (permanent 26px bottom bar with machine switch, PRs & non-blocking woke × notice)
     {
       drv.core.mutateState((d) => {
         d.sessions.tb1.wake = { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: drv.now() };
       });
-      const m = await track("keep-banner");
-      const snap = await assertSnap(m, "keep-banner", 1);
-      const wakeAct = snap.nodes.find((n) => n.actions.includes("click"));
-      assert.ok(wakeAct, "27b (keep-banner): must expose a clickable banner action");
-      assert.equal((await m.act({ id: wakeAct.id, action: "click" })).ok, true);
+      const m = await track("keep-statusbar");
+      const snap = await assertSnap(m, "keep-statusbar", 2);
+      const dismissAct = snap.nodes.find((n) => n.id === "sb-notice-dismiss");
+      assert.ok(dismissAct, "27b (keep-statusbar): must expose sb-notice-dismiss × icon button");
+      assert.equal((await m.act({ id: dismissAct.id, action: "click" })).ok, true);
       drv.core.mutateState((d) => {
         d.sessions.tb1.wake = null;
       });
@@ -1467,7 +1479,7 @@ describe("UI SDK primitives & QA bridge", () => {
       drv.host.layout.root = savedLayoutRoot;
     }
 
-    assert.equal(mountedMods.size, 24, `27b: covered ${mountedMods.size}/24 mods`);
+    assert.equal(mountedMods.size, 25, `27b: covered ${mountedMods.size}/25 mods`);
 
     // 120-thread warm FFI OFF (<30 gets, 0 sets) & ON snapshot/query perf (<1500ms)
     drv.host.spaces = Array.from({ length: 30 }, (_, pi) => ({

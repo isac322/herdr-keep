@@ -4455,7 +4455,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Unreachable peer omitted from machines & not transient is pruned"
     );
 
-    // not_installed peer selects banner in work-strip without layout.show/hide
+    // not_installed peer opens keep-banner frameless overlay without layout.show/hide
+    host.runs.length = 0;
     host.pushWsEvent({
       type: "event",
       event: "peer.status",
@@ -4470,11 +4471,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     await new Promise((r) => setTimeout(r, 25));
-    host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "banner"),
-      "syncHostChrome selects banner in work-strip when peer is not_installed"
+      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      "syncHostChrome opens keep-banner frameless overlay when peer is not_installed"
     );
     assert.equal(
       host.runs.some((r) => (r.cmd === "layout.show" || r.cmd === "layout.hide") && r.args?.id === "banner"),
@@ -4482,7 +4482,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "syncHostChrome never calls layout.show/hide on banner"
     );
 
-    host.layout.children[0].active = "banner";
+    host.runs.length = 0;
     host.pushWsEvent({
       type: "event",
       event: "peer.status",
@@ -4497,13 +4497,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     await new Promise((r) => setTimeout(r, 25));
-    host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some(
-        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
-      ),
-      "syncHostChrome selects sub-tabs in work-strip once peer is connected"
+      host.runs.some((r) => r.cmd === "overlay.close"),
+      "syncHostChrome closes keep-banner overlay once peer is connected"
     );
   } finally {
     core.stopDaemonSync({ disconnect: true });
@@ -4651,12 +4648,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.focused = { space: null, tab: null, pane: null };
     host.shared.set("keep.daemonPeers", []);
     host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+    globalThis.__keepLastBannerOverlaySig = "";
     host.layout.children[0].active = "sub-tabs";
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "banner"),
-      "syncHostChrome selects banner in work-strip on daemon_offline"
+      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      "syncHostChrome opens keep-banner frameless overlay on daemon_offline"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
@@ -4669,10 +4667,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some(
-        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
-      ),
-      "syncHostChrome selects sub-tabs in work-strip when recovered"
+      host.runs.some((r) => r.cmd === "overlay.close"),
+      "syncHostChrome closes keep-banner overlay when recovered"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
@@ -9301,11 +9297,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.resolveSubtabChildren("mbp/tb-rem").length > 0);
     host.runs.length = 0;
     core.syncHostChrome();
-    assert.ok(
-      host.runs.some(
-        (r) => r.cmd === "layout.select" && r.args?.stack === "work-strip" && r.args?.child === "sub-tabs"
-      ),
-      "syncHostChrome selects sub-tabs in work-strip via active-space tab fallback"
+    assert.equal(
+      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      false,
+      "syncHostChrome does not open keep-banner when no blocking issue exists"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),

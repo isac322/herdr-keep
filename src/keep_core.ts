@@ -98,6 +98,14 @@ import {
   setFileStageFocus,
   toggleFileSplitCompare,
   setSecondaryFileTab,
+  splitFileTab,
+  unsplitFileTab,
+  unsplitAllFileTabs,
+  setHeaderSubtabsMode,
+  getHeaderSubtabsMode,
+  SUBTABS_RESOLVED_MODE_KEY,
+  SUBTABS_OVERLAY_OPEN_KEY,
+  HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
   reorderSubtabs,
@@ -231,6 +239,14 @@ export {
   setFileStageFocus,
   toggleFileSplitCompare,
   setSecondaryFileTab,
+  splitFileTab,
+  unsplitFileTab,
+  unsplitAllFileTabs,
+  setHeaderSubtabsMode,
+  getHeaderSubtabsMode,
+  SUBTABS_RESOLVED_MODE_KEY,
+  SUBTABS_OVERLAY_OPEN_KEY,
+  HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
   reorderSubtabs,
@@ -2243,6 +2259,7 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "lastAgent",
   "rightPanelTab",
   "fileViewerSoftWrap",
+  "subtabsPlacement",
   "lastScratchMachine",
   "lastBrowsePathByMachine",
   "pinnedAgentsByMachine",
@@ -2427,6 +2444,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   lastAgent: null,
   rightPanelTab: "diff",
   fileViewerSoftWrap: true,
+  subtabsPlacement: "auto",
   lastScratchMachine: null,
   lastBrowsePathByMachine: {},
   pinnedAgentsByMachine: {},
@@ -2507,6 +2525,8 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   s.lastAgent = typeof r?.lastAgent === "string" && r.lastAgent.trim() ? r.lastAgent.trim() : null;
   s.rightPanelTab = r?.rightPanelTab === "files" || r?.rightPanelTab === "details" ? r.rightPanelTab : "diff";
   s.fileViewerSoftWrap = r?.fileViewerSoftWrap !== false;
+  s.subtabsPlacement =
+    r?.subtabsPlacement === "header" || r?.subtabsPlacement === "overlay" ? r.subtabsPlacement : "auto";
   s.lastScratchMachine =
     typeof r?.lastScratchMachine === "string" && r.lastScratchMachine.trim() ? r.lastScratchMachine.trim() : null;
   s.lastBrowsePathByMachine = cloneStringMap(r?.lastBrowsePathByMachine);
@@ -13206,6 +13226,16 @@ export async function refreshGitInfo(
   }
 }
 
+export function isBlockingBannerKind(kind: string | null | undefined): boolean {
+  return (
+    kind === "unauthorized" ||
+    kind === "incompatible" ||
+    kind === "disconnected" ||
+    kind === "peer_problem" ||
+    kind === "handoff_active"
+  );
+}
+
 export function syncHostChrome(
   stArg: KeepState | null = null,
   focusArg: Record<string, any> | null = null,
@@ -13224,14 +13254,31 @@ export function syncHostChrome(
   const allSpaces = spacesArg || spaces();
   const focusRes = reconcileFocusRetain(nextState, activeFocused, allSpaces, panesArg, termsArg);
   const bannerModel = resolveBannerViewModel(nextState, activeFocused, allSpaces, panesArg);
-  const bannerNeeded = Boolean(bannerModel.visible);
+  const blockingBannerNeeded = Boolean(bannerModel.visible && isBlockingBannerKind(bannerModel.kind));
+  const bannerNeeded = blockingBannerNeeded;
   const lTree = layout() as Record<string, any> | null | undefined;
-  const workStripNode = findLayoutNode(lTree?.root || lTree, "work-strip");
-  if (workStripNode) {
-    const desiredStripChild = bannerNeeded ? "banner" : "sub-tabs";
-    if (workStripNode.active !== desiredStripChild) {
-      run("layout.select", { stack: "work-strip", child: desiredStripChild });
+  const gChrome = globalThis as Record<string, any>;
+  // Never call layout.show/hide on sub-tabs or banner; critical blocking alerts use frameless window overlay!
+  const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number; height?: number } | null;
+  const wantBannerSig = blockingBannerNeeded
+    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}`
+    : "";
+  if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
+    gChrome.__keepLastBannerOverlaySig = wantBannerSig;
+    if (blockingBannerNeeded) {
+      run("mod.open", {
+        name: "keep-banner",
+        at: {
+          x: Math.round(hb?.x ?? 312),
+          y: Math.round(hb?.y ?? 46),
+          width: Math.max(320, Math.round(hb?.width ?? 960)),
+          height: 36,
+        },
+      });
+    } else if (gChrome.__keepBannerOverlayWasOpen) {
+      run("overlay.close", {});
     }
+    gChrome.__keepBannerOverlayWasOpen = blockingBannerNeeded;
   }
   let homeOpen = Boolean(nextState.ui?.projectHomeKey);
   const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);

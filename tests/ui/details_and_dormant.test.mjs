@@ -41,16 +41,17 @@ describe("Banner, details & AgentInfo.since timing", () => {
         );
         host.shared.set("keep.daemonStatus", savedDaemonSt5);
 
-        // 5c) transient fallback when unloaded=true before keep-dormant mounts still shows banner-resume-keep & banner-primary-act
+        // 5c) non-blocking settled notice lives in keep-statusbar (not blocking keep-banner)
         host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
-        const tree = view.render(cx);
-        clickElement(tree, "banner-resume-keep");
-        clickElement(tree, "banner-primary-act");
+        assert.equal(collectIds(view.render(cx)).includes("banner-primary-act"), false, "non-blocking settled does not open keep-banner");
+        const { view: sb5View, cx: sb5Cx } = mountView("keep-statusbar");
+        clickElement(sb5View.render(sb5Cx), "sb-notice-unsettle");
         host.panes = [...savedPanes5];
 
-        // 5d) live snoozed thread shows keep-banner; dormant snoozed thread suppresses keep-banner & renders countdown + Wake & Resume in keep-dormant
+        // 5d) live snoozed thread shows wake notice in keep-statusbar
         host.focused = { space: "sp1", tab: "tb4", pane: "p4" };
-        clickElement(view.render(cx), "banner-primary-act");
+        clickElement(sb5View.render(sb5Cx), "sb-notice-wake");
+        sb5View.close?.();
 
         // Reset tb4 snooze for dormant snooze check (clear outbox wake patch first)
         host.shared.set("keep.rpcOutbox", []);

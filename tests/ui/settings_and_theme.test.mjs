@@ -152,7 +152,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       assert.equal(textStr(bnM), "", "keep-banner hides settled duplicate over keep-dormant pane");
       const prevPanesKo = host.panes;
       host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
-      assert.ok(textStr(bnM).includes("정리됨"), "keep-banner renders Korean settled thread banner when connected");
+      const stBarM = mountView("keep-statusbar");
+      assert.ok(textStr(stBarM).includes("정리됨"), "keep-statusbar renders Korean settled thread notice when connected");
+      stBarM.view.close?.();
       host.panes = prevPanesKo;
       host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
 
