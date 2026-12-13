@@ -43,8 +43,8 @@ use crate::workers::handoff::{HandoffManager, StartParamsInput};
 use crate::workers::reconciler::{
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_session_locked, sync_tab_name_in_doc_value, unload_local_session_locked,
-    CompoundResumeSpec, DeleteSessionError, ResumeError, TabLiveSummary,
+    resume_local_session_locked, unload_local_session_locked, CompoundResumeSpec,
+    DeleteSessionError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
     remove_worktree_guarded, run_storage_cleanup, spawn_background_loop,
@@ -2182,10 +2182,18 @@ impl Hub {
                     if let Ok(outcome) = self
                         .core_client
                         .update_herdr_app_doc(|existed, val| {
-                            Ok((
-                                (),
-                                existed && sync_tab_name_in_doc_value(val, &tid_s, &name_s),
-                            ))
+                            if !existed {
+                                return Ok((
+                                    crate::domain::doc_canonical::RenameOutcome::Missing,
+                                    false,
+                                ));
+                            }
+                            let res = crate::domain::doc_canonical::sync_tab_name_canonical(
+                                val, &tid_s, &name_s,
+                            );
+                            let changed =
+                                matches!(res, crate::domain::doc_canonical::RenameOutcome::Applied);
+                            Ok((res, changed))
                         })
                         .await
                     {

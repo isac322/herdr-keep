@@ -3988,7 +3988,6 @@ pub(crate) fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
     }
 }
 
-
 fn build_pane_layout_node(
     node: &Value,
     pane_to_slot: &HashMap<String, usize>,

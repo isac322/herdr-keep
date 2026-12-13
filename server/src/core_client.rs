@@ -1293,8 +1293,29 @@ impl CoreClient {
     }
 
     pub async fn update_herdr_app_doc_for_core<F, R>(
-    pub async fn update_herdr_app_doc_detailed<F, R>(
         &self,
+        expected_core_id: Option<&str>,
+        mutator: F,
+    ) -> Result<R, String>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed_for_core(expected_core_id, mutator)
+            .await
+            .map_err(DocUpdateError::into_message)
+    }
+
+    pub async fn update_herdr_app_doc_detailed<F, R>(&self, mutator: F) -> Result<R, DocUpdateError>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed_for_core(None, mutator)
+            .await
+    }
+
+    pub async fn update_herdr_app_doc_detailed_for_core<F, R>(
+        &self,
+        expected_core_id: Option<&str>,
         mut mutator: F,
     ) -> Result<R, DocUpdateError>
     where

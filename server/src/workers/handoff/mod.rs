@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
+use crate::domain::doc_canonical::{rollback_detach_owned_tab, AttachOutcome};
 use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
 use crate::domain::DomainError;
 use crate::hub::{Hub, RpcErr};
@@ -3671,7 +3672,70 @@ impl HandoffManager {
                 detach_ok = false;
                 rb_errs.push(format!("detach target tab from doc: {}", e));
             }
-            let guard = hub.tab_locks.lock(t_tab).await;
+        }
+        let mut terminal_cleared = true;
+        if detach_ok {
+            if let Some(tid_term) = &rb.spawned_terminal {
+                match hub
+                    .core_client
+                    .referenced_doc_terminals_with_core(rb.spawned_core_id.as_deref())
+                    .await
+                {
+                    Ok((conn_cid, _, referenced)) => {
+                        if referenced.contains(tid_term.as_str()) {
+                            terminal_cleared = false;
+                            rb_errs.push(format!(
+                                "target terminal {} still referenced in doc after detach; deferred cleanup",
+                                tid_term
+                            ));
+                        } else {
+                            let owner_cid = rb.spawned_core_id.as_deref().or(conn_cid.as_deref());
+                            if let Err(e) = hub
+                                .core_client
+                                .kill_terminal_for_core(tid_term, owner_cid)
+                                .await
+                            {
+                                let msg = e.to_string();
+                                if !is_already_gone_error(&msg) {
+                                    terminal_cleared = false;
+                                    rb_errs.push(format!(
+                                        "kill target terminal {}: {}",
+                                        tid_term, msg
+                                    ));
+                                }
+                            }
+                            if let Err(e) = hub
+                                .core_client
+                                .rm_terminal_for_core(tid_term, owner_cid)
+                                .await
+                            {
+                                let msg = e.to_string();
+                                if !is_already_gone_error(&msg) {
+                                    terminal_cleared = false;
+                                    rb_errs
+                                        .push(format!("rm target terminal {}: {}", tid_term, msg));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Fail closed: never kill an unverified terminal on lookup error or CoreMismatch.
+                        terminal_cleared = false;
+                        rb_errs.push(format!(
+                            "verify terminal {} ownership before kill failed: {}",
+                            tid_term, e
+                        ));
+                    }
+                }
+            }
+        }
+        if !detach_ok || !terminal_cleared {
+            return Err(RpcErr::internal_error(format!(
+                "Rollback deferred to preserve live attachment/ownership: {}",
+                rb_errs.join("; ")
+            )));
+        }
+        if let (Some(t_tab), Some(guard)) = (&rb.target_tab_id, &target_guard) {
             if let Err(e) = hub
                 .coordinator
                 .delete_session_locked(guard, t_tab, false)
