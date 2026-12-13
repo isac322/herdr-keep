@@ -1643,6 +1643,21 @@ export default class KeepFileViewer extends View {
                 })
               )
             )
+            .child(
+              zedIconBtn(c, {
+                id: `fv-stage-mode-toggle-${mySlot}`,
+                icon: isFull ? "panel-right" : "arrow-up-right",
+                tip: isFull ? t("files.splitView") : t("files.fullView"),
+                active: !isFull,
+                size: 24,
+                iconSize: 13,
+                onClick: (_ev, c2) => {
+                  setFileStageMode(tabId, isFull ? "split" : "file_full");
+                  if (!isFull) this.focusHandle?.focus();
+                  c2.notify();
+                },
+              })
+            )
         );
 
       // 3. Optional inline Find Bar

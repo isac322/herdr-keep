@@ -2260,6 +2260,7 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "rightPanelTab",
   "fileViewerSoftWrap",
   "subtabsPlacement",
+  "fileOpenMode",
   "lastScratchMachine",
   "lastBrowsePathByMachine",
   "pinnedAgentsByMachine",
@@ -2445,6 +2446,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   rightPanelTab: "diff",
   fileViewerSoftWrap: true,
   subtabsPlacement: "auto",
+  fileOpenMode: "full",
   lastScratchMachine: null,
   lastBrowsePathByMachine: {},
   pinnedAgentsByMachine: {},
@@ -2527,6 +2529,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   s.fileViewerSoftWrap = r?.fileViewerSoftWrap !== false;
   s.subtabsPlacement =
     r?.subtabsPlacement === "header" || r?.subtabsPlacement === "overlay" ? r.subtabsPlacement : "auto";
+  s.fileOpenMode = r?.fileOpenMode === "split" ? "split" : "full";
   s.lastScratchMachine =
     typeof r?.lastScratchMachine === "string" && r.lastScratchMachine.trim() ? r.lastScratchMachine.trim() : null;
   s.lastBrowsePathByMachine = cloneStringMap(r?.lastBrowsePathByMachine);

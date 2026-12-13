@@ -1360,19 +1360,36 @@ export default class KeepHeader extends View {
                     .id("hdr-await-wrap")
                     .mr(4)
                     .child(
-                      zedIconBtn(c, {
-                        id: "hdr-await-children",
-                        icon: "hourglass",
-                        tip: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-                        bg: c.raised,
-                        color: c.working,
-                        hoverBg: c.workingSurface,
-                        active: Boolean(info.isAwaitingChildren),
-                        activeBg: c.workingSurface,
-                        activeColor: c.working,
-                        activeUnderline: c.working,
-                        onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
-                      })
+                      zedInteractive(
+                        h_flex()
+                          .h(28)
+                          .px(8)
+                          .gap(5)
+                          .items_center()
+                          .bg(info.isAwaitingChildren ? c.workingSurface : c.raised)
+                          .border_1()
+                          .border_color(c.working)
+                          .hover((sh) => sh.bg(c.workingSurface))
+                          .tooltip(info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"))
+                          .child(svg(I("hourglass")).w(12).h(12).flex_none().text_color(c.working))
+                          .when(hdrW >= 820, (b) =>
+                            b.child(
+                              div()
+                                .text_size(UI.fsSub)
+                                .font_semibold()
+                                .text_color(c.working)
+                                .child(
+                                  info.isAwaitingChildren ? t("header.returnToActive") : t("header.moveToWorking")
+                                )
+                            )
+                          ),
+                        {
+                          id: "hdr-await-children",
+                          role: "button",
+                          label: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+                          onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
+                        }
+                      )
                     )
                 )
               )

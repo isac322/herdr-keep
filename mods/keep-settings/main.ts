@@ -2310,6 +2310,35 @@ export default class KeepSettings extends View {
                   : null,
             }
           )
+        )
+        .child(
+          this.row(
+            c,
+            "set-file-open-mode",
+            t("settings.fileOpenModeTitle"),
+            t("settings.fileOpenModeDesc"),
+            zedSeg(
+              c,
+              "set-file-open-mode-seg",
+              [
+                { value: "full", label: t("settings.fileOpenModeFull") },
+                { value: "split", label: t("settings.fileOpenModeSplit") },
+              ],
+              s.fileOpenMode === "split" ? "split" : "full",
+              (v: string) =>
+                updateSettings({
+                  fileOpenMode: v === "split" ? "split" : "full",
+                })
+            ),
+            {
+              modified: (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode,
+              highlightNeeds: hl,
+              resetAction:
+                (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode
+                  ? () => resetSettingKey("fileOpenMode")
+                  : null,
+            }
+          )
         ),
     });
 

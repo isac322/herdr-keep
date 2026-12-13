@@ -274,12 +274,21 @@ export function openFileInStage(
   else if (sw === "split") nextMode = "split";
   else if (sw === "split_if_terminal" && cur.mode === "terminal_full") nextMode = "split";
   const key = fileTabKey(entry.path, machine);
-  const nextSplitFiles =
-    nextMode === "split"
-      ? cur.splitFiles.includes(key)
-        ? cur.splitFiles
-        : [...cur.splitFiles, key]
-      : cur.splitFiles;
+  let nextSplitFiles = cur.splitFiles;
+  let nextActiveSplitPath = cur.activeSplitPath;
+  let nextActiveSplitMachine = cur.activeSplitMachine;
+  if (nextMode === "split") {
+    if (!nextSplitFiles.includes(key)) nextSplitFiles = [...nextSplitFiles, key];
+    nextActiveSplitPath = entry.path;
+    nextActiveSplitMachine = machine;
+  } else if (nextMode === "file_full" && nextSplitFiles.includes(key)) {
+    nextSplitFiles = nextSplitFiles.filter((k) => k !== key);
+    if (nextActiveSplitPath === entry.path && (nextActiveSplitMachine ?? null) === machine) {
+      const rem = files.find((f) => nextSplitFiles.includes(fileTabKey(f.path, f.machine))) || null;
+      nextActiveSplitPath = rem?.path ?? null;
+      nextActiveSplitMachine = rem?.machine ?? null;
+    }
+  }
 
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : entry.focusFiles === false ? cur.focus : "files";
@@ -290,8 +299,8 @@ export function openFileInStage(
     splitFiles: nextSplitFiles,
     activePath: entry.path,
     activeMachine: machine,
-    activeSplitPath: nextMode === "split" ? entry.path : cur.activeSplitPath,
-    activeSplitMachine: nextMode === "split" ? machine : cur.activeSplitMachine,
+    activeSplitPath: nextActiveSplitPath,
+    activeSplitMachine: nextActiveSplitMachine,
     mode: nextMode,
     focus: nextFocus,
   });
@@ -438,8 +447,52 @@ export function setFileStageMode(tabId: string, mode: FileStageMode): ThreadFile
   const cur = getThreadFileStage(tabId);
   const effective: FileStageMode = cur.files.length === 0 ? "terminal_full" : mode;
   const focus: FileStageFocus = effective === "terminal_full" ? "terminal" : "files";
-  if (cur.mode === effective && cur.focus === focus) return cur;
-  return writeThreadFileStage(tabId, { ...cur, mode: effective, focus });
+
+  let splitFiles = cur.splitFiles;
+  let activeSplitPath = cur.activeSplitPath;
+  let activeSplitMachine = cur.activeSplitMachine;
+  let activePath = cur.activePath;
+  let activeMachine = cur.activeMachine;
+
+  if (effective === "split" && splitFiles.length === 0 && cur.files.length > 0) {
+    const target =
+      cur.files.find((f) => f.path === cur.activePath && (f.machine ?? null) === cur.activeMachine) || cur.files[0];
+    splitFiles = [fileTabKey(target.path, target.machine)];
+    activeSplitPath = target.path;
+    activeSplitMachine = target.machine ?? null;
+  } else if (effective === "file_full" && splitFiles.length > 0) {
+    const activeSplit =
+      cur.files.find((f) => f.path === cur.activeSplitPath && (f.machine ?? null) === cur.activeSplitMachine) ||
+      cur.files.find((f) => splitFiles.includes(fileTabKey(f.path, f.machine))) ||
+      null;
+    splitFiles = [];
+    activeSplitPath = null;
+    activeSplitMachine = null;
+    if (activeSplit) {
+      activePath = activeSplit.path;
+      activeMachine = activeSplit.machine ?? null;
+    }
+  }
+
+  if (
+    cur.mode === effective &&
+    cur.focus === focus &&
+    splitFiles === cur.splitFiles &&
+    activeSplitPath === cur.activeSplitPath &&
+    activePath === cur.activePath
+  ) {
+    return cur;
+  }
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    mode: effective,
+    focus,
+    splitFiles,
+    activeSplitPath,
+    activeSplitMachine,
+    activePath,
+    activeMachine,
+  });
 }
 
 export function setFileSplitAxis(tabId: string, axis: FileSplitAxis): ThreadFileStage {

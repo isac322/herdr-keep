@@ -55,13 +55,17 @@ export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> 
 
   // Route non-directory terminal file links into the Option 1 main file stage when present.
   if (fileStageNode && targetTabId && target && !target.dir) {
+    const openSwitchMode =
+      (shared("keep.settings") as Record<string, unknown> | null)?.fileOpenMode === "split"
+        ? "split_if_terminal"
+        : "file_full";
     const stage = openFileInStage(targetTabId, {
       path: target.path,
       machine: target.machine,
       line: target.line,
       column: target.column,
       preview: false,
-      switchMode: "split_if_terminal",
+      switchMode: openSwitchMode,
       focusFiles: true,
     });
     const showNodeId = stage.mode === "split" && stage.splitAxis === "col" ? "file-stage-bottom" : "file-stage";
