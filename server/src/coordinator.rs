@@ -489,6 +489,7 @@ mod tests {
             updated_at: 100,
             last_activity_at: 100,
             shelf_state: "active".into(),
+            activated_at: None,
             pinned_at: None,
             settled_at: None,
             settled_reason: None,

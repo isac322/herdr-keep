@@ -1640,32 +1640,48 @@ async fn evaluate_deadlines_inner(
                 let Some((mut cur_m, _)) = store.get_session(&tab.id).ok().flatten() else {
                     continue;
                 };
-                // The pre-lock summary can predate a push the reconciler recorded since (ingest takes this
-                // lock) or a PR the poller saw reopen (its writes take it too), so decide on PRs only from the
-                // tab's rows re-read under the lock: a PR settle needs them all still finished, and an inactive
-                // settle that keeps sessions with an open PR needs none open.
-                let can_auto_settle = (pr_settle_reason.is_some() || days_settle_due)
-                    && !forest.read().await.has_pending_child_failure(&tab.id);
-                let tab_summary =
-                    if can_auto_settle && (pr_settle_reason.is_some() || policy.keep_open_prs) {
-                        let rows: Vec<_> = store
-                            .list_pending_prs()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|r| r.tab_id == tab.id)
-                            .collect();
-                        summarize_pending(&rows, now).remove(&tab.id)
+                // Re-read runtime and recompute idle-days eligibility under the tab lock:
+                // the pre-lock snapshot can predate an intervening wake/unsettle/activity update,
+                // a push the reconciler recorded, or a PR the poller saw reopen.
+                let cur_rt = forest.read().await.live_runtime_for_tab(&tab.id);
+                let cur_is_busy = cur_rt.has_busy_pane || cur_rt.children.has_active;
+                let has_child_failure = cur_rt.has_pending_child_failure;
+                let locked_days_due = if !cur_is_busy && !has_child_failure {
+                    match cur_m.idle_settle_due_at(&policy) {
+                        Some(due) if due <= now => true,
+                        Some(due) => {
+                            push_dl(due);
+                            false
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                let pr_candidate = pr_settle_reason.is_some() && !cur_is_busy && !has_child_failure;
+                let (tab_summary, pr_lookup_failed) =
+                    if pr_candidate || (locked_days_due && policy.keep_open_prs) {
+                        match store.list_pending_prs() {
+                            Ok(all_rows) => {
+                                let rows: Vec<_> = all_rows
+                                    .into_iter()
+                                    .filter(|r| r.tab_id == tab.id)
+                                    .collect();
+                                (summarize_pending(&rows, now).remove(&tab.id), false)
+                            }
+                            Err(_) => (None, true),
+                        }
                     } else {
-                        None
+                        (None, false)
                     };
-                let pr_settle_reason = if pr_settle_reason.is_some() {
+                let pr_settle_reason = if pr_candidate {
                     tab_summary.as_ref().and_then(pr_settle_reason_of)
                 } else {
                     None
                 };
-                let days_settle_due = can_auto_settle
-                    && days_settle_due
-                    && !(policy.keep_open_prs && tab_summary.as_ref().is_some_and(|p| p.open));
+                let days_settle_due = locked_days_due
+                    && !(policy.keep_open_prs
+                        && (pr_lookup_failed || tab_summary.as_ref().is_some_and(|p| p.open)));
 
                 // 1. Wake snoozed sessions (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
                 if cur_m.is_snooze_expired(now) {
@@ -1776,7 +1792,7 @@ async fn evaluate_deadlines_inner(
                 }
 
                 // 4. Headless idle unload
-                match cur_m.unload_eligibility(&rt, &policy, now) {
+                match cur_m.unload_eligibility(&cur_rt, &policy, now) {
                     UnloadEligibility::Due => {
                         if let Ok(Some(applied)) = unload_local_session_locked(
                             &tab_guard,
@@ -5506,5 +5522,163 @@ mod tests {
         recover_interrupted_worktree_quarantines(&store);
         assert!(!wt_partial.exists());
         assert!(store.list_worktree_quarantines().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn snooze_expired_and_manual_unsettle_survive_immediate_scheduler_repass() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(32)));
+        let mut patch = Map::new();
+        patch.insert("unloadSettledWhenIdle".into(), Value::Bool(false));
+        patch.insert("sidebarAutoSettleOnMerge".into(), Value::Bool(false));
+        patch.insert("sidebarAutoSettleAfterDays".into(), json!(1));
+        store.update_settings_patch(&patch).expect("settings");
+
+        let tab = |id: &str, term: &str| json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": { "terminal": term } } });
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                tab("tb-snz", "t-snz"), tab("tb-stl", "t-stl")
+            ] }] }),
+            vec![
+                json!({ "address": "t-snz", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-stl", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        let two_days_ago = now - 2 * 86_400_000;
+
+        // Tab 1: live snoozed thread with 2-day-old last_activity_at whose snooze just expired.
+        let mut r_snz = seed_row("tb-snz", two_days_ago);
+        r_snz.shelf_state = "snoozed".into();
+        r_snz.activated_at = None;
+        r_snz.snoozed_at = Some(now - 3 * 3_600_000);
+        r_snz.snoozed_until = Some(now - 500);
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(r_snz))
+            .unwrap();
+
+        // Tab 2: settled thread with 2-day-old last_activity_at.
+        let mut r_stl = seed_row("tb-stl", two_days_ago);
+        r_stl.shelf_state = "settled".into();
+        r_stl.activated_at = None;
+        r_stl.settled_at = Some(now - 60_000);
+        r_stl.settled_reason = Some("inactive".into());
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(r_stl))
+            .unwrap();
+
+        // Manually unsettle tb-stl before running scheduler.
+        coordinator
+            .apply(
+                "tb-stl",
+                MutationPolicy::ExistingOnly,
+                &TransitionCtx {
+                    now_ms: now,
+                    working_hysteresis_ms: 0,
+                    snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::OnEscalation,
+                },
+                |_| {
+                    Ok((
+                        None,
+                        SessionEvent::Settle {
+                            settled: false,
+                            reason: None,
+                            live_activity: None,
+                            live_turn: None,
+                            children_active: false,
+                            child_baseline: std::collections::BTreeMap::new(),
+                        },
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+
+        // Pass 1: wakes tb-snz, keeps tb-stl Active.
+        evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+        // Pass 2 immediately after: MUST NOT re-settle either tb-snz or tb-stl.
+        evaluate_deadlines_with_ctx(&coordinator, &core_client, dir.path(), None).await;
+
+        let (snz_after, _) = store.get_session("tb-snz").unwrap().unwrap();
+        let snz_row = snz_after.to_persisted_row();
+        assert_eq!(snz_row.shelf_state, "active");
+        assert!(
+            snz_row.wake.is_some(),
+            "woke signal must survive subsequent scheduler passes"
+        );
+        assert_eq!(snz_after.last_activity_at(), two_days_ago);
+
+        let (stl_after, _) = store.get_session("tb-stl").unwrap().unwrap();
+        let stl_row = stl_after.to_persisted_row();
+        assert_eq!(stl_row.shelf_state, "active");
+        assert_eq!(stl_after.last_activity_at(), two_days_ago);
+    }
+
+    #[tokio::test]
+    async fn scheduler_rechecks_idle_deadline_under_tab_lock_against_intervening_reactivation() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let coordinator = Arc::new(make_coord(Arc::clone(&store), Some(EventBus::new(32))));
+        let mut patch = Map::new();
+        patch.insert("unloadSettledWhenIdle".into(), Value::Bool(false));
+        patch.insert("sidebarAutoSettleOnMerge".into(), Value::Bool(false));
+        patch.insert("sidebarAutoSettleAfterDays".into(), json!(1));
+        store.update_settings_patch(&patch).expect("settings");
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                { "id": "tb-race", "name": "race", "root": { "id": "p-race", "type": "block", "content": { "terminal": "t-race" } } }
+            ] }] }),
+            vec![
+                json!({ "address": "t-race", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        let two_days_ago = now - 2 * 86_400_000;
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(seed_row(
+                "tb-race",
+                two_days_ago,
+            )))
+            .unwrap();
+
+        let tab_locks = coordinator.tab_locks();
+
+        // Hold the tab lock while evaluate_deadlines_with_ctx reads the stale pre-lock snapshot.
+        let guard = tab_locks.lock("tb-race").await;
+        let eval_task = {
+            let coordinator = Arc::clone(&coordinator);
+            let core_client = core_client.clone();
+            let app_home = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                evaluate_deadlines_with_ctx(&coordinator, &core_client, &app_home, None).await
+            })
+        };
+
+        // Yield so evaluate_deadlines_with_ctx computes the stale pre-lock deadline and blocks on tab_locks.lock().
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // While holding the lock, simulate an intervening settle + unsettle (fresh activated_at = now).
+        let mut reactivated = seed_row("tb-race", two_days_ago);
+        reactivated.activated_at = Some(now);
+        store
+            .upsert_session(&SessionAggregate::from_persisted_row(reactivated))
+            .unwrap();
+        drop(guard);
+
+        eval_task.await.unwrap();
+        let (after, _) = store.get_session("tb-race").unwrap().unwrap();
+        assert_eq!(
+            after.to_persisted_row().shelf_state,
+            "active",
+            "scheduler must recompute idle deadline under tab lock and not settle a newly reactivated session"
+        );
     }
 }

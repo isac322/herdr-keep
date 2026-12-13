@@ -550,7 +550,9 @@ impl ActivityState {
 /// Child baselines only exist inside `Settled` and `Snoozed` variants by construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shelf {
-    Active,
+    Active {
+        activated_at: i64,
+    },
     Pinned {
         pinned_at: i64,
     },
@@ -575,11 +577,20 @@ pub enum Shelf {
 impl Shelf {
     pub fn as_wire(&self) -> &'static str {
         match self {
-            Self::Active => "active",
+            Self::Active { .. } => "active",
             Self::Pinned { .. } => "pinned",
             Self::Settled { .. } => "settled",
             Self::Snoozed { .. } => "snoozed",
             Self::Archived { .. } => "archived",
+        }
+    }
+
+    /// Transition into `Shelf::Active` stamping `activated_at = now` only when entering
+    /// from another shelf. Preserves the existing `activated_at` on `Active -> Active` so
+    /// clearing a wake signal or repeating a no-op unsettle/wake never renews the idle window.
+    pub fn activate(&mut self, now: i64) {
+        if !matches!(self, Self::Active { .. }) {
+            *self = Self::Active { activated_at: now };
         }
     }
 }
@@ -805,6 +816,8 @@ pub struct StoredSessionRow {
     pub updated_at: i64,
     pub last_activity_at: i64,
     pub shelf_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at: Option<i64>,
     pub pinned_at: Option<i64>,
     pub settled_at: Option<i64>,
     pub settled_reason: Option<String>,
@@ -886,7 +899,9 @@ impl SessionAggregate {
             created_at: now_ms,
             updated_at: now_ms,
             last_activity_at: now_ms,
-            shelf: Shelf::Active,
+            shelf: Shelf::Active {
+                activated_at: now_ms,
+            },
             dormancy: Dormancy::Live,
             awaiting_children_since: None,
             activity: PersistedActivity::default(),
@@ -917,6 +932,9 @@ impl SessionAggregate {
         let mut s = Self::new_default(tab_id, now_ms);
         s.space_id = space_id.to_string();
         s.last_activity_at = last_activity_at;
+        s.shelf = Shelf::Active {
+            activated_at: last_activity_at,
+        };
         s.activity.working_since = activity.working_since();
         s.activity.state = activity;
         s.attention.last_turn = last_turn;
@@ -964,7 +982,9 @@ impl SessionAggregate {
             "pinned" => Shelf::Pinned {
                 pinned_at: row.pinned_at.unwrap_or(now_fallback),
             },
-            _ => Shelf::Active,
+            _ => Shelf::Active {
+                activated_at: row.activated_at.unwrap_or(row.last_activity_at),
+            },
         };
 
         let dormancy = if row.dormant {
@@ -976,7 +996,7 @@ impl SessionAggregate {
         };
 
         let wake = match shelf {
-            Shelf::Active => row.wake,
+            Shelf::Active { .. } => row.wake,
             _ => None,
         };
 
@@ -999,7 +1019,7 @@ impl SessionAggregate {
         };
 
         let awaiting_children_since = match (&shelf, &dormancy) {
-            (Shelf::Active, Dormancy::Live)
+            (Shelf::Active { .. }, Dormancy::Live)
                 if !matches!(
                     activity_state,
                     ActivityState::Working { .. }
@@ -1064,6 +1084,7 @@ impl SessionAggregate {
 
     pub fn to_persisted_row(&self) -> StoredSessionRow {
         let (
+            activated_at,
             pinned_at,
             settled_at,
             settled_reason,
@@ -1073,16 +1094,35 @@ impl SessionAggregate {
             archived_at,
             child_baseline,
         ) = match &self.shelf {
-            Shelf::Active => (None, None, None, None, None, None, None, None),
-            Shelf::Pinned { pinned_at } => {
-                (Some(*pinned_at), None, None, None, None, None, None, None)
-            }
+            Shelf::Active { activated_at } => (
+                Some(*activated_at),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Shelf::Pinned { pinned_at } => (
+                None,
+                Some(*pinned_at),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             Shelf::Settled {
                 settled_at,
                 reason,
                 anchor,
                 child_baseline,
             } => (
+                None,
                 None,
                 Some(*settled_at),
                 Some(reason.clone()),
@@ -1101,6 +1141,7 @@ impl SessionAggregate {
                 None,
                 None,
                 None,
+                None,
                 anchor.map(|a| a.as_wire().to_string()),
                 Some(*snoozed_at),
                 Some(*until_ms),
@@ -1111,6 +1152,7 @@ impl SessionAggregate {
                 archived_at,
                 settled_at,
             } => (
+                None,
                 None,
                 Some(*settled_at),
                 Some("manual".to_string()),
@@ -1136,6 +1178,7 @@ impl SessionAggregate {
             updated_at: self.updated_at,
             last_activity_at: self.last_activity_at,
             shelf_state: self.shelf.as_wire().to_string(),
+            activated_at,
             pinned_at,
             settled_at,
             settled_reason,
@@ -1342,7 +1385,19 @@ impl SessionAggregate {
     }
 
     pub fn is_auto_settle_eligible(&self) -> bool {
-        matches!(self.shelf, Shelf::Active)
+        matches!(self.shelf, Shelf::Active { .. })
+    }
+
+    /// Timestamp when an idle `Active` session becomes eligible for `inactive` auto-settle.
+    /// Symmetric with `unload_eligibility`: takes `activated_at.max(last_activity_at) + N days`,
+    /// so returning to `Active` (unsettle, wake, snooze expiry, unpin, unarchive, auto-wake)
+    /// grants a fresh N-day window without mutating `last_activity_at`.
+    pub fn idle_settle_due_at(&self, cfg: &SessionAutomationPolicy) -> Option<i64> {
+        let Shelf::Active { activated_at } = self.shelf else {
+            return None;
+        };
+        let days = cfg.auto_settle_days?;
+        Some(activated_at.max(self.last_activity_at) + days * 86_400_000)
     }
 
     pub fn is_own_working_effective(&self, rt: &LiveRuntime) -> bool {
@@ -1353,7 +1408,7 @@ impl SessionAggregate {
     }
 
     pub fn is_awaiting_children_active(&self, rt: &LiveRuntime) -> bool {
-        matches!(self.shelf, Shelf::Active)
+        matches!(self.shelf, Shelf::Active { .. })
             && !self.is_dormant()
             && self.awaiting_children_since.is_some()
             && !self.is_own_working_effective(rt)
@@ -1435,9 +1490,8 @@ impl SessionAggregate {
         }
 
         // 3. Auto-settle by idle days
-        if !pr_settle_ready && self.is_auto_settle_eligible() && !is_busy {
-            if let Some(days) = cfg.auto_settle_days {
-                let due = self.last_activity_at + days * 86_400_000;
+        if !pr_settle_ready && !is_busy {
+            if let Some(due) = self.idle_settle_due_at(cfg) {
                 out.auto_settle_days_at = Some(due);
                 if due <= now_ms {
                     out.days_settle_due = !(cfg.keep_open_prs && pending_open_pr);
@@ -1582,18 +1636,20 @@ impl SessionAggregate {
 
         let primary_attention = match &self.shelf {
             Shelf::Archived { .. } | Shelf::Settled { .. } | Shelf::Snoozed { .. } => None,
-            Shelf::Active | Shelf::Pinned { .. } => match (activity_candidate, wake_candidate) {
-                (Some(act), Some(wk)) => {
-                    if act.urgency_rank >= wk.urgency_rank {
-                        Some(act)
-                    } else {
-                        Some(wk)
+            Shelf::Active { .. } | Shelf::Pinned { .. } => {
+                match (activity_candidate, wake_candidate) {
+                    (Some(act), Some(wk)) => {
+                        if act.urgency_rank >= wk.urgency_rank {
+                            Some(act)
+                        } else {
+                            Some(wk)
+                        }
                     }
+                    (Some(act), None) => Some(act),
+                    (None, Some(wk)) => Some(wk),
+                    (None, None) => None,
                 }
-                (Some(act), None) => Some(act),
-                (None, Some(wk)) => Some(wk),
-                (None, None) => None,
-            },
+            }
         };
 
         let own_busy = own_kind.is_busy_for_archive() || rt.has_busy_pane;
@@ -1630,7 +1686,7 @@ impl SessionAggregate {
             snoozed_until,
             archived_at,
         ) = match &self.shelf {
-            Shelf::Active => (None, None, None, false, None, None, None),
+            Shelf::Active { .. } => (None, None, None, false, None, None, None),
             Shelf::Pinned { pinned_at } => (Some(*pinned_at), None, None, false, None, None, None),
             Shelf::Settled {
                 settled_at,
@@ -1756,7 +1812,7 @@ impl SessionAggregate {
     pub fn with_wake_for_test(mut self, wake: Option<WakeSignal>) -> Self {
         if let Some(ref w) = wake {
             self.attention.next_wake_seq = self.attention.next_wake_seq.max(w.seq + 1);
-            self.shelf = Shelf::Active;
+            self.shelf.activate(w.woke_at_ms);
         }
         self.attention.wake = wake;
         self
@@ -1764,7 +1820,7 @@ impl SessionAggregate {
 
     #[cfg(test)]
     pub fn with_shelf_for_test(mut self, shelf: Shelf) -> Self {
-        if !matches!(shelf, Shelf::Active) {
+        if !matches!(shelf, Shelf::Active { .. }) {
             self.attention.wake = None;
         }
         self.shelf = shelf;
@@ -2130,7 +2186,7 @@ pub fn apply_event(
                 next.awaiting_children_since = None;
                 next.attention.clear_wake();
             } else if matches!(state.shelf, Shelf::Pinned { .. }) {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
             }
         }
@@ -2173,9 +2229,9 @@ pub fn apply_event(
                 next.attention.unread = false;
                 next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
             } else if matches!(state.shelf, Shelf::Settled { .. })
-                || (matches!(state.shelf, Shelf::Active) && state.attention.wake.is_some())
+                || (matches!(state.shelf, Shelf::Active { .. }) && state.attention.wake.is_some())
             {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
             }
         }
@@ -2218,17 +2274,17 @@ pub fn apply_event(
         }
         SessionEvent::Wake => match state.shelf {
             Shelf::Snoozed { .. } | Shelf::Settled { .. } => {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.awaiting_children_since = None;
                 next.attention.clear_wake();
             }
-            Shelf::Active if state.attention.wake.is_some() => {
+            Shelf::Active { .. } if state.attention.wake.is_some() => {
                 next.attention.clear_wake();
             }
-            Shelf::Active | Shelf::Pinned { .. } | Shelf::Archived { .. } => {}
+            Shelf::Active { .. } | Shelf::Pinned { .. } | Shelf::Archived { .. } => {}
         },
         SessionEvent::DismissWoke => {
-            if matches!(state.shelf, Shelf::Active) && state.attention.wake.is_some() {
+            if matches!(state.shelf, Shelf::Active { .. }) && state.attention.wake.is_some() {
                 next.attention.clear_wake();
             }
         }
@@ -2254,7 +2310,7 @@ pub fn apply_event(
                         ActivityState::Failed { .. } | ActivityState::PlanReady
                     )
                     || state.activity.working_left_at.is_some();
-                if !matches!(state.shelf, Shelf::Active)
+                if !matches!(state.shelf, Shelf::Active { .. })
                     || state.dormancy.is_unloaded()
                     || own_blocked_or_busy
                     || !has_working_children
@@ -2339,7 +2395,7 @@ pub fn apply_event(
                     effects.push(SessionEffect::AutoUnload { force: true });
                 }
             } else if matches!(state.shelf, Shelf::Archived { .. }) {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
             }
         }
@@ -2394,7 +2450,7 @@ pub fn apply_event(
                     ..
                 } = next.shelf
                 {
-                    next.shelf = Shelf::Active;
+                    next.shelf.activate(now);
                     let seq = next.attention.alloc_wake_seq();
                     next.attention.wake = Some(WakeSignal {
                         seq,
@@ -2477,7 +2533,7 @@ pub fn apply_event(
                     ..
                 } = next.shelf
                 {
-                    next.shelf = Shelf::Active;
+                    next.shelf.activate(now);
                     let seq = next.attention.alloc_wake_seq();
                     next.attention.wake = Some(WakeSignal {
                         seq,
@@ -2494,11 +2550,11 @@ pub fn apply_event(
                 }
             }
             if unarchive && matches!(next.shelf, Shelf::Archived { .. }) {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
             }
             if unsettle && matches!(next.shelf, Shelf::Settled { .. }) {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
                 next.attention.unread = false;
                 next.attention.seen_turn = next.attention.seen_turn.max(next.attention.last_turn);
@@ -2506,13 +2562,13 @@ pub fn apply_event(
             if wake && !snooze_expired {
                 match next.shelf {
                     Shelf::Snoozed { .. } | Shelf::Settled { .. } => {
-                        next.shelf = Shelf::Active;
+                        next.shelf.activate(now);
                         next.attention.clear_wake();
                     }
-                    Shelf::Active if next.attention.wake.is_some() => {
+                    Shelf::Active { .. } if next.attention.wake.is_some() => {
                         next.attention.clear_wake();
                     }
-                    Shelf::Active | Shelf::Pinned { .. } | Shelf::Archived { .. } => {}
+                    Shelf::Active { .. } | Shelf::Pinned { .. } | Shelf::Archived { .. } => {}
                 }
             }
             if pin && !matches!(next.shelf, Shelf::Pinned { .. }) {
@@ -2536,7 +2592,7 @@ pub fn apply_event(
                 }
             }
             if unarchive && matches!(next.shelf, Shelf::Archived { .. }) {
-                next.shelf = Shelf::Active;
+                next.shelf.activate(now);
                 next.attention.clear_wake();
             }
             if ensure_dormant || !next.dormancy.is_unloaded() {
@@ -2624,7 +2680,7 @@ pub fn apply_event(
             } = state.shelf
             {
                 if until_ms <= now {
-                    next.shelf = Shelf::Active;
+                    next.shelf.activate(now);
                     next.awaiting_children_since = None;
                     let seq = next.attention.alloc_wake_seq();
                     next.attention.wake = Some(WakeSignal {
@@ -2642,7 +2698,7 @@ pub fn apply_event(
             }
         }
         SessionEvent::AutoSettle { reason } => {
-            if matches!(state.shelf, Shelf::Active) {
+            if matches!(state.shelf, Shelf::Active { .. }) {
                 next.shelf = Shelf::Settled {
                     settled_at: now,
                     reason,
@@ -2824,11 +2880,11 @@ pub fn apply_event(
                                 || tick.child_failed
                                 || tick.has_new_unsettled_child
                             {
-                                next.shelf = Shelf::Active;
+                                next.shelf.activate(now);
                                 next.attention.clear_wake();
                             } else if anchor == Some(SettledActiveAnchor::ChildWorking) {
                                 if sig_anchor.is_some() {
-                                    next.shelf = Shelf::Active;
+                                    next.shelf.activate(now);
                                     next.attention.clear_wake();
                                 } else if !tick.has_active_children {
                                     next.shelf = Shelf::Settled {
@@ -2852,7 +2908,7 @@ pub fn apply_event(
                                 };
                                 let same_anchor = anchor == Some(sig_anc) && !new_run_after_settle;
                                 if !same_anchor {
-                                    next.shelf = Shelf::Active;
+                                    next.shelf.activate(now);
                                     next.attention.clear_wake();
                                 }
                             } else if tick.has_active_children {
@@ -2864,7 +2920,7 @@ pub fn apply_event(
                                         child_baseline,
                                     };
                                 } else {
-                                    next.shelf = Shelf::Active;
+                                    next.shelf.activate(now);
                                     next.attention.clear_wake();
                                 }
                             } else if anchor.is_some() && !any_working_now {
@@ -2901,7 +2957,7 @@ pub fn apply_event(
                                 } else {
                                     "self_blocked"
                                 };
-                                next.shelf = Shelf::Active;
+                                next.shelf.activate(now);
                                 let seq = next.attention.alloc_wake_seq();
                                 next.attention.wake = Some(WakeSignal {
                                     seq,
@@ -2943,7 +2999,7 @@ pub fn apply_event(
                                 }
                             }
                         }
-                        Shelf::Active => {
+                        Shelf::Active { .. } => {
                             if let Some(mut w) = next.attention.wake.take() {
                                 match &w.origin {
                                     WakeOrigin::Escalated { .. } => {
@@ -3092,7 +3148,7 @@ pub fn apply_event(
                     }
                 }
                 if next.awaiting_children_since.is_some() {
-                    if !matches!(next.shelf, Shelf::Active)
+                    if !matches!(next.shelf, Shelf::Active { .. })
                         || next.dormancy.is_unloaded()
                         || tick.has_attention_children
                         || tick.child_failed
@@ -3167,7 +3223,7 @@ fn apply_compound_resume_into(
             next.shelf,
             Shelf::Snoozed { .. } | Shelf::Settled { .. } | Shelf::Archived { .. }
         ) {
-            next.shelf = Shelf::Active;
+            next.shelf.activate(now);
             next.attention.clear_wake();
         } else if !preserve_woke {
             next.attention.clear_wake();
@@ -3333,7 +3389,9 @@ mod tests {
                     archived_at: init["archived_at"].as_i64().unwrap_or(base_now),
                     settled_at: init["settled_at"].as_i64().unwrap_or(base_now),
                 },
-                _ => Shelf::Active,
+                _ => Shelf::Active {
+                    activated_at: init["activated_at"].as_i64().unwrap_or(base_now),
+                },
             };
             s = s.with_shelf_for_test(init_shelf);
             if init["dormant"].as_bool().unwrap_or(false) {
@@ -3691,7 +3749,7 @@ mod tests {
                     archived_at: now - 100,
                     settled_at: now - 100,
                 },
-                _ => Shelf::Active,
+                _ => Shelf::Active { activated_at: now },
             };
             s = s.with_shelf_for_test(shelf);
             let eff_act = ActivityState::from_wire(
@@ -3932,7 +3990,9 @@ mod tests {
     #[test]
     fn compound_resume_wake_false_preserves_timer_expired_wake() {
         let mut s = SessionAggregate::new_default("t-res-wake", 1_000);
-        s.shelf = Shelf::Active;
+        s.shelf = Shelf::Active {
+            activated_at: 1_000,
+        };
         s.dormancy = Dormancy::Dormant { unloaded_at: 1_500 };
         s.attention.wake = Some(WakeSignal {
             seq: 4,
@@ -4304,5 +4364,279 @@ mod tests {
         assert!(bounded.iter().any(|p| p.branch == "settle-causer"));
         assert!(bounded.iter().any(|p| p.branch == "merged-20"));
         assert!(!bounded.iter().any(|p| p.branch == "merged-1"));
+    }
+
+    fn test_auto_policy(auto_settle_days: Option<i64>) -> SessionAutomationPolicy {
+        SessionAutomationPolicy {
+            working_hysteresis_ms: 0,
+            auto_settle_on_merge: false,
+            auto_settle_days,
+            keep_open_prs: false,
+            unload_settled: false,
+            unload_snoozed: false,
+            unload_grace_ms: 60_000,
+            auto_resume_on_unsettle: true,
+        }
+    }
+
+    #[test]
+    fn inactive_auto_settle_resets_window_on_shelf_reactivation_without_bumping_last_activity() {
+        const DAY: i64 = 86_400_000;
+        let old_act = 1_000_000;
+        let now = old_act + 2 * DAY;
+        let cfg = test_auto_policy(Some(1));
+        let rt = LiveRuntime {
+            has_term_pane: true,
+            ..Default::default()
+        };
+        let ctx = TransitionCtx {
+            now_ms: now,
+            working_hysteresis_ms: 0,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+        };
+
+        // 1. Settled with old last_activity_at -> manual unsettle grants a fresh 1-day window.
+        let settled = SessionAggregate::new_default("t-unsettle", old_act).with_shelf_for_test(
+            Shelf::Settled {
+                settled_at: old_act + DAY,
+                reason: "inactive".into(),
+                anchor: None,
+                child_baseline: BTreeMap::new(),
+            },
+        );
+        let out = apply_event(
+            &settled,
+            SessionEvent::Settle {
+                settled: false,
+                reason: None,
+                live_activity: None,
+                live_turn: None,
+                children_active: false,
+                child_baseline: BTreeMap::new(),
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out.next.shelf, Shelf::Active { activated_at: now });
+        assert_eq!(out.next.last_activity_at, old_act);
+        let dl_now = out
+            .next
+            .next_deadlines(&rt, false, false, &cfg, None, now + 10_000);
+        assert!(!dl_now.days_settle_due);
+        assert_eq!(dl_now.auto_settle_days_at, Some(now + DAY));
+        let dl_later = out
+            .next
+            .next_deadlines(&rt, false, false, &cfg, None, now + DAY);
+        assert!(dl_later.days_settle_due);
+
+        // 2. Non-resume SnoozeExpired with old last_activity_at -> Active + WakeSignal preserved.
+        let snoozed =
+            SessionAggregate::new_default("t-snz", old_act).with_shelf_for_test(Shelf::Snoozed {
+                snoozed_at: now - 3 * 3_600_000,
+                until_ms: now - 1_000,
+                anchor: None,
+                child_baseline: BTreeMap::new(),
+            });
+        let woke = apply_event(
+            &snoozed,
+            SessionEvent::SnoozeExpired {
+                will_auto_resume: false,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(woke.next.shelf, Shelf::Active { activated_at: now });
+        assert_eq!(woke.next.last_activity_at, old_act);
+        assert!(woke.next.attention.wake.is_some());
+        let dl_woke = woke
+            .next
+            .next_deadlines(&rt, false, false, &cfg, None, now + 10_000);
+        assert!(!dl_woke.days_settle_due);
+        assert_eq!(dl_woke.auto_settle_days_at, Some(now + DAY));
+
+        // 3. Manual Wake, Unpin after 5 days, Unarchive after 30 days all grant a fresh window.
+        let manual_wake = apply_event(&snoozed, SessionEvent::Wake, &ctx).unwrap();
+        assert_eq!(manual_wake.next.shelf, Shelf::Active { activated_at: now });
+        assert_eq!(manual_wake.next.last_activity_at, old_act);
+
+        let pinned = SessionAggregate::new_default("t-pin", old_act)
+            .with_shelf_for_test(Shelf::Pinned { pinned_at: old_act });
+        let ctx_5d = TransitionCtx {
+            now_ms: now + 5 * DAY,
+            working_hysteresis_ms: 0,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+        };
+        let unpinned = apply_event(&pinned, SessionEvent::Pin { pinned: false }, &ctx_5d).unwrap();
+        assert_eq!(
+            unpinned.next.shelf,
+            Shelf::Active {
+                activated_at: now + 5 * DAY
+            }
+        );
+        assert_eq!(unpinned.next.last_activity_at, old_act);
+
+        let archived =
+            SessionAggregate::new_default("t-arch", old_act).with_shelf_for_test(Shelf::Archived {
+                archived_at: old_act,
+                settled_at: old_act,
+            });
+        let ctx_30d = TransitionCtx {
+            now_ms: now + 30 * DAY,
+            working_hysteresis_ms: 0,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+        };
+        let unarchived = apply_event(
+            &archived,
+            SessionEvent::Archive {
+                archived: false,
+                live_activity: None,
+                has_live_children: false,
+            },
+            &ctx_30d,
+        )
+        .unwrap();
+        assert_eq!(
+            unarchived.next.shelf,
+            Shelf::Active {
+                activated_at: now + 30 * DAY
+            }
+        );
+        assert_eq!(unarchived.next.last_activity_at, old_act);
+
+        // 4. RuntimeTick auto-unsettle on child_failed resets activated_at.
+        let tick_out = apply_event(
+            &settled,
+            SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                terminals_ready: true,
+                child_failed: true,
+                ..Default::default()
+            })),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(tick_out.next.shelf, Shelf::Active { activated_at: now });
+        assert!(
+            !tick_out
+                .next
+                .next_deadlines(&rt, false, false, &cfg, None, now + 10_000)
+                .days_settle_due
+        );
+    }
+
+    #[test]
+    fn active_to_active_wake_dismiss_and_noop_unsettle_preserve_activated_at() {
+        const DAY: i64 = 86_400_000;
+        let t0 = 1_000_000;
+        let t1 = t0 + 12 * 3_600_000;
+        let ctx_t1 = TransitionCtx {
+            now_ms: t1,
+            working_hysteresis_ms: 0,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+        };
+        let ctx_t2 = TransitionCtx {
+            now_ms: t1 + 5_000,
+            working_hysteresis_ms: 0,
+            snooze_wake_policy: SnoozeWakePolicy::OnEscalation,
+        };
+
+        let active_woke =
+            SessionAggregate::new_default("t-woke", t0).with_wake_for_test(Some(WakeSignal {
+                seq: 1,
+                origin: WakeOrigin::TimerExpired {
+                    snoozed_at: t0 - 10_000,
+                    until_ms: t0,
+                },
+                woke_at_ms: t0,
+                awaiting_restore_settle: false,
+                restore_grace_until_ms: None,
+            }));
+        assert_eq!(active_woke.shelf, Shelf::Active { activated_at: t0 });
+
+        // Settle(false) on already-Active session clears wake without renewing activated_at.
+        let cleared = apply_event(
+            &active_woke,
+            SessionEvent::Settle {
+                settled: false,
+                reason: None,
+                live_activity: None,
+                live_turn: None,
+                children_active: false,
+                child_baseline: BTreeMap::new(),
+            },
+            &ctx_t1,
+        )
+        .unwrap();
+        assert!(cleared.changed);
+        assert!(cleared.next.attention.wake.is_none());
+        assert_eq!(cleared.next.shelf, Shelf::Active { activated_at: t0 });
+
+        // Repeated no-op Settle(false) and Wake produce no change and keep activated_at.
+        let noop_unsettle = apply_event(
+            &cleared.next,
+            SessionEvent::Settle {
+                settled: false,
+                reason: None,
+                live_activity: None,
+                live_turn: None,
+                children_active: false,
+                child_baseline: BTreeMap::new(),
+            },
+            &ctx_t2,
+        )
+        .unwrap();
+        assert!(!noop_unsettle.changed);
+        assert_eq!(noop_unsettle.next.shelf, Shelf::Active { activated_at: t0 });
+
+        let noop_wake = apply_event(&cleared.next, SessionEvent::Wake, &ctx_t2).unwrap();
+        assert!(!noop_wake.changed);
+        assert_eq!(noop_wake.next.shelf, Shelf::Active { activated_at: t0 });
+
+        // Reducing threshold from 7d to 1d on a 3d-idle Active session settles immediately.
+        let rt = LiveRuntime {
+            has_term_pane: true,
+            ..Default::default()
+        };
+        let dl_7d = cleared.next.next_deadlines(
+            &rt,
+            false,
+            false,
+            &test_auto_policy(Some(7)),
+            None,
+            t0 + 3 * DAY,
+        );
+        assert!(!dl_7d.days_settle_due);
+        let dl_1d = cleared.next.next_deadlines(
+            &rt,
+            false,
+            false,
+            &test_auto_policy(Some(1)),
+            None,
+            t0 + 3 * DAY,
+        );
+        assert!(dl_1d.days_settle_due);
+    }
+
+    #[test]
+    fn legacy_null_activated_at_falls_back_to_last_activity_at_not_updated_at() {
+        let mut row = SessionAggregate::new_default("t-legacy", 1_000).to_persisted_row();
+        row.activated_at = None;
+        row.last_activity_at = 1_000;
+        row.updated_at = 9_999_999;
+
+        // Also verify historical event_log JSON without activatedAt deserializes cleanly.
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(!json.contains("activatedAt"));
+        let decoded: StoredSessionRow = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.activated_at, None);
+
+        let agg = SessionAggregate::from_persisted_row(decoded);
+        assert_eq!(
+            agg.shelf,
+            Shelf::Active {
+                activated_at: 1_000
+            }
+        );
+        assert_eq!(agg.to_persisted_row().activated_at, Some(1_000));
     }
 }
