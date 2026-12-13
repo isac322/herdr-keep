@@ -531,24 +531,6 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
         b1OvView.close?.();
 
-        // 1c. Persisted local worktreeCleanup equal to Fleet values still exposes switcher so it can be cleared
-        host.shared.set("keep.rpcOutbox", []);
-        host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
-        host.shared.set("keep.localSettingsOverrides", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
-        assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
-        assert.ok(core.countScopeOverrides(core.LOCAL_SCOPE_ID) >= 1);
-        const { view: b1WcView, cx: b1WcCx } = mountView("keep-settings", { tab: "storage" });
-        await flushAsync();
-        assert.ok(
-          collectIds(b1WcView.render(b1WcCx)).includes("set-scope-bar"),
-          "24 (R1-1): persisted equal-valued worktreeCleanup override exposes switcher"
-        );
-        clickElement(b1WcView.render(b1WcCx), "set-scope-local");
-        clickElement(b1WcView.render(b1WcCx), "set-scope-reset");
-        assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), false);
-        assert.equal(collectIds(b1WcView.render(b1WcCx)).includes("set-scope-bar"), false);
-        b1WcView.close?.();
-
         // 1d. Persisted local snoozePresets override alone still exposes switcher, filters to snoozeCard, and clears via Clear all
         host.shared.set("keep.rpcOutbox", []);
         host.shared.set("keep.fleetSettings", {

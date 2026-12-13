@@ -10504,6 +10504,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.resetFleetSettingKey("unloadGraceSeconds");
     assert.equal(core.getFleetSettings().unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds);
 
+    // A sparse local worktreeCleanup override keeps its field while other fields follow a Fleet edit
+    const savedLayers = ["keep.rpcOutbox", "keep.fleetSettings", "keep.localSettingsOverrides"].map((k) => [
+      k,
+      host.shared.get(k),
+    ]);
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
+    host.shared.set("keep.localSettingsOverrides", { worktreeCleanup: { worktreeOnMerge: false } });
+    core.updateFleetSettings({ worktreeCleanup: { worktreeAfterDays: 21 } });
+    const sparseLocalWc = core.getSettings().worktreeCleanup;
+    assert.equal(sparseLocalWc.worktreeAfterDays, 21, "Fleet edit reaches fields the local override does not set");
+    assert.equal(sparseLocalWc.worktreeOnMerge, false, "local override field still wins");
+    for (const [k, v] of savedLayers) {
+      if (v === undefined) host.shared.delete(k);
+      else host.shared.set(k, v);
+    }
+
     // 10. Review regressions: remote fleet isolation, empty snapshot reset, v2 peerEff clearing & full optimistic fleet reset
     core.updateFleetSettings({
       unloadGraceSeconds: 42,

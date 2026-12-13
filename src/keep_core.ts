@@ -2497,10 +2497,8 @@ function cloneMachineSettingsMap(rawMap: Record<string, any> | null | undefined)
   if (!rawMap || typeof rawMap !== "object") return out;
   for (const [k, v] of Object.entries(rawMap)) {
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    // `worktreeCleanup` overrides stay sparse: absent fields follow Fleet Common.
     const entry = { ...v };
-    if (v.worktreeCleanup && typeof v.worktreeCleanup === "object") {
-      entry.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...v.worktreeCleanup };
-    }
     if (v.sessionHandoff && typeof v.sessionHandoff === "object") {
       entry.sessionHandoff = { ...DEFAULT_SESSION_HANDOFF, ...v.sessionHandoff };
     }
@@ -2672,6 +2670,23 @@ function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
   return defaults;
 }
 
+/**
+ * A machine's value for a Fleet key: its override, else `inherited`. Daemons keep only overrides
+ * that differ from the inherited value, and `worktreeCleanup` overrides hold only differing fields.
+ */
+function layerMachineOverride(
+  key: string,
+  inherited: unknown,
+  ov: Record<string, unknown> | null | undefined
+): unknown {
+  if (key === "worktreeCleanup") {
+    const base = inherited && typeof inherited === "object" ? inherited : {};
+    const fields = ov?.worktreeCleanup && typeof ov.worktreeCleanup === "object" ? ov.worktreeCleanup : {};
+    return { ...DEFAULT_WORKTREE_CLEANUP, ...base, ...fields };
+  }
+  return ov?.[key] !== undefined ? ov[key] : inherited;
+}
+
 function getConfirmedFleetValues(): Record<string, any> {
   return pickKeys(shared("keep.fleetSettings") as Record<string, any> | null, FLEET_SYNCED_KEY_SET);
 }
@@ -2778,10 +2793,11 @@ export function getMachineSettings(
         for (const k of keys) optimisticFleetResetKeys.add(k);
       }
     }
-    // Apply Fleet Common values for keys not overridden by this peer machine.
+    // Apply Fleet Common values for keys not overridden by this peer machine. A sparse
+    // `worktreeCleanup` override layers over the Fleet rule below, so the rule is always the base.
     for (const key of FLEET_SYNCED_KEYS) {
       if (!MACHINE_OVERRIDE_KEY_SET.has(key)) continue;
-      if (ov?.[key] === undefined) {
+      if (ov?.[key] === undefined || key === "worktreeCleanup") {
         if (explicitFleet[key] !== undefined) {
           baseRemote[key] =
             key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...explicitFleet[key] } : explicitFleet[key];
@@ -2837,11 +2853,9 @@ export function getSettings(): ResolvedKeepSettings {
   const settings = mergeSettings(shared("keep.settings"));
   const fleet = getExplicitFleetValues();
   const localOv = getLocalMachineOverrides();
-  // Confirmed local daemon fleet values only update un-overridden local keys when no local override exists.
+  // Fleet values reach local keys through the local overrides layered on top of them.
   for (const key of FLEET_SYNCED_KEYS) {
-    if (fleet[key] !== undefined && localOv[key] === undefined) {
-      settings[key] = key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP, ...fleet[key] } : fleet[key];
-    }
+    if (fleet[key] !== undefined) settings[key] = layerMachineOverride(key, fleet[key], localOv);
   }
   // The outbox is the optimistic layer; removing an intent reveals the confirmed settings below it.
   for (const entry of readRpcOutbox()) {
@@ -2872,8 +2886,7 @@ export function getSettings(): ResolvedKeepSettings {
           (!deltas || !Object.hasOwn(deltas, key)) &&
           (machine ? MACHINE_OVERRIDE_KEY_SET.has(key) : SYNCED_SETTINGS_KEYS.has(key))
         ) {
-          if (isFleetScope && localOv[key] !== undefined) continue;
-          target[key] = value;
+          target[key] = isFleetScope ? layerMachineOverride(key, value, localOv) : value;
         }
       }
     } else {
@@ -2892,8 +2905,8 @@ export function getSettings(): ResolvedKeepSettings {
         if (!Object.keys(overrides).length) delete settings.machineSettings[mk];
       } else if (isFleetScope) {
         for (const key of keys) {
-          if (FLEET_SYNCED_KEY_SET.has(key) && localOv[key] === undefined) {
-            settings[key] = cloneMachineSettingDefault(key);
+          if (FLEET_SYNCED_KEY_SET.has(key)) {
+            settings[key] = layerMachineOverride(key, cloneMachineSettingDefault(key), localOv);
           }
         }
       } else {
@@ -3179,7 +3192,7 @@ export function updateMachineSettings(
   const projectOverrideDeltas = captureProjectOverrideDeltas(patch);
   const wireSource: Partial<KeepSettings> = { ...patch };
   if (patch.worktreeCleanup) {
-    wireSource.worktreeCleanup = { ...(prevOv.worktreeCleanup || prevEff.worktreeCleanup), ...patch.worktreeCleanup };
+    wireSource.worktreeCleanup = { ...prevEff.worktreeCleanup, ...patch.worktreeCleanup };
   }
   for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
     const delta = projectOverrideDeltas?.[key];
@@ -3284,7 +3297,6 @@ function hasOverrideInMap(
   if (!key) {
     return (
       SCOPE_OVERRIDE_COUNT_KEYS.some((k) => hasOverrideInMap(ov, fleetWc, k)) ||
-      (ov.worktreeCleanup !== undefined && typeof ov.worktreeCleanup === "object") ||
       PROJECT_OVERRIDE_MAP_KEYS.some((k) => ov[k] && typeof ov[k] === "object" && Object.keys(ov[k]).length > 0) ||
       Object.keys(ov).some((k) => MACHINE_OVERRIDE_KEY_SET.has(k) && ov[k] !== undefined)
     );
@@ -3297,7 +3309,9 @@ function hasOverrideInMap(
     return !sameSettingValue(wcOv[sub], baseWc[sub]);
   }
   if (key === "worktreeCleanup") {
-    return Boolean(ov.worktreeCleanup && typeof ov.worktreeCleanup === "object");
+    const wcOv = ov.worktreeCleanup;
+    if (!wcOv || typeof wcOv !== "object") return false;
+    return Object.keys(wcOv).some((sub) => hasOverrideInMap(ov, fleetWc, `worktreeCleanup.${sub}`));
   }
   return ov[key] !== undefined;
 }
@@ -3321,18 +3335,8 @@ export function countScopeOverrides(
   const needsFleet = keys.some((k) => k.startsWith("worktreeCleanup."));
   const fleetWc = needsFleet ? getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : null;
   let count = 0;
-  let wcSubDiffs = 0;
-  let hasWcKeyInSet = false;
   for (const key of keys) {
-    if (key.startsWith("worktreeCleanup.")) hasWcKeyInSet = true;
-    if (hasOverrideInMap(ov, fleetWc, key)) {
-      count += 1;
-      if (key.startsWith("worktreeCleanup.")) wcSubDiffs += 1;
-    }
-  }
-  if (hasWcKeyInSet && wcSubDiffs === 0 && hasOverrideInMap(ov, fleetWc, "worktreeCleanup")) {
-    // Count a persisted machine worktreeCleanup override even when all subfields match Fleet values.
-    count += 1;
+    if (hasOverrideInMap(ov, fleetWc, key)) count += 1;
   }
   if (keys === SCOPE_OVERRIDE_COUNT_KEYS) {
     for (const mapKey of PROJECT_OVERRIDE_MAP_KEYS) {
@@ -3428,16 +3432,11 @@ export function updateScopeSettings(scope: string | null | undefined, patch: Par
 export function resetScopeSettings(scope: string | null | undefined, key: string | null = null): KeepSettings {
   if (!scope) return resetFleetSettingKey(key);
   if (key && key.startsWith("worktreeCleanup.")) {
+    if (!hasScopeOverride(scope, key)) return getScopeSettings(scope);
     const sub = key.slice("worktreeCleanup.".length);
-    const ov = getScopeOverrides(scope);
-    const curWc = ov.worktreeCleanup;
-    if (!curWc || typeof curWc !== "object") return getScopeSettings(scope);
     const fleetWc = getFleetSettings().worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-    const nextWc = { ...curWc, [sub]: fleetWc[sub] };
-    if (sameSettingValue(nextWc, fleetWc)) {
-      return resetScopeSettings(scope, "worktreeCleanup");
-    }
-    return updateScopeSettings(scope, { worktreeCleanup: nextWc });
+    // The daemon drops an override field once it equals Fleet Common.
+    return updateScopeSettings(scope, { worktreeCleanup: { [sub]: fleetWc[sub] } });
   }
   if (scope === LOCAL_SCOPE_ID) {
     enqueueDaemonMutation({

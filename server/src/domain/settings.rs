@@ -132,6 +132,7 @@ pub fn validate_fleet_settings_patch(
 }
 
 /// Two-tier resolution: factory defaults -> `fleet_settings` -> `machine_settings` overrides.
+/// `worktreeCleanup` overrides are sparse and layer over the inherited rule field by field.
 pub fn compute_effective_settings(
     defaults: &Map<String, Value>,
     fleet: &Map<String, Value>,
@@ -144,9 +145,63 @@ pub fn compute_effective_settings(
         }
     }
     for (k, v) in overrides {
+        if let (Some(Value::Object(base)), Value::Object(fields)) = (out.get_mut(k), v) {
+            if k == "worktreeCleanup" {
+                base.extend(fields.iter().map(|(f, fv)| (f.clone(), fv.clone())));
+                continue;
+            }
+        }
         out.insert(k.clone(), v.clone());
     }
     out
+}
+
+/// What a machine runs with for `key` when it has no override: Fleet Common, else the default.
+pub fn inherited_setting<'a>(
+    key: &str,
+    defaults: &'a Map<String, Value>,
+    fleet: &'a Map<String, Value>,
+) -> Option<&'a Value> {
+    fleet
+        .get(key)
+        .filter(|_| FLEET_SYNCED_KEYS.contains(&key))
+        .or_else(|| defaults.get(key))
+}
+
+/// Reduces a machine override of a Fleet key to what differs from its inherited value; `None`
+/// means the machine inherits. An override equal to the inherited value would pin the machine:
+/// it shows no difference, yet hides every later Fleet Common edit from that machine.
+/// `worktreeCleanup` keeps only its differing fields, so editing one field on a machine leaves
+/// the other fields following Fleet Common.
+pub fn sparse_machine_override(
+    key: &str,
+    value: &Value,
+    inherited: Option<&Value>,
+) -> Option<Value> {
+    if let (true, Value::Object(fields), Some(Value::Object(base))) =
+        (key == "worktreeCleanup", value, inherited)
+    {
+        let diff: Map<String, Value> = fields
+            .iter()
+            .filter(|(f, fv)| base.get(f.as_str()) != Some(*fv))
+            .map(|(f, fv)| (f.clone(), fv.clone()))
+            .collect();
+        return (!diff.is_empty()).then_some(Value::Object(diff));
+    }
+    (inherited != Some(value)).then(|| value.clone())
+}
+
+/// Normalizes a persisted `machine_settings` row. A `worktreeCleanup` override holds only the
+/// fields that differ from Fleet Common, so absent fields stay absent instead of taking defaults.
+pub fn normalize_stored_override_entry(key: &str, val: Value) -> Option<Value> {
+    if key != "worktreeCleanup" {
+        return normalize_stored_setting_entry(key, val);
+    }
+    let mut fields = normalize_worktree_cleanup_map(val.as_object(), true);
+    if fields.get("mode").and_then(Value::as_str) == Some("inherit") {
+        fields.remove("mode");
+    }
+    Some(Value::Object(fields))
 }
 
 pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] = &[
