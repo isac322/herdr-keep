@@ -1,9 +1,10 @@
 use crate::domain::path::verified_folder_key;
 use crate::domain::session::{LiveRuntime, SessionAggregate, StoredSessionRow, WakeSignal};
 use crate::domain::settings::{
-    compare_hlc, compute_effective_settings, default_session_handoff_map,
-    normalize_stored_setting_entry, parse_hlc_timestamp, FleetSettingEntry, FLEET_SYNCED_KEYS,
-    PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
+    compare_hlc, compute_effective_settings, default_session_handoff_map, inherited_setting,
+    normalize_stored_override_entry, normalize_stored_setting_entry, parse_hlc_timestamp,
+    sparse_machine_override, FleetSettingEntry, FLEET_SYNCED_KEYS, PROJECT_OVERRIDE_MAP_KEYS,
+    SYNCED_SETTINGS_KEYS,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -592,6 +593,8 @@ impl Store {
             let c = store.conn_lock();
             c.execute_batch("PRAGMA foreign_keys = ON;")?;
             Self::verify_foreign_keys(&c)?;
+            // Rows written before Fleet Common existed, or before overrides were kept sparse.
+            Self::prune_redundant_overrides(&c, now_ms())?;
         }
         store.hydrate_cache()?;
         Ok(store)
@@ -2080,12 +2083,54 @@ impl Store {
         for row in rows {
             let (k, vj) = row?;
             if let Ok(v) = serde_json::from_str::<Value>(&vj) {
-                if let Some(norm) = normalize_stored_setting_entry(&k, v) {
+                if let Some(norm) = normalize_stored_override_entry(&k, v) {
                     map.insert(k, norm);
                 }
             }
         }
         Ok(map)
+    }
+
+    /// Keeps each Fleet-key row of `machine_settings` only where it differs from what this
+    /// machine inherits (Fleet Common, else the default). Runs after every change to either layer,
+    /// so an override never outlives its difference and cannot silently pin the machine.
+    fn prune_redundant_overrides(conn: &Connection, ts: i64) -> Result<bool, StoreError> {
+        let explicit = Self::get_explicit_settings_map_conn(conn)?;
+        let (fleet, _) = Self::get_fleet_settings_conn(conn)?;
+        let defaults = default_synced_settings_map();
+        let mut changed = false;
+        for (k, v) in &explicit {
+            if !FLEET_SYNCED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            match sparse_machine_override(k, v, inherited_setting(k, &defaults, &fleet)) {
+                None => {
+                    conn.prepare_cached("DELETE FROM machine_settings WHERE key = ?1")?
+                        .execute(params![k])?;
+                    changed = true;
+                }
+                Some(sparse) if &sparse != v => {
+                    conn.prepare_cached(
+                        "UPDATE machine_settings SET value_json = ?1, updated_at = ?2 WHERE key = ?3",
+                    )?
+                    .execute(params![serde_json::to_string(&sparse)?, ts, k])?;
+                    changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    /// `update_settings` event payload: effective settings plus both layers they resolve from.
+    fn settings_event_payload(conn: &Connection) -> Result<Value, StoreError> {
+        let explicit = Self::get_explicit_settings_map_conn(conn)?;
+        let (fleet_map, _) = Self::get_fleet_settings_conn(conn)?;
+        let mut payload_map =
+            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
+        Ok(Value::Object(payload_map))
     }
 
     #[allow(dead_code)]
@@ -3256,13 +3301,7 @@ impl Store {
             }
         }
         if changed {
-            let explicit = Self::get_explicit_settings_map_conn(tx)?;
-            let (fleet_map, _) = Self::get_fleet_settings_conn(tx)?;
-            let mut settings =
-                compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-            settings.insert("__settingsOverrides".into(), Value::Object(explicit));
-            settings.insert("__fleetSettings".into(), Value::Object(fleet_map));
-            let payload = Value::Object(settings);
+            let payload = Self::settings_event_payload(tx)?;
             let seq = Self::append_event_tx(tx, "update_settings", "settings", &payload, ts)?;
             events.push(EventLogEntry {
                 seq,
@@ -3969,13 +4008,8 @@ impl Store {
                 }
             }
         }
-        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
-        let mut payload_map =
-            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
-        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
-        let payload = Value::Object(payload_map);
+        Self::prune_redundant_overrides(&tx, ts)?;
+        let payload = Self::settings_event_payload(&tx)?;
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -4020,13 +4054,7 @@ impl Store {
                 stmt.execute(params![k])?;
             }
         }
-        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
-        let mut payload_map =
-            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
-        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
-        let payload = Value::Object(payload_map);
+        let payload = Self::settings_event_payload(&tx)?;
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -4079,13 +4107,8 @@ impl Store {
                 }
             }
         }
-        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
-        let mut payload_map =
-            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
-        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
-        let payload = Value::Object(payload_map);
+        Self::prune_redundant_overrides(&tx, ts)?;
+        let payload = Self::settings_event_payload(&tx)?;
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -4135,13 +4158,8 @@ impl Store {
                 stmt.execute(params![k, hlc_str, ts])?;
             }
         }
-        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
-        let mut payload_map =
-            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
-        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
-        let payload = Value::Object(payload_map);
+        Self::prune_redundant_overrides(&tx, ts)?;
+        let payload = Self::settings_event_payload(&tx)?;
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -4226,13 +4244,8 @@ impl Store {
             tx.commit()?;
             return Ok((false, None));
         }
-        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
-        let (fleet_map, _) = Self::get_fleet_settings_conn(&tx)?;
-        let mut payload_map =
-            compute_effective_settings(&default_synced_settings_map(), &fleet_map, &explicit);
-        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
-        payload_map.insert("__fleetSettings".into(), Value::Object(fleet_map));
-        let payload = Value::Object(payload_map);
+        Self::prune_redundant_overrides(&tx, ts)?;
+        let payload = Self::settings_event_payload(&tx)?;
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -5794,6 +5807,127 @@ mod tests {
     }
 
     #[test]
+    fn machine_overrides_never_outlive_their_difference_from_fleet() {
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        let local = Store::open(&d1.path().join("local.db")).unwrap();
+        let remote = Store::open(&d2.path().join("remote.db")).unwrap();
+        let wc = |after: Value, on_merge: bool| {
+            json!({
+                "mode": "custom", "worktreeOnDelete": true, "worktreeOnClose": true,
+                "worktreeOnMerge": on_merge, "worktreeAfterDays": after,
+                "worktreeSettledAfterDays": null, "worktreeUnchanged": false,
+                "worktreeKeepWhen": "uncommitted-changes",
+            })
+        };
+        let patch = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
+
+        // A preset applied on each machine, then the same preset applied to Fleet Common.
+        let preset = patch(&[
+            ("unloadGraceSeconds", json!(3)),
+            ("worktreeCleanup", wc(json!(14), true)),
+        ]);
+        local.update_settings_patch(&preset).unwrap();
+        remote.update_settings_patch(&preset).unwrap();
+        local
+            .update_fleet_settings_patch_with_bus("c1", &preset, None)
+            .unwrap();
+        let (changed, _) = remote
+            .merge_fleet_settings_with_bus("c2", &local.list_fleet_setting_entries().unwrap(), None)
+            .unwrap();
+        assert!(changed);
+        assert!(local
+            .snapshot("c1", vec![], json!({}))
+            .unwrap()
+            .settings_overrides
+            .is_empty());
+        assert!(remote
+            .snapshot("c2", vec![], json!({}))
+            .unwrap()
+            .settings_overrides
+            .is_empty());
+
+        // The next Fleet edit reaches both machines instead of being hidden by equal overrides.
+        let edit = patch(&[("unloadGraceSeconds", json!(30))]);
+        local
+            .update_fleet_settings_patch_with_bus("c1", &edit, None)
+            .unwrap();
+        remote
+            .merge_fleet_settings_with_bus("c2", &local.list_fleet_setting_entries().unwrap(), None)
+            .unwrap();
+        assert_eq!(
+            local.get_settings_map().unwrap()["unloadGraceSeconds"],
+            json!(30)
+        );
+        assert_eq!(
+            remote.get_settings_map().unwrap()["unloadGraceSeconds"],
+            json!(30)
+        );
+
+        // A machine edit of one cleanup field keeps only that field; the rest follows Fleet.
+        local
+            .update_settings_patch(&patch(&[("worktreeCleanup", wc(json!(14), false))]))
+            .unwrap();
+        let ov = local.get_explicit_settings_map().unwrap();
+        assert_eq!(ov["worktreeCleanup"], json!({ "worktreeOnMerge": false }));
+        local
+            .update_fleet_settings_patch_with_bus(
+                "c1",
+                &patch(&[("worktreeCleanup", wc(json!(30), true))]),
+                None,
+            )
+            .unwrap();
+        let eff = local.get_settings_map().unwrap();
+        assert_eq!(eff["worktreeCleanup"]["worktreeAfterDays"], json!(30));
+        assert_eq!(eff["worktreeCleanup"]["worktreeOnMerge"], json!(false));
+
+        // Fleet catching up with the field drops it, and the machine follows Fleet again.
+        local
+            .update_fleet_settings_patch_with_bus(
+                "c1",
+                &patch(&[("worktreeCleanup", wc(json!(30), false))]),
+                None,
+            )
+            .unwrap();
+        assert!(!local
+            .get_explicit_settings_map()
+            .unwrap()
+            .contains_key("worktreeCleanup"));
+
+        // Rows already on disk that equal the inherited value are dropped at startup.
+        let path = d2.path().join("remote.db");
+        drop(remote);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO machine_settings(key, value_json, updated_at) VALUES ('unloadGraceSeconds', '30', 0), ('gitAutoFetchMinutes', '15', 0), ('projectsBaseDir', '\"/data/p\"', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = Store::open(&path).unwrap();
+        let ov = reopened.get_explicit_settings_map().unwrap();
+        assert!(
+            !ov.contains_key("unloadGraceSeconds"),
+            "equals Fleet Common"
+        );
+        assert!(
+            !ov.contains_key("gitAutoFetchMinutes"),
+            "equals the default"
+        );
+        assert_eq!(
+            ov["projectsBaseDir"],
+            json!("/data/p"),
+            "a real difference stays"
+        );
+    }
+
+    #[test]
     fn upgrade_preserves_existing_machine_settings_and_adds_fleet_table() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("legacy_v2.db");
@@ -6133,7 +6267,7 @@ mod tests {
         assert_eq!(explicit["prPollSeconds"], json!(5));
         assert_eq!(explicit["worktreeCleanup"]["mode"], json!("off"));
         assert_eq!(
-            explicit["worktreeCleanup"]["worktreeKeepWhen"],
+            store.get_settings_map().unwrap()["worktreeCleanup"]["worktreeKeepWhen"],
             json!("uncommitted-changes")
         );
 
