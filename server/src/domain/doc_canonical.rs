@@ -168,6 +168,27 @@ impl DocAnalysis {
     }
 }
 
+fn duplicate_space_rank(sp: &Value, idx: usize) -> (u8, u8, usize, usize) {
+    let has_name = !sp
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .is_empty() as u8;
+    let has_branch = !sp
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .is_empty() as u8;
+    let tab_len = sp
+        .get("tabs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    (has_name, has_branch, tab_len, usize::MAX - idx)
+}
+
 fn spaces_metadata_compatible(winner: &Value, candidate: &Value) -> bool {
     let w_name = winner
         .get("name")
@@ -408,7 +429,7 @@ pub fn analyze_herdr_app_doc(val: &Value) -> DocAnalysis {
         if c <= 1 {
             continue;
         }
-        let members: Vec<&Value> = spaces
+        let members: Vec<(usize, &Value)> = spaces
             .iter()
             .enumerate()
             .filter(|(si, sp)| {
@@ -425,35 +446,15 @@ pub fn analyze_herdr_app_doc(val: &Value) -> DocAnalysis {
                     && sp_occ.name.trim().is_empty()
                     && sp_occ.branch.trim().is_empty())
             })
-            .map(|(_, sp)| sp)
             .collect();
         if members.len() > 1 {
-            let winner = *members
+            let &(win_si, winner) = members
                 .iter()
-                .max_by_key(|sp| {
-                    let has_name = !sp
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty() as u8;
-                    let has_branch = !sp
-                        .get("branch")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty() as u8;
-                    let tab_len = sp
-                        .get("tabs")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    (has_name, has_branch, tab_len)
-                })
+                .max_by_key(|&&(si, sp)| duplicate_space_rank(sp, si))
                 .unwrap();
             if members
                 .iter()
-                .any(|&m| !std::ptr::eq(m, winner) && spaces_metadata_compatible(winner, m))
+                .any(|&(si, m)| si != win_si && spaces_metadata_compatible(winner, m))
             {
                 out.mergeable_duplicate_space_ids.insert(sid);
             } else {
@@ -630,27 +631,7 @@ pub fn canonicalize_herdr_app_doc(val: &mut Value) -> CanonicalizeReport {
             }
             let winner_idx = *idxs
                 .iter()
-                .max_by_key(|&&i| {
-                    let sp = &spaces[i];
-                    let has_name = !sp
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty() as u8;
-                    let has_branch = !sp
-                        .get("branch")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty() as u8;
-                    let tab_len = sp
-                        .get("tabs")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    (has_name, has_branch, tab_len, usize::MAX - i)
-                })
+                .max_by_key(|&&i| duplicate_space_rank(&spaces[i], i))
                 .unwrap();
 
             let compatible_losers: Vec<usize> = idxs
