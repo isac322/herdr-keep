@@ -1794,8 +1794,18 @@ pub async fn reconcile_local_with_coordinator(
                 .collect()
         };
 
+        let doc_proj = snap
+            .raw_doc
+            .as_deref()
+            .map(crate::domain::doc_canonical::project_runtime_doc);
         let mut panes_by_tab: HashMap<String, Vec<&CorePane>> = HashMap::new();
         for p in &snap.panes {
+            if doc_proj
+                .as_ref()
+                .is_some_and(|pr| pr.redundant_adopt_pane_ids.contains(&p.pane))
+            {
+                continue;
+            }
             panes_by_tab.entry(p.tab.clone()).or_default().push(p);
         }
         let mut claimed_cache: Option<ClaimedSessionsCache> = None;
@@ -1814,6 +1824,11 @@ pub async fn reconcile_local_with_coordinator(
         };
         let mut finished_tabs = Vec::new();
         let mut active_tab_ids = HashSet::new();
+        if let Some(pr) = &doc_proj {
+            for raw_tid in &pr.raw_tab_ids {
+                active_tab_ids.insert(raw_tid.clone());
+            }
+        }
         let active_handoff_tabs: HashSet<String> = store
             .list_active_handoff_transfers()
             .unwrap_or_default()
@@ -1904,8 +1919,14 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         // Only reconcile local spaces on this daemon (remote machines own their own SQLite)
-        for sp in &snap.spaces {
+        for (sp_idx, sp) in snap.spaces.iter().enumerate() {
             if sp.machine.is_some() {
+                continue;
+            }
+            if doc_proj
+                .as_ref()
+                .is_some_and(|pr| !pr.winning_space_indices.contains(&sp_idx))
+            {
                 continue;
             }
             local_spaces += 1;
@@ -2021,9 +2042,15 @@ pub async fn reconcile_local_with_coordinator(
                 }
             }
 
-            for tab in &sp.tabs {
+            for (tb_idx, tab) in sp.tabs.iter().enumerate() {
                 // Record live presence BEFORE try_lock so in-flight ops never trigger missing-tab/cache pruning.
                 active_tab_ids.insert(tab.id.clone());
+                if doc_proj
+                    .as_ref()
+                    .is_some_and(|pr| !pr.winning_tab_occurrences.contains(&(sp_idx, tb_idx)))
+                {
+                    continue;
+                }
                 let Some(_tab_guard) = tab_locks.try_lock(&tab.id) else {
                     if let Some((_, since_ms)) = state.pending_auto_title_by_tab.get(&tab.id) {
                         let due = (*since_ms + AUTO_TITLE_SETTLE_DEBOUNCE_MS).max(now + 100);
@@ -2769,6 +2796,84 @@ pub async fn reconcile_local_with_coordinator(
             }
         }
 
+        // Level-triggered conservative self-heal & placement label drift reconciliation
+        if snap.connected && snap.doc_loaded {
+            if let Some(pr) = &doc_proj {
+                // 1. Relabel drifted herdr.space / herdr.tab / herdr.seen BEFORE deleting any stubs
+                //    (never overwrite human-readable `where` presentation labels).
+                for (term_addr, binding) in &pr.terminal_bindings {
+                    let Some(term) = snap.terminals.get(term_addr) else {
+                        continue;
+                    };
+                    if term.term_state == "finished" {
+                        continue;
+                    }
+                    let require_present = core_client
+                        .terminal_needs_placement_label(snap.core_id.as_deref(), term_addr);
+                    if let Some(patch) = crate::domain::doc_canonical::compute_placement_label_patch(
+                        &term.labels,
+                        &binding.space_id,
+                        &binding.tab_id,
+                        require_present,
+                    ) {
+                        match core_client
+                            .label_terminal_for_core(term_addr, patch, snap.core_id.as_deref())
+                            .await
+                        {
+                            Ok(()) => {
+                                if require_present {
+                                    core_client.clear_terminal_needs_placement_label(
+                                        snap.core_id.as_deref(),
+                                        term_addr,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    terminal = %term_addr,
+                                    %err,
+                                    "placement label drift reconcile skipped"
+                                );
+                            }
+                        }
+                    } else if require_present {
+                        core_client
+                            .clear_terminal_needs_placement_label(snap.core_id.as_deref(), term_addr);
+                    }
+                }
+                // 2. Run one conservative self-heal CAS pass if the raw document contains repairable duplicates.
+                if pr.needs_self_heal {
+                    match core_client
+                        .update_herdr_app_doc(|existed, val| {
+                            if !existed {
+                                return Ok((
+                                    crate::domain::doc_canonical::CanonicalizeReport::default(),
+                                    false,
+                                ));
+                            }
+                            let rep = crate::domain::doc_canonical::canonicalize_herdr_app_doc(val);
+                            let changed = rep.changed;
+                            Ok((rep, changed))
+                        })
+                        .await
+                    {
+                        Ok(rep) if rep.changed => {
+                            tracing::info!(
+                                removed_stubs = rep.removed_stub_tabs.len(),
+                                pruned_spaces = rep.pruned_space_ids.len(),
+                                merged_spaces = rep.merged_space_ids.len(),
+                                "self-healed duplicate herdr-app doc entries"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(%err, "self-heal CAS for duplicate herdr-app doc failed");
+                        }
+                    }
+                }
+            }
+        }
+
         // Prune in-memory reconciler maps
         state
             .tab_enrich_checked_at
@@ -3110,8 +3215,18 @@ pub async fn reconcile_local_with_coordinator(
             });
             if has_updates {
                 let fresh_snap = core_client.snapshot().await;
+                let fresh_proj = fresh_snap
+                    .raw_doc
+                    .as_deref()
+                    .map(crate::domain::doc_canonical::project_runtime_doc);
                 let mut fresh_panes_by_tab: HashMap<&str, Vec<&CorePane>> = HashMap::new();
                 for p in &fresh_snap.panes {
+                    if fresh_proj
+                        .as_ref()
+                        .is_some_and(|pr| pr.redundant_adopt_pane_ids.contains(&p.pane))
+                    {
+                        continue;
+                    }
                     fresh_panes_by_tab
                         .entry(p.tab.as_str())
                         .or_default()
@@ -3146,10 +3261,16 @@ pub async fn reconcile_local_with_coordinator(
                         let discovered_at = matches!(task.key, TitleProbeKey::DiscoverAndJsonl { .. })
                             .then_some(now);
                         if let Ok(Some((mut cur_sess, _))) = store.get_session(&task.tab_id) {
-                            let sp_info = fresh_snap
-                                .spaces
-                                .iter()
-                                .find(|s| s.id == cur_sess.space_id());
+                            let sp_info = fresh_proj
+                                .as_ref()
+                                .and_then(|pr| pr.tab_to_space_idx.get(&task.tab_id))
+                                .and_then(|&idx| fresh_snap.spaces.get(idx))
+                                .or_else(|| {
+                                    fresh_snap
+                                        .spaces
+                                        .iter()
+                                        .find(|s| s.id == cur_sess.space_id())
+                                });
                             let sp_folder = sp_info.map(|s| s.folder.as_str()).unwrap_or("");
                             let sp_name = sp_info.map(|s| s.name.as_str()).unwrap_or("");
                             let fresh_tab = sp_info
@@ -3867,36 +3988,6 @@ pub(crate) fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
     }
 }
 
-pub fn sync_tab_name_in_doc_value(val: &mut Value, tab_id: &str, name: &str) -> bool {
-    let bare = normalize_tab_id(tab_id);
-    let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) else {
-        return false;
-    };
-    for sp in spaces.iter_mut() {
-        let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) else {
-            continue;
-        };
-        for tb in tabs.iter_mut() {
-            let tid_match = tb
-                .get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s == tab_id || normalize_tab_id(s) == bare);
-            if tid_match {
-                let cur_name = tb.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if cur_name == name {
-                    return false;
-                }
-                tb["name"] = json!(name);
-                if tb.get("named").is_some() {
-                    tb["named"] = json!(!name.is_empty());
-                }
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn build_pane_layout_node(
     node: &Value,
     pane_to_slot: &HashMap<String, usize>,
@@ -4419,7 +4510,7 @@ fn persist_deferred_orphan_cleanup(
     }
 }
 
-async fn cleanup_spawned_after_doc_update_err(
+pub(crate) async fn cleanup_spawned_after_doc_update_err(
     store: &Store,
     core_client: &CoreClient,
     tab_id: &str,
@@ -4716,7 +4807,7 @@ fn inspect_doc_tab_panes(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_tab_into_doc_or_recreate_space(
+pub(crate) fn attach_tab_into_doc_or_recreate_space(
     val: &mut Value,
     tab_id: &str,
     preferred_space_id: &str,
@@ -4726,87 +4817,23 @@ pub(crate) fn insert_tab_into_doc_or_recreate_space(
     branch: Option<&str>,
     tab_name: &str,
     root_val: Value,
-) -> (String, bool, bool) {
-    let bare = normalize_tab_id(tab_id);
-    if !val.is_object() {
-        *val = json!({ "spaces": [] });
-    }
-    if val.get("spaces").and_then(|v| v.as_array()).is_none() {
-        val["spaces"] = json!([]);
-    }
-    let spaces = val
-        .get_mut("spaces")
-        .and_then(|v| v.as_array_mut())
-        .unwrap();
-    let target_canon = canonical_folder_key(space_folder);
-    let target_idx = spaces
-        .iter()
-        .position(|sp| {
-            !preferred_space_id.is_empty()
-                && sp.get("id").and_then(|v| v.as_str()) == Some(preferred_space_id)
-        })
-        .or_else(|| {
-            if space_name == "No project" {
-                spaces
-                    .iter()
-                    .position(|sp| sp.get("name").and_then(|v| v.as_str()) == Some("No project"))
-            } else if let Some(ref tc) = target_canon {
-                spaces.iter().position(|sp| {
-                    sp.get("machine").is_none_or(|v| v.is_null())
-                        && sp
-                            .get("folder")
-                            .and_then(|v| v.as_str())
-                            .and_then(canonical_folder_key)
-                            .as_deref()
-                            == Some(tc.as_str())
-                })
-            } else {
-                None
-            }
-        });
-
-    let tab_obj = json!({
-        "id": bare,
-        "name": tab_name,
-        "active": spaces.is_empty(),
-        "root": root_val,
-    });
-
-    if let Some(sp_idx) = target_idx {
-        let sp = &mut spaces[sp_idx];
-        let final_sid = sp
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(new_space_id)
-            .to_string();
-        if sp.get("tabs").and_then(|v| v.as_array()).is_none() {
-            sp["tabs"] = json!([]);
-        }
-        sp["tabs"].as_array_mut().unwrap().push(tab_obj);
-        (final_sid, true, false)
-    } else {
-        let final_sid = if new_space_id.is_empty() {
-            random_hex_id("sp")
-        } else {
-            new_space_id.to_string()
-        };
-        let is_first = spaces.is_empty();
-        let mut new_sp = serde_json::Map::new();
-        new_sp.insert("id".into(), json!(final_sid));
-        new_sp.insert("name".into(), json!(space_name));
-        new_sp.insert("folder".into(), json!(space_folder));
-        new_sp.insert("machine".into(), Value::Null);
-        if let Some(br) = branch {
-            if !br.is_empty() {
-                new_sp.insert("branch".into(), json!(br));
-            }
-        }
-        new_sp.insert("active".into(), json!(is_first));
-        new_sp.insert("tabs".into(), json!([tab_obj]));
-        spaces.push(Value::Object(new_sp));
-        (final_sid, true, true)
-    }
+) -> crate::domain::doc_canonical::AttachOutcome {
+    let mut owned_terminals = Vec::new();
+    collect_doc_terminal_ids(&root_val, &mut owned_terminals);
+    let mut gen = || random_hex_id("sp");
+    crate::domain::doc_canonical::attach_tab_transaction(
+        val,
+        tab_id,
+        preferred_space_id,
+        new_space_id,
+        space_folder,
+        space_name,
+        branch,
+        tab_name,
+        root_val,
+        &owned_terminals,
+        &mut gen,
+    )
 }
 
 #[cfg(test)]
@@ -6185,7 +6212,7 @@ pub async fn resume_local_session_locked(
             if !ex.is_archived() && !spec.unarchive {
                 return Err(format!("tab {} vanished before resume CAS", tab_id));
             }
-            let (fsid, _, new_sp) = insert_tab_into_doc_or_recreate_space(
+            match attach_tab_into_doc_or_recreate_space(
                 val,
                 tab_id,
                 ex.space_id(),
@@ -6195,13 +6222,27 @@ pub async fn resume_local_session_locked(
                 merged.branch.as_deref(),
                 &tab_title_for_create,
                 new_root,
-            );
-            final_space_id = fsid.clone();
-            recreated_tab = true;
-            if new_sp {
-                recreated_space_id = Some(fsid);
+            ) {
+                crate::domain::doc_canonical::AttachOutcome::AttachedChanged {
+                    space_id,
+                    created_space,
+                    ..
+                } => {
+                    final_space_id = space_id.clone();
+                    recreated_tab = true;
+                    if created_space {
+                        recreated_space_id = Some(space_id);
+                    }
+                    Ok(((), true))
+                }
+                crate::domain::doc_canonical::AttachOutcome::AttachedUnchanged {
+                    space_id, ..
+                } => {
+                    final_space_id = space_id;
+                    Ok(((), false))
+                }
+                crate::domain::doc_canonical::AttachOutcome::Conflict(reason) => Err(reason),
             }
-            Ok(((), true))
         })
         .await;
 
@@ -6478,7 +6519,7 @@ pub async fn restore_closed_tab_dormant_locked(
                     .to_string();
                 return Ok(((), false));
             }
-            let (fsid, _, new_sp) = insert_tab_into_doc_or_recreate_space(
+            match attach_tab_into_doc_or_recreate_space(
                 val,
                 tab_id,
                 ex.space_id(),
@@ -6488,13 +6529,27 @@ pub async fn restore_closed_tab_dormant_locked(
                 dormant_snap.branch.as_deref(),
                 &tab_title,
                 root_val.clone(),
-            );
-            final_space_id = fsid.clone();
-            inserted_new = true;
-            if new_sp {
-                created_sp_id = Some(fsid);
+            ) {
+                crate::domain::doc_canonical::AttachOutcome::AttachedChanged {
+                    space_id,
+                    created_space,
+                    ..
+                } => {
+                    final_space_id = space_id.clone();
+                    inserted_new = true;
+                    if created_space {
+                        created_sp_id = Some(space_id);
+                    }
+                    Ok(((), true))
+                }
+                crate::domain::doc_canonical::AttachOutcome::AttachedUnchanged {
+                    space_id, ..
+                } => {
+                    final_space_id = space_id;
+                    Ok(((), false))
+                }
+                crate::domain::doc_canonical::AttachOutcome::Conflict(reason) => Err(reason),
             }
-            Ok(((), true))
         })
         .await;
     if let Err(e) = doc_res {

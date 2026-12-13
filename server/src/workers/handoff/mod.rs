@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::config::write_atomic_private;
 use crate::core_client::TerminalRunOpts;
+use crate::domain::doc_canonical::{rollback_detach_owned_tab, AttachOutcome};
 use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
 use crate::domain::DomainError;
 use crate::hub::{Hub, RpcErr};
@@ -26,9 +27,9 @@ use crate::protocol::domain::{
 };
 use crate::store::{now_ms, MutationPolicy, PendingPrRow, StoreMutationError};
 use crate::workers::reconciler::{
-    build_keep_dormant_root, build_terminal_spawn_labels, collect_doc_terminal_ids,
-    detect_terminal_agent_kind, insert_tab_into_doc_or_recreate_space, normalize_tab_id,
-    random_hex_id, scrub_doc_after_tab_removed,
+    attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
+    cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
+    normalize_tab_id, random_hex_id, scrub_doc_after_tab_removed,
 };
 
 use agents::{
@@ -114,6 +115,8 @@ struct TargetRollbackRecord {
     reused_prev_ref: Option<String>,
     handoff_dir: Option<String>,
     spawned_terminal: Option<String>,
+    #[serde(default)]
+    spawned_core_id: Option<String>,
     target_tab_id: Option<String>,
     recreated_space_id: Option<String>,
 }
@@ -2913,9 +2916,14 @@ impl HandoffManager {
 
         let target_tab_id = random_hex_id("tb");
         let new_space_id = random_hex_id("sp");
-        let term_labels = build_terminal_spawn_labels(&new_space_id, &target_tab_id);
 
-        let (term_addr, _) = hub
+        // Acquire target tab lock BEFORE spawning or exposing the attachment so periodic reconciler
+        // never races ahead of handoff session persistence.
+        let guard = hub.tab_locks.lock(&target_tab_id).await;
+
+        // Spawn WITHOUT pre-attach herdr.space/herdr.tab labels (matching resume F-11) so herdr-app
+        // does not auto-adopt the terminal during the pre-CAS crash check window.
+        let (term_addr, spawn_core_id) = hub
             .core_client
             .terminal_run_with_core(
                 TerminalRunOpts {
@@ -2931,7 +2939,7 @@ impl HandoffManager {
                     no_parent: false,
                     outlive_parent: false,
                     wait: Some(false),
-                    labels: term_labels,
+                    labels: BTreeMap::new(),
                     name: None,
                 },
                 None,
@@ -2939,9 +2947,10 @@ impl HandoffManager {
             .await
             .map_err(|e| RpcErr::internal_error(format!("spawn target terminal: {}", e)))?;
 
-        // Track spawned terminal immediately so rollback can clean it up on early failure
+        // Track spawned terminal & owning core immediately so rollback can clean it up on early failure
         let mut rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
         rb.spawned_terminal = Some(term_addr.clone());
+        rb.spawned_core_id = spawn_core_id.clone();
         rb.target_tab_id = Some(target_tab_id.clone());
         if let Err(rb_err) = save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb) {
             let _ = hub.core_client.kill_terminal(&term_addr).await;
@@ -2985,7 +2994,6 @@ impl HandoffManager {
             }],
         });
 
-        let mut final_space_id = new_space_id.clone();
         let core_snap = hub.core_client.snapshot().await;
         if !core_snap.connected || !core_snap.doc_loaded {
             let _ = hub.core_client.kill_terminal(&term_addr).await;
@@ -3000,12 +3008,10 @@ impl HandoffManager {
         let sn_ins = space_name.clone();
         let br_ins = branch.clone();
         let title_ins = title.clone();
-        let mut created_sp = false;
-        let mut inserted_tab = false;
         let doc_res = hub
             .core_client
-            .update_herdr_app_doc_detailed(|_existed, val| {
-                let (fsid, changed, new_sp) = insert_tab_into_doc_or_recreate_space(
+            .update_herdr_app_doc_detailed_for_core(spawn_core_id.as_deref(), |_existed, val| {
+                match attach_tab_into_doc_or_recreate_space(
                     val,
                     &tid_ins,
                     "",
@@ -3015,28 +3021,36 @@ impl HandoffManager {
                     br_ins.as_deref(),
                     &title_ins,
                     root_val.clone(),
-                );
-                final_space_id = fsid;
-                created_sp = new_sp;
-                inserted_tab = changed;
-                Ok(((), changed))
+                ) {
+                    AttachOutcome::AttachedChanged {
+                        space_id,
+                        created_space,
+                        ..
+                    } => Ok(((space_id, created_space), true)),
+                    AttachOutcome::AttachedUnchanged { space_id, .. } => {
+                        Ok(((space_id, false), false))
+                    }
+                    AttachOutcome::Conflict(reason) => Err(reason),
+                }
             })
             .await;
-        if let Err(err) = doc_res {
-            let _ = hub.core_client.kill_terminal(&term_addr).await;
-            let _ = hub.core_client.rm_terminal(&term_addr).await;
-            return Err(RpcErr::internal_error(format!(
-                "Insert target tab into herdr-app doc failed: {}",
-                err
-            )));
-        }
-        if !inserted_tab {
-            let _ = hub.core_client.kill_terminal(&term_addr).await;
-            let _ = hub.core_client.rm_terminal(&term_addr).await;
-            return Err(RpcErr::internal_error(
-                "Insert target tab into herdr-app doc produced no change",
-            ));
-        }
+        let (final_space_id, created_sp) = match doc_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                cleanup_spawned_after_doc_update_err(
+                    &hub.store,
+                    &hub.core_client,
+                    &target_tab_id,
+                    &[(term_addr.clone(), spawn_core_id.clone())],
+                    &err,
+                )
+                .await;
+                return Err(RpcErr::internal_error(format!(
+                    "Insert target tab into herdr-app doc failed: {}",
+                    err
+                )));
+            }
+        };
         if created_sp {
             rb.recreated_space_id = Some(final_space_id.clone());
             save_target_rollback(&hub.paths.state_dir, &transfer_id, &rb)
@@ -3051,10 +3065,19 @@ impl HandoffManager {
         if !transcript_file.is_empty() {
             final_labels.insert("keep.transcript".into(), transcript_file.clone());
         }
-        let _ = hub
+        if let Err(err) = hub
             .core_client
-            .label_terminal(&term_addr, final_labels)
-            .await;
+            .label_terminal_for_core(&term_addr, final_labels, spawn_core_id.as_deref())
+            .await
+        {
+            tracing::warn!(
+                terminal = %term_addr,
+                %err,
+                "post-attach placement labeling failed; scheduling reconciler retry"
+            );
+            hub.core_client
+                .mark_terminal_needs_placement_label(spawn_core_id.clone(), term_addr.clone());
+        }
 
         // Seed PR cache & pending PRs so tracked PR badges follow session to Target B
         for pr in &pr_cache_records {
@@ -3071,8 +3094,7 @@ impl HandoffManager {
             );
         }
 
-        // Persist target SessionAggregate with title + lineage + banner
-        let guard = hub.tab_locks.lock(&target_tab_id).await;
+        // Persist target SessionAggregate with title + lineage + banner (reusing target lock guard)
         let now = now_ms();
         let ctx = TransitionCtx {
             now_ms: now,
@@ -3589,70 +3611,134 @@ impl HandoffManager {
         let work_dir = transfer_work_dir(&hub.paths.state_dir, &transfer_id);
         let mut rb_errs: Vec<String> = Vec::new();
 
-        // 1. If acting as Target B: clean up spawned terminal, created space/tab, .herdr-handoff dir, and newly created or reused worktree
+        // 1. If acting as Target B: detach-first from docs.json, verify unreferenced ownership
+        //    (fail closed on lookup/core mismatch), kill/rm core-scoped terminal, then delete session
+        //    and backing worktree/handoff files ONLY when detachment & ownership checks succeed.
         let rb = load_target_rollback(&hub.paths.state_dir, &transfer_id);
-        if let Some(ref tid_term) = rb.spawned_terminal {
-            if let Err(e) = hub.core_client.kill_terminal(tid_term).await {
-                if !is_already_gone_error(&e) {
-                    rb_errs.push(format!("kill target terminal {}: {}", tid_term, e));
-                }
-            }
-            if let Err(e) = hub.core_client.rm_terminal(tid_term).await {
-                if !is_already_gone_error(&e) {
-                    rb_errs.push(format!("rm target terminal {}: {}", tid_term, e));
-                }
-            }
-        }
-        if let Some(ref t_tab) = rb.target_tab_id {
-            let bare = normalize_tab_id(t_tab);
+        let target_guard = match &rb.target_tab_id {
+            Some(t_tab) => Some(hub.tab_locks.lock(t_tab).await),
+            None => None,
+        };
+        // Verify owning core BEFORE mutating docs.json so a core switch never detaches an unrelated core's tab.
+        if let Some(expected_cid) = rb.spawned_core_id.as_deref() {
             if let Err(e) = hub
                 .core_client
-                .update_herdr_app_doc(|existed, val| {
+                .referenced_doc_terminals_with_core(Some(expected_cid))
+                .await
+            {
+                return Err(RpcErr::internal_error(format!(
+                    "Rollback deferred before detach because owning core {} could not be verified: {}",
+                    expected_cid, e
+                )));
+            }
+        }
+        let mut detach_ok = true;
+        if rb.target_tab_id.is_some() || rb.spawned_terminal.is_some() {
+            let t_tab_opt = rb.target_tab_id.clone();
+            let term_opt = rb.spawned_terminal.clone();
+            let created_sp_opt = rb.recreated_space_id.clone();
+            if let Err(e) = hub
+                .core_client
+                .update_herdr_app_doc_for_core(rb.spawned_core_id.as_deref(), |existed, val| {
                     if !existed {
                         return Ok(((), false));
                     }
-                    let mut changed = false;
-                    let mut removed_sp = None;
-                    if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
-                        spaces.retain_mut(|sp| {
-                            let sid = sp
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut())
-                            else {
-                                return true;
-                            };
-                            let before = tabs.len();
-                            tabs.retain(|tb| {
-                                !tb.get("id")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s == t_tab || normalize_tab_id(s) == bare)
-                            });
-                            if tabs.len() != before {
-                                changed = true;
-                                if tabs.is_empty() {
-                                    removed_sp = Some(sid);
-                                    return false;
-                                }
+                    let (changed, removed_sp) = rollback_detach_owned_tab(
+                        val,
+                        t_tab_opt.as_deref(),
+                        term_opt.as_deref(),
+                        created_sp_opt.as_deref(),
+                    );
+                    if changed {
+                        if let Some(t_tab) = &t_tab_opt {
+                            let still_present =
+                                crate::domain::doc_canonical::analyze_herdr_app_doc(val)
+                                    .tabs
+                                    .iter()
+                                    .any(|t| {
+                                        t.is_local
+                                            && (t.tab_id_raw == *t_tab
+                                                || t.tab_id_bare == normalize_tab_id(t_tab))
+                                    });
+                            if !still_present {
+                                scrub_doc_after_tab_removed(val, t_tab, removed_sp.as_deref());
                             }
-                            true
-                        });
-                        if changed {
-                            scrub_doc_after_tab_removed(val, t_tab, removed_sp.as_deref());
                         }
                     }
                     Ok(((), changed))
                 })
                 .await
             {
-                rb_errs.push(format!("remove target tab {} from doc: {}", t_tab, e));
+                detach_ok = false;
+                rb_errs.push(format!("detach target tab from doc: {}", e));
             }
-            let guard = hub.tab_locks.lock(t_tab).await;
+        }
+        let mut terminal_cleared = true;
+        if detach_ok {
+            if let Some(tid_term) = &rb.spawned_terminal {
+                match hub
+                    .core_client
+                    .referenced_doc_terminals_with_core(rb.spawned_core_id.as_deref())
+                    .await
+                {
+                    Ok((conn_cid, _, referenced)) => {
+                        if referenced.contains(tid_term.as_str()) {
+                            terminal_cleared = false;
+                            rb_errs.push(format!(
+                                "target terminal {} still referenced in doc after detach; deferred cleanup",
+                                tid_term
+                            ));
+                        } else {
+                            let owner_cid = rb.spawned_core_id.as_deref().or(conn_cid.as_deref());
+                            if let Err(e) = hub
+                                .core_client
+                                .kill_terminal_for_core(tid_term, owner_cid)
+                                .await
+                            {
+                                let msg = e.to_string();
+                                if !is_already_gone_error(&msg) {
+                                    terminal_cleared = false;
+                                    rb_errs.push(format!(
+                                        "kill target terminal {}: {}",
+                                        tid_term, msg
+                                    ));
+                                }
+                            }
+                            if let Err(e) = hub
+                                .core_client
+                                .rm_terminal_for_core(tid_term, owner_cid)
+                                .await
+                            {
+                                let msg = e.to_string();
+                                if !is_already_gone_error(&msg) {
+                                    terminal_cleared = false;
+                                    rb_errs
+                                        .push(format!("rm target terminal {}: {}", tid_term, msg));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Fail closed: never kill an unverified terminal on lookup error or CoreMismatch.
+                        terminal_cleared = false;
+                        rb_errs.push(format!(
+                            "verify terminal {} ownership before kill failed: {}",
+                            tid_term, e
+                        ));
+                    }
+                }
+            }
+        }
+        if !detach_ok || !terminal_cleared {
+            return Err(RpcErr::internal_error(format!(
+                "Rollback deferred to preserve live attachment/ownership: {}",
+                rb_errs.join("; ")
+            )));
+        }
+        if let (Some(t_tab), Some(guard)) = (&rb.target_tab_id, &target_guard) {
             if let Err(e) = hub
                 .coordinator
-                .delete_session_locked(&guard, t_tab, false)
+                .delete_session_locked(guard, t_tab, false)
                 .await
             {
                 rb_errs.push(format!("delete target session {}: {}", t_tab, e));
@@ -6651,5 +6737,143 @@ mod tests {
         let res2 = hub.handoff.dismiss_banner(&hub, "tb-active").await.unwrap();
         assert_eq!(res2["changed"], false);
         assert_eq!(res2["session"]["handoffBanner"]["dismissed"], true);
+    }
+
+    #[tokio::test]
+    async fn handle_peer_activate_spawns_unlabeled_absorbs_adopt_stub_and_rollback_detaches_first()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(tmp.path(), "mock-core-activate.sock");
+        let repo_dir = tmp.path().join("repo");
+        let wt_dir = tmp.path().join("wt-a");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+
+        // Simulate an adopt:p:term-new-1 stub under an unrelated space/tab ID (unlabeled adoption race)
+        let initial_doc = json!({
+            "spaces": [{
+                "id": "sp_unlabeled_stub",
+                "name": "",
+                "folder": wt_dir.to_string_lossy(),
+                "tabs": [{
+                    "id": "tb_unlabeled_stub",
+                    "name": "",
+                    "root": {
+                        "id": "tb_unlabeled_stub",
+                        "type": "row",
+                        "children": [{
+                            "id": "adopt:p:term-new-1",
+                            "type": "block",
+                            "content": { "terminal": "term-new-1" }
+                        }]
+                    }
+                }]
+            }]
+        });
+        let mock_state = spawn_handoff_mock_core(&sock_path, initial_doc, None).await;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let core_client = CoreClient::new(sock_path.clone());
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("test-activate-adopt"), Some(0));
+        paths.state_dir = tmp.path().join("state");
+        paths.app_home = tmp.path().to_path_buf();
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let hub = Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events));
+
+        let mut snap = (*hub.core_client.snapshot().await).clone();
+        snap.connected = true;
+        snap.doc_loaded = true;
+        hub.core_client.set_snapshot_for_test(snap).await;
+
+        let payload = json!({
+            "destCwd": wt_dir.to_string_lossy(),
+            "launchArgv": ["zsh"],
+            "agent": "omp",
+            "title": "Session A",
+            "spaceName": "repo",
+            "spaceFolder": repo_dir.to_string_lossy(),
+            "branch": "keep/session-a"
+        });
+        let res = hub
+            .handoff
+            .handle_peer_activate(&hub, "hoff_adopt_race".into(), payload)
+            .await
+            .expect("handle_peer_activate should succeed");
+        assert_eq!(res["activated"], true);
+        assert_eq!(res["terminal"], "term-new-1");
+
+        // Verify spawn labels were empty, doc.set happened BEFORE terminal.label, and stub was absorbed
+        {
+            let g = mock_state.lock().unwrap();
+            let run_idx = g
+                .calls
+                .iter()
+                .position(|(m, _)| m == "terminal.run")
+                .expect("terminal.run called");
+            let run_params = &g.calls[run_idx].1;
+            let labels_obj = run_params.get("labels").and_then(|v| v.as_object());
+            assert!(
+                labels_obj.is_none_or(|m| m.is_empty()),
+                "terminal.run must spawn with empty labels, got: {:?}",
+                labels_obj
+            );
+            let doc_set_idx = g
+                .calls
+                .iter()
+                .position(|(m, _)| m == "doc.set")
+                .expect("doc.set called");
+            let label_idx = g
+                .calls
+                .iter()
+                .position(|(m, _)| m == "terminal.label")
+                .expect("terminal.label called");
+            assert!(
+                doc_set_idx < label_idx,
+                "doc.set ({}) must precede terminal.label ({})",
+                doc_set_idx,
+                label_idx
+            );
+            let analysis = crate::domain::doc_canonical::analyze_herdr_app_doc(&g.doc);
+            assert!(analysis.duplicate_space_ids.is_empty());
+            assert!(analysis.duplicate_tab_ids.is_empty());
+            assert!(analysis.duplicate_terminals.is_empty());
+            assert!(analysis.redundant_adopt_stubs.is_empty());
+            assert_eq!(g.doc["spaces"].as_array().unwrap().len(), 1);
+            assert_eq!(g.doc["spaces"][0]["name"], json!("repo"));
+        }
+
+        // Now verify detach-first rollback: doc.set happens BEFORE terminal.kill, and created space is pruned
+        let pre_rb_calls = mock_state.lock().unwrap().calls.len();
+        let rb_res = hub
+            .handoff
+            .handle_peer_rollback(&hub, "hoff_adopt_race".into())
+            .await
+            .expect("rollback should succeed");
+        assert_eq!(rb_res["ok"], true);
+        {
+            let g = mock_state.lock().unwrap();
+            let rb_calls = &g.calls[pre_rb_calls..];
+            let detach_idx = rb_calls
+                .iter()
+                .position(|(m, _)| m == "doc.set")
+                .expect("rollback doc.set");
+            let kill_idx = rb_calls
+                .iter()
+                .position(|(m, _)| m == "terminal.kill")
+                .expect("rollback terminal.kill");
+            assert!(
+                detach_idx < kill_idx,
+                "rollback must detach from doc ({}) before killing terminal ({})",
+                detach_idx,
+                kill_idx
+            );
+            assert!(g.doc["spaces"].as_array().unwrap().is_empty());
+        }
     }
 }

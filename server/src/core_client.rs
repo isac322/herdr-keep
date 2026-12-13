@@ -304,6 +304,7 @@ pub struct CoreSnapshot {
     pub spaces: Vec<CoreSpace>,
     pub panes: Vec<CorePane>,
     pub machines: Vec<Value>,
+    pub raw_doc: Option<Arc<Value>>,
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +416,8 @@ pub struct CoreClient {
     terminal_revs: std::sync::Mutex<(u64, u64, HashMap<String, u64>)>,
     /// Wakes the dedicated orphan cleanup background loop when new deferred cleanups are stored.
     orphan_cleanup_notify: Arc<tokio::sync::Notify>,
+    /// Terminals whose initial post-attach placement labeling failed and must be retried by reconciler.
+    pending_placement_labels: std::sync::Mutex<std::collections::HashSet<(Option<String>, String)>>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -641,7 +644,43 @@ impl CoreClient {
             last_titles: std::sync::Mutex::new(HashMap::new()),
             terminal_revs: std::sync::Mutex::new((0, 0, HashMap::new())),
             orphan_cleanup_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_placement_labels: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    pub(crate) fn mark_terminal_needs_placement_label(
+        &self,
+        core_id: Option<String>,
+        terminal: String,
+    ) {
+        if let Ok(mut g) = self.pending_placement_labels.lock() {
+            g.insert((core_id, terminal));
+        }
+    }
+
+    pub(crate) fn terminal_needs_placement_label(
+        &self,
+        core_id: Option<&str>,
+        terminal: &str,
+    ) -> bool {
+        self.pending_placement_labels
+            .lock()
+            .map(|g| {
+                g.contains(&(core_id.map(str::to_string), terminal.to_string()))
+                    || g.contains(&(None, terminal.to_string()))
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn clear_terminal_needs_placement_label(
+        &self,
+        core_id: Option<&str>,
+        terminal: &str,
+    ) {
+        if let Ok(mut g) = self.pending_placement_labels.lock() {
+            g.remove(&(core_id.map(str::to_string), terminal.to_string()));
+            g.remove(&(None, terminal.to_string()));
+        }
     }
 
     pub fn notify_orphan_cleanup(&self) {
@@ -972,6 +1011,7 @@ impl CoreClient {
                     if core_changed {
                         snap.doc_loaded = false;
                         snap.doc_version = None;
+                        snap.raw_doc = None;
                         snap.terminals_loaded = false;
                     }
                     snap.core_id = core_id.clone().or_else(|| snap.core_id.take());
@@ -1100,14 +1140,54 @@ impl CoreClient {
         }
     }
 
-    pub async fn doc_set(
+    async fn doc_get_raw_for_core(
+        &self,
+        name: &str,
+        expected_core_id: Option<&str>,
+    ) -> Result<Option<(Value, u64)>, String> {
+        match self
+            .call_rpc_with_core_check(expected_core_id, "doc.get", json!({ "name": name }))
+            .await
+        {
+            Ok((_, res)) => {
+                let Some(val) = res.get("value").filter(|v| !v.is_null()).cloned() else {
+                    return Ok(None);
+                };
+                let ver = res.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                Ok(Some((val, ver)))
+            }
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => Err(format!(
+                "core_mismatch: expected core {}, connected to {:?}",
+                expected, actual
+            )),
+            Err(ScopedCallError::Transport(err)) => Err(err),
+            Err(ScopedCallError::Protocol { message, .. }) => {
+                let low = message.to_ascii_lowercase();
+                if low.contains("not found")
+                    || low.contains("not_found")
+                    || low.contains("does not exist")
+                    || low.contains("unknown doc")
+                    || low.contains("no such doc")
+                    || low.contains("missing")
+                {
+                    Ok(None)
+                } else {
+                    Err(message)
+                }
+            }
+        }
+    }
+
+    async fn doc_set_for_core(
         &self,
         name: &str,
         value: Value,
         version: u64,
+        expected_core_id: Option<&str>,
     ) -> Result<u64, DocSetError> {
         match self
-            .call_rpc_detailed(
+            .call_rpc_with_core_check(
+                expected_core_id,
                 "doc.set",
                 json!({
                     "name": name,
@@ -1117,22 +1197,28 @@ impl CoreClient {
             )
             .await
         {
-            Ok(res) => Ok(res
+            Ok((_, res)) => Ok(res
                 .get("version")
                 .and_then(|v| v.as_u64())
                 .unwrap_or_else(|| version.saturating_add(1))),
-            Err(RpcCallError::Transport(err)) => Err(DocSetError::Uncertain(err)),
-            Err(RpcCallError::Protocol(err)) => {
-                let low = err.to_ascii_lowercase();
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => {
+                Err(DocSetError::Other(format!(
+                    "core_mismatch: expected core {}, connected to {:?}",
+                    expected, actual
+                )))
+            }
+            Err(ScopedCallError::Transport(err)) => Err(DocSetError::Uncertain(err)),
+            Err(ScopedCallError::Protocol { message, .. }) => {
+                let low = message.to_ascii_lowercase();
                 if low.contains("conflict")
                     || low.contains("version")
                     || low.contains("stale")
                     || low.contains("mismatch")
                     || low.contains("already modified")
                 {
-                    Err(DocSetError::Conflict(err))
+                    Err(DocSetError::Conflict(message))
                 } else {
-                    Err(DocSetError::Other(err))
+                    Err(DocSetError::Other(message))
                 }
             }
         }
@@ -1201,13 +1287,35 @@ impl CoreClient {
     where
         F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
     {
-        self.update_herdr_app_doc_detailed(mutator)
+        self.update_herdr_app_doc_detailed_for_core(None, mutator)
             .await
             .map_err(DocUpdateError::into_message)
     }
 
-    pub async fn update_herdr_app_doc_detailed<F, R>(
+    pub async fn update_herdr_app_doc_for_core<F, R>(
         &self,
+        expected_core_id: Option<&str>,
+        mutator: F,
+    ) -> Result<R, String>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed_for_core(expected_core_id, mutator)
+            .await
+            .map_err(DocUpdateError::into_message)
+    }
+
+    pub async fn update_herdr_app_doc_detailed<F, R>(&self, mutator: F) -> Result<R, DocUpdateError>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed_for_core(None, mutator)
+            .await
+    }
+
+    pub async fn update_herdr_app_doc_detailed_for_core<F, R>(
+        &self,
+        expected_core_id: Option<&str>,
         mut mutator: F,
     ) -> Result<R, DocUpdateError>
     where
@@ -1216,7 +1324,7 @@ impl CoreClient {
         let _guard = self.doc_write_lock.lock().await;
         for attempt in 0..8usize {
             let (existed, mut val, version) = match self
-                .doc_get_raw("herdr-app")
+                .doc_get_raw_for_core("herdr-app", expected_core_id)
                 .await
                 .map_err(DocUpdateError::Definitive)?
             {
@@ -1243,7 +1351,10 @@ impl CoreClient {
             }
             self.send_update(CoreUpdate::DocWriteStarting);
             tokio::task::yield_now().await;
-            match self.doc_set("herdr-app", val.clone(), version).await {
+            match self
+                .doc_set_for_core("herdr-app", val.clone(), version, expected_core_id)
+                .await
+            {
                 Ok(new_ver) => {
                     {
                         let mut guard = self.snapshot.write().await;
@@ -1260,7 +1371,9 @@ impl CoreClient {
                 }
                 Err(DocSetError::Conflict(_)) if attempt < 7 => continue,
                 Err(DocSetError::Uncertain(msg)) => {
-                    if let Ok(Some((actual_val, actual_ver))) = self.doc_get_raw("herdr-app").await
+                    if let Ok(Some((actual_val, actual_ver))) = self
+                        .doc_get_raw_for_core("herdr-app", expected_core_id)
+                        .await
                     {
                         if actual_ver > version {
                             if actual_val == val {
@@ -1553,16 +1666,34 @@ impl CoreClient {
         terminal: &str,
         labels: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        self.label_terminal_for_core(terminal, labels, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn label_terminal_for_core(
+        &self,
+        terminal: &str,
+        labels: BTreeMap<String, String>,
+        expected_core_id: Option<&str>,
+    ) -> Result<(), CoreScopedRpcError> {
         let label_map: serde_json::Map<String, Value> = labels
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
-        let _ = self
-            .call_rpc(
-                "terminal.label",
-                json!({ "terminal": terminal, "labels": label_map }),
-            )
-            .await?;
+        self.call_rpc_with_core_check(
+            expected_core_id,
+            "terminal.label",
+            json!({ "terminal": terminal, "labels": label_map }),
+        )
+        .await
+        .map_err(|e| match e {
+            ScopedCallError::CoreMismatch { expected, actual } => {
+                CoreScopedRpcError::CoreMismatch { expected, actual }
+            }
+            ScopedCallError::Transport(msg) => CoreScopedRpcError::Transport(msg),
+            ScopedCallError::Protocol { message, .. } => CoreScopedRpcError::Protocol(message),
+        })?;
         {
             let mut guard = self.snapshot.write().await;
             if let Some(entry) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
@@ -1845,6 +1976,7 @@ impl CoreClient {
                             let s = Arc::make_mut(&mut *guard);
                             s.doc_loaded = false;
                             s.doc_version = None;
+                            s.raw_doc = None;
                         }
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
@@ -1874,6 +2006,7 @@ impl CoreClient {
                 let snap = Arc::make_mut(&mut *guard);
                 snap.spaces.clear();
                 snap.panes.clear();
+                snap.raw_doc = None;
                 snap.doc_loaded = true;
                 snap.doc_version = Some(snap.doc_version.unwrap_or(0));
                 drop(guard);
@@ -1885,6 +2018,7 @@ impl CoreClient {
                 let snap = Arc::make_mut(&mut *guard);
                 snap.doc_loaded = false;
                 snap.doc_version = None;
+                snap.raw_doc = None;
                 false
             }
         }
@@ -1964,6 +2098,7 @@ async fn run_terminal_subscription(
             if snap.core_id.as_deref() != Some(cid.as_str()) {
                 snap.doc_loaded = false;
                 snap.doc_version = None;
+                snap.raw_doc = None;
                 snap.terminals_loaded = false;
             }
             snap.core_id = Some(cid.clone());
@@ -2850,6 +2985,7 @@ fn apply_doc_value_to_snapshot(
     let (spaces, panes) = parse_herdr_app_doc(doc_val);
     snap.spaces = spaces;
     snap.panes = panes;
+    snap.raw_doc = Some(Arc::new(doc_val.clone()));
     snap.doc_loaded = true;
     if let Some(nv) = new_version {
         snap.doc_version = Some(snap.doc_version.map_or(nv, |cv| cv.max(nv)));
@@ -2885,6 +3021,7 @@ async fn run_doc_subscription(
                     if snap.core_id.as_deref() != Some(cid.as_str()) {
                         snap.doc_loaded = false;
                         snap.doc_version = None;
+                        snap.raw_doc = None;
                         snap.terminals_loaded = false;
                         snap.core_id = Some(cid.clone());
                     }
@@ -2910,6 +3047,7 @@ async fn run_doc_subscription(
                     !snap.spaces.is_empty() || !snap.panes.is_empty() || !snap.doc_loaded;
                 snap.spaces.clear();
                 snap.panes.clear();
+                snap.raw_doc = None;
                 snap.doc_loaded = true;
                 snap.doc_version = Some(snap.doc_version.unwrap_or(0));
                 had_content
