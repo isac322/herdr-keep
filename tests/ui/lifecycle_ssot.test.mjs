@@ -53,7 +53,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       if (host.agents[0]) host.agents[0].status = "blocked";
       const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
       const sbTxt = collectText(sbView.render(sbCx)).join(" ");
-      assert.ok(sbTxt.includes("Pending Approval"), `F-10: Settled statusbar notice renders live status suffix (got: ${sbTxt})`);
+      assert.ok(
+        sbTxt.includes("Pending Approval"),
+        `F-10: Settled statusbar notice renders live status suffix (got: ${sbTxt})`
+      );
       sbView.close?.();
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
@@ -3744,7 +3747,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       views29.push(hd28.view);
       const sbHo28 = mountView("keep-statusbar");
       views29.push(sbHo28.view);
-      assert.ok(collectIds(sbHo28.view.render(sbHo28.cx)).includes("sb-machine-btn"), "28b: keep-statusbar renders sb-machine-btn");
+      assert.ok(
+        collectIds(sbHo28.view.render(sbHo28.cx)).includes("sb-machine-btn"),
+        "28b: keep-statusbar renders sb-machine-btn"
+      );
 
       core.mutateState((d) => {
         d.activeHandoffs = {

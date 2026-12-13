@@ -325,23 +325,21 @@ export default class KeepStatusbar extends View {
               )
             )
             .when(Boolean(info.branch), (el) =>
-              el
-                .child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·"))
-                .child(
-                  h_flex()
-                    .id("sb-branch")
-                    .gap(4)
-                    .items_center()
-                    .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.muted))
-                    .child(
-                      flexTruncateText(info.branch!, {
-                        size: UI.fsMeta,
-                        color: c.muted,
-                        flex: false,
-                        maxW: 160,
-                      })
-                    )
-                )
+              el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).child(
+                h_flex()
+                  .id("sb-branch")
+                  .gap(4)
+                  .items_center()
+                  .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.muted))
+                  .child(
+                    flexTruncateText(info.branch!, {
+                      size: UI.fsMeta,
+                      color: c.muted,
+                      flex: false,
+                      maxW: 160,
+                    })
+                  )
+              )
             )
             .when(trackedPrs.length > 0, (el) =>
               el.child(div().text_size(UI.fsMeta).text_color(c.borderStrong).child("·")).children(

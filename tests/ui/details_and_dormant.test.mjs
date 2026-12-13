@@ -43,7 +43,11 @@ describe("Banner, details & AgentInfo.since timing", () => {
 
         // 5c) non-blocking settled notice lives in keep-statusbar (not blocking keep-banner)
         host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
-        assert.equal(collectIds(view.render(cx)).includes("banner-primary-act"), false, "non-blocking settled does not open keep-banner");
+        assert.equal(
+          collectIds(view.render(cx)).includes("banner-primary-act"),
+          false,
+          "non-blocking settled does not open keep-banner"
+        );
         const { view: sb5View, cx: sb5Cx } = mountView("keep-statusbar");
         clickElement(sb5View.render(sb5Cx), "sb-notice-unsettle");
         host.panes = [...savedPanes5];

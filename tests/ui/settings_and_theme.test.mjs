@@ -153,7 +153,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const prevPanesKo = host.panes;
       host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
       const stBarM = mountView("keep-statusbar");
-      assert.ok(textStr(stBarM).includes("정리됨"), "keep-statusbar renders Korean settled thread notice when connected");
+      assert.ok(
+        textStr(stBarM).includes("정리됨"),
+        "keep-statusbar renders Korean settled thread notice when connected"
+      );
       stBarM.view.close?.();
       host.panes = prevPanesKo;
       host.focused = { space: "sp1", tab: "tb1", pane: "p1" };

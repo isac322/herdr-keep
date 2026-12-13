@@ -272,7 +272,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       nodeHandler(hdrRootNode, "size_change")({ width: 480, height: 42 }, hdrWCx);
       assert.equal(hdrWView.headerBucket, "xs", "width=480 switches headerBucket='xs'");
       const hdrXsTree = hdrWView.render(hdrWCx);
-      assert.equal(Boolean(findById(hdrXsTree, "hdr-thread-agent").node), true, "hdr-thread-agent stays visible across widths");
+      assert.equal(
+        Boolean(findById(hdrXsTree, "hdr-thread-agent").node),
+        true,
+        "hdr-thread-agent stays visible across widths"
+      );
       nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
       hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
       const hdrRenameTree = hdrWView.render(hdrWCx);

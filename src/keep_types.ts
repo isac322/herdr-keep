@@ -224,8 +224,7 @@ export type AttentionKind = "pending_approval" | "awaiting_input" | "failed" | "
 export type AttentionSource = "self" | "child" | "snooze";
 
 export type WakeOrigin =
-  | { kind: "timer_expired"; snoozedAt: number; untilMs: number }
-  | { kind: "escalated"; trigger: string };
+  { kind: "timer_expired"; snoozedAt: number; untilMs: number } | { kind: "escalated"; trigger: string };
 
 export interface WakeSignalView {
   seq: number;

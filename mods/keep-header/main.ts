@@ -136,8 +136,19 @@ export default class KeepHeader extends View {
   _hdrW!: number;
   _lastSubtabsOverlaySig!: string;
   _subtabsOverlayWasOpen!: boolean;
-  _fileDragCandidate!: { path: string; machine: string | null; from: "left" | "split"; startX: number; startY: number } | null;
-  _fileDragActive!: { path: string; machine: string | null; from: "left" | "split"; dropZone: "right" | "bottom" | "merge" | null } | null;
+  _fileDragCandidate!: {
+    path: string;
+    machine: string | null;
+    from: "left" | "split";
+    startX: number;
+    startY: number;
+  } | null;
+  _fileDragActive!: {
+    path: string;
+    machine: string | null;
+    from: "left" | "split";
+    dropZone: "right" | "bottom" | "merge" | null;
+  } | null;
 
   close() {
     this._closed = true;
@@ -930,7 +941,15 @@ export default class KeepHeader extends View {
               if (!isActiveFile) sh.bg(c.hover);
             })
             .when(isActiveFile, (el) =>
-              el.child(div().absolute().top_0().left_0().right_0().h(2).bg(isSplitRail ? c.blocked : c.accent))
+              el.child(
+                div()
+                  .absolute()
+                  .top_0()
+                  .left_0()
+                  .right_0()
+                  .h(2)
+                  .bg(isSplitRail ? c.blocked : c.accent)
+              )
             )
             .child(div().text_size(UI.fsMeta).font_bold().text_color(ec).child(ext))
             .child(
@@ -1265,27 +1284,28 @@ export default class KeepHeader extends View {
                               info.badge.id === "pending_approval" ||
                               info.badge.id === "awaiting_input"),
                           (el) => {
-                          const since = threadStateSince(info);
-                          const pill = {
-                            id: "hdr-status-pill",
-                            label: info.badge.label,
-                            tone: badgeTone,
-                            tooltip: since
-                              ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) })
-                              : null,
-                          };
-                          return el.child(
-                            div()
-                              .ml(8)
-                              .child(
-                                info.badge.id === "working" || info.badge.id === "awaiting_children"
-                                  ? zedPill(c, { ...pill, icon: "spinner", spin: true })
-                                  : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
-                                    ? zedPill(c, { ...pill, dot: true, pulseDot: true })
-                                    : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
-                              )
-                          );
-                        })
+                            const since = threadStateSince(info);
+                            const pill = {
+                              id: "hdr-status-pill",
+                              label: info.badge.label,
+                              tone: badgeTone,
+                              tooltip: since
+                                ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) })
+                                : null,
+                            };
+                            return el.child(
+                              div()
+                                .ml(8)
+                                .child(
+                                  info.badge.id === "working" || info.badge.id === "awaiting_children"
+                                    ? zedPill(c, { ...pill, icon: "spinner", spin: true })
+                                    : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
+                                      ? zedPill(c, { ...pill, dot: true, pulseDot: true })
+                                      : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
+                                )
+                            );
+                          }
+                        )
                     )
                     .when(resolvedPlacement === "header" && splitFileTabs.length > 0, (rails) =>
                       rails.child(

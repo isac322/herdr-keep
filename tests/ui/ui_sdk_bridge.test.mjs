@@ -582,7 +582,7 @@ describe("UI SDK primitives & QA bridge", () => {
     const drv = createUiDriver({ qaBridge: false, enableUiBridge: false });
     activeDrv = drv;
     drv.host.wsMockActive = true;
-    let sentFrames = [];
+    const sentFrames = [];
     const clientInstances = [];
     class FakeKeepClient {
       constructor(clientOpts) {

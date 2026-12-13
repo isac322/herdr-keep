@@ -129,11 +129,10 @@ function normalizeThreadStage(raw: unknown): ThreadFileStage {
     ? r.splitFiles.filter((x): x is string => typeof x === "string" && validKeys.has(x))
     : [];
   const splitFiles =
-    mode === "split" && rawSplit.length === 0 && activeHit
-      ? [fileTabKey(activeHit.path, activeHit.machine)]
-      : rawSplit;
+    mode === "split" && rawSplit.length === 0 && activeHit ? [fileTabKey(activeHit.path, activeHit.machine)] : rawSplit;
   const rawSplitPath = typeof r.activeSplitPath === "string" && r.activeSplitPath ? r.activeSplitPath : null;
-  const rawSplitMachine = typeof r.activeSplitMachine === "string" && r.activeSplitMachine ? r.activeSplitMachine : null;
+  const rawSplitMachine =
+    typeof r.activeSplitMachine === "string" && r.activeSplitMachine ? r.activeSplitMachine : null;
   const splitHit =
     (rawSplitPath
       ? files.find(
@@ -340,11 +339,7 @@ export function activateFileTab(
   const ensureVisible = options?.ensureVisible !== false;
   const k = fileTabKey(hit.path, hit.machine);
   const inSplit = cur.splitFiles.includes(k);
-  const nextMode: FileStageMode = inSplit
-    ? "split"
-    : ensureVisible
-      ? "file_full"
-      : cur.mode;
+  const nextMode: FileStageMode = inSplit ? "split" : ensureVisible ? "file_full" : cur.mode;
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : options?.focusFiles === false ? cur.focus : "files";
   return writeThreadFileStage(tabId, {

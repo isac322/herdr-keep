@@ -757,9 +757,17 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.equal(stageAfterOpen.files[0].preview, true, "single click opens as preview tab");
         // Switching file_full -> split promotes active file into splitFiles (right header rail), and split -> file_full merges back
         core.setFileStageMode("tb1", "split");
-        assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1, "setFileStageMode('split') promotes active file to right rail");
+        assert.equal(
+          core.getThreadFileStage("tb1").splitFiles.length,
+          1,
+          "setFileStageMode('split') promotes active file to right rail"
+        );
         core.setFileStageMode("tb1", "file_full");
-        assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 0, "setFileStageMode('file_full') merges split file back to left rail");
+        assert.equal(
+          core.getThreadFileStage("tb1").splitFiles.length,
+          0,
+          "setFileStageMode('file_full') merges split file back to left rail"
+        );
         fv.render(fvCx);
         await flushAsync();
         assert.ok(fv.editorState, "keep-file-viewer creates EditorState for opened file");

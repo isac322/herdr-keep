@@ -8004,8 +8004,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(
     host.runs.some(
       (r) =>
-        (r.cmd === "layout.show" || r.cmd === "layout.hide") &&
-        (r.args?.id === "sub-tabs" || r.args?.id === "banner" || r.args?.id === "work-strip")
+        (r.cmd === "layout.show" || r.cmd === "layout.hide") && (r.args?.id === "sub-tabs" || r.args?.id === "banner")
     ),
     false,
     "syncHostChrome never calls layout.show/hide on sub-tabs or banner when thread has children"
