@@ -2281,6 +2281,65 @@ export default class KeepSettings extends View {
                   : null,
             }
           )
+        )
+        .child(
+          this.row(
+            c,
+            "set-subtabs-placement",
+            t("settings.subtabsPlacementTitle"),
+            t("settings.subtabsPlacementDesc"),
+            zedSeg(
+              c,
+              "set-subtabs-placement-seg",
+              [
+                { value: "auto", label: t("settings.subtabsPlacementAuto") },
+                { value: "header", label: t("settings.subtabsPlacementHeader") },
+                { value: "overlay", label: t("settings.subtabsPlacementOverlay") },
+              ],
+              s.subtabsPlacement === "header" || s.subtabsPlacement === "overlay" ? s.subtabsPlacement : "auto",
+              (v: string) =>
+                updateSettings({
+                  subtabsPlacement: v === "header" || v === "overlay" ? v : "auto",
+                })
+            ),
+            {
+              modified: (s.subtabsPlacement || "auto") !== DEFAULT_SETTINGS.subtabsPlacement,
+              highlightNeeds: hl,
+              resetAction:
+                (s.subtabsPlacement || "auto") !== DEFAULT_SETTINGS.subtabsPlacement
+                  ? () => resetSettingKey("subtabsPlacement")
+                  : null,
+            }
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-file-open-mode",
+            t("settings.fileOpenModeTitle"),
+            t("settings.fileOpenModeDesc"),
+            zedSeg(
+              c,
+              "set-file-open-mode-seg",
+              [
+                { value: "full", label: t("settings.fileOpenModeFull") },
+                { value: "split", label: t("settings.fileOpenModeSplit") },
+              ],
+              s.fileOpenMode === "split" ? "split" : "full",
+              (v: string) =>
+                updateSettings({
+                  fileOpenMode: v === "split" ? "split" : "full",
+                })
+            ),
+            {
+              modified: (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode,
+              highlightNeeds: hl,
+              resetAction:
+                (s.fileOpenMode || "full") !== DEFAULT_SETTINGS.fileOpenMode
+                  ? () => resetSettingKey("fileOpenMode")
+                  : null,
+            }
+          )
         ),
     });
 

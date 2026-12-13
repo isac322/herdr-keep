@@ -411,7 +411,7 @@ export function createUiDriver(opts = {}) {
       traffic_lights: [12, 14],
       children: [
         { id: "sidebar", hidden: sideHidden, anim: sideHidden ? "closed" : "open" },
-        { id: "banner", hidden: bannerHidden },
+        { id: "statusbar", hidden: false, size: { px: 26 }, content: { mod: "keep-statusbar" } },
         {
           id: "work-content",
           type: "stack",

@@ -98,6 +98,12 @@ import {
   setFileStageFocus,
   toggleFileSplitCompare,
   setSecondaryFileTab,
+  splitFileTab,
+  unsplitFileTab,
+  setHeaderSubtabsMode,
+  getHeaderSubtabsMode,
+  SUBTABS_RESOLVED_MODE_KEY,
+  HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
   reorderSubtabs,
@@ -231,6 +237,12 @@ export {
   setFileStageFocus,
   toggleFileSplitCompare,
   setSecondaryFileTab,
+  splitFileTab,
+  unsplitFileTab,
+  setHeaderSubtabsMode,
+  getHeaderSubtabsMode,
+  SUBTABS_RESOLVED_MODE_KEY,
+  HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
   reorderSubtabs,
@@ -2254,6 +2266,8 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "lastAgent",
   "rightPanelTab",
   "fileViewerSoftWrap",
+  "subtabsPlacement",
+  "fileOpenMode",
   "lastScratchMachine",
   "lastBrowsePathByMachine",
   "pinnedAgentsByMachine",
@@ -2438,6 +2452,8 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   lastAgent: null,
   rightPanelTab: "diff",
   fileViewerSoftWrap: true,
+  subtabsPlacement: "auto",
+  fileOpenMode: "full",
   lastScratchMachine: null,
   lastBrowsePathByMachine: {},
   pinnedAgentsByMachine: {},
@@ -2518,6 +2534,9 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
   s.lastAgent = typeof r?.lastAgent === "string" && r.lastAgent.trim() ? r.lastAgent.trim() : null;
   s.rightPanelTab = r?.rightPanelTab === "files" || r?.rightPanelTab === "details" ? r.rightPanelTab : "diff";
   s.fileViewerSoftWrap = r?.fileViewerSoftWrap !== false;
+  s.subtabsPlacement =
+    r?.subtabsPlacement === "header" || r?.subtabsPlacement === "overlay" ? r.subtabsPlacement : "auto";
+  s.fileOpenMode = r?.fileOpenMode === "split" ? "split" : "full";
   s.lastScratchMachine =
     typeof r?.lastScratchMachine === "string" && r.lastScratchMachine.trim() ? r.lastScratchMachine.trim() : null;
   s.lastBrowsePathByMachine = cloneStringMap(r?.lastBrowsePathByMachine);
@@ -13245,6 +13264,16 @@ export async function refreshGitInfo(
   }
 }
 
+export function isBlockingBannerKind(kind: string | null | undefined): boolean {
+  return (
+    kind === "unauthorized" ||
+    kind === "incompatible" ||
+    kind === "disconnected" ||
+    kind === "peer_problem" ||
+    kind === "handoff_active"
+  );
+}
+
 export function syncHostChrome(
   stArg: KeepState | null = null,
   focusArg: Record<string, any> | null = null,
@@ -13263,12 +13292,36 @@ export function syncHostChrome(
   const allSpaces = spacesArg || spaces();
   const focusRes = reconcileFocusRetain(nextState, activeFocused, allSpaces, panesArg, termsArg);
   const bannerModel = resolveBannerViewModel(nextState, activeFocused, allSpaces, panesArg);
-  const bannerNeeded = Boolean(bannerModel.visible);
+  const blockingBannerNeeded = Boolean(bannerModel.visible && isBlockingBannerKind(bannerModel.kind));
+  const bannerNeeded = blockingBannerNeeded;
   const lTree = layout() as Record<string, any> | null | undefined;
-  const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
-  if (bannerNode) {
-    if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
-    else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
+  const gChrome = globalThis as Record<string, any>;
+  // Never call layout.show/hide on sub-tabs or banner; critical blocking alerts use frameless window overlay!
+  const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number; height?: number } | null;
+  const bannerZoom = hostZoom();
+  const wantBannerSig = blockingBannerNeeded
+    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
+    : "";
+  if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
+    gChrome.__keepLastBannerOverlaySig = wantBannerSig;
+    if (gChrome.__keepBannerOverlayId) {
+      closeOverlay(gChrome.__keepBannerOverlayId);
+      gChrome.__keepBannerOverlayId = null;
+    }
+    if (blockingBannerNeeded) {
+      const z = bannerZoom;
+      gChrome.__keepBannerOverlayId = openOverlay({
+        mod: "keep-banner",
+        kind: "popup",
+        frame: "none",
+        width: Math.max(320, Math.round(hb?.width ?? 960)),
+        height: 36,
+        at: {
+          x: Math.round((hb?.x ?? 312) * z),
+          y: Math.round((hb?.y ?? 46) * z),
+        },
+      });
+    }
   }
   let homeOpen = Boolean(nextState.ui?.projectHomeKey);
   const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);
@@ -13331,20 +13384,7 @@ export function syncHostChrome(
     }
   }
 
-  const subtabChildren = activeTabId ? resolveSubtabChildren(activeTabId, nextState, panesArg, termsArg) : [];
-  const subTabsNeeded = Boolean(
-    !homeOpen &&
-      effStageMode !== "file_full" &&
-      (subtabChildren.length > 0 ||
-        (typeof activeFocused?.shown === "string" && activeFocused.shown) ||
-        (effStageMode === "split" && effSplitAxis === "row" && hasOpenFiles) ||
-        (effStageMode === "terminal_full" && hasOpenFiles))
-  );
-  const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
-  if (subTabsNode) {
-    if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });
-    else if (!subTabsNeeded && !subTabsNode.hidden) run("layout.hide", { id: "sub-tabs" });
-  }
+  // Neither sub-tabs nor banner ever toggles layout hidden/shown (preventing automatic PTY resizes / SIGWINCH).
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
     const desiredWorkChild = homeOpen ? "project-home" : workStageStackChildId(lTree);

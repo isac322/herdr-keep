@@ -12,8 +12,8 @@ import {
   getState,
   getSettings,
   mutateUi,
-  findLayoutNode,
   resolveBannerViewModel,
+  isBlockingBannerKind,
   formatTimeLeft,
   formatTimeClock,
   formatRelativeAge,
@@ -47,20 +47,13 @@ export default class KeepBanner extends View {
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
-      const lTree = layout() as Record<string, any> | null;
-      const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
-      if (bannerNode?.hidden) {
-        setQaScopeMeta(this._scope, { visible: false });
-        return div();
-      }
-
       const c = C();
       const s = getSettings();
       const st = getState();
       const allSpaces = spaces();
       const f = focused();
       const model = resolveBannerViewModel(st, f, allSpaces, panes());
-      if (!model.visible) {
+      if (!model.visible || !isBlockingBannerKind(model.kind)) {
         setQaScopeMeta(this._scope, { visible: false });
         return div();
       }

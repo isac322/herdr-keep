@@ -351,13 +351,14 @@ export default class KeepFiles extends View {
     if (!tabId) return;
     const fullPath = childPath(this.cwd, entry);
     const machine = this.machine ?? null;
+    const openSwitchMode = getState().settings?.fileOpenMode === "split" ? "split_if_terminal" : "file_full";
     if (isDouble) {
       openFileInStage(tabId, {
         path: fullPath,
         name: entry,
         machine,
         preview: false,
-        switchMode: "split_if_terminal",
+        switchMode: openSwitchMode,
         focusFiles: true,
       });
       pinFileTab(tabId, fullPath, machine);
@@ -367,7 +368,7 @@ export default class KeepFiles extends View {
         name: entry,
         machine,
         preview: true,
-        switchMode: "split_if_terminal",
+        switchMode: openSwitchMode,
         focusFiles: true,
       });
     }
@@ -406,6 +407,7 @@ export default class KeepFiles extends View {
     }
     const { tabId } = resolveFocusedTab(focused(), spaces());
     if (tabId) {
+      const openSwitchMode = getState().settings?.fileOpenMode === "split" ? "split_if_terminal" : "file_full";
       openFileInStage(tabId, {
         path: req.path,
         name,
@@ -413,7 +415,7 @@ export default class KeepFiles extends View {
         line: req.line,
         column: req.column,
         preview: false,
-        switchMode: "split_if_terminal",
+        switchMode: openSwitchMode,
         focusFiles: true,
       });
     }

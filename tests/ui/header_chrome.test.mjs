@@ -114,8 +114,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         const { view: cmdView } = mountView("keep-header");
         await flushAsync();
         cmdView.close?.();
-        assert.equal(host.overlays.length, pre + 1, `${cmd} opens ${mod}`);
-        const spec = host.overlays.at(-1).spec;
+        const opened = host.overlays
+          .slice(pre)
+          .filter((o) => o.spec?.mod !== "keep-banner" && o.spec?.mod !== "keep-subtabs");
+        assert.equal(opened.length, 1, `${cmd} opens ${mod}`);
+        const spec = opened.at(-1).spec;
         assert.equal(spec.mod, mod);
         assert.equal(spec.at, "top", `${cmd} uses the host drop-down placement, not the pointer`);
         assert.equal(spec.offset, core.UI.barH + 4, `${cmd} hangs just below the header bar`);
@@ -187,14 +190,16 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         "hdr-settle",
         "hdr-split-term",
         "hdr-panel-toggle",
-        "hdr-pr-0",
         "hdr-win-min",
         "hdr-win-max",
         "hdr-win-close",
       ]) {
         clickElement(getTree(), id);
       }
-      assert.ok(host.openedUrls.includes("https://github.com/org/repo/pull/42"), "hdr-pr-0 opens the tracked PR");
+      const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
+      clickElement(sbView.render(sbCx), "sb-pr-0");
+      sbView.close?.();
+      assert.ok(host.openedUrls.includes("https://github.com/org/repo/pull/42"), "sb-pr-0 opens the tracked PR");
       resetLayout({ sideHidden: true });
       clickElement(getTree(), "hdr-show-sidebar");
       resetLayout({ sideHidden: false });
@@ -248,7 +253,9 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         "hdr-project-crumb must NOT render harness/agent icon inside project breadcrumb"
       );
       assert.ok(findById(hdrWTree, "hdr-thread-agent").node, "hdr-thread-agent renders after '/' in md width");
-      assert.ok(collectText(hdrWTree).includes("feat/ui"), "Branch pill renders in md width");
+      const { view: sbWView, cx: sbWCx } = mountView("keep-statusbar");
+      assert.ok(collectText(sbWView.render(sbWCx)).includes("feat/ui"), "Branch renders in keep-statusbar");
+      sbWView.close?.();
 
       // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial, hdr-thread-agent stays visible, branch pill is omitted
       const hdrRootNode = findById(hdrWTree, "keep-header-root").node;
@@ -264,11 +271,15 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         false,
         "Branch pill is omitted in sm width to preserve thread title"
       );
-      // Narrow xs width (< 540): hdr-thread-agent hides to protect thread title from collapsing
+      // Narrow xs width (< 540): invariant main session tab keeps hdr-thread-agent visible
       nodeHandler(hdrRootNode, "size_change")({ width: 480, height: 42 }, hdrWCx);
       assert.equal(hdrWView.headerBucket, "xs", "width=480 switches headerBucket='xs'");
       const hdrXsTree = hdrWView.render(hdrWCx);
-      assert.equal(Boolean(findById(hdrXsTree, "hdr-thread-agent").node), false, "hdr-thread-agent hides in xs width");
+      assert.equal(
+        Boolean(findById(hdrXsTree, "hdr-thread-agent").node),
+        true,
+        "hdr-thread-agent stays visible across widths"
+      );
       nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
       hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
       const hdrRenameTree = hdrWView.render(hdrWCx);
@@ -1177,13 +1188,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         ];
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 
-        // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
+        // keep-header never calls layout.show/hide on sub-tabs or banner
         host.layout = {
           id: "root",
           children: [
             { id: "sidebar", hidden: false, px: 300 },
-            { id: "banner", hidden: true },
-            { id: "sub-tabs", hidden: true },
+            { id: "active-tab", children: [] },
+            { id: "statusbar", hidden: false },
             { id: "panel", hidden: true },
           ],
         };
@@ -1214,22 +1225,20 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         const { view: hdrView, cx: hdrCx } = mountView("keep-header");
         host.runs.length = 0;
         hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header initial render shows sub-tabs when hidden=true"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+          false,
+          "keep-header does not open keep-banner overlay when no blocking issue exists"
+        );
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "keep-header never emits layout.show/hide for sub-tabs or banner"
         );
 
-        // Simulate layout node staying hidden without state changing: syncSig detects subTabsNode.hidden!
-        host.runs.length = 0;
-        hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig re-runs syncHostChrome when sub-tabs.hidden remains true"
-        );
-
-        // Now set sub-tabs.hidden = false, clear shown, and mark child termState = "finished"
+        // Now mark child termState = "finished": zero layout.show/hide commands are emitted
+        host.layout.children[1].active = "sub-tabs";
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
-        host.layout.children[2].hidden = false;
         host.terminals = [{ address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" }];
         hdrView.render(hdrCx);
         host.runs.length = 0;
@@ -1237,12 +1246,14 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           d.sessions["mbp/tb-wt"].children.items[0].termState = "finished";
         });
         hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig detects child termState transition to finished and hides sub-tabs"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "child termState transition to finished never resizes terminal via layout.show/hide"
         );
 
         // Switching spaces with identical bare focused().tab ("tb-wt") & per-space tb.active triggers keep-header syncSig
+        // without emitting layout.show/hide on sub-tabs
         core.mutateState((d) => {
           d.sessions["mbp/tb-wt"].children.items[0].termState = "running";
         });
@@ -1272,23 +1283,18 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           { address: "t-loc", state: "running", status: "idle", cwd: "/tmp/local" },
           { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
         ];
-        host.layout.children[2].hidden = true;
         host.focused = { space: "sp-local", tab: "tb-wt", pane: "p-loc", shown: null };
         host.runs.length = 0;
         hdrView.render(hdrCx);
-        assert.equal(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          false,
-          "local bare focus leaves sub-tabs hidden when local tab has no children"
-        );
         host.spaces[0].active = false;
         host.spaces[1].active = true;
         host.focused = { space: "mbp/sp1", tab: "tb-wt", pane: "mbp/p1", shown: null };
         host.runs.length = 0;
         hdrView.render(hdrCx);
-        assert.ok(
-          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-          "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab and constant sub-tabs.hidden"
+        assert.equal(
+          host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+          false,
+          "space switch with identical bare focused().tab never emits layout.show/hide"
         );
 
         subView.close?.();
@@ -1306,5 +1312,75 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         });
       }
     }
+  });
+
+  test("21: unified 46px header tabs, right-stacked split rail, 3-way subtabsPlacement & keep-statusbar", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, seedWorkspace, mountView, core, findById, clickElement, patchSessionView } = drv;
+    seedWorkspace();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS, subtabsPlacement: "auto" });
+    core.mutateState((d) => {
+      d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+        children: {
+          total: 1,
+          working: 1,
+          attention: 0,
+          failed: 0,
+          done: 0,
+          idle: 0,
+          hasActive: true,
+          hasCrossProject: false,
+          items: [{ address: "t-sub-a", name: "scout: layout", status: "working", termState: "running" }],
+        },
+        wake: { seq: 1, origin: { kind: "timer_expired" }, wokeAtMs: Date.now() },
+      });
+    });
+
+    const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+    // Wide header -> unified header tabs (left rail: main + sub-agent + open file)
+    core.openFileInStage("tb1", { path: "/tmp/alpha/main.ts", name: "main.ts", preview: false });
+    const wideTree = hdrView.render(hdrCx);
+    assert.ok(findById(wideTree, "hdr-thread-agent")?.node, "main tab keeps agent icon");
+    assert.ok(findById(wideTree, "hdr-subtab-0")?.node, "sub-agent tab renders in header left rail");
+    assert.ok(findById(wideTree, "hdr-filetab-0")?.node, "unsplit file tab renders in header left rail");
+    assert.equal(core.getHeaderSubtabsMode(), "header");
+
+    // Split file tab -> moves to right-stacked header split rail, unsplit returns to left rail
+    core.splitFileTab("tb1", "/tmp/alpha/main.ts", null, "row");
+    const splitTree = hdrView.render(hdrCx);
+    assert.equal(findById(splitTree, "hdr-filetab-0")?.node, null, "split file leaves left rail");
+    assert.ok(findById(splitTree, "hdr-split-filetab-0")?.node, "split file moves to right header rail");
+    assert.equal(findById(splitTree, "hdr-split-axis")?.node, null, "no duplicate split axis button in header");
+    assert.equal(findById(splitTree, "hdr-split-merge")?.node, null, "no duplicate merge button in header");
+    core.unsplitFileTab("tb1", "/tmp/alpha/main.ts", null);
+    assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 0, "unsplitFileTab merges split file back");
+
+    // Forced overlay mode -> opens keep-subtabs frameless overlay without layout.show/hide
+    host.runs.length = 0;
+    host.overlays.length = 0;
+    core.updateSettings({ subtabsPlacement: "overlay" });
+    hdrView.render(hdrCx);
+    assert.equal(core.getHeaderSubtabsMode(), "overlay");
+    assert.ok(
+      host.overlays.some((o) => o.spec?.mod === "keep-subtabs"),
+      "overlay mode opens keep-subtabs frameless overlay"
+    );
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+      false,
+      "overlay mode emits zero layout.show/hide"
+    );
+
+    // keep-statusbar renders machine switch, branch, PR, overlay toggle chip & × dismiss on woke
+    const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
+    const sbTree = sbView.render(sbCx);
+    assert.ok(findById(sbTree, "sb-machine-btn")?.node, "statusbar renders machine switch");
+    assert.ok(findById(sbTree, "sb-overlay-toggle")?.node, "statusbar renders overlay toggle chip in overlay mode");
+    assert.ok(findById(sbTree, "sb-notice-dismiss")?.node, "statusbar renders × dismiss icon for woke notice");
+    clickElement(sbTree, "sb-notice-dismiss");
+
+    sbView.close?.();
+    hdrView.close?.();
   });
 });

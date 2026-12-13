@@ -1150,7 +1150,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const { view: sv25, cx: sv25Cx } = mountView("keep-settings", { tab: "system" });
         await flushAsync();
         try {
-          let sv25Tree = sv25.render(sv25Cx);
+          const sv25Tree = sv25.render(sv25Cx);
           const sv25Ids = collectIds(sv25Tree);
           assert.ok(sv25Ids.includes("set-ag-tile-custom-agent-20"), "Settings grid includes custom knownAgents()");
           assert.ok(

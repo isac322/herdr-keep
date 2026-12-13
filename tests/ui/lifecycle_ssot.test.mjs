@@ -51,10 +51,13 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       host.panes[0].status = "blocked";
       host.terminals[0].status = "blocked";
       if (host.agents[0]) host.agents[0].status = "blocked";
-      const { view: bnView, cx: bnCx } = mountView("keep-banner");
-      const bnTxt = collectText(bnView.render(bnCx)).join(" ");
-      assert.ok(bnTxt.includes("Pending Approval"), `F-10: Settled banner renders live status suffix (got: ${bnTxt})`);
-      bnView.close?.();
+      const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
+      const sbTxt = collectText(sbView.render(sbCx)).join(" ");
+      assert.ok(
+        sbTxt.includes("Pending Approval"),
+        `F-10: Settled statusbar notice renders live status suffix (got: ${sbTxt})`
+      );
+      sbView.close?.();
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
           shelf: "active",
@@ -3342,12 +3345,12 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             primaryAttention: { kind: "pending_approval", source: "child", urgencyRank: 6, sinceMs: Date.now() },
           });
         });
-        const bn27Settled = mountView("keep-banner");
-        views27.push(bn27Settled.view);
-        const bn27Text = collectText(bn27Settled.view.render(bn27Settled.cx)).join(" ");
+        const sb27Settled = mountView("keep-statusbar");
+        views27.push(sb27Settled.view);
+        const sb27Text = collectText(sb27Settled.view.render(sb27Settled.cx)).join(" ");
         assert.ok(
-          bn27Text.includes(core.t("banner.settledSuffixApproval")),
-          `27e: keep-banner uses SessionView effectiveActivity instead of idle pane mask (got: ${bn27Text})`
+          sb27Text.includes(core.t("banner.settledSuffixApproval")),
+          `27e: keep-statusbar uses SessionView effectiveActivity instead of idle pane mask (got: ${sb27Text})`
         );
 
         // keep-sidebar slimRow (mode="folder") renders c.indigo dot on effectiveActivity="awaiting_input"
@@ -3739,15 +3742,14 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "28a: closing keep-handoff releases ScrollHandle cleanly"
       );
 
-      // 28b) keep-header hdr-handoff-btn normal -> active -> Stage 4 commitLocked hides cancel X
+      // 28b) idle machine switcher lives in keep-statusbar; active handoff renders hdr-handoff-btn in keep-header
       const hd28 = mountView("keep-header");
       views29.push(hd28.view);
-      const hdTreeNormal = hd28.view.render(hd28.cx);
-      assert.ok(collectIds(hdTreeNormal).includes("hdr-handoff-btn"), "28b: keep-header renders hdr-handoff-btn");
-      assert.equal(
-        nodeProps(findById(hdTreeNormal, "hdr-handoff-btn")?.node)?.h,
-        28,
-        "28b: hdr-handoff-btn height is 28px"
+      const sbHo28 = mountView("keep-statusbar");
+      views29.push(sbHo28.view);
+      assert.ok(
+        collectIds(sbHo28.view.render(sbHo28.cx)).includes("sb-machine-btn"),
+        "28b: keep-statusbar renders sb-machine-btn"
       );
 
       core.mutateState((d) => {
@@ -3929,20 +3931,19 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           },
         });
       });
-      const bn28 = mountView("keep-banner");
-      views29.push(bn28.view);
-      const bnInfoTree = bn28.view.render(bn28.cx);
-      const bnInfoNode = findById(bnInfoTree, "banner-anim")?.node;
+      const stBar28 = mountView("keep-statusbar");
+      views29.push(stBar28.view);
+      const sbInfoTree = stBar28.view.render(stBar28.cx);
+      const sbInfoNode = findById(sbInfoTree, "sb-notice")?.node;
       assert.equal(
-        nodeProps(bnInfoNode)?.bg,
+        nodeProps(sbInfoNode)?.bg,
         core.C().accentSurface,
-        "28d: Option A handoff_info uses blue accentSurface"
+        "28d: Option A handoff_info uses blue accentSurface in keep-statusbar"
       );
       assert.ok(
-        collectIds(bnInfoTree).includes("banner-handoff-pill"),
-        "28d: handoff_info renders neutral HANDOFF.md pill"
+        collectIds(sbInfoTree).includes("sb-notice-dismiss"),
+        "28d: handoff_info renders × close icon in keep-statusbar"
       );
-      assert.ok(collectText(findById(bnInfoTree, "banner-handoff-pill")?.node).join("").includes("HANDOFF.md"));
 
       // 28e) keep-sidebar renders 2px progress hairline during handoff; keep-settings renders set-card-handoff & pc-handoff-mode-0
       core.mutateState((d) => {

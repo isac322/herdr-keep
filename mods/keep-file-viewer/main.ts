@@ -60,6 +60,7 @@ import {
   setFileSplitAxis,
   setFileStageFocus,
   toggleFileSplitCompare,
+  getHeaderSubtabsMode,
   fileTabKey,
   fileExtensionOf,
   fileExtensionColor,
@@ -1877,6 +1878,7 @@ export default class KeepFileViewer extends View {
             )
         : renderDocBody(this.primaryDoc, this.editorState, `fv-body-primary-${mySlot}`, primaryMdActive);
 
+      const headerOwnsFileTabs = getHeaderSubtabsMode() === "header";
       return zedInteractive(
         v_flex()
           .size_full()
@@ -1884,7 +1886,7 @@ export default class KeepFileViewer extends View {
           .min_h(0)
           .bg(c.surface)
           .overflow_hidden()
-          .child(tabBarEl)
+          .when(!headerOwnsFileTabs, (el) => el.child(tabBarEl))
           .child(toolbarEl)
           .when(Boolean(findBarEl), (el) => el.child(findBarEl!))
           .child(contentEl),

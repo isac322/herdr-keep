@@ -746,21 +746,35 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         clickElement(tree, "files-filter-clear");
         assert.equal(view.filterQuery, "", "clear resets file filter");
 
-        // Clicking a file opens it in main file stage as a preview tab, and keep-file-viewer renders EditorState
+        // Clicking a file opens it in main file stage as a full-screen preview tab by default (fileOpenMode="full", 0 SIGWINCH)
         const listNode = findById(view.render(cx), "keep-files-list").node;
         assert.ok(nodeHandler(listNode, "item_click"), "v_virtual_list item_click wired");
         nodeHandler(listNode, "item_click")("file-000.js", cx);
         const stageAfterOpen = core.getThreadFileStage("tb1");
-        assert.equal(stageAfterOpen.mode, "split", "opening a file switches terminal_full -> split");
+        assert.equal(stageAfterOpen.mode, "file_full", "default fileOpenMode='full' opens in full tab");
+        assert.equal(stageAfterOpen.splitFiles.length, 0, "full open keeps file in unified left rail");
         assert.equal(stageAfterOpen.files.length, 1);
         assert.equal(stageAfterOpen.files[0].preview, true, "single click opens as preview tab");
+        // Switching file_full -> split promotes active file into splitFiles (right header rail), and split -> file_full merges back
+        core.setFileStageMode("tb1", "split");
+        assert.equal(
+          core.getThreadFileStage("tb1").splitFiles.length,
+          1,
+          "setFileStageMode('split') promotes active file to right rail"
+        );
+        core.setFileStageMode("tb1", "file_full");
+        assert.equal(
+          core.getThreadFileStage("tb1").splitFiles.length,
+          0,
+          "setFileStageMode('file_full') merges split file back to left rail"
+        );
         fv.render(fvCx);
         await flushAsync();
         assert.ok(fv.editorState, "keep-file-viewer creates EditorState for opened file");
         const fvTexts = collectText(fv.render(fvCx));
-        assert.ok(fvTexts.includes("file-000.js"), "keep-file-viewer tab bar preserves exact filename case");
+        assert.ok(fvTexts.includes("file-000.js"), "keep-file-viewer renders exact filename case");
 
-        clickElement(fv.render(fvCx), "fv-tab-close-right-0");
+        core.closeFileTab("tb1", stageAfterOpen.files[0].path, null);
         assert.equal(core.getThreadFileStage("tb1").files.length, 0);
         fv.render(fvCx);
         await flushAsync();
@@ -1225,16 +1239,23 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           "layouts without Files panel or file-stage pass"
         );
 
-        // Layout with keep file-stage opens files directly in main stage!
+        // Layout with keep file-stage opens files directly in main stage (default full, split when fileOpenMode='split')
         host.layout = JSON.parse(JSON.stringify(layoutJson));
         host.runs.length = 0;
         assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled", "file-stage handles terminal link");
         const linkStage = core.getThreadFileStage("tb1");
-        assert.equal(linkStage.mode, "split");
+        assert.equal(linkStage.mode, "file_full");
         assert.equal(linkStage.activePath, "/w/src/a.ts");
         assert.equal(linkStage.files[0].line, 3);
         assert.equal(linkStage.files[0].column, 2);
         assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "file-stage"));
+        // Setting fileOpenMode='split' opens terminal links in split mode
+        host.shared.delete("keep.fileStage");
+        host.shared.set("keep.settings", { fileOpenMode: "split" });
+        assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled", "fileOpenMode='split' handles link");
+        assert.equal(core.getThreadFileStage("tb1").mode, "split");
+        assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1);
+        host.shared.delete("keep.settings");
         // Setting off disables link handling even on file-stage layout
         host.shared.set("keep.settings", { openFileLinksInPanel: false });
         assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "pass", "openFileLinksInPanel=false passes");
@@ -1463,8 +1484,8 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           host.props = fvBottomM.props;
           return fvBottom.render(fvBottomM.cx);
         };
-        core.openFileInStage("tb1", { path: "/w/alpha.ts", name: "alpha.ts", preview: false });
-        core.openFileInStage("tb1", { path: "/w/beta.ts", name: "beta.ts", preview: false });
+        core.openFileInStage("tb1", { path: "/w/alpha.ts", name: "alpha.ts", preview: false, switchMode: "split" });
+        core.openFileInStage("tb1", { path: "/w/beta.ts", name: "beta.ts", preview: false, switchMode: "split" });
         syncChromeAndNodes();
         const rightTree1 = renderRight();
         assert.ok(findById(rightTree1, "keep-file-viewer-right")?.node);

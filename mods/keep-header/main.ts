@@ -13,6 +13,8 @@ import {
   window as hostWindow,
   checking,
   setShared,
+  openOverlay,
+  closeOverlay,
 } from "herdr";
 import {
   C,
@@ -32,6 +34,25 @@ import {
   isPanelOpen,
   getThreadFileStage,
   fileStageSignature,
+  resolveSubtabChildren,
+  applySubtabOrder,
+  showSubAgent,
+  killChild,
+  activateFileTab,
+  closeFileTab,
+  pinFileTab,
+  reorderFileTabs,
+  splitFileTab,
+  unsplitFileTab,
+  setFileStageMode,
+  fileTabKey,
+  fileExtensionOf,
+  fileExtensionColor,
+  setHeaderSubtabsMode,
+  HEADER_BOUNDS_KEY,
+  zedTab,
+  zedReorderStrip,
+  type OpenFileTab,
   toggleLeftSidebar,
   toggleRightPanel,
   pinThread,
@@ -116,6 +137,22 @@ export default class KeepHeader extends View {
   _renameTabId!: string | null;
   _renameInput!: InputState | null;
   headerBucket!: "xs" | "sm" | "md";
+  _hdrW!: number;
+  _lastSubtabsOverlaySig!: string;
+  _subtabsOverlayId!: string | null;
+  _fileDragCandidate!: {
+    path: string;
+    machine: string | null;
+    from: "left" | "split";
+    startX: number;
+    startY: number;
+  } | null;
+  _fileDragActive!: {
+    path: string;
+    machine: string | null;
+    from: "left" | "split";
+    dropZone: "right" | "bottom" | "merge" | null;
+  } | null;
 
   close() {
     this._closed = true;
@@ -145,6 +182,11 @@ export default class KeepHeader extends View {
     this._renameTabId = null;
     this._renameInput = null;
     this.headerBucket = "md";
+    this._hdrW = 960;
+    this._lastSubtabsOverlaySig = "";
+    this._subtabsOverlayId = null;
+    this._fileDragCandidate = null;
+    this._fileDragActive = null;
 
     if (!checking()) {
       setSyncTimerProviderFromCx(cx);
@@ -389,8 +431,6 @@ export default class KeepHeader extends View {
         const dPeers = getDaemonPeers();
         const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
         const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
-        const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
-        const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
         const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
         const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
         const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
@@ -410,8 +450,6 @@ export default class KeepHeader extends View {
           w?.active !== false ? "active" : "inactive",
           st.ui?.projectHomeKey || "",
           st.ui?.projectHomeBindingKey || "",
-          subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
-          bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
           termColNode ? (termColNode.hidden ? "1" : "0") : "none",
           fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
           fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
@@ -514,16 +552,22 @@ export default class KeepHeader extends View {
         const zoom = hostZoom();
         const wLog = sz.width / zoom;
         const roundedW = Math.round(wLog);
+        const wDelta = Math.abs(roundedW - (this._hdrW || 0));
+        if (roundedW > 0) this._hdrW = roundedW;
         const prevHdrW = Number(shared("keep.hdrW") || 0);
         if (roundedW > 0 && (prevHdrW === 0 || Math.abs(roundedW - prevHdrW) >= 16)) {
           setShared("keep.hdrW", roundedW);
         }
-        const nextB: "xs" | "sm" | "md" = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
-        const changed = nextB !== this.headerBucket;
-        if (changed) this.headerBucket = nextB;
-
         const curSideW = Number(shared("keep.sideW")) || 0;
         const layoutSidePx = Number(findLayoutNode(lTree?.root || lTree, "sidebar")?.px) || 0;
+        const hdrX = sideHidden ? 0 : curSideW > 0 ? curSideW : layoutSidePx || 312;
+        const prevHb = shared(HEADER_BOUNDS_KEY) as { x?: number; width?: number } | null;
+        if (!prevHb || Math.abs((prevHb.width || 0) - roundedW) >= 8 || Math.abs((prevHb.x || 0) - hdrX) >= 8) {
+          setShared(HEADER_BOUNDS_KEY, { x: Math.round(hdrX), y: 46, width: roundedW, height: 46 });
+        }
+        const nextB: "xs" | "sm" | "md" = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
+        const changed = nextB !== this.headerBucket || wDelta >= 16;
+        if (nextB !== this.headerBucket) this.headerBucket = nextB;
         const totalW = sideHidden ? wLog : wLog + (curSideW > 0 ? curSideW : layoutSidePx || 312);
         const ready = wLog > 0 && (sideHidden || curSideW > 0);
         const now = Date.now();
@@ -745,6 +789,316 @@ export default class KeepHeader extends View {
       }
 
       const isRenamingCur = this._renameTabId === tab.id && Boolean(this._renameInput);
+      const subChildren = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
+      const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
+      const fileStage = getThreadFileStage(tab.id);
+      const splitKeySet = new Set(fileStage.mode === "split" ? fileStage.splitFiles || [] : []);
+      const leftFileTabs: OpenFileTab[] = fileStage.files.filter(
+        (ft) => !splitKeySet.has(fileTabKey(ft.path, ft.machine))
+      );
+      const splitFileTabs: OpenFileTab[] = fileStage.files.filter((ft) =>
+        splitKeySet.has(fileTabKey(ft.path, ft.machine))
+      );
+      const extraTabsCount = subChildren.length + leftFileTabs.length + splitFileTabs.length;
+
+      // Responsive Auto vs Forced Header vs Forced Frameless Overlay
+      const prefPlacement =
+        s.subtabsPlacement === "header" || s.subtabsPlacement === "overlay" ? s.subtabsPlacement : "auto";
+      const hdrW = this._hdrW || Number(shared("keep.hdrW")) || 960;
+      const neededTabsW =
+        180 +
+        subChildren.length * 116 +
+        leftFileTabs.length * 114 +
+        splitFileTabs.length * 114 +
+        (splitFileTabs.length > 0 ? 52 : 0);
+      const availForTabs = hdrW - 310;
+      const resolvedPlacement: "header" | "overlay" =
+        extraTabsCount === 0
+          ? "header"
+          : prefPlacement === "overlay"
+            ? "overlay"
+            : prefPlacement === "header"
+              ? "header"
+              : availForTabs >= neededTabsW
+                ? "header"
+                : "overlay";
+      setHeaderSubtabsMode(resolvedPlacement);
+
+      // Manage frameless window overlay for keep-subtabs when in overlay placement (0 SIGWINCH)
+      const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number } | null;
+      const wantSubOverlay = resolvedPlacement === "overlay" && extraTabsCount > 0;
+      const z = hostZoom();
+      const subOvSig = wantSubOverlay
+        ? `${tab.id}:${extraTabsCount}:${Math.round(hb?.x || 312)}:${Math.round(hb?.width || hdrW)}:${z}`
+        : "";
+      if (!checking() && subOvSig !== this._lastSubtabsOverlaySig) {
+        this._lastSubtabsOverlaySig = subOvSig;
+        if (this._subtabsOverlayId) {
+          closeOverlay(this._subtabsOverlayId);
+          this._subtabsOverlayId = null;
+        }
+        if (wantSubOverlay) {
+          this._subtabsOverlayId = openOverlay({
+            mod: "keep-subtabs",
+            kind: "popup",
+            frame: "none",
+            width: Math.max(320, Math.round(hb?.width ?? hdrW)),
+            height: 36,
+            at: {
+              x: Math.round((hb?.x ?? (sideHidden ? 0 : 312)) * z),
+              y: Math.round(46 * z),
+            },
+          });
+        }
+      }
+
+      const mainTabActive = !shownAddr && fileStage.mode !== "file_full";
+      const mainDotColor =
+        info.ownActivity === "working"
+          ? c.working
+          : info.ownActivity === "pending_approval" || info.ownActivity === "awaiting_input"
+            ? c.blocked
+            : info.ownActivity === "failed"
+              ? c.error
+              : info.ownActivity === "completed"
+                ? c.done
+                : c.dim;
+
+      const onHeaderFileWindowMove = (ev: any, c2: Context) => {
+        if (!this._fileDragCandidate && !this._fileDragActive) return;
+        if (ev.pressed_button !== "left") {
+          this._fileDragCandidate = null;
+          if (this._fileDragActive) {
+            this._fileDragActive = null;
+            c2?.notify?.();
+          }
+          return;
+        }
+        const zoom = hostZoom();
+        if (this._fileDragCandidate && !this._fileDragActive) {
+          const dist = Math.hypot(
+            (ev.position.x - this._fileDragCandidate.startX) / zoom,
+            (ev.position.y - this._fileDragCandidate.startY) / zoom
+          );
+          if (dist < 8) return;
+          this._fileDragActive = {
+            path: this._fileDragCandidate.path,
+            machine: this._fileDragCandidate.machine,
+            from: this._fileDragCandidate.from,
+            dropZone: null,
+          };
+        }
+        if (this._fileDragActive) {
+          const px = ev.position.x / zoom;
+          const py = ev.position.y / zoom;
+          const hLeft = Number(hb?.x ?? (sideHidden ? 0 : 312));
+          const hWidth = Number(hb?.width ?? hdrW);
+          let nextZone: "right" | "bottom" | "merge" | null = null;
+          if (this._fileDragActive.from === "split" && py <= 72 && px <= hLeft + hWidth * 0.55) {
+            nextZone = "merge";
+          } else if (py > 60) {
+            if (px >= hLeft + hWidth * 0.54) nextZone = "right";
+            else if (py >= 380) nextZone = "bottom";
+          }
+          if (nextZone !== this._fileDragActive.dropZone) {
+            this._fileDragActive = { ...this._fileDragActive, dropZone: nextZone };
+            c2?.notify?.();
+          }
+        }
+      };
+
+      const onHeaderFileWindowUp = (_ev: any, c2: Context) => {
+        const active = this._fileDragActive;
+        this._fileDragCandidate = null;
+        this._fileDragActive = null;
+        if (!active) return;
+        if (active.dropZone === "right") {
+          splitFileTab(tab.id, active.path, active.machine, "row");
+        } else if (active.dropZone === "bottom") {
+          splitFileTab(tab.id, active.path, active.machine, "col");
+        } else if (active.dropZone === "merge") {
+          unsplitFileTab(tab.id, active.path, active.machine);
+        }
+        c2?.notify?.();
+      };
+
+      const renderFileTabEl = (ft: OpenFileTab, idx: number, isSplitRail: boolean): Element => {
+        const ext = fileExtensionOf(ft.name).toUpperCase();
+        const ec = fileExtensionColor(c, ext.toLowerCase());
+        const isActiveFile = isSplitRail
+          ? fileStage.mode === "split" &&
+            fileStage.activeSplitPath === ft.path &&
+            (fileStage.activeSplitMachine ?? null) === (ft.machine ?? null)
+          : fileStage.mode === "file_full" &&
+            fileStage.activePath === ft.path &&
+            (fileStage.activeMachine ?? null) === (ft.machine ?? null);
+        const tabIdStr = isSplitRail ? `hdr-split-filetab-${idx}` : `hdr-filetab-${idx}`;
+        return zedTab(
+          h_flex()
+            .relative()
+            .h_full()
+            .px(10)
+            .gap(6)
+            .flex_none()
+            .items_center()
+            .bg(isActiveFile ? c.canvas : c.chrome)
+            .border_r_1()
+            .border_color(c.border)
+            .hover((sh) => {
+              if (!isActiveFile) sh.bg(c.hover);
+            })
+            .when(isActiveFile, (el) =>
+              el.child(
+                div()
+                  .absolute()
+                  .top_0()
+                  .left_0()
+                  .right_0()
+                  .h(2)
+                  .bg(isSplitRail ? c.blocked : c.accent)
+              )
+            )
+            .child(div().text_size(UI.fsMeta).font_bold().text_color(ec).child(ext))
+            .child(
+              flexTruncateText(ft.name, {
+                size: UI.fsMeta,
+                weight: isActiveFile ? "semibold" : "medium",
+                color: isActiveFile ? c.fg : c.muted,
+                flex: false,
+                maxW: 136,
+              })
+            )
+            .child(
+              zedIconBtn(c, {
+                id: `${tabIdStr}-close`,
+                icon: "x",
+                tip: t("common.close"),
+                size: 16,
+                iconSize: 10,
+                color: c.dim,
+                hoverBg: c.hover,
+                onClick: (_e, c2) => {
+                  closeFileTab(tab.id, ft.path, ft.machine);
+                  c2?.notify?.();
+                },
+              })
+            ),
+          {
+            id: tabIdStr,
+            label: ft.name,
+            selected: isActiveFile,
+            onMouseDownLeft: (ev, c2) => {
+              c2?.stop_propagation?.();
+              this._fileDragCandidate = {
+                path: ft.path,
+                machine: ft.machine ?? null,
+                from: isSplitRail ? "split" : "left",
+                startX: ev.position.x,
+                startY: ev.position.y,
+              };
+            },
+            onClick: (ev, c2) => {
+              activateFileTab(tab.id, ft.path, ft.machine);
+              if ((ev?.click_count ?? 0) >= 2 && ft.preview) {
+                pinFileTab(tab.id, ft.path, ft.machine);
+              }
+              c2?.notify?.();
+            },
+          }
+        );
+      };
+
+      const mainTabEl = isRenamingCur
+        ? zedInputBar(c, {
+            id: "hdr-rename-wrap",
+            input: this._renameInput!,
+            cx,
+            flex: true,
+            minW: 80,
+            maxW: 260,
+            h: 28,
+            px: 6,
+            gap: 4,
+            textSize: UI.fsBody,
+            trailing: [
+              zedIconBtn(c, {
+                id: "hdr-rename-ok",
+                icon: "check",
+                tip: t("common.confirm"),
+                size: 22,
+                iconSize: 13,
+                onClick: (_e, c2) => this.commitRename(c2),
+              }),
+              zedIconBtn(c, {
+                id: "hdr-rename-cancel",
+                icon: "x",
+                tip: t("common.cancel"),
+                size: 22,
+                iconSize: 13,
+                onClick: (_e, c2) => this.cancelRename(c2),
+              }),
+            ],
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified) {
+                c2?.stop_propagation?.();
+                this.cancelRename(c2);
+              }
+            },
+          })
+        : zedInteractive(
+            h_flex()
+              .relative()
+              .h_full()
+              .flex_initial()
+              .min_w(0)
+              .max_w(230)
+              .overflow_hidden()
+              .px(11)
+              .gap(7)
+              .items_center()
+              .bg(mainTabActive ? c.canvas : c.chrome)
+              .border_l_1()
+              .border_r_1()
+              .border_color(c.border)
+              .hover((sh) => {
+                if (!mainTabActive) sh.bg(c.hover);
+              })
+              .when(mainTabActive, (el) => el.child(div().absolute().top_0().left_0().right_0().h(2).bg(c.accent)))
+              .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
+              .child(
+                div()
+                  .id("hdr-thread-agent")
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .gap(4)
+                  .child(renderAgentIcon(info.agent, 15, { c }))
+                  .child(div().w(6).h(6).rounded_full().bg(mainDotColor))
+              )
+              .child(
+                flexTruncateText(info.title, {
+                  size: UI.fsBody,
+                  weight: mainTabActive ? "semibold" : "medium",
+                  color: mainTabActive ? c.fg : c.muted,
+                  flex: false,
+                })
+              ),
+            {
+              id: "hdr-thread-title-btn",
+              role: "tab",
+              label: info.title,
+              selected: mainTabActive,
+              stopProp: true,
+              onClick: (_ev, c2) => {
+                if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
+                if (shownAddr) showSubAgent(tab.id, null);
+                c2?.notify?.();
+              },
+              onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2),
+            }
+          );
 
       return (
         h_flex()
@@ -754,249 +1108,239 @@ export default class KeepHeader extends View {
           .pr(12)
           .items_center()
           .justify_between()
-          .gap(compactXs ? 6 : 10)
+          .gap(compactXs ? 6 : 8)
           .overflow_hidden()
           .on_size_change(onHdrSize)
           .bg(c.chrome)
-          // Left: Breadcrumb + metadata pills
+          // Left + Center: Project Crumb + Unified 46px Left Rail + Right Split Rail
           .child(
-            h_flex()
-              .gap(compactXs ? 4 : 7)
-              .items_center()
-              .flex_1()
-              .min_w(0)
-              .overflow_hidden()
-              .when(sideHidden, (el) =>
-                el.child(
-                  zedIconBtn(c, {
-                    id: "hdr-show-sidebar",
-                    icon: "sidebar",
-                    tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
-                    quiet,
-                    onClick: (_e, cx) => toggleLeftSidebar(cx),
-                  })
-                )
-              )
-              .when(Boolean(sp.machine), (el) =>
-                el.child(zedPill(c, { label: sp.machine!, icon: "server", tone: "accent" }))
-              )
-              .child(
-                (() => {
-                  const crumbProj = !proj.isScratch
-                    ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces)
-                    : null;
-                  const crumbName = proj.isScratch
-                    ? t("common.noProject")
-                    : crumbProj?.name || proj.name || sp.name || t("common.project");
-                  const onCrumbClick = () => {
-                    if (proj.isScratch) {
-                      openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
-                    } else {
-                      openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
-                        bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
-                        prevTabId: tab.id,
-                      });
-                    }
-                  };
-                  return zedInteractive(
-                    h_flex()
-                      .when(!compactSm, (el) => el.flex_none())
-                      .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
-                      .overflow_hidden()
-                      .h(32)
-                      .gap(compactXs ? 4 : 7)
-                      .items_center()
-                      .px(compactXs ? 4 : 8)
-                      .hover((sh) => sh.bg(c.hover))
-                      .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
-                      .child(
-                        renderProjectIcon(crumbName, {
-                          isScratch: Boolean(proj.isScratch),
-                          size: 16,
-                          c,
-                          showFavicons: s.showRepoFavicons !== false,
-                          color: crumbProj?.color || proj.color,
-                          faviconPath: crumbProj?.faviconPath || proj.faviconPath,
-                          faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
-                          icon: crumbProj?.icon || proj.icon || null,
-                          seed:
-                            crumbProj?.repoIdentity ||
-                            crumbProj?.projectId ||
-                            proj.persistedKey ||
-                            proj.key ||
-                            crumbName,
-                        })
-                      )
-                      .child(
-                        flexTruncateText(crumbName, {
-                          size: UI.fsBody,
-                          color: c.muted,
-                          flex: false,
-                          maxW: compactXs ? 64 : compactSm ? 112 : 172,
-                        })
-                      ),
-                    {
-                      id: "hdr-project-crumb",
-                      role: "button",
-                      label: crumbName,
-                      stopProp: true,
-                      onClick: () => onCrumbClick(),
-                    }
-                  );
-                })()
-              )
-              .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
-              .when(!compactXs, (el) =>
-                el.child(
-                  div()
-                    .id("hdr-thread-agent")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(info.agent?.name || "Terminal")
-                    .child(renderAgentIcon(info.agent, 16, { c }))
-                )
-              )
-              .when(isRenamingCur, (el) =>
-                el.child(
-                  zedInputBar(c, {
-                    id: "hdr-rename-wrap",
-                    input: this._renameInput!,
-                    cx,
-                    flex: true,
-                    minW: 80,
-                    maxW: 260,
-                    h: 28,
-                    px: 6,
-                    gap: 4,
-                    textSize: UI.fsBody,
-                    trailing: [
-                      zedIconBtn(c, {
-                        id: "hdr-rename-ok",
-                        icon: "check",
-                        tip: t("common.confirm"),
-                        size: 22,
-                        iconSize: 13,
-                        onClick: (_e, c2) => this.commitRename(c2),
-                      }),
-                      zedIconBtn(c, {
-                        id: "hdr-rename-cancel",
-                        icon: "x",
-                        tip: t("common.cancel"),
-                        size: 22,
-                        iconSize: 13,
-                        onClick: (_e, c2) => this.cancelRename(c2),
-                      }),
-                    ],
-                    onKeyDown: (ev, c2) => {
-                      const nk = normalizeKey(ev);
-                      if (nk.key === "escape" && nk.unmodified) {
-                        c2?.stop_propagation?.();
-                        this.cancelRename(c2);
-                      }
-                    },
-                  })
-                )
-              )
-              .when(!isRenamingCur, (el) => {
-                return el.child(
-                  zedInteractive(
-                    h_flex()
-                      .flex_initial()
-                      .min_w(0)
-                      .overflow_hidden()
-                      .h(32)
-                      .px(6)
-                      .items_center()
-                      .hover((sh) => sh.bg(c.hover))
-                      .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
-                      .child(
-                        flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false })
-                      ),
-                    {
-                      id: "hdr-thread-title-btn",
-                      role: "button",
-                      label: info.title,
-                      stopProp: true,
-                      onDoubleClick: (_ev, c2) => this.startRename(tab.id, c2),
-                    }
+            zedReorderStrip(
+              h_flex()
+                .gap(compactXs ? 4 : 6)
+                .items_center()
+                .flex_1()
+                .min_w(0)
+                .h_full()
+                .overflow_hidden()
+                .when(sideHidden, (el) =>
+                  el.child(
+                    zedIconBtn(c, {
+                      id: "hdr-show-sidebar",
+                      icon: "sidebar",
+                      tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
+                      quiet,
+                      onClick: (_e, cx) => toggleLeftSidebar(cx),
+                    })
                   )
-                );
-              })
-              .when(Boolean(info.branch) && !compactSm, (el) =>
-                el.child(
-                  zedPill(c, {
-                    label: info.branch!,
-                    icon: "git-branch",
-                    tone: "neutral",
-                    maxW: compactSm ? 96 : 156,
-                  })
                 )
-              )
-              // This thread's own PRs, open ones first; extra ones fold into a `+N` pill.
-              .children(
-                sortTrackedPrs(info.trackedPrs)
-                  .slice(0, compactSm ? 1 : 2)
-                  .map((pr: TrackedPr, i: number) => {
-                    const vis = prVisual(c, pr);
-                    const url = pr.url;
-                    return zedPill(c, {
-                      id: `hdr-pr-${i}`,
-                      label: vis.label,
-                      icon: vis.icon,
-                      tone: vis.tone,
-                      tooltip: pr.number
-                        ? `${prRepoName(pr)} #${pr.number} · ${vis.state}\n${pr.title}`
-                        : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`,
-                      onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
-                    });
-                  })
-              )
-              .when((info.trackedPrs?.length || 0) > (compactSm ? 1 : 2), (el) =>
-                el.child(
-                  zedPill(c, {
-                    id: "hdr-pr-more",
-                    label: `+${info.trackedPrs.length - (compactSm ? 1 : 2)}`,
-                    tooltip: trackedPrTooltip(c, sortTrackedPrs(info.trackedPrs).slice(compactSm ? 1 : 2)),
-                  })
+                .child(
+                  (() => {
+                    const crumbProj = !proj.isScratch
+                      ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces)
+                      : null;
+                    const crumbName = proj.isScratch
+                      ? t("common.noProject")
+                      : crumbProj?.name || proj.name || sp.name || t("common.project");
+                    const onCrumbClick = () => {
+                      if (proj.isScratch) {
+                        openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
+                      } else {
+                        openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
+                          bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
+                          prevTabId: tab.id,
+                        });
+                      }
+                    };
+                    return zedInteractive(
+                      h_flex()
+                        .when(!compactSm, (el) => el.flex_none())
+                        .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 24 : 56))
+                        .overflow_hidden()
+                        .h(32)
+                        .gap(compactXs ? 4 : 6)
+                        .items_center()
+                        .px(compactXs ? 4 : 6)
+                        .hover((sh) => sh.bg(c.hover))
+                        .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
+                        .child(
+                          renderProjectIcon(crumbName, {
+                            isScratch: Boolean(proj.isScratch),
+                            size: 16,
+                            c,
+                            showFavicons: s.showRepoFavicons !== false,
+                            color: crumbProj?.color || proj.color,
+                            faviconPath: crumbProj?.faviconPath || proj.faviconPath,
+                            faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
+                            icon: crumbProj?.icon || proj.icon || null,
+                            seed:
+                              crumbProj?.repoIdentity ||
+                              crumbProj?.projectId ||
+                              proj.persistedKey ||
+                              proj.key ||
+                              crumbName,
+                          })
+                        )
+                        .child(
+                          flexTruncateText(crumbName, {
+                            size: UI.fsBody,
+                            color: c.muted,
+                            flex: false,
+                            maxW: compactXs ? 56 : compactSm ? 96 : 136,
+                          })
+                        ),
+                      {
+                        id: "hdr-project-crumb",
+                        role: "button",
+                        label: crumbName,
+                        stopProp: true,
+                        onClick: () => onCrumbClick(),
+                      }
+                    );
+                  })()
                 )
-              )
-              .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) => {
-                // Without a tracked list (a daemon that predates it) ownership is unknown: keep the full badge.
-                const known = Array.isArray(info.trackedPrs);
-                const vis = prVisual(c, info.pr);
-                return el.child(
-                  zedPill(c, {
-                    id: "hdr-pr-branch",
-                    label: `#${info.pr.number}`,
-                    icon: known ? null : vis.icon,
-                    tone: known ? "neutral" : vis.tone,
-                    tooltip: known ? t("pr.notOwnedTip") : `PR #${info.pr.number}: ${info.pr.title || ""}`,
-                    onClick: (_e, c2) => {
-                      if (info.pr.url) openExternalUrl(info.pr.url, c2);
-                    },
-                  })
-                );
-              })
-              .when(Boolean(info.badge), (el) => {
-                const since = threadStateSince(info);
-                const pill = {
-                  id: "hdr-status-pill",
-                  label: info.badge.label,
-                  tone: badgeTone,
-                  tooltip: since
-                    ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) })
-                    : null,
-                };
-                return el.child(
-                  info.badge.id === "working" || info.badge.id === "awaiting_children"
-                    ? zedPill(c, { ...pill, icon: "spinner", spin: true })
-                    : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
-                      ? zedPill(c, { ...pill, dot: true, pulseDot: true })
-                      : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
-                );
-              })
+                .child(
+                  h_flex()
+                    .id("hdr-tabs-rails")
+                    .flex_1()
+                    .min_w(0)
+                    .h_full()
+                    .items_center()
+                    .justify_between()
+                    .overflow_hidden()
+                    .child(
+                      h_flex()
+                        .id("hdr-left-rail")
+                        .flex_1()
+                        .min_w(0)
+                        .h_full()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(mainTabEl)
+                        .when(resolvedPlacement === "header", (rail) =>
+                          rail
+                            .children(
+                              subChildren.map((ch, idx) => {
+                                const active = shownAddr === ch.address && fileStage.mode !== "file_full";
+                                const dotCol =
+                                  ch.status === "working"
+                                    ? c.working
+                                    : ch.status === "pending_approval" || ch.status === "awaiting_input"
+                                      ? c.blocked
+                                      : ch.status === "failed"
+                                        ? c.error
+                                        : c.done;
+                                return zedTab(
+                                  h_flex()
+                                    .relative()
+                                    .h_full()
+                                    .px(10)
+                                    .gap(6)
+                                    .flex_none()
+                                    .items_center()
+                                    .bg(active ? c.canvas : c.chrome)
+                                    .border_r_1()
+                                    .border_color(c.border)
+                                    .hover((sh) => {
+                                      if (!active) sh.bg(c.hover);
+                                    })
+                                    .when(active, (el) =>
+                                      el.child(div().absolute().top_0().left_0().right_0().h(2).bg(c.accent))
+                                    )
+                                    .child(svg(I("terminal")).w(12).h(12).flex_none().text_color(c.muted))
+                                    .child(div().w(6).h(6).rounded_full().bg(dotCol))
+                                    .child(
+                                      flexTruncateText(ch.name || ch.address, {
+                                        size: UI.fsMeta,
+                                        weight: active ? "semibold" : "medium",
+                                        color: active ? c.fg : c.muted,
+                                        flex: false,
+                                        maxW: 132,
+                                      })
+                                    )
+                                    .child(
+                                      zedIconBtn(c, {
+                                        id: `hdr-subtab-${idx}-kill`,
+                                        icon: "x",
+                                        tip: t("subtabs.kill"),
+                                        size: 16,
+                                        iconSize: 10,
+                                        color: c.dim,
+                                        hoverBg: c.hover,
+                                        confirmRequired: true,
+                                        onClick: (_e, c2) => {
+                                          killChild(tab.id, ch.address);
+                                          c2?.notify?.();
+                                        },
+                                      })
+                                    ),
+                                  {
+                                    id: `hdr-subtab-${idx}`,
+                                    label: ch.name || ch.address,
+                                    selected: active,
+                                    onClick: (_e, c2) => {
+                                      if (fileStage.mode === "file_full") setFileStageMode(tab.id, "terminal_full");
+                                      showSubAgent(tab.id, ch.address);
+                                      c2?.notify?.();
+                                    },
+                                  }
+                                );
+                              })
+                            )
+                            .children(leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)))
+                        )
+                        .when(
+                          Boolean(info.badge) &&
+                            (extraTabsCount === 0 ||
+                              info.badge.id === "awaiting_children" ||
+                              info.badge.id === "pending_approval" ||
+                              info.badge.id === "awaiting_input"),
+                          (el) => {
+                            const since = threadStateSince(info);
+                            const pill = {
+                              id: "hdr-status-pill",
+                              label: info.badge.label,
+                              tone: badgeTone,
+                              tooltip: since
+                                ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) })
+                                : null,
+                            };
+                            return el.child(
+                              div()
+                                .ml(8)
+                                .child(
+                                  info.badge.id === "working" || info.badge.id === "awaiting_children"
+                                    ? zedPill(c, { ...pill, icon: "spinner", spin: true })
+                                    : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
+                                      ? zedPill(c, { ...pill, dot: true, pulseDot: true })
+                                      : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
+                                )
+                            );
+                          }
+                        )
+                    )
+                    .when(resolvedPlacement === "header" && splitFileTabs.length > 0, (rails) =>
+                      rails.child(
+                        h_flex()
+                          .id("hdr-split-rail")
+                          .flex_none()
+                          .h_full()
+                          .items_center()
+                          .border_l_1()
+                          .border_color(c.borderStrong)
+                          .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true)))
+                      )
+                    )
+                ),
+              {
+                id: "hdr-drag-strip",
+                items: fileStage.files.map((ft) => ({ key: fileTabKey(ft.path, ft.machine), label: ft.name })),
+                onReorder: (fromKey, toKey, after) => {
+                  reorderFileTabs(tab.id, fromKey, toKey, after);
+                },
+                onWindowMouseMove: onHeaderFileWindowMove,
+                onWindowMouseUp: onHeaderFileWindowUp,
+              }
+            )
           )
           // Right: Handoff chip + Zero-shift 28x28 icon toolbar
           .child(
@@ -1098,68 +1442,8 @@ export default class KeepHeader extends View {
                       }
                     );
                   }
-                  const tip = tipWithKey(
-                    t("header.handoffTooltip", { shortcut: "⇧M" }).replace(/\s*\([^)]*\)\s*$/, ""),
-                    "keep-header.open_handoff"
-                  );
-                  return zedInteractive(
-                    h_flex()
-                      .flex_none()
-                      .h(28)
-                      .rounded(0)
-                      .border_1()
-                      .border_color(activePopupTrigger === "hdr-handoff-btn" ? c.accent : c.borderSubtle)
-                      .bg(activePopupTrigger === "hdr-handoff-btn" ? c.selected : c.surface)
-                      .items_center()
-                      .hover((sh) => sh.bg(c.hover))
-                      .tooltip(activePopupTrigger === "hdr-handoff-btn" ? "" : tip)
-                      .child(
-                        h_flex()
-                          .px(7)
-                          .h_full()
-                          .items_center()
-                          .gap(4)
-                          .child(
-                            svg(I(sp.machine ? "server" : "monitor"))
-                              .w(12)
-                              .h(12)
-                              .flex_none()
-                              .text_color(c.muted)
-                          )
-                          .when(!compactSm, (x) =>
-                            x.child(
-                              flexTruncateText(hostName, { size: UI.fsSub, color: c.muted, flex: false, maxW: 112 })
-                            )
-                          )
-                      )
-                      .child(div().h(14).border_l(1).border_color(c.borderSubtle))
-                      .child(
-                        h_flex()
-                          .px(7)
-                          .h_full()
-                          .items_center()
-                          .gap(4)
-                          .child(svg(I("arrow-up-right")).w(12).h(12).flex_none().text_color(c.fg))
-                          .when(!compactXs, (x) =>
-                            x.child(
-                              div().text_size(UI.fsSub).font_medium().text_color(c.fg).child(t("header.handoffLabel"))
-                            )
-                          )
-                      ),
-                    {
-                      id: "hdr-handoff-btn",
-                      role: "button",
-                      label: t("header.handoffLabel"),
-                      stopProp: true,
-                      onMouseDownLeft: (ev) => {
-                        this._handoffPress = capturePopupTriggerPress("hdr-handoff-btn", ev);
-                      },
-                      onClick: () => {
-                        openHandoffPopup(this._handoffPress, { tabId: tab.id, title: info.title });
-                        this._handoffPress = null;
-                      },
-                    }
-                  );
+                  // Idle machine switcher now lives in the permanent 26px keep-statusbar (sb-machine-btn).
+                  return div();
                 })()
               )
               .child(

@@ -205,13 +205,7 @@ export default class KeepSubtabs extends View {
       const effStageMode = hasFiles ? fileStage.mode : "terminal_full";
       const effAxis = fileStage.splitAxis === "col" ? "col" : "row";
       const showRightFileZone = effStageMode === "terminal_full" && hasFiles;
-      const needsSubtabs =
-        effStageMode !== "file_full" &&
-        (children.length > 0 ||
-          Boolean(shownAddr) ||
-          (effModeNeedsRow(effStageMode, effAxis) && hasFiles) ||
-          showRightFileZone);
-      if (!needsSubtabs) {
+      if (effStageMode === "file_full") {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         this._fileTabWidths = {};
@@ -221,10 +215,6 @@ export default class KeepSubtabs extends View {
         return div().id("keep-subtabs-empty").w_full().h(0);
       }
       setQaScopeMeta(this._scope, { visible: true });
-
-      function effModeNeedsRow(m: string, ax: string): boolean {
-        return m === "split" && ax === "row";
-      }
 
       if (tab.id !== this._lastTabId) {
         this._lastTabId = tab.id;

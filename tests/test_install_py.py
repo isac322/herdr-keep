@@ -525,7 +525,8 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing_ph.returncode, 0, proc_missing_ph.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing_ph.stdout)
-        self.assertEqual(len(EXPECTED_MODS), 24)
+        self.assertEqual(len(EXPECTED_MODS), 25)
+        self.assertIn("keep-statusbar", EXPECTED_MODS)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
         self.assertIn("keep-handoff", EXPECTED_MODS)
         self.assertIn("keep-project-home", EXPECTED_MODS)
@@ -2077,7 +2078,7 @@ class TestGitPushHook(unittest.TestCase):
         self.assertGreater(len(options), 0)
 
         key_re = re.compile(r"^[a-z_][a-z0-9_]*$")
-        protected_nodes = {"sidebar", "panel", "banner", "sub-tabs"}
+        protected_nodes = {"sidebar", "panel", "statusbar"}
 
         for opt_key, opt in options.items():
             self.assertRegex(opt_key, key_re)

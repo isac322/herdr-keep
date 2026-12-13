@@ -53,8 +53,8 @@ const host = {
     id: "root",
     traffic_lights: [12, 13],
     children: [
-      { id: "banner", hidden: true },
       { id: "active-tab", children: [] },
+      { id: "statusbar", hidden: false },
       { id: "panel", hidden: true, children: [{ id: "panel-body", active: "diff", children: [] }] },
     ],
   },
@@ -4023,7 +4023,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
 
   // #11: Multi-remote applySingleMachineSnapshot preservation + banner show/hide for not_installed peers
-  const prevBannerHidden = host.layout.children[0].hidden;
+  const prevStripActive = host.layout.children[0].active;
   const prevSpaces11 = host.spaces;
   const prevFocused11 = host.focused;
   try {
@@ -4035,7 +4035,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.panes = [];
     host.terminals = [];
     host.focused = { space: null, tab: null, pane: null };
-    host.layout.children[0].hidden = true;
+    host.layout.children[0].active = "sub-tabs";
     const detachCalls = [];
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -4491,7 +4491,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Unreachable peer omitted from machines & not transient is pruned"
     );
 
-    // not_installed peer unhides banner via layout.show, then hides when connected
+    // not_installed peer opens keep-banner frameless overlay without layout.show/hide
+    host.runs.length = 0;
     host.pushWsEvent({
       type: "event",
       event: "peer.status",
@@ -4506,14 +4507,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     await new Promise((r) => setTimeout(r, 25));
-    host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"),
-      "syncHostChrome shows banner when peer is not_installed"
+      host.overlays.some((o) => o.spec?.mod === "keep-banner"),
+      "syncHostChrome opens keep-banner frameless overlay when peer is not_installed"
+    );
+    assert.equal(
+      host.runs.some((r) => (r.cmd === "layout.show" || r.cmd === "layout.hide") && r.args?.id === "banner"),
+      false,
+      "syncHostChrome never calls layout.show/hide on banner"
     );
 
-    host.layout.children[0].hidden = false;
+    host.runs.length = 0;
     host.pushWsEvent({
       type: "event",
       event: "peer.status",
@@ -4528,17 +4533,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     await new Promise((r) => setTimeout(r, 25));
-    host.runs.length = 0;
     core.syncHostChrome();
-    assert.ok(
-      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"),
-      "syncHostChrome hides banner once peer is connected"
-    );
+    assert.ok(host.closedOverlays.length > 0, "syncHostChrome closes keep-banner overlay once peer is connected");
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
-    host.layout.children[0].hidden = prevBannerHidden;
+    host.layout.children[0].active = prevStripActive;
     host.spaces = prevSpaces11;
     host.focused = prevFocused11;
     host.shared.delete("keep.daemonStatus");
@@ -4671,8 +4672,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   );
   host.spaces = host.spaces.filter((s) => s.id !== spUnsettle);
 
-  // 6. syncHostChrome toggles banner visibility cleanly
-  const prevBannerHiddenJ = host.layout.children[0].hidden;
+  // 6. syncHostChrome opens/closes keep-banner frameless overlay without show/hide geometry mutations
   const prevDaemonStatusJ = host.shared.get("keep.daemonStatus");
   const prevDaemonPeersJ = host.shared.get("keep.daemonPeers");
   const prevFocusedJ = host.focused;
@@ -4680,24 +4680,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.focused = { space: null, tab: null, pane: null };
     host.shared.set("keep.daemonPeers", []);
     host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
-    host.layout.children[0].hidden = true;
+    globalThis.__keepLastBannerOverlaySig = "";
     host.runs.length = 0;
+    host.overlays.length = 0;
+    host.closedOverlays.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"),
-      "syncHostChrome shows banner on daemon_offline"
+      host.overlays.some((o) => o.spec?.mod === "keep-banner"),
+      "syncHostChrome opens keep-banner frameless overlay on daemon_offline"
+    );
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+      false,
+      "syncHostChrome emits zero layout.show/hide commands when opening banner overlay"
     );
 
-    host.layout.children[0].hidden = false;
     host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"),
-      "syncHostChrome hides banner when recovered"
+      host.closedOverlays.length > 0,
+      "syncHostChrome closes keep-banner overlay by targeted ID when recovered"
+    );
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+      false,
+      "syncHostChrome emits zero layout.show/hide commands when recovering from banner"
     );
   } finally {
-    host.layout.children[0].hidden = prevBannerHiddenJ;
     host.focused = prevFocusedJ;
     if (prevDaemonStatusJ === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", prevDaemonStatusJ);
@@ -8016,14 +8026,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.at(-1)?.level, "warning");
 
-  // syncHostChrome updates sub-tabs layout visibility and includes child working/attention in dock badge
+  // syncHostChrome never calls layout.show/hide when children appear and updates dock badge
   host.layout.children = [
     { id: "sidebar", hidden: false, px: 300 },
     {
       id: "work",
       children: [
-        { id: "banner", hidden: true },
-        { id: "sub-tabs", hidden: true },
+        { id: "active-tab", children: [] },
+        { id: "statusbar", hidden: false },
         { id: "panel", hidden: true },
       ],
     },
@@ -8034,9 +8044,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const chromeRes = core.syncHostChrome();
   assert.equal(chromeRes.blockedCount, 1, "Child attention increments dock badge count");
   assert.equal(host.badges.at(-1), "1");
-  assert.ok(
-    host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-    "syncHostChrome shows sub-tabs when thread has children"
+  assert.equal(
+    host.runs.some(
+      (r) =>
+        (r.cmd === "layout.show" || r.cmd === "layout.hide") && (r.args?.id === "sub-tabs" || r.args?.id === "banner")
+    ),
+    false,
+    "syncHostChrome never calls layout.show/hide on sub-tabs or banner when thread has children"
   );
 
   // syncAgentOrder passes ordered addresses and deduplicates identical order
@@ -9284,25 +9298,33 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       args: { terminal: "mbp/t-sub-5", pane: "mbp/p1" },
     });
 
-    // 4) syncHostChrome falls back to active space's active tab when focused().tab is missing and uses resolveSubtabChildren
+    // 4) syncHostChrome falls back to active space's active tab when focused().tab is missing and never calls layout.show/hide
     host.focused = { space: "mbp/sp-rem", tab: null, pane: null, shown: null };
     host.layout = {
       id: "root",
       children: [
         { id: "sidebar", hidden: false, px: 300 },
-        { id: "banner", hidden: true },
-        { id: "sub-tabs", hidden: true },
+        { id: "active-tab", children: [] },
+        { id: "statusbar", hidden: false },
         { id: "panel", hidden: true },
       ],
     };
+    assert.equal(core.resolveFocusedTab(host.focused, host.spaces).tabId, "mbp/tb-rem");
+    assert.ok(core.resolveSubtabChildren("mbp/tb-rem").length > 0);
     host.runs.length = 0;
     core.syncHostChrome();
-    assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-      "syncHostChrome shows sub-tabs via active-space tab + resolveSubtabChildren fallback"
+    assert.equal(
+      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      false,
+      "syncHostChrome does not open keep-banner when no blocking issue exists"
+    );
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+      false,
+      "syncHostChrome never emits layout.show/hide on active-space fallback"
     );
 
-    // 5) syncHostChrome resolves bare focused().tab against active remote space ("tb-rem" -> "mbp/tb-rem")
+    // 5) resolveFocusedTab maps bare focused().tab against active remote space ("tb-rem" -> "mbp/tb-rem")
     // even when another local space ALSO owns a bare tab named "tb-rem"
     host.spaces = [
       ...host.spaces,
@@ -9316,12 +9338,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     ];
     host.focused = { space: "mbp/sp-rem", tab: "tb-rem", pane: "mbp/p1", shown: null };
-    host.layout.children[2].hidden = true;
+    assert.equal(
+      core.resolveFocusedTab(host.focused, host.spaces).tabId,
+      "mbp/tb-rem",
+      "resolveFocusedTab maps bare focused().tab to scoped peer tab ID over colliding local tab"
+    );
+    host.layout.children[1].active = "sub-tabs";
     host.runs.length = 0;
     core.syncHostChrome();
-    assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-      "syncHostChrome maps bare focused().tab to scoped peer tab ID over colliding local tab"
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
+      false,
+      "syncHostChrome never emits layout.show/hide when bare focused().tab resolves to remote peer tab"
     );
 
     // 6) resolveSubtabChildren("mbp/tb-rem") never adopts a bare local pane or local ancestor
