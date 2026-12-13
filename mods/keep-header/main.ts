@@ -827,8 +827,9 @@ export default class KeepHeader extends View {
       // Manage frameless window overlay for keep-subtabs when in overlay placement (0 SIGWINCH)
       const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number } | null;
       const wantSubOverlay = resolvedPlacement === "overlay" && extraTabsCount > 0;
+      const z = hostZoom();
       const subOvSig = wantSubOverlay
-        ? `${tab.id}:${extraTabsCount}:${Math.round(hb?.x || 312)}:${Math.round(hb?.width || hdrW)}`
+        ? `${tab.id}:${extraTabsCount}:${Math.round(hb?.x || 312)}:${Math.round(hb?.width || hdrW)}:${z}`
         : "";
       if (!checking() && subOvSig !== this._lastSubtabsOverlaySig) {
         this._lastSubtabsOverlaySig = subOvSig;
@@ -837,7 +838,6 @@ export default class KeepHeader extends View {
           this._subtabsOverlayId = null;
         }
         if (wantSubOverlay) {
-          const z = hostZoom();
           this._subtabsOverlayId = openOverlay({
             mod: "keep-subtabs",
             kind: "popup",
@@ -1266,6 +1266,7 @@ export default class KeepHeader extends View {
                                         iconSize: 10,
                                         color: c.dim,
                                         hoverBg: c.hover,
+                                        confirmRequired: true,
                                         onClick: (_e, c2) => {
                                           killChild(tab.id, ch.address);
                                           c2?.notify?.();

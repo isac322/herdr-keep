@@ -13259,8 +13259,9 @@ export function syncHostChrome(
   const gChrome = globalThis as Record<string, any>;
   // Never call layout.show/hide on sub-tabs or banner; critical blocking alerts use frameless window overlay!
   const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number; height?: number } | null;
+  const bannerZoom = hostZoom();
   const wantBannerSig = blockingBannerNeeded
-    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}`
+    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
     : "";
   if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
     gChrome.__keepLastBannerOverlaySig = wantBannerSig;
@@ -13269,7 +13270,7 @@ export function syncHostChrome(
       gChrome.__keepBannerOverlayId = null;
     }
     if (blockingBannerNeeded) {
-      const z = hostZoom();
+      const z = bannerZoom;
       gChrome.__keepBannerOverlayId = openOverlay({
         mod: "keep-banner",
         kind: "popup",
