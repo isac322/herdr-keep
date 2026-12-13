@@ -971,6 +971,7 @@ impl Store {
                 updated_at,
                 last_activity_at: r.get(10)?,
                 shelf_state: shelf_state.to_string(),
+                activated_at: None,
                 pinned_at: norm_pinned,
                 settled_at: norm_settled_at,
                 settled_reason: norm_settled_reason,
@@ -1077,6 +1078,7 @@ impl Store {
                 handoff_banner_json           TEXT,
                 revision                      INTEGER NOT NULL DEFAULT 0,
                 workspace_folder              TEXT NOT NULL DEFAULT '',
+                activated_at                  INTEGER,
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL AND wake_seq IS NULL) OR
@@ -1422,6 +1424,9 @@ impl Store {
                 conn.execute_batch(
                     "ALTER TABLE sessions ADD COLUMN awaiting_children_since INTEGER;",
                 )?;
+            }
+            if !Self::table_has_column(&conn, "sessions", "activated_at")? {
+                conn.execute_batch("ALTER TABLE sessions ADD COLUMN activated_at INTEGER;")?;
             }
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3')",
@@ -1823,7 +1828,7 @@ impl Store {
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                     unread, seen_turn, last_turn, turn_starts,
                     last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
-                    awaiting_children_since, handoff_lineage_json, handoff_banner_json
+                    awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at
              FROM sessions";
 
     const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
@@ -1922,6 +1927,7 @@ impl Store {
             updated_at: r.get(9)?,
             last_activity_at: r.get(10)?,
             shelf_state: r.get(11)?,
+            activated_at: r.get(48)?,
             pinned_at: r.get(12)?,
             settled_at: r.get(13)?,
             settled_reason: r.get(14)?,
@@ -3570,7 +3576,7 @@ impl Store {
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
                 last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
-                awaiting_children_since, handoff_lineage_json, handoff_banner_json
+                awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3581,7 +3587,7 @@ impl Store {
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
                 ?39, ?40, ?41, ?42, ?43, ?44, ?45,
-                ?46, ?47, ?48
+                ?46, ?47, ?48, ?49
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -3629,7 +3635,8 @@ impl Store {
                 revision = excluded.revision,
                 awaiting_children_since = excluded.awaiting_children_since,
                 handoff_lineage_json = excluded.handoff_lineage_json,
-                handoff_banner_json = excluded.handoff_banner_json",
+                handoff_banner_json = excluded.handoff_banner_json,
+                activated_at = excluded.activated_at",
         )?;
         stmt.execute(params![
             row.id,
@@ -3680,6 +3687,7 @@ impl Store {
             row.awaiting_children_since,
             handoff_lineage_json,
             handoff_banner_json,
+            row.activated_at,
         ])?;
         Ok(())
     }
@@ -4929,6 +4937,7 @@ impl Store {
                                     } else {
                                         "active".into()
                                     },
+                                    activated_at: None,
                                     pinned_at: None,
                                     settled_at: if settled { Some(updated_at) } else { None },
                                     settled_reason: if settled {
@@ -5278,6 +5287,7 @@ mod tests {
             updated_at: 100,
             last_activity_at: 100,
             shelf_state: "active".into(),
+            activated_at: None,
             pinned_at: None,
             settled_at: None,
             settled_reason: None,
@@ -5353,6 +5363,7 @@ mod tests {
             updated_at: 100,
             last_activity_at: 100,
             shelf_state: "settled".into(),
+            activated_at: None,
             pinned_at: None,
             settled_at: Some(200),
             settled_reason: Some("manual".into()),
@@ -6780,9 +6791,13 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let (old, _) = store.get_session("tb-old-v3").unwrap().unwrap();
         assert!(old.awaiting_children_since().is_none());
+        // Legacy v3 row without activated_at column falls back to last_activity_at (1000).
+        assert_eq!(old.to_persisted_row().activated_at, Some(1000));
 
         let mut row = SessionAggregate::new_default("tb-await", 2000).to_persisted_row();
         row.awaiting_children_since = Some(2500);
+        row.last_activity_at = 500;
+        row.activated_at = Some(2400);
         store
             .upsert_session(&SessionAggregate::from_persisted_row(row))
             .unwrap();
@@ -6791,5 +6806,7 @@ mod tests {
         let store2 = Store::open(&db_path).unwrap();
         let (reloaded, _) = store2.get_session("tb-await").unwrap().unwrap();
         assert_eq!(reloaded.awaiting_children_since(), Some(2500));
+        assert_eq!(reloaded.to_persisted_row().activated_at, Some(2400));
+        assert_eq!(reloaded.last_activity_at(), 500);
     }
 }
