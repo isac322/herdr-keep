@@ -153,6 +153,7 @@ pub struct DocAnalysis {
     pub spaces: Vec<SpaceOccurrence>,
     pub tabs: Vec<TabOccurrence>,
     pub duplicate_space_ids: BTreeSet<String>,
+    pub mergeable_duplicate_space_ids: BTreeSet<String>,
     pub duplicate_tab_ids: BTreeSet<String>,
     pub duplicate_terminals: BTreeSet<String>,
     /// (space_idx, tab_idx) of proven redundant adopt stubs -> surviving (space_idx, tab_idx)
@@ -163,8 +164,54 @@ pub struct DocAnalysis {
 
 impl DocAnalysis {
     pub fn needs_self_heal(&self) -> bool {
-        !self.redundant_adopt_stubs.is_empty() || !self.duplicate_space_ids.is_empty()
+        !self.redundant_adopt_stubs.is_empty() || !self.mergeable_duplicate_space_ids.is_empty()
     }
+}
+
+fn spaces_metadata_compatible(winner: &Value, candidate: &Value) -> bool {
+    let w_name = winner
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let c_name = candidate
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !w_name.is_empty() && !c_name.is_empty() && w_name != c_name {
+        return false;
+    }
+
+    let w_branch = winner
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let c_branch = candidate
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !w_branch.is_empty() && !c_branch.is_empty() && w_branch != c_branch {
+        return false;
+    }
+
+    let w_folder = winner
+        .get("folder")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_folder_key);
+    let c_folder = candidate
+        .get("folder")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_folder_key);
+    if let (Some(wf), Some(cf)) = (&w_folder, &c_folder) {
+        if wf != cf {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn tab_has_only_standard_stub_keys(tb: &Value) -> bool {
@@ -285,9 +332,9 @@ pub fn analyze_herdr_app_doc(val: &Value) -> DocAnalysis {
         }
     }
 
-    for (sid, c) in sp_id_counts {
-        if c > 1 {
-            out.duplicate_space_ids.insert(sid);
+    for (sid, c) in &sp_id_counts {
+        if *c > 1 {
+            out.duplicate_space_ids.insert(sid.clone());
         }
     }
     for ((_, tid), c) in tb_id_counts {
@@ -353,6 +400,68 @@ pub fn analyze_herdr_app_doc(val: &Value) -> DocAnalysis {
                 tid,
                 occs.len()
             ));
+        }
+    }
+
+    // Check remaining non-stub local space.id collisions for metadata compatibility
+    for (sid, c) in sp_id_counts {
+        if c <= 1 {
+            continue;
+        }
+        let members: Vec<&Value> = spaces
+            .iter()
+            .enumerate()
+            .filter(|(si, sp)| {
+                if !is_local_doc_space(sp)
+                    || sp.get("id").and_then(|v| v.as_str()) != Some(sid.as_str())
+                {
+                    return false;
+                }
+                let sp_occ = &out.spaces[*si];
+                let all_tabs_redundant = sp_occ.tab_count > 0
+                    && (0..sp_occ.tab_count)
+                        .all(|ti| out.redundant_adopt_stubs.contains_key(&(*si, ti)));
+                !(all_tabs_redundant
+                    && sp_occ.name.trim().is_empty()
+                    && sp_occ.branch.trim().is_empty())
+            })
+            .map(|(_, sp)| sp)
+            .collect();
+        if members.len() > 1 {
+            let winner = *members
+                .iter()
+                .max_by_key(|sp| {
+                    let has_name = !sp
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty() as u8;
+                    let has_branch = !sp
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty() as u8;
+                    let tab_len = sp
+                        .get("tabs")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    (has_name, has_branch, tab_len)
+                })
+                .unwrap();
+            if members
+                .iter()
+                .any(|&m| !std::ptr::eq(m, winner) && spaces_metadata_compatible(winner, m))
+            {
+                out.mergeable_duplicate_space_ids.insert(sid);
+            } else {
+                out.unresolved_conflicts.push(format!(
+                    "space {} has colliding local occurrences with incompatible metadata",
+                    sid
+                ));
+            }
         }
     }
 
@@ -544,9 +653,29 @@ pub fn canonicalize_herdr_app_doc(val: &mut Value) -> CanonicalizeReport {
                 })
                 .unwrap();
 
+            let compatible_losers: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    i != winner_idx && spaces_metadata_compatible(&spaces[winner_idx], &spaces[i])
+                })
+                .collect();
+            if compatible_losers.is_empty() {
+                let msg = format!(
+                    "space {} has colliding local occurrences with incompatible metadata",
+                    sid
+                );
+                if !report.unresolved_conflicts.contains(&msg) {
+                    report.unresolved_conflicts.push(msg);
+                }
+                continue;
+            }
             let mut merged_tabs: Vec<Value> = Vec::new();
             let mut any_active = false;
             for &i in &idxs {
+                if i != winner_idx && !compatible_losers.contains(&i) {
+                    continue;
+                }
                 if spaces[i].get("active").and_then(|v| v.as_bool()) == Some(true) {
                     any_active = true;
                 }
@@ -1740,14 +1869,28 @@ mod tests {
         assert!(!rep.unresolved_conflicts.is_empty());
         assert_eq!(collect_raw_doc_terminals(&split_doc), raw_before);
 
-        // Colliding space.id with disjoint tabs merges all tabs without losing data
+        // Colliding space.id with compatible metadata merges all disjoint tabs without losing data
         let mut col_doc = json!({ "spaces": [
             { "id": "sp_dup", "name": "Repo", "folder": "/repo", "tabs": [{ "id": "tb1", "name": "One", "root": make_rich_root("p1", "t1") }] },
-            { "id": "sp_dup", "name": "", "folder": "/other", "tabs": [{ "id": "tb2", "name": "Two", "root": make_rich_root("p2", "t2") }] }
+            { "id": "sp_dup", "name": "", "folder": "/repo", "tabs": [{ "id": "tb2", "name": "Two", "root": make_rich_root("p2", "t2") }] }
         ]});
         assert!(canonicalize_herdr_app_doc(&mut col_doc).changed);
         assert_eq!(col_doc["spaces"].as_array().unwrap().len(), 1);
         assert_eq!(col_doc["spaces"][0]["tabs"].as_array().unwrap().len(), 2);
+
+        // Colliding space.id with conflicting project folders MUST be preserved and reported, not merged
+        let mut conflict_sp_doc = json!({ "spaces": [
+            { "id": "sp_dup", "name": "RepoA", "folder": "/repo-a", "tabs": [{ "id": "tb1", "name": "One", "root": make_rich_root("p1", "t1") }] },
+            { "id": "sp_dup", "name": "RepoB", "folder": "/repo-b", "tabs": [{ "id": "tb2", "name": "Two", "root": make_rich_root("p2", "t2") }] }
+        ]});
+        let conflict_before = conflict_sp_doc.clone();
+        let conflict_analysis = analyze_herdr_app_doc(&conflict_sp_doc);
+        assert!(!conflict_analysis.needs_self_heal());
+        assert!(!conflict_analysis.unresolved_conflicts.is_empty());
+        let conflict_rep = canonicalize_herdr_app_doc(&mut conflict_sp_doc);
+        assert!(!conflict_rep.changed);
+        assert!(!conflict_rep.unresolved_conflicts.is_empty());
+        assert_eq!(conflict_sp_doc, conflict_before);
 
         // Duplicate rich tab IDs: projection suppresses flip-flop while raw sets remain exhaustive
         let dup_rich = json!({ "spaces": [
