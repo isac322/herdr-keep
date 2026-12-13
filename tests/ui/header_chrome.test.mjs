@@ -114,8 +114,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         const { view: cmdView } = mountView("keep-header");
         await flushAsync();
         cmdView.close?.();
-        assert.equal(host.overlays.length, pre + 1, `${cmd} opens ${mod}`);
-        const spec = host.overlays.at(-1).spec;
+        const opened = host.overlays
+          .slice(pre)
+          .filter((o) => o.spec?.mod !== "keep-banner" && o.spec?.mod !== "keep-subtabs");
+        assert.equal(opened.length, 1, `${cmd} opens ${mod}`);
+        const spec = opened.at(-1).spec;
         assert.equal(spec.mod, mod);
         assert.equal(spec.at, "top", `${cmd} uses the host drop-down placement, not the pointer`);
         assert.equal(spec.offset, core.UI.barH + 4, `${cmd} hangs just below the header bar`);
@@ -1355,11 +1358,12 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
 
     // Forced overlay mode -> opens keep-subtabs frameless overlay without layout.show/hide
     host.runs.length = 0;
+    host.overlays.length = 0;
     core.updateSettings({ subtabsPlacement: "overlay" });
     hdrView.render(hdrCx);
     assert.equal(core.getHeaderSubtabsMode(), "overlay");
     assert.ok(
-      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-subtabs"),
+      host.overlays.some((o) => o.spec?.mod === "keep-subtabs"),
       "overlay mode opens keep-subtabs frameless overlay"
     );
     assert.equal(

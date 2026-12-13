@@ -13264,20 +13264,23 @@ export function syncHostChrome(
     : "";
   if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
     gChrome.__keepLastBannerOverlaySig = wantBannerSig;
+    if (gChrome.__keepBannerOverlayId) {
+      closeOverlay(gChrome.__keepBannerOverlayId);
+      gChrome.__keepBannerOverlayId = null;
+    }
     if (blockingBannerNeeded) {
-      run("mod.open", {
-        name: "keep-banner",
+      gChrome.__keepBannerOverlayId = openOverlay({
+        mod: "keep-banner",
+        kind: "popup",
+        frame: "none",
+        width: Math.max(320, Math.round(hb?.width ?? 960)),
+        height: 36,
         at: {
           x: Math.round(hb?.x ?? 312),
           y: Math.round(hb?.y ?? 46),
-          width: Math.max(320, Math.round(hb?.width ?? 960)),
-          height: 36,
         },
       });
-    } else if (gChrome.__keepBannerOverlayWasOpen) {
-      run("overlay.close", {});
     }
-    gChrome.__keepBannerOverlayWasOpen = blockingBannerNeeded;
   }
   let homeOpen = Boolean(nextState.ui?.projectHomeKey);
   const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);

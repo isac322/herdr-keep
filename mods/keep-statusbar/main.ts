@@ -139,7 +139,8 @@ export default class KeepStatusbar extends View {
           nBg = c.blockedSurface;
           nFg = c.blocked;
           nIcon = "clock";
-          const rem = typeof bmSess?.snoozeUntil === "number" ? formatTimeLeft(bmSess.snoozeUntil) : "";
+          const untilMs = typeof bmSess?.snoozedUntil === "number" ? bmSess.snoozedUntil : null;
+          const rem = untilMs ? formatTimeLeft(untilMs) : "";
           nText = rem ? `${t("banner.snoozedUntil")} ${rem}` : t("banner.snoozed");
           actionBtn = zedBtn(c, {
             id: "sb-notice-wake",
@@ -184,7 +185,7 @@ export default class KeepStatusbar extends View {
             .gap(5)
             .items_center()
             .bg(nBg)
-            .rounded(2)
+            .rounded(0)
             .child(svg(I(nIcon)).w(11).h(11).flex_none().text_color(nFg))
             .child(
               flexTruncateText(nText, {

@@ -392,17 +392,25 @@ export function closeFileTab(tabId: string, path: string, machine: string | null
   const closedKey = fileTabKey(path, machine);
   const nextSplitFiles = cur.splitFiles.filter((k) => k !== closedKey);
   const nextMode: FileStageMode = cur.mode === "split" && nextSplitFiles.length === 0 ? "terminal_full" : cur.mode;
-  const nextSplitHit =
-    nextSplitFiles.length > 0
+  const prevSplitStillOpen =
+    cur.activeSplitPath &&
+    nextSplitFiles.includes(fileTabKey(cur.activeSplitPath, cur.activeSplitMachine)) &&
+    files.some((f) => f.path === cur.activeSplitPath && (f.machine ?? null) === (cur.activeSplitMachine ?? null));
+  const nextSplitHit = prevSplitStillOpen
+    ? { path: cur.activeSplitPath!, machine: cur.activeSplitMachine ?? null }
+    : nextSplitFiles.length > 0
       ? files.find((f) => nextSplitFiles.includes(fileTabKey(f.path, f.machine))) || null
       : null;
+  const alignedActivePath = nextMode === "split" && nextSplitHit ? nextSplitHit.path : finalActivePath;
+  const alignedActiveMachine =
+    nextMode === "split" && nextSplitHit ? (nextSplitHit.machine ?? null) : finalActiveMachine;
   return writeThreadFileStage(tabId, {
     ...cur,
     files,
     splitFiles: nextSplitFiles,
     mode: nextMode,
-    activePath: finalActivePath,
-    activeMachine: finalActiveMachine,
+    activePath: alignedActivePath,
+    activeMachine: alignedActiveMachine,
     activeSplitPath: nextSplitHit?.path ?? null,
     activeSplitMachine: nextSplitHit?.machine ?? null,
     splitCompare: nextCompare,
@@ -577,8 +585,8 @@ export function unsplitFileTab(tabId: string, path: string, machine: string | nu
   return writeThreadFileStage(tabId, {
     ...cur,
     splitFiles,
-    activePath: path,
-    activeMachine: machine ?? null,
+    activePath: nextMode === "split" && nextSplitHit ? nextSplitHit.path : path,
+    activeMachine: nextMode === "split" && nextSplitHit ? (nextSplitHit.machine ?? null) : (machine ?? null),
     activeSplitPath: nextSplitHit?.path ?? null,
     activeSplitMachine: nextSplitHit?.machine ?? null,
     mode: nextMode,

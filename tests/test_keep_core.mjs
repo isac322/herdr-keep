@@ -4465,7 +4465,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await new Promise((r) => setTimeout(r, 25));
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      host.overlays.some((o) => o.spec?.mod === "keep-banner"),
       "syncHostChrome opens keep-banner frameless overlay when peer is not_installed"
     );
     assert.equal(
@@ -4490,10 +4490,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 25));
     core.syncHostChrome();
-    assert.ok(
-      host.runs.some((r) => r.cmd === "overlay.close"),
-      "syncHostChrome closes keep-banner overlay once peer is connected"
-    );
+    assert.ok(host.closedOverlays.length > 0, "syncHostChrome closes keep-banner overlay once peer is connected");
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
@@ -4641,9 +4638,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
     globalThis.__keepLastBannerOverlaySig = "";
     host.runs.length = 0;
+    host.overlays.length = 0;
+    host.closedOverlays.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "mod.open" && r.args?.name === "keep-banner"),
+      host.overlays.some((o) => o.spec?.mod === "keep-banner"),
       "syncHostChrome opens keep-banner frameless overlay on daemon_offline"
     );
     assert.equal(
@@ -4656,8 +4655,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
-      host.runs.some((r) => r.cmd === "overlay.close"),
-      "syncHostChrome closes keep-banner overlay when recovered"
+      host.closedOverlays.length > 0,
+      "syncHostChrome closes keep-banner overlay by targeted ID when recovered"
     );
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),

@@ -13,6 +13,8 @@ import {
   window as hostWindow,
   checking,
   setShared,
+  openOverlay,
+  closeOverlay,
 } from "herdr";
 import {
   C,
@@ -38,6 +40,8 @@ import {
   killChild,
   activateFileTab,
   closeFileTab,
+  pinFileTab,
+  reorderFileTabs,
   splitFileTab,
   unsplitFileTab,
   setFileStageMode,
@@ -135,7 +139,7 @@ export default class KeepHeader extends View {
   headerBucket!: "xs" | "sm" | "md";
   _hdrW!: number;
   _lastSubtabsOverlaySig!: string;
-  _subtabsOverlayWasOpen!: boolean;
+  _subtabsOverlayId!: string | null;
   _fileDragCandidate!: {
     path: string;
     machine: string | null;
@@ -180,7 +184,7 @@ export default class KeepHeader extends View {
     this.headerBucket = "md";
     this._hdrW = 960;
     this._lastSubtabsOverlaySig = "";
-    this._subtabsOverlayWasOpen = false;
+    this._subtabsOverlayId = null;
     this._fileDragCandidate = null;
     this._fileDragActive = null;
 
@@ -828,20 +832,22 @@ export default class KeepHeader extends View {
         : "";
       if (!checking() && subOvSig !== this._lastSubtabsOverlaySig) {
         this._lastSubtabsOverlaySig = subOvSig;
+        if (this._subtabsOverlayId) {
+          closeOverlay(this._subtabsOverlayId);
+          this._subtabsOverlayId = null;
+        }
         if (wantSubOverlay) {
-          run("mod.open", {
-            name: "keep-subtabs",
+          this._subtabsOverlayId = openOverlay({
+            mod: "keep-subtabs",
+            kind: "popup",
+            frame: "none",
+            width: Math.max(320, Math.round(hb?.width ?? hdrW)),
+            height: 36,
             at: {
               x: Math.round(hb?.x ?? (sideHidden ? 0 : 312)),
               y: 46,
-              width: Math.max(320, Math.round(hb?.width ?? hdrW)),
-              height: 36,
             },
           });
-          this._subtabsOverlayWasOpen = true;
-        } else if (this._subtabsOverlayWasOpen) {
-          run("overlay.close", {});
-          this._subtabsOverlayWasOpen = false;
         }
       }
 
@@ -990,8 +996,11 @@ export default class KeepHeader extends View {
                 startY: ev.position.y,
               };
             },
-            onClick: (_e, c2) => {
+            onClick: (ev, c2) => {
               activateFileTab(tab.id, ft.path, ft.machine);
+              if ((ev?.click_count ?? 0) >= 2 && ft.preview) {
+                pinFileTab(tab.id, ft.path, ft.machine);
+              }
               c2?.notify?.();
             },
           }
@@ -1214,7 +1223,7 @@ export default class KeepHeader extends View {
                                 const dotCol =
                                   ch.status === "working"
                                     ? c.working
-                                    : ch.status === "blocked"
+                                    : ch.status === "pending_approval" || ch.status === "awaiting_input"
                                       ? c.blocked
                                       : ch.status === "failed"
                                         ? c.error
@@ -1323,7 +1332,9 @@ export default class KeepHeader extends View {
               {
                 id: "hdr-drag-strip",
                 items: fileStage.files.map((ft) => ({ key: fileTabKey(ft.path, ft.machine), label: ft.name })),
-                onReorder: () => {},
+                onReorder: (fromKey, toKey, after) => {
+                  reorderFileTabs(tab.id, fromKey, toKey, after);
+                },
                 onWindowMouseMove: onHeaderFileWindowMove,
                 onWindowMouseUp: onHeaderFileWindowUp,
               }
