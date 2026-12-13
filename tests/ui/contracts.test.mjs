@@ -65,7 +65,6 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes.panel?.resizable, false, "panel must set resizable: false");
     assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
     assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
-    assert.equal(lNodes["work-strip"], undefined, "work-strip removed in favor of unified header tabs + frameless overlays");
     assert.equal(lNodes["sub-tabs"], undefined, "sub-tabs moved to frameless window overlay (0 SIGWINCH)");
     assert.equal(lNodes["banner"], undefined, "banner moved to frameless window overlay (0 SIGWINCH)");
     assert.equal(lNodes.statusbar?.content?.mod, "keep-statusbar", "statusbar block mounts keep-statusbar");

@@ -1181,20 +1181,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         ];
         host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 
-        // keep-header syncSig reacts to work-strip.active & never calls layout.show/hide on sub-tabs or banner
+        // keep-header never calls layout.show/hide on sub-tabs or banner
         host.layout = {
           id: "root",
           children: [
             { id: "sidebar", hidden: false, px: 300 },
-            {
-              id: "work-strip",
-              type: "stack",
-              active: "banner",
-              children: [
-                { id: "sub-tabs", hidden: false },
-                { id: "banner", hidden: false },
-              ],
-            },
+            { id: "active-tab", children: [] },
+            { id: "statusbar", hidden: false },
             { id: "panel", hidden: true },
           ],
         };

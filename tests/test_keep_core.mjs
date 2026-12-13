@@ -53,16 +53,8 @@ const host = {
     id: "root",
     traffic_lights: [12, 13],
     children: [
-      {
-        id: "work-strip",
-        type: "stack",
-        active: "sub-tabs",
-        children: [
-          { id: "sub-tabs", hidden: false },
-          { id: "banner", hidden: false },
-        ],
-      },
       { id: "active-tab", children: [] },
+      { id: "statusbar", hidden: false },
       { id: "panel", hidden: true, children: [{ id: "panel-body", active: "diff", children: [] }] },
     ],
   },
@@ -4639,8 +4631,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   );
   host.spaces = host.spaces.filter((s) => s.id !== spUnsettle);
 
-  // 6. syncHostChrome switches work-strip stack cleanly without show/hide geometry mutations
-  const prevStripActiveJ = host.layout.children[0].active;
+  // 6. syncHostChrome opens/closes keep-banner frameless overlay without show/hide geometry mutations
   const prevDaemonStatusJ = host.shared.get("keep.daemonStatus");
   const prevDaemonPeersJ = host.shared.get("keep.daemonPeers");
   const prevFocusedJ = host.focused;
@@ -4649,7 +4640,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.set("keep.daemonPeers", []);
     host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
     globalThis.__keepLastBannerOverlaySig = "";
-    host.layout.children[0].active = "sub-tabs";
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
@@ -4659,10 +4649,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(
       host.runs.some((r) => r.cmd === "layout.show" || r.cmd === "layout.hide"),
       false,
-      "syncHostChrome emits zero layout.show/hide commands when switching to banner"
+      "syncHostChrome emits zero layout.show/hide commands when opening banner overlay"
     );
 
-    host.layout.children[0].active = "banner";
     host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
     host.runs.length = 0;
     core.syncHostChrome();
@@ -4676,7 +4665,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "syncHostChrome emits zero layout.show/hide commands when recovering from banner"
     );
   } finally {
-    host.layout.children[0].active = prevStripActiveJ;
     host.focused = prevFocusedJ;
     if (prevDaemonStatusJ === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", prevDaemonStatusJ);
@@ -7995,21 +7983,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.archiveThread("tb1", true);
   assert.equal(host.notifications.at(-1)?.level, "warning");
 
-  // syncHostChrome keeps work-strip on sub-tabs without layout.show/hide when children appear and updates dock badge
+  // syncHostChrome never calls layout.show/hide when children appear and updates dock badge
   host.layout.children = [
     { id: "sidebar", hidden: false, px: 300 },
     {
       id: "work",
       children: [
-        {
-          id: "work-strip",
-          type: "stack",
-          active: "sub-tabs",
-          children: [
-            { id: "sub-tabs", hidden: false },
-            { id: "banner", hidden: false },
-          ],
-        },
+        { id: "active-tab", children: [] },
+        { id: "statusbar", hidden: false },
         { id: "panel", hidden: true },
       ],
     },
@@ -8027,7 +8008,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         (r.args?.id === "sub-tabs" || r.args?.id === "banner" || r.args?.id === "work-strip")
     ),
     false,
-    "syncHostChrome never calls layout.show/hide on sub-tabs, banner, or work-strip when thread has children"
+    "syncHostChrome never calls layout.show/hide on sub-tabs or banner when thread has children"
   );
 
   // syncAgentOrder passes ordered addresses and deduplicates identical order
@@ -9281,15 +9262,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       id: "root",
       children: [
         { id: "sidebar", hidden: false, px: 300 },
-        {
-          id: "work-strip",
-          type: "stack",
-          active: "banner",
-          children: [
-            { id: "sub-tabs", hidden: false },
-            { id: "banner", hidden: false },
-          ],
-        },
+        { id: "active-tab", children: [] },
+        { id: "statusbar", hidden: false },
         { id: "panel", hidden: true },
       ],
     };

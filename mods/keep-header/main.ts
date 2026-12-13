@@ -416,7 +416,6 @@ export default class KeepHeader extends View {
         const dPeers = getDaemonPeers();
         const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
         const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
-        const workStripNode = findLayoutNode(lTree?.root || lTree, "work-strip");
         const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
         const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
         const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
@@ -436,7 +435,6 @@ export default class KeepHeader extends View {
           w?.active !== false ? "active" : "inactive",
           st.ui?.projectHomeKey || "",
           st.ui?.projectHomeBindingKey || "",
-          workStripNode ? `${workStripNode.hidden ? "1" : "0"}:${workStripNode.active || ""}` : "none",
           termColNode ? (termColNode.hidden ? "1" : "0") : "none",
           fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
           fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",

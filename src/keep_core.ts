@@ -100,11 +100,9 @@ import {
   setSecondaryFileTab,
   splitFileTab,
   unsplitFileTab,
-  unsplitAllFileTabs,
   setHeaderSubtabsMode,
   getHeaderSubtabsMode,
   SUBTABS_RESOLVED_MODE_KEY,
-  SUBTABS_OVERLAY_OPEN_KEY,
   HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
@@ -241,11 +239,9 @@ export {
   setSecondaryFileTab,
   splitFileTab,
   unsplitFileTab,
-  unsplitAllFileTabs,
   setHeaderSubtabsMode,
   getHeaderSubtabsMode,
   SUBTABS_RESOLVED_MODE_KEY,
-  SUBTABS_OVERLAY_OPEN_KEY,
   HEADER_BOUNDS_KEY,
   readSubtabOrderStore,
   applySubtabOrder,
@@ -13344,8 +13340,7 @@ export function syncHostChrome(
     }
   }
 
-  // work-strip is a fixed-height stack hosting sub-tabs and banner, so neither ever
-  // toggles hidden/shown (preventing automatic terminal PTY height resizes / SIGWINCH).
+  // Neither sub-tabs nor banner ever toggles layout hidden/shown (preventing automatic PTY resizes / SIGWINCH).
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
     const desiredWorkChild = homeOpen ? "project-home" : workStageStackChildId(lTree);

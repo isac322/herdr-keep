@@ -5,7 +5,6 @@ import { setShared, shared } from "herdr";
 export const FILE_STAGE_KEY = "keep.fileStage";
 export const SUBTAB_ORDER_KEY = "keep.subtabOrder";
 export const SUBTABS_RESOLVED_MODE_KEY = "keep.subtabsResolvedMode";
-export const SUBTABS_OVERLAY_OPEN_KEY = "keep.subtabsOverlayOpen";
 export const HEADER_BOUNDS_KEY = "keep.headerBounds";
 
 export type FileStageMode = "terminal_full" | "split" | "file_full";
@@ -589,20 +588,6 @@ export function unsplitFileTab(tabId: string, path: string, machine: string | nu
     activeSplitMachine: nextSplitHit?.machine ?? null,
     mode: nextMode,
     focus: "files",
-  });
-}
-
-export function unsplitAllFileTabs(tabId: string): ThreadFileStage {
-  if (!tabId) return emptyThreadFileStage();
-  const cur = getThreadFileStage(tabId);
-  if (cur.splitFiles.length === 0 && cur.mode !== "split") return cur;
-  return writeThreadFileStage(tabId, {
-    ...cur,
-    splitFiles: [],
-    activeSplitPath: null,
-    activeSplitMachine: null,
-    mode: "terminal_full",
-    focus: "terminal",
   });
 }
 
