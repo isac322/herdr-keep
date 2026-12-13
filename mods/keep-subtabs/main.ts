@@ -184,7 +184,7 @@ export default class KeepSubtabs extends View {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
+        return div().id("keep-subtabs-empty").w_full().h(0);
       }
       const f = focused();
       const allSpaces = spaces();
@@ -193,7 +193,7 @@ export default class KeepSubtabs extends View {
         this._hoveredChildAddr = null;
         this._childWidths = {};
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
+        return div().id("keep-subtabs-empty").w_full().h(0);
       }
 
       const view = getSessionView(tab.id, st);
@@ -212,7 +212,7 @@ export default class KeepSubtabs extends View {
         this._dragCandidate = null;
         this._dragActive = null;
         setQaScopeMeta(this._scope, { visible: false });
-        return div().id("keep-subtabs-idle").size_full().bg(c.chrome).border_b_1().border_color(c.border);
+        return div().id("keep-subtabs-empty").w_full().h(0);
       }
       setQaScopeMeta(this._scope, { visible: true });
 

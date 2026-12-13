@@ -1346,14 +1346,15 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(wideTree, "hdr-filetab-0")?.node, "unsplit file tab renders in header left rail");
     assert.equal(core.getHeaderSubtabsMode(), "header");
 
-    // Split file tab -> moves to right-stacked header split rail with axis & merge controls
+    // Split file tab -> moves to right-stacked header split rail, unsplit returns to left rail
     core.splitFileTab("tb1", "/tmp/alpha/main.ts", null, "row");
     const splitTree = hdrView.render(hdrCx);
     assert.equal(findById(splitTree, "hdr-filetab-0")?.node, null, "split file leaves left rail");
     assert.ok(findById(splitTree, "hdr-split-filetab-0")?.node, "split file moves to right header rail");
-    assert.ok(findById(splitTree, "hdr-split-axis")?.node, "split axis toggle renders in right rail");
-    clickElement(splitTree, "hdr-split-merge");
-    assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 0, "hdr-split-merge merges split files back");
+    assert.equal(findById(splitTree, "hdr-split-axis")?.node, null, "no duplicate split axis button in header");
+    assert.equal(findById(splitTree, "hdr-split-merge")?.node, null, "no duplicate merge button in header");
+    core.unsplitFileTab("tb1", "/tmp/alpha/main.ts", null);
+    assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 0, "unsplitFileTab merges split file back");
 
     // Forced overlay mode -> opens keep-subtabs frameless overlay without layout.show/hide
     host.runs.length = 0;

@@ -40,9 +40,7 @@ import {
   closeFileTab,
   splitFileTab,
   unsplitFileTab,
-  unsplitAllFileTabs,
   setFileStageMode,
-  setFileSplitAxis,
   fileTabKey,
   fileExtensionOf,
   fileExtensionColor,
@@ -1301,41 +1299,6 @@ export default class KeepHeader extends View {
                           .border_l_1()
                           .border_color(c.borderStrong)
                           .children(splitFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, true)))
-                          .child(
-                            h_flex()
-                              .h_full()
-                              .px(4)
-                              .gap(2)
-                              .items_center()
-                              .border_r_1()
-                              .border_color(c.border)
-                              .child(
-                                zedIconBtn(c, {
-                                  id: "hdr-split-axis",
-                                  icon: fileStage.splitAxis === "col" ? "columns-2" : "rows-2",
-                                  tip: t("statusbar.toggleSplitAxisTip"),
-                                  size: 22,
-                                  iconSize: 12,
-                                  onClick: (_e, c2) => {
-                                    setFileSplitAxis(tab.id, fileStage.splitAxis === "col" ? "row" : "col");
-                                    c2?.notify?.();
-                                  },
-                                })
-                              )
-                              .child(
-                                zedIconBtn(c, {
-                                  id: "hdr-split-merge",
-                                  icon: "chevron-left",
-                                  tip: t("statusbar.mergeSplitTip"),
-                                  size: 22,
-                                  iconSize: 12,
-                                  onClick: (_e, c2) => {
-                                    unsplitAllFileTabs(tab.id);
-                                    c2?.notify?.();
-                                  },
-                                })
-                              )
-                          )
                       )
                     )
                 ),
@@ -1360,36 +1323,19 @@ export default class KeepHeader extends View {
                     .id("hdr-await-wrap")
                     .mr(4)
                     .child(
-                      zedInteractive(
-                        h_flex()
-                          .h(28)
-                          .px(8)
-                          .gap(5)
-                          .items_center()
-                          .bg(info.isAwaitingChildren ? c.workingSurface : c.raised)
-                          .border_1()
-                          .border_color(c.working)
-                          .hover((sh) => sh.bg(c.workingSurface))
-                          .tooltip(info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"))
-                          .child(svg(I("hourglass")).w(12).h(12).flex_none().text_color(c.working))
-                          .when(hdrW >= 820, (b) =>
-                            b.child(
-                              div()
-                                .text_size(UI.fsSub)
-                                .font_semibold()
-                                .text_color(c.working)
-                                .child(
-                                  info.isAwaitingChildren ? t("header.returnToActive") : t("header.moveToWorking")
-                                )
-                            )
-                          ),
-                        {
-                          id: "hdr-await-children",
-                          role: "button",
-                          label: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-                          onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
-                        }
-                      )
+                      zedIconBtn(c, {
+                        id: "hdr-await-children",
+                        icon: "hourglass",
+                        tip: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+                        bg: c.raised,
+                        color: c.working,
+                        hoverBg: c.workingSurface,
+                        active: Boolean(info.isAwaitingChildren),
+                        activeBg: c.workingSurface,
+                        activeColor: c.working,
+                        activeUnderline: c.working,
+                        onClick: () => awaitChildrenThread(tab.id, !info.isAwaitingChildren),
+                      })
                     )
                 )
               )
