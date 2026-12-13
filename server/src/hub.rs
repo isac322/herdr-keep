@@ -2179,7 +2179,7 @@ impl Hub {
                 if self.core_client.snapshot().await.connected {
                     let tid_s = tab_id.clone();
                     let name_s = doc_name_str.clone();
-                    if self
+                    if let Ok(outcome) = self
                         .core_client
                         .update_herdr_app_doc(|existed, val| {
                             Ok((
@@ -2188,9 +2188,12 @@ impl Hub {
                             ))
                         })
                         .await
-                        .is_ok()
                     {
-                        synced_doc = true;
+                        synced_doc = matches!(
+                            outcome,
+                            crate::domain::doc_canonical::RenameOutcome::Applied
+                                | crate::domain::doc_canonical::RenameOutcome::AlreadyCorrect
+                        );
                     }
                 }
                 let tctx = self.transition_ctx_from_store(&[]);
