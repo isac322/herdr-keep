@@ -1,6 +1,6 @@
 import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, run } from "herdr";
+import { focused, spaces, panes, terminals, agents, openOverlay } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -38,6 +38,7 @@ import {
   formatRelativeAge,
   getHeaderSubtabsMode,
   HEADER_BOUNDS_KEY,
+  hostZoom,
   frameShared as shared,
   zedInteractive,
   zedIconBtn,
@@ -140,7 +141,7 @@ export default class KeepStatusbar extends View {
           nFg = c.blocked;
           nIcon = "clock";
           const untilMs = typeof bmSess?.snoozedUntil === "number" ? bmSess.snoozedUntil : null;
-          const rem = untilMs ? formatTimeLeft(untilMs) : "";
+          const rem = untilMs ? formatTimeLeft(untilMs - Date.now()) : "";
           nText = rem ? `${t("banner.snoozedUntil")} ${rem}` : t("banner.snoozed");
           actionBtn = zedBtn(c, {
             id: "sb-notice-wake",
@@ -249,13 +250,16 @@ export default class KeepStatusbar extends View {
               label: t("statusbar.showTabsOverlay"),
               onClick: () => {
                 const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number } | null;
-                run("mod.open", {
-                  name: "keep-subtabs",
+                const z = hostZoom();
+                openOverlay({
+                  mod: "keep-subtabs",
+                  kind: "popup",
+                  frame: "none",
+                  width: Math.max(320, Math.round(hb?.width ?? 960)),
+                  height: 36,
                   at: {
-                    x: Math.round(hb?.x ?? 312),
-                    y: Math.round(hb?.y ?? 46),
-                    width: Math.max(320, Math.round(hb?.width ?? 960)),
-                    height: 36,
+                    x: Math.round((hb?.x ?? 312) * z),
+                    y: Math.round((hb?.y ?? 46) * z),
                   },
                 });
               },

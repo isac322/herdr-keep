@@ -13269,6 +13269,7 @@ export function syncHostChrome(
       gChrome.__keepBannerOverlayId = null;
     }
     if (blockingBannerNeeded) {
+      const z = hostZoom();
       gChrome.__keepBannerOverlayId = openOverlay({
         mod: "keep-banner",
         kind: "popup",
@@ -13276,8 +13277,8 @@ export function syncHostChrome(
         width: Math.max(320, Math.round(hb?.width ?? 960)),
         height: 36,
         at: {
-          x: Math.round(hb?.x ?? 312),
-          y: Math.round(hb?.y ?? 46),
+          x: Math.round((hb?.x ?? 312) * z),
+          y: Math.round((hb?.y ?? 46) * z),
         },
       });
     }

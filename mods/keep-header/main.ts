@@ -837,6 +837,7 @@ export default class KeepHeader extends View {
           this._subtabsOverlayId = null;
         }
         if (wantSubOverlay) {
+          const z = hostZoom();
           this._subtabsOverlayId = openOverlay({
             mod: "keep-subtabs",
             kind: "popup",
@@ -844,8 +845,8 @@ export default class KeepHeader extends View {
             width: Math.max(320, Math.round(hb?.width ?? hdrW)),
             height: 36,
             at: {
-              x: Math.round(hb?.x ?? (sideHidden ? 0 : 312)),
-              y: 46,
+              x: Math.round((hb?.x ?? (sideHidden ? 0 : 312)) * z),
+              y: Math.round(46 * z),
             },
           });
         }
