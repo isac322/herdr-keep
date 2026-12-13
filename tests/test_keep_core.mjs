@@ -8252,7 +8252,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   let syncedBeforeForceFull = 0;
   const origWsConnect = host.wsMockActive;
   host.wsMockActive = true;
-  host.rpcHandler = async (method) => {
+  host.rpcHandler = async (method, params) => {
     if (method === "state.snapshot") {
       snapDelayCalls++;
       await new Promise((r) => setTimeout(r, 30));
@@ -8296,6 +8296,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       };
     }
+    if (method === "session.preview") {
+      return { tabId: params?.tabId || "tb-q", lines: ["line-1", "line-2"], capturedAt: 1700000001000 };
+    }
     return {};
   };
   core.startDaemonSync({ notify: () => notifyCount++ });
@@ -8315,12 +8318,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
 
   const storedRaw = host.shared.get("keep.state");
-  assert.ok(Number(host.shared.get("keep.stateRev")) > 0, "keep.stateRev bumped on commit");
-  assert.deepEqual(
-    storedRaw.sessions["tb-q"].snapshot.previewLines,
-    ["line-1"],
-    "previewLines preserved in keep.state"
-  );
+  assert.ok(Number(storedRaw?._rev) > 0, "keep.state embeds monotonic _rev");
+  assert.equal(core.readStateRev(), Number(storedRaw._rev), "readStateRev returns embedded _rev");
+  assert.equal(host.shared.get("keep.stateRev"), undefined, "legacy keep.stateRev key is not written");
+  assert.equal(host.shared.get("keep.previews"), undefined, "legacy keep.previews shard is not written");
+  assert.equal("previewLines" in storedRaw.sessions["tb-q"].snapshot, false, "previewLines stripped from keep.state");
   assert.equal(
     "secondaryPanes" in storedRaw.sessions["tb-q"].snapshot,
     false,
@@ -8328,10 +8330,68 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   );
   assert.equal("paneLayout" in storedRaw.sessions["tb-q"].snapshot, false, "paneLayout stripped from keep.state");
 
-  // Verify rawDomainState cache hit via keep.stateRev without re-reading host.shared
+  // Verify on-demand session.preview RPC fetches preview lines cleanly without shared.json bloat
+  const previewRes = await core.fetchSessionPreview("tb-q", null, 14);
+  assert.deepEqual(previewRes.lines, ["line-1", "line-2"], "fetchSessionPreview returns on-demand RPC lines");
+  assert.equal(previewRes.capturedAt, 1700000001000, "fetchSessionPreview returns capturedAt");
+
+  // Verify batchMutateCache performs exactly 1 atomic setShared("keep.state") write and bumps _rev
+  const origSharedSetQ = host.shared.set.bind(host.shared);
+  let stateWritesQ = 0;
+  host.shared.set = (k, v) => {
+    if (k === "keep.state") stateWritesQ++;
+    return origSharedSetQ(k, v);
+  };
+  const revBeforeCache = core.readStateRev();
+  core.batchMutateCache({
+    gitUpdates: { "local::/tmp/repo": { cwd: "/tmp/repo", branch: "main", isGit: true } },
+    prUpdates: { "local::/tmp/repo::main": { number: 42, state: "OPEN" } },
+  });
+  // Identical no-op mutation must perform 0 setShared writes
+  core.batchMutateCache({
+    gitUpdates: { "local::/tmp/repo": { cwd: "/tmp/repo", branch: "main", isGit: true } },
+    prUpdates: { "local::/tmp/repo::main": { number: 42, state: "OPEN" } },
+  });
+  host.shared.set = origSharedSetQ;
+  assert.equal(stateWritesQ, 1, "batchMutateCache writes keep.state exactly once and deduplicates no-op writes");
+  assert.equal(core.readStateRev(), revBeforeCache + 1, "embedded _rev increments atomically on single write");
+  assert.equal(
+    core.getState().gitCache["local::/tmp/repo"]?.branch,
+    "main",
+    "gitCache readable from single keep.state"
+  );
+  assert.equal(
+    core.getState().prCache["local::/tmp/repo::main"]?.number,
+    42,
+    "prCache readable from single keep.state"
+  );
+
+  // Verify per-agent SSOT title/spinner normalization across omp configurable spinners, claude, cursor-agent, and agy
+  assert.equal(core.normalizeTitleForCacheSig("π ⠇ RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
+  assert.equal(core.normalizeTitleForCacheSig("π / RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
+  assert.equal(core.normalizeTitleForCacheSig("π | RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
+  assert.equal(core.normalizeTitleForCacheSig("π | 🚀 Deploy", "omp"), "🚀 Deploy");
+  assert.equal(core.normalizeTitleForCacheSig("π / 🚀 Deploy", "omp"), "🚀 Deploy");
+  assert.equal(core.normalizeTitleForCacheSig("π 🚀 RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
+  assert.equal(core.normalizeTitleForCacheSig("π ⠋ RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
+  assert.equal(core.normalizeTitleForCacheSig("πr^2", "omp"), "πr^2", "non-mark π prefix preserved");
+  assert.equal(core.normalizeTitleForCacheSig("✳ Fix auth", "claude"), "Fix auth");
+  assert.equal(core.normalizeTitleForCacheSig("✻ Fix auth", "claude"), "Fix auth");
+  assert.equal(core.normalizeTitleForCacheSig("cursor-agent: Fix auth", "cursor"), "Fix auth");
+  assert.equal(core.normalizeTitleForCacheSig("kiro-cli: Fix auth", "kiro"), "Fix auth");
+  assert.equal(core.normalizeTitleForCacheSig("qodercli: Fix auth", "qoder"), "Fix auth");
+  assert.equal(core.getAgentTitlePriority("agy"), "transcript-over-osc");
+  assert.equal(core.getAgentTitlePriority("omp"), "osc-over-transcript");
+  assert.notEqual(
+    core.normalizeTitleForCacheSig("π ⠇ RENDER: Fix stalls", "omp"),
+    core.normalizeTitleForCacheSig("π ⠋ RENDER: Different title", "omp"),
+    "semantic title changes still invalidate cache signature"
+  );
+
+  // Verify rawDomainState cache hit via embedded _rev without re-sanitizing keep.state
   const realShared = host.shared.get("keep.state");
   host.shared.set("keep.state", { ...realShared, sessions: {} });
-  assert.equal(core.getState().sessions["tb-q"].title, "Q Thread", "keep.stateRev cache serves cached domain state");
+  assert.equal(core.getState().sessions["tb-q"].title, "Q Thread", "embedded _rev serves cached domain state");
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = origWsConnect;
 
@@ -8477,11 +8537,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });
     });
     assert.equal(core.getState().sessions["tb-rev"].title, "State A");
-    const extRev = (Number(host.shared.get("keep.stateRev")) || 0) + 1;
+    const extRev = core.readStateRev() + 1;
     const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
     stB.sessions["tb-rev"].title = "State B";
+    stB._rev = extRev;
     host.shared.set("keep.state", stB);
-    host.shared.set("keep.stateRev", extRev);
     assert.equal(core.getState().sessions["tb-rev"].title, "State B", "reads external mod write State B");
     core.mutateState((d) => {
       d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });

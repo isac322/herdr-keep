@@ -12,12 +12,35 @@ pub const RESUME_RESTORE_WOKE_GRACE_MS: i64 = 15_000;
 pub const WORKING_HYSTERESIS_MAX_MS: i64 = 120_000;
 pub const DEFAULT_WORKING_HYSTERESIS_MS: i64 = 2_000;
 
-/// Strips ANSI CSI/OSC/ESC sequences, applies carriage-return line overwrites and CSI K line
-/// erasures, expands tabs cleanly, and removes C0/C1 control characters so snapshots render as
-/// clean plain text.
+const MAX_PREVIEW_LINE_CHARS: usize = 240;
+const MAX_TERMINAL_TRACKED_PRS: usize = 8;
+
+fn is_kitty_placeholder(ch: char) -> bool {
+    ch == '\u{10EEEE}'
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Strips ANSI CSI/OSC/ESC sequences, Kitty Unicode graphics placeholders (`U+10EEEE` + combining
+/// diacritics), applies carriage-return line overwrites and CSI K line erasures, expands tabs
+/// cleanly, and removes C0/C1 control characters so snapshots render as clean plain text.
 pub fn strip_ansi_and_controls(raw: &str) -> String {
     let mut line: Vec<char> = Vec::new();
     let mut col: usize = 0;
+    let mut skip_kitty_diacritics = false;
     let bytes = raw.as_bytes();
     let mut i = 0;
 
@@ -128,6 +151,16 @@ pub fn strip_ansi_and_controls(raw: &str) -> String {
             }
             continue;
         }
+        if is_kitty_placeholder(ch) {
+            skip_kitty_diacritics = true;
+            continue;
+        }
+        if skip_kitty_diacritics {
+            if is_combining_mark(ch) {
+                continue;
+            }
+            skip_kitty_diacritics = false;
+        }
         if ch.is_control() {
             continue;
         }
@@ -150,12 +183,62 @@ pub fn sanitize_preview_lines(raw_screen: &str, max_lines: usize) -> Vec<String>
         .lines()
         .map(strip_ansi_and_controls)
         .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            if l.chars().count() > MAX_PREVIEW_LINE_CHARS {
+                let mut truncated: String = l.chars().take(MAX_PREVIEW_LINE_CHARS - 1).collect();
+                truncated.push('…');
+                truncated
+            } else {
+                l
+            }
+        })
         .collect();
     if cleaned.len() > max_lines {
         cleaned[cleaned.len() - max_lines..].to_vec()
     } else {
         cleaned
     }
+}
+
+/// Bounds projected `tracked_prs` so long-lived sessions do not bloat state snapshots with dozens
+/// of historical merged/closed PRs. Always preserves all active (`OPEN` / unresolved) PRs and any
+/// PR that triggered a settle (`caused_settle_at.is_some()`), plus the most recent terminal PRs.
+pub fn bound_tracked_prs(prs: Vec<TrackedPr>) -> Vec<TrackedPr> {
+    if prs.len() <= MAX_TERMINAL_TRACKED_PRS {
+        return prs;
+    }
+    let is_terminal = |pr: &TrackedPr| {
+        pr.caused_settle_at.is_none()
+            && matches!(
+                pr.state.as_deref().map(str::to_ascii_uppercase).as_deref(),
+                Some("MERGED") | Some("CLOSED")
+            )
+    };
+    let mut terminal_indices: Vec<usize> = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| is_terminal(pr))
+        .map(|(idx, _)| idx)
+        .collect();
+    if terminal_indices.len() <= MAX_TERMINAL_TRACKED_PRS {
+        return prs;
+    }
+    terminal_indices.sort_by(|&a, &b| {
+        prs[b]
+            .last_pushed_at
+            .cmp(&prs[a].last_pushed_at)
+            .then_with(|| prs[b].number.unwrap_or(0).cmp(&prs[a].number.unwrap_or(0)))
+            .then_with(|| prs[a].branch.cmp(&prs[b].branch))
+    });
+    let keep_terminal: std::collections::HashSet<usize> = terminal_indices
+        .into_iter()
+        .take(MAX_TERMINAL_TRACKED_PRS)
+        .collect();
+    prs.into_iter()
+        .enumerate()
+        .filter(|(idx, pr)| !is_terminal(pr) || keep_terminal.contains(idx))
+        .map(|(_, pr)| pr)
+        .collect()
 }
 
 /// Canonical severity ranking aligned 1:1 with `protocol/session_semantics.json`.
@@ -1624,7 +1707,13 @@ impl SessionAggregate {
             snoozed_until,
             archived_at,
             unloaded_at: self.dormancy.unloaded_at(),
-            snapshot: self.snapshot.clone(),
+            snapshot: self.snapshot.as_ref().map(|snap| {
+                let mut light = snap.clone();
+                light.preview_lines.clear();
+                light.secondary_panes.clear();
+                light.pane_layout = None;
+                light
+            }),
             own_activity: resolved_own_kind.as_wire().to_string(),
             effective_activity: resolved_effective_kind.as_wire().to_string(),
             is_working_effective,
@@ -1656,7 +1745,7 @@ impl SessionAggregate {
             detached_from_tab: rt.detached_from_tab.clone(),
             detached_terminal: rt.detached_terminal.clone(),
             guards,
-            tracked_prs,
+            tracked_prs: tracked_prs.map(bound_tracked_prs),
             handoff_lineage: self.handoff_lineage.clone(),
             handoff_banner: self.handoff_banner.clone(),
         }
@@ -1692,6 +1781,12 @@ impl SessionAggregate {
     #[cfg(test)]
     pub fn with_dormancy_for_test(mut self, dormancy: Dormancy) -> Self {
         self.dormancy = dormancy;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_snapshot_for_test(mut self, snapshot: Option<SessionSnapshot>) -> Self {
+        self.snapshot = snapshot;
         self
     }
 
@@ -4159,5 +4254,55 @@ mod tests {
         )
         .unwrap();
         assert!(settled_out.next.awaiting_children_since().is_none());
+    }
+
+    #[test]
+    fn sanitize_preview_lines_strips_kitty_placeholders_and_caps_line_length() {
+        let kitty_line = format!("{}hello world", "\u{10EEEE}\u{0305}\u{030D}".repeat(120));
+        let long_line = "x".repeat(500);
+        let raw = format!("{kitty_line}\n{long_line}\n");
+        let lines = sanitize_preview_lines(&raw, 14);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "hello world");
+        assert_eq!(lines[1].chars().count(), MAX_PREVIEW_LINE_CHARS);
+        assert!(lines[1].ends_with('…'));
+    }
+
+    #[test]
+    fn bound_tracked_prs_preserves_open_and_settle_causers_while_capping_terminal_history() {
+        let mut prs = Vec::new();
+        for i in 1..=20 {
+            prs.push(TrackedPr {
+                repo: "github.com/org/repo".into(),
+                branch: format!("merged-{i}"),
+                number: Some(i),
+                state: Some("MERGED".into()),
+                last_pushed_at: i * 1000,
+                ..Default::default()
+            });
+        }
+        prs.push(TrackedPr {
+            repo: "github.com/org/repo".into(),
+            branch: "open-1".into(),
+            number: Some(99),
+            state: Some("OPEN".into()),
+            last_pushed_at: 500,
+            ..Default::default()
+        });
+        prs.push(TrackedPr {
+            repo: "github.com/org/repo".into(),
+            branch: "settle-causer".into(),
+            number: Some(1),
+            state: Some("MERGED".into()),
+            last_pushed_at: 100,
+            caused_settle_at: Some(9999),
+            ..Default::default()
+        });
+        let bounded = bound_tracked_prs(prs);
+        assert_eq!(bounded.len(), MAX_TERMINAL_TRACKED_PRS + 2);
+        assert!(bounded.iter().any(|p| p.branch == "open-1"));
+        assert!(bounded.iter().any(|p| p.branch == "settle-causer"));
+        assert!(bounded.iter().any(|p| p.branch == "merged-20"));
+        assert!(!bounded.iter().any(|p| p.branch == "merged-1"));
     }
 }

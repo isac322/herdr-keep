@@ -36,6 +36,7 @@ import {
   formatDurationCompact,
   getSettings,
   getState,
+  readStateRev,
   mutateUi,
   setUi,
   resolveSessionView,
@@ -58,6 +59,7 @@ import {
   flexTruncateText,
   getDaemonStatus,
   getDaemonPeers,
+  normalizeTitleForCacheSig,
   isTabPendingDeletion,
   isSidebarHidden,
   getSideAnim,
@@ -2252,7 +2254,7 @@ export default class KeepSidebar extends View {
       const dPeers = getDaemonPeers();
       const activePopup = shared("keep.activePopup") as ActivePopupState | null;
       const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
-      const stateRev = Number(shared("keep.stateRev")) || 0;
+      const stateRev = readStateRev();
       const outboxArr = shared("keep.rpcOutbox") as any[] | null;
       const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
       const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
@@ -2281,22 +2283,23 @@ export default class KeepSidebar extends View {
           )
           .join(";"),
         allPanes
-          .map(
-            (p: Record<string, any>) =>
-              `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`
-          )
+          .map((p: Record<string, any>) => {
+            const pAgent = (typeof p.program === "object" ? p.program?.key : null) || p.app || null;
+            return `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${normalizeTitleForCacheSig(p.title, pAgent)}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`;
+          })
           .join(";"),
         allTerms
-          .map(
-            (t: Record<string, any>) =>
-              `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${t.agent_title || ""}:${t.report?.title || ""}:${t.title || ""}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`
-          )
+          .map((t: Record<string, any>) => {
+            const tAgent =
+              t.labels?.["keep.agent"] || t.agent || (typeof t.program === "object" ? t.program?.key : null) || null;
+            return `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${normalizeTitleForCacheSig(t.agent_title, tAgent)}:${normalizeTitleForCacheSig(t.report?.title, tAgent)}:${normalizeTitleForCacheSig(t.title, tAgent)}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`;
+          })
           .join(";"),
         allAgents
-          .map(
-            (a: Record<string, any>) =>
-              `${a.address}:${a.status}:${a.status_kind || ""}:${a.title || ""}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`
-          )
+          .map((a: Record<string, any>) => {
+            const aAgent = a.program?.key || a.app || null;
+            return `${a.address}:${a.status}:${a.status_kind || ""}:${normalizeTitleForCacheSig(a.title, aAgent)}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`;
+          })
           .join(";"),
         useDetailedDomainSig
           ? Object.entries(st.sessions || {})

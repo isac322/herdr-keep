@@ -157,25 +157,6 @@ fn strip_spinner_prefixes(s: &str) -> &str {
 }
 
 fn strip_harness_prefix(s: &str) -> &str {
-    if let Some(rest) = s.strip_prefix("π") {
-        if rest.is_empty() {
-            return "";
-        }
-        if rest.starts_with(char::is_whitespace) {
-            let trimmed_kw = rest.trim_start();
-            if let Some(ch) = trimmed_kw.chars().next() {
-                if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                    return trimmed_kw[ch.len_utf8()..].trim();
-                }
-            }
-            return trimmed_kw;
-        }
-        if let Some(ch) = rest.chars().next() {
-            if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                return rest[ch.len_utf8()..].trim();
-            }
-        }
-    }
     crate::domain::agents::strip_agent_title_prefix(s)
 }
 
@@ -363,8 +344,11 @@ pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
     if strip_spinner_prefixes(tr) != tr {
         return true;
     }
-    let after_harness = strip_harness_prefix(tr);
-    if after_harness != tr && strip_spinner_prefixes(after_harness) != after_harness {
+    let (after_harness, stripped_spinner) =
+        crate::domain::agents::strip_agent_title_prefix_with_meta(tr);
+    if stripped_spinner
+        || (after_harness != tr && strip_spinner_prefixes(after_harness) != after_harness)
+    {
         return true;
     }
     clean_harness_title_lexical(tr, "", space_name).is_empty()
