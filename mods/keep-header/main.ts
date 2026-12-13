@@ -23,6 +23,7 @@ import {
   renderAgentIcon,
   renderProjectIcon,
   getState,
+  readStateRev,
   getSettings,
   getAllProjects,
   lookupSessionView,
@@ -436,7 +437,7 @@ export default class KeepHeader extends View {
         const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
         const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
         const activeFileStageSig = resolvedFocusTabId ? fileStageSignature(getThreadFileStage(resolvedFocusTabId)) : "";
-        const stateRev = Number(shared("keep.stateRev")) || 0;
+        const stateRev = readStateRev();
         const outboxArr = shared("keep.rpcOutbox") as any[] | null;
         const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
         const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
@@ -504,7 +505,7 @@ export default class KeepHeader extends View {
           }
           this._scope?.spawn(async (c2, isClosed) => {
             if (isClosed()) return;
-            const prevRev = Number(shared("keep.stateRev")) || 0;
+            const prevRev = readStateRev();
             const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
             const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
             sweepUiFlightHints();
@@ -519,7 +520,7 @@ export default class KeepHeader extends View {
             ) {
               markTabSeen(currentTab);
             }
-            const nextRev = Number(shared("keep.stateRev")) || 0;
+            const nextRev = readStateRev();
             const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
             const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
             if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextFlight !== prevFlight) {

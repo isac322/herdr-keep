@@ -12,6 +12,10 @@ pub struct AgentDetectSpec {
     pub commands: Vec<String>,
 }
 
+fn default_title_priority() -> String {
+    "osc-over-transcript".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTitleSpec {
@@ -19,6 +23,14 @@ pub struct AgentTitleSpec {
     pub prefixes: Vec<String>,
     #[serde(default)]
     pub generic_tokens: Vec<String>,
+    #[serde(default)]
+    pub marks: Vec<String>,
+    #[serde(default)]
+    pub spinner_classes: Vec<String>,
+    #[serde(default)]
+    pub configurable_spinner: bool,
+    #[serde(default = "default_title_priority")]
+    pub priority: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +72,23 @@ fn validate_entries(entries: &[AgentCatalogEntry]) -> Result<(), String> {
     for entry in entries {
         if entry.id.trim().is_empty() {
             return Err("agent entry has empty id".into());
+        }
+        if !matches!(
+            entry.title.priority.as_str(),
+            "osc-over-transcript" | "transcript-over-osc"
+        ) {
+            return Err(format!(
+                "agent {} has invalid title.priority '{}'",
+                entry.id, entry.title.priority
+            ));
+        }
+        for cls in &entry.title.spinner_classes {
+            if !matches!(cls.as_str(), "braille" | "pua" | "status") {
+                return Err(format!(
+                    "agent {} has invalid title.spinnerClasses entry '{}'",
+                    entry.id, cls
+                ));
+            }
         }
         if !ids.insert(entry.id.as_str()) {
             return Err(format!("duplicate agent id '{}'", entry.id));
@@ -315,7 +344,75 @@ fn apply_resolved_executable(args: &mut [String], entry: &AgentCatalogEntry) {
     }
 }
 
-pub fn strip_agent_title_prefix(s: &str) -> &str {
+fn is_configurable_spinner_token(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let count = tok.chars().count();
+    if count > 2 {
+        return false;
+    }
+    !tok.chars().any(|c| c.is_alphanumeric())
+}
+
+fn strip_optional_configurable_spinner(s: &str) -> (&str, bool) {
+    let trimmed = s.trim_start();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        let rest_trimmed = rest.trim_start();
+        if !rest_trimmed.is_empty() && is_configurable_spinner_token(first) {
+            return (rest_trimmed, true);
+        }
+    }
+    (trimmed, false)
+}
+
+fn strip_leading_mark<'a>(
+    s: &'a str,
+    mark: &str,
+    configurable_spinner: bool,
+) -> Option<(&'a str, bool)> {
+    let rest = s.strip_prefix(mark)?;
+    if rest.is_empty() {
+        return Some(("", false));
+    }
+    if rest.starts_with(char::is_whitespace) {
+        let trimmed = rest.trim_start();
+        if configurable_spinner {
+            return Some(strip_optional_configurable_spinner(trimmed));
+        }
+        if let Some(ch) = trimmed.chars().next() {
+            if matches!(ch, '>' | ':' | '|' | '·' | '-')
+                && trimmed[ch.len_utf8()..].starts_with(char::is_whitespace)
+            {
+                return Some((trimmed[ch.len_utf8()..].trim(), false));
+            }
+        }
+        return Some((trimmed, false));
+    }
+    if let Some(ch) = rest.chars().next() {
+        if matches!(ch, '>' | ':' | '|' | '·' | '-') {
+            let after_sep = rest[ch.len_utf8()..].trim();
+            return Some(if configurable_spinner {
+                strip_optional_configurable_spinner(after_sep)
+            } else {
+                (after_sep, false)
+            });
+        }
+    }
+    None
+}
+
+pub fn strip_agent_title_prefix_with_meta(s: &str) -> (&str, bool) {
+    // 1. Check per-agent leading brand marks (e.g. `π` for omp/pi) with whitespace or separator.
+    for entry in all_agents() {
+        for mark in &entry.title.marks {
+            if let Some(stripped) = strip_leading_mark(s, mark, entry.title.configurable_spinner) {
+                return stripped;
+            }
+        }
+    }
+    // 2. Match longest prefix first across all agents so `cursor-agent` beats `cursor`.
+    let mut best: Option<(usize, &str)> = None;
     for entry in all_agents() {
         for prefix in &entry.title.prefixes {
             if let Some(head) = s.get(..prefix.len()) {
@@ -324,14 +421,21 @@ pub fn strip_agent_title_prefix(s: &str) -> &str {
                     let trimmed_kw = after_kw.trim_start();
                     if let Some(ch) = trimmed_kw.chars().next() {
                         if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                            return trimmed_kw[ch.len_utf8()..].trim();
+                            let candidate = trimmed_kw[ch.len_utf8()..].trim();
+                            if best.is_none_or(|(len, _)| prefix.len() > len) {
+                                best = Some((prefix.len(), candidate));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    s
+    best.map_or((s, false), |(_, rest)| (rest, false))
+}
+
+pub fn strip_agent_title_prefix(s: &str) -> &str {
+    strip_agent_title_prefix_with_meta(s).0
 }
 
 pub fn is_agent_generic_title_token(low: &str) -> bool {
@@ -648,5 +752,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn per_agent_title_rules_strip_omp_configurable_spinners_and_longest_prefixes() {
+        assert_eq!(
+            strip_agent_title_prefix("π ⠇ Fix render stalls"),
+            "Fix render stalls"
+        );
+        assert_eq!(
+            strip_agent_title_prefix("π / Fix render stalls"),
+            "Fix render stalls"
+        );
+        assert_eq!(
+            strip_agent_title_prefix_with_meta("π | Fix render stalls"),
+            ("Fix render stalls", true)
+        );
+        assert_eq!(
+            strip_agent_title_prefix_with_meta("π - Fix render stalls"),
+            ("Fix render stalls", true)
+        );
+        assert_eq!(
+            strip_agent_title_prefix_with_meta("π | 🚀 Deploy"),
+            ("🚀 Deploy", true)
+        );
+        assert_eq!(
+            strip_agent_title_prefix_with_meta("π / 🚀 Deploy"),
+            ("🚀 Deploy", true)
+        );
+        assert_eq!(
+            strip_agent_title_prefix("π 🚀 Fix render stalls"),
+            "Fix render stalls"
+        );
+        assert_eq!(
+            strip_agent_title_prefix("π Fix render stalls"),
+            "Fix render stalls"
+        );
+        assert_eq!(strip_agent_title_prefix("πr^2"), "πr^2");
+        assert_eq!(strip_agent_title_prefix("cursor-agent: fix bug"), "fix bug");
+        assert_eq!(strip_agent_title_prefix("kiro-cli: fix bug"), "fix bug");
+        assert_eq!(strip_agent_title_prefix("qodercli: fix bug"), "fix bug");
+        assert_eq!(
+            find_agent("agy").unwrap().title.priority,
+            "transcript-over-osc"
+        );
+        assert!(find_agent("omp").unwrap().title.configurable_spinner);
+        assert!(!find_agent("claude").unwrap().title.configurable_spinner);
     }
 }

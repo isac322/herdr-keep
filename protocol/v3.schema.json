@@ -31,6 +31,7 @@
     "session.delete",
     "session.unload",
     "session.ack_dormant_pane",
+    "session.preview",
     "session.resume",
     "project.upsert",
     "project.rename",

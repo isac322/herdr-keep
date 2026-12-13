@@ -84,8 +84,8 @@ export default class KeepStatusbar extends View {
       }
       setQaScopeMeta(this._scope, { visible: true });
 
-      const termMap = new Map((terminals() || []).map((tm: any) => [tm.id, tm]));
-      const agentMap = new Map((agents() || []).map((ag: any) => [ag.terminal, ag]));
+      const termMap = new Map((terminals() || []).map((tm) => [tm.address, tm]));
+      const agentMap = new Map((agents() || []).map((ag) => [ag.address, ag]));
       const tabPanes = allPanes.filter((p) => p.tab === tab.id);
       const info = resolveSessionView(
         tab,

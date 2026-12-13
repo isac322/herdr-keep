@@ -5,9 +5,16 @@ export interface AgentCatalogDetect {
   commands: readonly string[];
 }
 
+export type AgentSpinnerClass = "braille" | "pua" | "status";
+export type AgentTitlePriority = "osc-over-transcript" | "transcript-over-osc";
+
 export interface AgentCatalogTitle {
   prefixes: readonly string[];
   genericTokens: readonly string[];
+  marks: readonly string[];
+  spinnerClasses: readonly AgentSpinnerClass[];
+  configurableSpinner: boolean;
+  priority: AgentTitlePriority;
 }
 
 export interface AgentCatalogEntry {
@@ -41,6 +48,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["claude"],
       genericTokens: ["claude", "claude code"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["claude"],
   },
@@ -60,6 +71,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["codex"],
       genericTokens: ["codex", "openai codex"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["codex", "--no-daemon"],
   },
@@ -78,7 +93,11 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     },
     title: {
       prefixes: ["pi", "π"],
-      genericTokens: ["pi"],
+      genericTokens: ["pi", "π"],
+      marks: ["π"],
+      spinnerClasses: ["braille", "pua", "status"],
+      configurableSpinner: true,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["pi"],
   },
@@ -98,6 +117,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["opencode"],
       genericTokens: ["opencode"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["opencode"],
   },
@@ -117,6 +140,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["cursor-agent", "cursor"],
       genericTokens: ["cursor-agent", "cursor"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["cursor-agent"],
   },
@@ -136,6 +163,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["copilot"],
       genericTokens: ["copilot", "github copilot"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["copilot"],
   },
@@ -155,6 +186,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["amp"],
       genericTokens: ["amp"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["amp"],
   },
@@ -174,6 +209,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["gemini"],
       genericTokens: ["gemini", "gemini cli", "google gemini"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["gemini"],
   },
@@ -193,6 +232,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["grok"],
       genericTokens: ["grok"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["grok"],
   },
@@ -212,6 +255,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["agy"],
       genericTokens: ["agy", "antigravity"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "transcript-over-osc",
     },
     launchArgs: ["agy"],
   },
@@ -229,8 +276,12 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       commands: ["omp"],
     },
     title: {
-      prefixes: ["omp"],
+      prefixes: ["omp", "π"],
       genericTokens: ["omp", "oh-my-pi", "π"],
+      marks: ["π"],
+      spinnerClasses: ["braille", "pua", "status"],
+      configurableSpinner: true,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["omp"],
   },
@@ -250,6 +301,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["omo"],
       genericTokens: ["omo", "omo-native"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["omo"],
   },
@@ -269,6 +324,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["crush"],
       genericTokens: ["crush"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["crush"],
   },
@@ -288,6 +347,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["dsh-tui", "dst"],
       genericTokens: ["dsh-tui", "deepseek harness"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["dsh-tui"],
   },
@@ -307,6 +370,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["goose"],
       genericTokens: ["goose"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["goose"],
   },
@@ -326,6 +393,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["hermes"],
       genericTokens: ["hermes"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["hermes"],
   },
@@ -345,6 +416,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["kimi"],
       genericTokens: ["kimi"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["kimi"],
   },
@@ -364,6 +439,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["kiro-cli", "kiro"],
       genericTokens: ["kiro-cli", "kiro"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["kiro-cli"],
   },
@@ -383,6 +462,10 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     title: {
       prefixes: ["pig"],
       genericTokens: ["pig"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["pig"],
   },
@@ -400,8 +483,12 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
       commands: ["qodercli", "qoder"],
     },
     title: {
-      prefixes: ["qoder", "qodercli"],
+      prefixes: ["qodercli", "qoder"],
       genericTokens: ["qoder", "qodercli"],
+      marks: [],
+      spinnerClasses: ["braille", "status"],
+      configurableSpinner: false,
+      priority: "osc-over-transcript",
     },
     launchArgs: ["qodercli"],
   },
