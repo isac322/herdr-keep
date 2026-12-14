@@ -164,12 +164,15 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.equal(prCard?.rounded, 0, "keep-prs card uses square corners (rounded 0)");
         prCompactView.close?.();
 
-        // 5. keep-settings Bento card (940x640)
+        // 5. keep-settings Bento card: 940 wide, grows past 640 so the lifecycle edge pane gets room
         const { view: stCompactView, cx: stCompactCx } = mountView("keep-settings", {});
         await flushAsync();
         const stCard = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
         assert.equal(stCard?.w, 940, "keep-settings Bento width === 940");
-        assert.equal(stCard?.h, 640, "keep-settings Bento height === 640");
+        assert.ok(stCard?.h >= 640, "keep-settings Bento height never drops below 640");
+        stCompactView._lcH = { ...stCompactView._lcH, top: 471 };
+        const stTall = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
+        assert.ok(stTall?.h > 640, "measured lifecycle block grows the dialog past 640");
         assert.equal(stCard?.rounded, 0, "keep-settings card uses square corners (rounded 0)");
         stCompactView.close?.();
 

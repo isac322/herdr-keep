@@ -70,7 +70,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       if (host.agents[0]) host.agents[0].status = "idle";
 
       // F-19 (#3A), F-21, F-22: per-project cleanup overrides, read-only "never", set-delete-now disabled, & @peer baseline isolation
-      const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "storage", machine: "local" });
+      const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "automation", machine: "local" });
+      setView._lcSel = "cleanup";
       core.updateSettings({
         unloadGraceSeconds: 33,
         worktreeCleanup: {
@@ -100,13 +101,14 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeKeepWhen: "never",
         },
       });
-      const setStTree = setView.render(setCx);
-      const setStIds = collectIds(setStTree);
-      const setStTxt = collectText(setStTree).join(" ");
+      setView._lcSel = "worktree";
+      const setStIds = collectIds(setView.render(setCx));
       assert.ok(
         setStIds.includes("wc-keep-safe-reset"),
         "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
       );
+      setView.tab = "storage";
+      const setStTxt = collectText(setView.render(setCx)).join(" ");
       assert.ok(
         setStTxt.includes(core.t("settings.cardProjectRulesTitle")),
         "#3A (F-19): Settings -> Storage renders per-project exceptions card"
@@ -115,6 +117,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
       setView.targetMachine = "gpu-box";
       setView.tab = "memory";
+      setView._lcSel = "sleep";
       const setRemMemTree = setView.render(setCx);
       assert.ok(
         collectIds(setRemMemTree).includes("set-mem-unload"),
@@ -3982,8 +3985,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const st28 = mountView("keep-settings");
       views29.push(st28.view);
       assert.ok(
-        collectIds(st28.view.renderAutomationTab(core.C(), core.getSettings())).includes("set-card-handoff"),
-        "28e: keep-settings Automation renders set-card-handoff"
+        collectIds(st28.view.renderSystemTab(core.C())).includes("set-card-handoff"),
+        "28e: keep-settings System renders set-card-handoff"
       );
       assert.ok(
         collectIds(st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx)).includes(

@@ -2,6 +2,7 @@ import {
   View,
   div,
   svg,
+  PathBuilder,
   type AsyncContext,
   type ClickEvent,
   type Color,
@@ -10,18 +11,7 @@ import {
   type FocusHandle,
 } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import {
-  props,
-  closeOverlay,
-  home,
-  knownAgents,
-  pickFolder,
-  run,
-  hc,
-  updates,
-  checking,
-  settings as hostSettings,
-} from "herdr";
+import { props, closeOverlay, home, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
 import type { Locale } from "../../src/keep_i18n.ts";
 import type {
   KeepCx,
@@ -125,6 +115,7 @@ import {
   hostZoom,
   measureHeight,
   measuredHeight,
+  isMacPlatform,
 } from "../../src/keep_core.ts";
 
 const updateSettings: typeof _updateSettings = (...args) => {
@@ -167,7 +158,7 @@ const LEGACY_TAB_MAP: Record<string, TabDef["id"]> = {
   memory: "automation",
   storage: "storage",
   locations: "storage",
-  cleanup: "storage",
+  cleanup: "automation",
   system: "system",
   machines: "system",
   agents: "system",
@@ -181,14 +172,10 @@ const AUTOMATION_OVERRIDE_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
-  "sessionHandoff",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
   "autoResumeOnUnsettle",
-] as const;
-
-const STORAGE_OVERRIDE_KEYS = [
   "worktreeCleanup.mode",
   "worktreeCleanup.worktreeOnDelete",
   "worktreeCleanup.worktreeOnClose",
@@ -198,11 +185,9 @@ const STORAGE_OVERRIDE_KEYS = [
   "worktreeCleanup.worktreeUnchanged",
   "worktreeCleanup.worktreeKeepWhen",
   "settledThreadCleanupAction",
-  "gitAutoFetchMinutes",
-  "projectsBaseDir",
-  "worktreeBaseDir",
-  "scratchBaseDir",
 ] as const;
+
+const STORAGE_OVERRIDE_KEYS = ["gitAutoFetchMinutes", "projectsBaseDir", "worktreeBaseDir", "scratchBaseDir"] as const;
 
 const SIDEBAR_PRESETS = [
   {
@@ -366,6 +351,380 @@ function sameSnoozePreset(a: SnoozePreset, b: SnoozePreset): boolean {
   return String(a.day ?? "") === String(b.day ?? "") && String(a.time ?? "") === String(b.time ?? "");
 }
 
+/* ---------- Thread lifecycle graph (스레드 수명주기 탭) ---------- */
+
+type LcEdgeId = "snztimes" | "wake" | "snzsleep" | "sleep" | "resume" | "settle" | "cleanup" | "inactive" | "worktree";
+type LcNodeId = "snz" | "act" | "slp" | "set" | "arc" | "del" | "wt";
+type LcKind = "on" | "off" | "manual" | "warn";
+
+/** The lifecycle values the graph, the preset cards and the edge panes read. */
+interface LcVals {
+  settleDays: number | null;
+  settleOnMerge: boolean;
+  keepPr: boolean;
+  unloadSettled: boolean;
+  unloadSnoozed: boolean;
+  grace: number;
+  autoResume: boolean;
+  wakeEarly: boolean;
+  snoozeCount: number;
+  wcOn: boolean;
+  action: string;
+  wcSettledDays: number | null;
+  wcAfterDays: number | null;
+  wcOnMerge: boolean;
+  wcUnchanged: boolean;
+  wcOnDelete: boolean;
+  wcOnClose: boolean;
+}
+
+function lcVals(ms: Record<string, any>, snoozeCount: number): LcVals {
+  const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  return {
+    settleDays: ms.sidebarAutoSettleAfterDays ?? null,
+    settleOnMerge: Boolean(ms.sidebarAutoSettleOnMerge),
+    keepPr: Boolean(ms.sidebarAutoSettleKeepPullRequests),
+    unloadSettled: Boolean(ms.unloadSettledWhenIdle),
+    unloadSnoozed: Boolean(ms.unloadSnoozedWhenIdle),
+    grace: Number(ms.unloadGraceSeconds ?? 10),
+    autoResume: ms.autoResumeOnUnsettle !== false,
+    wakeEarly: ms.snoozeWakePolicy === "on_escalation",
+    snoozeCount,
+    wcOn: wc.mode === "custom",
+    action: ms.settledThreadCleanupAction || "delete_thread",
+    wcSettledDays: wc.worktreeSettledAfterDays ?? null,
+    wcAfterDays: wc.worktreeAfterDays ?? null,
+    wcOnMerge: Boolean(wc.worktreeOnMerge),
+    wcUnchanged: Boolean(wc.worktreeUnchanged),
+    wcOnDelete: Boolean(wc.worktreeOnDelete),
+    wcOnClose: Boolean(wc.worktreeOnClose),
+  };
+}
+
+/** Settings with a policy preset's patch laid over them (the nested worktree rule merges). */
+function lcWithPatch(ms: Record<string, any>, patch: Record<string, any>): Record<string, any> {
+  const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  return { ...ms, ...patch, worktreeCleanup: { ...wc, ...(patch.worktreeCleanup || {}) } };
+}
+
+/** Leaf keys of a preset patch whose value differs from `ms` (worktree rule fields count one by one). */
+function lcPatchDiff(ms: Record<string, any>, patch: Record<string, any>): string[] {
+  const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === "worktreeCleanup") {
+      for (const [sub, sv] of Object.entries(v as Record<string, any>)) {
+        if ((wc[sub] ?? null) !== sv) out.push(`worktreeCleanup.${sub}`);
+      }
+    } else if ((ms[k] ?? null) !== v) out.push(k);
+  }
+  return out;
+}
+
+const lcCleanupOn = (v: LcVals): boolean => v.wcOn && (v.wcSettledDays != null || v.wcOnMerge || v.wcUnchanged);
+const lcInactiveOn = (v: LcVals): boolean => v.wcOn && v.wcAfterDays != null;
+const lcTarget = (v: LcVals): LcNodeId =>
+  v.action === "archive_thread" ? "arc" : v.action === "worktree_only" ? "wt" : "del";
+
+function lcEdgeOn(id: LcEdgeId, v: LcVals): boolean {
+  switch (id) {
+    case "snztimes":
+    case "wake":
+      return true;
+    case "snzsleep":
+      return v.unloadSnoozed;
+    case "sleep":
+      return v.unloadSettled;
+    case "resume":
+      return v.autoResume;
+    case "settle":
+      return v.settleDays != null || v.settleOnMerge;
+    case "cleanup":
+      return lcCleanupOn(v);
+    case "inactive":
+      return lcInactiveOn(v);
+    case "worktree":
+      return v.wcOn && (v.wcOnDelete || v.wcOnClose);
+  }
+}
+
+function lcEdgeKind(id: LcEdgeId, v: LcVals): LcKind {
+  if (id === "inactive" && lcInactiveOn(v) && v.action === "delete_thread") return "warn";
+  return lcEdgeOn(id, v) ? "on" : "off";
+}
+
+/** A chip's rule name and current value: ‘자동 정리’ + ‘7일 · PR 종료’. */
+function lcChipLabel(id: LcEdgeId, v: LcVals): [string, string] {
+  const off = t("settings.lcValOff");
+  switch (id) {
+    case "snztimes":
+      return [t("settings.lcChipSnooze"), t("settings.lcValTimes", { n: v.snoozeCount })];
+    case "wake":
+      return [t("settings.lcChipWake"), v.wakeEarly ? t("settings.lcValScheduledOrNew") : t("settings.lcValScheduled")];
+    case "snzsleep":
+      return [t("settings.lcChipSleep"), v.unloadSnoozed ? t("settings.lcValAfterSecs", { n: v.grace }) : off];
+    case "sleep":
+      return [t("settings.lcChipSleep"), v.unloadSettled ? t("settings.lcValAfterSecs", { n: v.grace }) : off];
+    case "resume":
+      return [t("settings.lcChipResume"), v.autoResume ? t("settings.lcValAuto") : t("settings.lcValManual")];
+    case "settle": {
+      const parts = [
+        v.settleDays != null ? t("settings.lcValDays", { n: v.settleDays }) : "",
+        v.settleOnMerge ? t("settings.lcValPrEnded") : "",
+      ].filter(Boolean);
+      return [t("settings.lcChipSettle"), lcEdgeOn("settle", v) ? parts.join(" · ") : off];
+    }
+    case "cleanup": {
+      if (!lcCleanupOn(v)) return [t("settings.lcChipCleanupOff"), off];
+      const target = lcTarget(v);
+      const name =
+        target === "arc"
+          ? t("settings.lcChipCleanupArchive")
+          : target === "wt"
+            ? t("settings.lcChipCleanupWorktree")
+            : t("settings.lcChipCleanupDelete");
+      const parts = [
+        v.wcSettledDays != null
+          ? v.wcSettledDays === 0
+            ? t("settings.lcValNow")
+            : t("settings.lcValDays", { n: v.wcSettledDays })
+          : "",
+        v.wcOnMerge ? t("settings.lcValMerged") : "",
+        v.wcUnchanged ? t("settings.lcValUnchanged") : "",
+      ].filter(Boolean);
+      return [name, parts.join(" · ")];
+    }
+    case "inactive":
+      return [t("settings.lcChipInactive"), lcInactiveOn(v) ? t("settings.lcValDays", { n: v.wcAfterDays }) : off];
+    case "worktree": {
+      if (!lcEdgeOn("worktree", v)) return [t("settings.lcChipWorktree"), t("settings.lcValKept")];
+      const list = [v.wcOnDelete ? t("settings.lcValOnDelete") : "", v.wcOnClose ? t("settings.lcValOnClose") : ""]
+        .filter(Boolean)
+        .join("·");
+      return [t("settings.lcChipWorktree"), t("settings.lcValOnWhen", { list })];
+    }
+  }
+}
+
+/** The three value pills a preset card shows: settle · sleep · removal. */
+function lcPresetPills(v: LcVals): Array<{ label: string; on: boolean }> {
+  const settle =
+    v.settleDays != null
+      ? t("settings.lcPillSettleDays", { n: v.settleDays })
+      : v.settleOnMerge
+        ? t("settings.lcPillSettlePr")
+        : t("settings.lcPillSettleOff");
+  const sleep = v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff");
+  const rules = lcCleanupOn(v) || lcInactiveOn(v);
+  const act =
+    v.action === "archive_thread"
+      ? t("settings.lcActArchive")
+      : v.action === "worktree_only"
+        ? t("settings.lcActWorktree")
+        : t("settings.lcActDelete");
+  const gone = rules
+    ? v.wcSettledDays != null
+      ? t("settings.lcPillGoneDays", { n: v.wcSettledDays, act })
+      : t("settings.lcPillGoneRules", { act })
+    : t("settings.lcPillGoneOff");
+  return [
+    { label: settle, on: v.settleDays != null || v.settleOnMerge },
+    { label: sleep, on: v.unloadSettled },
+    { label: gone, on: rules },
+  ];
+}
+
+/** Graph geometry (px). Nodes are 140×40 boxes given by their centers. */
+const LC_W = 880;
+const LC_H = 332;
+const LC_NODE_W = 140;
+const LC_NODE_H = 40;
+const LC_GROUPS: ReadonlyArray<{ x: number; w: number; key: string }> = [
+  { x: 0, w: 216, key: "settings.lcGroupVisible" },
+  { x: 380, w: 170, key: "settings.lcGroupAway" },
+  { x: 718, w: 162, key: "settings.lcGroupGone" },
+];
+const LC_GROUP_TOP = 24;
+const LC_GROUP_H = 236;
+const LC_NODES: Record<LcNodeId, { x: number; y: number; key: string; icon: string; tone: ToneKind }> = {
+  snz: { x: 108, y: 60, key: "settings.lcNodeSnoozed", icon: "alarm-clock", tone: "indigo" },
+  act: { x: 108, y: 224, key: "settings.lcNodeActive", icon: "play", tone: "blue" },
+  slp: { x: 465, y: 60, key: "settings.lcNodeAsleep", icon: "moon", tone: "cyan" },
+  set: { x: 465, y: 224, key: "settings.lcNodeSettled", icon: "check", tone: "emerald" },
+  arc: { x: 799, y: 60, key: "settings.lcNodeArchived", icon: "archive", tone: "violet" },
+  del: { x: 799, y: 142, key: "settings.lcNodeDeleted", icon: "trash", tone: "blocked" },
+  wt: { x: 799, y: 224, key: "settings.lcNodeWorktree", icon: "git-branch", tone: "amber" },
+};
+const LC_CHIPS: ReadonlyArray<{ id: LcEdgeId; x: number; y: number }> = [
+  { id: "snztimes", x: 68, y: 172 },
+  { id: "wake", x: 148, y: 112 },
+  { id: "snzsleep", x: 298, y: 43 },
+  { id: "resume", x: 298, y: 142 },
+  { id: "sleep", x: 465, y: 174 },
+  { id: "settle", x: 298, y: 199 },
+  { id: "cleanup", x: 577.5, y: 289 },
+  { id: "worktree", x: 799, y: 183 },
+  { id: "inactive", x: 578, y: 316 },
+];
+const LC_JUNCTION: readonly [number, number] = [690, 272];
+
+interface LcLine {
+  id: LcEdgeId | null;
+  kind: LcKind;
+  pts: ReadonlyArray<readonly [number, number]>;
+  arrow: boolean;
+}
+
+/** Every line of the graph for the given values (the cleanup branch ends at the rule's target). */
+function lcLines(v: LcVals): LcLine[] {
+  const ty = LC_NODES[lcTarget(v)].y;
+  const branchOn = lcCleanupOn(v) || lcInactiveOn(v);
+  const inactiveWarn = lcEdgeKind("inactive", v) === "warn";
+  return [
+    {
+      id: "snztimes",
+      kind: "manual",
+      pts: [
+        [68, 204],
+        [68, 80],
+      ],
+      arrow: true,
+    },
+    {
+      id: "wake",
+      kind: lcEdgeKind("wake", v),
+      pts: [
+        [148, 80],
+        [148, 204],
+      ],
+      arrow: true,
+    },
+    {
+      id: "snzsleep",
+      kind: lcEdgeKind("snzsleep", v),
+      pts: [
+        [178, 60],
+        [395, 60],
+      ],
+      arrow: true,
+    },
+    {
+      id: "sleep",
+      kind: lcEdgeKind("sleep", v),
+      pts: [
+        [465, 204],
+        [465, 80],
+      ],
+      arrow: true,
+    },
+    {
+      id: "resume",
+      kind: lcEdgeKind("resume", v),
+      pts: [
+        [435, 80],
+        [435, 142],
+        [172, 142],
+        [172, 204],
+      ],
+      arrow: true,
+    },
+    {
+      id: "settle",
+      kind: lcEdgeKind("settle", v),
+      pts: [
+        [178, 216],
+        [395, 216],
+      ],
+      arrow: true,
+    },
+    {
+      id: null,
+      kind: "manual",
+      pts: [
+        [178, 234],
+        [395, 234],
+      ],
+      arrow: true,
+    },
+    {
+      id: "cleanup",
+      kind: lcEdgeKind("cleanup", v),
+      pts: [
+        [465, 244],
+        [465, 272],
+        [690, 272],
+      ],
+      arrow: false,
+    },
+    {
+      id: lcCleanupOn(v) || !lcInactiveOn(v) ? "cleanup" : "inactive",
+      kind: inactiveWarn ? "warn" : branchOn ? "on" : "off",
+      pts: [
+        [690, 272],
+        [690, ty],
+        [729, ty],
+      ],
+      arrow: true,
+    },
+    {
+      id: "worktree",
+      kind: lcEdgeKind("worktree", v),
+      pts: [
+        [799, 162],
+        [799, 204],
+      ],
+      arrow: true,
+    },
+    {
+      id: "inactive",
+      kind: lcEdgeKind("inactive", v),
+      pts: [
+        [138, 244],
+        [138, 316],
+        [690, 316],
+        [690, 272],
+      ],
+      arrow: false,
+    },
+  ];
+}
+
+const LC_EDGE_ENDS: Record<LcEdgeId, [string, string | null]> = {
+  snztimes: ["settings.lcNodeActive", "settings.lcNodeSnoozed"],
+  wake: ["settings.lcNodeSnoozed", "settings.lcNodeActive"],
+  snzsleep: ["settings.lcNodeSnoozed", "settings.lcNodeAsleep"],
+  resume: ["settings.lcNodeAsleep", "settings.lcNodeActive"],
+  sleep: ["settings.lcNodeSettled", "settings.lcNodeAsleep"],
+  settle: ["settings.lcNodeActive", "settings.lcNodeSettled"],
+  cleanup: ["settings.lcNodeSettled", null],
+  inactive: ["settings.lcFromActiveSnoozed", null],
+  worktree: ["settings.lcNodeDeleted", "settings.lcNodeWorktree"],
+};
+
+const LC_EDGE_Q: Record<LcEdgeId, string> = {
+  snztimes: "settings.lcQSnoozeTimes",
+  wake: "settings.lcQWake",
+  snzsleep: "settings.lcQSnzSleep",
+  resume: "settings.lcQResume",
+  sleep: "settings.lcQSleep",
+  settle: "settings.lcQSettle",
+  cleanup: "settings.lcQCleanup",
+  inactive: "settings.lcQInactive",
+  worktree: "settings.lcQWorktree",
+};
+
+function lcEdgeEnds(id: LcEdgeId, v: LcVals): [string, string] {
+  const [from, to] = LC_EDGE_ENDS[id];
+  return [t(from), t(to ?? LC_NODES[lcTarget(v)].key)];
+}
+
+/** Height the lifecycle detail pane gets before the dialog stops growing (preview: 340px). */
+const LC_DETAIL_IDEAL = 340;
+/** Below this much room for the detail pane the whole tab scrolls instead of the pane alone. */
+const LC_DETAIL_MIN = 120;
+/** Dialog height before the lifecycle block has been measured (chrome + top block + pane). */
+const SETTINGS_DIALOG_H_ESTIMATE = 907;
+
 export default class KeepSettings extends View {
   _closed!: boolean;
   _keepLayoutRequired!: boolean;
@@ -408,6 +767,25 @@ export default class KeepSettings extends View {
   _chromeH!: Record<string, number>;
   tabScrolls!: Record<string, ScrollHandle>;
   ddScroll!: ScrollHandle | null;
+  /** Lifecycle tab: the edge whose settings the detail pane shows (null = empty pane). */
+  _lcSel!: LcEdgeId | null;
+  /** Lifecycle tab: the edge the pointer is over (chip or line), drawn thicker. */
+  _lcHot!: LcEdgeId | null;
+  /** Lifecycle tab: the preset card the pointer is over, previewed on the graph. */
+  _lcPeek!: string | null;
+  /** Lifecycle tab: the ‘applied · undo’ toast after a preset click. */
+  _lcToast!: {
+    text: string;
+    scope: string | null;
+    prev: Record<string, any>;
+    applied: Record<string, any>;
+    stamp: number;
+  } | null;
+  /** Lifecycle tab measurements: `top` (presets + graph + legend), `body` (area below the chrome). */
+  _lcH!: Record<string, number>;
+  /** System tab: the machine scope the machine-switch card edits (null = Fleet Common). */
+  _hoScope!: string | null;
+  lcDetailScroll!: ScrollHandle | null;
 
   get tab(): TabDef["id"] {
     return this._tab;
@@ -543,6 +921,13 @@ export default class KeepSettings extends View {
     this.handle = cx.focus_handle();
     this._revealH = {};
     this._chromeH = {};
+    this._lcSel = null;
+    this._lcHot = null;
+    this._lcPeek = null;
+    this._lcToast = null;
+    this._lcH = {};
+    this._hoScope = null;
+    this.lcDetailScroll = ScrollHandle.new();
     this.tabScrolls = Object.fromEntries(SETTINGS_TABS.map((item) => [item.id, ScrollHandle.new()]));
     this.ddScroll = ScrollHandle.new();
     this.agentGridScroll = ScrollHandle.new();
@@ -770,6 +1155,8 @@ export default class KeepSettings extends View {
     this.handle?.release?.();
     this.ddScroll?.release?.();
     this.ddScroll = null;
+    this.lcDetailScroll?.release?.();
+    this.lcDetailScroll = null;
     this.agentGridScroll?.release?.();
     this.agentGridScroll = null;
     for (const h of Object.values(this.tabScrolls || {})) {
@@ -1003,6 +1390,28 @@ export default class KeepSettings extends View {
       .child(div().flex_1().min_w(0).child(right));
   }
 
+  /** 'Override' pill in a machine scope, or the 'Custom · host' jump pill in Fleet Common, for one settings key. */
+  scopeBadge(c: ThemePalette, scopeKey: string): Element | null {
+    if (!this.hasScopeSwitchUi()) return null;
+    if (this._targetScope) {
+      return hasScopeOverride(this._targetScope, scopeKey)
+        ? zedPill(c, { label: t("settings.scopeBadgeOverride"), size: "xs", tone: "accent" })
+        : null;
+    }
+    const keyOverrides = this.getKeyScopeOverridesCached(scopeKey);
+    if (keyOverrides.length === 0) return null;
+    const first = keyOverrides[0];
+    const lbl = keyOverrides.length === 1 ? first.label : `${first.label} +${keyOverrides.length - 1}`;
+    return zedPill(c, {
+      id: `set-jump-ov-${scopeKey.replace(/\./g, "-")}`,
+      label: t("settings.scopeBadgeCustomOn", { host: lbl }),
+      size: "xs",
+      tone: "indigo",
+      tooltip: t("settings.scopeCustomJumpTip", { host: lbl }),
+      onClick: (_e, cx) => this.selectTargetScope(first.scope, cx),
+    });
+  }
+
   row(
     c: ThemePalette,
     idPrefix: string,
@@ -1038,7 +1447,6 @@ export default class KeepSettings extends View {
     const scopeHasOv = Boolean(
       scopeKey && showScopeUi && inMachineScope && hasScopeOverride(this._targetScope, scopeKey)
     );
-    const keyOverrides = scopeKey && showScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached(scopeKey) : [];
 
     const showReset = Boolean(resetAction);
     const railColor: Color = warn ? c.blocked : scopeHasOv ? c.accent : modified || showReset ? c.selRail : "#00000000";
@@ -1049,22 +1457,8 @@ export default class KeepSettings extends View {
       inMachineScope && scopeKey && !scopeHasOv && showScopeUi ? 0.8 : highlightNeeds && dimOff ? 0.68 : 1;
 
     const badgeItems: Element[] = [];
-    if (scopeHasOv) {
-      badgeItems.push(zedPill(c, { label: t("settings.scopeBadgeOverride"), size: "xs", tone: "accent" }));
-    } else if (scopeKey && showScopeUi && !inMachineScope && keyOverrides.length > 0) {
-      const first = keyOverrides[0];
-      const lbl = keyOverrides.length === 1 ? first.label : `${first.label} +${keyOverrides.length - 1}`;
-      badgeItems.push(
-        zedPill(c, {
-          id: `set-jump-ov-${scopeKey.replace(/\./g, "-")}`,
-          label: t("settings.scopeBadgeCustomOn", { host: lbl }),
-          size: "xs",
-          tone: "indigo",
-          tooltip: t("settings.scopeCustomJumpTip", { host: lbl }),
-          onClick: (_e, cx) => this.selectTargetScope(first.scope, cx),
-        })
-      );
-    }
+    const scopePill = scopeKey ? this.scopeBadge(c, scopeKey) : null;
+    if (scopePill) badgeItems.push(scopePill);
     if (extraBadges) badgeItems.push(extraBadges);
 
     const resetSlot = div()
@@ -1547,7 +1941,7 @@ export default class KeepSettings extends View {
     }
     const st = this._rc?.state || getState();
     if (this._rc) this._rc.state = st;
-    const allProjs = this.getAllProjectsCached(st);
+    const allProjs = this.getAllProjectsCached(this._rc?.state || getState());
     for (const pr of allProjs) {
       if (pr.isScratch || !pr.folder) continue;
       const prScope = pr.machine ? pr.machine : LOCAL_SCOPE_ID;
@@ -1887,7 +2281,7 @@ export default class KeepSettings extends View {
 
     const sidebarOrgCard = this.bentoCard(c, {
       id: "set-card-sidebar-org",
-      icon: "list-filter",
+      icon: "sidebar",
       tone: "blue",
       title: t("settings.cardSidebarOrgTitle"),
       subtitle: t("settings.cardSidebarOrgSub"),
@@ -1909,35 +2303,10 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.boringSidebarEnabled) !== DEFAULT_SETTINGS.boringSidebarEnabled,
-              dimOff: !s.boringSidebarEnabled,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.boringSidebarEnabled) !== DEFAULT_SETTINGS.boringSidebarEnabled
                   ? () => resetSettingKey("boringSidebarEnabled")
-                  : null,
-            }
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-boring-ml",
-            t("settings.mlTitle"),
-            t("settings.mlDesc"),
-            zedSwitch(
-              c,
-              "set-boring-ml",
-              Boolean(s.boringSidebarMultilineRows),
-              () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows }),
-              { label: t("settings.mlTitle") }
-            ),
-            {
-              modified: Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows,
-              dimOff: !projectGrouped || !s.boringSidebarMultilineRows,
-              highlightNeeds: hl,
-              resetAction:
-                Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows
-                  ? () => resetSettingKey("boringSidebarMultilineRows")
                   : null,
             }
           )
@@ -1960,12 +2329,36 @@ export default class KeepSettings extends View {
               (v) => updateSettings({ sidebarProjectGroupingMode: v })
             ),
             {
-              stacked: true,
               modified: (s.sidebarProjectGroupingMode || "repository") !== DEFAULT_SETTINGS.sidebarProjectGroupingMode,
-              highlightNeeds: hl,
+              dimOff: !projectGrouped,
+              highlightNeeds: true,
               resetAction:
                 (s.sidebarProjectGroupingMode || "repository") !== DEFAULT_SETTINGS.sidebarProjectGroupingMode
                   ? () => resetSettingKey("sidebarProjectGroupingMode")
+                  : null,
+            }
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-boring-ml",
+            t("settings.mlTitle"),
+            t("settings.mlDesc"),
+            zedSwitch(
+              c,
+              "set-boring-ml",
+              Boolean(s.boringSidebarMultilineRows),
+              () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows }),
+              { label: t("settings.mlTitle") }
+            ),
+            {
+              modified: Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows,
+              dimOff: !projectGrouped,
+              highlightNeeds: true,
+              resetAction:
+                Boolean(s.boringSidebarMultilineRows) !== DEFAULT_SETTINGS.boringSidebarMultilineRows
+                  ? () => resetSettingKey("boringSidebarMultilineRows")
                   : null,
             }
           )
@@ -1985,7 +2378,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: (s.sidebarWorkingShelfEnabled !== false) !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
-              dimOff: s.sidebarWorkingShelfEnabled === false,
               highlightNeeds: hl,
               resetAction:
                 (s.sidebarWorkingShelfEnabled !== false) !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled
@@ -2038,7 +2430,6 @@ export default class KeepSettings extends View {
               (v) => updateSettings({ timestampFormat: v })
             ),
             {
-              stacked: true,
               modified: (s.timestampFormat || "relative") !== DEFAULT_SETTINGS.timestampFormat,
               highlightNeeds: hl,
               resetAction:
@@ -2053,7 +2444,7 @@ export default class KeepSettings extends View {
     const visualCard = this.bentoCard(c, {
       id: "set-card-visual-density",
       icon: "eye",
-      tone: "indigo",
+      tone: "violet",
       title: t("settings.cardVisualDensityTitle"),
       subtitle: t("settings.cardVisualDensitySub"),
       bodyEl: v_flex()
@@ -2074,7 +2465,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.uxGroupAttention) !== DEFAULT_SETTINGS.uxGroupAttention,
-              dimOff: !s.uxGroupAttention,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.uxGroupAttention) !== DEFAULT_SETTINGS.uxGroupAttention
@@ -2098,7 +2488,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.uxHighlightNeedsYou) !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
-              dimOff: !s.uxHighlightNeedsYou,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.uxHighlightNeedsYou) !== DEFAULT_SETTINGS.uxHighlightNeedsYou
@@ -2125,7 +2514,6 @@ export default class KeepSettings extends View {
               (v) => updateSettings({ uxSelectionStyle: v })
             ),
             {
-              stacked: true,
               modified: (s.uxSelectionStyle || "rail") !== DEFAULT_SETTINGS.uxSelectionStyle,
               highlightNeeds: hl,
               resetAction:
@@ -2150,7 +2538,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.uxCompactRows) !== DEFAULT_SETTINGS.uxCompactRows,
-              dimOff: !s.uxCompactRows,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.uxCompactRows) !== DEFAULT_SETTINGS.uxCompactRows
@@ -2174,7 +2561,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.uxQuietChrome) !== DEFAULT_SETTINGS.uxQuietChrome,
-              dimOff: !s.uxQuietChrome,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.uxQuietChrome) !== DEFAULT_SETTINGS.uxQuietChrome
@@ -2188,7 +2574,7 @@ export default class KeepSettings extends View {
     const appearanceCard = this.bentoCard(c, {
       id: "set-card-appearance",
       icon: "palette",
-      tone: "blue",
+      tone: "violet",
       title: t("settings.cardAppearanceTitle"),
       subtitle: t("settings.cardAppearanceSub"),
       bodyEl: v_flex()
@@ -2217,7 +2603,6 @@ export default class KeepSettings extends View {
               }
             ),
             {
-              stacked: true,
               modified: appearance !== "system",
               highlightNeeds: hl,
               resetAction:
@@ -2250,7 +2635,6 @@ export default class KeepSettings extends View {
               (v) => updateSettings({ language: v })
             ),
             {
-              stacked: true,
               modified: getLanguageSetting() !== DEFAULT_SETTINGS.language,
               highlightNeeds: hl,
               resetAction:
@@ -2273,7 +2657,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons,
-              dimOff: s.showRepoFavicons === false,
               highlightNeeds: hl,
               resetAction:
                 (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons
@@ -2345,8 +2728,8 @@ export default class KeepSettings extends View {
 
     const safetyCard = this.bentoCard(c, {
       id: "set-card-terminal-safety",
-      icon: "terminal",
-      tone: "blue",
+      icon: "alert-triangle",
+      tone: "blocked",
       title: t("settings.cardTerminalSafetyTitle"),
       subtitle: t("settings.cardTerminalSafetySub"),
       bodyEl: v_flex()
@@ -2357,7 +2740,7 @@ export default class KeepSettings extends View {
             c,
             "set-filelinks",
             t("settings.fileLinksTitle"),
-            t("settings.fileLinksDesc"),
+            t("settings.fileLinksDesc", { mod: isMacPlatform() ? "Cmd" : "Ctrl" }),
             zedSwitch(
               c,
               "set-filelinks",
@@ -2367,7 +2750,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel,
-              dimOff: s.openFileLinksInPanel === false,
               highlightNeeds: hl,
               resetAction:
                 (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel
@@ -2375,6 +2757,18 @@ export default class KeepSettings extends View {
                   : null,
             }
           )
+        )
+        .child(
+          div()
+            .px(14)
+            .py(7)
+            .bg(c.chrome)
+            .border_b(1)
+            .border_color(c.borderSubtle)
+            .text_size(UI.fsMeta)
+            .font_semibold()
+            .text_color(c.dim)
+            .child(t("settings.subheadConfirmActions"))
         )
         .child(
           this.row(
@@ -2391,7 +2785,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.confirmThreadUnpin) !== DEFAULT_SETTINGS.confirmThreadUnpin,
-              dimOff: !s.confirmThreadUnpin,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.confirmThreadUnpin) !== DEFAULT_SETTINGS.confirmThreadUnpin
@@ -2415,7 +2808,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: Boolean(s.confirmThreadArchive) !== DEFAULT_SETTINGS.confirmThreadArchive,
-              dimOff: !s.confirmThreadArchive,
               highlightNeeds: hl,
               resetAction:
                 Boolean(s.confirmThreadArchive) !== DEFAULT_SETTINGS.confirmThreadArchive
@@ -2439,7 +2831,6 @@ export default class KeepSettings extends View {
             ),
             {
               modified: (s.confirmThreadDelete !== false) !== DEFAULT_SETTINGS.confirmThreadDelete,
-              dimOff: s.confirmThreadDelete === false,
               highlightNeeds: hl,
               resetAction:
                 (s.confirmThreadDelete !== false) !== DEFAULT_SETTINGS.confirmThreadDelete
@@ -2456,14 +2847,15 @@ export default class KeepSettings extends View {
             t("settings.localPrefsDesc"),
             zedBtn(c, {
               id: "set-reset-remembered-btn",
-              label: t("settings.resetRemembered"),
+              label: t("settings.resetRememberedBtn"),
+              icon: "rotate-ccw",
               size: "xs",
               onClick: (_e, c2) => {
                 resetRememberedLocalPrefs();
                 c2?.notify?.();
               },
             }),
-            { stacked: true }
+            {}
           )
         ),
     });
@@ -2472,388 +2864,575 @@ export default class KeepSettings extends View {
       .w_full()
       .gap(12)
       .child(sidebarModeCard)
-      .child(this.bentoPair(sidebarOrgCard, visualCard))
-      .child(this.bentoPair(appearanceCard, safetyCard));
+      .child(sidebarOrgCard)
+      .child(visualCard)
+      .child(appearanceCard)
+      .child(safetyCard);
   }
 
-  renderAutomationTab(c: ThemePalette, s: KeepSettingsData): Element {
-    const hl = Boolean(s.uxHighlightNeedsYou);
-    const ms = this.getScopeSettingsCached(this._targetScope);
+  /** Values the lifecycle tab reads for the active scope (snooze times come from the fleet unless a machine is targeted). */
+  lcScopeVals(ms: Record<string, any>): LcVals {
+    const fleet = this._rc?.fleet || getFleetSettings();
+    const presets = (this._targetScope ? ms.snoozePresets : fleet.snoozePresets) || [];
+    return lcVals(ms, presets.length);
+  }
+
+  /** Lifecycle preset cards: three presets plus ‘사용자 지정’, each with its three value pills. */
+  renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
+    const active = this.getActivePolicyPreset(ms);
+    const cur = this.lcScopeVals(ms);
+    const pillRow = (pills: Array<{ label: string; on: boolean }>) =>
+      h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap(4)
+        .children(pills.map((p) => zedPill(c, { label: p.label, tone: p.on ? "accent" : "neutral", size: "xs" })));
+    const cards = POLICY_PRESETS.map((p) => {
+      const on = active === p.id;
+      const pv = lcVals(lcWithPatch(ms, p.patch), cur.snoozeCount);
+      return zedInteractive(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .p(8)
+          .gap(6)
+          .bg(on ? c.accentSurface : c.chrome)
+          .border_1()
+          .border_color(on ? c.accent : c.borderSubtle)
+          .hover((sh) => {
+            if (!on) sh.bg(c.hover);
+          })
+          .child(
+            h_flex()
+              .w_full()
+              .min_h(18)
+              .items_center()
+              .justify_between()
+              .gap(6)
+              .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
+              .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
+          )
+          .child(pillRow(lcPresetPills(pv))),
+        {
+          id: `set-preset-policy-${p.id}`,
+          role: "toggle",
+          label: t(p.titleKey),
+          selected: on,
+          checked: on,
+          onHover: (hov, c2) => {
+            const next = hov && !on ? p.id : this._lcPeek === p.id ? null : this._lcPeek;
+            if (next !== this._lcPeek) {
+              this._lcPeek = next;
+              c2?.notify?.();
+            }
+          },
+          onClick: (_e, c2) => this.applyLcPreset(p.id, ms, c2),
+        }
+      );
+    });
+    const custom = active === null;
+    const base = custom ? this.lcNearestPreset(ms) : null;
+    const customCard = zedInteractive(
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .p(8)
+        .gap(6)
+        .bg(custom ? c.accentSurface : c.chrome)
+        .border_1()
+        .border_color(custom ? c.accent : c.borderSubtle)
+        .child(
+          h_flex()
+            .w_full()
+            .min_h(18)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(flexTruncateText(t("settings.lcCustom"), { size: UI.fsControl, weight: "semibold", color: c.fg }))
+            .when(custom && Boolean(base), (el) =>
+              el.child(
+                zedBtn(c, {
+                  id: "set-preset-policy-revert",
+                  label: t("settings.lcRevert"),
+                  icon: "rotate-ccw",
+                  size: "xs",
+                  variant: "ghost",
+                  onClick: (_e, c2) => this.applyLcPreset(base!, ms, c2),
+                })
+              )
+            )
+        )
+        .child(
+          custom
+            ? pillRow(lcPresetPills(cur))
+            : flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.dim })
+        ),
+      {
+        id: "set-preset-policy-custom",
+        role: "toggle",
+        label: t("settings.lcCustom"),
+        selected: custom,
+        checked: custom,
+        enabled: false,
+        cursorPointer: false,
+      }
+    );
+    return h_flex()
+      .w_full()
+      .pb(10)
+      .gap(12)
+      .items_center()
+      .child(div().flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.lcPresets")))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(10)
+          .items_stretch()
+          .children([...cards, customCard])
+      );
+  }
+
+  /** The preset whose values are closest to `ms` (what ‘되돌리기’ goes back to). */
+  lcNearestPreset(ms: Record<string, any>): string {
+    let best: { id: string; n: number } | null = null;
+    for (const p of POLICY_PRESETS) {
+      const n = lcPatchDiff(ms, p.patch).length;
+      if (!best || n < best.n) best = { id: p.id, n };
+    }
+    return best!.id;
+  }
+
+  applyLcPreset(id: string, ms: Record<string, any>, cx: Context | null): void {
+    const preset = POLICY_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    const changed = lcPatchDiff(ms, preset.patch).length;
+    if (!changed) return;
+    const prev: Record<string, any> = {};
+    for (const k of Object.keys(preset.patch)) {
+      prev[k] = k === "worktreeCleanup" ? { ...(ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) } : (ms[k] ?? null);
+    }
+    const scope = this._targetScope;
+    updateScopeSettings(scope, preset.patch);
+    const stamp = Date.now();
+    this._lcPeek = null;
+    this._lcToast = {
+      text: t("settings.lcApplied", { name: t(preset.titleKey), n: changed }),
+      scope,
+      prev,
+      applied: preset.patch,
+      stamp,
+    };
+    this._scope?.spawn(async (c3, isClosed) => {
+      await c3?.sleep?.(7000);
+      if (isClosed() || this._lcToast?.stamp !== stamp) return;
+      this._lcToast = null;
+      c3.notify();
+    });
+    cx?.notify?.();
+  }
+
+  /**
+   * Short window (whole tab scrolls): bring the opened edge pane into view. scroll_to_item keeps
+   * partly visible children put, so first scroll to the end sentinel (index 3), then, a frame
+   * later, reveal the pane itself (index 2), which only moves when its top went off screen.
+   */
+  revealLcDetailInFlow(): void {
+    const handle = this.tabScrolls?.automation;
+    handle?.scroll_to_item?.(3);
+    this._scope?.spawn(async (c3, isClosed) => {
+      await c3?.sleep?.(32);
+      if (isClosed()) return;
+      handle?.scroll_to_item?.(2);
+      c3.notify();
+    });
+  }
+
+  /**
+   * Undo a preset: restore only the values that still hold what the preset wrote, so an edit made
+   * after applying it (within the toast's 7 s) is kept.
+   */
+  undoLcPreset(toast: { scope: string | null; prev: Record<string, any>; applied: Record<string, any> }): void {
+    const now = getScopeSettings(toast.scope) as Record<string, any>;
+    const patch: Record<string, any> = {};
+    for (const [k, applied] of Object.entries(toast.applied)) {
+      if (k === "worktreeCleanup") {
+        const cur = { ...(now.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) };
+        let touched = false;
+        for (const [sub, v] of Object.entries(applied as Record<string, any>)) {
+          if (cur[sub] === v && toast.prev.worktreeCleanup?.[sub] !== v) {
+            cur[sub] = toast.prev.worktreeCleanup?.[sub];
+            touched = true;
+          }
+        }
+        if (touched) patch.worktreeCleanup = cur;
+      } else if ((now[k] ?? null) === applied) {
+        patch[k] = toast.prev[k];
+      }
+    }
+    if (Object.keys(patch).length > 0) updateScopeSettings(toast.scope, patch);
+  }
+
+  /** One graph line as a native path: on = solid accent, off = dashed, manual = dotted, warn = solid red. */
+  lcPathEl(line: LcLine, c: ThemePalette, sel: boolean, hot: boolean): Element[] {
+    const pb = PathBuilder as any;
+    const win = (globalThis as any).window;
+    if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return [];
+    const color: Color = sel || line.kind === "on" ? c.accentText : line.kind === "warn" ? c.blocked : c.dim;
+    const width = sel || hot ? 2.5 : 1.5;
+    let b = pb.stroke(width);
+    // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
+    if (line.kind === "off") b = b.dash_array([5, 4]);
+    else if (line.kind === "manual") b = b.dash_array([1.5, 3]);
+    b = b.move_to(line.pts[0][0], line.pts[0][1]);
+    for (const [x, y] of line.pts.slice(1)) b = b.line_to(x, y);
+    const out: Element[] = [win.paint_path(b.build(), color)];
+    if (line.arrow) {
+      const [x1, y1] = line.pts[line.pts.length - 2];
+      const [x2, y2] = line.pts[line.pts.length - 1];
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+      const dx = (x2 - x1) / len;
+      const dy = (y2 - y1) / len;
+      const tip: [number, number] = [x2 + dx * 0.5, y2 + dy * 0.5];
+      const bx = x2 - dx * 7.5;
+      const by = y2 - dy * 7.5;
+      const head = pb
+        .fill()
+        .add_polygon([tip, [bx - dy * 4, by + dx * 4], [bx + dy * 4, by - dx * 4]], true)
+        .build();
+      out.push(win.paint_path(head, color));
+    }
+    return out;
+  }
+
+  /** The graph: column frames, lines, nodes, notes and value chips at fixed coordinates. */
+  renderLcGraph(c: ThemePalette, v: LcVals, peekVals: LcVals | null): Element {
+    const shown = peekVals || v;
+    const lines = lcLines(shown);
+    const target = lcTarget(shown);
+    const rulesOn = lcCleanupOn(shown) || lcInactiveOn(shown);
+    const layer = () => div().absolute().top(0).left(0).w(LC_W).h(LC_H);
+    const centered = (x: number, y: number, h: number, w: number, child: Element) =>
+      div()
+        .absolute()
+        .left(x - w / 2)
+        .top(y - h / 2)
+        .w(w)
+        .h(h)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(child);
+    const pick = (id: LcEdgeId, c2: Context | null) => {
+      this._lcSel = this._lcSel === id ? null : id;
+      this._lcHot = null;
+      this.lcDetailScroll?.scroll_to_item?.(0);
+      if (this._lcSel && this.lcFlowMode()) this.revealLcDetailInFlow();
+      c2?.notify?.();
+    };
+    const hover = (id: LcEdgeId) => (hov: boolean, c2: Context) => {
+      const next = hov ? id : this._lcHot === id ? null : this._lcHot;
+      if (next !== this._lcHot) {
+        this._lcHot = next;
+        c2?.notify?.();
+      }
+    };
+
+    const root = div().id("set-lc-graph").relative().w(LC_W).h(LC_H).flex_none();
+    for (const g of LC_GROUPS) {
+      root.child(
+        div()
+          .absolute()
+          .left(g.x)
+          .top(LC_GROUP_TOP)
+          .w(g.w)
+          .h(LC_GROUP_H)
+          .bg(c.background)
+          .border_1()
+          .border_color(c.borderSubtle)
+      );
+      root.child(
+        div()
+          .absolute()
+          .left(g.x)
+          .top(0)
+          .text_size(UI.fsMeta)
+          .font_semibold()
+          .text_color(c.dim)
+          .whitespace_nowrap()
+          .child(t(g.key))
+      );
+    }
+    const paths = layer();
+    lines.forEach((line) => {
+      const sel = Boolean(line.id && this._lcSel === line.id);
+      const hot = Boolean(line.id && this._lcHot === line.id);
+      paths.children(this.lcPathEl(line, c, sel, hot));
+    });
+    root.child(paths);
+    root.child(
+      div()
+        .absolute()
+        .left(LC_JUNCTION[0] - 3)
+        .top(LC_JUNCTION[1] - 3)
+        .w(6)
+        .h(6)
+        .rounded_full()
+        .bg(rulesOn ? c.accentText : c.dim)
+    );
+    // Wide invisible strips over each segment: a line is clickable along its length, like its chip.
+    lines.forEach((line, li) => {
+      if (!line.id) return;
+      const id = line.id;
+      for (let si = 0; si < line.pts.length - 1; si++) {
+        const [x1, y1] = line.pts[si];
+        const [x2, y2] = line.pts[si + 1];
+        const left = Math.min(x1, x2) - 7;
+        const top = Math.min(y1, y2) - 7;
+        root.child(
+          zedInteractive(
+            div()
+              .absolute()
+              .left(left)
+              .top(top)
+              .w(Math.abs(x2 - x1) + 14)
+              .h(Math.abs(y2 - y1) + 14),
+            {
+              id: `set-lc-hit-${id}-${li}-${si}`,
+              role: "button",
+              label: lcChipLabel(id, v).join(" "),
+              onHover: hover(id),
+              onClick: (_e, c2) => pick(id, c2),
+            }
+          )
+        );
+      }
+    });
+    for (const key of Object.keys(LC_NODES) as LcNodeId[]) {
+      const n = LC_NODES[key];
+      const tgt = rulesOn && target === key;
+      root.child(
+        h_flex()
+          .id(`set-lc-node-${key}`)
+          .absolute()
+          .left(n.x - LC_NODE_W / 2)
+          .top(n.y - LC_NODE_H / 2)
+          .w(LC_NODE_W)
+          .h(LC_NODE_H)
+          .px(8)
+          .gap(8)
+          .items_center()
+          .justify_center()
+          .bg(c.popover)
+          .border_1()
+          .border_color(tgt ? c.accent : c.border)
+          .child(this.sectionIcon(c, n.icon, n.tone))
+          .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).whitespace_nowrap().child(t(n.key)))
+      );
+    }
+    root.child(
+      centered(
+        298,
+        248,
+        16,
+        160,
+        div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t("settings.lcNoteManualSettle"))
+      )
+    );
+    for (const ch of LC_CHIPS) {
+      const id = ch.id;
+      const [name, value] = lcChipLabel(id, shown);
+      const kind = lcEdgeKind(id, shown);
+      const sel = this._lcSel === id;
+      const hot = this._lcHot === id && !sel;
+      const peek = Boolean(peekVals) && lcChipLabel(id, v).join("|") + lcEdgeKind(id, v) !== `${name}|${value}${kind}`;
+      const bg =
+        sel || peek
+          ? c.selected
+          : hot
+            ? c.hover
+            : kind === "on"
+              ? c.accentSurface
+              : kind === "warn"
+                ? c.blockedSurface
+                : c.raised;
+      const fg = sel || peek || hot ? c.fg : kind === "on" ? c.accentText : kind === "warn" ? c.blocked : c.muted;
+      const [from, to] = lcEdgeEnds(id, shown);
+      const chip = zedInteractive(
+        h_flex()
+          .h(22)
+          .px(7)
+          .gap(4)
+          .rounded(2)
+          .items_center()
+          .flex_none()
+          .bg(bg)
+          .text_color(fg)
+          .text_size(UI.fsSub)
+          .whitespace_nowrap()
+          .child(
+            div()
+              .font_weight(400)
+              .opacity(sel ? 0.85 : 0.78)
+              .child(name)
+          )
+          .child(div().font_weight(600).child(value)),
+        {
+          id: `set-lc-chip-${id}`,
+          role: "button",
+          label: t("settings.lcChipTip", { from, to, name, value }),
+          selected: sel,
+          onHover: hover(id),
+          onClick: (_e, c2) => pick(id, c2),
+        }
+      );
+      root.child(centered(ch.x, ch.y, 22, 300, chip));
+    }
+    return root;
+  }
+
+  /** Legend under the graph, with the preset-preview hint on the right. */
+  renderLcLegend(c: ThemePalette, peekHint: string): Element {
+    const pb = PathBuilder as any;
+    const win = (globalThis as any).window;
+    const sample = (kind: LcKind) => {
+      const color: Color = kind === "on" ? c.accentText : kind === "warn" ? c.blocked : c.dim;
+      const box = div().w(16).h(8).flex_none().relative();
+      if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return box;
+      let b = pb.stroke(1.5);
+      if (kind === "off") b = b.dash_array([5, 4]);
+      else if (kind === "manual") b = b.dash_array([1.5, 3]);
+      return box.child(win.paint_path(b.move_to(0, 4).line_to(16, 4).build(), color));
+    };
+    const item = (kind: LcKind, key: string, first: boolean) =>
+      h_flex()
+        .gap(4)
+        .items_center()
+        .when(!first, (el) => el.ml(8))
+        .child(sample(kind))
+        .child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(t(key)));
+    return h_flex()
+      .id("set-lc-legend")
+      .w(LC_W)
+      .min_h(18)
+      .mt(6)
+      .items_center()
+      .justify_between()
+      .gap(16)
+      .child(
+        h_flex()
+          .items_center()
+          .child(item("on", "settings.lcLegendAuto", true))
+          .child(item("off", "settings.lcLegendOff", false))
+          .child(item("manual", "settings.lcLegendManual", false))
+          .child(item("warn", "settings.lcLegendWarn", false))
+      )
+      .child(div().text_size(UI.fsMeta).text_color(c.dim).whitespace_nowrap().child(peekHint));
+  }
+
+  /** Presets, graph heading, graph and legend: the part of the tab that stays put. */
+  renderLcTop(c: ThemePalette, ms: Record<string, any>): Element {
+    const v = this.lcScopeVals(ms);
+    const peek = this._lcPeek ? POLICY_PRESETS.find((p) => p.id === this._lcPeek) : null;
+    const peekVals = peek ? lcVals(lcWithPatch(ms, peek.patch), v.snoozeCount) : null;
+    let peekHint = t("settings.lcPeekHint");
+    if (peek && peekVals) {
+      const n = LC_CHIPS.filter(
+        (ch) =>
+          lcChipLabel(ch.id, v).join("|") + lcEdgeKind(ch.id, v) !==
+          lcChipLabel(ch.id, peekVals).join("|") + lcEdgeKind(ch.id, peekVals)
+      ).length;
+      const name = t(peek.titleKey);
+      peekHint = n > 0 ? t("settings.lcPeekChanges", { name, n }) : t("settings.lcPeekSame", { name });
+    }
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .child(this.renderLcPresets(c, ms))
+      .child(
+        h_flex()
+          .w_full()
+          .pt(8)
+          .gap(12)
+          .items_baseline()
+          .border_t(1)
+          .border_color(c.borderSubtle)
+          .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.lcGraphTitle")))
+          .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.lcGraphHint")))
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .px(12)
+          .pt(4)
+          .pb(4)
+          .mt(4)
+          .mb(8)
+          .items_center()
+          .child(this.renderLcGraph(c, v, peekVals))
+          .child(this.renderLcLegend(c, peekHint))
+      );
+  }
+
+  /** Whether the tab is too short to pin the graph, so the whole body scrolls. */
+  lcFlowMode(): boolean {
+    // Measured on the dialog root, which does not change size between the two layouts (a
+    // measurement taken inside them would flip the mode back and forth).
+    const dlg = measuredHeight(this._lcH, "dlg", -1);
+    const top = measuredHeight(this._lcH, "top", -1);
+    if (dlg < 0 || top < 0) return false;
+    const body = dlg - measuredHeight(this._chromeH, "chrome", 85);
+    return body - 10 - top - 1 < LC_DETAIL_MIN;
+  }
+
+  /** Rows for one edge, in the order the preview shows them. */
+  renderLcEdgeRows(
+    c: ThemePalette,
+    id: LcEdgeId,
+    ms: Record<string, any>
+  ): { rows: Element[]; footer: Element | null } {
     const fleet = this._rc?.fleet || getFleetSettings();
     const inMachineScope = Boolean(this._targetScope);
     const baseRef = inMachineScope ? fleet : DEFAULT_SETTINGS;
     const isScopedMod = (k: string): boolean =>
       inMachineScope ? hasScopeOverride(this._targetScope, k) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k];
-
-    const scopeBanner = this.renderScopeBanner(c, AUTOMATION_OVERRIDE_KEYS);
-    const offlineBanner = this.renderOfflineBanner(c);
-    const tabOvCount = this._targetScope ? countScopeOverrides(this._targetScope, AUTOMATION_OVERRIDE_KEYS) : 0;
-
-    if (this._targetScope && this.scopeOnlyOverrides && tabOvCount === 0) {
-      return v_flex()
-        .w_full()
-        .gap(12)
-        .when(Boolean(scopeBanner), (el) => el.child(scopeBanner!))
-        .when(Boolean(offlineBanner), (el) => el.child(offlineBanner!))
-        .child(
-          h_flex()
-            .w_full()
-            .px(14)
-            .py(12)
-            .bg(c.popover)
-            .border_1()
-            .border_color(c.borderSubtle)
-            .items_center()
-            .justify_between()
-            .gap(10)
-            .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("settings.scopeEmptyAutomation")))
-            .child(
-              zedBtn(c, {
-                id: "set-scope-empty-show-all",
-                label: t("settings.scopeShowAll"),
-                size: "xs",
-                onClick: (_e, c2) => {
-                  this.scopeOnlyOverrides = false;
-                  c2.notify();
-                },
-              })
-            )
-        );
-    }
-
-    const activePolicy = this.getActivePolicyPreset(ms);
-    const policyPresetCard = this.bentoCard(c, {
-      id: "set-card-policy-presets",
-      icon: "sliders",
-      tone: "indigo",
-      title: t("settings.cardPolicyPresetsTitle"),
-      subtitle: t("settings.cardPolicyPresetsSub"),
-      bodyEl: h_flex()
-        .w_full()
-        .p(12)
-        .gap(10)
-        .items_stretch()
-        .children(
-          POLICY_PRESETS.map((p) => {
-            const on = activePolicy === p.id;
-            return zedInteractive(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .p(8)
-                .gap(8)
-                .bg(on ? c.accentSurface : c.chrome)
-                .border_1()
-                .border_color(on ? c.accent : c.borderSubtle)
-                .hover((sh) => {
-                  if (!on) sh.bg(c.hover);
-                })
-                .child(this.renderMiniPolicyDiagram(c, p.id))
-                .child(
-                  h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(6)
-                    .child(
-                      v_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(1)
-                        .child(
-                          flexTruncateText(t(p.titleKey), {
-                            size: UI.fsControl,
-                            weight: "semibold",
-                            color: c.fg,
-                            flex: false,
-                          })
-                        )
-                        .child(flexTruncateText(t(p.subKey), { size: UI.fsMeta, color: c.dim, flex: false }))
-                    )
-                    .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
-                ),
-              {
-                id: `set-preset-policy-${p.id}`,
-                role: "button",
-                label: t(p.titleKey),
-                selected: on,
-                onClick: (_e, c2) => {
-                  updateScopeSettings(this._targetScope, p.patch);
-                  c2.notify();
-                },
-              }
-            );
-          })
-        ),
-    });
-
-    const settleDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30];
-    const stepDays = (cur: number | null, dir: number): number | null => {
-      const i = settleDayOpts.indexOf(cur);
-      const idx = i === -1 ? 0 : i;
-      return settleDayOpts[Math.max(0, Math.min(settleDayOpts.length - 1, idx + dir))];
-    };
     const showKey = (key: string): boolean =>
       !(this._targetScope && this.scopeOnlyOverrides && !hasScopeOverride(this._targetScope, key));
-
-    const autoSettleRows: Element[] = [];
-    if (showKey("sidebarAutoSettleOnMerge")) {
-      autoSettleRows.push(
-        this.row(
-          c,
-          "set-as-merge",
-          t("settings.automergeTitle"),
-          t("settings.automergeDesc"),
-          zedSwitch(
-            c,
-            "set-as-merge",
-            Boolean(ms.sidebarAutoSettleOnMerge),
-            () => updateScopeSettings(this._targetScope, { sidebarAutoSettleOnMerge: !ms.sidebarAutoSettleOnMerge }),
-            { label: t("settings.automergeTitle") }
-          ),
-          {
-            scopeKey: "sidebarAutoSettleOnMerge",
-            modified: isScopedMod("sidebarAutoSettleOnMerge"),
-            dimOff: !ms.sidebarAutoSettleOnMerge,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("sidebarAutoSettleOnMerge")
-              ? () => resetScopeSettings(this._targetScope, "sidebarAutoSettleOnMerge")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("sidebarAutoSettleAfterDays")) {
-      autoSettleRows.push(
-        this.row(
-          c,
-          "set-as-days",
-          t("settings.asDaysTitle"),
-          t("settings.asDaysDesc"),
-          zedStepper(
-            c,
-            "set-as-days",
-            ms.sidebarAutoSettleAfterDays == null
-              ? t("common.off")
-              : t("time.daysCount", { n: ms.sidebarAutoSettleAfterDays }),
-            () =>
-              updateScopeSettings(this._targetScope, {
-                sidebarAutoSettleAfterDays: stepDays(ms.sidebarAutoSettleAfterDays, -1),
-              }),
-            () =>
-              updateScopeSettings(this._targetScope, {
-                sidebarAutoSettleAfterDays: stepDays(ms.sidebarAutoSettleAfterDays, 1),
-              })
-          ),
-          {
-            scopeKey: "sidebarAutoSettleAfterDays",
-            modified: isScopedMod("sidebarAutoSettleAfterDays"),
-            dimOff: ms.sidebarAutoSettleAfterDays == null,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("sidebarAutoSettleAfterDays")
-              ? () => resetScopeSettings(this._targetScope, "sidebarAutoSettleAfterDays")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("sidebarAutoSettleKeepPullRequests")) {
-      autoSettleRows.push(
-        this.row(
-          c,
-          "set-as-keeppr",
-          t("settings.keepPrTitle"),
-          t("settings.keepPrDesc"),
-          zedSwitch(
-            c,
-            "set-as-keeppr",
-            Boolean(ms.sidebarAutoSettleKeepPullRequests),
-            () =>
-              updateScopeSettings(this._targetScope, {
-                sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests,
-              }),
-            { label: t("settings.keepPrTitle") }
-          ),
-          {
-            scopeKey: "sidebarAutoSettleKeepPullRequests",
-            modified: isScopedMod("sidebarAutoSettleKeepPullRequests"),
-            dimOff: !ms.sidebarAutoSettleKeepPullRequests,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("sidebarAutoSettleKeepPullRequests")
-              ? () => resetScopeSettings(this._targetScope, "sidebarAutoSettleKeepPullRequests")
-              : null,
-          }
-        )
-      );
-    }
-
-    const graceOpts = [3, 5, 10, 30, 60, 120, 300];
-    const stepGrace = (cur: number, dir: number): number => {
-      const i = graceOpts.indexOf(cur);
-      const idx = i === -1 ? graceOpts.indexOf(10) : i;
-      return graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))];
+    const reset = (k: string) => (isScopedMod(k) ? () => resetScopeSettings(this._targetScope, k) : null);
+    const set = (patch: Record<string, any>) => updateScopeSettings(this._targetScope, patch);
+    const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    const baseWc = inMachineScope ? fleet.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : DEFAULT_WORKTREE_CLEANUP;
+    const wcMod = (sub: string): boolean =>
+      inMachineScope ? hasScopeOverride(this._targetScope, `worktreeCleanup.${sub}`) : wc[sub] !== baseWc[sub];
+    const wcReset = (sub: string) =>
+      wcMod(sub) ? () => resetScopeSettings(this._targetScope, `worktreeCleanup.${sub}`) : null;
+    const updateWc = (patch: Record<string, any>) => set({ worktreeCleanup: { ...wc, ...patch } });
+    const stepList = <T>(list: T[], cur: T, dir: number): T => {
+      const i = list.indexOf(cur);
+      const idx = i === -1 ? 0 : i;
+      return list[Math.max(0, Math.min(list.length - 1, idx + dir))];
+    };
+    const days = (d: number | null, zeroNow = false) =>
+      d == null ? t("settings.lcDayOff") : d === 0 && zeroNow ? t("settings.lcDayNow") : t("time.daysCount", { n: d });
+    const sw = (rowId: string, title: string, on: boolean, toggle: () => void) =>
+      zedSwitch(c, rowId, on, toggle, { label: title });
+    const v = this.lcScopeVals(ms);
+    const wcOff = !v.wcOn;
+    const rows: Element[] = [];
+    let footer: Element | null = null;
+    const push = (key: string, el: () => Element) => {
+      if (showKey(key)) rows.push(el());
     };
 
-    const memoryRows: Element[] = [];
-    if (showKey("unloadSettledWhenIdle")) {
-      memoryRows.push(
-        this.row(
-          c,
-          "set-mem-unload",
-          t("settings.memUnloadTitle"),
-          t("settings.memUnloadDesc"),
-          zedSwitch(
-            c,
-            "set-mem-unload",
-            Boolean(ms.unloadSettledWhenIdle),
-            () => updateScopeSettings(this._targetScope, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle }),
-            { label: t("settings.memUnloadTitle") }
-          ),
-          {
-            scopeKey: "unloadSettledWhenIdle",
-            modified: isScopedMod("unloadSettledWhenIdle"),
-            dimOff: !ms.unloadSettledWhenIdle,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("unloadSettledWhenIdle")
-              ? () => resetScopeSettings(this._targetScope, "unloadSettledWhenIdle")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("unloadGraceSeconds")) {
-      memoryRows.push(
-        this.row(
-          c,
-          "set-mem-grace",
-          t("settings.memGraceTitle"),
-          t("settings.memGraceDesc"),
-          zedStepper(
-            c,
-            "set-mem-grace",
-            `${ms.unloadGraceSeconds}s`,
-            () => updateScopeSettings(this._targetScope, { unloadGraceSeconds: stepGrace(ms.unloadGraceSeconds, -1) }),
-            () => updateScopeSettings(this._targetScope, { unloadGraceSeconds: stepGrace(ms.unloadGraceSeconds, 1) }),
-            70
-          ),
-          {
-            scopeKey: "unloadGraceSeconds",
-            modified: isScopedMod("unloadGraceSeconds"),
-            highlightNeeds: hl,
-            resetAction: isScopedMod("unloadGraceSeconds")
-              ? () => resetScopeSettings(this._targetScope, "unloadGraceSeconds")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("unloadSnoozedWhenIdle")) {
-      memoryRows.push(
-        this.row(
-          c,
-          "set-mem-snz",
-          t("settings.memSnzTitle"),
-          t("settings.memSnzDesc"),
-          zedSwitch(
-            c,
-            "set-mem-snz",
-            Boolean(ms.unloadSnoozedWhenIdle),
-            () => updateScopeSettings(this._targetScope, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle }),
-            { label: t("settings.memSnzTitle") }
-          ),
-          {
-            scopeKey: "unloadSnoozedWhenIdle",
-            modified: isScopedMod("unloadSnoozedWhenIdle"),
-            dimOff: !ms.unloadSnoozedWhenIdle,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("unloadSnoozedWhenIdle")
-              ? () => resetScopeSettings(this._targetScope, "unloadSnoozedWhenIdle")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("autoResumeOnUnsettle")) {
-      memoryRows.push(
-        this.row(
-          c,
-          "set-mem-res",
-          t("settings.memResTitle"),
-          t("settings.memResDesc"),
-          zedSwitch(
-            c,
-            "set-mem-res",
-            ms.autoResumeOnUnsettle !== false,
-            () =>
-              updateScopeSettings(this._targetScope, { autoResumeOnUnsettle: !(ms.autoResumeOnUnsettle !== false) }),
-            { label: t("settings.memResTitle") }
-          ),
-          {
-            scopeKey: "autoResumeOnUnsettle",
-            modified: isScopedMod("autoResumeOnUnsettle"),
-            dimOff: ms.autoResumeOnUnsettle === false,
-            highlightNeeds: hl,
-            resetAction: isScopedMod("autoResumeOnUnsettle")
-              ? () => resetScopeSettings(this._targetScope, "autoResumeOnUnsettle")
-              : null,
-          }
-        )
-      );
-    }
-
-    const snzPresetsVisible = showKey("snoozePresets");
-    const snzWakeVisible = showKey("snoozeWakePolicy");
-    const snzShowScopeUi = this.hasScopeSwitchUi();
-    const snzTargetScope = inMachineScope ? this._targetScope : null;
-    const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
-    const snzOverrides = snzShowScopeUi && !inMachineScope ? this.getKeyScopeOverridesCached("snoozePresets") : [];
-    const presets = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
-    const wakePolicy = ms.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
-    const removePreset = (idx: number) => {
-      const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
-      if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
-    };
-    const addQuickPreset = (p: SnoozePreset) => {
-      if (presets.length >= 8) return;
-      if (presets.some((x: SnoozePreset) => sameSnoozePreset(x, p))) return;
-      const withId: SnoozePreset = p.id
-        ? p
-        : { ...p, id: p.kind === "after" ? `q-${p.minutes}m` : `q-${p.day}-${p.time}` };
-      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, withId] });
-    };
-
-    const snzRight = h_flex()
-      .gap(6)
-      .items_center()
-      .when(snzPresetsVisible, (el) =>
-        el.child(zedPill(c, { label: `${presets.length}/8`, tone: "accent", size: "xs" }))
-      )
-      .when(snzHasOverride, (el) =>
-        el.child(zedPill(c, { label: t("settings.scopeBadgeOverride"), tone: "accent", size: "xs" }))
-      )
-      .when(!snzHasOverride && snzShowScopeUi && !inMachineScope && snzOverrides.length > 0, (el) => {
-        const first = snzOverrides[0];
-        const lbl = snzOverrides.length === 1 ? first.label : `${first.label} +${snzOverrides.length - 1}`;
-        return el.child(
-          zedPill(c, {
-            id: "set-jump-ov-snoozePresets",
-            label: t("settings.scopeBadgeCustomOn", { host: lbl }),
-            size: "xs",
-            tone: "indigo",
-            tooltip: t("settings.scopeCustomJumpTip", { host: lbl }),
-            onClick: (_e, c2) => this.selectTargetScope(first.scope, c2),
-          })
-        );
-      });
-
-    const snoozeBody = v_flex().w_full().gap(0);
-    if (snzWakeVisible) {
-      snoozeBody.child(
+    if (id === "snztimes") {
+      push("snoozePresets", () => this.renderLcSnoozeTimes(c, ms));
+    } else if (id === "wake") {
+      push("snoozeWakePolicy", () =>
         this.row(
           c,
           "set-snooze-wake-policy",
-          t("settings.snoozeWakeTitle"),
-          t("settings.snoozeWakeDesc"),
+          t("settings.lcWakeTitle"),
+          t("settings.lcWakeDesc"),
           zedSeg(
             c,
             "set-snooze-wake-policy",
@@ -2861,293 +3440,480 @@ export default class KeepSettings extends View {
               { value: "never", label: t("settings.snoozeWakeNever") },
               { value: "on_escalation", label: t("settings.snoozeWakeOnEscalation") },
             ],
-            wakePolicy,
-            (v) => updateScopeSettings(this._targetScope, { snoozeWakePolicy: v })
+            v.wakeEarly ? "on_escalation" : "never",
+            (val) => set({ snoozeWakePolicy: val })
           ),
           {
             scopeKey: "snoozeWakePolicy",
             modified: isScopedMod("snoozeWakePolicy"),
-            highlightNeeds: hl,
-            resetAction: isScopedMod("snoozeWakePolicy")
-              ? () => resetScopeSettings(this._targetScope, "snoozeWakePolicy")
-              : null,
+            resetAction: reset("snoozeWakePolicy"),
           }
         )
       );
-    }
-    if (snzPresetsVisible) {
-      snoozeBody
-        .children(
-          presets.map((p: SnoozePreset, idx: number) => {
-            const item = formatSnoozePresetItem(p);
-            const desc = p.kind === "after" ? `${p.minutes}m` : `${p.day} ${p.time}`;
-            return h_flex()
-              .w_full()
-              .h(36)
-              .px(14)
-              .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-              .border_b(1)
-              .border_color(c.borderSubtle)
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(svg(I("clock")).w(13).h(13).text_color(c.muted))
-                  .child(
-                    div()
-                      .text_size(UI.fsControl)
-                      .text_color(c.fg)
-                      .child(item ? `${item.label} (${item.sub})` : desc)
-                  )
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: `snz-del-${idx}`,
-                  icon: "x",
-                  tip: t("snooze.removePreset"),
-                  size: 24,
-                  iconSize: 12,
-                  onClick: () => removePreset(idx),
-                })
-              );
-          })
+    } else if (id === "settle") {
+      const settleDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30];
+      push("sidebarAutoSettleAfterDays", () =>
+        this.row(
+          c,
+          "set-as-days",
+          t("settings.lcSettleDaysTitle"),
+          t("settings.lcSettleDaysDesc"),
+          zedStepper(
+            c,
+            "set-as-days",
+            days(v.settleDays),
+            () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, -1) }),
+            () => set({ sidebarAutoSettleAfterDays: stepList(settleDayOpts, v.settleDays, 1) })
+          ),
+          {
+            scopeKey: "sidebarAutoSettleAfterDays",
+            modified: isScopedMod("sidebarAutoSettleAfterDays"),
+            resetAction: reset("sidebarAutoSettleAfterDays"),
+          }
         )
-        .child(
-          this.animatedReveal(
-            "set-snz-quick-reveal",
-            presets.length < 8 || snzHasOverride,
-            zedDisclosureBody(presets.length < 8 || snzHasOverride, () =>
-              h_flex()
-                .w_full()
-                .px(14)
-                .py(9)
-                .flex_wrap()
-                .gap(6)
-                .bg(c.chrome)
-                .items_center()
-                .justify_between()
-                .child(
-                  h_flex()
-                    .flex_wrap()
-                    .gap(6)
-                    .when(presets.length < 8, (el) =>
-                      el.children(
-                        (
-                          [
-                            [t("snooze.quick15m"), { id: "q-15m", kind: "after", minutes: 15 }],
-                            [t("snooze.quick30m"), { id: "q-30m", kind: "after", minutes: 30 }],
-                            [t("snooze.quick2h"), { id: "q-2h", kind: "after", minutes: 120 }],
-                            [t("snooze.quickToday21"), { id: "q-today-21", kind: "at", day: "today", time: "21:00" }],
-                            [
-                              t("snooze.quickTomorrow09"),
-                              { id: "q-tom-09", kind: "at", day: "tomorrow", time: "09:00" },
-                            ],
-                          ] as Array<[string, SnoozePreset]>
-                        ).map(([lbl, preset], i) =>
-                          zedBtn(c, {
-                            id: `snz-add-${i}`,
-                            label: lbl,
-                            size: "xs",
-                            onClick: () => addQuickPreset(preset),
-                          })
-                        )
-                      )
-                    )
-                )
-                .when(!inMachineScope || snzHasOverride, (el) =>
-                  el.child(
-                    zedBtn(c, {
-                      id: "snz-reset",
-                      label: t("common.resetToDefault"),
-                      icon: "rotate-ccw",
-                      size: "xs",
-                      onClick: () => resetScopeSettings(snzTargetScope, "snoozePresets"),
-                    })
-                  )
-                )
-            ),
-            { duration: 180, opacityDuration: 150 }
-          )
-        );
+      );
+      push("sidebarAutoSettleOnMerge", () =>
+        this.row(
+          c,
+          "set-as-merge",
+          t("settings.lcSettlePrTitle"),
+          t("settings.lcSettlePrDesc"),
+          sw("set-as-merge", t("settings.lcSettlePrTitle"), v.settleOnMerge, () =>
+            set({ sidebarAutoSettleOnMerge: !v.settleOnMerge })
+          ),
+          {
+            scopeKey: "sidebarAutoSettleOnMerge",
+            modified: isScopedMod("sidebarAutoSettleOnMerge"),
+            resetAction: reset("sidebarAutoSettleOnMerge"),
+          }
+        )
+      );
+      push("sidebarAutoSettleKeepPullRequests", () =>
+        this.row(
+          c,
+          "set-as-keeppr",
+          t("settings.lcKeepPrTitle"),
+          t("settings.lcKeepPrDesc"),
+          sw("set-as-keeppr", t("settings.lcKeepPrTitle"), v.keepPr, () =>
+            set({ sidebarAutoSettleKeepPullRequests: !v.keepPr })
+          ),
+          {
+            scopeKey: "sidebarAutoSettleKeepPullRequests",
+            modified: isScopedMod("sidebarAutoSettleKeepPullRequests"),
+            resetAction: reset("sidebarAutoSettleKeepPullRequests"),
+            dimOff: v.settleDays == null,
+          }
+        )
+      );
+    } else if (id === "sleep") {
+      const graceOpts = [3, 5, 10, 30, 60, 120, 300];
+      // A stored value outside the list steps from the default (10s), like the old Automation tab.
+      const stepGrace = (cur: number, dir: number): number => {
+        const i = graceOpts.indexOf(cur);
+        const idx = i === -1 ? graceOpts.indexOf(10) : i;
+        return graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))];
+      };
+      push("unloadSettledWhenIdle", () =>
+        this.row(
+          c,
+          "set-mem-unload",
+          t("settings.lcSleepTitle"),
+          t("settings.lcSleepDesc"),
+          sw("set-mem-unload", t("settings.lcSleepTitle"), v.unloadSettled, () =>
+            set({ unloadSettledWhenIdle: !v.unloadSettled })
+          ),
+          {
+            scopeKey: "unloadSettledWhenIdle",
+            modified: isScopedMod("unloadSettledWhenIdle"),
+            resetAction: reset("unloadSettledWhenIdle"),
+          }
+        )
+      );
+      push("unloadGraceSeconds", () =>
+        this.row(
+          c,
+          "set-mem-grace",
+          t("settings.lcGraceTitle"),
+          t("settings.lcGraceDesc"),
+          zedStepper(
+            c,
+            "set-mem-grace",
+            t("settings.lcSecs", { n: v.grace }),
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, -1) }),
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, 1) })
+          ),
+          {
+            scopeKey: "unloadGraceSeconds",
+            modified: isScopedMod("unloadGraceSeconds"),
+            resetAction: reset("unloadGraceSeconds"),
+            dimOff: !v.unloadSettled && !v.unloadSnoozed,
+          }
+        )
+      );
+    } else if (id === "snzsleep") {
+      push("unloadSnoozedWhenIdle", () =>
+        this.row(
+          c,
+          "set-mem-snz",
+          t("settings.lcSnzSleepTitle"),
+          t("settings.lcSnzSleepDesc"),
+          sw("set-mem-snz", t("settings.lcSnzSleepTitle"), v.unloadSnoozed, () =>
+            set({ unloadSnoozedWhenIdle: !v.unloadSnoozed })
+          ),
+          {
+            scopeKey: "unloadSnoozedWhenIdle",
+            modified: isScopedMod("unloadSnoozedWhenIdle"),
+            resetAction: reset("unloadSnoozedWhenIdle"),
+          }
+        )
+      );
+    } else if (id === "resume") {
+      push("autoResumeOnUnsettle", () =>
+        this.row(
+          c,
+          "set-mem-res",
+          t("settings.lcResumeTitle"),
+          t("settings.lcResumeDesc"),
+          sw("set-mem-res", t("settings.lcResumeTitle"), v.autoResume, () =>
+            set({ autoResumeOnUnsettle: !v.autoResume })
+          ),
+          {
+            scopeKey: "autoResumeOnUnsettle",
+            modified: isScopedMod("autoResumeOnUnsettle"),
+            resetAction: reset("autoResumeOnUnsettle"),
+          }
+        )
+      );
+    } else if (id === "cleanup") {
+      const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
+      const actionVal = v.action;
+      const baseAction = inMachineScope
+        ? fleet.settledThreadCleanupAction
+        : DEFAULT_SETTINGS.settledThreadCleanupAction;
+      const actionMod = inMachineScope
+        ? hasScopeOverride(this._targetScope, "settledThreadCleanupAction") || actionVal !== baseAction
+        : actionVal !== baseAction;
+      push("worktreeCleanup.mode", () =>
+        this.row(
+          c,
+          "set-wcmode",
+          t("settings.lcCleanupTitle"),
+          t("settings.lcCleanupDesc"),
+          zedSeg(
+            c,
+            "wcmode",
+            [
+              { value: "custom", label: t("settings.lcOn") },
+              { value: "off", label: t("settings.lcOff") },
+            ],
+            v.wcOn ? "custom" : "off",
+            (val) => updateWc({ mode: val })
+          ),
+          { scopeKey: "worktreeCleanup.mode", modified: wcMod("mode"), resetAction: wcReset("mode") }
+        )
+      );
+      push("settledThreadCleanupAction", () =>
+        this.row(
+          c,
+          "set-wc-act",
+          t("settings.lcActionTitle"),
+          t("settings.lcActionDesc"),
+          zedSeg(
+            c,
+            "wcact",
+            [
+              { value: "delete_thread", label: t("settings.wcActDel") },
+              { value: "archive_thread", label: t("settings.wcActArch") },
+              { value: "worktree_only", label: t("settings.wcActWtOnly") },
+            ],
+            actionVal,
+            (val) => set({ settledThreadCleanupAction: val })
+          ),
+          {
+            scopeKey: "settledThreadCleanupAction",
+            modified: actionMod,
+            resetAction: actionMod ? () => resetScopeSettings(this._targetScope, "settledThreadCleanupAction") : null,
+            dimOff: wcOff,
+          }
+        )
+      );
+      push("worktreeCleanup.worktreeSettledAfterDays", () =>
+        this.row(
+          c,
+          "set-wc-stld",
+          t("settings.lcSettledDaysTitle"),
+          t("settings.lcSettledDaysDesc"),
+          zedStepper(
+            c,
+            "set-wc-stld",
+            days(v.wcSettledDays, true),
+            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, -1) }),
+            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) }),
+            96
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeSettledAfterDays",
+            modified: wcMod("worktreeSettledAfterDays"),
+            resetAction: wcReset("worktreeSettledAfterDays"),
+            dimOff: wcOff,
+          }
+        )
+      );
+      push("worktreeCleanup.worktreeOnMerge", () =>
+        this.row(
+          c,
+          "set-wc-mrg",
+          t("settings.lcMergedTitle"),
+          t("settings.lcMergedDesc"),
+          sw("set-wc-mrg", t("settings.lcMergedTitle"), v.wcOnMerge, () => updateWc({ worktreeOnMerge: !v.wcOnMerge })),
+          {
+            scopeKey: "worktreeCleanup.worktreeOnMerge",
+            modified: wcMod("worktreeOnMerge"),
+            resetAction: wcReset("worktreeOnMerge"),
+            dimOff: wcOff,
+          }
+        )
+      );
+      push("worktreeCleanup.worktreeUnchanged", () =>
+        this.row(
+          c,
+          "set-wc-unch",
+          t("settings.lcUnchangedTitle"),
+          t("settings.lcUnchangedDesc"),
+          sw("set-wc-unch", t("settings.lcUnchangedTitle"), v.wcUnchanged, () =>
+            updateWc({ worktreeUnchanged: !v.wcUnchanged })
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeUnchanged",
+            modified: wcMod("worktreeUnchanged"),
+            resetAction: wcReset("worktreeUnchanged"),
+            dimOff: wcOff,
+          }
+        )
+      );
+      const runs = this.renderLcCleanupRuns(c, ms);
+      if (runs.entries) rows.push(runs.entries);
+      footer = runs.footer;
+    } else if (id === "inactive") {
+      const afterDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30, 90];
+      const warn = lcEdgeKind("inactive", v) === "warn";
+      push("worktreeCleanup.worktreeAfterDays", () =>
+        this.row(
+          c,
+          "set-wc-inact",
+          t("settings.lcInactiveTitle"),
+          t("settings.lcInactiveDesc"),
+          zedStepper(
+            c,
+            "set-wc-inact",
+            days(v.wcAfterDays),
+            () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, v.wcAfterDays, -1) }),
+            () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, v.wcAfterDays, 1) })
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeAfterDays",
+            modified: wcMod("worktreeAfterDays"),
+            resetAction: wcReset("worktreeAfterDays"),
+            dimOff: wcOff,
+            warn,
+          }
+        )
+      );
+      footer = this.renderLcCleanupRuns(c, ms).footer;
+    } else if (id === "worktree") {
+      push("worktreeCleanup.worktreeOnDelete", () =>
+        this.row(
+          c,
+          "set-wc-del",
+          t("settings.lcWtDeleteTitle"),
+          t("settings.lcWtDeleteDesc"),
+          sw("set-wc-del", t("settings.lcWtDeleteTitle"), v.wcOnDelete, () =>
+            updateWc({ worktreeOnDelete: !v.wcOnDelete })
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeOnDelete",
+            modified: wcMod("worktreeOnDelete"),
+            resetAction: wcReset("worktreeOnDelete"),
+            dimOff: wcOff,
+          }
+        )
+      );
+      push("worktreeCleanup.worktreeOnClose", () =>
+        this.row(
+          c,
+          "set-wc-close",
+          t("settings.lcWtCloseTitle"),
+          t("settings.lcWtCloseDesc"),
+          sw("set-wc-close", t("settings.lcWtCloseTitle"), v.wcOnClose, () =>
+            updateWc({ worktreeOnClose: !v.wcOnClose })
+          ),
+          {
+            scopeKey: "worktreeCleanup.worktreeOnClose",
+            modified: wcMod("worktreeOnClose"),
+            resetAction: wcReset("worktreeOnClose"),
+            dimOff: wcOff,
+          }
+        )
+      );
+      push("worktreeCleanup.worktreeKeepWhen", () => {
+        const never = wc.worktreeKeepWhen === "never";
+        const keepCtrl = never
+          ? h_flex()
+              .gap(6)
+              .items_center()
+              .child(zedPill(c, { label: t("settings.wcKeepNeverReadOnly"), tone: "error" }))
+              .child(
+                zedBtn(c, {
+                  id: "wc-keep-safe-reset",
+                  label: t("settings.restoreSafeProtection"),
+                  size: "xs",
+                  onClick: () => updateWc({ worktreeKeepWhen: "uncommitted-changes" }),
+                })
+              )
+          : zedSeg(
+              c,
+              "wckeep",
+              [
+                { value: "any-local-files", label: t("settings.wcKeepAny") },
+                { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+              ],
+              wc.worktreeKeepWhen || "uncommitted-changes",
+              (val) => updateWc({ worktreeKeepWhen: val })
+            );
+        return this.row(c, "set-wc-keep", t("settings.lcKeepWhenTitle"), t("settings.lcKeepWhenDesc"), keepCtrl, {
+          scopeKey: "worktreeCleanup.worktreeKeepWhen",
+          stacked: !never,
+          warn: never,
+          modified: wcMod("worktreeKeepWhen"),
+          resetAction: wcReset("worktreeKeepWhen"),
+          dimOff: wcOff,
+        });
+      });
     }
-
-    const snoozeCard = this.bentoCard(c, {
-      id: "set-card-snooze",
-      icon: "alarm-clock",
-      tone: "indigo",
-      title: t("settings.cardSnoozeTitle"),
-      subtitle: t("settings.cardSnoozeSub"),
-      rightEl: snzRight,
-      bodyEl: snoozeBody,
-    });
-
-    const out = v_flex().w_full().gap(12);
-    if (scopeBanner) out.child(scopeBanner);
-    if (offlineBanner) out.child(offlineBanner);
-    if (!this._targetScope || !this.scopeOnlyOverrides) out.child(policyPresetCard);
-
-    const autoCard =
-      autoSettleRows.length > 0
-        ? this.bentoCard(c, {
-            id: "set-card-auto-settle",
-            icon: "circle-check",
-            tone: "indigo",
-            title: t("settings.cardAutoSettleTitle"),
-            subtitle: t("settings.cardAutoSettleSub"),
-            bodyEl: v_flex().w_full().gap(0).children(autoSettleRows),
-          })
-        : null;
-    const memCard =
-      memoryRows.length > 0
-        ? this.bentoCard(c, {
-            id: "set-card-memory",
-            icon: "moon",
-            tone: "cyan",
-            title: t("settings.cardMemoryTitle"),
-            subtitle: t("settings.cardMemorySub"),
-            bodyEl: v_flex().w_full().gap(0).children(memoryRows),
-          })
-        : null;
-
-    const hoCfg = { ...DEFAULT_SESSION_HANDOFF, ...(ms.sessionHandoff || {}) };
-    const updateHo = (patch: Record<string, any>) =>
-      updateScopeSettings(this._targetScope, { sessionHandoff: { ...hoCfg, ...patch } });
-    const hoCard = showKey("sessionHandoff")
-      ? this.bentoCard(c, {
-          id: "set-card-handoff",
-          icon: "arrow-up-right",
-          tone: "blue",
-          title: t("settings.cardHandoffTitle"),
-          subtitle: t("settings.cardHandoffSub"),
-          bodyEl: v_flex()
-            .w_full()
-            .gap(0)
-            .child(
-              this.row(
-                c,
-                "set-ho-mode",
-                t("settings.handoffMode"),
-                null,
-                zedSeg(
-                  c,
-                  "set-ho-mode",
-                  [
-                    { value: "auto", label: t("settings.handoffModeAutoShort") },
-                    { value: "native_only", label: t("settings.handoffModeNativeShort") },
-                    { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
-                    { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
-                  ],
-                  hoCfg.mode || "auto",
-                  (v) => updateHo({ mode: v })
-                ),
-                {
-                  scopeKey: "sessionHandoff",
-                  modified: isScopedMod("sessionHandoff"),
-                  highlightNeeds: hl,
-                  resetAction: isScopedMod("sessionHandoff")
-                    ? () => resetScopeSettings(this._targetScope, "sessionHandoff")
-                    : null,
-                }
-              )
-            )
-            .child(
-              this.row(
-                c,
-                "set-ho-disp",
-                t("settings.handoffDisposition"),
-                null,
-                zedSeg(
-                  c,
-                  "set-ho-disp",
-                  [
-                    { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
-                    { value: "archive", label: t("settings.handoffDispArchiveShort") },
-                    { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
-                  ],
-                  hoCfg.sourceDisposition || "settle_unload",
-                  (v) => updateHo({ sourceDisposition: v })
-                )
-              )
-            )
-            .child(
-              this.row(
-                c,
-                "set-ho-scope",
-                t("settings.handoffCodeScope"),
-                null,
-                zedSeg(
-                  c,
-                  "set-ho-scope",
-                  [
-                    { value: "working_tree", label: t("settings.handoffScopeWorkingTreeShort") },
-                    { value: "committed_only", label: t("settings.handoffScopeCommittedShort") },
-                  ],
-                  hoCfg.codeScope || "working_tree",
-                  (v) => updateHo({ codeScope: v })
-                )
-              )
-            )
-            .child(
-              this.row(
-                c,
-                "set-ho-cross-agent",
-                t("settings.handoffCrossAgent"),
-                t("settings.handoffCrossAgentDesc"),
-                zedSwitch(
-                  c,
-                  "set-ho-cross-agent",
-                  hoCfg.crossAgentFallback !== false,
-                  () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
-                  { label: t("settings.handoffCrossAgent") }
-                ),
-                { dimOff: hoCfg.crossAgentFallback === false }
-              )
-            )
-            .child(
-              this.row(
-                c,
-                "set-ho-gitignored",
-                t("settings.handoffGitignoredPolicy"),
-                null,
-                zedSeg(
-                  c,
-                  "set-ho-gitignored",
-                  [
-                    { value: "prompt", label: t("settings.handoffGitignoredPromptShort") },
-                    { value: "exclude", label: t("settings.handoffGitignoredExcludeShort") },
-                  ],
-                  hoCfg.gitignoredPolicy || "prompt",
-                  (v) => updateHo({ gitignoredPolicy: v })
-                )
-              )
-            ),
-        })
-      : null;
-
-    if (autoCard && memCard) out.child(this.bentoPair(autoCard, memCard));
-    else if (autoCard) out.child(autoCard);
-    else if (memCard) out.child(memCard);
-
-    if (hoCard) out.child(hoCard);
-
-    const showSnoozeCard = snzPresetsVisible || snzWakeVisible;
-    if (showSnoozeCard) out.child(snoozeCard);
-    return out;
+    return { rows, footer };
   }
 
-  renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
-    const hl = Boolean(s.uxHighlightNeedsYou);
-    const ms = this.getScopeSettingsCached(this._targetScope);
+  /** The snooze times list (활성 → 미룸): one row per time, then the quick-add buttons. */
+  renderLcSnoozeTimes(c: ThemePalette, ms: Record<string, any>): Element {
     const fleet = this._rc?.fleet || getFleetSettings();
+    const inMachineScope = Boolean(this._targetScope);
+    const snzTargetScope = inMachineScope ? this._targetScope : null;
+    const snzHasOverride = inMachineScope && hasScopeOverride(this._targetScope, "snoozePresets");
+    const presets: SnoozePreset[] = (inMachineScope ? ms.snoozePresets : fleet.snoozePresets) || [];
+    const removePreset = (idx: number) => {
+      const next = presets.filter((_: SnoozePreset, i: number) => i !== idx);
+      if (next.length > 0) updateScopeSettings(snzTargetScope, { snoozePresets: next });
+    };
+    const addQuickPreset = (p: SnoozePreset) => {
+      if (presets.length >= 8) return;
+      if (presets.some((x: SnoozePreset) => sameSnoozePreset(x, p))) return;
+      updateScopeSettings(snzTargetScope, { snoozePresets: [...presets, p] });
+    };
+    const quick = (
+      [
+        [t("snooze.quick15m"), { id: "q-15m", kind: "after", minutes: 15 }],
+        [t("snooze.quick30m"), { id: "q-30m", kind: "after", minutes: 30 }],
+        [t("snooze.quick2h"), { id: "q-2h", kind: "after", minutes: 120 }],
+        [t("snooze.quickToday21"), { id: "q-today-21", kind: "at", day: "today", time: "21:00" }],
+        [t("snooze.quickTomorrow09"), { id: "q-tom-09", kind: "at", day: "tomorrow", time: "09:00" }],
+      ] as Array<[string, SnoozePreset]>
+    ).filter(([, p]) => !presets.some((x) => sameSnoozePreset(x, p)));
+    const defaults: SnoozePreset[] = (DEFAULT_SETTINGS.snoozePresets as SnoozePreset[]) || [];
+    const isDefault = presets.length === defaults.length && presets.every((p, i) => sameSnoozePreset(p, defaults[i]));
+    const showReset = inMachineScope ? snzHasOverride : !isDefault;
+    const scopePill = this.scopeBadge(c, "snoozePresets");
+    return v_flex()
+      .id("set-lc-snooze-times")
+      .w_full()
+      .when(Boolean(scopePill), (el) => el.child(h_flex().w_full().px(14).py(6).bg(c.chrome).child(scopePill!)))
+      .children(
+        presets.map((p: SnoozePreset, idx: number) => {
+          const item = formatSnoozePresetItem(p);
+          const desc = p.kind === "after" ? `${p.minutes}m` : `${p.day} ${p.time}`;
+          return h_flex()
+            .w_full()
+            .h(36)
+            .px(14)
+            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+            .border_b(1)
+            .border_color(c.borderSubtle)
+            .items_center()
+            .justify_between()
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(svg(I("clock")).w(13).h(13).text_color(c.muted))
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .items_baseline()
+                    .child(
+                      div()
+                        .text_size(UI.fsControl)
+                        .text_color(c.fg)
+                        .child(item ? item.label : desc)
+                    )
+                    .when(Boolean(item), (el) =>
+                      el.child(div().text_size(UI.fsMeta).text_color(c.dim).child(`(${item!.sub})`))
+                    )
+                )
+            )
+            .child(
+              zedIconBtn(c, {
+                id: `snz-del-${idx}`,
+                icon: "x",
+                tip: t("settings.lcSnoozeRemoveTip"),
+                size: 24,
+                iconSize: 12,
+                onClick: () => removePreset(idx),
+              })
+            );
+        })
+      )
+      .when((quick.length > 0 && presets.length < 8) || showReset, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .px(14)
+            .py(9)
+            .flex_wrap()
+            .gap(6)
+            .bg(c.chrome)
+            .items_center()
+            .when(presets.length < 8, (row) =>
+              row.children(
+                quick.map(([lbl, preset]) =>
+                  zedBtn(c, {
+                    id: `snz-add-${preset.id}`,
+                    label: lbl,
+                    size: "xs",
+                    onClick: () => addQuickPreset(preset),
+                  })
+                )
+              )
+            )
+            .when(showReset, (row) =>
+              row.child(
+                zedBtn(c, {
+                  id: "snz-reset",
+                  label: t("common.resetToDefault"),
+                  icon: "rotate-ccw",
+                  size: "xs",
+                  onClick: () => resetScopeSettings(snzTargetScope, "snoozePresets"),
+                })
+              )
+            )
+        )
+      );
+  }
+
+  /** Last cleanup run (summary + recent entries) and the ‘지금 규칙 실행’ footer, aggregated like the old cleanup card. */
+  renderLcCleanupRuns(c: ThemePalette, ms: Record<string, any>): { entries: Element | null; footer: Element } {
     const inMachineScope = Boolean(this._targetScope);
     const isRemote = Boolean(this.targetMachine);
     const machinesUi = this.getMachinesForScopeUi();
-    const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-    const baseWc = inMachineScope ? fleet.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : DEFAULT_WORKTREE_CLEANUP;
-    const baseAction = inMachineScope ? fleet.settledThreadCleanupAction : DEFAULT_SETTINGS.settledThreadCleanupAction;
-    const baseFetchMin = inMachineScope ? fleet.gitAutoFetchMinutes : DEFAULT_SETTINGS.gitAutoFetchMinutes;
     const st = this._rc?.state || getState();
     if (this._rc) this._rc.state = st;
     let lastRun: Record<string, any> | null = null;
@@ -3210,9 +3976,296 @@ export default class KeepSettings extends View {
       anyCleanupRuleActive(ms) ||
       (!inMachineScope &&
         machinesUi.some((m) => m.online && anyCleanupRuleActive(this.getScopeSettingsCached(m.scope))));
-    const updateWc = (patch: Record<string, any>) =>
-      updateScopeSettings(this._targetScope, { worktreeCleanup: { ...wc, ...patch } });
+    const targetOffline = Boolean(
+      this.targetMachine && getMachineHealth(this.targetMachine).known && !getMachineHealth(this.targetMachine).online
+    );
+    const entries = lastRun?.entries?.length
+      ? v_flex()
+          .id("set-lc-cleanup-last")
+          .w_full()
+          .gap(0)
+          .child(
+            div()
+              .px(14)
+              .py(7)
+              .bg(c.chrome)
+              .border_b(1)
+              .border_color(c.borderSubtle)
+              .text_size(UI.fsMeta)
+              .font_semibold()
+              .text_color(c.dim)
+              .child(t("settings.secLastCleanup"))
+          )
+          .children(
+            lastRun.entries.slice(0, 8).map((en: Record<string, any>, idx: number) => {
+              const outLabel =
+                en.outcome === "kept"
+                  ? t("settings.outcomeKept")
+                  : en.outcome === "archived" || en.outcome === "archive_thread"
+                    ? t("settings.outcomeArchived")
+                    : en.outcome === "deleted" || en.outcome === "delete_thread"
+                      ? t("settings.outcomeDeleted")
+                      : en.outcome === "worktree_removed"
+                        ? t("settings.outcomeWtRemoved")
+                        : en.outcome;
+              return h_flex()
+                .px(14)
+                .py(7)
+                .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                .justify_between()
+                .gap(10)
+                .text_size(UI.fsMeta)
+                .child(flexTruncateText(en.title || en.tabId, { size: UI.fsMeta, color: c.fg }))
+                .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
+            })
+          )
+      : null;
+    const footer = h_flex()
+      .w_full()
+      .justify_between()
+      .items_center()
+      .gap(10)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(7)
+          .items_center()
+          .child(svg(I("info")).w(13).h(13).flex_none().text_color(c.muted))
+          .child(
+            flexTruncateText(
+              lastRun
+                ? t("settings.cleanupLastRun", {
+                    age: formatRelativeAge(lastRun.finishedAt),
+                    removed: lastRun.counts.removed,
+                    kept: lastRun.counts.kept,
+                    failed: lastRun.counts.failed,
+                  })
+                : t("settings.cleanupNever"),
+              { size: UI.fsMeta, color: c.muted, flex: false }
+            )
+          )
+      )
+      .child(
+        zedBtn(c, {
+          id: "set-delete-now",
+          label: running
+            ? t("settings.cleanupRunning")
+            : !this._targetScope && machinesUi.length > 1
+              ? t("settings.lcRunRulesOnline")
+              : t("settings.lcRunRules"),
+          icon: running ? undefined : "play",
+          variant: running ? "default" : "primary",
+          disabled: running || !canCleanupNow || targetOffline,
+          confirmRequired: true,
+          onClick: (_e, c2) => {
+            if (!isKeepLayoutActive()) {
+              this._keepLayoutRequired = true;
+              c2?.notify?.();
+              return;
+            }
+            if (running || !canCleanupNow) return;
+            const activeScope = this._targetScope;
+            const targetMachine = this.targetMachine;
+            const hostsToRun: Array<string | null> = !activeScope
+              ? this.getMachinesForScopeUi()
+                  .filter((m) => m.online)
+                  .map((m) => m.machineName)
+              : [targetMachine];
+            const targets = hostsToRun.length > 0 ? hostsToRun : [targetMachine];
+            this._scope?.spawn(async (c3, isClosed) => {
+              await Promise.all(targets.map((machineName) => runStorageCleanup({ force: true, machine: machineName })));
+              if (!isClosed()) c3.notify();
+            });
+            c2?.notify?.();
+          },
+        })
+      );
+    return { entries, footer };
+  }
 
+  /** The detail pane under the separator: an empty hint, or the chosen edge's header and settings. */
+  renderLcDetail(c: ThemePalette, ms: Record<string, any>): Element {
+    const id = this._lcSel;
+    if (!id) {
+      return v_flex()
+        .id("set-lc-detail-empty")
+        .w_full()
+        .flex_1()
+        .min_h(96)
+        .items_center()
+        .justify_center()
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(svg(I("edit")).w(12).h(12).flex_none().text_color(c.dim))
+            .child(div().text_size(UI.fsControl).text_color(c.dim).child(t("settings.lcDetailEmpty")))
+        );
+    }
+    const v = this.lcScopeVals(ms);
+    const [from, to] = lcEdgeEnds(id, v);
+    const { rows, footer } = this.renderLcEdgeRows(c, id, ms);
+    return v_flex()
+      .id(`set-lc-detail-${id}`)
+      .w_full()
+      .child(
+        h_flex()
+          .w_full()
+          .pb(8)
+          .gap(10)
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(10)
+              .items_baseline()
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(UI.fsControl)
+                  .font_semibold()
+                  .text_color(c.fg)
+                  .whitespace_nowrap()
+                  .child(`${from} → ${to}`)
+              )
+              .child(flexTruncateText(t(LC_EDGE_Q[id]), { size: UI.fsMeta, color: c.dim }))
+          )
+          .child(
+            zedBtn(c, {
+              id: "set-lc-detail-close",
+              label: t("common.close"),
+              icon: "x",
+              size: "xs",
+              onClick: (_e, c2) => {
+                this._lcSel = null;
+                c2?.notify?.();
+              },
+            })
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .bg(c.popover)
+          .border_1()
+          .border_color(c.borderSubtle)
+          .overflow_hidden()
+          .child(v_flex().w_full().gap(0).children(rows))
+          .when(Boolean(footer), (el) =>
+            el.child(
+              h_flex()
+                .w_full()
+                .px(14)
+                .py(10)
+                .bg(c.chrome)
+                .border_t(1)
+                .border_color(c.borderSubtle)
+                .items_center()
+                .gap(10)
+                .child(footer!)
+            )
+          )
+      );
+  }
+
+  /** The ‘applied · undo’ toast that follows a preset click. */
+  renderLcToast(c: ThemePalette): Element | null {
+    const toast = this._lcToast;
+    if (!toast) return null;
+    return div()
+      .absolute()
+      .left(0)
+      .right(0)
+      .bottom(14)
+      .flex()
+      .justify_center()
+      .child(
+        h_flex()
+          .id("set-lc-toast")
+          .h(36)
+          .pl(12)
+          .pr(6)
+          .gap(10)
+          .items_center()
+          .bg(c.solid)
+          .text_color(c.solidFg)
+          .text_size(UI.fsControl)
+          .shadow_lg()
+          .child(svg(I("check")).w(13).h(13).flex_none().text_color(c.solidFg))
+          .child(div().whitespace_nowrap().child(toast.text))
+          .child(
+            zedInteractive(
+              div()
+                .h(26)
+                .px(10)
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(c.solidFg)
+                .opacity(0.85)
+                .hover((sh) => sh.opacity(1))
+                .font_semibold()
+                .text_color(c.solidFg)
+                .child(t("common.undo")),
+              {
+                id: "set-lc-toast-undo",
+                role: "button",
+                label: t("common.undo"),
+                onClick: (_e, c2) => {
+                  const cur = this._lcToast;
+                  this._lcToast = null;
+                  if (cur) this.undoLcPreset(cur);
+                  c2?.notify?.();
+                },
+              }
+            )
+          )
+      );
+  }
+
+  /** Scope banners above the lifecycle tab, and the empty state when a machine has no lifecycle overrides. */
+  renderLcBanners(c: ThemePalette): { banners: Element[]; empty: Element | null } {
+    const scopeBanner = this.renderScopeBanner(c, AUTOMATION_OVERRIDE_KEYS);
+    const offlineBanner = this.renderOfflineBanner(c);
+    const banners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
+    const tabOvCount = this._targetScope ? countScopeOverrides(this._targetScope, AUTOMATION_OVERRIDE_KEYS) : 0;
+    if (!(this._targetScope && this.scopeOnlyOverrides && tabOvCount === 0)) return { banners, empty: null };
+    const empty = h_flex()
+      .w_full()
+      .px(14)
+      .py(12)
+      .bg(c.popover)
+      .border_1()
+      .border_color(c.borderSubtle)
+      .items_center()
+      .justify_between()
+      .gap(10)
+      .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("settings.scopeEmptyAutomation")))
+      .child(
+        zedBtn(c, {
+          id: "set-scope-empty-show-all",
+          label: t("settings.scopeShowAll"),
+          size: "xs",
+          onClick: (_e, c2) => {
+            this.scopeOnlyOverrides = false;
+            c2.notify();
+          },
+        })
+      );
+    return { banners, empty };
+  }
+
+  renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
+    const hl = Boolean(s.uxHighlightNeedsYou);
+    const ms = this.getScopeSettingsCached(this._targetScope);
+    const fleet = this._rc?.fleet || getFleetSettings();
+    const inMachineScope = Boolean(this._targetScope);
+    const isRemote = Boolean(this.targetMachine);
+    const machinesUi = this.getMachinesForScopeUi();
+    const baseFetchMin = inMachineScope ? fleet.gitAutoFetchMinutes : DEFAULT_SETTINGS.gitAutoFetchMinutes;
     const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
     const afterDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30, 90];
     const stepList = <T>(list: T[], cur: T, dir: number): T => {
@@ -3227,506 +4280,7 @@ export default class KeepSettings extends View {
     const offlineBanner = this.renderOfflineBanner(c);
     const extAlerts = this.renderExternalNeverAlerts(c);
 
-    // Cleanup Card
-    const wcModeModified = inMachineScope
-      ? hasScopeOverride(this._targetScope, "worktreeCleanup.mode")
-      : wc.mode !== baseWc.mode;
-    const showModeRow = showKey("worktreeCleanup.mode");
-    const triggerRows: Element[] = [];
-    if (showKey("worktreeCleanup.worktreeOnDelete")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeOnDelete")
-        : wc.worktreeOnDelete !== baseWc.worktreeOnDelete;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-del",
-          t("settings.wcDelTitle"),
-          t("settings.wcDelDesc"),
-          zedSwitch(
-            c,
-            "set-wc-del",
-            Boolean(wc.worktreeOnDelete),
-            () => updateWc({ worktreeOnDelete: !wc.worktreeOnDelete }),
-            { label: t("settings.wcDelTitle") }
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeOnDelete",
-            modified: mod,
-            dimOff: !wc.worktreeOnDelete,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeOnDelete") : null,
-          }
-        )
-      );
-    }
-    if (showKey("worktreeCleanup.worktreeOnClose")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeOnClose")
-        : wc.worktreeOnClose !== baseWc.worktreeOnClose;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-close",
-          t("settings.wcCloseTitle"),
-          t("settings.wcCloseDesc"),
-          zedSwitch(
-            c,
-            "set-wc-close",
-            Boolean(wc.worktreeOnClose),
-            () => updateWc({ worktreeOnClose: !wc.worktreeOnClose }),
-            { label: t("settings.wcCloseTitle") }
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeOnClose",
-            modified: mod,
-            dimOff: !wc.worktreeOnClose,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeOnClose") : null,
-          }
-        )
-      );
-    }
-    if (showKey("worktreeCleanup.worktreeOnMerge")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeOnMerge")
-        : wc.worktreeOnMerge !== baseWc.worktreeOnMerge;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-mrg",
-          t("settings.wcMrgTitle"),
-          t("settings.wcMrgDesc"),
-          zedSwitch(
-            c,
-            "set-wc-mrg",
-            Boolean(wc.worktreeOnMerge),
-            () => updateWc({ worktreeOnMerge: !wc.worktreeOnMerge }),
-            { label: t("settings.wcMrgTitle") }
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeOnMerge",
-            modified: mod,
-            dimOff: !wc.worktreeOnMerge,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeOnMerge") : null,
-          }
-        )
-      );
-    }
-    if (showKey("worktreeCleanup.worktreeSettledAfterDays")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeSettledAfterDays")
-        : wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-stld",
-          t("settings.wcStldTitle"),
-          t("settings.wcStldDesc"),
-          zedStepper(
-            c,
-            "set-wc-stld",
-            wc.worktreeSettledAfterDays == null
-              ? t("common.off")
-              : wc.worktreeSettledAfterDays === 0
-                ? t("time.zeroDaysNow")
-                : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
-            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
-            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) })
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeSettledAfterDays",
-            modified: mod,
-            dimOff: wc.worktreeSettledAfterDays == null,
-            highlightNeeds: hl,
-            resetAction: mod
-              ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeSettledAfterDays")
-              : null,
-          }
-        )
-      );
-    }
-    if (showKey("worktreeCleanup.worktreeAfterDays")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeAfterDays")
-        : wc.worktreeAfterDays !== baseWc.worktreeAfterDays;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-inact",
-          t("settings.wcInactTitle"),
-          t("settings.wcInactDesc"),
-          zedStepper(
-            c,
-            "set-wc-inact",
-            wc.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: wc.worktreeAfterDays }),
-            () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, -1) }),
-            () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, 1) })
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeAfterDays",
-            modified: mod,
-            dimOff: wc.worktreeAfterDays == null,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeAfterDays") : null,
-          }
-        )
-      );
-    }
-    if (showKey("worktreeCleanup.worktreeUnchanged")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeUnchanged")
-        : wc.worktreeUnchanged !== baseWc.worktreeUnchanged;
-      triggerRows.push(
-        this.row(
-          c,
-          "set-wc-unch",
-          t("settings.wcUnchTitle"),
-          t("settings.wcUnchDesc"),
-          zedSwitch(
-            c,
-            "set-wc-unch",
-            Boolean(wc.worktreeUnchanged),
-            () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged }),
-            { label: t("settings.wcUnchTitle") }
-          ),
-          {
-            scopeKey: "worktreeCleanup.worktreeUnchanged",
-            modified: mod,
-            dimOff: !wc.worktreeUnchanged,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeUnchanged") : null,
-          }
-        )
-      );
-    }
-
-    const safetyRows: Element[] = [];
-    if (showKey("worktreeCleanup.worktreeKeepWhen")) {
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "worktreeCleanup.worktreeKeepWhen")
-        : wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen;
-      const keepCtrl =
-        wc.worktreeKeepWhen === "never"
-          ? h_flex()
-              .gap(6)
-              .items_center()
-              .child(zedPill(c, { label: t("settings.wcKeepNeverReadOnly"), tone: "error" }))
-              .child(
-                zedBtn(c, {
-                  id: "wc-keep-safe-reset",
-                  label: t("settings.restoreSafeProtection"),
-                  size: "xs",
-                  onClick: () => updateWc({ worktreeKeepWhen: "uncommitted-changes" }),
-                })
-              )
-          : zedSeg(
-              c,
-              "wckeep",
-              [
-                { value: "any-local-files", label: t("settings.wcKeepAny") },
-                { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-              ],
-              wc.worktreeKeepWhen || "uncommitted-changes",
-              (v) => updateWc({ worktreeKeepWhen: v })
-            );
-      safetyRows.push(
-        this.row(c, "set-wc-keep", t("settings.wcKeepTitle"), t("settings.wcKeepDesc"), keepCtrl, {
-          scopeKey: "worktreeCleanup.worktreeKeepWhen",
-          stacked: wc.worktreeKeepWhen !== "never",
-          warn: wc.worktreeKeepWhen === "never",
-          modified: mod,
-          highlightNeeds: hl,
-          resetAction: mod ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.worktreeKeepWhen") : null,
-        })
-      );
-    }
-    if (showKey("settledThreadCleanupAction")) {
-      const actionVal = ms.settledThreadCleanupAction || "delete_thread";
-      const mod = inMachineScope
-        ? hasScopeOverride(this._targetScope, "settledThreadCleanupAction") || actionVal !== baseAction
-        : actionVal !== baseAction;
-      safetyRows.push(
-        this.row(
-          c,
-          "set-wc-act",
-          t("settings.wcActTitle"),
-          t("settings.wcActDesc"),
-          zedSeg(
-            c,
-            "wcact",
-            [
-              { value: "delete_thread", label: t("settings.wcActDel") },
-              { value: "archive_thread", label: t("settings.wcActArch") },
-              { value: "worktree_only", label: t("settings.wcActWtOnly") },
-            ],
-            actionVal,
-            (v) => updateScopeSettings(this._targetScope, { settledThreadCleanupAction: v })
-          ),
-          {
-            scopeKey: "settledThreadCleanupAction",
-            stacked: true,
-            modified: mod,
-            highlightNeeds: hl,
-            resetAction: mod ? () => resetScopeSettings(this._targetScope, "settledThreadCleanupAction") : null,
-          }
-        )
-      );
-    }
-
-    const showCleanupCard = showModeRow || triggerRows.length > 0 || safetyRows.length > 0;
     const machinesCount = this.getMachinesForScopeUi().length;
-    const targetOffline = Boolean(
-      this.targetMachine && getMachineHealth(this.targetMachine).known && !getMachineHealth(this.targetMachine).online
-    );
-
-    const cleanupBody = v_flex()
-      .w_full()
-      .gap(0)
-      .when(showModeRow, (el) =>
-        el.child(
-          this.row(
-            c,
-            "set-wcmode",
-            t("settings.wcModeTitle"),
-            t("settings.wcModeDesc"),
-            zedSeg(
-              c,
-              "wcmode",
-              [
-                { value: "custom", label: t("settings.wcCustom") },
-                { value: "off", label: t("common.off") },
-              ],
-              wc.mode,
-              (v) => {
-                if (v === "off") updateWc({ ...OFF_WORKTREE_CLEANUP_DEFAULTS, mode: "off" });
-                else updateWc({ ...DEFAULT_WORKTREE_CLEANUP, mode: "custom" });
-              }
-            ),
-            {
-              scopeKey: "worktreeCleanup.mode",
-              modified: wcModeModified,
-              highlightNeeds: hl,
-              resetAction: wcModeModified ? () => resetScopeSettings(this._targetScope, "worktreeCleanup.mode") : null,
-            }
-          )
-        )
-      )
-      .when(triggerRows.length > 0 || safetyRows.length > 0, (el) =>
-        el.child(
-          this.animatedReveal(
-            "set-wc-custom-reveal",
-            wc.mode === "custom" || Boolean(this._targetScope && this.scopeOnlyOverrides),
-            zedDisclosureBody(wc.mode === "custom" || Boolean(this._targetScope && this.scopeOnlyOverrides), () =>
-              this._bodyWidth >= 700 && triggerRows.length > 0 && safetyRows.length > 0
-                ? h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(0)
-                    .child(
-                      v_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .border_r(1)
-                        .border_color(c.borderSubtle)
-                        .child(
-                          div()
-                            .px(14)
-                            .py(7)
-                            .bg(c.chrome)
-                            .border_b(1)
-                            .border_color(c.borderSubtle)
-                            .text_size(UI.fsMeta)
-                            .font_semibold()
-                            .text_color(c.dim)
-                            .child(t("settings.subheadTriggers"))
-                        )
-                        .children(triggerRows)
-                    )
-                    .child(
-                      v_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .child(
-                          div()
-                            .px(14)
-                            .py(7)
-                            .bg(c.chrome)
-                            .border_b(1)
-                            .border_color(c.borderSubtle)
-                            .text_size(UI.fsMeta)
-                            .font_semibold()
-                            .text_color(c.dim)
-                            .child(t("settings.subheadProtection"))
-                        )
-                        .children(safetyRows)
-                    )
-                : v_flex()
-                    .w_full()
-                    .when(triggerRows.length > 0, (sub) =>
-                      sub
-                        .child(
-                          div()
-                            .px(14)
-                            .py(7)
-                            .bg(c.chrome)
-                            .border_b(1)
-                            .border_color(c.borderSubtle)
-                            .text_size(UI.fsMeta)
-                            .font_semibold()
-                            .text_color(c.dim)
-                            .child(t("settings.subheadTriggers"))
-                        )
-                        .children(triggerRows)
-                    )
-                    .when(safetyRows.length > 0, (sub) =>
-                      sub
-                        .child(
-                          div()
-                            .px(14)
-                            .py(7)
-                            .bg(c.chrome)
-                            .border_b(1)
-                            .border_color(c.borderSubtle)
-                            .text_size(UI.fsMeta)
-                            .font_semibold()
-                            .text_color(c.dim)
-                            .child(t("settings.subheadProtection"))
-                        )
-                        .children(safetyRows)
-                    )
-            ),
-            { duration: 220, opacityDuration: 170 }
-          )
-        )
-      )
-      .child(
-        this.animatedReveal(
-          "set-cleanup-last-reveal",
-          Boolean(lastRun?.entries?.length),
-          lastRun?.entries?.length
-            ? v_flex()
-                .w_full()
-                .gap(0)
-                .child(
-                  div()
-                    .px(14)
-                    .py(7)
-                    .bg(c.chrome)
-                    .border_b(1)
-                    .border_color(c.borderSubtle)
-                    .text_size(UI.fsMeta)
-                    .font_semibold()
-                    .text_color(c.dim)
-                    .child(t("settings.secLastCleanup"))
-                )
-                .children(
-                  lastRun.entries.slice(0, 8).map((en: Record<string, any>, idx: number) => {
-                    const outLabel =
-                      en.outcome === "kept"
-                        ? t("settings.outcomeKept")
-                        : en.outcome === "archived" || en.outcome === "archive_thread"
-                          ? t("settings.outcomeArchived")
-                          : en.outcome === "deleted" || en.outcome === "delete_thread"
-                            ? t("settings.outcomeDeleted")
-                            : en.outcome === "worktree_removed"
-                              ? t("settings.outcomeWtRemoved")
-                              : en.outcome;
-                    return h_flex()
-                      .px(14)
-                      .py(7)
-                      .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                      .justify_between()
-                      .gap(10)
-                      .text_size(UI.fsMeta)
-                      .child(flexTruncateText(en.title || en.tabId, { size: UI.fsMeta, color: c.fg }))
-                      .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
-                  })
-                )
-            : div(),
-          { duration: 200, opacityDuration: 160 }
-        )
-      );
-
-    const cleanupCard = showCleanupCard
-      ? this.bentoCard(c, {
-          id: "set-card-cleanup",
-          icon: "trash",
-          tone: "amber",
-          title: t("settings.cardCleanupTitle"),
-          subtitle: t("settings.cardCleanupSub"),
-          rightEl: zedPill(c, {
-            label: wc.mode === "custom" ? t("settings.cleanupActive") : t("common.off"),
-            tone: wc.mode === "custom" ? "working" : "neutral",
-            size: "xs",
-          }),
-          bodyEl: cleanupBody,
-          footerEl: h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(10)
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(7)
-                .items_center()
-                .child(svg(I("info")).w(13).h(13).flex_none().text_color(c.muted))
-                .child(
-                  flexTruncateText(
-                    lastRun
-                      ? t("settings.cleanupLastRun", {
-                          age: formatRelativeAge(lastRun.finishedAt),
-                          removed: lastRun.counts.removed,
-                          kept: lastRun.counts.kept,
-                          failed: lastRun.counts.failed,
-                        })
-                      : t("settings.cleanupNever"),
-                    { size: UI.fsMeta, color: c.muted, flex: false }
-                  )
-                )
-            )
-            .child(
-              zedBtn(c, {
-                id: "set-delete-now",
-                label: running
-                  ? t("settings.cleanupRunning")
-                  : !this._targetScope && machinesCount > 1
-                    ? t("settings.cleanupBtnOnlineHosts")
-                    : t("settings.cleanupBtn"),
-                icon: running ? undefined : "play",
-                variant: running ? "default" : "primary",
-                disabled: running || !canCleanupNow || targetOffline,
-                confirmRequired: true,
-                onClick: (_e, c2) => {
-                  if (!isKeepLayoutActive()) {
-                    this._keepLayoutRequired = true;
-                    c2?.notify?.();
-                    return;
-                  }
-                  if (running || !canCleanupNow) return;
-                  const activeScope = this._targetScope;
-                  const targetMachine = this.targetMachine;
-                  const hostsToRun: Array<string | null> = !activeScope
-                    ? this.getMachinesForScopeUi()
-                        .filter((m) => m.online)
-                        .map((m) => m.machineName)
-                    : [targetMachine];
-                  const targets = hostsToRun.length > 0 ? hostsToRun : [targetMachine];
-                  this._scope?.spawn(async (c3, isClosed) => {
-                    await Promise.all(
-                      targets.map((machineName) => runStorageCleanup({ force: true, machine: machineName }))
-                    );
-                    if (!isClosed()) c3.notify();
-                  });
-                },
-              })
-            ),
-        })
-      : null;
 
     // Paths & Git Auto-Fetch Card
     const fetchMinutes = ms.gitAutoFetchMinutes;
@@ -3825,26 +4379,6 @@ export default class KeepSettings extends View {
     };
 
     const pathsRows: Element[] = [];
-    if (showKey("gitAutoFetchMinutes")) {
-      pathsRows.push(
-        this.row(
-          c,
-          "git-auto-fetch",
-          t("settings.gitAutoFetchTitle"),
-          t("settings.gitAutoFetchDesc"),
-          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
-            updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
-          ),
-          {
-            scopeKey: "gitAutoFetchMinutes",
-            modified: fetchModified,
-            dimOff: fetchMinutes === 0,
-            highlightNeeds: hl,
-            resetAction: fetchModified ? () => resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
-          }
-        )
-      );
-    }
     const locP = renderLocRow(
       "set-loc-projects",
       "projectsBaseDir",
@@ -3869,13 +4403,33 @@ export default class KeepSettings extends View {
     if (locP) pathsRows.push(locP);
     if (locW) pathsRows.push(locW);
     if (locS) pathsRows.push(locS);
+    if (showKey("gitAutoFetchMinutes")) {
+      pathsRows.push(
+        this.row(
+          c,
+          "git-auto-fetch",
+          t("settings.gitAutoFetchTitle"),
+          t("settings.gitAutoFetchDesc"),
+          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
+            updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
+          ),
+          {
+            scopeKey: "gitAutoFetchMinutes",
+            modified: fetchModified,
+            dimOff: fetchMinutes === 0,
+            highlightNeeds: hl,
+            resetAction: fetchModified ? () => resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
+          }
+        )
+      );
+    }
 
     const pathsCard =
       pathsRows.length > 0
         ? this.bentoCard(c, {
             id: "set-card-paths-git",
-            icon: "git-branch",
-            tone: "amber",
+            icon: "folder-open",
+            tone: "blue",
             title: t("settings.cardPathsGitTitle"),
             subtitle: t("settings.cardPathsGitSub"),
             bodyEl: v_flex().w_full().gap(0).children(pathsRows),
@@ -3885,7 +4439,7 @@ export default class KeepSettings extends View {
     // Unified Project Exceptions Card (Cleanup + Fetch)
     const projScope =
       this._targetScope === null ? null : this._targetScope === LOCAL_SCOPE_ID ? null : this._targetScope;
-    const allProjs = this.getAllProjectsCached(st);
+    const allProjs = this.getAllProjectsCached(this._rc?.state || getState());
     const projList: Array<{
       scope: string;
       machineLabel: string;
@@ -3976,7 +4530,7 @@ export default class KeepSettings extends View {
 
     const projCard = this.bentoCard(c, {
       id: "set-card-project-rules",
-      icon: "folder-git",
+      icon: "folder",
       tone: "violet",
       title: t("settings.cardProjectRulesTitle"),
       subtitle: t("settings.cardProjectRulesSub"),
@@ -4398,7 +4952,7 @@ export default class KeepSettings extends View {
     if (offlineBanner) out.child(offlineBanner);
     for (const al of extAlerts) out.child(al);
 
-    if (!cleanupCard && !pathsCard && this._targetScope && this.scopeOnlyOverrides) {
+    if (!pathsCard && this._targetScope && this.scopeOnlyOverrides) {
       out.child(
         h_flex()
           .w_full()
@@ -4424,7 +4978,6 @@ export default class KeepSettings extends View {
           )
       );
     } else {
-      if (cleanupCard) out.child(cleanupCard);
       if (pathsCard) out.child(pathsCard);
     }
 
@@ -4537,7 +5090,13 @@ export default class KeepSettings extends View {
                   )
                   .child(
                     flexTruncateText(
-                      `${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${daemonStatusText}`,
+                      dStatus.status === "connected"
+                        ? t("settings.thisComputerVersions", {
+                            hc: coreVer || "?",
+                            version: dStatus.serverVersion || CLIENT_RELEASE_VERSION,
+                            schema: dStatus.negotiatedSchema ?? CLIENT_SCHEMA_VERSION,
+                          })
+                        : `hc ${coreVer || "?"} · ${daemonStatusText}`,
                       { size: UI.fsMeta, color: dStatus.status === "incompatible" ? c.error : c.dim, flex: false }
                     )
                   )
@@ -4890,7 +5449,7 @@ export default class KeepSettings extends View {
     const machinesCard = this.bentoCard(c, {
       id: "set-card-machines",
       icon: "server",
-      tone: "emerald",
+      tone: "blue",
       title: t("settings.cardMachinesTitle"),
       subtitle: t("settings.cardMachinesSub"),
       rightEl: zedBtn(c, {
@@ -5144,8 +5703,8 @@ export default class KeepSettings extends View {
 
     const agentsCard = this.bentoCard(c, {
       id: "set-card-agents",
-      icon: "cpu",
-      tone: "emerald",
+      icon: "terminal",
+      tone: "indigo",
       title: t("settings.cardAgentsTitle"),
       subtitle: t("settings.cardAgentsSub"),
       rightEl: h_flex()
@@ -5248,80 +5807,293 @@ export default class KeepSettings extends View {
     });
 
     const appKey = buildShortcutMap()("app.settings");
-    const hostUtilityBar = h_flex()
-      .id("set-host-utility-bar")
-      .w_full()
-      .px(14)
-      .py(11)
-      .bg(c.popover)
-      .border_1()
-      .border_color(c.borderSubtle)
-      .items_center()
-      .justify_between()
-      .gap(10)
-      .flex_wrap()
-      .child(
-        h_flex()
-          .gap(10)
-          .items_center()
-          .child(this.sectionIcon(c, "monitor", "blue"))
-          .child(
-            v_flex()
-              .gap(1)
-              .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.cardHostTitle")))
-              .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.cardHostSub")))
+    const hostBtn = (id: string, label: string, section: Record<string, any>) =>
+      zedBtn(c, {
+        id,
+        label,
+        icon: "external-link",
+        size: "xs",
+        onClick: () => {
+          closeOverlay(props()?.overlay);
+          run("app.settings", section);
+        },
+      });
+    const hostCard = this.bentoCard(c, {
+      id: "set-host-utility-bar",
+      icon: "settings",
+      tone: "cyan",
+      title: t("settings.cardHostTitle"),
+      subtitle: t("settings.cardHostSub"),
+      bodyEl: h_flex()
+        .w_full()
+        .px(14)
+        .py(12)
+        .gap(8)
+        .items_center()
+        .flex_wrap()
+        .bg(c.popover)
+        .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
+        .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
+        .child(
+          hostBtn(
+            "set-m-manage-native",
+            appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
+            {}
           )
-      )
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .flex_wrap()
-          .child(
-            zedBtn(c, {
-              id: "set-host-look",
-              label: t("settings.herdrLook"),
-              icon: "arrow-up-right",
-              size: "xs",
-              onClick: () => {
-                closeOverlay(props()?.overlay);
-                run("app.settings", { section: "appearance" });
-              },
-            })
-          )
-          .child(
-            zedBtn(c, {
-              id: "set-host-alerts",
-              label: t("settings.herdrAlerts"),
-              icon: "arrow-up-right",
-              size: "xs",
-              onClick: () => {
-                closeOverlay(props()?.overlay);
-                run("app.settings", { section: "notifications" });
-              },
-            })
-          )
-          .child(
-            zedBtn(c, {
-              id: "set-m-manage-native",
-              label: appKey ? t("settings.herdrAllWithKey", { key: appKey }) : t("settings.herdrAll"),
-              icon: "arrow-up-right",
-              variant: "primary",
-              size: "xs",
-              onClick: () => {
-                closeOverlay(props()?.overlay);
-                run("app.settings", {});
-              },
-            })
-          )
-      );
+        ),
+    });
 
     return v_flex()
       .w_full()
       .gap(12)
-      .child(this.bentoPair(machinesCard, agentsCard))
+      .child(machinesCard)
+      .child(this.renderHandoffCard(c))
+      .child(agentsCard)
       .child(archivedCard)
-      .child(hostUtilityBar);
+      .child(hostCard);
+  }
+
+  /** ‘머신 전환’: defaults for moving a thread to another machine (fleet-wide; the system tab has no scope switch). */
+  renderHandoffCard(c: ThemePalette): Element {
+    // sessionHandoff is machine-scoped. System has no tab-wide scope switch, so this card carries
+    // its own: Fleet Common, or one machine whose override it reads, edits and clears.
+    const machines = this.getMachinesForScopeUi();
+    const showScope = this.hasScopeSwitchUi();
+    // A machine that left the list drops the selection, so it is not re-selected silently later.
+    if (this._hoScope && !(showScope && machines.some((m) => m.scope === this._hoScope))) this._hoScope = null;
+    const hoScope = this._hoScope;
+    const fleet = this._rc?.fleet || getFleetSettings();
+    const fleetCfg = { ...DEFAULT_SESSION_HANDOFF, ...(fleet.sessionHandoff || {}) };
+    const scoped = hoScope ? this.getScopeSettingsCached(hoScope) : null;
+    const hoCfg = scoped ? { ...DEFAULT_SESSION_HANDOFF, ...(scoped.sessionHandoff || {}) } : fleetCfg;
+    const hasOv = Boolean(hoScope && hasScopeOverride(hoScope, "sessionHandoff"));
+    const updateHo = (patch: Record<string, any>) =>
+      updateScopeSettings(hoScope, { sessionHandoff: { ...hoCfg, ...patch } });
+    const fields = Object.keys(DEFAULT_SESSION_HANDOFF) as Array<keyof typeof DEFAULT_SESSION_HANDOFF>;
+    const sameField = (a: Record<string, any>, b: Record<string, any>, f: string) =>
+      JSON.stringify(a[f] ?? null) === JSON.stringify(b[f] ?? null);
+    // Fleet Common resets a field to its default. A machine resets it to the fleet value, and
+    // drops the whole override once no field differs, so later fleet changes apply again.
+    const rowMod = (field: keyof typeof DEFAULT_SESSION_HANDOFF) => {
+      const base: Record<string, any> = hoScope ? fleetCfg : DEFAULT_SESSION_HANDOFF;
+      const modified = !sameField(hoCfg, base, field);
+      const reset = () => {
+        if (!hoScope) return updateHo({ [field]: base[field] });
+        const next = { ...hoCfg, [field]: base[field] };
+        if (fields.every((f) => sameField(next, fleetCfg, f))) resetScopeSettings(hoScope, "sessionHandoff");
+        else updateHo({ [field]: base[field] });
+      };
+      return {
+        modified,
+        resetAction: modified ? reset : null,
+        resetTip: hoScope ? t("settings.scopeRevertToCommon") : null,
+      };
+    };
+    const pick = (scope: string | null, c2: Context) => {
+      this._hoScope = scope;
+      c2?.notify?.();
+    };
+    const scopeSeg = showScope
+      ? zedSeg(
+          c,
+          "set-ho-scope-sel",
+          [
+            { value: "__all__", label: t("settings.scopeAll") },
+            ...machines.map((m) => ({ value: m.scope, label: m.label })),
+          ],
+          hoScope ?? "__all__",
+          (v, c2) => pick(v === "__all__" ? null : v, c2),
+          { h: 26 }
+        )
+      : null;
+    // In Fleet Common, machines that keep their own settings are listed with a jump and a revert.
+    const overrideRows = hoScope
+      ? []
+      : this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
+          h_flex()
+            .id(`set-ho-ov-${ov.scope}`)
+            .w_full()
+            .px(14)
+            .py(8)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .bg(c.accentSurface)
+            .border_t(1)
+            .border_color(c.borderSubtle)
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .child(
+                  zedPill(c, {
+                    id: `set-ho-ov-jump-${ov.scope}`,
+                    label: t("settings.scopeBadgeCustomOn", { host: ov.label }),
+                    size: "xs",
+                    tone: "indigo",
+                    tooltip: t("settings.scopeCustomJumpTip", { host: ov.label }),
+                    onClick: showScope ? (_e, c2) => pick(ov.scope, c2) : undefined,
+                  })
+                )
+                .child(
+                  flexTruncateText(t("settings.handoffMachineOverrideDesc"), {
+                    size: UI.fsMeta,
+                    color: c.dim,
+                    flex: false,
+                  })
+                )
+            )
+            .child(
+              zedBtn(c, {
+                id: `set-ho-ov-reset-${ov.scope}`,
+                label: t("settings.scopeRevertToCommon"),
+                icon: "rotate-ccw",
+                size: "xs",
+                onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
+              })
+            )
+        );
+    const machineBar = hoScope
+      ? h_flex()
+          .id("set-ho-scope-banner")
+          .w_full()
+          .px(14)
+          .py(8)
+          .gap(10)
+          .items_center()
+          .justify_between()
+          .bg(hasOv ? c.accentSurface : c.chrome)
+          .border_b(1)
+          .border_color(c.borderSubtle)
+          .child(
+            flexTruncateText(hasOv ? t("settings.handoffMachineOwn") : t("settings.handoffMachineInherits"), {
+              size: UI.fsMeta,
+              color: c.dim,
+              flex: false,
+            })
+          )
+          .when(hasOv, (el) =>
+            el.child(
+              zedBtn(c, {
+                id: "set-ho-scope-reset",
+                label: t("settings.scopeRevertToCommon"),
+                icon: "rotate-ccw",
+                size: "xs",
+                onClick: () => resetScopeSettings(hoScope, "sessionHandoff"),
+              })
+            )
+          )
+      : null;
+    return this.bentoCard(c, {
+      id: "set-card-handoff",
+      icon: "arrow-up-right",
+      tone: "blue",
+      title: t("settings.cardHandoffTitle"),
+      subtitle: t("settings.cardHandoffSub"),
+      rightEl: scopeSeg,
+      bodyEl: v_flex()
+        .w_full()
+        .gap(0)
+        .when(Boolean(machineBar), (el) => el.child(machineBar!))
+        .child(
+          this.row(
+            c,
+            "set-ho-mode",
+            t("settings.handoffMode"),
+            t("settings.handoffModeDesc"),
+            zedSeg(
+              c,
+              "set-ho-mode",
+              [
+                { value: "auto", label: t("settings.handoffModeAutoShort") },
+                { value: "native_only", label: t("settings.handoffModeNativeShort") },
+                { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
+                { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
+              ],
+              hoCfg.mode || "auto",
+              (v) => updateHo({ mode: v })
+            ),
+            rowMod("mode")
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-ho-disp",
+            t("settings.handoffDisposition"),
+            t("settings.handoffDispositionDesc"),
+            zedSeg(
+              c,
+              "set-ho-disp",
+              [
+                { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
+                { value: "archive", label: t("settings.handoffDispArchiveShort") },
+                { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
+              ],
+              hoCfg.sourceDisposition || "settle_unload",
+              (v) => updateHo({ sourceDisposition: v })
+            ),
+            rowMod("sourceDisposition")
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-ho-scope",
+            t("settings.handoffCodeScope"),
+            t("settings.handoffCodeScopeDesc"),
+            zedSeg(
+              c,
+              "set-ho-scope",
+              [
+                { value: "working_tree", label: t("settings.handoffScopeWorkingTreeShort") },
+                { value: "committed_only", label: t("settings.handoffScopeCommittedShort") },
+              ],
+              hoCfg.codeScope || "working_tree",
+              (v) => updateHo({ codeScope: v })
+            ),
+            rowMod("codeScope")
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-ho-cross-agent",
+            t("settings.handoffCrossAgent"),
+            t("settings.handoffCrossAgentDesc"),
+            zedSwitch(
+              c,
+              "set-ho-cross-agent",
+              hoCfg.crossAgentFallback !== false,
+              () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
+              { label: t("settings.handoffCrossAgent") }
+            ),
+            rowMod("crossAgentFallback")
+          )
+        )
+        .child(
+          this.row(
+            c,
+            "set-ho-gitignored",
+            t("settings.handoffGitignoredPolicy"),
+            t("settings.handoffGitignoredDesc"),
+            zedSeg(
+              c,
+              "set-ho-gitignored",
+              [
+                { value: "prompt", label: t("settings.handoffGitignoredPromptShort") },
+                { value: "exclude", label: t("settings.handoffGitignoredExcludeShort") },
+              ],
+              hoCfg.gitignoredPolicy || "prompt",
+              (v) => updateHo({ gitignoredPolicy: v })
+            ),
+            rowMod("gitignoredPolicy")
+          )
+        )
+        .children(overrideRows),
+    });
   }
 
   render(cx: Context): Element {
@@ -5433,11 +6205,121 @@ export default class KeepSettings extends View {
             });
           }
 
-          let bodyEl: Element;
-          if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
-          else if (this._tab === "automation") bodyEl = this.renderAutomationTab(c, s);
-          else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
-          else bodyEl = this.renderSystemTab(c);
+          const chromeH = measuredHeight(this._chromeH, "chrome", 85);
+          const isClosed = () => Boolean(this._closed);
+          let bodyEl: Element | null = null;
+          let bodyRegion: Element;
+          if (this._tab === "automation") {
+            // Thread lifecycle: presets + graph stay put and only the detail pane scrolls, unless the
+            // window is too short to leave the pane LC_DETAIL_MIN px, when the whole tab scrolls.
+            const ms = this.getScopeSettingsCached(this._targetScope);
+            const { banners, empty } = this.renderLcBanners(c);
+            const top = measureHeight(
+              v_flex()
+                .id("set-lc-top")
+                .w_full()
+                .flex_none()
+                .gap(12)
+                .children(banners)
+                .child(empty || this.renderLcTop(c, ms)),
+              this._lcH,
+              "top",
+              isClosed
+            );
+            const sep = div().w_full().flex_none().border_t(1).border_color(c.borderStrong);
+            const flow = this.lcFlowMode();
+            if (empty) {
+              bodyRegion = zedScrollRegion(
+                v_flex().flex_1().min_h(0).w_full().mt(chromeH).px(16).pt(10).pb(16).overflow_y_scrollbar().child(top),
+                "set-body-scroll-automation",
+                this.tabScrolls.automation,
+                { trackScroll: true }
+              );
+            } else if (flow) {
+              bodyRegion = zedScrollRegion(
+                v_flex()
+                  .flex_1()
+                  .min_h(0)
+                  .w_full()
+                  .mt(chromeH)
+                  .px(16)
+                  .pt(10)
+                  .pb(16)
+                  .overflow_y_scrollbar()
+                  .child(top)
+                  .child(sep)
+                  .child(v_flex().w_full().min_h(160).pt(10).pb(14).child(this.renderLcDetail(c, ms)))
+                  .child(div().id("set-lc-flow-end").w_full().h(1).flex_none()),
+                "set-body-scroll-automation",
+                this.tabScrolls.automation,
+                { trackScroll: true }
+              );
+            } else {
+              bodyRegion = v_flex()
+                .id("set-body-scroll-automation")
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .mt(chromeH)
+                .px(16)
+                .pt(10)
+                .overflow_hidden()
+                .child(top)
+                .child(sep)
+                .child(
+                  zedScrollRegion(
+                    v_flex()
+                      .flex_1()
+                      .min_h(0)
+                      .w_full()
+                      .overflow_y_scrollbar()
+                      .child(v_flex().w_full().flex_1().pt(10).pb(14).child(this.renderLcDetail(c, ms))),
+                    "set-lc-detail-scroll",
+                    this.lcDetailScroll,
+                    { trackScroll: true }
+                  )
+                );
+            }
+          } else {
+            if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
+            else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
+            else bodyEl = this.renderSystemTab(c);
+            bodyRegion = zedScrollRegion(
+              div()
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .mt(chromeH)
+                .bg(c.chrome)
+                .overflow_y_scrollbar()
+                .child(
+                  div()
+                    .id(`set-body-inner-${this._tab}`)
+                    .w_full()
+                    .p(16)
+                    .on_size_change((sz, c2) => {
+                      if (this._closed || !sz) return;
+                      const zoom = hostZoom();
+                      const nextW = Math.ceil(sz.width / zoom);
+                      if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
+                        this._bodyWidth = nextW;
+                        c2?.notify?.();
+                      }
+                    })
+                    .child(bodyEl)
+                ),
+              `set-body-scroll-${this._tab}`,
+              this.tabScrolls[this._tab],
+              { trackScroll: true }
+            );
+          }
+          // The dialog grows until the lifecycle detail pane gets LC_DETAIL_IDEAL px; every tab keeps that height.
+          const lcTopH = measuredHeight(this._lcH, "top", -1);
+          const dialogH =
+            lcTopH >= 0
+              ? Math.max(640, Math.ceil(chromeH + 10 + lcTopH + 1 + LC_DETAIL_IDEAL))
+              : SETTINGS_DIALOG_H_ESTIMATE;
+          const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
           const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
           const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
@@ -5451,7 +6333,7 @@ export default class KeepSettings extends View {
           return zedDialogFrame(c, {
             id: "keep-settings-card",
             width: 940,
-            height: 640,
+            height: dialogH,
             onClose: () => closeOverlay(props()?.overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
@@ -5470,41 +6352,12 @@ export default class KeepSettings extends View {
             // (`top: 100%`) and still cover the body; a constant `top` from the dialog edge drifts
             // a device pixel from the control at fractional zooms. The body starts below the
             // measured chrome, which rounds to exactly the chrome's edge.
-            child: v_flex()
-              .relative()
-              .size_full()
-              .bg(c.chrome)
-              .overflow_hidden()
-              .child(
-                zedScrollRegion(
-                  div()
-                    .flex_1()
-                    .min_h(0)
-                    .w_full()
-                    .mt(measuredHeight(this._chromeH, "chrome", 85))
-                    .bg(c.chrome)
-                    .overflow_y_scrollbar()
-                    .child(
-                      div()
-                        .id(`set-body-inner-${this._tab}`)
-                        .w_full()
-                        .p(16)
-                        .on_size_change((sz, c2) => {
-                          if (this._closed || !sz) return;
-                          const zoom = hostZoom();
-                          const nextW = Math.ceil(sz.width / zoom);
-                          if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
-                            this._bodyWidth = nextW;
-                            c2?.notify?.();
-                          }
-                        })
-                        .child(bodyEl)
-                    ),
-                  `set-body-scroll-${this._tab}`,
-                  this.tabScrolls[this._tab],
-                  { trackScroll: true }
-                )
-              )
+            child: measureHeight(
+              v_flex().relative().size_full().bg(c.chrome).overflow_hidden().child(bodyRegion),
+              this._lcH,
+              "dlg",
+              isClosed
+            )
               .when(Boolean(ddMenu), (el) =>
                 el.child(
                   zedInteractive(div().absolute().inset_0(), {
@@ -5624,7 +6477,8 @@ export default class KeepSettings extends View {
                         )
                       )
                   )
-              ),
+              )
+              .when(Boolean(toastEl), (el) => el.child(toastEl!)),
           });
         } finally {
           this._rc = null;

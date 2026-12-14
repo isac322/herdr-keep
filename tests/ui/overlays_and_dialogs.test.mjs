@@ -2258,9 +2258,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeSettledAfterDays: 7 },
         });
         const { view: setCleanView, cx: setCleanCx } = mountView("keep-settings", {
-          tab: "storage",
+          tab: "automation",
           overlay: "ov-set-clean",
         });
+        setCleanView._lcSel = "cleanup";
         await flushAsync();
         let cleanupMachineUsed = "unset";
         host.rpcHandler = async (method, params) => {
