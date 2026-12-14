@@ -121,6 +121,7 @@ export default class KeepHeader extends View {
   _focusHoldActive!: boolean;
   _asyncCx!: AsyncContext | null;
   _cancelFocusRetainTimer!: (() => void) | null;
+  _cancelNoticeRecheck!: (() => void) | null;
   _scope!: ViewScope | null;
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _handoffPress!: ReturnType<typeof capturePopupTriggerPress> | null;
@@ -153,6 +154,8 @@ export default class KeepHeader extends View {
     this._asyncCx = null;
     this._cancelFocusRetainTimer?.();
     this._cancelFocusRetainTimer = null;
+    this._cancelNoticeRecheck?.();
+    this._cancelNoticeRecheck = null;
     stopDaemonSync({ disconnect: true });
     this._renameInput?.release?.();
     this._renameInput = null;
@@ -166,6 +169,7 @@ export default class KeepHeader extends View {
     this._focusHoldActive = false;
     this._asyncCx = null;
     this._cancelFocusRetainTimer = null;
+    this._cancelNoticeRecheck = null;
     this._scope = createViewScope(this, cx, { modName: "keep-header", slot: "header" });
     this._snoozePress = null;
     this._handoffPress = null;
@@ -455,6 +459,8 @@ export default class KeepHeader extends View {
           dStatus.errorCode || "",
           dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
           JSON.stringify(shared("keep.machineHomes") || {}),
+          // A host alert keep-toast just held must sync once so its deadline can be scheduled.
+          JSON.stringify(shared("keep.heldDoneAlerts") || {}),
           allSpaces
             .map(
               (x) =>
@@ -474,7 +480,23 @@ export default class KeepHeader extends View {
         ].join("||");
         if (syncSig !== this._lastSyncSig) {
           this._lastSyncSig = syncSig;
-          syncSessionNotices();
+          const noticeRecheckAt = syncSessionNotices();
+          this._cancelNoticeRecheck?.();
+          this._cancelNoticeRecheck = null;
+          // A held parent alert can come due with no state change: sync again at its deadline.
+          if (noticeRecheckAt != null && this._scope?.after) {
+            this._cancelNoticeRecheck = this._scope.after(
+              Math.max(0, noticeRecheckAt - Date.now()) + 50,
+              () => {
+                this._cancelNoticeRecheck = null;
+                if (!this._closed) {
+                  this._lastSyncSig = "";
+                  this._scope?.notify?.(this._asyncCx);
+                }
+              },
+              this._asyncCx
+            );
+          }
           const chromeRes = syncHostChrome(st, f, allSpaces, allPanes, allTerms);
           this._focusHoldActive = Boolean(chromeRes?.focusActive);
           if (chromeRes?.focusActive) {

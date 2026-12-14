@@ -8119,6 +8119,68 @@ export function hostAlertStatus(
   return { status: "approve", settled };
 }
 
+/**
+ * Whether keep-toast should drop a host "finished" alert from `terminal`: the parent's sub-agents are
+ * still working, so with `childAwaitMode: "auto"` (or a wait turned on by hand) the thread is not done.
+ * Returns the tab to remember, or null to show the alert. Dropping is never lossy: `syncSessionNotices`
+ * announces the parent once its wait ends, or right away if the daemon never starts one.
+ */
+export function holdHostDoneAlert(terminal: string | null | undefined): string | null {
+  if (!terminal) return null;
+  const tabId = findTabForTerminal(terminal);
+  const view = tabId ? rawDomainState().sessions?.[tabId] : null;
+  if (!tabId || !view || view.shelf !== "active" || findChildInSession(view, terminal)) return null;
+  if (view.awaitingChildrenSince != null) return tabId;
+  if (getMachineSettings(view.machine ?? null).childAwaitMode === "manual") return null;
+  const ch = view.children;
+  return ch && ch.working > 0 && ch.attention === 0 && ch.failed === 0 ? tabId : null;
+}
+
+/** Remembers a dropped host alert until the daemon's wait or a Keep notice takes over. */
+export function rememberHeldDoneAlert(tabId: string): void {
+  const held = { ...((shared("keep.heldDoneAlerts") as Record<string, number> | null) || {}) };
+  held[tabId] = Date.now();
+  setShared("keep.heldDoneAlerts", held);
+}
+
+/**
+ * Announces each dropped host alert once its thread is really done: the parent no longer works, the
+ * daemon's wait (if any) has released, and its sub-agents finished, or are still running after the
+ * parent's machine hysteresis + 4s with no wait (another pane kept it busy, or the wait was cleared).
+ * Only alerts keep-toast actually dropped are announced, so a host toast that showed is never repeated.
+ */
+function settleHeldDoneAlerts(
+  sessions: Record<string, SessionView>,
+  now: number
+): { notices: SessionNotice[]; recheckAt: number | null } {
+  const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
+  if (!held) return { notices: [], recheckAt: null };
+  const keep: Record<string, number> = {};
+  const notices: SessionNotice[] = [];
+  let recheckAt: number | null = null;
+  for (const [tabId, at] of Object.entries(held)) {
+    const view = sessions?.[tabId];
+    if (!view || view.shelf !== "active") continue;
+    if (view.awaitingChildrenSince != null || view.isWorkingEffective) {
+      keep[tabId] = at;
+      continue;
+    }
+    const waitMs = (Number(getMachineSettings(view.machine ?? null).workingHysteresisMs) || 0) + 4000;
+    const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
+    if (childrenBusy && now - at < waitMs) {
+      keep[tabId] = at;
+      // Nothing else may change before the deadline: the caller re-runs the sync then.
+      recheckAt = recheckAt == null ? at + waitMs : Math.min(recheckAt, at + waitMs);
+      continue;
+    }
+    notices.push({ tabId, status: "done", subAgent: false, terminal: null });
+  }
+  if (Object.keys(keep).length !== Object.keys(held).length) {
+    setShared("keep.heldDoneAlerts", Object.keys(keep).length ? keep : null);
+  }
+  return { notices, recheckAt };
+}
+
 function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
   if (!view || !address) return null;
   return (
@@ -8401,20 +8463,27 @@ function sameStringMap(a: Record<string, string> | null, b: Record<string, strin
   return ak.every((k) => a[k] === b[k]);
 }
 
-/** Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at. */
-export function syncSessionNotices(): void {
-  if (typeof checking === "function" && checking()) return;
+/**
+ * Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at, plus the
+ * replacements for held host alerts. Returns when to call again if a held alert's deadline can pass
+ * without any state change, or null.
+ */
+export function syncSessionNotices(): number | null {
+  if (typeof checking === "function" && checking()) return null;
   const raw = rawDomainState();
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
   // Nothing synced yet: no baseline to take.
-  if (!prev && Object.keys(raw.sessions).length === 0) return;
-  const { next, notices } = diffSessionNotices(prev, raw.sessions);
+  if (!prev && Object.keys(raw.sessions).length === 0) return null;
+  const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  if (!prev || notices.length === 0) return;
+  const { notices: held, recheckAt } = settleHeldDoneAlerts(raw.sessions, Date.now());
+  const notices = [...(prev ? changed : []), ...held];
+  if (notices.length === 0) return recheckAt;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
-    if (looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
+    // A held alert replaces a host toast that already showed, so it posts even on the open tab.
+    if (!held.includes(n) && looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
     const view = raw.sessions?.[n.tabId];
     const childAddr =
       n.terminal ||
@@ -8434,7 +8503,7 @@ export function syncSessionNotices(): void {
     const note = {
       title: d.parentTitle ? `${d.title} · ${d.parentTitle}` : d.title,
       body: `${d.phrase} · ${d.place}`,
-      level: status === "fail" ? "error" : "warning",
+      level: status === "fail" ? "error" : status === "done" ? "success" : "warning",
       action: n.terminal
         ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
@@ -8450,6 +8519,7 @@ export function syncSessionNotices(): void {
     // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
     notify(note as unknown as Parameters<typeof notify>[0]);
   }
+  return recheckAt;
 }
 
 export function formatReasonCode(code: string | null | undefined): string {

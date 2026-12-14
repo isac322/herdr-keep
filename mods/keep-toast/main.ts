@@ -10,6 +10,8 @@ import {
   isRecentKeepDocWrite,
   describeSessionToast,
   hostAlertStatus,
+  holdHostDoneAlert,
+  rememberHeldDoneAlert,
   renderAgentIcon,
   showSubAgent,
   closeProjectHome,
@@ -63,7 +65,13 @@ export default class KeepToast extends View {
     this._childIdentity = null;
     this.copied = false;
     const p = (props() ?? {}) as Record<string, any>;
-    if (p.title === "Layout changed elsewhere") {
+    // A parent whose sub-agents still run is not done yet: Keep announces it when they finish.
+    const heldTab = !p.keep && p.level !== "error" && !checking() ? holdHostDoneAlert(actionTerminal(p)) : null;
+    if (heldTab) {
+      this._suppressed = true;
+      rememberHeldDoneAlert(heldTab);
+      if (p?.overlay) closeOverlay(p.overlay);
+    } else if (p.title === "Layout changed elsewhere") {
       if (isRecentKeepDocWrite(4500)) {
         this._suppressed = true;
         if (!checking() && p?.overlay) closeOverlay(p.overlay);

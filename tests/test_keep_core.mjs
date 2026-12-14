@@ -1174,6 +1174,119 @@ function resetHost({
   assert.equal(core.resolveBannerViewModel().kind, "woke", "woke banner remains visible when idle");
 }
 
+// Child await: the host's own "finished" alert waits; Keep announces the parent once its thread is done
+{
+  const children = (working, attention = 0, failed = 0) => ({
+    total: working + attention + failed,
+    working,
+    attention,
+    failed,
+    done: 0,
+    idle: 0,
+    highestStatus: working ? "working" : "idle",
+    hasActive: working > 0,
+    hasCrossProject: false,
+    items: [],
+  });
+  const live = { shelf: "active", ownActivity: "completed", effectiveActivity: "completed", isWorkingEffective: true };
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1) } });
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "working sub-agents hold the parent's alert");
+  assert.equal(core.holdHostDoneAlert("t9"), null, "an alert for an unknown terminal shows");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1, 1) } });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "a sub-agent needing the person never hides the parent");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, isWorkingEffective: false, children: children(0) } });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "sub-agents already finished: the alert shows");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdHostDoneAlert("t1"), null, "manual mode keeps the host alert");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, awaitingChildrenSince: 1000, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "a wait turned on by hand also holds the alert");
+
+  // Every held alert is announced exactly once, and only held alerts are announced.
+  const doneNotes = () =>
+    host.notifications.filter((n) => n?.keep?.tabId === "tb1" && n?.keep?.status === "done").length;
+  const step = (patch) => {
+    core.mutateState((d) => {
+      d.sessions.tb1 = { ...d.sessions.tb1, ...patch };
+    });
+    core.syncSessionNotices();
+    return doneNotes();
+  };
+  const start = (patch = {}, { hold = true, ageMs = 0, focus = "other" } = {}) => {
+    resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1), ...patch } });
+    host.focused = { space: "sp1", tab: focus, pane: focus === "tb1" ? "p1" : "p9" };
+    core.syncSessionNotices();
+    if (hold) core.rememberHeldDoneAlert("tb1");
+    if (ageMs) host.shared.set("keep.heldDoneAlerts", { tb1: Date.now() - ageMs });
+    host.notifications.length = 0;
+  };
+  const held = () => host.shared.get("keep.heldDoneAlerts")?.tb1;
+
+  start();
+  assert.equal(step({}), 0, "parent and sub-agents still working: nothing yet");
+  assert.equal(step({ awaitingChildrenSince: 2000, isWorkingEffective: true }), 0, "the daemon's wait: still nothing");
+  assert.ok(held(), "and the record waits with it");
+  assert.equal(
+    step({ awaitingChildrenSince: null }),
+    0,
+    "parent resumes on the same turn (wait hidden): still nothing"
+  );
+  assert.equal(step({ children: children(0) }), 0, "sub-agents done while the parent works: still nothing");
+  assert.equal(step({ isWorkingEffective: false }), 1, "the parent stops too: announced once");
+  assert.equal(step({}), 1, "and only once");
+  assert.equal(held(), undefined, "the record is gone");
+
+  start();
+  step({ awaitingChildrenSince: 2000 });
+  assert.equal(
+    step({ awaitingChildrenSince: null, isWorkingEffective: false, children: children(0) }),
+    1,
+    "the wait releasing announces once"
+  );
+
+  start({ isWorkingEffective: false });
+  assert.equal(step({}), 0, "parent stopped but sub-agents still inside the daemon's window: wait");
+  const recheckAt = core.syncSessionNotices();
+  assert.ok(
+    typeof recheckAt === "number" && recheckAt > Date.now() && recheckAt <= Date.now() + 6500,
+    "and the caller is told when to sync again"
+  );
+  start({ isWorkingEffective: false }, { ageMs: 60_000 });
+  assert.equal(step({}), 1, "no wait after the window: announce rather than stay silent");
+  start({}, { ageMs: 60_000 });
+  assert.equal(step({ children: children(0) }), 0, "a parent still working past the window is kept");
+  assert.ok(held(), "until it stops");
+
+  start({}, { focus: "tb1" });
+  assert.equal(
+    step({ isWorkingEffective: false, children: children(0) }),
+    1,
+    "the open tab still gets the replacement"
+  );
+
+  start({ awaitingChildrenSince: 1000 }, { hold: false });
+  assert.equal(
+    step({ awaitingChildrenSince: null, isWorkingEffective: false, children: children(0) }),
+    0,
+    "a wait whose host toast showed posts nothing more"
+  );
+
+  start();
+  assert.equal(
+    step({ shelf: "settled", isWorkingEffective: false, children: children(0) }),
+    0,
+    "settling drops the record quietly"
+  );
+  assert.equal(held(), undefined);
+}
+
 // B2b: diffSessionNotices wake.seq deduplication across 1A masking & explicit dismissWoke
 {
   const wSeq1 = { seq: 11, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 };

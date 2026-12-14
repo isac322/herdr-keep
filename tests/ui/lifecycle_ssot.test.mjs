@@ -465,6 +465,47 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         );
         ktLoginView.close?.();
 
+        // Child await: the host's "finished" alert for a parent whose sub-agents still run closes unseen
+        // and is remembered, so Keep can announce the parent later.
+        {
+          const savedTb1 = core.getState().sessions.tb1;
+          const kids = (working) => ({
+            total: working,
+            working,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            highestStatus: working ? "working" : "idle",
+            hasActive: working > 0,
+            hasCrossProject: false,
+            items: [],
+          });
+          core.mutateState((d) => {
+            d.sessions.tb1 = patchSessionView(savedTb1, { shelf: "active", children: kids(1) });
+          });
+          const doneAlert = (overlay, level = "info") => ({
+            overlay,
+            title: "alpha",
+            body: "alpha / 1",
+            level,
+            action: { name: "agent.focus", args: { terminal: "term1" } },
+          });
+          host.shared.set("keep.heldDoneAlerts", null);
+          const { view: heldView, cx: heldCx } = mountView("keep-toast", doneAlert("ov-held"));
+          assert.ok(host.closedOverlays.includes("ov-held"), "the parent's finished alert closes at once");
+          assert.equal(collectIds(heldView.render(heldCx)).includes("keep-toast"), false, "without a blank frame");
+          assert.ok(host.shared.get("keep.heldDoneAlerts")?.tb1, "and Keep remembers it");
+          heldView.close?.();
+          const { view: blockedView } = mountView("keep-toast", doneAlert("ov-blocked", "error"));
+          assert.equal(host.closedOverlays.includes("ov-blocked"), false, "a blocked parent's alert still shows");
+          blockedView.close?.();
+          host.shared.set("keep.heldDoneAlerts", null);
+          core.mutateState((d) => {
+            d.sessions.tb1 = savedTb1;
+          });
+        }
+
         // Session toasts: host agent alerts name the session and the status it changed to
         {
           const savedTerms = host.terminals;

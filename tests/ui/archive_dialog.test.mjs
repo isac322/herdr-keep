@@ -251,3 +251,63 @@ describe("Archived threads", () => {
     m.close();
   });
 });
+
+describe("held parent alert", () => {
+  test("keep-header re-syncs at a held alert's deadline when nothing else changes", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { host, core } = drv;
+    const kids = {
+      total: 1,
+      working: 1,
+      attention: 0,
+      failed: 0,
+      done: 0,
+      idle: 0,
+      highestStatus: "working",
+      hasActive: true,
+      hasCrossProject: false,
+      items: [],
+    };
+    core.mutateState((d) => {
+      d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, {
+        shelf: "active",
+        isWorkingEffective: false,
+        children: kids,
+      });
+    });
+    host.focused = { space: "sp1", tab: "tb2", pane: "p9" };
+    const cx = drv.makeCx();
+    let asked = 0;
+    const baseNotify = cx.notify;
+    cx.notify = (...args) => {
+      asked++;
+      return baseNotify?.apply(cx, args);
+    };
+    const hdr = drv.mountView("keep-header", {}, cx);
+    // Render only when the header asks (a state change or its own timer), like the host does.
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await drv.flushAsync();
+        if (!asked) return;
+        asked = 0;
+        hdr.view.render(cx);
+      }
+    };
+    hdr.view.render(cx);
+    await settle();
+    core.rememberHeldDoneAlert("tb1");
+    hdr.view.render(cx); // setShared re-renders every mod
+    await settle();
+    const done = () => host.notifications.filter((n) => n?.keep?.tabId === "tb1" && n?.keep?.status === "done").length;
+    assert.equal(done(), 0, "inside the daemon's window nothing is posted yet");
+    const waitMs = (core.getSettings().workingHysteresisMs || 0) + 4000;
+    await drv.clock.advance(waitMs + 100);
+    await settle();
+    assert.equal(done(), 1, "the deadline posts the parent once with no other change");
+    await drv.clock.advance(waitMs);
+    await settle();
+    assert.equal(done(), 1, "and only once");
+  });
+});
