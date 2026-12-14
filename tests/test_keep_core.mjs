@@ -10,6 +10,17 @@ import vm from "node:vm";
 
 const execFileAsync = promisify(execFile);
 
+async function waitUntil(predicate, { timeoutMs = 1500, intervalMs = 5, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`waitUntil(${label}) timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 function resolveJsRoot() {
   const distRoot = path.join(REPO_ROOT, "dist");
@@ -3298,8 +3309,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.agents = [{ address: "term-agy-live", app: "antigravity", title: "✓ keep-q7k2m9xd" }];
     host.runs.length = 0;
 
+    const revBeforeStart = core.readStateRev();
     core.startDaemonSync();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => core.getDaemonStatus().status === "connected" && core.readStateRev() > revBeforeStart, {
+      label: "startDaemonSync connected & initial snapshot applied",
+    });
     assert.equal(core.getDaemonStatus().status, "connected", "startDaemonSync reaches connected status");
 
     host.pushWsEvent({
@@ -3340,7 +3354,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }),
       },
     });
-    await new Promise((r) => setTimeout(r, 65));
+    await waitUntil(
+      () =>
+        core.getState().sessions["tb-agy-live"]?.title === "Fix login timeout" &&
+        core.getState().sessions["tb-agy-dorm"]?.title === "Infra apply hangs",
+      { label: "coalesced session.upserted events applied" }
+    );
 
     assert.equal(core.getState().sessions["tb-agy-live"].title, "Fix login timeout");
     assert.equal(
@@ -3356,7 +3375,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // Local view prefs go to keep-local-prefs.json while core settings sync to daemon
     core.updateSettings({ language: "ko", uxCompactRows: true, unloadGraceSeconds: 45 });
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () =>
+        Array.from(writtenFiles.keys()).some((p) => p.endsWith("keep-local-prefs.json")) &&
+        syncRpcCalls.some((c) => c.method === "settings.update"),
+      { label: "local prefs saved and settings.update synced" }
+    );
     const localPrefsEntry = Array.from(writtenFiles.entries()).find(([p]) => p.endsWith("keep-local-prefs.json"));
     assert.ok(localPrefsEntry, "Local view prefs save to keep-local-prefs.json");
     const parsedLocalPrefs = JSON.parse(localPrefsEntry[1]);
@@ -3461,8 +3485,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.mutateUi((u) => {
     delete u.resumingByTab;
   });
-  core.startDaemonSync();
-  await new Promise((r) => setTimeout(r, 35));
+  let snapCalls3465 = 0;
+  let notifyCount3465 = 0;
+  let notifyAtSnap3465 = 0;
+  const origRpc3465 = host.rpcHandler;
+  host.rpcHandler = async (method, params) => {
+    const res = await origRpc3465(method, params);
+    if (method === "state.snapshot") {
+      snapCalls3465++;
+      notifyAtSnap3465 = notifyCount3465;
+    }
+    return res;
+  };
+  core.startDaemonSync({ notify: () => notifyCount3465++ });
+  await waitUntil(
+    () => core.getDaemonStatus().status === "connected" && snapCalls3465 > 0 && notifyCount3465 > notifyAtSnap3465,
+    { label: "online resumeThread daemon connected & initial snapshot synced" }
+  );
   const onResOk = await core.resumeThread("devbox/tb-r9", {
     cwd: "/srv/remote-app",
     machine: "devbox",
@@ -3480,6 +3519,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   );
   // A Resume reply that ran under a peer history the app has since replaced describes a store
   // that is gone. The action stays unknown and the result check decides instead of the reply.
+  const notifyBeforeSnap3499 = notifyCount3465;
   host.pushWsEvent({
     type: "event",
     event: "state.snapshot",
@@ -3496,7 +3536,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     },
   });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitUntil(
+    () => Boolean(host.shared.get("keep.remoteMachineEffective")?.devbox) || notifyCount3465 > notifyBeforeSnap3499,
+    { label: "remote devbox state.snapshot event applied" }
+  );
   resumeReplyHistory = "hub-boot:0";
   const staleResOk = await core.resumeThread("devbox/tb-r9", {
     cwd: "/srv/remote-app",
@@ -4121,7 +4164,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     };
 
     core.startDaemonSync();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () =>
+        core.getState().sessions["tb-local-old"]?.title === "Old Local" &&
+        core.getState().sessions["remote-a/tb-ra1"]?.title === "Remote A Thread" &&
+        core.getState().sessions["remote-b/tb-rb1"]?.title === "Remote B Thread",
+      { label: "multi-remote snapshot loaded" }
+    );
     assert.equal(core.getState().sessions["tb-local-old"]?.title, "Old Local");
     assert.equal(core.getState().sessions["remote-a/tb-ra1"]?.title, "Remote A Thread");
     assert.equal(core.getState().sessions["remote-b/tb-rb1"]?.title, "Remote B Thread");
@@ -4217,7 +4266,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 75));
+    await waitUntil(() => core.getState().sessions["remote-a/tb-ra1"]?.revision === 11, {
+      label: "unsequenced revision 11 applied",
+    });
     assert.equal(
       core.getState().sessions["remote-a/tb-ra1"]?.shelf,
       "active",
@@ -4278,7 +4329,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         session: mkSessionView({ id: "tb-rchild", machine: "remote-a", detachedFromTab: "tb-ra1" }),
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntil(() => Boolean(core.getState().sessions["remote-a/tb-rchild"]), {
+      label: "detached child session tb-rchild applied",
+    });
     const reattachOrder = [];
     const prevRpc = host.rpcHandler;
     const prevFocusedRa = host.focused;
@@ -8248,7 +8301,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   resetHost();
   host.shared.set("keep.daemonReconnectReq", { ts: Date.now() - 5000 });
   let snapDelayCalls = 0;
+  let snapDelayCompleted = 0;
   let notifyCount = 0;
+  let notifyCountAtLastSnapReturn = 0;
   let syncedBeforeForceFull = 0;
   const origWsConnect = host.wsMockActive;
   host.wsMockActive = true;
@@ -8256,6 +8311,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     if (method === "state.snapshot") {
       snapDelayCalls++;
       await new Promise((r) => setTimeout(r, 30));
+      snapDelayCompleted++;
+      notifyCountAtLastSnapReturn = notifyCount;
       return {
         local_core_id: "local-1",
         peers: [],
@@ -8313,8 +8370,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.pushWsEvent({ type: "event", event: "cleanup.status", data: { cleanup: { running: true } } });
   assert.equal(notifyCount, midNotifyBefore, "_syncBuffering suppresses early notify for buffered events");
   syncedBeforeForceFull = snapDelayCalls;
+  const notifyAtSnapStart = notifyCount;
   host.pushWsEvent({ type: "event", event: "sync.reset_required", data: { reason: "lag" } });
-  await new Promise((r) => setTimeout(r, 110));
+  await waitUntil(
+    () =>
+      snapDelayCompleted > syncedBeforeForceFull &&
+      notifyCount > notifyAtSnapStart &&
+      notifyCount > notifyCountAtLastSnapReturn,
+    { label: "in-flight sync.reset_required queues follow-up full snapshot" }
+  );
   assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
 
   // Sequenced batch commit/mid-batch failure rolls back _lastSeqByCore and forces full resync instead of skipping lost seqs
@@ -8358,7 +8422,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: seqBase + 2,
       data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Aborted Mid-Batch" }) },
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(
+      () =>
+        midBatchThrew &&
+        snapDelayCompleted > snapsBeforeMidAbort &&
+        core.getState().sessions["tb-q"]?.title === "Q Thread",
+      { label: "Case A mid-batch abort resync restored tb-q" }
+    );
     if (origSpacesDescA) Object.defineProperty(host, "spaces", origSpacesDescA);
     assert.ok(midBatchThrew, "mid-batch exception triggered inside withStateBatch");
     assert.ok(
@@ -8402,7 +8472,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Uncommitted Next Seq" }),
       },
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(
+      () =>
+        threwOnce &&
+        snapDelayCompleted > snapsBeforeCommitErr &&
+        core.getState().sessions["tb-q"]?.title === "Q Thread",
+      { label: "Case B commit error resync restored tb-q" }
+    );
     host.shared.set = prevSetForCommitErr;
     assert.ok(threwOnce, "simulated commit error fired during coalesce batch");
     assert.ok(
@@ -8447,7 +8523,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         session: mkSessionView({ id: "tb-pre-dirty-fail", spaceId: "sp1", title: "Pre-Dirty Lost Event" }),
       },
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(
+      () =>
+        preDirtyThrew &&
+        snapDelayCompleted > snapsBeforePreDirtyErr &&
+        core.getState().sessions["tb-q"]?.title === "Q Thread",
+      { label: "Case C pre-dirty failure resync restored tb-q" }
+    );
     host.shared.get = prevGetForPreDirtyErr;
     assert.ok(preDirtyThrew, "pre-dirty exception triggered inside withStateBatch before mutateState");
     assert.ok(
@@ -8483,7 +8565,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       seq: seqAfterC + 2,
       data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Lost Event" }) },
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(
+      () =>
+        initThrew && snapDelayCompleted > snapsBeforeInitErr && core.getState().sessions["tb-q"]?.title === "Q Thread",
+      { label: "Case D init failure resync restored tb-q" }
+    );
     host.shared.get = prevGetForInitErr;
     assert.ok(initThrew, "batch initialization exception triggered inside withStateBatch try block");
     assert.ok(
@@ -8748,7 +8834,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const inflightTimeoutErr = await shortInflight;
     assert.equal(inflightTimeoutErr?.code, "timeout");
     assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
-    await new Promise((r) => setTimeout(r, 70));
+    await waitUntil(() => healthPingErr !== null, { label: "health ping slot admission timeout observed" });
     assert.equal(healthPingErr?.code, "timeout", "health ping times out in saturated WS queue");
     assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
     assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
@@ -9254,7 +9340,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     };
     core.startDaemonSync(syncCx);
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(
+      () =>
+        core.getDaemonStatus().status === "connected" &&
+        host.shared.get("keep.state")?.sessions?.["tb-woke-sparse"]?.primaryAttention?.kind === "woke",
+      { label: "QA-05 initial woke snapshot synced" }
+    );
 
     // QA-05: session carrying primaryAttention.kind="woke" is retained
     assert.equal(
@@ -9301,7 +9392,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }),
       },
     });
-    await new Promise((r) => setTimeout(r, 90));
+    await waitUntil(() => host.notifications.length >= 1, {
+      label: "QA-06 coalesce flush emitted sub-agent toast",
+    });
     assert.equal(host.notifications.length, 1, "QA-06: coalesce flush emits exactly one sub-agent toast");
     assert.equal(host.notifications[0].keep?.subAgent, true);
     assert.equal(host.notifications[0].keep?.status, "input");
@@ -11315,7 +11408,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           notify: () => {},
         };
         core.startDaemonSync(syncCxW);
-        await new Promise((r) => setTimeout(r, 40));
+        await waitUntil(() => snapCallsW >= 1 && core.getState().sessions?.["tb-gap"]?.title === "Initial Title", {
+          label: "Part W initial snapshot loaded",
+        });
         assert.equal(snapCallsW, 1, "Part W: initial snapshot loaded");
         assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Initial Title");
 
@@ -11350,7 +11445,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Skipped 11", revision: 12 }),
           },
         });
-        await new Promise((r) => setTimeout(r, 40));
+        await waitUntil(() => snapCallsW >= 2 && core.getState().sessions?.["tb-gap"]?.title === "Resynced At 12", {
+          label: "Part W immediate live seq gap resynced",
+        });
         assert.equal(snapCallsW, 2, "Part W: immediate live seq gap triggers full resync");
         assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 12");
 
@@ -11378,7 +11475,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             session: mkSessionView({ id: "tb-gap", spaceId: "sp-since", title: "Coalesced Gap 15", revision: 15 }),
           },
         });
-        await new Promise((r) => setTimeout(r, 90));
+        await waitUntil(() => snapCallsW >= 3 && core.getState().sessions?.["tb-gap"]?.title === "Resynced At 15", {
+          label: "Part W coalesced live seq gap resynced",
+        });
         assert.equal(snapCallsW, 3, "Part W: coalesced live seq gap triggers full resync");
         assert.equal(core.getState().sessions?.["tb-gap"]?.title, "Resynced At 15");
 
@@ -11814,4 +11913,570 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       Object.assign(d, savedState);
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Part Z: Release v0.11.1 QA contracts (QA-F1-01/02/04, QA-F2-01..07, QA-F2-04b)
+// ---------------------------------------------------------------------------
+{
+  // QA-F1-01: waitUntil positive + timeout contract
+  let polls = 0;
+  await waitUntil(
+    () => {
+      polls++;
+      return polls >= 3;
+    },
+    { timeoutMs: 200, intervalMs: 2, label: "qa-f1-01-positive" }
+  );
+  assert.equal(polls, 3, "QA-F1-01: waitUntil resolves when predicate becomes truthy");
+
+  await assert.rejects(
+    () => waitUntil(() => false, { timeoutMs: 20, intervalMs: 5, label: "qa-f1-01-timeout" }),
+    (err) => err instanceof Error && err.message.includes("qa-f1-01-timeout") && err.message.includes("20ms"),
+    "QA-F1-01: waitUntil rejects with label and timeoutMs on timeout"
+  );
+
+  // QA-F1-02: waitUntil rethrows predicate exception immediately (never swallows)
+  const tStartErr = Date.now();
+  await assert.rejects(
+    () =>
+      waitUntil(
+        () => {
+          throw new Error("qa-f1-02-sentinel");
+        },
+        { timeoutMs: 1500, intervalMs: 5, label: "qa-f1-02-rethrow" }
+      ),
+    (err) => err instanceof Error && err.message === "qa-f1-02-sentinel",
+    "QA-F1-02: waitUntil rethrows predicate exceptions immediately"
+  );
+  assert.ok(Date.now() - tStartErr < 200, "QA-F1-02: exception rethrown without waiting for timeoutMs");
+
+  // QA-F1-04: Coalesce timer +40ms jitter on clientMod.__sandbox.setTimeout (40..55ms) still passes with waitUntil
+  {
+    const origSandboxSetTimeout = clientMod.__sandbox.setTimeout;
+    const origWsF1 = host.wsMockActive;
+    const origRpcF1 = host.rpcHandler;
+    const savedStateF1 = JSON.parse(JSON.stringify(core.getState()));
+    try {
+      clientMod.__sandbox.setTimeout = (fn, ms, ...args) => {
+        const d = Number(ms) || 0;
+        const jittered = d >= 40 && d <= 55 ? d + 40 : d;
+        return origSandboxSetTimeout(fn, jittered, ...args);
+      };
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-f1",
+            machines: {
+              "local-f1": { head_seq: 1, sessions: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} },
+            },
+            peers: [],
+          };
+        }
+        return { ok: true };
+      };
+      const rev0 = core.readStateRev();
+      core.mutateState((d) => {
+        d.sessions["tb-f1-seed"] = mkSessionView({ id: "tb-f1-seed", spaceId: "sp-f1", title: "Seed" });
+      });
+      const revBeforeSync = core.readStateRev();
+      assert.ok(revBeforeSync >= rev0);
+      core.startDaemonSync();
+      await waitUntil(() => core.getDaemonStatus().status === "connected" && core.readStateRev() > revBeforeSync, {
+        label: "QA-F1-04 daemon connected",
+      });
+      host.pushWsEvent({
+        type: "event",
+        seq: 2,
+        core_id: "local-f1",
+        event: "session.upserted",
+        data: {
+          machine: null,
+          session: mkSessionView({ id: "tb-f1-live", spaceId: "sp-f1", title: "First Burst" }),
+        },
+      });
+      host.pushWsEvent({
+        type: "event",
+        seq: 3,
+        core_id: "local-f1",
+        event: "session.upserted",
+        data: {
+          machine: null,
+          session: mkSessionView({ id: "tb-f1-coalesced", spaceId: "sp-f1", title: "Coalesced Under Jitter" }),
+        },
+      });
+      await waitUntil(() => core.getState().sessions["tb-f1-coalesced"]?.title === "Coalesced Under Jitter", {
+        timeoutMs: 1500,
+        label: "QA-F1-04 coalesced event flushed under +40ms jitter",
+      });
+      assert.equal(core.getState().sessions["tb-f1-live"]?.title, "First Burst");
+      assert.equal(core.getState().sessions["tb-f1-coalesced"]?.title, "Coalesced Under Jitter");
+    } finally {
+      clientMod.__sandbox.setTimeout = origSandboxSetTimeout;
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = origWsF1;
+      host.rpcHandler = origRpcF1;
+      core.mutateState((d) => {
+        Object.assign(d, savedStateF1);
+      });
+    }
+  }
+
+  // QA-F2-01..07 & QA-F2-04b: Wire compaction & rehydration integrity contracts
+  {
+    const savedStateF2 = JSON.parse(JSON.stringify(core.getState()));
+    const savedSpacesF2 = [...host.spaces];
+    const savedPanesF2 = [...host.panes];
+    const savedTermsF2 = [...host.terminals];
+    const origWsF2 = host.wsMockActive;
+    const origRpcF2 = host.rpcHandler;
+    try {
+      // QA-F2-01: PrInfoRecord must not carry foreign key/folder/name in wire keep.state or rehydrated state
+      core.mutateState((d) => {
+        d.sessions["s-f2-active"] = mkSessionView({
+          id: "s-f2-active",
+          spaceId: "sp-f2",
+          shelf: "active",
+          snapshot: { cwd: "/tmp/f2-repo", branch: "feat/draft-false", agent: "claude", title: "F2 Active" },
+        });
+        d.prCache["local::/tmp/f2-repo::feat/draft-false"] = {
+          root: "/tmp/f2-repo",
+          branch: "feat/draft-false",
+          machine: null,
+          checkedAt: 0,
+          none: false,
+          state: "OPEN",
+          number: 101,
+          isDraft: false,
+        };
+        d.prCache["local::/tmp/f2-repo::feat/foreign"] = {
+          key: "foreign-key",
+          folder: "/tmp/foreign",
+          name: "foreign-name",
+          root: "/tmp/f2-repo",
+          branch: "feat/foreign",
+          state: "OPEN",
+          checkedAt: 123,
+          none: false,
+        };
+      });
+      const wireF2_01 = host.shared.get("keep.state");
+      const stateF2_01 = core.getState();
+      for (const pk of ["local::/tmp/f2-repo::feat/draft-false", "local::/tmp/f2-repo::feat/foreign"]) {
+        const wEntry = wireF2_01.prCache[pk];
+        const sEntry = stateF2_01.prCache[pk];
+        assert.ok(wEntry && sEntry, `QA-F2-01: ${pk} exists in wire and state`);
+        for (const badKey of ["key", "folder", "name"]) {
+          assert.equal(badKey in wEntry, false, `QA-F2-01: wire prCache[${pk}] omits foreign ${badKey}`);
+          assert.equal(badKey in sEntry, false, `QA-F2-01: state prCache[${pk}] omits foreign ${badKey}`);
+        }
+      }
+
+      // QA-F2-02: PrInfoRecord preserves isDraft:false, root, branch, checkedAt and never injects isDraft on none:true or isDraft:null
+      core.mutateState((d) => {
+        d.sessions["s-f2-none"] = mkSessionView({
+          id: "s-f2-none",
+          spaceId: "sp-f2",
+          shelf: "active",
+          snapshot: { cwd: "/tmp/f2-repo", branch: "feat/none-pr" },
+        });
+        d.prCache["local::/tmp/f2-repo::feat/none-pr"] = {
+          root: "/tmp/f2-repo",
+          branch: "feat/none-pr",
+          none: true,
+          checkedAt: 0,
+        };
+        d.prCache["local::/tmp/f2-repo::feat/draft-null"] = {
+          root: "/tmp/f2-repo",
+          branch: "feat/draft-null",
+          state: "OPEN",
+          isDraft: null,
+          checkedAt: 50,
+          none: false,
+        };
+        d.prCache["local::/tmp/f2-repo::feat/partial"] = {
+          number: 202,
+          state: "OPEN",
+        };
+      });
+      const stateF2_02 = core.getState();
+      const wireF2_02 = host.shared.get("keep.state");
+      const draftFalse = stateF2_02.prCache["local::/tmp/f2-repo::feat/draft-false"];
+      assert.strictEqual(draftFalse.isDraft, false, "QA-F2-02: isDraft: false preserved after compaction/rehydrate");
+      assert.strictEqual(wireF2_02.prCache["local::/tmp/f2-repo::feat/draft-false"].isDraft, false);
+      assert.strictEqual(draftFalse.root, "/tmp/f2-repo");
+      assert.strictEqual(draftFalse.branch, "feat/draft-false");
+      assert.strictEqual(draftFalse.checkedAt, 0);
+      assert.strictEqual(draftFalse.none, false);
+
+      const nonePr = stateF2_02.prCache["local::/tmp/f2-repo::feat/none-pr"];
+      assert.strictEqual(nonePr.none, true);
+      assert.equal("isDraft" in nonePr, false, "QA-F2-02: none:true entry must not inject isDraft");
+
+      const draftNull = stateF2_02.prCache["local::/tmp/f2-repo::feat/draft-null"];
+      assert.equal("isDraft" in draftNull, false, "QA-F2-02: isDraft:null must not inject isDraft:false");
+      assert.equal("isDraft" in wireF2_02.prCache["local::/tmp/f2-repo::feat/draft-null"], false);
+
+      const partialPr = stateF2_02.prCache["local::/tmp/f2-repo::feat/partial"];
+      assert.strictEqual(partialPr.root, "", "QA-F2-02: partial prCache normalizes root to ''");
+      assert.strictEqual(partialPr.branch, "", "QA-F2-02: partial prCache normalizes branch to ''");
+      assert.strictEqual(partialPr.checkedAt, 0, "QA-F2-02: partial prCache normalizes checkedAt to 0");
+      assert.equal("isDraft" in partialPr, false, "QA-F2-02: partial prCache does not inject isDraft");
+
+      // QA-F2-03: prCache drops unreferenced state:null and state:"" (matches hub.rs:260-265)
+      core.mutateState((d) => {
+        d.prCache["local::/tmp/f2-repo::unreferenced-null"] = {
+          root: "/tmp/f2-repo",
+          branch: "unreferenced-null",
+          state: null,
+          none: false,
+          checkedAt: 1,
+        };
+        d.prCache["local::/tmp/f2-repo::unreferenced-empty"] = {
+          root: "/tmp/f2-repo",
+          branch: "unreferenced-empty",
+          state: "",
+          none: false,
+          checkedAt: 1,
+        };
+      });
+      const wireF2_03 = host.shared.get("keep.state");
+      assert.equal(
+        wireF2_03.prCache["local::/tmp/f2-repo::unreferenced-null"],
+        undefined,
+        "QA-F2-03: unreferenced prCache entry with state:null is dropped"
+      );
+      assert.equal(
+        wireF2_03.prCache["local::/tmp/f2-repo::unreferenced-empty"],
+        undefined,
+        "QA-F2-03: unreferenced prCache entry with state:'' is dropped"
+      );
+
+      // QA-F2-04: SessionSnapshot omits foreign dirty/isWorktree/aheadCount and preserves all falsy 12 fields
+      core.mutateState((d) => {
+        d.sessions["s-f2-snap"] = mkSessionView({
+          id: "s-f2-snap",
+          spaceId: "sp-f2",
+          snapshot: {
+            agent: "",
+            machine: null,
+            transcriptId: "",
+            pendingTranscriptId: null,
+            transcriptFile: "",
+            transcriptFileExists: false,
+            cwd: "",
+            branch: null,
+            isScratch: false,
+            title: "",
+            capturedAt: 0,
+            dirty: true,
+            isWorktree: true,
+            aheadCount: 3,
+          },
+        });
+      });
+      const snapF2_04 = core.getState().sessions["s-f2-snap"].snapshot;
+      assert.equal("dirty" in snapF2_04, false, "QA-F2-04: snapshot omits foreign dirty");
+      assert.equal("isWorktree" in snapF2_04, false, "QA-F2-04: snapshot omits foreign isWorktree");
+      assert.equal("aheadCount" in snapF2_04, false, "QA-F2-04: snapshot omits foreign aheadCount");
+      assert.equal("tabId" in snapF2_04, false, "QA-F2-04: omitted tabId stays omitted");
+      assert.strictEqual(snapF2_04.agent, "");
+      assert.strictEqual(snapF2_04.machine, null);
+      assert.strictEqual(snapF2_04.transcriptId, "");
+      assert.strictEqual(snapF2_04.pendingTranscriptId, null);
+      assert.strictEqual(snapF2_04.transcriptFile, "");
+      assert.strictEqual(snapF2_04.transcriptFileExists, false);
+      assert.strictEqual(snapF2_04.cwd, "");
+      assert.strictEqual(snapF2_04.branch, null);
+      assert.strictEqual(snapF2_04.isScratch, false);
+      assert.strictEqual(snapF2_04.title, "");
+      assert.strictEqual(snapF2_04.capturedAt, 0);
+
+      // QA-F2-04b: resumeThread preserves fallbackSnapshot 8 fields over rehydrated defaults on sess.snapshot
+      const resumeRpcPayloads = [];
+      host.spaces = [
+        {
+          id: "sp-f2-res",
+          index: 1,
+          name: "f2-res",
+          folder: "/tmp/f2-res",
+          machine: null,
+          active: true,
+          tabs: [{ id: "tb-f2-res", index: 1, name: "F2 Resume", named: true, active: true, settled: false }],
+        },
+      ];
+      host.panes = [{ pane: "p-f2-res", tab: "tb-f2-res", mod: "keep-dormant", cwd: "/tmp/f2-res" }];
+      host.terminals = [];
+      core.mutateState((d) => {
+        d.sessions["tb-f2-res"] = mkSessionView({
+          id: "tb-f2-res",
+          spaceId: "sp-f2-res",
+          residency: "unloaded",
+          shelf: "settled",
+          title: "",
+          snapshot: {
+            tabId: "",
+            agent: "",
+            cwd: "/tmp/f2-res",
+            machine: null,
+            branch: null,
+            transcriptId: "",
+            pendingTranscriptId: null,
+            transcriptFile: "",
+            transcriptFileExists: false,
+            isScratch: false,
+            title: "",
+            capturedAt: 0,
+          },
+        });
+      });
+      let snapCallsF2 = 0;
+      let notifyCountF2 = 0;
+      let notifyAtSnapF2 = 0;
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        if (method === "state.snapshot") {
+          snapCallsF2++;
+          notifyAtSnapF2 = notifyCountF2;
+          return {
+            local_core_id: "local-f2",
+            machines: {
+              "local-f2": {
+                head_seq: 1,
+                projects: {},
+                sessions: {
+                  "tb-f2-res": core.getState().sessions["tb-f2-res"],
+                },
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "session.resume") {
+          resumeRpcPayloads.push(params);
+          return { resumed: true, session: mkSessionView({ id: "tb-f2-res", residency: "live" }) };
+        }
+        return { ok: true };
+      };
+      core.startDaemonSync({ notify: () => notifyCountF2++ });
+      await waitUntil(
+        () => core.getDaemonStatus().status === "connected" && snapCallsF2 > 0 && notifyCountF2 > notifyAtSnapF2,
+        { label: "QA-F2-04b daemon connected & snapshot synced" }
+      );
+      const resOkF2 = await core.resumeThread("tb-f2-res", {
+        tabId: "tb-f2-res",
+        agent: "claude",
+        cwd: "/tmp/fb-ignored",
+        branch: "feat/fb",
+        title: "Fallback Title",
+        transcriptId: "tx-f2-1",
+        pendingTranscriptId: "ptx-f2-2",
+        transcriptFile: "/tmp/tx-f2-1.jsonl",
+        transcriptFileExists: true,
+        isScratch: true,
+        capturedAt: 1700000123456,
+      });
+      assert.equal(resOkF2, true, "QA-F2-04b: resumeThread succeeds");
+      const sentFb = resumeRpcPayloads.at(-1)?.fallback_snapshot;
+      assert.ok(sentFb, "QA-F2-04b: fallback_snapshot sent");
+      assert.strictEqual(sentFb.cwd, "/tmp/f2-res", "QA-F2-04b: existing snapshot.cwd wins over fallbackSnapshot");
+      assert.strictEqual(sentFb.agent, "claude", "QA-F2-04b: fallback agent preserved over rehydrated default");
+      assert.strictEqual(sentFb.transcriptId, "tx-f2-1", "QA-F2-04b: fallback transcriptId preserved");
+      assert.strictEqual(sentFb.pendingTranscriptId, "ptx-f2-2", "QA-F2-04b: fallback pendingTranscriptId preserved");
+      assert.strictEqual(sentFb.transcriptFile, "/tmp/tx-f2-1.jsonl", "QA-F2-04b: fallback transcriptFile preserved");
+      assert.strictEqual(sentFb.transcriptFileExists, true, "QA-F2-04b: fallback transcriptFileExists preserved");
+      assert.strictEqual(sentFb.isScratch, true, "QA-F2-04b: fallback isScratch preserved");
+      assert.strictEqual(sentFb.branch, "feat/fb", "QA-F2-04b: fallback branch preserved");
+      assert.strictEqual(sentFb.title, "Fallback Title", "QA-F2-04b: fallback title preserved");
+      assert.strictEqual(sentFb.capturedAt, 1700000123456, "QA-F2-04b: fallback capturedAt preserved");
+      core.stopDaemonSync({ disconnect: true });
+
+      // QA-F2-05: SessionView revision:0/liveEpoch:0 omitted on wire & restored, highestStatusKind/Msg preserved, children/guards not shared
+      core.mutateState((d) => {
+        d.sessions["s-f2-zero-1"] = {
+          spaceId: "sp-f2",
+          title: "Zero 1",
+          titleSource: "auto",
+          shelf: "active",
+          residency: "live",
+          ownActivity: "idle",
+          effectiveActivity: "idle",
+          revision: 0,
+          liveEpoch: 0,
+        };
+        d.sessions["s-f2-zero-2"] = {
+          spaceId: "sp-f2",
+          title: "Zero 2",
+          titleSource: "auto",
+          shelf: "active",
+          residency: "live",
+          ownActivity: "idle",
+          effectiveActivity: "idle",
+          revision: 0,
+          liveEpoch: 0,
+        };
+        d.sessions["s-f2-rollup-msg"] = mkSessionView({
+          id: "s-f2-rollup-msg",
+          spaceId: "sp-f2",
+          children: {
+            total: 0,
+            working: 0,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            highestStatus: "idle",
+            highestStatusKind: "progress",
+            highestStatusMsg: "Indexing workspace",
+            hasActive: false,
+            hasCrossProject: false,
+            items: [],
+          },
+        });
+      });
+      const wireF2_05 = host.shared.get("keep.state");
+      const stateF2_05 = core.getState();
+      assert.equal("revision" in wireF2_05.sessions["s-f2-zero-1"], false, "QA-F2-05: wire omits revision:0");
+      assert.equal("liveEpoch" in wireF2_05.sessions["s-f2-zero-1"], false, "QA-F2-05: wire omits liveEpoch:0");
+      assert.strictEqual(stateF2_05.sessions["s-f2-zero-1"].id, "s-f2-zero-1", "QA-F2-05: id restored from map key");
+      assert.strictEqual(stateF2_05.sessions["s-f2-zero-1"].revision, 0, "QA-F2-05: revision:0 restored");
+      assert.strictEqual(stateF2_05.sessions["s-f2-zero-1"].liveEpoch, 0, "QA-F2-05: liveEpoch:0 restored");
+      assert.notStrictEqual(
+        stateF2_05.sessions["s-f2-zero-1"].children,
+        stateF2_05.sessions["s-f2-zero-2"].children,
+        "QA-F2-05: default children objects are not shared across sessions"
+      );
+      assert.notStrictEqual(
+        stateF2_05.sessions["s-f2-zero-1"].children.items,
+        stateF2_05.sessions["s-f2-zero-2"].children.items,
+        "QA-F2-05: default children.items arrays are not shared across sessions"
+      );
+      assert.notStrictEqual(
+        stateF2_05.sessions["s-f2-zero-1"].guards,
+        stateF2_05.sessions["s-f2-zero-2"].guards,
+        "QA-F2-05: default guards objects are not shared across sessions"
+      );
+      assert.ok(
+        "children" in wireF2_05.sessions["s-f2-rollup-msg"],
+        "QA-F2-05: children with highestStatusKind/highestStatusMsg is not dropped as default"
+      );
+      assert.strictEqual(stateF2_05.sessions["s-f2-rollup-msg"].children.highestStatusKind, "progress");
+      assert.strictEqual(stateF2_05.sessions["s-f2-rollup-msg"].children.highestStatusMsg, "Indexing workspace");
+
+      // QA-F2-06: GitInfoRecord preserves root:"", cwd:"", checkedAt:0, isGit:false, and omits isGit on partial fixtures
+      core.mutateState((d) => {
+        d.sessions["s-f2-git-cwd"] = mkSessionView({
+          id: "s-f2-git-cwd",
+          spaceId: "sp-f2",
+          shelf: "active",
+          snapshot: { cwd: "/tmp/f2-nongit" },
+        });
+        d.gitCache["local::/tmp/f2-nongit"] = {
+          cwd: "/tmp/f2-nongit",
+          root: "",
+          checkedAt: 0,
+          isGit: false,
+        };
+        d.gitCache["local::/tmp/f2-empty-cwd"] = {
+          cwd: "",
+          root: "",
+          checkedAt: 0,
+          isGit: true,
+        };
+        d.gitCache["local::/tmp/f2-partial-git"] = {
+          cwd: "/tmp/f2-partial-git",
+          branch: "main",
+          isGit: true,
+        };
+        d.gitCache["local::/tmp/f2-partial-no-isgit"] = {
+          cwd: "/tmp/f2-nongit",
+          branch: "dev",
+        };
+      });
+      const stateF2_06 = core.getState();
+      const nonGit = stateF2_06.gitCache["local::/tmp/f2-nongit"];
+      assert.strictEqual(nonGit.root, "");
+      assert.strictEqual(nonGit.checkedAt, 0);
+      assert.strictEqual(nonGit.isGit, false);
+      const emptyCwd = stateF2_06.gitCache["local::/tmp/f2-empty-cwd"];
+      assert.strictEqual(emptyCwd.cwd, "");
+      assert.strictEqual(emptyCwd.root, "");
+      assert.strictEqual(emptyCwd.checkedAt, 0);
+      assert.strictEqual(emptyCwd.isGit, true);
+      const partialNoIsGit = stateF2_06.gitCache["local::/tmp/f2-partial-no-isgit"];
+      assert.equal("isGit" in partialNoIsGit, false, "QA-F2-06: partial fixture without isGit does not inject isGit");
+
+      // QA-F2-07 (healthy control): ProjectMeta, TrackedPr, trackedPrs:[], and no-op 0-write
+      core.mutateState((d) => {
+        d.projects["local::/tmp/f2-proj"] = {
+          key: "local::/tmp/f2-proj",
+          folder: "/tmp/f2-proj",
+          name: "f2-proj",
+          customName: false,
+          sortOrder: 0,
+          createdAt: 0,
+          updatedAt: 0,
+          archivedAt: null,
+        };
+        d.sessions["s-f2-tpr"] = mkSessionView({
+          id: "s-f2-tpr",
+          spaceId: "sp-f2",
+          shelf: "active",
+          trackedPrs: [
+            {
+              repo: "github.com/o/r",
+              branch: "feat/tpr",
+              number: 77,
+              state: "OPEN",
+              title: "TPR Title",
+              isDraft: false,
+              additions: 10,
+              deletions: 2,
+              lastPushedAt: 1700000009000,
+              causedSettleAt: null,
+            },
+          ],
+        });
+        d.sessions["s-f2-tpr-empty"] = mkSessionView({
+          id: "s-f2-tpr-empty",
+          spaceId: "sp-f2",
+          shelf: "active",
+          trackedPrs: [],
+        });
+      });
+      const stateF2_07 = core.getState();
+      assert.strictEqual(stateF2_07.projects["local::/tmp/f2-proj"].name, "f2-proj");
+      assert.strictEqual(stateF2_07.projects["local::/tmp/f2-proj"].sortOrder, 0);
+      assert.strictEqual(stateF2_07.sessions["s-f2-tpr"].trackedPrs[0].lastPushedAt, 1700000009000);
+      assert.deepEqual(stateF2_07.sessions["s-f2-tpr-empty"].trackedPrs, []);
+
+      core.batchMutateCache({
+        gitUpdates: { "local::/tmp/f2-noop": { cwd: "/tmp/f2-noop", root: "", checkedAt: 0, isGit: true } },
+      });
+      let writesF2_07 = 0;
+      const origSetF2_07 = host.shared.set.bind(host.shared);
+      host.shared.set = (k, v) => {
+        if (k === "keep.state") writesF2_07++;
+        return origSetF2_07(k, v);
+      };
+      core.batchMutateCache({
+        gitUpdates: { "local::/tmp/f2-noop": { cwd: "/tmp/f2-noop", root: "", checkedAt: 0, isGit: true } },
+      });
+      host.shared.set = origSetF2_07;
+      assert.equal(writesF2_07, 0, "QA-F2-07: no-op batchMutateCache performs 0 keep.state writes");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = origWsF2;
+      host.rpcHandler = origRpcF2;
+      host.spaces = savedSpacesF2;
+      host.panes = savedPanesF2;
+      host.terminals = savedTermsF2;
+      core.mutateState((d) => {
+        Object.assign(d, savedStateF2);
+      });
+    }
+  }
+  console.log("PASS Part Z: Release v0.11.1 QA contracts (QA-F1-01..04, QA-F2-01..07)");
 }

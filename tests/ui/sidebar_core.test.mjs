@@ -32,6 +32,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     // --- (4) keep-sidebar: search filter + escape + submit, filter popup toggle, add proj/thread (non-modal), hover row, collapsible sections ---
     {
       const { view, cx } = mountView("keep-sidebar");
+      // QA-F3-01: mountView("keep-sidebar") initializes all press-state fields to null
+      assert.strictEqual(view._filterPress, null, "keep-sidebar initializes _filterPress to null");
+      assert.strictEqual(view._snoozePress, null, "keep-sidebar initializes _snoozePress to null");
+      assert.strictEqual(view._projMenuPress, null, "keep-sidebar initializes _projMenuPress to null");
       const getTree = () => view.render(cx);
 
       // Check shortcut tooltips built via buildShortcutMap()

@@ -301,6 +301,7 @@ export interface TrackedPr {
   isDraft?: boolean;
   additions?: number;
   deletions?: number;
+  lastPushedAt?: number;
   causedSettleAt?: number | null;
 }
 
@@ -537,6 +538,46 @@ export interface SnoozePreset {
 }
 
 export type ProjectMeta = Record<string, any>;
+
+export interface GitInfoRecord {
+  cwd: string;
+  canonicalCwd?: string | null;
+  machine?: string | null;
+  checkedAt: number;
+  isGit: boolean;
+  root: string;
+  commonDir?: string | null;
+  branch?: string | null;
+  isWorktree: boolean;
+  dirty: boolean;
+  aheadCount: number;
+  aheadKnown: boolean;
+  repoIdentity?: string | null;
+  remoteUrl?: string | null;
+  remoteForge?: string | null;
+  remoteSlug?: string | null;
+  defaultBranch?: string | null;
+  [key: string]: any;
+}
+
+export interface PrInfoRecord {
+  root: string;
+  branch: string;
+  machine?: string | null;
+  checkedAt: number;
+  none: boolean;
+  number?: number | null;
+  title?: string | null;
+  url?: string | null;
+  state?: string | null;
+  isDraft?: boolean | null;
+  headRefName?: string | null;
+  baseRefName?: string | null;
+  additions?: number | null;
+  deletions?: number | null;
+  [key: string]: any;
+}
+
 export type KeepState = {
   sessions: Record<string, SessionView>;
   projects: Record<string, ProjectMeta>;

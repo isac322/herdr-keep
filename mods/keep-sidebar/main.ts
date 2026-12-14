@@ -364,6 +364,7 @@ export default class KeepSidebar extends View {
     this._workTickAt = 0;
     this._waitingRows = [];
     this._filterPress = null;
+    this._snoozePress = null;
     this._projMenuPress = null;
     this._modelCache = null;
     this._syncedOrderedAddrs = null;
