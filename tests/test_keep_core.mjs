@@ -8317,6 +8317,105 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   await new Promise((r) => setTimeout(r, 110));
   assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
 
+  // Sequenced batch commit/mid-batch failure rolls back _lastSeqByCore and forces full resync instead of skipping lost seqs
+  {
+    await new Promise((r) => setTimeout(r, 70));
+    const seqBase = snapDelayCalls;
+    // Event 1 opens coalesce window cleanly and advances _lastSeqByCore to seqBase + 1
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqBase + 1,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Committed Pre-Abort" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(core.getState().sessions["tb-q"]?.title, "Committed Pre-Abort");
+
+    // Case A: exception thrown inside withStateBatch after seqBase + 2 was applied discards draft, rolls back cursor, and resyncs
+    const snapsBeforeMidAbort = snapDelayCalls;
+    const origSpacesDescA = Object.getOwnPropertyDescriptor(host, "spaces");
+    const savedSpacesA = host.spaces;
+    let midBatchThrew = false;
+    Object.defineProperty(host, "spaces", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (!midBatchThrew) {
+          midBatchThrew = true;
+          throw new Error("mid-batch boom");
+        }
+        return savedSpacesA;
+      },
+    });
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqBase + 2,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Aborted Mid-Batch" }) },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    if (origSpacesDescA) Object.defineProperty(host, "spaces", origSpacesDescA);
+    assert.ok(midBatchThrew, "mid-batch exception triggered inside withStateBatch");
+    assert.ok(
+      snapDelayCalls > snapsBeforeMidAbort,
+      "mid-batch abort after sequenced event triggers full snapshot resync"
+    );
+    assert.equal(
+      core.getState().sessions["tb-q"]?.title,
+      "Q Thread",
+      "full resync restores authoritative title after mid-batch abort"
+    );
+
+    // Case B: throw during shared.set commit after seq advances rolls back _lastSeqByCore and resyncs
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterA = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterA + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Coalesce Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforeCommitErr = snapDelayCalls;
+    const prevSetForCommitErr = host.shared.set.bind(host.shared);
+    let threwOnce = false;
+    host.shared.set = (k, v) => {
+      if (k === "keep.state" && !threwOnce) {
+        threwOnce = true;
+        throw new Error("simulated keep.state write error");
+      }
+      return prevSetForCommitErr(k, v);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterA + 2,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Uncommitted Next Seq" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.set = prevSetForCommitErr;
+    assert.ok(threwOnce, "simulated commit error fired during coalesce batch");
+    assert.ok(
+      snapDelayCalls > snapsBeforeCommitErr,
+      "commit failure after sequenced event forces full snapshot resync"
+    );
+    assert.equal(
+      core.getState().sessions["tb-q"]?.title,
+      "Q Thread",
+      "post-commit-failure resync keeps state consistent"
+    );
+  }
+
   const storedRaw = host.shared.get("keep.state");
   assert.ok(Number(storedRaw?._rev) > 0, "keep.state embeds monotonic _rev");
   assert.equal(core.readStateRev(), Number(storedRaw._rev), "readStateRev returns embedded _rev");

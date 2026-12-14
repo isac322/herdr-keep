@@ -3493,6 +3493,7 @@ let _livePendingCx: KeepCx | Record<string, any> | null = null;
 let _stateBatchDepth = 0;
 let _stateBatchDraft: KeepDomainState | null = null;
 let _stateBatchDirty = false;
+let _stateBatchCommitPending = false;
 let _cachedStateRev = 0;
 let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
@@ -6270,6 +6271,14 @@ async function syncSnapshotFromDaemon(
   if (!_daemonClient || !_daemonClient.isConnected()) return;
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
   _daemonSnapshotPromise = (async () => {
+    if (_stateBatchDepth > 0 || _stateBatchDraft !== null || _stateBatchCommitPending) {
+      _stateBatchDepth = 0;
+      _stateBatchDraft = null;
+      _stateBatchDirty = false;
+      _stateBatchCommitPending = false;
+      _lastSeqByCore.clear();
+      forceFull = true;
+    }
     _syncBuffering = true;
     _bufferedSyncEvents = [];
     try {
@@ -6324,7 +6333,7 @@ async function syncSnapshotFromDaemon(
                   d.machines = deltaRes.machines;
                 });
               }
-            });
+            }, cx);
             _syncedMachines.add("local");
             didDeltaLocal = true;
           } else if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
@@ -6434,7 +6443,7 @@ async function syncSnapshotFromDaemon(
           else if (ev.event === "session.removed") applySessionRemovedEvent(ev);
           else applyStatePatchEvent(ev);
         }
-      });
+      }, cx);
       if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
         const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (resyncSnap) applyServerFullSnapshot(resyncSnap);
@@ -6602,6 +6611,19 @@ function applySingleLiveBurstEvent(ev: KeepRpcEvent, cx: KeepCx | Record<string,
   void cx;
 }
 
+function recoverInterruptedStateBatch(cx: KeepCx | Record<string, any> | null = null): boolean {
+  if (_stateBatchDepth === 0 && _stateBatchDraft === null && !_stateBatchCommitPending) {
+    return false;
+  }
+  _stateBatchDepth = 0;
+  _stateBatchDraft = null;
+  _stateBatchDirty = false;
+  _stateBatchCommitPending = false;
+  _lastSeqByCore.clear();
+  triggerLiveGapResync(cx);
+  return true;
+}
+
 function flushLiveCoalesceQueue(): void {
   _liveCoalesceCancel = null;
   if (_livePendingEvents.length === 0) return;
@@ -6609,6 +6631,7 @@ function flushLiveCoalesceQueue(): void {
   const cx = _livePendingCx;
   _livePendingEvents = [];
   _livePendingCx = null;
+  if (recoverInterruptedStateBatch(cx)) return;
   // Keep only the latest unsequenced `session.upserted` per (core_id, machine, tab_id),
   // stopping if `session.removed` or a sequenced mutation intervenes.
   const compacted: KeepRpcEvent[] = [];
@@ -6651,19 +6674,24 @@ function flushLiveCoalesceQueue(): void {
     if (!dropEv) compacted.push(ev);
   }
   let gapDetected = false;
-  withStateBatch(() => {
-    for (const ev of compacted) {
-      const seqStatus = checkLiveSeqGap(ev);
-      if (seqStatus === "skip") continue;
-      if (seqStatus === "gap") {
-        gapDetected = true;
-        break;
+  let commitErrored = false;
+  try {
+    withStateBatch(() => {
+      for (const ev of compacted) {
+        const seqStatus = checkLiveSeqGap(ev);
+        if (seqStatus === "skip") continue;
+        if (seqStatus === "gap") {
+          gapDetected = true;
+          break;
+        }
+        applySingleLiveBurstEvent(ev, cx);
       }
-      applySingleLiveBurstEvent(ev, cx);
-    }
-  });
-  if (gapDetected) {
-    triggerLiveGapResync(cx);
+    }, cx);
+  } catch {
+    commitErrored = true;
+  }
+  if (gapDetected || commitErrored) {
+    if (gapDetected) triggerLiveGapResync(cx);
     return;
   }
   _liveCoalesceWindowUntil = Date.now() + LIVE_COALESCE_WINDOW_MS;
@@ -6826,6 +6854,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         flushLiveCoalesceQueue();
         return;
       }
+      if (recoverInterruptedStateBatch(cx)) return;
       const seqStatus = checkLiveSeqGap(ev);
       if (seqStatus === "skip") return;
       if (seqStatus === "gap") {
@@ -6891,6 +6920,7 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _stateBatchDepth = 0;
   _stateBatchDraft = null;
   _stateBatchDirty = false;
+  _stateBatchCommitPending = false;
   _cachedStateRev = 0;
   _cachedDomainState = null;
   _lastWrittenStateJson = null;
@@ -7728,12 +7758,15 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   setShared("keep.state", { ...lightState, _rev: nextRev });
 }
 
-function withStateBatch(fn: () => void): void {
-  // Top-level sync boundaries own `withStateBatch`; clear any orphaned batch state
-  // left by an aborted turn (e.g., QuickJS watchdog `interrupted` skipping `finally`).
-  _stateBatchDepth = 0;
-  _stateBatchDraft = null;
-  _stateBatchDirty = false;
+function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null = null): void {
+  // Top-level sync boundaries own `withStateBatch`. If a prior turn aborted mid-batch
+  // (e.g., QuickJS watchdog `interrupted` skipping `finally`), it may have already
+  // advanced `_lastSeqByCore`; invalidate cursors and trigger a full resync instead of
+  // silently accepting subsequent events or delta-syncing past dropped updates.
+  if (recoverInterruptedStateBatch(cx)) {
+    return;
+  }
+  const seqBefore = new Map(_lastSeqByCore);
   const raw = rawDomainState();
   _stateBatchDraft = {
     sessions: cloneSessionsMap(raw.sessions),
@@ -7745,20 +7778,40 @@ function withStateBatch(fn: () => void): void {
     machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
     activeHandoffs: cloneShallowMap(raw.activeHandoffs),
   };
+  _stateBatchDirty = false;
   _stateBatchDepth = 1;
   let finished: KeepDomainState | null = null;
   let dirty = false;
+  let completed = false;
   try {
     fn();
+    completed = true;
   } finally {
     finished = _stateBatchDraft;
     dirty = _stateBatchDirty;
     _stateBatchDepth = 0;
     _stateBatchDraft = null;
     _stateBatchDirty = false;
+    if (!completed) {
+      _lastSeqByCore.clear();
+      for (const [k, v] of seqBefore) _lastSeqByCore.set(k, v);
+      if (dirty) {
+        triggerLiveGapResync(cx);
+      }
+    }
   }
-  if (finished && dirty) {
-    commitDomainStateToShared(sanitizeDomainStateShape(finished));
+  if (completed && finished && dirty) {
+    _stateBatchCommitPending = true;
+    try {
+      commitDomainStateToShared(sanitizeDomainStateShape(finished));
+    } catch (err) {
+      _lastSeqByCore.clear();
+      for (const [k, v] of seqBefore) _lastSeqByCore.set(k, v);
+      triggerLiveGapResync(cx);
+      throw err;
+    } finally {
+      _stateBatchCommitPending = false;
+    }
   }
 }
 
