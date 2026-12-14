@@ -7337,6 +7337,8 @@ function isDefaultChildrenRollup(c: any): boolean {
     !c.hasActive &&
     !c.hasCrossProject &&
     (!c.highestStatus || c.highestStatus === "idle") &&
+    !c.highestStatusKind &&
+    !c.highestStatusMsg &&
     (!Array.isArray(c.items) || c.items.length === 0)
   );
 }
@@ -7364,8 +7366,11 @@ function rehydrateSessionMap(raw: any): Record<string, SessionView> {
     const s = sess as Record<string, any>;
     const next: Record<string, any> = {
       ...s,
+      id: s.id ?? id,
       spaceId: s.spaceId ?? "",
       machine: s.machine ?? null,
+      revision: Number(s.revision) || 0,
+      liveEpoch: Number(s.liveEpoch) || 0,
       title: s.title ?? "",
       titleSource: s.titleSource === "manual" ? "manual" : "auto",
       jsonlTitle: s.jsonlTitle ?? "",
@@ -7389,21 +7394,32 @@ function rehydrateSessionMap(raw: any): Record<string, SessionView> {
       children:
         s.children && typeof s.children === "object"
           ? { ...EMPTY_CHILDREN_ROLLUP, ...s.children, items: Array.isArray(s.children.items) ? s.children.items : [] }
-          : EMPTY_CHILDREN_ROLLUP,
+          : { ...EMPTY_CHILDREN_ROLLUP, items: [] },
       recentFailedChildren: Array.isArray(s.recentFailedChildren) ? s.recentFailedChildren : [],
       guards:
-        s.guards && typeof s.guards === "object" ? { ...EMPTY_SESSION_GUARDS, ...s.guards } : EMPTY_SESSION_GUARDS,
+        s.guards && typeof s.guards === "object"
+          ? { ...EMPTY_SESSION_GUARDS, ...s.guards }
+          : { ...EMPTY_SESSION_GUARDS },
       handoffLineage: s.handoffLineage ?? null,
       handoffBanner: s.handoffBanner ?? null,
     };
     if (s.snapshot && typeof s.snapshot === "object") {
       const snap = s.snapshot as Record<string, any>;
+      const { dirty: _dirty, isWorktree: _isWorktree, aheadCount: _aheadCount, ...snapRest } = snap;
       next.snapshot = {
-        ...snap,
+        ...snapRest,
+        ...(snap.tabId !== undefined ? { tabId: snap.tabId } : {}),
+        agent: snap.agent ?? "",
         machine: snap.machine ?? null,
-        dirty: Boolean(snap.dirty),
-        isWorktree: Boolean(snap.isWorktree),
-        aheadCount: Number(snap.aheadCount) || 0,
+        transcriptId: snap.transcriptId ?? "",
+        pendingTranscriptId: snap.pendingTranscriptId ?? null,
+        transcriptFile: snap.transcriptFile ?? "",
+        transcriptFileExists: Boolean(snap.transcriptFileExists),
+        cwd: snap.cwd ?? "",
+        branch: snap.branch ?? null,
+        isScratch: Boolean(snap.isScratch),
+        title: snap.title ?? "",
+        capturedAt: Number(snap.capturedAt) || 0,
       };
     }
     if (Array.isArray(s.trackedPrs)) {
@@ -7466,7 +7482,10 @@ function rehydrateGitCacheMap(raw: any): Record<string, any> {
     const g = gi as Record<string, any>;
     out[k] = {
       ...g,
+      cwd: g.cwd ?? "",
       machine: g.machine ?? null,
+      checkedAt: Number(g.checkedAt) || 0,
+      root: g.root ?? "",
       isWorktree: Boolean(g.isWorktree),
       dirty: Boolean(g.dirty),
       aheadCount: Number(g.aheadCount) || 0,
@@ -7485,13 +7504,15 @@ function rehydratePrCacheMap(raw: any): Record<string, any> {
       continue;
     }
     const p = pr as Record<string, any>;
+    const { key: _k, folder: _f, name: _n, isDraft: _rawIsDraft, ...rest } = p;
     out[k] = {
-      ...p,
-      key: p.key ?? k,
-      folder: p.folder ?? "",
-      name: p.name ?? "",
-      machine: p.machine ?? null,
-      none: Boolean(p.none),
+      ...rest,
+      root: rest.root ?? "",
+      branch: rest.branch ?? "",
+      machine: rest.machine ?? null,
+      checkedAt: Number(rest.checkedAt) || 0,
+      none: Boolean(rest.none),
+      ...(typeof p.isDraft === "boolean" ? { isDraft: p.isDraft } : {}),
     };
   }
   return out;
@@ -7626,7 +7647,8 @@ function compactSessionsForShared(sessions: Record<string, SessionView>): Record
       if (
         (v === false &&
           (k === "settledWhileWorking" || k === "isWorkingEffective" || k === "hasBusyPane" || k === "unread")) ||
-        (v === 0 && (k === "seenTurn" || k === "lastTurn" || k === "turnStarts" || k === "revision")) ||
+        (v === 0 &&
+          (k === "seenTurn" || k === "lastTurn" || k === "turnStarts" || k === "revision" || k === "liveEpoch")) ||
         (v === "" && (k === "jsonlTitle" || k === "spaceId" || k === "title"))
       ) {
         continue;
@@ -7698,13 +7720,13 @@ function compactDomainStateForShared(cleanState: KeepDomainState): KeepDomainSta
     if (!pr || typeof pr !== "object") continue;
     const stateUpper = typeof pr.state === "string" ? pr.state.toUpperCase() : "";
     const branch = typeof pr.branch === "string" ? pr.branch.trim() : "";
-    const isKeepOpen = !pr.none && stateUpper !== "MERGED" && stateUpper !== "CLOSED";
+    const isKeepOpen = !pr.none && stateUpper === "OPEN";
     if (!isKeepOpen && (!branch || !activeBranches.has(branch))) {
       continue;
     }
     const wirePr: Record<string, unknown> = {};
     for (const [pk, pv] of Object.entries(pr as Record<string, unknown>)) {
-      if (pv === null || pv === undefined || pv === false || pv === "") continue;
+      if (pv === null || pv === undefined || (pv === false && pk !== "isDraft") || pv === "") continue;
       wirePr[pk] = pv;
     }
     prCache[k] = wirePr;
@@ -13722,13 +13744,23 @@ export async function resumeThread(
   ) as any;
   const machine: string | null =
     sess?.machine ?? sess?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
+  const sSnap = sess?.snapshot;
+  const fb = fallbackSnapshot;
   const mergedSnapshot = {
-    ...(fallbackSnapshot || {}),
-    ...(sess?.snapshot || {}),
-    cwd: sess?.snapshot?.cwd || fallbackSnapshot?.cwd || spFallback?.folder || "",
+    ...(fb || {}),
+    ...(sSnap || {}),
+    tabId: sSnap?.tabId || fb?.tabId || wireTabIdForMachine(metaKey, machine),
+    agent: sSnap?.agent || fb?.agent || "",
+    cwd: sSnap?.cwd || fb?.cwd || spFallback?.folder || "",
     machine,
-    branch: sess?.snapshot?.branch || fallbackSnapshot?.branch || spFallback?.branch || null,
-    title: sess?.snapshot?.title || sess?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
+    branch: sSnap?.branch || fb?.branch || spFallback?.branch || null,
+    transcriptId: sSnap?.transcriptId || fb?.transcriptId || "",
+    pendingTranscriptId: sSnap?.pendingTranscriptId || fb?.pendingTranscriptId || null,
+    transcriptFile: sSnap?.transcriptFile || fb?.transcriptFile || "",
+    transcriptFileExists: Boolean(sSnap?.transcriptFileExists || fb?.transcriptFileExists),
+    isScratch: Boolean(sSnap?.isScratch || fb?.isScratch),
+    title: sSnap?.title || sess?.title || fb?.title || spFallback?.name || "Thread",
+    capturedAt: Number(sSnap?.capturedAt) || Number(fb?.capturedAt) || 0,
   };
   const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0] || null;
 
