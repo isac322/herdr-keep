@@ -441,8 +441,12 @@ export function getActiveFrameSnapshot(): FrameSnapshot | null {
  * of a single synchronous UI render pass. Re-entrant: nested calls share the outer snapshot.
  */
 export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
-  if (_frameSnap !== null) return fn();
-  _frameSnap = {
+  if (!scope && _frameSnap !== null) return fn();
+  // Scoped root renders always begin a fresh frame so a prior QuickJS watchdog
+  // `interrupted` abort (which skips JS `finally`) cannot poison `_frameSnap` or `_qaFrame`.
+  _qaFrame = null;
+  _frameSnap = null;
+  const nextSnap: FrameSnapshot = {
     shared: new Map<string, unknown>(),
     hasHostSettings: false,
     hostSettings: null,
@@ -453,31 +457,36 @@ export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
     raw: {},
     core: {},
   };
-  const slot = scope ? (_qaSlots.get(scope) ?? null) : null;
   let activeSession: QaBridgeSessionLike | null = null;
   let t0 = 0;
-  if (slot && !slot.closed && !(typeof checking === "function" && checking())) {
-    if (!slot.session && !slot.loading && !slot.missing) {
-      if (slot.opts.qaTransport || frameShared("keep.ui_bridge.enabled") === true) {
-        startQaSessionLoad(slot);
+  try {
+    _frameSnap = nextSnap;
+    const slot = scope ? (_qaSlots.get(scope) ?? null) : null;
+    if (slot && !slot.closed && !(typeof checking === "function" && checking())) {
+      if (!slot.session && !slot.loading && !slot.missing) {
+        if (slot.opts.qaTransport || frameShared("keep.ui_bridge.enabled") === true) {
+          startQaSessionLoad(slot);
+        }
+      }
+      activeSession = slot.session;
+      if (activeSession) {
+        t0 = qaNowMs();
+        activeSession.beginFrame();
+        _qaFrame = activeSession.collector;
       }
     }
-    activeSession = slot.session;
-    if (activeSession) {
-      t0 = qaNowMs();
-      activeSession.beginFrame();
-      _qaFrame = activeSession.collector;
-    }
-  }
-  try {
     return fn();
   } finally {
-    if (activeSession) {
-      _qaFrame = null;
-      const elapsedMs = Math.max(0, qaNowMs() - t0);
-      activeSession.endFrame(elapsedMs);
-    }
+    _qaFrame = null;
     _frameSnap = null;
+    if (activeSession) {
+      try {
+        const elapsedMs = Math.max(0, qaNowMs() - t0);
+        activeSession.endFrame(elapsedMs);
+      } catch {
+        // Ensure frame cleanup completes even if QA instrumentation throws.
+      }
+    }
   }
 }
 

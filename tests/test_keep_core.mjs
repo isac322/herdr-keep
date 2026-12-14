@@ -8317,6 +8317,181 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   await new Promise((r) => setTimeout(r, 110));
   assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
 
+  // Sequenced batch commit/mid-batch failure rolls back _lastSeqByCore and forces full resync instead of skipping lost seqs
+  {
+    await new Promise((r) => setTimeout(r, 70));
+    const seqBase = snapDelayCalls;
+    // Event 1 opens coalesce window cleanly and advances _lastSeqByCore to seqBase + 1
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqBase + 1,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Committed Pre-Abort" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(core.getState().sessions["tb-q"]?.title, "Committed Pre-Abort");
+
+    // Case A: exception thrown inside withStateBatch after seqBase + 2 was applied discards draft, rolls back cursor, and resyncs
+    const snapsBeforeMidAbort = snapDelayCalls;
+    const origSpacesDescA = Object.getOwnPropertyDescriptor(host, "spaces");
+    const savedSpacesA = host.spaces;
+    let midBatchThrew = false;
+    Object.defineProperty(host, "spaces", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (!midBatchThrew) {
+          midBatchThrew = true;
+          throw new Error("mid-batch boom");
+        }
+        return savedSpacesA;
+      },
+    });
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqBase + 2,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Aborted Mid-Batch" }) },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    if (origSpacesDescA) Object.defineProperty(host, "spaces", origSpacesDescA);
+    assert.ok(midBatchThrew, "mid-batch exception triggered inside withStateBatch");
+    assert.ok(
+      snapDelayCalls > snapsBeforeMidAbort,
+      "mid-batch abort after sequenced event triggers full snapshot resync"
+    );
+    assert.equal(
+      core.getState().sessions["tb-q"]?.title,
+      "Q Thread",
+      "full resync restores authoritative title after mid-batch abort"
+    );
+
+    // Case B: throw during shared.set commit after seq advances rolls back _lastSeqByCore and resyncs
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterA = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterA + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Coalesce Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforeCommitErr = snapDelayCalls;
+    const prevSetForCommitErr = host.shared.set.bind(host.shared);
+    let threwOnce = false;
+    host.shared.set = (k, v) => {
+      if (k === "keep.state" && !threwOnce) {
+        threwOnce = true;
+        throw new Error("simulated keep.state write error");
+      }
+      return prevSetForCommitErr(k, v);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterA + 2,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Uncommitted Next Seq" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.set = prevSetForCommitErr;
+    assert.ok(threwOnce, "simulated commit error fired during coalesce batch");
+    assert.ok(
+      snapDelayCalls > snapsBeforeCommitErr,
+      "commit failure after sequenced event forces full snapshot resync"
+    );
+    assert.equal(
+      core.getState().sessions["tb-q"]?.title,
+      "Q Thread",
+      "post-commit-failure resync keeps state consistent"
+    );
+
+    // Case C: pre-dirty throw (before mutateState marks _stateBatchDirty) after seq advances still triggers full resync
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterB = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterB + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Pre-Dirty Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforePreDirtyErr = snapDelayCalls;
+    if (!host.shared.has("keep.ui")) host.shared.set("keep.ui", {});
+    const prevGetForPreDirtyErr = host.shared.get.bind(host.shared);
+    let preDirtyThrew = false;
+    host.shared.get = (k) => {
+      if (k === "keep.ui" && !preDirtyThrew) {
+        preDirtyThrew = true;
+        throw new Error("simulated pre-dirty shared.get error");
+      }
+      return prevGetForPreDirtyErr(k);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterB + 2,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-pre-dirty-fail", spaceId: "sp1", title: "Pre-Dirty Lost Event" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.get = prevGetForPreDirtyErr;
+    assert.ok(preDirtyThrew, "pre-dirty exception triggered inside withStateBatch before mutateState");
+    assert.ok(
+      snapDelayCalls > snapsBeforePreDirtyErr,
+      "pre-dirty failure after sequenced event still triggers full snapshot resync"
+    );
+
+    // Case D: failure during withStateBatch initialization (rawDomainState reading keep.state) triggers full resync
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterC = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterC + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforeInitErr = snapDelayCalls;
+    const prevGetForInitErr = host.shared.get.bind(host.shared);
+    let initThrew = false;
+    host.shared.get = (k) => {
+      if (k === "keep.state" && !initThrew) {
+        initThrew = true;
+        throw new Error("simulated keep.state init read error");
+      }
+      return prevGetForInitErr(k);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterC + 2,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Lost Event" }) },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.get = prevGetForInitErr;
+    assert.ok(initThrew, "batch initialization exception triggered inside withStateBatch try block");
+    assert.ok(
+      snapDelayCalls > snapsBeforeInitErr,
+      "withStateBatch initialization failure triggers full snapshot resync"
+    );
+  }
+
   const storedRaw = host.shared.get("keep.state");
   assert.ok(Number(storedRaw?._rev) > 0, "keep.state embeds monotonic _rev");
   assert.equal(core.readStateRev(), Number(storedRaw._rev), "readStateRev returns embedded _rev");
@@ -8365,6 +8540,108 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     42,
     "prCache readable from single keep.state"
   );
+
+  // Verify wire compaction preserves trackedPrs[] ownership on non-archived sessions,
+  // strips unreferenced MERGED/CLOSED/none PRs & non-git entries, omits archived trackedPrs, and round-trips cleanly
+  const compactWriteKeys = [];
+  const origSetCompact = host.shared.set.bind(host.shared);
+  host.shared.set = (k, v) => {
+    compactWriteKeys.push(k);
+    return origSetCompact(k, v);
+  };
+  core.mutateState((d) => {
+    d.sessions["compact-active"] = {
+      id: "compact-active",
+      spaceId: "sp-c",
+      title: "Compact Active",
+      titleSource: "auto",
+      shelf: "active",
+      residency: "live",
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      trackedPrs: [],
+      snapshot: {
+        cwd: "/tmp/compact-active",
+        branch: "feat/keep-me",
+        previewLines: ["secret"],
+        secondaryPanes: [],
+        paneLayout: {},
+      },
+    };
+    d.sessions["compact-arch"] = {
+      id: "compact-arch",
+      spaceId: "sp-a",
+      title: "Compact Archived",
+      titleSource: "auto",
+      shelf: "archived",
+      archivedAt: 1700000000000,
+      residency: "unloaded",
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      trackedPrs: [{ repo: "o/r", branch: "old-pr", number: 9, state: "MERGED" }],
+      snapshot: { cwd: "/tmp/compact-arch", branch: "old-branch" },
+    };
+    d.gitCache["local::/tmp/leaked-remote-nongit"] = { cwd: "/tmp/leaked-remote-nongit", isGit: false };
+    d.gitCache["local::/tmp/compact-active"] = {
+      cwd: "/tmp/compact-active",
+      isGit: false,
+      dirty: false,
+      isWorktree: false,
+      aheadCount: 0,
+    };
+    d.prCache["local::/tmp/repo::old-merged"] = { root: "/tmp/repo", branch: "old-merged", state: "MERGED", number: 5 };
+    d.prCache["local::/tmp/repo::feat/keep-me"] = { root: "/tmp/repo", branch: "feat/keep-me", none: true };
+  });
+  host.shared.set = origSetCompact;
+  assert.deepEqual(compactWriteKeys, ["keep.state"], "compacted commit writes only single keep.state key");
+  const wireCompact = host.shared.get("keep.state");
+  assert.ok(
+    Array.isArray(wireCompact.sessions["compact-active"]?.trackedPrs),
+    "wire preserves empty trackedPrs[] on active session"
+  );
+  assert.equal(
+    "trackedPrs" in wireCompact.sessions["compact-arch"],
+    false,
+    "wire omits trackedPrs on archived session"
+  );
+  assert.equal("children" in wireCompact.sessions["compact-active"], false, "wire omits default children rollup");
+  assert.equal("guards" in wireCompact.sessions["compact-active"], false, "wire omits default session guards");
+  assert.equal("previewLines" in wireCompact.sessions["compact-active"].snapshot, false, "wire strips previewLines");
+  assert.equal(
+    wireCompact.gitCache["local::/tmp/leaked-remote-nongit"],
+    undefined,
+    "wire drops unreferenced isGit:false entry"
+  );
+  assert.ok(wireCompact.gitCache["local::/tmp/compact-active"], "wire keeps active session cwd non-git entry");
+  assert.equal(
+    wireCompact.prCache["local::/tmp/repo::old-merged"],
+    undefined,
+    "wire drops unreferenced MERGED PR entry"
+  );
+  assert.ok(
+    wireCompact.prCache["local::/tmp/repo::feat/keep-me"],
+    "wire keeps none:true PR entry for active session branch"
+  );
+  const rehydratedCompact = core.getState();
+  assert.deepEqual(
+    rehydratedCompact.sessions["compact-active"].trackedPrs,
+    [],
+    "rehydrated active trackedPrs[] stays array"
+  );
+  assert.equal(
+    rehydratedCompact.sessions["compact-active"].guards.canArchive,
+    true,
+    "rehydrated default guards restored"
+  );
+  assert.equal(rehydratedCompact.sessions["compact-active"].children.total, 0, "rehydrated default children restored");
+  core.mutateState((d) => {
+    delete d.sessions["compact-active"];
+    delete d.sessions["compact-arch"];
+    delete d.gitCache["local::/tmp/leaked-remote-nongit"];
+    delete d.gitCache["local::/tmp/compact-active"];
+    delete d.prCache["local::/tmp/repo::old-merged"];
+    delete d.prCache["local::/tmp/repo::feat/keep-me"];
+  });
 
   // Verify per-agent SSOT title/spinner normalization across omp configurable spinners, claude, cursor-agent, and agy
   assert.equal(core.normalizeTitleForCacheSig("π ⠇ RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
@@ -10923,6 +11200,31 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const afterExitShared = counts.shared;
         core.getSettings();
         assert.ok(counts.shared > afterExitShared, "Part V: frame snapshot cleared cleanly on exit");
+
+        // Scoped withFrameSnapshot always starts a fresh FrameSnapshot (cannot be poisoned by orphaned _frameSnap)
+        const testScope = { modName: "test-poison-guard", closed: false };
+        let sawFreshSnap = false;
+        let sawFreshHostRead = false;
+        core.withFrameSnapshot(() => {
+          const orphanSnap = core.getActiveFrameSnapshot();
+          core.getSettings();
+          const beforeScopedShared = counts.shared;
+          core.withFrameSnapshot(() => {
+            const scopedSnap = core.getActiveFrameSnapshot();
+            sawFreshSnap = scopedSnap !== null && scopedSnap !== orphanSnap;
+            core.getSettings();
+            sawFreshHostRead = counts.shared > beforeScopedShared;
+          }, testScope);
+        });
+        assert.ok(
+          sawFreshSnap,
+          "Part V: scoped withFrameSnapshot creates a fresh FrameSnapshot instead of reusing orphaned _frameSnap"
+        );
+        assert.ok(
+          sawFreshHostRead,
+          "Part V: scoped withFrameSnapshot re-reads host instead of serving stale poisoned snapshot"
+        );
+        assert.equal(core.getActiveFrameSnapshot(), null, "Part V: _frameSnap is null after scoped frame exit");
       } finally {
         host.shared.get = origSharedGet;
         if (origWinDesc) Object.defineProperty(host, "window", origWinDesc);

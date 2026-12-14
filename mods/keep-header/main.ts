@@ -1,21 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
 import { h_flex, InputState } from "gpui-base";
-import {
-  spaces,
-  panes,
-  agents,
-  focused,
-  run,
-  layout,
-  terminals,
-  nextCommand,
-  window as hostWindow,
-  checking,
-  setShared,
-  openOverlay,
-  closeOverlay,
-} from "herdr";
+import { run, nextCommand, window as hostWindow, checking, setShared, openOverlay, closeOverlay } from "herdr";
 import {
   C,
   I,
@@ -92,6 +78,12 @@ import {
   withFrameSnapshot,
   frameShared as shared,
   frameHostSettings as hostSettings,
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameAgents as agents,
+  frameFocused as focused,
+  frameLayout as layout,
   createViewScope,
   zedInteractive,
   flexTruncateText,

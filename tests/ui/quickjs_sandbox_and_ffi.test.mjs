@@ -929,6 +929,36 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
           `26: 200 spinner ticks across 100 sessions stayed fast (${elapsedMs.toFixed(1)}ms)`
         );
 
+        // Verify KeepSidebar uses frame-pinned FFI getters (<= 1 host getter invocation per render frame)
+        const rawGetterCounts = { spaces: 0, panes: 0, terminals: 0, agents: 0 };
+        const getterDescs = {};
+        for (const prop of ["spaces", "panes", "terminals", "agents"]) {
+          const curVal = host[prop];
+          getterDescs[prop] = Object.getOwnPropertyDescriptor(host, prop);
+          Object.defineProperty(host, prop, {
+            configurable: true,
+            enumerable: true,
+            get() {
+              rawGetterCounts[prop]++;
+              return curVal;
+            },
+          });
+        }
+        try {
+          sbStress.render(sbSM.cx);
+          assert.ok(rawGetterCounts.spaces <= 1, `26: frameSpaces FFI calls <= 1 (got ${rawGetterCounts.spaces})`);
+          assert.ok(rawGetterCounts.panes <= 1, `26: framePanes FFI calls <= 1 (got ${rawGetterCounts.panes})`);
+          assert.ok(
+            rawGetterCounts.terminals <= 1,
+            `26: frameTerminals FFI calls <= 1 (got ${rawGetterCounts.terminals})`
+          );
+          assert.ok(rawGetterCounts.agents <= 1, `26: frameAgents FFI calls <= 1 (got ${rawGetterCounts.agents})`);
+        } finally {
+          for (const prop of ["spaces", "panes", "terminals", "agents"]) {
+            if (getterDescs[prop]) Object.defineProperty(host, prop, getterDescs[prop]);
+          }
+        }
+
         // KeepDormant renders unloaded tab cleanly with props fallback and closes with 0 leaks
         const dmSM = mountView("keep-dormant", {
           tabId: "tb-st-25",

@@ -3592,7 +3592,7 @@ pub async fn reconcile_local_with_coordinator(
         }
 
         for term in snap.terminals.values() {
-            if term.parent.is_some() {
+            if is_local_child_terminal_for_git_refresh(term) {
                 push_refresh_folder(&term.cwd);
             }
         }
@@ -6739,11 +6739,40 @@ pub async fn delete_local_session_locked(
     })
 }
 
+fn is_local_child_terminal_for_git_refresh(term: &CoreTerminal) -> bool {
+    term.parent.is_some() && !term.address.contains('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::session::StoredSessionRow;
     use std::sync::Arc;
+
+    #[test]
+    fn child_terminal_git_refresh_skips_remote_peer_addresses() {
+        let local_child = CoreTerminal {
+            address: "t-child".into(),
+            parent: Some("t-parent".into()),
+            cwd: "/Users/me/repo".into(),
+            ..Default::default()
+        };
+        let remote_child = CoreTerminal {
+            address: "mbp/t-child".into(),
+            parent: Some("mbp/t-parent".into()),
+            cwd: "/Users/remote/repo".into(),
+            ..Default::default()
+        };
+        let local_root = CoreTerminal {
+            address: "t-root".into(),
+            parent: None,
+            cwd: "/Users/me/repo".into(),
+            ..Default::default()
+        };
+        assert!(is_local_child_terminal_for_git_refresh(&local_child));
+        assert!(!is_local_child_terminal_for_git_refresh(&remote_child));
+        assert!(!is_local_child_terminal_for_git_refresh(&local_root));
+    }
 
     fn make_coord(
         store: &Arc<Store>,

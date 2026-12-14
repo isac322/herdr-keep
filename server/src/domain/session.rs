@@ -13,7 +13,7 @@ pub const WORKING_HYSTERESIS_MAX_MS: i64 = 120_000;
 pub const DEFAULT_WORKING_HYSTERESIS_MS: i64 = 2_000;
 
 const MAX_PREVIEW_LINE_CHARS: usize = 240;
-const MAX_TERMINAL_TRACKED_PRS: usize = 8;
+const MAX_TERMINAL_TRACKED_PRS: usize = 2;
 
 fn is_kitty_placeholder(ch: char) -> bool {
     ch == '\u{10EEEE}'
