@@ -8149,18 +8149,28 @@ export function rememberHeldDoneAlert(tabId: string): void {
  * parent's machine hysteresis + 4s with no wait (another pane kept it busy, or the wait was cleared).
  * Only alerts keep-toast actually dropped are announced, so a host toast that showed is never repeated.
  */
-function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number): SessionNotice[] {
+function settleHeldDoneAlerts(
+  sessions: Record<string, SessionView>,
+  now: number
+): { notices: SessionNotice[]; recheckAt: number | null } {
   const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
-  if (!held) return [];
+  if (!held) return { notices: [], recheckAt: null };
   const keep: Record<string, number> = {};
   const notices: SessionNotice[] = [];
+  let recheckAt: number | null = null;
   for (const [tabId, at] of Object.entries(held)) {
     const view = sessions?.[tabId];
     if (!view || view.shelf !== "active") continue;
+    if (view.awaitingChildrenSince != null || view.isWorkingEffective) {
+      keep[tabId] = at;
+      continue;
+    }
     const waitMs = (Number(getMachineSettings(view.machine ?? null).workingHysteresisMs) || 0) + 4000;
     const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
-    if (view.awaitingChildrenSince != null || view.isWorkingEffective || (childrenBusy && now - at < waitMs)) {
+    if (childrenBusy && now - at < waitMs) {
       keep[tabId] = at;
+      // Nothing else may change before the deadline: the caller re-runs the sync then.
+      recheckAt = recheckAt == null ? at + waitMs : Math.min(recheckAt, at + waitMs);
       continue;
     }
     notices.push({ tabId, status: "done", subAgent: false, terminal: null });
@@ -8168,7 +8178,7 @@ function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number
   if (Object.keys(keep).length !== Object.keys(held).length) {
     setShared("keep.heldDoneAlerts", Object.keys(keep).length ? keep : null);
   }
-  return notices;
+  return { notices, recheckAt };
 }
 
 function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
@@ -8453,18 +8463,22 @@ function sameStringMap(a: Record<string, string> | null, b: Record<string, strin
   return ak.every((k) => a[k] === b[k]);
 }
 
-/** Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at. */
-export function syncSessionNotices(): void {
-  if (typeof checking === "function" && checking()) return;
+/**
+ * Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at, plus the
+ * replacements for held host alerts. Returns when to call again if a held alert's deadline can pass
+ * without any state change, or null.
+ */
+export function syncSessionNotices(): number | null {
+  if (typeof checking === "function" && checking()) return null;
   const raw = rawDomainState();
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
   // Nothing synced yet: no baseline to take.
-  if (!prev && Object.keys(raw.sessions).length === 0) return;
+  if (!prev && Object.keys(raw.sessions).length === 0) return null;
   const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  const held = settleHeldDoneAlerts(raw.sessions, Date.now());
+  const { notices: held, recheckAt } = settleHeldDoneAlerts(raw.sessions, Date.now());
   const notices = [...(prev ? changed : []), ...held];
-  if (notices.length === 0) return;
+  if (notices.length === 0) return recheckAt;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
@@ -8505,6 +8519,7 @@ export function syncSessionNotices(): void {
     // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
     notify(note as unknown as Parameters<typeof notify>[0]);
   }
+  return recheckAt;
 }
 
 export function formatReasonCode(code: string | null | undefined): string {

@@ -1253,6 +1253,11 @@ function resetHost({
 
   start({ isWorkingEffective: false });
   assert.equal(step({}), 0, "parent stopped but sub-agents still inside the daemon's window: wait");
+  const recheckAt = core.syncSessionNotices();
+  assert.ok(
+    typeof recheckAt === "number" && recheckAt > Date.now() && recheckAt <= Date.now() + 6500,
+    "and the caller is told when to sync again"
+  );
   start({ isWorkingEffective: false }, { ageMs: 60_000 });
   assert.equal(step({}), 1, "no wait after the window: announce rather than stay silent");
   start({}, { ageMs: 60_000 });
