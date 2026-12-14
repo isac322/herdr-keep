@@ -574,6 +574,42 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet");
         snzPolView.close?.();
 
+        // Lifecycle tab review fixes: off-list grace steps from 10s, Overrides only hides an
+        // un-overridden snooze-times pane, and System lists machine handoff overrides with a reset.
+        host.shared.set("keep.rpcOutbox", []);
+        host.shared.set("keep.fleetSettings", { unloadGraceSeconds: 33 });
+        host.shared.set("keep.localSettingsOverrides", {
+          unloadSettledWhenIdle: true,
+          sessionHandoff: { ...core.DEFAULT_SESSION_HANDOFF, mode: "handoff_only" },
+        });
+        const { view: lcFixView, cx: lcFixCx } = mountView("keep-settings", { tab: "automation" });
+        await flushAsync();
+        lcFixView._lcSel = "sleep";
+        clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
+        assert.equal(core.getFleetSettings().unloadGraceSeconds, 30, "grace 33s (off-list) steps up from 10s to 30s");
+        clickElement(lcFixView.render(lcFixCx), "set-scope-local");
+        clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
+        lcFixView._lcSel = "snztimes";
+        assert.equal(
+          collectIds(lcFixView.render(lcFixCx)).includes("set-lc-snooze-times"),
+          false,
+          "Overrides only hides the snooze-times pane when snoozePresets is not overridden"
+        );
+        lcFixView.tab = "system";
+        const hoTree = lcFixView.render(lcFixCx);
+        const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
+        assert.ok(hoResetId, "System lists a machine that overrides sessionHandoff");
+        clickElement(hoTree, hoResetId);
+        assert.equal(
+          core.hasScopeOverride(core.LOCAL_SCOPE_ID, "sessionHandoff"),
+          false,
+          "Revert to common clears only the machine sessionHandoff override"
+        );
+        assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID, "unloadSettledWhenIdle"), true);
+        lcFixView.close?.();
+        host.shared.delete("keep.localSettingsOverrides");
+        host.shared.delete("keep.fleetSettings");
+
         // 2. 2-3 hosts show inline chips + Fleet edit + Machine override + All jump badge + Overrides only + Clear all
         host.machines = [
           { name: null, status: "connected" },

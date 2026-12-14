@@ -3385,7 +3385,7 @@ export default class KeepSettings extends View {
     };
 
     if (id === "snztimes") {
-      rows.push(this.renderLcSnoozeTimes(c, ms));
+      push("snoozePresets", () => this.renderLcSnoozeTimes(c, ms));
     } else if (id === "wake") {
       push("snoozeWakePolicy", () =>
         this.row(
@@ -3467,6 +3467,12 @@ export default class KeepSettings extends View {
       );
     } else if (id === "sleep") {
       const graceOpts = [3, 5, 10, 30, 60, 120, 300];
+      // A stored value outside the list steps from the default (10s), like the old Automation tab.
+      const stepGrace = (cur: number, dir: number): number => {
+        const i = graceOpts.indexOf(cur);
+        const idx = i === -1 ? graceOpts.indexOf(10) : i;
+        return graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))];
+      };
       push("unloadSettledWhenIdle", () =>
         this.row(
           c,
@@ -3493,8 +3499,8 @@ export default class KeepSettings extends View {
             c,
             "set-mem-grace",
             t("settings.lcSecs", { n: v.grace }),
-            () => set({ unloadGraceSeconds: stepList(graceOpts, v.grace, -1) }),
-            () => set({ unloadGraceSeconds: stepList(graceOpts, v.grace, 1) })
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, -1) }),
+            () => set({ unloadGraceSeconds: stepGrace(v.grace, 1) })
           ),
           {
             scopeKey: "unloadGraceSeconds",
@@ -5817,6 +5823,43 @@ export default class KeepSettings extends View {
     };
     const updateHo = (patch: Record<string, any>) =>
       updateScopeSettings(null, { sessionHandoff: { ...hoCfg, ...patch } });
+    // System has no scope switch, so machines that keep their own handoff settings are listed
+    // here with a way back to the common values above.
+    const machineOverrides = this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
+      h_flex()
+        .id(`set-ho-ov-${ov.scope}`)
+        .w_full()
+        .px(14)
+        .py(8)
+        .gap(10)
+        .items_center()
+        .justify_between()
+        .bg(c.accentSurface)
+        .border_t(1)
+        .border_color(c.borderSubtle)
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(8)
+            .items_center()
+            .child(
+              zedPill(c, { label: t("settings.scopeBadgeCustomOn", { host: ov.label }), size: "xs", tone: "indigo" })
+            )
+            .child(
+              flexTruncateText(t("settings.handoffMachineOverrideDesc"), { size: UI.fsMeta, color: c.dim, flex: false })
+            )
+        )
+        .child(
+          zedBtn(c, {
+            id: `set-ho-ov-reset-${ov.scope}`,
+            label: t("settings.scopeRevertToCommon"),
+            icon: "rotate-ccw",
+            size: "xs",
+            onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
+          })
+        )
+    );
     return this.bentoCard(c, {
       id: "set-card-handoff",
       icon: "arrow-up-right",
@@ -5920,7 +5963,8 @@ export default class KeepSettings extends View {
             ),
             rowMod("gitignoredPolicy", "prompt")
           )
-        ),
+        )
+        .children(machineOverrides),
     });
   }
 

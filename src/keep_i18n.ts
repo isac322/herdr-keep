@@ -1066,6 +1066,7 @@ const EN = {
   "settings.lcSecs": "{n}s",
   "settings.lcSnoozeRemoveTip": "Remove time",
   "settings.resetRememberedBtn": "Reset",
+  "settings.handoffMachineOverrideDesc": "Uses its own settings, so the values above don't apply there.",
 };
 
 const KO = {
@@ -2113,6 +2114,7 @@ const KO = {
   "settings.lcSecs": "{n}초",
   "settings.lcSnoozeRemoveTip": "시간 삭제",
   "settings.resetRememberedBtn": "초기화",
+  "settings.handoffMachineOverrideDesc": "이 머신만의 설정을 써서 위 값이 적용되지 않습니다.",
 };
 
 export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN, ko: KO };
