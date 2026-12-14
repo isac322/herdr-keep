@@ -35,7 +35,7 @@ docker exec herdr-keep-qa-1 bash -lc '
 '
 ```
 
-- `scripts/install.py` takes `--app-home <dir>` (not `--home`) and automatically runs `herdr-app check` across all **24** mods when `herdr-app` is on `PATH`. Switch a running window manually with `herdr-app do layout.switch --name keep` (not `layout.use`).
+- `scripts/install.py` takes `--app-home <dir>` (not `--home`) and automatically runs `herdr-app check` across all **26** mods when `herdr-app` is on `PATH`. Switch a running window manually with `herdr-app do layout.switch --name keep` (not `layout.use`).
 - Refresh JS/TS mods without full reinstall: run `bun run build` on host, then `python3 /repo/scripts/install.py --app-home "$HOME/.config/herdr-app" --no-native --no-restart-daemon --reset-layout-state --activate --qa-bridge`.
 - Never write runtime state or screenshots under `/repo` (`:ro`).
 

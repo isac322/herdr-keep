@@ -8,8 +8,7 @@ use crate::domain::project::{
 };
 use crate::domain::session::{
     sanitize_preview_lines, validate_compound_resume_flags, SessionAggregate, SessionEffect,
-    SessionEvent, SnoozeWakePolicy, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
-    WORKING_HYSTERESIS_MAX_MS,
+    SessionEvent, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
@@ -82,6 +81,7 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
     "snoozeWakePolicy",
+    "childAwaitMode",
 ];
 
 /// Every resettable per-machine override key, including fleet-shadowing keys (`snoozePresets`,
@@ -106,6 +106,7 @@ const MACHINE_AND_FLEET_RESET_KEYS: &[&str] = &[
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
     "snoozeWakePolicy",
+    "childAwaitMode",
     "prPollSeconds",
     "workingHysteresisMs",
 ];
@@ -3667,18 +3668,7 @@ impl Hub {
             fetched = self.store.get_settings_map().unwrap_or_default();
             &fetched
         };
-        let hysteresis_ms = settings
-            .get("workingHysteresisMs")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(2000)
-            .clamp(0, WORKING_HYSTERESIS_MAX_MS);
-        let snooze_wake_policy =
-            SnoozeWakePolicy::from_wire(settings.get("snoozeWakePolicy").and_then(|v| v.as_str()));
-        TransitionCtx {
-            now_ms: now_ms(),
-            working_hysteresis_ms: hysteresis_ms,
-            snooze_wake_policy,
-        }
+        SessionCoordinator::transition_ctx_from_settings(now_ms(), settings)
     }
 
     pub async fn reconcile_peers(self: &Arc<Self>) {

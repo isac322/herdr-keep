@@ -15,6 +15,9 @@ import {
   deleteThread,
   removeProject,
   removeUnifiedProject,
+  getScopeSettings,
+  updateScopeSettings,
+  DEFAULT_WORKTREE_CLEANUP,
   zedBtn,
   zedDlgHead,
   zedDlgFoot,
@@ -88,6 +91,13 @@ export default class KeepConfirm extends View {
       return;
     }
     closeOverlay(p.overlay);
+    if (action.type === "worktreeKeepNever") {
+      // Settings asked before turning worktree protection off: write it to the scope it was edited in.
+      const scope = typeof action.scope === "string" ? action.scope : null;
+      const wc = getScopeSettings(scope).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+      updateScopeSettings(scope, { worktreeCleanup: { ...wc, worktreeKeepWhen: "never" } });
+      return;
+    }
     if (action.type === "unpin" && action.tabId) unpinThread(action.tabId, true);
     else if (action.type === "archive" && action.tabId) archiveThread(action.tabId, true);
   }
@@ -170,7 +180,7 @@ export default class KeepConfirm extends View {
                 .child(
                   zedBtn(c, {
                     id: "confirm-cancel",
-                    label: t("common.cancel"),
+                    label: p.cancelLabel || t("common.cancel"),
                     flush: true,
                     minW: 72,
                     disabled: this._submitting,

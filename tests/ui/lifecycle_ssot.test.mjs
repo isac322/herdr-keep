@@ -79,7 +79,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeOnDelete: false,
           worktreeOnMerge: false,
           worktreeSettledAfterDays: null,
-          worktreeAfterDays: null,
           worktreeUnchanged: false,
           worktreeKeepWhen: "never",
         },
@@ -96,7 +95,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           worktreeOnDelete: false,
           worktreeOnMerge: false,
           worktreeSettledAfterDays: 7,
-          worktreeAfterDays: null,
           worktreeUnchanged: false,
           worktreeKeepWhen: "never",
         },
@@ -104,8 +102,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       setView._lcSel = "worktree";
       const setStIds = collectIds(setView.render(setCx));
       assert.ok(
-        setStIds.includes("wc-keep-safe-reset"),
-        "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
+        setStIds.includes("set-wc-keep-never") && setStIds.includes("set-wc-keep-uncommitted-changes"),
+        "#3A (F-19): worktreeKeepWhen='never' shows the protection list with a safe level one click away"
       );
       setView.tab = "storage";
       const setStTxt = collectText(setView.render(setCx)).join(" ");
@@ -189,17 +187,17 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           archivedAt: Date.now() - 1000,
         });
       });
-      const { view: setArchView, cx: setArchCx } = mountView("keep-settings", { tab: "archived" });
+      const { view: setArchView, cx: setArchCx } = mountView("keep-archive", {});
       const setArchTree = setArchView.render(setArchCx);
       const setArchIds = collectIds(setArchTree);
       const setArchTxt = collectText(setArchTree).join(" ");
       assert.ok(
-        setArchIds.includes("arch-rest-tb-arch-keep") && !setArchIds.includes("arch-rest-tb-arch-del"),
-        "F-26: keep-settings archived hides pending deletion tombstone"
+        setArchIds.includes("archive-restore-tb-arch-keep") && !setArchIds.includes("archive-restore-tb-arch-del"),
+        "F-26: archive dialog hides pending deletion tombstone"
       );
       assert.ok(
         setArchTxt.includes("Kept Arch") && !setArchTxt.includes("Deleted Arch"),
-        "F-26: keep-settings archived renders only Kept Arch"
+        "F-26: archive dialog renders only Kept Arch"
       );
       const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
       sbArchView._modelCache = null;

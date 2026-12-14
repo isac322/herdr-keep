@@ -951,7 +951,7 @@ describe("UI SDK primitives & QA bridge", () => {
     assert.equal(stepN, 3);
   });
 
-  test("27b: all 24 mods QA bridge matrix, confirmRequired, revealHover primitive parent & parity", async () => {
+  test("27b: all 26 mods QA bridge matrix, confirmRequired, revealHover primitive parent & parity", async () => {
     const drv = createUiDriver({ qaBridge: true, enableUiBridge: true });
     activeDrv = drv;
     drv.host.checking = false;
@@ -1480,7 +1480,14 @@ describe("UI SDK primitives & QA bridge", () => {
       drv.host.layout.root = savedLayoutRoot;
     }
 
-    assert.equal(mountedMods.size, 25, `27b: covered ${mountedMods.size}/25 mods`);
+    // 26. keep-archive
+    {
+      const m = await track("keep-archive");
+      await assertSnap(m, "keep-archive", 5);
+      assert.equal((await m.act({ id: "archive-sort-project", action: "click" })).ok, true);
+    }
+
+    assert.equal(mountedMods.size, 26, `27b: covered ${mountedMods.size}/26 mods`);
 
     // 120-thread warm FFI OFF (<30 gets, 0 sets) & ON snapshot/query perf (<1500ms)
     drv.host.spaces = Array.from({ length: 30 }, (_, pi) => ({

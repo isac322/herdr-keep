@@ -2876,6 +2876,7 @@ export function zedDlgHead(
     icon = null,
     iconColor = null,
     title,
+    titleAccessory = null,
     rightEl = null,
     onClose = null,
     closeId = "dlg-close",
@@ -2883,6 +2884,7 @@ export function zedDlgHead(
     icon?: string | null;
     iconColor?: Color | null;
     title: string;
+    titleAccessory?: Element | null;
     rightEl?: Element | null;
     onClose?: ((ev: ClickEvent, cx: Context) => void) | null;
     closeId?: string;
@@ -2915,7 +2917,15 @@ export function zedDlgHead(
               .text_color(iconColor || c.muted)
           )
         )
-        .child(flexTruncateText(title || "", { size: UI.fsTitle, color: c.fg, fontWeight: "semibold" }))
+        .child(
+          flexTruncateText(title || "", {
+            size: UI.fsTitle,
+            color: c.fg,
+            fontWeight: "semibold",
+            flex: titleAccessory == null,
+          })
+        )
+        .when(titleAccessory != null, (el) => el.child(titleAccessory!.flex_none()))
     )
     .child(
       h_flex()

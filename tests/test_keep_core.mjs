@@ -7024,7 +7024,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         worktreeOnDelete: true,
         worktreeOnClose: true,
         worktreeOnMerge: false,
-        worktreeAfterDays: null,
         worktreeSettledAfterDays: null,
         worktreeUnchanged: false,
         worktreeKeepWhen: "uncommitted-changes",
@@ -7038,7 +7037,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       worktreeOnClose: true,
       worktreeOnMerge: true,
       worktreeSettledAfterDays: 7,
-      worktreeAfterDays: 30,
       worktreeUnchanged: true,
       worktreeKeepWhen: "uncommitted-changes",
     };
@@ -10144,6 +10142,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "palette.newProject": "mod.open:keep-new-project",
     "palette.settings": "mod.open:keep-settings",
     "palette.pullRequests": "mod.open:keep-prs",
+    "palette.archivedThreads": "mod.open:keep-archive",
     "palette.handoffSession": "mod.open:keep-handoff",
   };
   assert.deepEqual(Object.keys(expectedAction).sort(), [...paletteKeys].sort(), "every palette.* key has an action");
@@ -10187,7 +10186,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.ok(p.words.includes(koWords), `${label}: words must include the KO title "${koWords}"`);
     }
   }
-  assert.equal(entryCount, 5, "manifest.json declares the 5 layout-independent palette entries");
+  assert.equal(entryCount, 6, "manifest.json declares the 6 layout-independent palette entries");
   assert.deepEqual([...usedKeys].sort(), [...paletteKeys].sort(), "every palette.* message backs exactly one entry");
   assert.ok(!paletteCommands.has("keep-header.toggle_sidebar"), "keep-header commands stay out of global palette");
 
@@ -10799,7 +10798,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
 
     // 9. Fleet Sync & Proposal B Scope API (1A + 2A)
-    assert.equal(core.FLEET_SYNCED_KEYS.length, 18, "FLEET_SYNCED_KEYS has exact 18 daemon keys");
+    assert.equal(core.FLEET_SYNCED_KEYS.length, 19, "FLEET_SYNCED_KEYS has exact 19 daemon keys");
     assert.ok(core.FLEET_SYNCED_KEYS.includes("sessionHandoff"), "sessionHandoff belongs to FLEET_SYNCED_KEYS");
     assert.equal(core.DEFAULT_SETTINGS.snoozeWakePolicy, "never", "default snoozeWakePolicy is never");
     assert.ok(
@@ -10830,12 +10829,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       unloadGraceSeconds: 30,
       projectsBaseDir: "/fleet/repos",
       language: "ko",
-      worktreeCleanup: { worktreeAfterDays: 14 },
+      worktreeCleanup: { worktreeSettledAfterDays: 14 },
     });
     const fleetAfter = core.getFleetSettings();
     assert.equal(fleetAfter.unloadGraceSeconds, 30, "updateFleetSettings updates fleet value");
     assert.equal(fleetAfter.projectsBaseDir, "/fleet/repos", "1A: updateFleetSettings updates fleet path key");
-    assert.equal(fleetAfter.worktreeCleanup.worktreeAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
+    assert.equal(fleetAfter.worktreeCleanup.worktreeSettledAfterDays, 14, "worktreeCleanup merges cleanly on fleet");
     const lastFleetEntry = (host.shared.get("keep.rpcOutbox") || []).at(-1);
     assert.equal(lastFleetEntry?.params?.scope, "fleet", "updateFleetSettings emits scope: 'fleet'");
     assert.equal(Object.hasOwn(lastFleetEntry?.params?.patch || {}, "language"), false, "2A: ignores non-fleet keys");
@@ -10882,9 +10881,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.set("keep.rpcOutbox", []);
     host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
     host.shared.set("keep.localSettingsOverrides", { worktreeCleanup: { worktreeOnMerge: false } });
-    core.updateFleetSettings({ worktreeCleanup: { worktreeAfterDays: 21 } });
+    core.updateFleetSettings({ worktreeCleanup: { worktreeSettledAfterDays: 21 } });
     const sparseLocalWc = core.getSettings().worktreeCleanup;
-    assert.equal(sparseLocalWc.worktreeAfterDays, 21, "Fleet edit reaches fields the local override does not set");
+    assert.equal(
+      sparseLocalWc.worktreeSettledAfterDays,
+      21,
+      "Fleet edit reaches fields the local override does not set"
+    );
     assert.equal(sparseLocalWc.worktreeOnMerge, false, "local override field still wins");
     for (const [k, v] of savedLayers) {
       if (v === undefined) host.shared.delete(k);

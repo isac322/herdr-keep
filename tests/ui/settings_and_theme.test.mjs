@@ -313,8 +313,15 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           stAView.lcDetailScroll,
           "Tall window: only the lifecycle edge pane scrolls"
         );
-        stAView._lcH = { ...stAView._lcH, top: 470, dlg: 605 };
-        const thShort = stAView.render(stACx);
+        // The dialog is 92% of the window (at most 1000px): a 700px window leaves the pane under 260px.
+        stAView._lcH = { ...stAView._lcH, top: 470 };
+        drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 700 }) };
+        let thShort;
+        try {
+          thShort = stAView.render(stACx);
+        } finally {
+          drv.host.gpuiWindow = undefined;
+        }
         assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
         assert.equal(
           nodeProps(findById(thShort, "set-body-scroll-automation").node)?.track_scroll,
@@ -810,13 +817,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "function",
           "24 (E1): active project custom rule enables All-scope Run cleanup"
         );
-        // B2: pc-inact-0 (worktreeAfterDays) & pc-close-0 (worktreeOnClose) in Custom project override + lifecycle set-wc-close
+        // B2: pc-close-0 (worktreeOnClose) in Custom project override + lifecycle set-wc-close; the retired
+        // inactive rule (worktreeAfterDays) is gone from project overrides too
         const afterCustomTree = perfView.render(perfCx);
         const afterCustomIds = collectIds(afterCustomTree);
-        assert.ok(
-          afterCustomIds.includes("pc-inact-0-row") && afterCustomIds.includes("pc-inact-0-plus"),
-          "24 (B2): Custom project override includes worktreeAfterDays"
-        );
+        assert.ok(!afterCustomIds.includes("pc-inact-0-row"), "24 (B2): project override has no inactive-days rule");
         assert.ok(
           afterCustomIds.includes("pc-close-0"),
           "Custom project override includes worktreeOnClose switch (pc-close-0)"

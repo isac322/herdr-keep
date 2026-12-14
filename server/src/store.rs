@@ -293,7 +293,6 @@ pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
   "worktreeOnDelete": true,
   "worktreeOnClose": true,
   "worktreeOnMerge": false,
-  "worktreeAfterDays": null,
   "worktreeSettledAfterDays": null,
   "worktreeUnchanged": false,
   "worktreeKeepWhen": "uncommitted-changes"
@@ -378,6 +377,7 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
             serde_json::from_str(DEFAULT_SNOOZE_PRESETS_JSON).unwrap_or(json!([])),
         );
         m.insert("snoozeWakePolicy".into(), json!("never"));
+        m.insert("childAwaitMode".into(), json!("auto"));
         m.insert(
             "worktreeCleanup".into(),
             serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON).unwrap_or(json!({})),
@@ -5815,8 +5815,8 @@ mod tests {
         let wc = |after: Value, on_merge: bool| {
             json!({
                 "mode": "custom", "worktreeOnDelete": true, "worktreeOnClose": true,
-                "worktreeOnMerge": on_merge, "worktreeAfterDays": after,
-                "worktreeSettledAfterDays": null, "worktreeUnchanged": false,
+                "worktreeOnMerge": on_merge, "worktreeSettledAfterDays": after,
+                "worktreeUnchanged": false,
                 "worktreeKeepWhen": "uncommitted-changes",
             })
         };
@@ -5883,7 +5883,10 @@ mod tests {
             )
             .unwrap();
         let eff = local.get_settings_map().unwrap();
-        assert_eq!(eff["worktreeCleanup"]["worktreeAfterDays"], json!(30));
+        assert_eq!(
+            eff["worktreeCleanup"]["worktreeSettledAfterDays"],
+            json!(30)
+        );
         assert_eq!(eff["worktreeCleanup"]["worktreeOnMerge"], json!(false));
 
         // Fleet catching up with the field drops it, and the machine follows Fleet again.
@@ -6366,6 +6369,7 @@ mod tests {
                         working_hysteresis_ms:
                             crate::domain::session::DEFAULT_WORKING_HYSTERESIS_MS,
                         snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::default(),
+                        auto_await_children: false,
                     },
                 )?;
                 s = outcome.next;

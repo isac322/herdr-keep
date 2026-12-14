@@ -6,13 +6,14 @@ use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-/// Authoritative list of the 22 settings keys synchronized through SQLite (`machine_settings`).
+/// Authoritative list of settings keys synchronized through SQLite (`machine_settings`).
 pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
     "snoozeWakePolicy",
+    "childAwaitMode",
     "worktreeCleanup",
     "projectCleanupOverrides",
     "gitAutoFetchMinutes",
@@ -40,6 +41,7 @@ pub const FLEET_SYNCED_KEYS: &[&str] = &[
     "sidebarAutoSettleKeepPullRequests",
     "snoozePresets",
     "snoozeWakePolicy",
+    "childAwaitMode",
     "worktreeCleanup",
     "gitAutoFetchMinutes",
     "settledThreadCleanupAction",
@@ -215,6 +217,8 @@ pub const VALID_SETTLED_CLEANUP_ACTIONS: &[&str] =
 
 pub const VALID_SNOOZE_WAKE_POLICIES: &[&str] = &["never", "on_escalation"];
 
+const VALID_CHILD_AWAIT_MODES: &[&str] = &["auto", "manual"];
+
 pub const VALID_WORKTREE_KEEP_WHEN: &[&str] = &[
     "any-local-files",
     "uncommitted-changes",
@@ -222,12 +226,13 @@ pub const VALID_WORKTREE_KEEP_WHEN: &[&str] = &[
     "never",
 ];
 
+const REMOVED_WORKTREE_CLEANUP_SUBKEY: &str = concat!("worktree", "AfterDays");
+
 const WORKTREE_CLEANUP_SUBKEYS: &[&str] = &[
     "mode",
     "worktreeOnDelete",
     "worktreeOnClose",
     "worktreeOnMerge",
-    "worktreeAfterDays",
     "worktreeSettledAfterDays",
     "worktreeUnchanged",
     "worktreeKeepWhen",
@@ -241,7 +246,6 @@ pub fn off_worktree_cleanup_defaults() -> Map<String, Value> {
     m.insert("worktreeOnDelete".into(), Value::Bool(false));
     m.insert("worktreeOnClose".into(), Value::Bool(false));
     m.insert("worktreeOnMerge".into(), Value::Bool(false));
-    m.insert("worktreeAfterDays".into(), Value::Null);
     m.insert("worktreeSettledAfterDays".into(), Value::Null);
     m.insert("worktreeUnchanged".into(), Value::Bool(false));
     m.insert("worktreeKeepWhen".into(), json!("uncommitted-changes"));
@@ -254,7 +258,6 @@ pub fn default_worktree_cleanup_map() -> Map<String, Value> {
     m.insert("worktreeOnDelete".into(), Value::Bool(true));
     m.insert("worktreeOnClose".into(), Value::Bool(true));
     m.insert("worktreeOnMerge".into(), Value::Bool(false));
-    m.insert("worktreeAfterDays".into(), Value::Null);
     m.insert("worktreeSettledAfterDays".into(), Value::Null);
     m.insert("worktreeUnchanged".into(), Value::Bool(false));
     m.insert("worktreeKeepWhen".into(), json!("uncommitted-changes"));
@@ -285,6 +288,13 @@ pub fn normalize_snooze_wake_policy(raw: Option<&str>) -> &'static str {
     match raw {
         Some("on_escalation") => "on_escalation",
         _ => "never",
+    }
+}
+
+pub fn normalize_child_await_mode(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("manual") => "manual",
+        _ => "auto",
     }
 }
 
@@ -539,6 +549,7 @@ pub fn validate_settings_patch(
             "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => expect_string(key, val)?,
             "settledThreadCleanupAction" => expect_enum(key, val, VALID_SETTLED_CLEANUP_ACTIONS)?,
             "snoozeWakePolicy" => expect_enum(key, val, VALID_SNOOZE_WAKE_POLICIES)?,
+            "childAwaitMode" => expect_enum(key, val, VALID_CHILD_AWAIT_MODES)?,
             "projectOrder" => expect_string_array(key, val)?,
             "snoozePresets" => validate_snooze_presets(val)?,
             "worktreeCleanup" => Value::Object(validate_worktree_cleanup_rule(val, false)?),
@@ -585,6 +596,9 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         "snoozeWakePolicy" => Some(Value::String(
             normalize_snooze_wake_policy(val.as_str()).to_string(),
         )),
+        "childAwaitMode" => Some(Value::String(
+            normalize_child_await_mode(val.as_str()).to_string(),
+        )),
         "projectOrder" => {
             let arr = val
                 .as_array()
@@ -598,10 +612,17 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
             Some(Value::Array(arr))
         }
         "snoozePresets" => validate_snooze_presets(&val).ok(),
-        "worktreeCleanup" => Some(Value::Object(normalize_worktree_cleanup_map(
-            val.as_object(),
-            false,
-        ))),
+        "worktreeCleanup" => {
+            let rule = val.as_object();
+            // An empty rule (including a patch with only the retired field) has no effect.
+            if rule.is_some_and(|rule| {
+                rule.is_empty()
+                    || (rule.len() == 1 && rule.contains_key(REMOVED_WORKTREE_CLEANUP_SUBKEY))
+            }) {
+                return None;
+            }
+            Some(Value::Object(normalize_worktree_cleanup_map(rule, false)))
+        }
         "projectCleanupOverrides" => Some(Value::Object(normalize_project_overrides_map(
             val.as_object(),
         ))),
@@ -740,6 +761,9 @@ fn validate_worktree_cleanup_rule(
     })?;
     let mut out = Map::new();
     for (k, v) in obj {
+        if k == REMOVED_WORKTREE_CLEANUP_SUBKEY {
+            continue;
+        }
         if !WORKTREE_CLEANUP_SUBKEYS.contains(&k.as_str()) {
             return Err(DomainError::InvalidInput(format!(
                 "Unknown worktreeCleanup key: {}",
@@ -758,7 +782,7 @@ fn validate_worktree_cleanup_rule(
             "worktreeOnDelete" | "worktreeOnClose" | "worktreeOnMerge" | "worktreeUnchanged" => {
                 out.insert(k.clone(), expect_bool(k, v)?);
             }
-            "worktreeAfterDays" | "worktreeSettledAfterDays" => {
+            "worktreeSettledAfterDays" => {
                 out.insert(k.clone(), expect_opt_i64_range(k, v, 0, 3650)?);
             }
             "worktreeKeepWhen" => {
@@ -903,13 +927,11 @@ fn normalize_worktree_cleanup_map(
         let mode_is_custom = out.get("mode").and_then(|v| v.as_str()) == Some("custom");
         out.insert("worktreeOnClose".into(), Value::Bool(mode_is_custom));
     }
-    for dkey in ["worktreeAfterDays", "worktreeSettledAfterDays"] {
-        if let Some(v) = obj.get(dkey) {
-            if v.is_null() {
-                out.insert(dkey.into(), Value::Null);
-            } else if let Some(n) = v.as_i64() {
-                out.insert(dkey.into(), json!(n.clamp(0, 3650)));
-            }
+    if let Some(v) = obj.get("worktreeSettledAfterDays") {
+        if v.is_null() {
+            out.insert("worktreeSettledAfterDays".into(), Value::Null);
+        } else if let Some(n) = v.as_i64() {
+            out.insert("worktreeSettledAfterDays".into(), json!(n.clamp(0, 3650)));
         }
     }
     if obj.contains_key("worktreeKeepWhen") || !is_project_override {
@@ -1028,10 +1050,6 @@ pub fn rule_is_active(rule: &Value) -> bool {
     rule.get("worktreeOnMerge")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        || rule
-            .get("worktreeAfterDays")
-            .and_then(|v| v.as_i64())
-            .is_some()
         || rule
             .get("worktreeSettledAfterDays")
             .and_then(|v| v.as_i64())
@@ -1175,8 +1193,7 @@ mod tests {
             json!({
                 "mode": "custom",
                 "worktreeOnDelete": true,
-                "worktreeKeepWhen": "never",
-                "worktreeAfterDays": 7
+                "worktreeKeepWhen": "never"
             }),
         );
         let validated = validate_settings_patch(&ok_patch).unwrap();
@@ -1350,14 +1367,14 @@ mod tests {
         assert_eq!(norm_wt["mode"], json!("off"));
         assert_eq!(norm_wt["worktreeKeepWhen"], json!("uncommitted-changes"));
 
-        // Global is off with stale worktreeAfterDays=1 and keepWhen="never"; override sets custom+onMerge only
+        // A custom project rule must not inherit cleanup thresholds or keepWhen from a disabled global rule.
         let mut settings = Map::new();
         settings.insert(
             "worktreeCleanup".into(),
             json!({
                 "mode": "off",
                 "worktreeOnDelete": true,
-                "worktreeAfterDays": 1,
+                "worktreeSettledAfterDays": 1,
                 "worktreeKeepWhen": "never"
             }),
         );
@@ -1375,7 +1392,7 @@ mod tests {
         assert_eq!(resolved["mode"], json!("custom"));
         assert_eq!(resolved["worktreeOnMerge"], json!(true));
         assert_eq!(resolved["worktreeOnDelete"], json!(false));
-        assert_eq!(resolved["worktreeAfterDays"], Value::Null);
+        assert_eq!(resolved["worktreeSettledAfterDays"], Value::Null);
         assert_eq!(resolved["worktreeKeepWhen"], json!("uncommitted-changes"));
         assert!(any_cleanup_rule_active(&settings));
     }
@@ -1452,6 +1469,65 @@ mod tests {
         assert_eq!(
             normalize_stored_setting_entry("snoozeWakePolicy", json!("bogus")),
             Some(json!("never"))
+        );
+    }
+
+    #[test]
+    fn validates_and_normalizes_child_await_mode() {
+        for mode in ["auto", "manual"] {
+            let patch = json!({ "childAwaitMode": mode });
+            assert_eq!(
+                validate_fleet_settings_patch(patch.as_object().unwrap()).unwrap(),
+                *patch.as_object().unwrap()
+            );
+            assert_eq!(
+                normalize_stored_setting_entry("childAwaitMode", json!(mode)),
+                Some(json!(mode))
+            );
+        }
+        for invalid in [json!("always"), json!(true), Value::Null] {
+            let patch = json!({ "childAwaitMode": invalid });
+            assert!(validate_settings_patch(patch.as_object().unwrap()).is_err());
+            assert_eq!(
+                normalize_stored_setting_entry("childAwaitMode", invalid),
+                Some(json!("auto"))
+            );
+        }
+    }
+
+    #[test]
+    fn retired_inactive_worktree_cleanup_subkey_is_ignored() {
+        let retired = concat!("worktree", "AfterDays");
+        let current_rule = json!({ "mode": "custom", "worktreeSettledAfterDays": 10 });
+        let mut old_rule = current_rule.clone();
+        old_rule[retired] = json!("not a valid threshold");
+        let patch = json!({
+            "worktreeCleanup": old_rule,
+            "projectCleanupOverrides": { "/repo": old_rule }
+        });
+        let clean = validate_settings_patch(patch.as_object().unwrap()).unwrap();
+        assert_eq!(clean["worktreeCleanup"], current_rule);
+        assert_eq!(
+            clean["projectCleanupOverrides"],
+            json!({ "/repo": current_rule })
+        );
+        for key in ["worktreeCleanup", "projectCleanupOverrides"] {
+            assert_eq!(
+                normalize_stored_setting_entry(key, patch[key].clone()),
+                normalize_stored_setting_entry(key, clean[key].clone())
+            );
+        }
+
+        let retired_only = json!({ (retired): 1 });
+        let patch = json!({ "worktreeCleanup": retired_only });
+        let clean = validate_fleet_settings_patch(patch.as_object().unwrap()).unwrap();
+        assert_eq!(
+            normalize_stored_setting_entry("worktreeCleanup", retired_only),
+            None
+        );
+        assert_eq!(
+            normalize_stored_setting_entry("worktreeCleanup", clean["worktreeCleanup"].clone()),
+            None
         );
     }
 

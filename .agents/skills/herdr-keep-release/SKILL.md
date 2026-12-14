@@ -15,7 +15,7 @@ description: >-
 5. `src/keep_schema_version.ts` (and rebuilt `dist/`) -> `CLIENT_RELEASE_VERSION = "X.Y.Z"`
 6. `scripts/install.py` -> fallback default version strings (`rel_v`, `ledger["version"]`, `server_rel`)
 
-Run `bun run build && python3 scripts/check_parity.py` to verify version, schema, mod count (**24**), and settings key parity.
+Run `bun run build && python3 scripts/check_parity.py` to verify version, schema, mod count (**26**), and settings key parity.
 
 ## 2. Full Local Verification Gate
 Run `./scripts/verify.sh` and confirm `--release --no-default-features` excludes both `ui` and `--ui-bridge` (`ui-bridge` excluded from production binaries):
@@ -25,7 +25,7 @@ cargo build --manifest-path server/Cargo.toml --release --locked --no-default-fe
 ! server/target/release/herdr-keepd ui --help >/dev/null 2>&1
 ! server/target/release/herdr-keepd serve --help | grep -q -- "--ui-bridge"
 ```
-Also run `herdr-app check` across all **24** installed mods (via `herdr-keep-real-gui-qa` if headless) **plus** isolated real-GUI QA whenever UI or daemon behavior changed.
+Also run `herdr-app check` across all **26** installed mods (via `herdr-keep-real-gui-qa` if headless) **plus** isolated real-GUI QA whenever UI or daemon behavior changed.
 
 ## 3. Annotated Tag & Release Monitoring
 Always pass `-m` on tag creation (`core.editor=false`) and `GH_PAGER=cat < /dev/null` with `gh`:

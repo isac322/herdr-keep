@@ -70,6 +70,7 @@ import type {
   SessionSnapshot,
   SessionView,
   SnoozePreset,
+  ChildAwaitMode,
   SnoozeWakePolicy,
   ThemePalette,
   TrackedPr,
@@ -2252,7 +2253,6 @@ export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
   worktreeOnDelete: false,
   worktreeOnClose: false,
   worktreeOnMerge: false,
-  worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
   worktreeUnchanged: false,
   worktreeKeepWhen: "uncommitted-changes",
@@ -2263,7 +2263,6 @@ export const DEFAULT_WORKTREE_CLEANUP = {
   worktreeOnDelete: true,
   worktreeOnClose: true,
   worktreeOnMerge: false,
-  worktreeAfterDays: null,
   worktreeSettledAfterDays: null,
   worktreeUnchanged: false,
   worktreeKeepWhen: "uncommitted-changes",
@@ -2330,6 +2329,7 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "worktreeCleanup",
   ...PROJECT_OVERRIDE_MAP_KEYS,
   "gitAutoFetchMinutes",
@@ -2355,6 +2355,7 @@ export const FLEET_SYNCED_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "worktreeCleanup",
   "gitAutoFetchMinutes",
   "sessionHandoff",
@@ -2378,6 +2379,7 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "snoozeWakePolicy",
+  "childAwaitMode",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
@@ -2387,7 +2389,6 @@ const SCOPE_OVERRIDE_COUNT_KEYS = [
   "worktreeCleanup.worktreeOnClose",
   "worktreeCleanup.worktreeOnMerge",
   "worktreeCleanup.worktreeSettledAfterDays",
-  "worktreeCleanup.worktreeAfterDays",
   "worktreeCleanup.worktreeUnchanged",
   "worktreeCleanup.worktreeKeepWhen",
   "settledThreadCleanupAction",
@@ -2429,6 +2430,7 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozeWakePolicy",
+  "childAwaitMode",
 ];
 
 export const MACHINE_OVERRIDE_KEYS = [...MACHINE_SCOPED_KEYS, "snoozePresets", "prPollSeconds", "workingHysteresisMs"];
@@ -2462,6 +2464,7 @@ export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   sidebarAutoSettleKeepPullRequests: false,
   snoozePresets: DEFAULT_SNOOZE_PRESETS,
   snoozeWakePolicy: "never" as SnoozeWakePolicy,
+  childAwaitMode: "auto" as ChildAwaitMode,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   projectCleanupOverrides: {},
   gitAutoFetchMinutes: 15,
@@ -2539,6 +2542,7 @@ function mergeSettings(raw: unknown): ResolvedKeepSettings {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
   }
   s.snoozeWakePolicy = r?.snoozeWakePolicy === "on_escalation" ? "on_escalation" : "never";
+  s.childAwaitMode = r?.childAwaitMode === "manual" ? "manual" : "auto";
   if (!Array.isArray(s.projectOrder)) s.projectOrder = [];
   if (!Array.isArray(s.collapsedProjectKeys)) s.collapsedProjectKeys = [];
   const rawShelves = r?.collapsedShelves && typeof r.collapsedShelves === "object" ? r.collapsedShelves : {};
@@ -12692,12 +12696,7 @@ export function resolveCleanupRule(settings: KeepSettings | null | undefined, pr
 
 export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined): boolean {
   if (!rule || rule.mode !== "custom") return false;
-  return Boolean(
-    rule.worktreeOnMerge ||
-      rule.worktreeAfterDays != null ||
-      rule.worktreeSettledAfterDays != null ||
-      rule.worktreeUnchanged
-  );
+  return Boolean(rule.worktreeOnMerge || rule.worktreeSettledAfterDays != null || rule.worktreeUnchanged);
 }
 
 export function anyCleanupRuleActive(settings: KeepSettings | null | undefined): boolean {

@@ -525,7 +525,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing_ph.returncode, 0, proc_missing_ph.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing_ph.stdout)
-        self.assertEqual(len(EXPECTED_MODS), 25)
+        self.assertEqual(len(EXPECTED_MODS), 26)
         self.assertIn("keep-statusbar", EXPECTED_MODS)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
         self.assertIn("keep-handoff", EXPECTED_MODS)

@@ -4354,7 +4354,7 @@ export default class KeepSidebar extends View {
                     .when(archivedCount > 0, (el) =>
                       el.child(
                         footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
-                          openSettingsDialog({ tab: "archived" })
+                          run("mod.open", { name: "keep-archive" })
                         )
                       )
                     )

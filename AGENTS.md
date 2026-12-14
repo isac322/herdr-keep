@@ -1,12 +1,12 @@
 # herdr-keep Agent Guide
 
-Persistent workspace daemon (`herdr-keepd`), schema-versioned SDK (`KeepClient`), themes, and 24 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
+Persistent workspace daemon (`herdr-keepd`), schema-versioned SDK (`KeepClient`), themes, and 26 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
 
 Read [RECIPE.md](RECIPE.md) for install/layout, [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema `3` and v3 Session SSOT, and [docs/UI_FRAMEWORK.md](docs/UI_FRAMEWORK.md) for the 3-layer UI SDK, `tests/ui` cookbook, and live `herdr-keepd ui` bridge.
 
 ## Repository Map & Scoped Rules
 - `server/` — Rust daemon (`herdr-keepd`): SQLite WAL (`store.rs`), domain (`server/src/domain/`), `TabLockRegistry`, `CoreClient`, `Hub`, workers, opt-in `ui_bridge.rs` (debug/QA builds only; runtime `--ui-bridge` or `HERDR_KEEP_UI_BRIDGE=1`). **Read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md) before editing `server/**`.**
-- `src/` & `mods/keep-*` — Shared QuickJS SDK (`keep_client.ts`, `keep_core.ts`, `keep_ui_sdk.ts`, `keep_ui.ts`, `keep_i18n.ts`, `keep_types.ts`, QA-only `keep_ui_bridge.ts`) and 24 mods built via `bun run build` and installed atomically by `scripts/install.py` (never raw-copy `mods/keep-*`). **Read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md) before editing `mods/**`, `src/**`, `layouts/**`, `themes/**`, or `manifest.json`.**
+- `src/` & `mods/keep-*` — Shared QuickJS SDK (`keep_client.ts`, `keep_core.ts`, `keep_ui_sdk.ts`, `keep_ui.ts`, `keep_i18n.ts`, `keep_types.ts`, QA-only `keep_ui_bridge.ts`) and 26 mods built via `bun run build` and installed atomically by `scripts/install.py` (never raw-copy `mods/keep-*`). **Read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md) before editing `mods/**`, `src/**`, `layouts/**`, `themes/**`, or `manifest.json`.**
 - `protocol/`, `layouts/`, `themes/`, `config/`, `scripts/`, `tests/` — Schema manifests, keybinds (`keys.{macos,linux,windows}.json`), parity checker (`scripts/check_parity.py`), and Rust/Bun/Python suites.
 - `tests/ui/` & QA tiers — In-process GPUI + UI Bridge verification uses `bun test tests/ui` (**read [.agents/rules/ui-testing-and-qa.md](.agents/rules/ui-testing-and-qa.md)**). Choose the right verification tier:
   - **Tier 1 (fast, headless JS/GPUI mock + bridge parity)**: `bun run build && bun test tests/ui`
@@ -17,7 +17,7 @@ Read [RECIPE.md](RECIPE.md) for install/layout, [docs/PROTOCOL.md](docs/PROTOCOL
 ## Locked Behavior & Parity Contracts
 - **Active list sort**: Only `pending_approval`, `awaiting_input`, `woke`, `failed`, and `plan_ready` elevate above active sort (never `unread`/`completed`).
 - **Shortcuts & inline rename**: Keep `"alt-,"` alongside `"alt-shift-,"` in Linux/Windows keybinds; inline rename via title double-click / `F2` / `alt-shift-r` / context menu; actions via `hdr-more`.
-- **Storage cleanup**: Expose per-project `projectCleanupOverrides` (`Inherit`/`Off`/`Custom`); keep `worktreeKeepWhen: "never"` out of 1-click UI pickers.
+- **Storage cleanup**: Expose per-project `projectCleanupOverrides` (`Inherit`/`Off`/`Custom`); `worktreeKeepWhen: "never"` (always remove) may appear in pickers only behind a confirmation dialog, never as a 1-click choice.
 - **Single-pane bare shell vs ended children**: Keep bare-shell close behavior; ended child terminals leave no row (`Sub: Err` only on nonzero, non-killed exit until viewed/settled); settle asks only when live children are busy.
 - **Non-invasive install & single dormant bar**: Preserve user layout unless `--activate` is passed; `keep-banner` suppresses duplicate `settled`/`snoozed` bars over `keep-dormant` while keeping `woke` and system/peer alerts visible.
 - **Cross-layer parity**: Keep `KeepSettings` (`src/keep_types.ts`), key lists/defaults (`src/keep_core.ts`, `server/src/domain/settings.rs`, `server/src/hub.rs`, `server/src/store.rs`), `src/keep_i18n.ts` EN/KO keys, and 6-file versions synchronized.
