@@ -1067,6 +1067,8 @@ const EN = {
   "settings.lcSnoozeRemoveTip": "Remove time",
   "settings.resetRememberedBtn": "Reset",
   "settings.handoffMachineOverrideDesc": "Uses its own settings, so the values above don't apply there.",
+  "settings.handoffMachineInherits": "Follows Fleet Common. Changing a value here saves it for this machine only.",
+  "settings.handoffMachineOwn": "This machine keeps its own settings. Revert to follow Fleet Common.",
 };
 
 const KO = {
@@ -2115,6 +2117,8 @@ const KO = {
   "settings.lcSnoozeRemoveTip": "시간 삭제",
   "settings.resetRememberedBtn": "초기화",
   "settings.handoffMachineOverrideDesc": "이 머신만의 설정을 써서 위 값이 적용되지 않습니다.",
+  "settings.handoffMachineInherits": "전체 공통을 따릅니다. 여기서 값을 바꾸면 이 머신에만 저장됩니다.",
+  "settings.handoffMachineOwn": "이 머신만의 설정입니다. 공통으로 되돌리면 전체 공통을 따릅니다.",
 };
 
 export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN, ko: KO };

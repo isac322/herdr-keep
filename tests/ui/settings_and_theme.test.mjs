@@ -587,6 +587,18 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         lcFixView._lcSel = "sleep";
         clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
         assert.equal(core.getFleetSettings().unloadGraceSeconds, 30, "grace 33s (off-list) steps up from 10s to 30s");
+        // Undo keeps an edit made after applying the preset and restores the rest.
+        const settleDaysBefore = core.getFleetSettings().sidebarAutoSettleAfterDays;
+        clickElement(lcFixView.render(lcFixCx), "set-preset-policy-lean");
+        assert.equal(core.getFleetSettings().unloadGraceSeconds, 3);
+        clickElement(lcFixView.render(lcFixCx), "set-mem-grace-plus");
+        clickElement(lcFixView.render(lcFixCx), "set-lc-toast-undo");
+        assert.equal(core.getFleetSettings().unloadGraceSeconds, 5, "undo keeps the grace edited after the preset");
+        assert.equal(
+          core.getFleetSettings().sidebarAutoSettleAfterDays,
+          settleDaysBefore,
+          "undo restores preset values that were not edited afterwards"
+        );
         clickElement(lcFixView.render(lcFixCx), "set-scope-local");
         clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
         lcFixView._lcSel = "snztimes";
@@ -596,6 +608,23 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "Overrides only hides the snooze-times pane when snoozePresets is not overridden"
         );
         lcFixView.tab = "system";
+        lcFixView.selectTargetScope(null, lcFixCx);
+        const hoJumpId = collectIds(lcFixView.render(lcFixCx)).find((id) => id.startsWith("set-ho-ov-jump-"));
+        assert.ok(hoJumpId, "Fleet Common lists the machine that overrides sessionHandoff");
+        clickElement(lcFixView.render(lcFixCx), hoJumpId);
+        const hoMachineTree = lcFixView.render(lcFixCx);
+        assert.ok(
+          collectIds(hoMachineTree).includes("set-ho-scope-banner"),
+          "jump opens that machine's handoff values"
+        );
+        clickElement(hoMachineTree, "set-ho-mode-native_only");
+        assert.equal(
+          core.getScopeSettings(core.LOCAL_SCOPE_ID).sessionHandoff.mode,
+          "native_only",
+          "editing in machine scope updates the machine override"
+        );
+        assert.notEqual(core.getFleetSettings().sessionHandoff?.mode, "native_only", "Fleet Common is untouched");
+        clickElement(lcFixView.render(lcFixCx), "set-ho-scope-sel-__all__");
         const hoTree = lcFixView.render(lcFixCx);
         const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
         assert.ok(hoResetId, "System lists a machine that overrides sessionHandoff");

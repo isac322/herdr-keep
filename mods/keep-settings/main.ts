@@ -774,9 +774,17 @@ export default class KeepSettings extends View {
   /** Lifecycle tab: the preset card the pointer is over, previewed on the graph. */
   _lcPeek!: string | null;
   /** Lifecycle tab: the ‘applied · undo’ toast after a preset click. */
-  _lcToast!: { text: string; scope: string | null; prev: Record<string, any>; stamp: number } | null;
+  _lcToast!: {
+    text: string;
+    scope: string | null;
+    prev: Record<string, any>;
+    applied: Record<string, any>;
+    stamp: number;
+  } | null;
   /** Lifecycle tab measurements: `top` (presets + graph + legend), `body` (area below the chrome). */
   _lcH!: Record<string, number>;
+  /** System tab: the machine scope the machine-switch card edits (null = Fleet Common). */
+  _hoScope!: string | null;
   lcDetailScroll!: ScrollHandle | null;
 
   get tab(): TabDef["id"] {
@@ -918,6 +926,7 @@ export default class KeepSettings extends View {
     this._lcPeek = null;
     this._lcToast = null;
     this._lcH = {};
+    this._hoScope = null;
     this.lcDetailScroll = ScrollHandle.new();
     this.tabScrolls = Object.fromEntries(SETTINGS_TABS.map((item) => [item.id, ScrollHandle.new()]));
     this.ddScroll = ScrollHandle.new();
@@ -3007,7 +3016,13 @@ export default class KeepSettings extends View {
     updateScopeSettings(scope, preset.patch);
     const stamp = Date.now();
     this._lcPeek = null;
-    this._lcToast = { text: t("settings.lcApplied", { name: t(preset.titleKey), n: changed }), scope, prev, stamp };
+    this._lcToast = {
+      text: t("settings.lcApplied", { name: t(preset.titleKey), n: changed }),
+      scope,
+      prev,
+      applied: preset.patch,
+      stamp,
+    };
     this._scope?.spawn(async (c3, isClosed) => {
       await c3?.sleep?.(7000);
       if (isClosed() || this._lcToast?.stamp !== stamp) return;
@@ -3031,6 +3046,31 @@ export default class KeepSettings extends View {
       handle?.scroll_to_item?.(2);
       c3.notify();
     });
+  }
+
+  /**
+   * Undo a preset: restore only the values that still hold what the preset wrote, so an edit made
+   * after applying it (within the toast's 7 s) is kept.
+   */
+  undoLcPreset(toast: { scope: string | null; prev: Record<string, any>; applied: Record<string, any> }): void {
+    const now = getScopeSettings(toast.scope) as Record<string, any>;
+    const patch: Record<string, any> = {};
+    for (const [k, applied] of Object.entries(toast.applied)) {
+      if (k === "worktreeCleanup") {
+        const cur = { ...(now.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP) };
+        let touched = false;
+        for (const [sub, v] of Object.entries(applied as Record<string, any>)) {
+          if (cur[sub] === v && toast.prev.worktreeCleanup?.[sub] !== v) {
+            cur[sub] = toast.prev.worktreeCleanup?.[sub];
+            touched = true;
+          }
+        }
+        if (touched) patch.worktreeCleanup = cur;
+      } else if ((now[k] ?? null) === applied) {
+        patch[k] = toast.prev[k];
+      }
+    }
+    if (Object.keys(patch).length > 0) updateScopeSettings(toast.scope, patch);
   }
 
   /** One graph line as a native path: on = solid accent, off = dashed, manual = dotted, warn = solid red. */
@@ -4177,7 +4217,7 @@ export default class KeepSettings extends View {
                 onClick: (_e, c2) => {
                   const cur = this._lcToast;
                   this._lcToast = null;
-                  if (cur) updateScopeSettings(cur.scope, cur.prev);
+                  if (cur) this.undoLcPreset(cur);
                   c2?.notify?.();
                 },
               }
@@ -5815,60 +5855,134 @@ export default class KeepSettings extends View {
 
   /** ‘머신 전환’: defaults for moving a thread to another machine (fleet-wide; the system tab has no scope switch). */
   renderHandoffCard(c: ThemePalette): Element {
+    // sessionHandoff is machine-scoped. System has no tab-wide scope switch, so this card carries
+    // its own: Fleet Common, or one machine whose override it reads, edits and clears.
+    const machines = this.getMachinesForScopeUi();
+    const showScope = this.hasScopeSwitchUi();
+    const hoScope = showScope && machines.some((m) => m.scope === this._hoScope) ? this._hoScope : null;
     const fleet = this._rc?.fleet || getFleetSettings();
-    const hoCfg = { ...DEFAULT_SESSION_HANDOFF, ...(fleet.sessionHandoff || {}) };
-    const rowMod = (field: keyof typeof DEFAULT_SESSION_HANDOFF, fallback: any) => {
-      const modified = (hoCfg[field] ?? fallback) !== DEFAULT_SESSION_HANDOFF[field];
-      return { modified, resetAction: modified ? () => updateHo({ [field]: DEFAULT_SESSION_HANDOFF[field] }) : null };
-    };
+    const fleetCfg = { ...DEFAULT_SESSION_HANDOFF, ...(fleet.sessionHandoff || {}) };
+    const scoped = hoScope ? this.getScopeSettingsCached(hoScope) : null;
+    const hoCfg = scoped ? { ...DEFAULT_SESSION_HANDOFF, ...(scoped.sessionHandoff || {}) } : fleetCfg;
+    const hasOv = Boolean(hoScope && hasScopeOverride(hoScope, "sessionHandoff"));
     const updateHo = (patch: Record<string, any>) =>
-      updateScopeSettings(null, { sessionHandoff: { ...hoCfg, ...patch } });
-    // System has no scope switch, so machines that keep their own handoff settings are listed
-    // here with a way back to the common values above.
-    const machineOverrides = this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
-      h_flex()
-        .id(`set-ho-ov-${ov.scope}`)
-        .w_full()
-        .px(14)
-        .py(8)
-        .gap(10)
-        .items_center()
-        .justify_between()
-        .bg(c.accentSurface)
-        .border_t(1)
-        .border_color(c.borderSubtle)
-        .child(
+      updateScopeSettings(hoScope, { sessionHandoff: { ...hoCfg, ...patch } });
+    const rowMod = (field: keyof typeof DEFAULT_SESSION_HANDOFF, fallback: any) => {
+      const base = hoScope ? fleetCfg : DEFAULT_SESSION_HANDOFF;
+      const modified = (hoCfg[field] ?? fallback) !== (base[field] ?? fallback);
+      return {
+        modified,
+        resetAction: modified ? () => updateHo({ [field]: base[field] }) : null,
+      };
+    };
+    const pick = (scope: string | null, c2: Context) => {
+      this._hoScope = scope;
+      c2?.notify?.();
+    };
+    const scopeSeg = showScope
+      ? zedSeg(
+          c,
+          "set-ho-scope-sel",
+          [
+            { value: "__all__", label: t("settings.scopeAll") },
+            ...machines.map((m) => ({ value: m.scope, label: m.label })),
+          ],
+          hoScope ?? "__all__",
+          (v, c2) => pick(v === "__all__" ? null : v, c2),
+          { h: 26 }
+        )
+      : null;
+    // In Fleet Common, machines that keep their own settings are listed with a jump and a revert.
+    const overrideRows = hoScope
+      ? []
+      : this.getKeyScopeOverridesCached("sessionHandoff").map((ov) =>
           h_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(8)
+            .id(`set-ho-ov-${ov.scope}`)
+            .w_full()
+            .px(14)
+            .py(8)
+            .gap(10)
             .items_center()
+            .justify_between()
+            .bg(c.accentSurface)
+            .border_t(1)
+            .border_color(c.borderSubtle)
             .child(
-              zedPill(c, { label: t("settings.scopeBadgeCustomOn", { host: ov.label }), size: "xs", tone: "indigo" })
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .child(
+                  zedPill(c, {
+                    id: `set-ho-ov-jump-${ov.scope}`,
+                    label: t("settings.scopeBadgeCustomOn", { host: ov.label }),
+                    size: "xs",
+                    tone: "indigo",
+                    tooltip: t("settings.scopeCustomJumpTip", { host: ov.label }),
+                    onClick: showScope ? (_e, c2) => pick(ov.scope, c2) : undefined,
+                  })
+                )
+                .child(
+                  flexTruncateText(t("settings.handoffMachineOverrideDesc"), {
+                    size: UI.fsMeta,
+                    color: c.dim,
+                    flex: false,
+                  })
+                )
             )
             .child(
-              flexTruncateText(t("settings.handoffMachineOverrideDesc"), { size: UI.fsMeta, color: c.dim, flex: false })
+              zedBtn(c, {
+                id: `set-ho-ov-reset-${ov.scope}`,
+                label: t("settings.scopeRevertToCommon"),
+                icon: "rotate-ccw",
+                size: "xs",
+                onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
+              })
             )
-        )
-        .child(
-          zedBtn(c, {
-            id: `set-ho-ov-reset-${ov.scope}`,
-            label: t("settings.scopeRevertToCommon"),
-            icon: "rotate-ccw",
-            size: "xs",
-            onClick: () => resetScopeSettings(ov.scope, "sessionHandoff"),
-          })
-        )
-    );
+        );
+    const machineBar = hoScope
+      ? h_flex()
+          .id("set-ho-scope-banner")
+          .w_full()
+          .px(14)
+          .py(8)
+          .gap(10)
+          .items_center()
+          .justify_between()
+          .bg(hasOv ? c.accentSurface : c.chrome)
+          .border_b(1)
+          .border_color(c.borderSubtle)
+          .child(
+            flexTruncateText(hasOv ? t("settings.handoffMachineOwn") : t("settings.handoffMachineInherits"), {
+              size: UI.fsMeta,
+              color: c.dim,
+              flex: false,
+            })
+          )
+          .when(hasOv, (el) =>
+            el.child(
+              zedBtn(c, {
+                id: "set-ho-scope-reset",
+                label: t("settings.scopeRevertToCommon"),
+                icon: "rotate-ccw",
+                size: "xs",
+                onClick: () => resetScopeSettings(hoScope, "sessionHandoff"),
+              })
+            )
+          )
+      : null;
     return this.bentoCard(c, {
       id: "set-card-handoff",
       icon: "arrow-up-right",
       tone: "blue",
       title: t("settings.cardHandoffTitle"),
       subtitle: t("settings.cardHandoffSub"),
+      rightEl: scopeSeg,
       bodyEl: v_flex()
         .w_full()
         .gap(0)
+        .when(Boolean(machineBar), (el) => el.child(machineBar!))
         .child(
           this.row(
             c,
@@ -5964,7 +6078,7 @@ export default class KeepSettings extends View {
             rowMod("gitignoredPolicy", "prompt")
           )
         )
-        .children(machineOverrides),
+        .children(overrideRows),
     });
   }
 
