@@ -5859,7 +5859,9 @@ export default class KeepSettings extends View {
     // its own: Fleet Common, or one machine whose override it reads, edits and clears.
     const machines = this.getMachinesForScopeUi();
     const showScope = this.hasScopeSwitchUi();
-    const hoScope = showScope && machines.some((m) => m.scope === this._hoScope) ? this._hoScope : null;
+    // A machine that left the list drops the selection, so it is not re-selected silently later.
+    if (this._hoScope && !(showScope && machines.some((m) => m.scope === this._hoScope))) this._hoScope = null;
+    const hoScope = this._hoScope;
     const fleet = this._rc?.fleet || getFleetSettings();
     const fleetCfg = { ...DEFAULT_SESSION_HANDOFF, ...(fleet.sessionHandoff || {}) };
     const scoped = hoScope ? this.getScopeSettingsCached(hoScope) : null;
@@ -5867,12 +5869,24 @@ export default class KeepSettings extends View {
     const hasOv = Boolean(hoScope && hasScopeOverride(hoScope, "sessionHandoff"));
     const updateHo = (patch: Record<string, any>) =>
       updateScopeSettings(hoScope, { sessionHandoff: { ...hoCfg, ...patch } });
-    const rowMod = (field: keyof typeof DEFAULT_SESSION_HANDOFF, fallback: any) => {
-      const base = hoScope ? fleetCfg : DEFAULT_SESSION_HANDOFF;
-      const modified = (hoCfg[field] ?? fallback) !== (base[field] ?? fallback);
+    const fields = Object.keys(DEFAULT_SESSION_HANDOFF) as Array<keyof typeof DEFAULT_SESSION_HANDOFF>;
+    const sameField = (a: Record<string, any>, b: Record<string, any>, f: string) =>
+      JSON.stringify(a[f] ?? null) === JSON.stringify(b[f] ?? null);
+    // Fleet Common resets a field to its default. A machine resets it to the fleet value, and
+    // drops the whole override once no field differs, so later fleet changes apply again.
+    const rowMod = (field: keyof typeof DEFAULT_SESSION_HANDOFF) => {
+      const base: Record<string, any> = hoScope ? fleetCfg : DEFAULT_SESSION_HANDOFF;
+      const modified = !sameField(hoCfg, base, field);
+      const reset = () => {
+        if (!hoScope) return updateHo({ [field]: base[field] });
+        const next = { ...hoCfg, [field]: base[field] };
+        if (fields.every((f) => sameField(next, fleetCfg, f))) resetScopeSettings(hoScope, "sessionHandoff");
+        else updateHo({ [field]: base[field] });
+      };
       return {
         modified,
-        resetAction: modified ? () => updateHo({ [field]: base[field] }) : null,
+        resetAction: modified ? reset : null,
+        resetTip: hoScope ? t("settings.scopeRevertToCommon") : null,
       };
     };
     const pick = (scope: string | null, c2: Context) => {
@@ -6001,7 +6015,7 @@ export default class KeepSettings extends View {
               hoCfg.mode || "auto",
               (v) => updateHo({ mode: v })
             ),
-            rowMod("mode", "auto")
+            rowMod("mode")
           )
         )
         .child(
@@ -6021,7 +6035,7 @@ export default class KeepSettings extends View {
               hoCfg.sourceDisposition || "settle_unload",
               (v) => updateHo({ sourceDisposition: v })
             ),
-            rowMod("sourceDisposition", "settle_unload")
+            rowMod("sourceDisposition")
           )
         )
         .child(
@@ -6040,7 +6054,7 @@ export default class KeepSettings extends View {
               hoCfg.codeScope || "working_tree",
               (v) => updateHo({ codeScope: v })
             ),
-            rowMod("codeScope", "working_tree")
+            rowMod("codeScope")
           )
         )
         .child(
@@ -6056,7 +6070,7 @@ export default class KeepSettings extends View {
               () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
               { label: t("settings.handoffCrossAgent") }
             ),
-            rowMod("crossAgentFallback", true)
+            rowMod("crossAgentFallback")
           )
         )
         .child(
@@ -6075,7 +6089,7 @@ export default class KeepSettings extends View {
               hoCfg.gitignoredPolicy || "prompt",
               (v) => updateHo({ gitignoredPolicy: v })
             ),
-            rowMod("gitignoredPolicy", "prompt")
+            rowMod("gitignoredPolicy")
           )
         )
         .children(overrideRows),

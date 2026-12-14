@@ -624,6 +624,16 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "editing in machine scope updates the machine override"
         );
         assert.notEqual(core.getFleetSettings().sessionHandoff?.mode, "native_only", "Fleet Common is untouched");
+        // Resetting the only differing field drops the machine override so fleet changes apply again.
+        clickElement(lcFixView.render(lcFixCx), "set-ho-mode-reset");
+        assert.equal(
+          core.hasScopeOverride(core.LOCAL_SCOPE_ID, "sessionHandoff"),
+          false,
+          "per-field revert drops the override once nothing differs from Fleet Common"
+        );
+        core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
+          sessionHandoff: { ...core.DEFAULT_SESSION_HANDOFF, mode: "handoff_only" },
+        });
         clickElement(lcFixView.render(lcFixCx), "set-ho-scope-sel-__all__");
         const hoTree = lcFixView.render(lcFixCx);
         const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
