@@ -7795,9 +7795,7 @@ function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null 
     if (!completed) {
       _lastSeqByCore.clear();
       for (const [k, v] of seqBefore) _lastSeqByCore.set(k, v);
-      if (dirty) {
-        triggerLiveGapResync(cx);
-      }
+      triggerLiveGapResync(cx);
     }
   }
   if (completed && finished && dirty) {

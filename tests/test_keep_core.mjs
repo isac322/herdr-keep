@@ -8414,6 +8414,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Q Thread",
       "post-commit-failure resync keeps state consistent"
     );
+
+    // Case C: pre-dirty throw (before mutateState marks _stateBatchDirty) after seq advances still triggers full resync
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterB = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterB + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Pre-Dirty Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforePreDirtyErr = snapDelayCalls;
+    if (!host.shared.has("keep.ui")) host.shared.set("keep.ui", {});
+    const prevGetForPreDirtyErr = host.shared.get.bind(host.shared);
+    let preDirtyThrew = false;
+    host.shared.get = (k) => {
+      if (k === "keep.ui" && !preDirtyThrew) {
+        preDirtyThrew = true;
+        throw new Error("simulated pre-dirty shared.get error");
+      }
+      return prevGetForPreDirtyErr(k);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterB + 2,
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-pre-dirty-fail", spaceId: "sp1", title: "Pre-Dirty Lost Event" }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.get = prevGetForPreDirtyErr;
+    assert.ok(preDirtyThrew, "pre-dirty exception triggered inside withStateBatch before mutateState");
+    assert.ok(
+      snapDelayCalls > snapsBeforePreDirtyErr,
+      "pre-dirty failure after sequenced event still triggers full snapshot resync"
+    );
   }
 
   const storedRaw = host.shared.get("keep.state");
