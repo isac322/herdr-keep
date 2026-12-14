@@ -313,7 +313,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           stAView.lcDetailScroll,
           "Tall window: only the lifecycle edge pane scrolls"
         );
-        stAView._lcH = { ...stAView._lcH, top: 470, body: 520 };
+        stAView._lcH = { ...stAView._lcH, top: 470, dlg: 605 };
         const thShort = stAView.render(stACx);
         assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
         assert.equal(

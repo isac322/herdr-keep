@@ -954,7 +954,7 @@ const EN = {
   "settings.lcPillSettleOff": "No auto settle",
   "settings.lcPillSleepSecs": "Sleep after {n}s",
   "settings.lcPillSleepOff": "No sleep",
-  "settings.lcPillGoneDays": "{act} after {n}d",
+  "settings.lcPillGoneDays": "After {n}d, {act}",
   "settings.lcPillGoneRules": "Rules: {act}",
   "settings.lcPillGoneOff": "Never removed",
   "settings.lcActDelete": "delete",

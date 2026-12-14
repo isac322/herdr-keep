@@ -3017,6 +3017,22 @@ export default class KeepSettings extends View {
     cx?.notify?.();
   }
 
+  /**
+   * Short window (whole tab scrolls): bring the opened edge pane into view. scroll_to_item keeps
+   * partly visible children put, so first scroll to the end sentinel (index 3), then, a frame
+   * later, reveal the pane itself (index 2), which only moves when its top went off screen.
+   */
+  revealLcDetailInFlow(): void {
+    const handle = this.tabScrolls?.automation;
+    handle?.scroll_to_item?.(3);
+    this._scope?.spawn(async (c3, isClosed) => {
+      await c3?.sleep?.(32);
+      if (isClosed()) return;
+      handle?.scroll_to_item?.(2);
+      c3.notify();
+    });
+  }
+
   /** One graph line as a native path: on = solid accent, off = dashed, manual = dotted, warn = solid red. */
   lcPathEl(line: LcLine, c: ThemePalette, sel: boolean, hot: boolean): Element[] {
     const pb = PathBuilder as any;
@@ -3025,8 +3041,9 @@ export default class KeepSettings extends View {
     const color: Color = sel || line.kind === "on" ? c.accentText : line.kind === "warn" ? c.blocked : c.dim;
     const width = sel || hot ? 2.5 : 1.5;
     let b = pb.stroke(width);
-    if (!sel && line.kind === "off") b = b.dash_array([5, 4]);
-    else if (!sel && line.kind === "manual") b = b.dash_array([1.5, 3]);
+    // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
+    if (line.kind === "off") b = b.dash_array([5, 4]);
+    else if (line.kind === "manual") b = b.dash_array([1.5, 3]);
     b = b.move_to(line.pts[0][0], line.pts[0][1]);
     for (const [x, y] of line.pts.slice(1)) b = b.line_to(x, y);
     const out: Element[] = [win.paint_path(b.build(), color)];
@@ -3070,7 +3087,7 @@ export default class KeepSettings extends View {
       this._lcSel = this._lcSel === id ? null : id;
       this._lcHot = null;
       this.lcDetailScroll?.scroll_to_item?.(0);
-      if (this._lcSel && this.lcFlowMode()) this.tabScrolls?.automation?.scroll_to_item?.(2);
+      if (this._lcSel && this.lcFlowMode()) this.revealLcDetailInFlow();
       c2?.notify?.();
     };
     const hover = (id: LcEdgeId) => (hov: boolean, c2: Context) => {
@@ -3219,8 +3236,7 @@ export default class KeepSettings extends View {
               .opacity(sel ? 0.85 : 0.78)
               .child(name)
           )
-          .child(div().font_weight(600).child(value))
-          .child(svg(I("edit")).w(11).h(11).flex_none().text_color(fg)),
+          .child(div().font_weight(600).child(value)),
         {
           id: `set-lc-chip-${id}`,
           role: "button",
@@ -3320,9 +3336,12 @@ export default class KeepSettings extends View {
 
   /** Whether the tab is too short to pin the graph, so the whole body scrolls. */
   lcFlowMode(): boolean {
-    const body = measuredHeight(this._lcH, "body", -1);
+    // Measured on the dialog root, which does not change size between the two layouts (a
+    // measurement taken inside them would flip the mode back and forth).
+    const dlg = measuredHeight(this._lcH, "dlg", -1);
     const top = measuredHeight(this._lcH, "top", -1);
-    if (body < 0 || top < 0) return false;
+    if (dlg < 0 || top < 0) return false;
+    const body = dlg - measuredHeight(this._chromeH, "chrome", 85);
     return body - 10 - top - 1 < LC_DETAIL_MIN;
   }
 
@@ -4314,26 +4333,6 @@ export default class KeepSettings extends View {
     };
 
     const pathsRows: Element[] = [];
-    if (showKey("gitAutoFetchMinutes")) {
-      pathsRows.push(
-        this.row(
-          c,
-          "git-auto-fetch",
-          t("settings.gitAutoFetchTitle"),
-          t("settings.gitAutoFetchDesc"),
-          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
-            updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
-          ),
-          {
-            scopeKey: "gitAutoFetchMinutes",
-            modified: fetchModified,
-            dimOff: fetchMinutes === 0,
-            highlightNeeds: hl,
-            resetAction: fetchModified ? () => resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
-          }
-        )
-      );
-    }
     const locP = renderLocRow(
       "set-loc-projects",
       "projectsBaseDir",
@@ -4358,13 +4357,33 @@ export default class KeepSettings extends View {
     if (locP) pathsRows.push(locP);
     if (locW) pathsRows.push(locW);
     if (locS) pathsRows.push(locS);
+    if (showKey("gitAutoFetchMinutes")) {
+      pathsRows.push(
+        this.row(
+          c,
+          "git-auto-fetch",
+          t("settings.gitAutoFetchTitle"),
+          t("settings.gitAutoFetchDesc"),
+          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
+            updateScopeSettings(this._targetScope, { gitAutoFetchMinutes: Number(v) })
+          ),
+          {
+            scopeKey: "gitAutoFetchMinutes",
+            modified: fetchModified,
+            dimOff: fetchMinutes === 0,
+            highlightNeeds: hl,
+            resetAction: fetchModified ? () => resetScopeSettings(this._targetScope, "gitAutoFetchMinutes") : null,
+          }
+        )
+      );
+    }
 
     const pathsCard =
       pathsRows.length > 0
         ? this.bentoCard(c, {
             id: "set-card-paths-git",
-            icon: "git-branch",
-            tone: "amber",
+            icon: "folder-open",
+            tone: "blue",
             title: t("settings.cardPathsGitTitle"),
             subtitle: t("settings.cardPathsGitSub"),
             bodyEl: v_flex().w_full().gap(0).children(pathsRows),
@@ -4465,7 +4484,7 @@ export default class KeepSettings extends View {
 
     const projCard = this.bentoCard(c, {
       id: "set-card-project-rules",
-      icon: "folder-git",
+      icon: "folder",
       tone: "violet",
       title: t("settings.cardProjectRulesTitle"),
       subtitle: t("settings.cardProjectRulesSub"),
@@ -5384,7 +5403,7 @@ export default class KeepSettings extends View {
     const machinesCard = this.bentoCard(c, {
       id: "set-card-machines",
       icon: "server",
-      tone: "emerald",
+      tone: "blue",
       title: t("settings.cardMachinesTitle"),
       subtitle: t("settings.cardMachinesSub"),
       rightEl: zedBtn(c, {
@@ -5638,8 +5657,8 @@ export default class KeepSettings extends View {
 
     const agentsCard = this.bentoCard(c, {
       id: "set-card-agents",
-      icon: "cpu",
-      tone: "emerald",
+      icon: "terminal",
+      tone: "indigo",
       title: t("settings.cardAgentsTitle"),
       subtitle: t("settings.cardAgentsSub"),
       rightEl: h_flex()
@@ -6038,79 +6057,56 @@ export default class KeepSettings extends View {
             const sep = div().w_full().flex_none().border_t(1).border_color(c.borderStrong);
             const flow = this.lcFlowMode();
             if (empty) {
-              bodyRegion = measureHeight(
-                zedScrollRegion(
-                  v_flex()
-                    .flex_1()
-                    .min_h(0)
-                    .w_full()
-                    .mt(chromeH)
-                    .px(16)
-                    .pt(10)
-                    .pb(16)
-                    .overflow_y_scrollbar()
-                    .child(top),
-                  "set-body-scroll-automation",
-                  this.tabScrolls.automation,
-                  { trackScroll: true }
-                ),
-                this._lcH,
-                "body",
-                isClosed
+              bodyRegion = zedScrollRegion(
+                v_flex().flex_1().min_h(0).w_full().mt(chromeH).px(16).pt(10).pb(16).overflow_y_scrollbar().child(top),
+                "set-body-scroll-automation",
+                this.tabScrolls.automation,
+                { trackScroll: true }
               );
             } else if (flow) {
-              bodyRegion = measureHeight(
-                zedScrollRegion(
-                  v_flex()
-                    .flex_1()
-                    .min_h(0)
-                    .w_full()
-                    .mt(chromeH)
-                    .px(16)
-                    .pt(10)
-                    .pb(16)
-                    .overflow_y_scrollbar()
-                    .child(top)
-                    .child(sep)
-                    .child(v_flex().w_full().min_h(160).pt(10).pb(14).child(this.renderLcDetail(c, ms))),
-                  "set-body-scroll-automation",
-                  this.tabScrolls.automation,
-                  { trackScroll: true }
-                ),
-                this._lcH,
-                "body",
-                isClosed
-              );
-            } else {
-              bodyRegion = measureHeight(
+              bodyRegion = zedScrollRegion(
                 v_flex()
-                  .id("set-body-scroll-automation")
                   .flex_1()
                   .min_h(0)
                   .w_full()
                   .mt(chromeH)
                   .px(16)
                   .pt(10)
-                  .overflow_hidden()
+                  .pb(16)
+                  .overflow_y_scrollbar()
                   .child(top)
                   .child(sep)
-                  .child(
-                    zedScrollRegion(
-                      v_flex()
-                        .flex_1()
-                        .min_h(0)
-                        .w_full()
-                        .overflow_y_scrollbar()
-                        .child(v_flex().w_full().flex_1().pt(10).pb(14).child(this.renderLcDetail(c, ms))),
-                      "set-lc-detail-scroll",
-                      this.lcDetailScroll,
-                      { trackScroll: true }
-                    )
-                  ),
-                this._lcH,
-                "body",
-                isClosed
+                  .child(v_flex().w_full().min_h(160).pt(10).pb(14).child(this.renderLcDetail(c, ms)))
+                  .child(div().id("set-lc-flow-end").w_full().h(1).flex_none()),
+                "set-body-scroll-automation",
+                this.tabScrolls.automation,
+                { trackScroll: true }
               );
+            } else {
+              bodyRegion = v_flex()
+                .id("set-body-scroll-automation")
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .mt(chromeH)
+                .px(16)
+                .pt(10)
+                .overflow_hidden()
+                .child(top)
+                .child(sep)
+                .child(
+                  zedScrollRegion(
+                    v_flex()
+                      .flex_1()
+                      .min_h(0)
+                      .w_full()
+                      .overflow_y_scrollbar()
+                      .child(v_flex().w_full().flex_1().pt(10).pb(14).child(this.renderLcDetail(c, ms))),
+                    "set-lc-detail-scroll",
+                    this.lcDetailScroll,
+                    { trackScroll: true }
+                  )
+                );
             }
           } else {
             if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
@@ -6184,12 +6180,12 @@ export default class KeepSettings extends View {
             // (`top: 100%`) and still cover the body; a constant `top` from the dialog edge drifts
             // a device pixel from the control at fractional zooms. The body starts below the
             // measured chrome, which rounds to exactly the chrome's edge.
-            child: v_flex()
-              .relative()
-              .size_full()
-              .bg(c.chrome)
-              .overflow_hidden()
-              .child(bodyRegion)
+            child: measureHeight(
+              v_flex().relative().size_full().bg(c.chrome).overflow_hidden().child(bodyRegion),
+              this._lcH,
+              "dlg",
+              isClosed
+            )
               .when(Boolean(ddMenu), (el) =>
                 el.child(
                   zedInteractive(div().absolute().inset_0(), {
