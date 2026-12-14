@@ -8144,10 +8144,10 @@ export function rememberHeldDoneAlert(tabId: string): void {
 }
 
 /**
- * Settles dropped host alerts: once the daemon records the wait, `diffSessionNotices` owns the notice.
- * While the parent still reads as working the record waits, however long. Once it stops, the parent is
- * announced here, unless its sub-agents are still working and its machine's hysteresis + 4s has not
- * passed (the daemon may still start a wait).
+ * Announces each dropped host alert once its thread is really done: the parent no longer works, the
+ * daemon's wait (if any) has released, and its sub-agents finished, or are still running after the
+ * parent's machine hysteresis + 4s with no wait (another pane kept it busy, or the wait was cleared).
+ * Only alerts keep-toast actually dropped are announced, so a host toast that showed is never repeated.
  */
 function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number): SessionNotice[] {
   const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
@@ -8156,15 +8156,10 @@ function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number
   const notices: SessionNotice[] = [];
   for (const [tabId, at] of Object.entries(held)) {
     const view = sessions?.[tabId];
-    if (!view || view.shelf !== "active" || view.awaitingChildrenSince != null) continue;
-    // Still working (its own panes, or inside its machine's hysteresis): the daemon may yet start a wait.
-    if (view.isWorkingEffective) {
-      keep[tabId] = at;
-      continue;
-    }
+    if (!view || view.shelf !== "active") continue;
     const waitMs = (Number(getMachineSettings(view.machine ?? null).workingHysteresisMs) || 0) + 4000;
     const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
-    if (childrenBusy && now - at < waitMs) {
+    if (view.awaitingChildrenSince != null || view.isWorkingEffective || (childrenBusy && now - at < waitMs)) {
       keep[tabId] = at;
       continue;
     }
@@ -8385,8 +8380,7 @@ function formatNoticeSig(baseSig: string, wakeSeq: number | null): string {
 
 /**
  * Finds session changes the host does not announce itself: a sub-agent needing the person
- * (the host stays quiet for sub-agents), a snooze running out, and a parent whose sub-agents
- * finished (keep-toast held the host's own alert while it waited). `prev` maps every known
+ * (the host stays quiet for sub-agents) and a snooze running out. `prev` maps every known
  * tab to its last signature, encoding remembered wake state (`woke:<seq>` prefix) separately from
  * the active notice identity so `SessionView` remains the single atomic truth source
  * and clearing an alert never emits a delayed `"woke"` toast. Tabs seen for the first time
@@ -8441,17 +8435,6 @@ export function diffSessionNotices(
       if (known && (!prevState.woke || (wSeq > 0 && prevState.wokeSeq !== wSeq))) {
         notice = { tabId, status: "woke", subAgent: false, terminal: null };
       }
-    } else if (view.awaitingChildrenSince != null) {
-      sig = "awaiting";
-    } else if (
-      known &&
-      prevState.baseSig === "awaiting" &&
-      view.shelf === "active" &&
-      !view.isWorkingEffective &&
-      !(view.children?.working > 0)
-    ) {
-      // The wait ended because the sub-agents finished, not because the person cleared it.
-      notice = { tabId, status: "done", subAgent: false, terminal: null };
     } else if (view.shelf === "snoozed") {
       sig = "snoozed";
     } else if (prevState.woke && timerWakeSeq !== null) {
@@ -8479,16 +8462,14 @@ export function syncSessionNotices(): void {
   if (!prev && Object.keys(raw.sessions).length === 0) return;
   const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  const fresh = prev ? changed : [];
-  const released = new Set(fresh.filter((n) => n.status === "done").map((n) => n.tabId));
-  // A release `diffSessionNotices` already announces must not be posted again from the held record.
-  const settled = settleHeldDoneAlerts(raw.sessions, Date.now()).filter((n) => !released.has(n.tabId));
-  const notices = [...fresh, ...settled];
+  const held = settleHeldDoneAlerts(raw.sessions, Date.now());
+  const notices = [...(prev ? changed : []), ...held];
   if (notices.length === 0) return;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
-    if (looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
+    // A held alert replaces a host toast that already showed, so it posts even on the open tab.
+    if (!held.includes(n) && looking && f?.tab === n.tabId && !getUi().projectHomeKey) continue;
     const view = raw.sessions?.[n.tabId];
     const childAddr =
       n.terminal ||
