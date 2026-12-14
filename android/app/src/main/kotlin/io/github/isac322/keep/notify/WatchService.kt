@@ -1,0 +1,177 @@
+package io.github.isac322.keep.notify
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import io.github.isac322.keep.KeepApp
+import io.github.isac322.keep.MainActivity
+import io.github.isac322.keep.R
+import io.github.isac322.keep.data.ConnStatus
+import io.github.isac322.keep.data.Session
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+/**
+ * Keeps the SSH connections alive while the app is in the background and
+ * posts an alert when a thread needs you or finishes a turn.
+ */
+class WatchService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        channels(this)
+        ServiceCompat.startForeground(
+            this,
+            ONGOING_ID,
+            ongoing("Connecting…"),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
+        val app = application as KeepApp
+        val alerts = Alerts(this)
+        scope.launch {
+            combine(app.hub.state, app.store.settings, app.visibleSession, app.inForeground) { s, set, vis, fg ->
+                alerts.update(s.sessions, set.alertOnDone, if (fg) vis else null)
+                val online = s.machines.count { it.snap.status is ConnStatus.Online }
+                val need = s.sessions.count { it.needsYou }
+                val working = s.sessions.count { it.working && it.shelf.ordinal <= 1 }
+                buildString {
+                    append("$online/${s.machines.size} machines online")
+                    if (need > 0) append(" · $need need you")
+                    if (working > 0) append(" · $working working")
+                }
+            }.collect { text ->
+                getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text))
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun ongoing(text: String): Notification =
+        NotificationCompat.Builder(this, CH_ONGOING)
+            .setSmallIcon(R.drawable.ic_stat_keep)
+            .setContentTitle("Keep")
+            .setContentText(text)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent(this, null))
+            .build()
+
+    companion object {
+        const val CH_ONGOING = "keep.connection"
+        const val CH_ALERT = "keep.attention"
+        const val CH_DONE = "keep.done"
+        private const val ONGOING_ID = 1
+
+        fun channels(ctx: Context) {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CH_ONGOING, "Connection", NotificationManager.IMPORTANCE_MIN).apply {
+                    description = "Keeps machines connected for alerts"
+                },
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CH_ALERT, "Needs you", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "A thread is waiting for approval or input"
+                },
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CH_DONE, "Turn finished", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "A thread finished its turn"
+                },
+            )
+        }
+
+        fun openIntent(ctx: Context, sessionKey: String?): PendingIntent {
+            val i = Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (sessionKey != null) i.putExtra(MainActivity.EXTRA_SESSION, sessionKey)
+            return PendingIntent.getActivity(
+                ctx,
+                sessionKey?.hashCode() ?: 0,
+                i,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
+
+        /** Start or stop the service to match settings. */
+        fun sync(ctx: Context) {
+            val app = ctx.applicationContext as KeepApp
+            val want = app.store.settings.value.backgroundAlerts && app.store.machines.value.isNotEmpty()
+            val i = Intent(ctx, WatchService::class.java)
+            if (!want) {
+                ctx.stopService(i)
+                return
+            }
+            try {
+                ContextCompat.startForegroundService(ctx, i)
+            } catch (e: IllegalStateException) {
+                // Not allowed from the background; the next foreground start retries.
+                android.util.Log.w("KeepWatch", "foreground service not started", e)
+            }
+        }
+    }
+}
+
+/** Turns session transitions into notifications. */
+class Alerts(private val ctx: Context) {
+    private val seen = HashMap<String, Pair<Boolean, Long>>()
+    private var primed = false
+
+    fun update(sessions: List<Session>, alertOnDone: Boolean, visible: String?) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        val allowed = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        for (s in sessions) {
+            val prev = seen[s.key]
+            val now = s.needsYou to s.lastTurn
+            seen[s.key] = now
+            if (!primed || prev == null || !allowed) continue
+            if (s.key == visible) {
+                nm.cancel(s.key.hashCode())
+                continue
+            }
+            val becameNeedy = now.first && !prev.first
+            val finished = alertOnDone && !s.working && now.second > prev.second && !s.needsYou &&
+                s.shelf.ordinal <= 1
+            if (!becameNeedy && !finished) {
+                if (!now.first && prev.first) nm.cancel(s.key.hashCode())
+                continue
+            }
+            val title = if (becameNeedy) "${s.attention.label}: ${s.title}" else "Done: ${s.title}"
+            val n = NotificationCompat.Builder(ctx, if (becameNeedy) WatchService.CH_ALERT else WatchService.CH_DONE)
+                .setSmallIcon(R.drawable.ic_stat_keep)
+                .setContentTitle(title)
+                .setContentText(listOfNotNull(s.agent, s.machineName).joinToString(" · "))
+                .setAutoCancel(true)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentIntent(WatchService.openIntent(ctx, s.key))
+                .build()
+            nm.notify(s.key.hashCode(), n)
+        }
+        if (sessions.isNotEmpty()) primed = true
+    }
+}
