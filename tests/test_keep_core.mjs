@@ -12231,9 +12231,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           },
         });
       });
+      let snapCallsF2 = 0;
+      let notifyCountF2 = 0;
+      let notifyAtSnapF2 = 0;
       host.wsMockActive = true;
       host.rpcHandler = async (method, params) => {
         if (method === "state.snapshot") {
+          snapCallsF2++;
+          notifyAtSnapF2 = notifyCountF2;
           return {
             local_core_id: "local-f2",
             machines: {
@@ -12255,12 +12260,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }
         return { ok: true };
       };
-      const revBeforeRes = core.readStateRev();
-      core.startDaemonSync();
-      await waitUntil(() => core.getDaemonStatus().status === "connected" && core.readStateRev() >= revBeforeRes, {
-        label: "QA-F2-04b daemon connected",
-      });
-      await new Promise((r) => setTimeout(r, 15));
+      core.startDaemonSync({ notify: () => notifyCountF2++ });
+      await waitUntil(
+        () => core.getDaemonStatus().status === "connected" && snapCallsF2 > 0 && notifyCountF2 > notifyAtSnapF2,
+        { label: "QA-F2-04b daemon connected & snapshot synced" }
+      );
       const resOkF2 = await core.resumeThread("tb-f2-res", {
         tabId: "tb-f2-res",
         agent: "claude",
