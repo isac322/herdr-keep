@@ -2,6 +2,7 @@ use crate::domain::session::{
     apply_event, SessionAggregate, SessionEffect, SessionEvent, SnoozeWakePolicy, TransitionCtx,
     DEFAULT_WORKING_HYSTERESIS_MS, WORKING_HYSTERESIS_MAX_MS,
 };
+use crate::domain::settings::normalize_child_await_mode;
 use crate::domain::terminal_tree::LiveTerminalForest;
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, SessionView, TrackedPr};
@@ -10,6 +11,7 @@ use crate::protocol::EventBus;
 use crate::store::CachedTables;
 use crate::store::{now_ms, MutationPolicy, PublishTicket, Store, StoreError, StoreMutationError};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
+use serde_json::{Map, Value};
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -90,6 +92,13 @@ impl SessionCoordinator {
 
     pub fn transition_ctx(&self, now: i64) -> TransitionCtx {
         let settings = self.store.get_settings_map().unwrap_or_default();
+        Self::transition_ctx_from_settings(now, &settings)
+    }
+
+    pub(crate) fn transition_ctx_from_settings(
+        now: i64,
+        settings: &Map<String, Value>,
+    ) -> TransitionCtx {
         let hysteresis_ms = settings
             .get("workingHysteresisMs")
             .and_then(|v| v.as_i64())
@@ -101,6 +110,9 @@ impl SessionCoordinator {
             now_ms: now,
             working_hysteresis_ms: hysteresis_ms,
             snooze_wake_policy,
+            auto_await_children: normalize_child_await_mode(
+                settings.get("childAwaitMode").and_then(Value::as_str),
+            ) == "auto",
         }
     }
 

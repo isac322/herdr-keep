@@ -207,7 +207,6 @@ export interface WorktreeCleanupRule {
   worktreeOnClose?: boolean;
   worktreeOnMerge?: boolean;
   worktreeUnchanged?: boolean;
-  worktreeAfterDays?: number | null;
   worktreeSettledAfterDays?: number | null;
   worktreeKeepWhen?: string;
   settledAction?: string;
@@ -593,6 +592,8 @@ export type KeepState = {
 
 export type GitAutoFetchOverride = { mode: "inherit" | "off" } | { mode: "custom"; minutes: number };
 export type SnoozeWakePolicy = "never" | "on_escalation";
+/** "auto": a parent whose turn ends while a child is still working waits for its children; "manual": per-thread via the context menu. */
+export type ChildAwaitMode = "auto" | "manual";
 export type SubtabsPlacement = "auto" | "header" | "overlay";
 export type FileOpenMode = "full" | "split";
 
@@ -604,6 +605,7 @@ export type KeepSettings = Record<string, any> & {
   sidebarAutoSettleKeepPullRequests?: boolean;
   snoozePresets?: SnoozePreset[];
   snoozeWakePolicy?: SnoozeWakePolicy;
+  childAwaitMode?: ChildAwaitMode;
   worktreeCleanup?: any;
   projectCleanupOverrides?: Record<string, any>;
   gitAutoFetchMinutes?: number;

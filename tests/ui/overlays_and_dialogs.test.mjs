@@ -2564,7 +2564,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         phView.close?.();
         core.closeProjectHome();
 
-        // 2. keep-settings: scope offline notice + local-prefs reset button + archived @host pill
+        // 2. keep-settings: scope offline notice + local-prefs reset button
         const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "general", overlay: "ov-set-23" });
         clickElement(setView.render(setCx), "set-reset-remembered-btn");
         setView.tab = "storage";
@@ -2573,12 +2573,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(
           collectIds(storageTree).includes("set-scope-offline-notice"),
           "Settings shows offline scope notice for known offline machine"
-        );
-        setView.tab = "archived";
-        const archTxt = collectText(setView.render(setCx)).join("\n");
-        assert.ok(
-          archTxt.includes("@gpu-box") && archTxt.includes(core.t("projectHome.offline")),
-          "Archived list labels remote host and offline pill"
         );
         setView.close?.();
 

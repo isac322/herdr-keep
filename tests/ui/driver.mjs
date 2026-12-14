@@ -1028,6 +1028,8 @@ export function createUiDriver(opts = {}) {
       queueMicrotask,
     };
     sandbox.globalThis = sandbox;
+    // GPUI's `window` global (viewport size etc.); tests that need it set `host.gpuiWindow`.
+    Object.defineProperty(sandbox, "window", { get: () => host.gpuiWindow, configurable: true });
     script.runInNewContext(sandbox);
     return sandbox.__exports;
   }

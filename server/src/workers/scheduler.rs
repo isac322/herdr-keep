@@ -5,8 +5,7 @@ use crate::domain::path::{
     is_managed_worktree_folder, normalize_folder,
 };
 use crate::domain::session::{
-    SessionAggregate, SessionAutomationPolicy, SessionEvent, SnoozeWakePolicy, TransitionCtx,
-    UnloadEligibility, WORKING_HYSTERESIS_MAX_MS,
+    SessionAggregate, SessionAutomationPolicy, SessionEvent, UnloadEligibility,
 };
 pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
@@ -1189,6 +1188,9 @@ pub async fn run_storage_cleanup(
                 kept += 1;
                 continue;
             }
+            if !(meta.is_settled() || meta.is_archived()) {
+                continue;
+            }
 
             let folder = resolve_session_cwd(&meta, &tab_panes, &sp.folder);
             let norm_folder = normalize_folder(&folder);
@@ -1231,13 +1233,11 @@ pub async fn run_storage_cleanup(
                 .and_then(|v| v.as_str())
                 .unwrap_or("uncommitted-changes");
 
-            let inactive_days = (now - meta.last_activity_at().max(meta.updated_at())) as f64 / 86_400_000.0;
             let settled_days = meta
                 .settled_at()
                 .map(|sa| (now - sa) as f64 / 86_400_000.0)
                 .unwrap_or(-1.0);
 
-            let is_settled_or_archived = meta.is_settled() || meta.is_archived();
             let settled_grace_days = eff_rule
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
@@ -1251,19 +1251,11 @@ pub async fn run_storage_cleanup(
                 .get("worktreeSettledAfterDays")
                 .and_then(|v| v.as_f64())
             {
-                if is_settled_or_archived && settled_days >= d {
+                if settled_days >= d {
                     reason = Some("settled-days");
                 }
             }
-            if reason.is_none() {
-                if let Some(d) = eff_rule.get("worktreeAfterDays").and_then(|v| v.as_f64()) {
-                    if inactive_days >= d {
-                        reason = Some("inactive-days");
-                    }
-                }
-            }
             if reason.is_none()
-                && is_settled_or_archived
                 && eff_rule
                     .get("worktreeOnMerge")
                     .and_then(|v| v.as_bool())
@@ -1273,7 +1265,6 @@ pub async fn run_storage_cleanup(
                 reason = Some("pr-merged");
             }
             if reason.is_none()
-                && is_settled_or_archived
                 && unchanged_grace_ok
                 && eff_rule
                     .get("worktreeUnchanged")
@@ -1291,25 +1282,10 @@ pub async fn run_storage_cleanup(
             let Some((cur_meta, _)) = store.get_session(&tab.id).ok().flatten() else {
                 continue;
             };
-            if cur_meta.is_pinned()
+            if !(cur_meta.is_settled() || cur_meta.is_archived())
                 || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &tab.id)
             {
                 kept += 1;
-                continue;
-            }
-            let cur_settled_or_archived = cur_meta.is_settled() || cur_meta.is_archived();
-
-            // `CleanupArchive` only archives settled sessions. Skip before touching the
-            // worktree on disk so an active/snoozed session matching `worktreeAfterDays`
-            // never loses its workspace while staying unarchived.
-            if action == "archive_thread" && !cur_settled_or_archived {
-                kept += 1;
-                entries.push(json!({
-                    "tabId": tab.id,
-                    "title": cur_meta.title(),
-                    "outcome": "kept",
-                    "reason": "not-settled",
-                }));
                 continue;
             }
             let mut removed_worktree = false;
@@ -1389,11 +1365,7 @@ pub async fn run_storage_cleanup(
                     removed += 1;
                     entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
                 } else {
-                    let ctx = TransitionCtx {
-                        now_ms: now,
-                        working_hysteresis_ms: 2000,
-                        snooze_wake_policy: SnoozeWakePolicy::default(),
-                    };
+                    let ctx = SessionCoordinator::transition_ctx_from_settings(now, &settings);
                     let mut archived_now = false;
                     if let Ok(applied) = coordinator
                         .apply_locked(
@@ -1549,17 +1521,7 @@ async fn evaluate_deadlines_inner(
             Some(v) => v.as_i64().filter(|&d| d > 0),
             None => Some(7),
         };
-        let tctx = TransitionCtx {
-            now_ms: now,
-            working_hysteresis_ms: settings
-                .get("workingHysteresisMs")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(2000)
-                .clamp(0, WORKING_HYSTERESIS_MAX_MS),
-            snooze_wake_policy: SnoozeWakePolicy::from_wire(
-                settings.get("snoozeWakePolicy").and_then(|v| v.as_str()),
-            ),
-        };
+        let tctx = SessionCoordinator::transition_ctx_from_settings(now, &settings);
         let policy = SessionAutomationPolicy {
             working_hysteresis_ms: tctx.working_hysteresis_ms,
             auto_settle_on_merge,
@@ -2425,30 +2387,26 @@ mod tests {
         assert!(!rule_is_active(&json!({
             "mode": "off",
             "worktreeOnMerge": true,
-            "worktreeAfterDays": 7,
             "worktreeSettledAfterDays": 1,
             "worktreeUnchanged": true
         })));
         assert!(!rule_is_active(&json!({ "mode": "custom" })));
-        assert!(rule_is_active(
-            &json!({ "mode": "custom", "worktreeAfterDays": 3 })
-        ));
-
         let mut settings = Map::new();
         settings.insert(
             "worktreeCleanup".into(),
-            json!({ "mode": "off", "worktreeAfterDays": 7 }),
+            json!({ "mode": "off", "worktreeOnMerge": true }),
         );
         assert!(!any_cleanup_rule_active(&settings));
         settings.insert(
             "projectCleanupOverrides".into(),
-            json!({ "local::/tmp/repo": { "mode": "custom", "worktreeAfterDays": 1 } }),
+            json!({ "local::/tmp/repo": { "mode": "custom", "worktreeUnchanged": true } }),
         );
         assert!(any_cleanup_rule_active(&settings));
         let eff =
             resolve_project_cleanup_rule(&settings["worktreeCleanup"], &settings, &["/tmp/repo/"]);
         assert_eq!(eff["mode"], json!("custom"));
-        assert_eq!(eff["worktreeAfterDays"], json!(1));
+        assert_eq!(eff["worktreeOnMerge"], json!(false));
+        assert_eq!(eff["worktreeUnchanged"], json!(true));
     }
 
     #[tokio::test]
@@ -2634,7 +2592,6 @@ mod tests {
                 "mode": "custom",
                 "worktreeOnDelete": true,
                 "worktreeOnMerge": false,
-                "worktreeAfterDays": null,
                 "worktreeSettledAfterDays": 1,
                 "worktreeUnchanged": true,
                 "worktreeKeepWhen": "uncommitted-changes"
@@ -2850,100 +2807,6 @@ mod tests {
             repo.join(".git/worktrees/wt2").is_dir(),
             "unrelated prunable worktree admin entry must NOT be globally pruned"
         );
-    }
-
-    #[tokio::test]
-    async fn run_storage_cleanup_skips_active_thread_when_action_is_archive_thread() {
-        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
-        use crate::protocol::domain::GitInfoRecord;
-
-        let dir = TempDir::new().unwrap();
-        let wt_active = dir.path().join(".keep-worktrees/repo/wt-active");
-        let sp_dir = dir.path().join("repo");
-        fs::create_dir_all(&wt_active).unwrap();
-        fs::create_dir_all(sp_dir.join(".git")).unwrap();
-
-        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let coordinator = make_coord(Arc::clone(&store), Some(EventBus::new(16)));
-        let core_client = CoreClient::new(PathBuf::from("/nonexistent/core.sock"));
-        let now = now_ms();
-        let old_ts = now - 5 * 86_400_000;
-
-        let mut patch = Map::new();
-        patch.insert(
-            "worktreeCleanup".into(),
-            json!({
-                "mode": "custom",
-                "worktreeAfterDays": 1,
-                "worktreeKeepWhen": "never"
-            }),
-        );
-        patch.insert("settledThreadCleanupAction".into(), json!("archive_thread"));
-        store.update_settings_patch(&patch).unwrap();
-
-        core_client
-            .set_snapshot_for_test(CoreSnapshot {
-                core_id: Some("core-test".into()),
-                connected: true,
-                spaces: vec![CoreSpace {
-                    id: "sp1".into(),
-                    name: "repo".into(),
-                    folder: sp_dir.to_string_lossy().into(),
-                    tabs: vec![CoreTab {
-                        id: "tb-active-old".into(),
-                        space_id: "sp1".into(),
-                        index: 1,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .await;
-
-        let mut r = seed_row("tb-active-old", old_ts);
-        r.title = "Active Old".into();
-        r.dormant = true;
-        r.unloaded_at = Some(old_ts);
-        r.snapshot = Some(SessionSnapshot {
-            tab_id: "tb-active-old".into(),
-            agent: "shell".into(),
-            cwd: wt_active.to_string_lossy().into(),
-            title: "Active Old".into(),
-            captured_at: old_ts,
-            ..Default::default()
-        });
-        store
-            .upsert_session(&SessionAggregate::from_persisted_row(r))
-            .unwrap();
-        store
-            .upsert_git_cache_if_changed(&GitInfoRecord {
-                cwd: wt_active.to_string_lossy().into(),
-                canonical_cwd: None,
-                machine: None,
-                checked_at: now,
-                is_git: true,
-                root: wt_active.to_string_lossy().into(),
-                common_dir: Some(sp_dir.join(".git").to_string_lossy().into()),
-                branch: Some("t3/active".into()),
-                is_worktree: true,
-                dirty: false,
-                ahead_count: 0,
-                ahead_known: true,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let summary = run_storage_cleanup(&coordinator, &core_client, false).await;
-        assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
-        assert_eq!(summary["lastRun"]["counts"]["kept"], json!(1));
-        assert!(
-            wt_active.exists(),
-            "active thread worktree must NOT be deleted when action=archive_thread skips archiving"
-        );
-        let ents = summary["lastRun"]["entries"].as_array().unwrap();
-        assert_eq!(ents[0]["outcome"], json!("kept"));
-        assert_eq!(ents[0]["reason"], json!("not-settled"));
     }
 
     #[tokio::test]
@@ -5576,10 +5439,11 @@ mod tests {
             .apply(
                 "tb-stl",
                 MutationPolicy::ExistingOnly,
-                &TransitionCtx {
+                &crate::domain::session::TransitionCtx {
                     now_ms: now,
                     working_hysteresis_ms: 0,
                     snooze_wake_policy: crate::domain::session::SnoozeWakePolicy::OnEscalation,
+                    auto_await_children: false,
                 },
                 |_| {
                     Ok((
