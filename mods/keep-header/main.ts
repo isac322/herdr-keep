@@ -459,6 +459,8 @@ export default class KeepHeader extends View {
           dStatus.errorCode || "",
           dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
           JSON.stringify(shared("keep.machineHomes") || {}),
+          // A host alert keep-toast just held must sync once so its deadline can be scheduled.
+          JSON.stringify(shared("keep.heldDoneAlerts") || {}),
           allSpaces
             .map(
               (x) =>
