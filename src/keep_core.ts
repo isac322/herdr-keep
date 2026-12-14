@@ -8119,6 +8119,22 @@ export function hostAlertStatus(
   return { status: "approve", settled };
 }
 
+/**
+ * Whether a host "finished" alert from `terminal` should stay quiet. With `childAwaitMode: "auto"` the
+ * parent thread keeps working while its sub-agents run; `diffSessionNotices` announces it once they finish.
+ * Reads the live child rollup too, because the alert arrives before the daemon marks the wait.
+ */
+export function holdsHostDoneAlert(terminal: string | null | undefined): boolean {
+  if (!terminal) return false;
+  const tabId = findTabForTerminal(terminal);
+  const view = tabId ? rawDomainState().sessions?.[tabId] : null;
+  if (!view || view.shelf !== "active" || findChildInSession(view, terminal)) return false;
+  if (view.awaitingChildrenSince != null) return true;
+  if (getMachineSettings(view.machine ?? null).childAwaitMode === "manual") return false;
+  const ch = view.children;
+  return Boolean(ch && ch.working > 0 && ch.attention === 0 && ch.failed === 0);
+}
+
 function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
   if (!view || !address) return null;
   return (
@@ -8328,7 +8344,8 @@ function formatNoticeSig(baseSig: string, wakeSeq: number | null): string {
 
 /**
  * Finds session changes the host does not announce itself: a sub-agent needing the person
- * (the host stays quiet for sub-agents) and a snooze running out. `prev` maps every known
+ * (the host stays quiet for sub-agents), a snooze running out, and a parent whose sub-agents
+ * finished (keep-toast held the host's own alert while it waited). `prev` maps every known
  * tab to its last signature, encoding remembered wake state (`woke:<seq>` prefix) separately from
  * the active notice identity so `SessionView` remains the single atomic truth source
  * and clearing an alert never emits a delayed `"woke"` toast. Tabs seen for the first time
@@ -8383,6 +8400,17 @@ export function diffSessionNotices(
       if (known && (!prevState.woke || (wSeq > 0 && prevState.wokeSeq !== wSeq))) {
         notice = { tabId, status: "woke", subAgent: false, terminal: null };
       }
+    } else if (view.awaitingChildrenSince != null) {
+      sig = "awaiting";
+    } else if (
+      known &&
+      prevState.baseSig === "awaiting" &&
+      view.shelf === "active" &&
+      !view.isWorkingEffective &&
+      !(view.children?.working > 0)
+    ) {
+      // The wait ended because the sub-agents finished, not because the person cleared it.
+      notice = { tabId, status: "done", subAgent: false, terminal: null };
     } else if (view.shelf === "snoozed") {
       sig = "snoozed";
     } else if (prevState.woke && timerWakeSeq !== null) {
@@ -8434,7 +8462,7 @@ export function syncSessionNotices(): void {
     const note = {
       title: d.parentTitle ? `${d.title} · ${d.parentTitle}` : d.title,
       body: `${d.phrase} · ${d.place}`,
-      level: status === "fail" ? "error" : "warning",
+      level: status === "fail" ? "error" : status === "done" ? "success" : "warning",
       action: n.terminal
         ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },

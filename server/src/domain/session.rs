@@ -3154,13 +3154,12 @@ pub fn apply_event(
                         tick.has_working_children,
                         tick.has_attention_children || tick.child_failed,
                     );
-                if !auto_awaiting {
-                    if recorded_turn {
-                        next.awaiting_children_since = None;
-                    }
-                    if finished_working {
-                        effects.push(SessionEffect::FinishedWorking);
-                    }
+                if !auto_awaiting && recorded_turn {
+                    next.awaiting_children_since = None;
+                }
+                // The parent's own work ended either way: refresh its git state now.
+                if finished_working {
+                    effects.push(SessionEffect::FinishedWorking);
                 }
                 if next.awaiting_children_since.is_some() {
                     if !matches!(next.shelf, Shelf::Active { .. })
@@ -3172,6 +3171,8 @@ pub fn apply_event(
                     } else if tick.terminals_ready && !tick.has_working_children {
                         next.awaiting_children_since = None;
                         next.last_activity_at = now;
+                        // Sub-agents may have committed into the same worktree: refresh again.
+                        effects.push(SessionEffect::FinishedWorking);
                         if !tick.tab_active {
                             next.attention.unread = true;
                         }
@@ -4081,7 +4082,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_await_children_on_finishing_work_suppresses_turn_completion() {
+    fn auto_await_children_on_finishing_work_marks_turn_seen_and_still_refreshes_git() {
         let parent = parent_working().with_wake_for_test(Some(WakeSignal {
             seq: 1,
             origin: WakeOrigin::TimerExpired {
@@ -4116,7 +4117,7 @@ mod tests {
 
         assert_eq!(out.next.awaiting_children_since(), Some(4_000));
         assert_eq!(out.next.activity.state, ActivityState::Done);
-        assert!(!out.effects.contains(&SessionEffect::FinishedWorking));
+        assert!(out.effects.contains(&SessionEffect::FinishedWorking));
         assert!(!out.next.is_unread());
         assert_eq!(out.next.seen_turn(), out.next.last_turn());
         assert!(out.next.wake().is_none());
@@ -4248,6 +4249,10 @@ mod tests {
             .unwrap();
             assert!(done.next.awaiting_children_since().is_none());
             assert_eq!(done.next.is_unread(), !tab_active);
+            assert!(
+                done.effects.contains(&SessionEffect::FinishedWorking),
+                "children finishing refreshes the parent's git state"
+            );
         }
     }
 

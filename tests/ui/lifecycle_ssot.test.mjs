@@ -465,6 +465,43 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         );
         ktLoginView.close?.();
 
+        // Child await: the host's "finished" alert for a parent still waiting on sub-agents closes unseen
+        {
+          const savedTb1 = core.getState().sessions.tb1;
+          const working = {
+            total: 1,
+            working: 1,
+            attention: 0,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            highestStatus: "working",
+            hasActive: true,
+            hasCrossProject: false,
+            items: [],
+          };
+          core.mutateState((d) => {
+            d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "active", children: working });
+          });
+          const doneAlert = (overlay, level) => ({
+            overlay,
+            title: "alpha",
+            body: "alpha / 1",
+            level,
+            action: { name: "agent.focus", args: { terminal: "term1" } },
+          });
+          const { view: heldView, cx: heldCx } = mountView("keep-toast", doneAlert("ov-held", "info"));
+          assert.ok(host.closedOverlays.includes("ov-held"), "a waiting parent's finished alert closes at once");
+          assert.equal(collectIds(heldView.render(heldCx)).includes("keep-toast"), false, "and renders nothing");
+          heldView.close?.();
+          const { view: blockedView } = mountView("keep-toast", doneAlert("ov-blocked", "error"));
+          assert.equal(host.closedOverlays.includes("ov-blocked"), false, "a blocked parent's alert still shows");
+          blockedView.close?.();
+          core.mutateState((d) => {
+            d.sessions.tb1 = savedTb1;
+          });
+        }
+
         // Session toasts: host agent alerts name the session and the status it changed to
         {
           const savedTerms = host.terminals;

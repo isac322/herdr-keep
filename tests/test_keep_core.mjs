@@ -1174,6 +1174,76 @@ function resetHost({
   assert.equal(core.resolveBannerViewModel().kind, "woke", "woke banner remains visible when idle");
 }
 
+// Child await: the host's own "finished" alert waits; Keep announces the parent once its sub-agents finish
+{
+  const children = (working, attention = 0, failed = 0) => ({
+    total: working + attention + failed,
+    working,
+    attention,
+    failed,
+    done: 0,
+    idle: 0,
+    highestStatus: working ? "working" : "idle",
+    hasActive: working > 0,
+    hasCrossProject: false,
+    items: [],
+  });
+  const waiting = mkSessionView({
+    id: "tb1",
+    shelf: "active",
+    awaitingChildrenSince: 1000,
+    isWorkingEffective: true,
+    children: children(1),
+  });
+  const released = mkSessionView({ id: "tb1", shelf: "active", isWorkingEffective: false, children: children(0) });
+  const clearedByHand = mkSessionView({ id: "tb1", shelf: "active", isWorkingEffective: false, children: children(1) });
+
+  const base = core.diffSessionNotices(null, { tb1: waiting });
+  assert.equal(base.notices.length, 0, "a first sighting only sets the baseline");
+  assert.equal(core.diffSessionNotices(base.next, { tb1: waiting }).notices.length, 0, "waiting stays quiet");
+  assert.deepEqual(
+    [
+      ...core
+        .diffSessionNotices(base.next, { tb1: released })
+        .notices.map((n) => `${n.tabId}:${n.status}:${n.subAgent}`),
+    ],
+    ["tb1:done:false"],
+    "sub-agents finishing announces the parent once"
+  );
+  assert.equal(
+    core.diffSessionNotices(base.next, { tb1: clearedByHand }).notices.length,
+    0,
+    "clearing the wait by hand while sub-agents still run posts nothing"
+  );
+  const settled = mkSessionView({ id: "tb1", shelf: "settled", isWorkingEffective: false, children: children(0) });
+  assert.equal(
+    core.diffSessionNotices(base.next, { tb1: settled }).notices.length,
+    0,
+    "settling ends the wait quietly"
+  );
+
+  const live = { shelf: "active", ownActivity: "completed", effectiveActivity: "completed", isWorkingEffective: true };
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1) } });
+  assert.equal(core.holdsHostDoneAlert("t1"), true, "auto mode holds the alert while a sub-agent works");
+  assert.equal(core.holdsHostDoneAlert("t9"), false, "an alert for an unknown terminal is not held");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1, 1) } });
+  assert.equal(core.holdsHostDoneAlert("t1"), false, "a sub-agent needing the person never hides the parent");
+  resetHost({ agentStatus: "done", metaOverride: { ...live, isWorkingEffective: false, children: children(0) } });
+  assert.equal(core.holdsHostDoneAlert("t1"), false, "no working sub-agents: the alert shows");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdsHostDoneAlert("t1"), false, "manual mode keeps the host alert");
+  resetHost({
+    agentStatus: "done",
+    metaOverride: { ...live, awaitingChildrenSince: 1000, children: children(1) },
+    settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
+  });
+  assert.equal(core.holdsHostDoneAlert("t1"), true, "a wait turned on by hand also holds the alert");
+}
+
 // B2b: diffSessionNotices wake.seq deduplication across 1A masking & explicit dismissWoke
 {
   const wSeq1 = { seq: 11, origin: { kind: "timer_expired", snoozedAt: 1000, untilMs: 5000 }, wokeAtMs: 5000 };
