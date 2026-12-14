@@ -760,8 +760,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "toggling pc-close-0 from off sets project override worktreeOnClose=true"
         );
         host.shared.set("keep.fleetSettings", { worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP } });
-        const customGlobalTree = perfView.render(perfCx);
-        assert.ok(collectIds(customGlobalTree).includes("set-wc-close"), "Storage tab renders set-wc-close");
+        const customGlobalTree = lcTree("worktree");
+        assert.ok(
+          collectIds(customGlobalTree).includes("set-wc-close"),
+          "Lifecycle worktree pane renders set-wc-close"
+        );
         clickElement(customGlobalTree, "set-wc-close");
         assert.equal(
           core.getFleetSettings().worktreeCleanup.worktreeOnClose,
