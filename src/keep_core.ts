@@ -8120,19 +8120,55 @@ export function hostAlertStatus(
 }
 
 /**
- * Whether a host "finished" alert from `terminal` should stay quiet. With `childAwaitMode: "auto"` the
- * parent thread keeps working while its sub-agents run; `diffSessionNotices` announces it once they finish.
- * Reads the live child rollup too, because the alert arrives before the daemon marks the wait.
+ * Whether keep-toast should drop a host "finished" alert from `terminal`: the parent's sub-agents are
+ * still working, so with `childAwaitMode: "auto"` (or a wait turned on by hand) the thread is not done.
+ * Returns the tab to remember, or null to show the alert. Dropping is never lossy: `syncSessionNotices`
+ * announces the parent once its wait ends, or right away if the daemon never starts one.
  */
-export function holdsHostDoneAlert(terminal: string | null | undefined): boolean {
-  if (!terminal) return false;
+export function holdHostDoneAlert(terminal: string | null | undefined): string | null {
+  if (!terminal) return null;
   const tabId = findTabForTerminal(terminal);
   const view = tabId ? rawDomainState().sessions?.[tabId] : null;
-  if (!view || view.shelf !== "active" || findChildInSession(view, terminal)) return false;
-  if (view.awaitingChildrenSince != null) return true;
-  if (getMachineSettings(view.machine ?? null).childAwaitMode === "manual") return false;
+  if (!tabId || !view || view.shelf !== "active" || findChildInSession(view, terminal)) return null;
+  if (view.awaitingChildrenSince != null) return tabId;
+  if (getMachineSettings(view.machine ?? null).childAwaitMode === "manual") return null;
   const ch = view.children;
-  return Boolean(ch && ch.working > 0 && ch.attention === 0 && ch.failed === 0);
+  return ch && ch.working > 0 && ch.attention === 0 && ch.failed === 0 ? tabId : null;
+}
+
+/** Remembers a dropped host alert until the daemon's wait or a Keep notice takes over. */
+export function rememberHeldDoneAlert(tabId: string): void {
+  const held = { ...((shared("keep.heldDoneAlerts") as Record<string, number> | null) || {}) };
+  held[tabId] = Date.now();
+  setShared("keep.heldDoneAlerts", held);
+}
+
+/**
+ * Settles dropped host alerts: once the daemon records the wait, `diffSessionNotices` owns the notice.
+ * If the sub-agents finish first, or the daemon never starts a wait (another pane still working),
+ * the parent is announced here instead.
+ */
+function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number): SessionNotice[] {
+  const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
+  if (!held) return [];
+  const keep: Record<string, number> = {};
+  const notices: SessionNotice[] = [];
+  const waitMs = (Number(getSettings().workingHysteresisMs) || 0) + 4000;
+  for (const [tabId, at] of Object.entries(held)) {
+    const view = sessions?.[tabId];
+    if (!view || view.shelf !== "active" || view.awaitingChildrenSince != null) continue;
+    const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
+    // The parent can still read as working for its hysteresis after the alert; wait that out too.
+    if ((childrenBusy || view.isWorkingEffective) && now - at < waitMs) {
+      keep[tabId] = at;
+      continue;
+    }
+    if (!view.isWorkingEffective) notices.push({ tabId, status: "done", subAgent: false, terminal: null });
+  }
+  if (Object.keys(keep).length !== Object.keys(held).length) {
+    setShared("keep.heldDoneAlerts", Object.keys(keep).length ? keep : null);
+  }
+  return notices;
 }
 
 function findChildInSession(view: SessionView | null | undefined, address: string): ChildAgentView | null {
@@ -8436,9 +8472,10 @@ export function syncSessionNotices(): void {
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
   // Nothing synced yet: no baseline to take.
   if (!prev && Object.keys(raw.sessions).length === 0) return;
-  const { next, notices } = diffSessionNotices(prev, raw.sessions);
+  const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  if (!prev || notices.length === 0) return;
+  const notices = [...(prev ? changed : []), ...settleHeldDoneAlerts(raw.sessions, Date.now())];
+  if (notices.length === 0) return;
   const f = focused();
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {

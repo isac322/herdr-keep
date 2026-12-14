@@ -1224,24 +1224,63 @@ function resetHost({
 
   const live = { shelf: "active", ownActivity: "completed", effectiveActivity: "completed", isWorkingEffective: true };
   resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1) } });
-  assert.equal(core.holdsHostDoneAlert("t1"), true, "auto mode holds the alert while a sub-agent works");
-  assert.equal(core.holdsHostDoneAlert("t9"), false, "an alert for an unknown terminal is not held");
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "working sub-agents hold the parent's alert");
+  assert.equal(core.holdHostDoneAlert("t9"), null, "an alert for an unknown terminal shows");
   resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1, 1) } });
-  assert.equal(core.holdsHostDoneAlert("t1"), false, "a sub-agent needing the person never hides the parent");
+  assert.equal(core.holdHostDoneAlert("t1"), null, "a sub-agent needing the person never hides the parent");
   resetHost({ agentStatus: "done", metaOverride: { ...live, isWorkingEffective: false, children: children(0) } });
-  assert.equal(core.holdsHostDoneAlert("t1"), false, "no working sub-agents: the alert shows");
+  assert.equal(core.holdHostDoneAlert("t1"), null, "sub-agents already finished: the alert shows");
   resetHost({
     agentStatus: "done",
     metaOverride: { ...live, children: children(1) },
     settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
   });
-  assert.equal(core.holdsHostDoneAlert("t1"), false, "manual mode keeps the host alert");
+  assert.equal(core.holdHostDoneAlert("t1"), null, "manual mode keeps the host alert");
   resetHost({
     agentStatus: "done",
     metaOverride: { ...live, awaitingChildrenSince: 1000, children: children(1) },
     settingsOverride: { workingHysteresisMs: 2000, childAwaitMode: "manual" },
   });
-  assert.equal(core.holdsHostDoneAlert("t1"), true, "a wait turned on by hand also holds the alert");
+  assert.equal(core.holdHostDoneAlert("t1"), "tb1", "a wait turned on by hand also holds the alert");
+
+  // A held alert is never lost: Keep announces the parent itself unless the daemon's wait takes over.
+  const doneNotes = () =>
+    host.notifications.filter((n) => n?.keep?.tabId === "tb1" && n?.keep?.status === "done").length;
+  const heldRun = (patch, { ageMs = 0 } = {}) => {
+    resetHost({ agentStatus: "done", metaOverride: { ...live, children: children(1) } });
+    host.focused = { space: "sp1", tab: "other", pane: "p9" };
+    core.syncSessionNotices();
+    core.rememberHeldDoneAlert("tb1");
+    if (ageMs) host.shared.set("keep.heldDoneAlerts", { tb1: Date.now() - ageMs });
+    host.notifications.length = 0;
+    core.mutateState((d) => {
+      d.sessions.tb1 = { ...d.sessions.tb1, ...patch };
+    });
+    core.syncSessionNotices();
+    return { notes: doneNotes(), held: host.shared.get("keep.heldDoneAlerts") };
+  };
+  let r = heldRun({});
+  assert.equal(r.notes, 0, "still inside the daemon's decision window: wait");
+  assert.ok(r.held?.tb1, "and keep the record");
+  r = heldRun({ awaitingChildrenSince: 2000 });
+  assert.equal(r.notes, 0, "the daemon's wait takes over the notice");
+  assert.equal(r.held, null, "and the record is dropped");
+  r = heldRun({ children: children(0) });
+  assert.equal(r.notes, 0, "sub-agents done but the parent still reads as working: wait");
+  assert.ok(r.held?.tb1, "and keep the record");
+  core.mutateState((d) => {
+    d.sessions.tb1 = { ...d.sessions.tb1, isWorkingEffective: false };
+  });
+  core.syncSessionNotices();
+  assert.equal(doneNotes(), 1, "once the parent settles too, it is announced once");
+  core.syncSessionNotices();
+  assert.equal(doneNotes(), 1, "and only once");
+  r = heldRun({ isWorkingEffective: false, children: children(0) });
+  assert.equal(r.notes, 1, "sub-agents finishing before the daemon decides still announces the parent once");
+  r = heldRun({ isWorkingEffective: false }, { ageMs: 60_000 });
+  assert.equal(r.notes, 1, "no wait after the window: announce instead of staying silent");
+  r = heldRun({ shelf: "settled" });
+  assert.equal(r.notes + (r.held ? 1 : 0), 0, "settling drops the record quietly");
 }
 
 // B2b: diffSessionNotices wake.seq deduplication across 1A masking & explicit dismissWoke
