@@ -8454,6 +8454,42 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       snapDelayCalls > snapsBeforePreDirtyErr,
       "pre-dirty failure after sequenced event still triggers full snapshot resync"
     );
+
+    // Case D: failure during withStateBatch initialization (rawDomainState reading keep.state) triggers full resync
+    await new Promise((r) => setTimeout(r, 70));
+    const seqAfterC = snapDelayCalls;
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterC + 1,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Opener" }) },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const snapsBeforeInitErr = snapDelayCalls;
+    const prevGetForInitErr = host.shared.get.bind(host.shared);
+    let initThrew = false;
+    host.shared.get = (k) => {
+      if (k === "keep.state" && !initThrew) {
+        initThrew = true;
+        throw new Error("simulated keep.state init read error");
+      }
+      return prevGetForInitErr(k);
+    };
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "local-1",
+      seq: seqAfterC + 2,
+      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Init-Fail Lost Event" }) },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    host.shared.get = prevGetForInitErr;
+    assert.ok(initThrew, "batch initialization exception triggered inside withStateBatch try block");
+    assert.ok(
+      snapDelayCalls > snapsBeforeInitErr,
+      "withStateBatch initialization failure triggers full snapshot resync"
+    );
   }
 
   const storedRaw = host.shared.get("keep.state");

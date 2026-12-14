@@ -7767,23 +7767,23 @@ function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null 
     return;
   }
   const seqBefore = new Map(_lastSeqByCore);
-  const raw = rawDomainState();
-  _stateBatchDraft = {
-    sessions: cloneSessionsMap(raw.sessions),
-    projects: cloneShallowMap(raw.projects),
-    cleanup: { ...(raw.cleanup || {}) },
-    cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
-    prCache: { ...(raw.prCache || {}) },
-    gitCache: { ...(raw.gitCache || {}) },
-    machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
-    activeHandoffs: cloneShallowMap(raw.activeHandoffs),
-  };
-  _stateBatchDirty = false;
-  _stateBatchDepth = 1;
   let finished: KeepDomainState | null = null;
   let dirty = false;
   let completed = false;
   try {
+    const raw = rawDomainState();
+    _stateBatchDraft = {
+      sessions: cloneSessionsMap(raw.sessions),
+      projects: cloneShallowMap(raw.projects),
+      cleanup: { ...(raw.cleanup || {}) },
+      cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
+      prCache: { ...(raw.prCache || {}) },
+      gitCache: { ...(raw.gitCache || {}) },
+      machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
+      activeHandoffs: cloneShallowMap(raw.activeHandoffs),
+    };
+    _stateBatchDirty = false;
+    _stateBatchDepth = 1;
     fn();
     completed = true;
   } finally {
