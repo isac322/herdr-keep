@@ -273,19 +273,12 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "Modified row renders clickable set-ux-attn-reset"
         );
 
-        // Storage tab: per-tab ScrollHandle, wc.mode custom<->off animation, per-project custom<->inherit animation
+        // Storage tab: per-tab ScrollHandle, per-project custom<->inherit animation
         clickElement(genTree2, "set-nav-storage");
-        const stTree1 = stAView.render(stACx);
+        const stTree2 = stAView.render(stACx);
         const stHandle = stAView.tabScrolls.storage;
         assert.ok(stHandle && stHandle !== genHandle, "Storage tab uses its own dedicated ScrollHandle");
-        assert.equal(nodeProps(findById(stTree1, "set-body-scroll-storage").node)?.track_scroll, stHandle);
-
-        const wcInner = findById(stTree1, "set-wc-custom-reveal-inner").node;
-        nodeHandler(wcInner, "size_change")({ width: 560, height: 340 }, stACx);
-        const stTree2 = stAView.render(stACx);
-        const wcOpen = findById(stTree2, "set-wc-custom-reveal").node;
-        assert.equal(nodeProps(wcOpen)?.h, 340);
-        assert.equal(nodeProps(wcOpen)?.opacity, 1);
+        assert.equal(nodeProps(findById(stTree2, "set-body-scroll-storage").node)?.track_scroll, stHandle);
 
         // Measure & toggle first per-project cleanup override while open->inherit->custom
         const pcRevId = collectIds(stTree2).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
@@ -311,29 +304,23 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "Toggling project override keeps Storage ScrollHandle"
         );
 
-        clickElement(stTree4, "wcmode-off");
-        const stTree5 = stAView.render(stACx);
-        const wcClosed = findById(stTree5, "set-wc-custom-reveal").node;
-        assert.equal(nodeProps(wcClosed)?.h, 0, "Switching wc.mode to off collapses set-wc-custom-reveal to h=0");
-        assert.equal(nodeProps(wcClosed)?.opacity, 0);
-        assert.equal(
-          nodeProps(findById(stTree5, "set-body-scroll-storage").node)?.track_scroll,
-          stHandle,
-          "Toggling wc.mode keeps Storage ScrollHandle"
-        );
-
-        // Automation tab: set-snz-quick-reveal animation
-        clickElement(stTree5, "set-nav-automation");
+        // Lifecycle tab: presets + graph stay put and only the edge pane scrolls; a short window scrolls the whole tab
+        clickElement(stTree4, "set-nav-automation");
+        stAView._lcSel = "snztimes";
         const thTree1 = stAView.render(stACx);
         assert.equal(
-          nodeProps(findById(thTree1, "set-body-scroll-automation").node)?.track_scroll,
-          stAView.tabScrolls.automation
+          nodeProps(findById(thTree1, "set-lc-detail-scroll").node)?.track_scroll,
+          stAView.lcDetailScroll,
+          "Tall window: only the lifecycle edge pane scrolls"
         );
-        const snzQuickInner = findById(thTree1, "set-snz-quick-reveal-inner").node;
-        nodeHandler(snzQuickInner, "size_change")({ width: 560, height: 44 }, stACx);
-        const snzQuick = findById(stAView.render(stACx), "set-snz-quick-reveal").node;
-        assert.equal(nodeProps(snzQuick)?.h, 44);
-        assert.equal(nodeProps(snzQuick)?.opacity, 1);
+        stAView._lcH = { ...stAView._lcH, top: 470, body: 520 };
+        const thShort = stAView.render(stACx);
+        assert.equal(findById(thShort, "set-lc-detail-scroll").node ?? null, null);
+        assert.equal(
+          nodeProps(findById(thShort, "set-body-scroll-automation").node)?.track_scroll,
+          stAView.tabScrolls.automation,
+          "Short window: the whole lifecycle tab scrolls with its own ScrollHandle"
+        );
 
         console.log("PASS (17): keep-header title shrink & keep-settings ScrollHandle + animatedReveal transitions");
       } finally {
@@ -507,6 +494,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
         const { view: b1OvView, cx: b1OvCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b1OvView._lcSel = "sleep";
         const t1Ov = b1OvView.render(b1OvCx);
         assert.ok(
           collectIds(t1Ov).includes("set-scope-bar"),
@@ -542,6 +530,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.hasScopeOverride(core.LOCAL_SCOPE_ID), true);
         const { view: b1SnzView, cx: b1SnzCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b1SnzView._lcSel = "snztimes";
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-scope-bar"),
           "24 (R3-1): persisted snoozePresets override alone exposes scope switcher"
@@ -553,8 +542,8 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-local");
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
         assert.ok(
-          collectIds(b1SnzView.render(b1SnzCx)).includes("set-card-snooze"),
-          "24 (R3-1): Overrides only keeps snoozeCard visible when snoozePresets is overridden"
+          collectIds(b1SnzView.render(b1SnzCx)).includes("set-lc-snooze-times"),
+          "24 (R3-1): Overrides only keeps the snooze-times pane visible when snoozePresets is overridden"
         );
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-reset");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "machine");
@@ -568,6 +557,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.delete("keep.localSettingsOverrides");
         const { view: snzPolView, cx: snzPolCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        snzPolView._lcSel = "wake";
         const snzPolTree = snzPolView.render(snzPolCx);
         const snzPolIds = collectIds(snzPolTree);
         assert.ok(
@@ -591,6 +581,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         ];
         const { view: b2View, cx: b2Cx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        b2View._lcSel = "sleep";
         const t2A = b2View.render(b2Cx);
         const ids2A = collectIds(t2A);
         assert.ok(
@@ -724,21 +715,28 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
         host.shared.set("keep.fleetSettings", prevFleetPerf);
 
-        // E1: All-scope Run cleanup button enabled when project custom rule or machine cleanup is active while fleet=off
+        // E1: All-scope Run cleanup button (lifecycle cleanup pane) enabled when a project custom rule or machine cleanup is active while fleet=off
+        const lcTree = (edge) => {
+          perfView._tab = "automation";
+          perfView._lcSel = edge;
+          const tree = perfView.render(perfCx);
+          perfView._tab = "storage";
+          return tree;
+        };
         assert.equal(
-          nodeHandler(findById(perfView.render(perfCx), "set-delete-now").node, "click"),
+          nodeHandler(findById(lcTree("cleanup"), "set-delete-now").node, "click"),
           undefined,
           "24 (E1): Run cleanup disabled when all rules are off"
         );
         clickElement(perfView.render(perfCx), "pcmode-0-custom");
         clickElement(perfView.render(perfCx), "pc-mrg-0");
-        const afterCustomTree = perfView.render(perfCx);
         assert.equal(
-          typeof nodeHandler(findById(afterCustomTree, "set-delete-now").node, "click"),
+          typeof nodeHandler(findById(lcTree("cleanup"), "set-delete-now").node, "click"),
           "function",
           "24 (E1): active project custom rule enables All-scope Run cleanup"
         );
-        // B2: pc-inact-0 (worktreeAfterDays) & pc-close-0 (worktreeOnClose) in Custom project override + Storage set-wc-close
+        // B2: pc-inact-0 (worktreeAfterDays) & pc-close-0 (worktreeOnClose) in Custom project override + lifecycle set-wc-close
+        const afterCustomTree = perfView.render(perfCx);
         const afterCustomIds = collectIds(afterCustomTree);
         assert.ok(
           afterCustomIds.includes("pc-inact-0-row") && afterCustomIds.includes("pc-inact-0-plus"),
@@ -770,7 +768,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           false,
           "set-wc-close toggles worktreeOnClose"
         );
-        clickElement(perfView.render(perfCx), "set-wc-close");
+        clickElement(lcTree("worktree"), "set-wc-close");
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true, "set-wc-close restores true");
 
         // Policy presets (safe/balanced/lean) set worktreeOnClose appropriately
@@ -822,7 +820,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
             },
           };
         });
-        const aggTree = perfView.render(perfCx);
+        const aggTree = lcTree("cleanup");
         const aggText = collectText(aggTree).join(" ");
         assert.ok(
           aggText.includes(core.t("settings.cleanupRunning")),
@@ -880,14 +878,13 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         host.shared.set("keep.fleetSettings", { snoozePresets: [...core.DEFAULT_SNOOZE_PRESETS] });
         const { view: snzView, cx: snzCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
-        const outBeforeDup = host.shared.get("keep.rpcOutbox").length;
-        clickElement(snzView.render(snzCx), "snz-add-4"); // +Tomorrow 09:00 matches p-tom
+        snzView._lcSel = "snztimes";
         assert.equal(
-          host.shared.get("keep.rpcOutbox").length,
-          outBeforeDup,
-          "24 (B1): duplicate Tomorrow 09:00 does not emit redundant update"
+          findById(snzView.render(snzCx), "snz-add-q-tom-09").node ?? null,
+          null,
+          "24 (B1): Tomorrow 09:00 quick-add is hidden because it matches the p-tom preset"
         );
-        clickElement(snzView.render(snzCx), "snz-add-0"); // +15m
+        clickElement(snzView.render(snzCx), "snz-add-q-15m"); // +15m
         const snzOut = host.shared.get("keep.rpcOutbox").at(-1)?.params?.patch?.snoozePresets;
         assert.equal(snzOut?.at(-1)?.id, "q-15m", "24 (B1): quick-add snooze preset includes non-empty id");
         snzView.close?.();
@@ -948,8 +945,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
             },
           };
         });
-        const { view: rrView, cx: rrCx } = mountView("keep-settings", { tab: "storage" });
+        const { view: rrView, cx: rrCx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
+        rrView._lcSel = "cleanup";
         const rrText = collectText(rrView.render(rrCx)).join(" ");
         assert.ok(rrText.includes("local-task-0"), "24 (All-lastRun-fairness): keeps newest local entries");
         assert.ok(
