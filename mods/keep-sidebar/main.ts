@@ -1,21 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import {
-  spaces,
-  panes,
-  terminals,
-  agents,
-  focused,
-  machines,
-  layout,
-  checking,
-  run,
-  openOverlay,
-  closeOverlay,
-  nextCommand,
-  setShared,
-} from "herdr";
+import { checking, run, openOverlay, closeOverlay, nextCommand, setShared } from "herdr";
 import {
   C,
   I,
@@ -115,6 +101,13 @@ import {
   withFrameSnapshot,
   frameShared as shared,
   frameHostSettings as hostSettings,
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameAgents as agents,
+  frameFocused as focused,
+  frameMachines as machines,
+  frameLayout as layout,
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
@@ -201,6 +194,26 @@ type SidebarProjectGroup = SidebarProjectEntry & {
   attnCount: number;
 };
 
+function flatMapSig(obj: unknown): string {
+  if (obj === null || obj === undefined) return "";
+  if (typeof obj !== "object") return String(obj);
+  if (Array.isArray(obj)) {
+    if (obj.length === 0) return "[]";
+    let out = `[${obj.length}`;
+    for (let i = 0; i < obj.length; i++) out += `,${flatMapSig(obj[i])}`;
+    return `${out}]`;
+  }
+  const rec = obj as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (keys.length === 0) return "";
+  let out = `${keys.length}`;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out += `|${k}=${flatMapSig(rec[k])}`;
+  }
+  return out;
+}
+
 interface SidebarModelCache {
   sig: string;
   nextTimeTransitionAt: number | null;
@@ -216,6 +229,7 @@ interface SidebarModelCache {
   shownSettled: ResolvedSession[];
   hasMoreSettled: boolean;
   projectGroups: SidebarProjectGroup[];
+  orderedAddrs: string[];
   archivedCount: number;
   openPrCount: number;
   hasBottomShelves: boolean;
@@ -254,6 +268,7 @@ export default class KeepSidebar extends View {
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _modelCache!: SidebarModelCache | null;
+  _syncedOrderedAddrs!: string[] | null;
   viewH!: number;
   viewW!: number;
   handle!: FocusHandle | null;
@@ -349,8 +364,9 @@ export default class KeepSidebar extends View {
     this._workTickAt = 0;
     this._waitingRows = [];
     this._filterPress = null;
-    this._snoozePress = null;
+    this._projMenuPress = null;
     this._modelCache = null;
+    this._syncedOrderedAddrs = null;
     this._lastSearchFirstMatch = null;
     this.viewH = 0;
     this.viewW = 0;
@@ -2346,8 +2362,8 @@ export default class KeepSidebar extends View {
       const cacheSig = [
         liveSig,
         machinesSig,
-        JSON.stringify(shared("keep.machineHomes") || {}),
-        JSON.stringify(shared("keep.remoteMachineEffective") || {}),
+        flatMapSig(shared("keep.machineHomes")),
+        flatMapSig(shared("keep.remoteMachineEffective")),
         localHostLabel,
         activeLocale,
         q,
@@ -2363,7 +2379,7 @@ export default class KeepSidebar extends View {
         s.boringSidebarMultilineRows ? 1 : 0,
         s.workingHysteresisMs || 0,
         (s.collapsedProjectKeys || []).join(","),
-        JSON.stringify(s.collapsedShelves || {}),
+        flatMapSig(s.collapsedShelves),
         st.ui?.projectHomeKey || "",
         settledLimit,
         expandedSettled ? 1 : 0,
@@ -2577,21 +2593,31 @@ export default class KeepSidebar extends View {
         const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
         const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
 
-        const filteredProjects = Array.from(projectsMap.values()).filter(
-          (p) => !resolvedFilterKey || p.key === resolvedFilterKey
-        );
-        const projectGroups: SidebarProjectGroup[] = filteredProjects.map(
-          (p): SidebarProjectGroup => ({
-            ...p,
-            rows: [...pinnedRows, ...activeRows, ...workingRows]
-              .filter((r) => r.projectKey === p.key)
-              .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
-            attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
-          })
-        );
-        projectGroups.sort((a, b) =>
-          s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
-        );
+        const projectGroups: SidebarProjectGroup[] = s.boringSidebarEnabled
+          ? Array.from(projectsMap.values())
+              .filter((p) => !resolvedFilterKey || p.key === resolvedFilterKey)
+              .map(
+                (p): SidebarProjectGroup => ({
+                  ...p,
+                  rows: [...pinnedRows, ...activeRows, ...workingRows]
+                    .filter((r) => r.projectKey === p.key)
+                    .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
+                  attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
+                })
+              )
+              .sort((a, b) =>
+                s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
+              )
+          : [];
+
+        const orderedAddrs: string[] = [];
+        for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
+          const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
+          if (mainAddr) orderedAddrs.push(mainAddr);
+          for (const ch of item.children?.items || []) {
+            if (ch?.address) orderedAddrs.push(ch.address);
+          }
+        }
 
         const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
         const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
@@ -2615,6 +2641,7 @@ export default class KeepSidebar extends View {
           shownSettled,
           hasMoreSettled,
           projectGroups,
+          orderedAddrs,
           archivedCount,
           openPrCount,
           hasBottomShelves,
@@ -3100,15 +3127,10 @@ export default class KeepSidebar extends View {
         }
       }
 
-      const orderedAddrs: string[] = [];
-      for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
-        const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
-        if (mainAddr) orderedAddrs.push(mainAddr);
-        for (const ch of item.children?.items || []) {
-          if (ch?.address) orderedAddrs.push(ch.address);
-        }
+      if (this._syncedOrderedAddrs !== model.orderedAddrs) {
+        this._syncedOrderedAddrs = model.orderedAddrs;
+        syncAgentOrder(model.orderedAddrs);
       }
-      syncAgentOrder(orderedAddrs);
 
       interface ShelfRow {
         item: ResolvedSession;
@@ -3448,7 +3470,7 @@ export default class KeepSidebar extends View {
         s.uxGroupAttention ? 1 : 0,
         s.sidebarWorkingShelfEnabled ? 1 : 0,
         s.uxCompactRows ? 1 : 0,
-        JSON.stringify(st.ui.collapsedSections || {}),
+        flatMapSig(st.ui.collapsedSections),
         settledLimit,
         expandedSettled ? 1 : 0,
         activeLocale,

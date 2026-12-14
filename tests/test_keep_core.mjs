@@ -8366,6 +8366,108 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "prCache readable from single keep.state"
   );
 
+  // Verify wire compaction preserves trackedPrs[] ownership on non-archived sessions,
+  // strips unreferenced MERGED/CLOSED/none PRs & non-git entries, omits archived trackedPrs, and round-trips cleanly
+  const compactWriteKeys = [];
+  const origSetCompact = host.shared.set.bind(host.shared);
+  host.shared.set = (k, v) => {
+    compactWriteKeys.push(k);
+    return origSetCompact(k, v);
+  };
+  core.mutateState((d) => {
+    d.sessions["compact-active"] = {
+      id: "compact-active",
+      spaceId: "sp-c",
+      title: "Compact Active",
+      titleSource: "auto",
+      shelf: "active",
+      residency: "live",
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      trackedPrs: [],
+      snapshot: {
+        cwd: "/tmp/compact-active",
+        branch: "feat/keep-me",
+        previewLines: ["secret"],
+        secondaryPanes: [],
+        paneLayout: {},
+      },
+    };
+    d.sessions["compact-arch"] = {
+      id: "compact-arch",
+      spaceId: "sp-a",
+      title: "Compact Archived",
+      titleSource: "auto",
+      shelf: "archived",
+      archivedAt: 1700000000000,
+      residency: "unloaded",
+      ownActivity: "idle",
+      effectiveActivity: "idle",
+      trackedPrs: [{ repo: "o/r", branch: "old-pr", number: 9, state: "MERGED" }],
+      snapshot: { cwd: "/tmp/compact-arch", branch: "old-branch" },
+    };
+    d.gitCache["local::/tmp/leaked-remote-nongit"] = { cwd: "/tmp/leaked-remote-nongit", isGit: false };
+    d.gitCache["local::/tmp/compact-active"] = {
+      cwd: "/tmp/compact-active",
+      isGit: false,
+      dirty: false,
+      isWorktree: false,
+      aheadCount: 0,
+    };
+    d.prCache["local::/tmp/repo::old-merged"] = { root: "/tmp/repo", branch: "old-merged", state: "MERGED", number: 5 };
+    d.prCache["local::/tmp/repo::feat/keep-me"] = { root: "/tmp/repo", branch: "feat/keep-me", none: true };
+  });
+  host.shared.set = origSetCompact;
+  assert.deepEqual(compactWriteKeys, ["keep.state"], "compacted commit writes only single keep.state key");
+  const wireCompact = host.shared.get("keep.state");
+  assert.ok(
+    Array.isArray(wireCompact.sessions["compact-active"]?.trackedPrs),
+    "wire preserves empty trackedPrs[] on active session"
+  );
+  assert.equal(
+    "trackedPrs" in wireCompact.sessions["compact-arch"],
+    false,
+    "wire omits trackedPrs on archived session"
+  );
+  assert.equal("children" in wireCompact.sessions["compact-active"], false, "wire omits default children rollup");
+  assert.equal("guards" in wireCompact.sessions["compact-active"], false, "wire omits default session guards");
+  assert.equal("previewLines" in wireCompact.sessions["compact-active"].snapshot, false, "wire strips previewLines");
+  assert.equal(
+    wireCompact.gitCache["local::/tmp/leaked-remote-nongit"],
+    undefined,
+    "wire drops unreferenced isGit:false entry"
+  );
+  assert.ok(wireCompact.gitCache["local::/tmp/compact-active"], "wire keeps active session cwd non-git entry");
+  assert.equal(
+    wireCompact.prCache["local::/tmp/repo::old-merged"],
+    undefined,
+    "wire drops unreferenced MERGED PR entry"
+  );
+  assert.ok(
+    wireCompact.prCache["local::/tmp/repo::feat/keep-me"],
+    "wire keeps none:true PR entry for active session branch"
+  );
+  const rehydratedCompact = core.getState();
+  assert.deepEqual(
+    rehydratedCompact.sessions["compact-active"].trackedPrs,
+    [],
+    "rehydrated active trackedPrs[] stays array"
+  );
+  assert.equal(
+    rehydratedCompact.sessions["compact-active"].guards.canArchive,
+    true,
+    "rehydrated default guards restored"
+  );
+  assert.equal(rehydratedCompact.sessions["compact-active"].children.total, 0, "rehydrated default children restored");
+  core.mutateState((d) => {
+    delete d.sessions["compact-active"];
+    delete d.sessions["compact-arch"];
+    delete d.gitCache["local::/tmp/leaked-remote-nongit"];
+    delete d.gitCache["local::/tmp/compact-active"];
+    delete d.prCache["local::/tmp/repo::old-merged"];
+    delete d.prCache["local::/tmp/repo::feat/keep-me"];
+  });
+
   // Verify per-agent SSOT title/spinner normalization across omp configurable spinners, claude, cursor-agent, and agy
   assert.equal(core.normalizeTitleForCacheSig("π ⠇ RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
   assert.equal(core.normalizeTitleForCacheSig("π / RENDER: Fix stalls", "omp"), "RENDER: Fix stalls");
@@ -10923,6 +11025,31 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const afterExitShared = counts.shared;
         core.getSettings();
         assert.ok(counts.shared > afterExitShared, "Part V: frame snapshot cleared cleanly on exit");
+
+        // Scoped withFrameSnapshot always starts a fresh FrameSnapshot (cannot be poisoned by orphaned _frameSnap)
+        const testScope = { modName: "test-poison-guard", closed: false };
+        let sawFreshSnap = false;
+        let sawFreshHostRead = false;
+        core.withFrameSnapshot(() => {
+          const orphanSnap = core.getActiveFrameSnapshot();
+          core.getSettings();
+          const beforeScopedShared = counts.shared;
+          core.withFrameSnapshot(() => {
+            const scopedSnap = core.getActiveFrameSnapshot();
+            sawFreshSnap = scopedSnap !== null && scopedSnap !== orphanSnap;
+            core.getSettings();
+            sawFreshHostRead = counts.shared > beforeScopedShared;
+          }, testScope);
+        });
+        assert.ok(
+          sawFreshSnap,
+          "Part V: scoped withFrameSnapshot creates a fresh FrameSnapshot instead of reusing orphaned _frameSnap"
+        );
+        assert.ok(
+          sawFreshHostRead,
+          "Part V: scoped withFrameSnapshot re-reads host instead of serving stale poisoned snapshot"
+        );
+        assert.equal(core.getActiveFrameSnapshot(), null, "Part V: _frameSnap is null after scoped frame exit");
       } finally {
         host.shared.get = origSharedGet;
         if (origWinDesc) Object.defineProperty(host, "window", origWinDesc);

@@ -273,6 +273,7 @@ export {
   getActiveLocale,
   withActiveLocale,
   withFrameSnapshot,
+  getActiveFrameSnapshot,
   frameShared,
   frameHostSettings,
   hostZoom,
@@ -394,13 +395,20 @@ function frameRaw<T>(slot: string, fn: () => T): T {
   return val;
 }
 
-const spaces = () => frameRaw("spaces", _rawSpaces);
-const panes = () => frameRaw("panes", _rawPanes);
-const terminals = () => frameRaw("terminals", _rawTerminals);
-const agents = () => frameRaw("agents", _rawAgents);
-const machines = () => frameRaw("machines", _rawMachines);
-const focused = () => frameRaw("focused", _rawFocused);
-const layout = () => frameRaw("layout", _rawLayout);
+export const frameSpaces = () => frameRaw("spaces", _rawSpaces);
+export const framePanes = () => frameRaw("panes", _rawPanes);
+export const frameTerminals = () => frameRaw("terminals", _rawTerminals);
+export const frameAgents = () => frameRaw("agents", _rawAgents);
+export const frameMachines = () => frameRaw("machines", _rawMachines);
+export const frameFocused = () => frameRaw("focused", _rawFocused);
+export const frameLayout = () => frameRaw("layout", _rawLayout);
+const spaces = frameSpaces;
+const panes = framePanes;
+const terminals = frameTerminals;
+const agents = frameAgents;
+const machines = frameMachines;
+const focused = frameFocused;
+const layout = frameLayout;
 const hostSettings = () => frameHostSettings();
 const hostWindow = () => frameRaw("window", _rawHostWindow);
 const hostKeys = () => frameRaw("keys", () => (typeof _rawHostKeys === "function" ? _rawHostKeys() || [] : []));
@@ -497,6 +505,8 @@ let _cachedShortcutSig = "";
 let _cachedShortcutMap: Map<string, string> | null = null;
 
 export function buildShortcutMap(): (action: string, fallback?: string) => string {
+  const snap = getActiveFrameSnapshot();
+  if (snap && snap.core.shortcut) return snap.core.shortcut;
   const mac = isMacPlatform();
   const list = typeof hostKeys === "function" ? hostKeys() || [] : [];
   let sig = `${list.length}`;
@@ -523,7 +533,9 @@ export function buildShortcutMap(): (action: string, fallback?: string) => strin
     _cachedShortcutMap = byAction;
   }
   const mapRef = byAction;
-  return (action: string, fallback = "") => mapRef.get(action) || (fallback ? formatStroke(fallback, mac) : "");
+  const fn = (action: string, fallback = "") => mapRef.get(action) || (fallback ? formatStroke(fallback, mac) : "");
+  if (snap) snap.core.shortcut = fn;
+  return fn;
 }
 
 export function primaryEnterHint(): string {
@@ -7283,11 +7295,183 @@ type KeepDomainState = KeepCoreDomainState & {
   gitCache: Record<string, any>;
 };
 
+function isDefaultChildrenRollup(c: any): boolean {
+  if (!c || typeof c !== "object") return true;
+  return (
+    !c.total &&
+    !c.working &&
+    !c.attention &&
+    !c.failed &&
+    !c.done &&
+    !c.idle &&
+    !c.hasActive &&
+    !c.hasCrossProject &&
+    (!c.highestStatus || c.highestStatus === "idle") &&
+    (!Array.isArray(c.items) || c.items.length === 0)
+  );
+}
+
+function isDefaultSessionGuards(g: any): boolean {
+  if (!g || typeof g !== "object") return true;
+  return (
+    g.canArchive !== false &&
+    g.canAutoUnload !== false &&
+    g.canAutoSettle !== false &&
+    g.archiveBlockedReason == null &&
+    !g.settleNeedsCascadeConfirm &&
+    !g.activeChildCount
+  );
+}
+
+function rehydrateSessionMap(raw: any): Record<string, SessionView> {
+  const out: Record<string, SessionView> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [id, sess] of Object.entries(raw)) {
+    if (!sess || typeof sess !== "object") {
+      out[id] = sess as SessionView;
+      continue;
+    }
+    const s = sess as Record<string, any>;
+    const next: Record<string, any> = {
+      ...s,
+      spaceId: s.spaceId ?? "",
+      machine: s.machine ?? null,
+      title: s.title ?? "",
+      titleSource: s.titleSource === "manual" ? "manual" : "auto",
+      jsonlTitle: s.jsonlTitle ?? "",
+      shelf: s.shelf || "active",
+      residency: s.residency === "unloaded" ? "unloaded" : "live",
+      settledWhileWorking: Boolean(s.settledWhileWorking),
+      ownActivity: s.ownActivity || "idle",
+      effectiveActivity: s.effectiveActivity || "idle",
+      isWorkingEffective: Boolean(s.isWorkingEffective),
+      hasBusyPane: Boolean(s.hasBusyPane),
+      awaitingChildrenSince: s.awaitingChildrenSince ?? null,
+      wake: s.wake ?? null,
+      unread: Boolean(s.unread),
+      seenTurn: Number(s.seenTurn) || 0,
+      lastTurn: Number(s.lastTurn) || 0,
+      turnStarts: Number(s.turnStarts) || 0,
+      primaryAttention: s.primaryAttention ?? null,
+      createdAt: Number(s.createdAt) || 0,
+      updatedAt: Number(s.updatedAt) || 0,
+      lastActivityAt: Number(s.lastActivityAt) || 0,
+      children:
+        s.children && typeof s.children === "object"
+          ? { ...EMPTY_CHILDREN_ROLLUP, ...s.children, items: Array.isArray(s.children.items) ? s.children.items : [] }
+          : EMPTY_CHILDREN_ROLLUP,
+      recentFailedChildren: Array.isArray(s.recentFailedChildren) ? s.recentFailedChildren : [],
+      guards:
+        s.guards && typeof s.guards === "object" ? { ...EMPTY_SESSION_GUARDS, ...s.guards } : EMPTY_SESSION_GUARDS,
+      handoffLineage: s.handoffLineage ?? null,
+      handoffBanner: s.handoffBanner ?? null,
+    };
+    if (s.snapshot && typeof s.snapshot === "object") {
+      const snap = s.snapshot as Record<string, any>;
+      next.snapshot = {
+        ...snap,
+        machine: snap.machine ?? null,
+        dirty: Boolean(snap.dirty),
+        isWorktree: Boolean(snap.isWorktree),
+        aheadCount: Number(snap.aheadCount) || 0,
+      };
+    }
+    if (Array.isArray(s.trackedPrs)) {
+      next.trackedPrs = s.trackedPrs.map((pr: any) =>
+        pr && typeof pr === "object"
+          ? {
+              ...pr,
+              title: pr.title ?? "",
+              isDraft: Boolean(pr.isDraft),
+              additions: Number(pr.additions) || 0,
+              deletions: Number(pr.deletions) || 0,
+              lastPushedAt: Number(pr.lastPushedAt) || 0,
+            }
+          : pr
+      );
+    }
+    out[id] = next as SessionView;
+  }
+  return out;
+}
+
+function rehydrateProjectsMap(raw: any): Record<string, ProjectMeta> {
+  const out: Record<string, ProjectMeta> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, proj] of Object.entries(raw)) {
+    if (!proj || typeof proj !== "object") {
+      out[k] = proj as ProjectMeta;
+      continue;
+    }
+    const p = proj as Record<string, any>;
+    out[k] = {
+      ...p,
+      key: p.key ?? k,
+      folder: p.folder ?? "",
+      name: p.name ?? "",
+      machine: p.machine ?? null,
+      customName: Boolean(p.customName),
+      color: p.color ?? null,
+      customColor: Boolean(p.customColor),
+      faviconPath: p.faviconPath ?? "",
+      faviconCheckedAt: Number(p.faviconCheckedAt) || 0,
+      icon: p.icon ?? null,
+      sortOrder: Number(p.sortOrder) || 0,
+      createdAt: Number(p.createdAt) || 0,
+      updatedAt: Number(p.updatedAt) || 0,
+      archivedAt: p.archivedAt ?? null,
+    } as ProjectMeta;
+  }
+  return out;
+}
+
+function rehydrateGitCacheMap(raw: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, gi] of Object.entries(raw)) {
+    if (!gi || typeof gi !== "object") {
+      out[k] = gi;
+      continue;
+    }
+    const g = gi as Record<string, any>;
+    out[k] = {
+      ...g,
+      machine: g.machine ?? null,
+      isWorktree: Boolean(g.isWorktree),
+      dirty: Boolean(g.dirty),
+      aheadCount: Number(g.aheadCount) || 0,
+      aheadKnown: Boolean(g.aheadKnown),
+    };
+  }
+  return out;
+}
+
+function rehydratePrCacheMap(raw: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, pr] of Object.entries(raw)) {
+    if (!pr || typeof pr !== "object") {
+      out[k] = pr;
+      continue;
+    }
+    const p = pr as Record<string, any>;
+    out[k] = {
+      ...p,
+      key: p.key ?? k,
+      folder: p.folder ?? "",
+      name: p.name ?? "",
+      machine: p.machine ?? null,
+      none: Boolean(p.none),
+    };
+  }
+  return out;
+}
+
 function sanitizeCoreStateShape(raw: any): KeepCoreDomainState {
   if (raw && typeof raw === "object") {
     return {
-      sessions: raw.sessions && typeof raw.sessions === "object" ? raw.sessions : {},
-      projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
+      sessions: rehydrateSessionMap(raw.sessions),
+      projects: rehydrateProjectsMap(raw.projects),
       cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
       cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
       machines: Array.isArray(raw.machines) ? raw.machines : [],
@@ -7308,8 +7492,8 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
   const core = sanitizeCoreStateShape(raw);
   return {
     ...core,
-    prCache: raw && typeof raw === "object" && raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
-    gitCache: raw && typeof raw === "object" && raw.gitCache && typeof raw.gitCache === "object" ? raw.gitCache : {},
+    prCache: rehydratePrCacheMap(raw?.prCache),
+    gitCache: rehydrateGitCacheMap(raw?.gitCache),
   };
 }
 
@@ -7349,25 +7533,163 @@ export async function fetchSessionPreview(
   return { lines, capturedAt };
 }
 
-function stripHeavySessionSnapshotFields(sessions: Record<string, SessionView>): Record<string, SessionView> {
-  const out: Record<string, SessionView> = {};
+function compactSessionSnapshotForWire(snap: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(snap as Record<string, unknown>)) {
+    if (k === "previewLines" || k === "secondaryPanes" || k === "paneLayout") continue;
+    if (v === null || v === undefined || v === false || v === "" || v === 0) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function compactSessionsForShared(sessions: Record<string, SessionView>): Record<string, any> {
+  const out: Record<string, any> = {};
   for (const [id, sess] of Object.entries(sessions || {})) {
     if (!sess || typeof sess !== "object") {
       out[id] = sess;
       continue;
     }
-    const snap = sess.snapshot;
-    if (snap && typeof snap === "object") {
-      const snapObj = snap as Record<string, unknown>;
-      if ("previewLines" in snapObj || "secondaryPanes" in snapObj || "paneLayout" in snapObj) {
-        const { previewLines: _p, secondaryPanes: _sp, paneLayout: _pl, ...restSnap } = snapObj;
-        out[id] = { ...sess, snapshot: restSnap as SessionView["snapshot"] };
+    const s = sess as Record<string, any>;
+    const archived = s.shelf === "archived" || s.archivedAt != null;
+    const wire: Record<string, any> = {};
+    for (const [k, v] of Object.entries(s)) {
+      if (v === null || v === undefined) continue;
+      if (k === "snapshot") {
+        wire.snapshot = v && typeof v === "object" ? compactSessionSnapshotForWire(v) : v;
         continue;
       }
+      if (k === "children") {
+        if (!isDefaultChildrenRollup(v)) wire.children = v;
+        continue;
+      }
+      if (k === "guards") {
+        if (!isDefaultSessionGuards(v)) wire.guards = v;
+        continue;
+      }
+      if (k === "recentFailedChildren") {
+        if (Array.isArray(v) && v.length > 0 && !archived) wire.recentFailedChildren = v;
+        continue;
+      }
+      if (k === "trackedPrs") {
+        // Keep `trackedPrs` array (even `[]`) on non-archived sessions so `branchPrOwnershipKnown` stays true;
+        // omit only on archived rows which never render tracked PR pills.
+        if (!archived && Array.isArray(v)) {
+          wire.trackedPrs = v.map((pr: any) => {
+            if (!pr || typeof pr !== "object") return pr;
+            const cp: Record<string, unknown> = { repo: pr.repo, branch: pr.branch };
+            if (pr.number != null) cp.number = pr.number;
+            if (pr.state) cp.state = pr.state;
+            if (pr.url) cp.url = pr.url;
+            if (pr.title) cp.title = pr.title;
+            if (pr.isDraft) cp.isDraft = true;
+            if (pr.additions) cp.additions = pr.additions;
+            if (pr.deletions) cp.deletions = pr.deletions;
+            if (pr.lastPushedAt) cp.lastPushedAt = pr.lastPushedAt;
+            if (pr.causedSettleAt != null) cp.causedSettleAt = pr.causedSettleAt;
+            return cp;
+          });
+        }
+        continue;
+      }
+      if (archived && (k === "wake" || k === "primaryAttention")) continue;
+      if (
+        (v === false &&
+          (k === "settledWhileWorking" || k === "isWorkingEffective" || k === "hasBusyPane" || k === "unread")) ||
+        (v === 0 && (k === "seenTurn" || k === "lastTurn" || k === "turnStarts" || k === "revision")) ||
+        (v === "" && (k === "jsonlTitle" || k === "spaceId" || k === "title"))
+      ) {
+        continue;
+      }
+      wire[k] = v;
     }
-    out[id] = sess;
+    out[id] = wire;
   }
   return out;
+}
+
+function compactProjectsForShared(projects: Record<string, ProjectMeta>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, proj] of Object.entries(projects || {})) {
+    if (!proj || typeof proj !== "object") {
+      out[k] = proj;
+      continue;
+    }
+    const wire: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(proj as Record<string, unknown>)) {
+      if (pv === null || pv === undefined || pv === false || pv === "" || pv === 0) continue;
+      wire[pk] = pv;
+    }
+    out[k] = wire;
+  }
+  return out;
+}
+
+function compactDomainStateForShared(cleanState: KeepDomainState): KeepDomainState {
+  const activeFolders = new Set<string>();
+  const activeBranches = new Set<string>();
+  for (const proj of Object.values(cleanState.projects || {})) {
+    if (proj && proj.archivedAt == null && proj.folder) {
+      activeFolders.add(normalizeFolderPath(proj.folder));
+    }
+  }
+  for (const sess of Object.values(cleanState.sessions || {})) {
+    if (!sess || sess.archivedAt != null || sess.shelf === "archived") continue;
+    const cwd = sess.snapshot?.cwd;
+    if (cwd) activeFolders.add(normalizeFolderPath(cwd));
+    const br = typeof sess.snapshot?.branch === "string" ? sess.snapshot.branch.trim() : "";
+    if (br) activeBranches.add(br);
+    if (Array.isArray(sess.trackedPrs)) {
+      for (const pr of sess.trackedPrs) {
+        const pbr = typeof pr?.branch === "string" ? pr.branch.trim() : "";
+        if (pbr) activeBranches.add(pbr);
+      }
+    }
+  }
+
+  const gitCache: Record<string, any> = {};
+  for (const [k, gi] of Object.entries(cleanState.gitCache || {})) {
+    if (!gi || typeof gi !== "object") continue;
+    const cwdNorm = gi.cwd ? normalizeFolderPath(String(gi.cwd)) : "";
+    const canonNorm = gi.canonicalCwd ? normalizeFolderPath(String(gi.canonicalCwd)) : "";
+    if (gi.isGit === false && !activeFolders.has(cwdNorm) && !activeFolders.has(canonNorm)) {
+      continue;
+    }
+    const wireGi: Record<string, unknown> = {};
+    for (const [gk, gv] of Object.entries(gi as Record<string, unknown>)) {
+      if (gv === null || gv === undefined || (gv === false && gk !== "isGit") || gv === 0 || gv === "") continue;
+      wireGi[gk] = gv;
+    }
+    gitCache[k] = wireGi;
+  }
+
+  const prCache: Record<string, any> = {};
+  for (const [k, pr] of Object.entries(cleanState.prCache || {})) {
+    if (!pr || typeof pr !== "object") continue;
+    const stateUpper = typeof pr.state === "string" ? pr.state.toUpperCase() : "";
+    const branch = typeof pr.branch === "string" ? pr.branch.trim() : "";
+    const isKeepOpen = !pr.none && stateUpper !== "MERGED" && stateUpper !== "CLOSED";
+    if (!isKeepOpen && (!branch || !activeBranches.has(branch))) {
+      continue;
+    }
+    const wirePr: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(pr as Record<string, unknown>)) {
+      if (pv === null || pv === undefined || pv === false || pv === "") continue;
+      wirePr[pk] = pv;
+    }
+    prCache[k] = wirePr;
+  }
+
+  return {
+    sessions: compactSessionsForShared(cleanState.sessions),
+    projects: compactProjectsForShared(cleanState.projects),
+    cleanup: cleanState.cleanup,
+    cleanupByMachine: cleanState.cleanupByMachine,
+    prCache,
+    gitCache,
+    machines: cleanState.machines,
+    activeHandoffs: cleanState.activeHandoffs,
+  };
 }
 
 function rawDomainState(): KeepDomainState {
@@ -7389,16 +7711,7 @@ function rawDomainState(): KeepDomainState {
 }
 
 function commitDomainStateToShared(cleanState: KeepDomainState): void {
-  const lightState: KeepDomainState = {
-    sessions: stripHeavySessionSnapshotFields(cleanState.sessions),
-    projects: cleanState.projects,
-    cleanup: cleanState.cleanup,
-    cleanupByMachine: cleanState.cleanupByMachine,
-    prCache: cleanState.prCache,
-    gitCache: cleanState.gitCache,
-    machines: cleanState.machines,
-    activeHandoffs: cleanState.activeHandoffs,
-  };
+  const lightState = compactDomainStateForShared(cleanState);
   const serialized = JSON.stringify(lightState);
   const curRev = readStateRev();
   if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
@@ -7407,7 +7720,7 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
   _nextStateRev = nextRev;
   _cachedStateRev = nextRev;
-  _cachedDomainState = lightState;
+  _cachedDomainState = sanitizeDomainStateShape(lightState);
   _lastWrittenStateJson = serialized;
   _lastWrittenStateRev = nextRev;
   // Single atomic setShared write with embedded _rev: avoids whole-file write
@@ -7416,34 +7729,36 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
 }
 
 function withStateBatch(fn: () => void): void {
-  if (_stateBatchDepth === 0) {
-    const raw = rawDomainState();
-    _stateBatchDraft = {
-      sessions: cloneSessionsMap(raw.sessions),
-      projects: cloneShallowMap(raw.projects),
-      cleanup: { ...(raw.cleanup || {}) },
-      cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
-      prCache: { ...(raw.prCache || {}) },
-      gitCache: { ...(raw.gitCache || {}) },
-      machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
-      activeHandoffs: cloneShallowMap(raw.activeHandoffs),
-    };
-    _stateBatchDirty = false;
-  }
-  _stateBatchDepth++;
+  // Top-level sync boundaries own `withStateBatch`; clear any orphaned batch state
+  // left by an aborted turn (e.g., QuickJS watchdog `interrupted` skipping `finally`).
+  _stateBatchDepth = 0;
+  _stateBatchDraft = null;
+  _stateBatchDirty = false;
+  const raw = rawDomainState();
+  _stateBatchDraft = {
+    sessions: cloneSessionsMap(raw.sessions),
+    projects: cloneShallowMap(raw.projects),
+    cleanup: { ...(raw.cleanup || {}) },
+    cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
+    prCache: { ...(raw.prCache || {}) },
+    gitCache: { ...(raw.gitCache || {}) },
+    machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
+    activeHandoffs: cloneShallowMap(raw.activeHandoffs),
+  };
+  _stateBatchDepth = 1;
+  let finished: KeepDomainState | null = null;
+  let dirty = false;
   try {
     fn();
   } finally {
-    _stateBatchDepth--;
-    if (_stateBatchDepth === 0) {
-      const finished = _stateBatchDraft;
-      const dirty = _stateBatchDirty;
-      _stateBatchDraft = null;
-      _stateBatchDirty = false;
-      if (finished && dirty) {
-        commitDomainStateToShared(sanitizeDomainStateShape(finished));
-      }
-    }
+    finished = _stateBatchDraft;
+    dirty = _stateBatchDirty;
+    _stateBatchDepth = 0;
+    _stateBatchDraft = null;
+    _stateBatchDirty = false;
+  }
+  if (finished && dirty) {
+    commitDomainStateToShared(sanitizeDomainStateShape(finished));
   }
 }
 
@@ -8735,7 +9050,19 @@ function trackedPrRank(pr: TrackedPr): number {
 }
 
 export function sortTrackedPrs(list: TrackedPr[] | null | undefined): TrackedPr[] {
-  return [...(list || [])].sort((a, b) => trackedPrRank(a) - trackedPrRank(b));
+  if (!list || list.length === 0) return [];
+  if (list.length === 1) return [list[0]];
+  let inOrder = true;
+  let prevRank = trackedPrRank(list[0]);
+  for (let i = 1; i < list.length; i++) {
+    const r = trackedPrRank(list[i]);
+    if (r < prevRank) {
+      inOrder = false;
+      break;
+    }
+    prevRank = r;
+  }
+  return inOrder ? [...list] : [...list].sort((a, b) => trackedPrRank(a) - trackedPrRank(b));
 }
 
 /** The PRs that caused the thread's latest settle first, then the rest in the usual order. */
@@ -11234,13 +11561,22 @@ export function getAgentTitlePriority(
   return spec?.priority === "transcript-over-osc" ? "transcript-over-osc" : "osc-over-transcript";
 }
 
+const TITLE_CACHE_SIG_MAX = 512;
+const _titleCacheSigMemo = new Map<string, string>();
+
 /**
  * Normalizes terminal/agent titles using the per-agent SSOT rules from `protocol/agents.json`
  * (including configurable spinners after marks like `π` for `omp`/`pi`) so cache signatures stay
  * stable across 8-30Hz spinner ticks while invalidating immediately on semantic title changes.
  */
 export function normalizeTitleForCacheSig(raw: string | null | undefined, agentId?: string | null): string {
-  return stripTitleNoiseForAgent(raw, agentId).replace(/\s+/g, " ").trim();
+  const key = `${agentId || ""}\0${raw || ""}`;
+  const hit = _titleCacheSigMemo.get(key);
+  if (hit !== undefined) return hit;
+  const normalized = stripTitleNoiseForAgent(raw, agentId).replace(/\s+/g, " ").trim();
+  if (_titleCacheSigMemo.size >= TITLE_CACHE_SIG_MAX) _titleCacheSigMemo.clear();
+  _titleCacheSigMemo.set(key, normalized);
+  return normalized;
 }
 
 function folderLeafName(p: string | null | undefined): string {

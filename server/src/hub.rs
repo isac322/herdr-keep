@@ -171,6 +171,114 @@ struct SyncSnapshotResp<'a> {
     snapshot: LocalSnapshotBorrowed<'a>,
 }
 
+/// Filters snapshot `git_cache` and `pr_cache` to entries relevant to live/active state.
+/// Removes leaked non-git stale paths and closed/merged PRs unrelated to active session branches.
+fn project_snapshot_caches(
+    projects: &BTreeMap<String, ProjectRecord>,
+    sessions: &BTreeMap<String, SessionView>,
+    git_cache: &BTreeMap<String, GitInfoRecord>,
+    pr_cache: &BTreeMap<String, PrInfoRecord>,
+) -> (
+    BTreeMap<String, GitInfoRecord>,
+    BTreeMap<String, PrInfoRecord>,
+) {
+    let mut active_folders: HashSet<String> = HashSet::new();
+    let mut active_root_branches: HashSet<(String, String)> = HashSet::new();
+    let mut active_branches: HashSet<String> = HashSet::new();
+
+    for proj in projects.values() {
+        if proj.archived_at.is_none() && proj.machine.is_none() {
+            let norm = normalize_folder(&proj.folder);
+            if !norm.is_empty() {
+                active_folders.insert(norm);
+            }
+        }
+    }
+
+    for sess in sessions.values() {
+        if sess.archived_at.is_some() || sess.shelf == "archived" {
+            continue;
+        }
+        if let Some(snap) = sess.snapshot.as_ref() {
+            let cwd_norm = normalize_folder(&snap.cwd);
+            if !cwd_norm.is_empty() {
+                active_folders.insert(cwd_norm.clone());
+            }
+            if let Some(branch) = snap
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                active_branches.insert(branch.to_string());
+                if !cwd_norm.is_empty() {
+                    active_root_branches.insert((cwd_norm.clone(), branch.to_string()));
+                }
+                if let Some(gi) = git_cache
+                    .get(&format!("local::{cwd_norm}"))
+                    .or_else(|| git_cache.get(&cwd_norm))
+                    .or_else(|| git_cache.get(&snap.cwd))
+                {
+                    let root_norm = normalize_folder(&gi.root);
+                    if !root_norm.is_empty() {
+                        active_root_branches.insert((root_norm, branch.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(tracked) = sess.tracked_prs.as_ref() {
+            for pr in tracked {
+                let branch = pr.branch.trim();
+                if !branch.is_empty() {
+                    active_branches.insert(branch.to_string());
+                }
+            }
+        }
+    }
+
+    let projected_git = git_cache
+        .iter()
+        .filter(|(_, gi)| {
+            if gi.machine.is_some() || gi.is_git {
+                return true;
+            }
+            let cwd_norm = normalize_folder(&gi.cwd);
+            let canon_norm = gi
+                .canonical_cwd
+                .as_deref()
+                .map(normalize_folder)
+                .unwrap_or_default();
+            (!cwd_norm.is_empty() && active_folders.contains(&cwd_norm))
+                || (!canon_norm.is_empty() && active_folders.contains(&canon_norm))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let projected_pr = pr_cache
+        .iter()
+        .filter(|(_, pr)| {
+            if !pr.none
+                && pr
+                    .state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("OPEN"))
+            {
+                return true;
+            }
+            let branch = pr.branch.trim();
+            if branch.is_empty() {
+                return false;
+            }
+            let root_norm = normalize_folder(&pr.root);
+            active_root_branches.contains(&(root_norm, branch.to_string()))
+                || active_branches.contains(branch)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    (projected_git, projected_pr)
+}
+
 fn encode_direct_result<T: Serialize>(_codec: &dyn WireCodec, payload: &T) -> RpcResult {
     if let Ok(raw) = serde_json::value::to_raw_value(payload) {
         return RpcResult::Raw(raw);
@@ -1087,6 +1195,12 @@ impl Hub {
                             .store
                             .list_active_handoff_transfers()
                             .unwrap_or_default();
+                        let (projected_git, projected_pr) = project_snapshot_caches(
+                            &tables.projects,
+                            &local_sessions,
+                            &tables.git_cache,
+                            &tables.pr_cache,
+                        );
                         let local_borrowed = LocalSnapshotBorrowed {
                             core_id: &core_id,
                             machine: None,
@@ -1096,8 +1210,8 @@ impl Hub {
                             settings: &tables.settings,
                             settings_overrides: &tables.settings_overrides,
                             fleet_settings: &tables.fleet_settings,
-                            git_cache: &tables.git_cache,
-                            pr_cache: &tables.pr_cache,
+                            git_cache: &projected_git,
+                            pr_cache: &projected_pr,
                             machines: &cs.machines,
                             cleanup: &cleanup,
                             deleted_tabs: &tables.deleted_tabs,
@@ -1241,6 +1355,12 @@ impl Hub {
                                 .store
                                 .list_active_handoff_transfers()
                                 .unwrap_or_default();
+                            let (projected_git, projected_pr) = project_snapshot_caches(
+                                &tables.projects,
+                                &local_sessions,
+                                &tables.git_cache,
+                                &tables.pr_cache,
+                            );
                             let local_borrowed = LocalSnapshotBorrowed {
                                 core_id: &core_id,
                                 machine: None,
@@ -1250,8 +1370,8 @@ impl Hub {
                                 settings: &tables.settings,
                                 settings_overrides: &tables.settings_overrides,
                                 fleet_settings: &tables.fleet_settings,
-                                git_cache: &tables.git_cache,
-                                pr_cache: &tables.pr_cache,
+                                git_cache: &projected_git,
+                                pr_cache: &projected_pr,
                                 machines: &cs.machines,
                                 cleanup: &cleanup,
                                 deleted_tabs: &tables.deleted_tabs,
@@ -6242,6 +6362,150 @@ mod tests {
         );
         assert!(snap.deleted_projects.is_empty());
         assert_eq!(snap.head_seq, 8);
+    }
+
+    #[test]
+    fn project_snapshot_caches_retains_open_and_active_entries_while_dropping_stale_entries() {
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            "local::/srv/proj".into(),
+            ProjectRecord {
+                key: "local::/srv/proj".into(),
+                folder: "/srv/proj".into(),
+                machine: None,
+                name: "proj".into(),
+                custom_name: false,
+                color: None,
+                custom_color: false,
+                favicon_path: String::new(),
+                favicon_checked_at: 0,
+                icon: None,
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+        );
+        let mut sessions = BTreeMap::new();
+        let mut active = SessionAggregate::new_default("tb-active", 100).project(
+            &crate::domain::session::LiveRuntime::default(),
+            None,
+            100,
+        );
+        active.snapshot = Some(SessionSnapshot {
+            cwd: "/srv/wt".into(),
+            branch: Some("feat/cur".into()),
+            ..Default::default()
+        });
+        sessions.insert("tb-active".into(), active);
+
+        let mut archived = SessionAggregate::new_default("tb-arch", 100).project(
+            &crate::domain::session::LiveRuntime::default(),
+            None,
+            100,
+        );
+        archived.shelf = "archived".into();
+        archived.archived_at = Some(200);
+        archived.snapshot = Some(SessionSnapshot {
+            cwd: "/srv/arch-nongit".into(),
+            branch: Some("feat/old".into()),
+            ..Default::default()
+        });
+        sessions.insert("tb-arch".into(), archived);
+
+        let mut git_cache = BTreeMap::new();
+        git_cache.insert(
+            "local::/srv/proj".into(),
+            GitInfoRecord {
+                cwd: "/srv/proj".into(),
+                is_git: true,
+                root: "/srv/proj".into(),
+                ..Default::default()
+            },
+        );
+        git_cache.insert(
+            "local::/srv/wt".into(),
+            GitInfoRecord {
+                cwd: "/srv/wt".into(),
+                is_git: false,
+                ..Default::default()
+            },
+        );
+        git_cache.insert(
+            "local::/Users/peer/remote-only".into(),
+            GitInfoRecord {
+                cwd: "/Users/peer/remote-only".into(),
+                is_git: false,
+                ..Default::default()
+            },
+        );
+
+        let mut pr_cache = BTreeMap::new();
+        pr_cache.insert(
+            "local::/srv/proj::open".into(),
+            PrInfoRecord {
+                root: "/srv/proj".into(),
+                branch: "open-br".into(),
+                machine: None,
+                checked_at: 10,
+                none: false,
+                number: Some(1),
+                title: Some("Open PR".into()),
+                url: Some("https://github.com/o/r/pull/1".into()),
+                state: Some("OPEN".into()),
+                is_draft: Some(false),
+                head_ref_name: None,
+                base_ref_name: None,
+                additions: None,
+                deletions: None,
+            },
+        );
+        pr_cache.insert(
+            "local::/srv/wt::feat/cur".into(),
+            PrInfoRecord {
+                root: "/srv/wt".into(),
+                branch: "feat/cur".into(),
+                machine: None,
+                checked_at: 10,
+                none: true,
+                number: None,
+                title: None,
+                url: None,
+                state: None,
+                is_draft: None,
+                head_ref_name: None,
+                base_ref_name: None,
+                additions: None,
+                deletions: None,
+            },
+        );
+        pr_cache.insert(
+            "local::/srv/proj::feat/old".into(),
+            PrInfoRecord {
+                root: "/srv/proj".into(),
+                branch: "feat/old".into(),
+                machine: None,
+                checked_at: 10,
+                none: false,
+                number: Some(2),
+                title: Some("Old Merged".into()),
+                url: Some("https://github.com/o/r/pull/2".into()),
+                state: Some("MERGED".into()),
+                is_draft: Some(false),
+                head_ref_name: None,
+                base_ref_name: None,
+                additions: None,
+                deletions: None,
+            },
+        );
+
+        let (pg, pp) = project_snapshot_caches(&projects, &sessions, &git_cache, &pr_cache);
+        assert!(pg.contains_key("local::/srv/proj"));
+        assert!(pg.contains_key("local::/srv/wt"));
+        assert!(!pg.contains_key("local::/Users/peer/remote-only"));
+        assert!(pp.contains_key("local::/srv/proj::open"));
+        assert!(pp.contains_key("local::/srv/wt::feat/cur"));
+        assert!(!pp.contains_key("local::/srv/proj::feat/old"));
     }
 
     #[test]
