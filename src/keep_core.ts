@@ -8145,25 +8145,30 @@ export function rememberHeldDoneAlert(tabId: string): void {
 
 /**
  * Settles dropped host alerts: once the daemon records the wait, `diffSessionNotices` owns the notice.
- * If the sub-agents finish first, or the daemon never starts a wait (another pane still working),
- * the parent is announced here instead.
+ * While the parent still reads as working the record waits, however long. Once it stops, the parent is
+ * announced here, unless its sub-agents are still working and its machine's hysteresis + 4s has not
+ * passed (the daemon may still start a wait).
  */
 function settleHeldDoneAlerts(sessions: Record<string, SessionView>, now: number): SessionNotice[] {
   const held = (shared("keep.heldDoneAlerts") as Record<string, number> | null) || null;
   if (!held) return [];
   const keep: Record<string, number> = {};
   const notices: SessionNotice[] = [];
-  const waitMs = (Number(getSettings().workingHysteresisMs) || 0) + 4000;
   for (const [tabId, at] of Object.entries(held)) {
     const view = sessions?.[tabId];
     if (!view || view.shelf !== "active" || view.awaitingChildrenSince != null) continue;
-    const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
-    // The parent can still read as working for its hysteresis after the alert; wait that out too.
-    if ((childrenBusy || view.isWorkingEffective) && now - at < waitMs) {
+    // Still working (its own panes, or inside its machine's hysteresis): the daemon may yet start a wait.
+    if (view.isWorkingEffective) {
       keep[tabId] = at;
       continue;
     }
-    if (!view.isWorkingEffective) notices.push({ tabId, status: "done", subAgent: false, terminal: null });
+    const waitMs = (Number(getMachineSettings(view.machine ?? null).workingHysteresisMs) || 0) + 4000;
+    const childrenBusy = (view.children?.working || 0) > 0 && !view.children?.attention && !view.children?.failed;
+    if (childrenBusy && now - at < waitMs) {
+      keep[tabId] = at;
+      continue;
+    }
+    notices.push({ tabId, status: "done", subAgent: false, terminal: null });
   }
   if (Object.keys(keep).length !== Object.keys(held).length) {
     setShared("keep.heldDoneAlerts", Object.keys(keep).length ? keep : null);
@@ -8474,7 +8479,11 @@ export function syncSessionNotices(): void {
   if (!prev && Object.keys(raw.sessions).length === 0) return;
   const { next, notices: changed } = diffSessionNotices(prev, raw.sessions);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
-  const notices = [...(prev ? changed : []), ...settleHeldDoneAlerts(raw.sessions, Date.now())];
+  const fresh = prev ? changed : [];
+  const released = new Set(fresh.filter((n) => n.status === "done").map((n) => n.tabId));
+  // A release `diffSessionNotices` already announces must not be posted again from the held record.
+  const settled = settleHeldDoneAlerts(raw.sessions, Date.now()).filter((n) => !released.has(n.tabId));
+  const notices = [...fresh, ...settled];
   if (notices.length === 0) return;
   const f = focused();
   const looking = hostWindow()?.active !== false;

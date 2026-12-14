@@ -1279,6 +1279,27 @@ function resetHost({
   assert.equal(r.notes, 1, "sub-agents finishing before the daemon decides still announces the parent once");
   r = heldRun({ isWorkingEffective: false }, { ageMs: 60_000 });
   assert.equal(r.notes, 1, "no wait after the window: announce instead of staying silent");
+  r = heldRun({ children: children(0) }, { ageMs: 60_000 });
+  assert.equal(r.notes, 0, "a parent still working past the window is never dropped");
+  assert.ok(r.held?.tb1, "its record stays until it stops");
+
+  // An alert remembered after the daemon's wait is already visible is announced once on release.
+  resetHost({ agentStatus: "done", metaOverride: { ...live, awaitingChildrenSince: 1000, children: children(1) } });
+  host.focused = { space: "sp1", tab: "other", pane: "p9" };
+  core.syncSessionNotices();
+  core.rememberHeldDoneAlert("tb1");
+  host.notifications.length = 0;
+  core.mutateState((d) => {
+    d.sessions.tb1 = {
+      ...d.sessions.tb1,
+      awaitingChildrenSince: null,
+      isWorkingEffective: false,
+      children: children(0),
+    };
+  });
+  core.syncSessionNotices();
+  core.syncSessionNotices();
+  assert.equal(doneNotes(), 1, "the release posts one notice, not one per source");
   r = heldRun({ shelf: "settled" });
   assert.equal(r.notes + (r.held ? 1 : 0), 0, "settling drops the record quietly");
 }
