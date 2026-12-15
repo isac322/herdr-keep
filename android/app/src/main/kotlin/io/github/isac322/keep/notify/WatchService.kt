@@ -10,19 +10,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.isac322.keep.KeepApp
+import io.github.isac322.keep.LocaleSupport
 import io.github.isac322.keep.MainActivity
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.labelRes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -32,48 +36,64 @@ import kotlinx.coroutines.launch
  */
 class WatchService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val configurationChanges = MutableStateFlow(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        channels(this)
+        val app = application as KeepApp
+        var language = app.store.settings.value.language
+        var systemLocales = resources.configuration.locales
+        var strings = LocaleSupport.wrap(this, language)
+        channels(strings)
         ServiceCompat.startForeground(
             this,
             ONGOING_ID,
-            ongoing("Connecting…"),
+            ongoing(strings, strings.getString(R.string.nf_connecting)),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
         )
-        val app = application as KeepApp
         val alerts = Alerts(this)
         scope.launch {
-            combine(app.hub.state, app.store.settings, app.visibleSession, app.inForeground) { s, set, vis, fg ->
-                alerts.update(s.sessions, set.alertOnDone, if (fg) vis else null)
+            combine(app.hub.state, app.store.settings, app.visibleSession, app.inForeground, configurationChanges) { s, set, vis, fg, _ ->
+                val locales = resources.configuration.locales
+                if (language != set.language || systemLocales != locales) {
+                    language = set.language
+                    systemLocales = locales
+                    strings = LocaleSupport.wrap(this@WatchService, language)
+                    channels(strings)
+                }
+                alerts.update(s.sessions, set.alertOnDone, if (fg) vis else null, strings)
                 val online = s.machines.count { it.snap.status is ConnStatus.Online }
                 val need = s.sessions.count { it.needsYou }
                 val working = s.sessions.count { it.working && it.shelf.ordinal <= 1 }
                 buildString {
-                    append("$online/${s.machines.size} machines online")
-                    if (need > 0) append(" · $need need you")
-                    if (working > 0) append(" · $working working")
+                    append(strings.getString(R.string.nf_online_count, online, s.machines.size))
+                    if (need > 0) append(" · ").append(strings.resources.getQuantityString(R.plurals.nf_need_count, need, need))
+                    if (working > 0) append(" · ").append(strings.getString(R.string.nf_working_count, working))
                 }
             }.collect { text ->
-                getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(text))
+                getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(strings, text))
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        configurationChanges.value += 1
+    }
+
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
     }
 
-    private fun ongoing(text: String): Notification =
+    private fun ongoing(strings: Context, text: String): Notification =
         NotificationCompat.Builder(this, CH_ONGOING)
             .setSmallIcon(R.drawable.ic_stat_keep)
-            .setContentTitle("Keep")
+            .setContentTitle(strings.getString(R.string.nf_keep))
             .setContentText(text)
             .setOngoing(true)
             .setSilent(true)
@@ -89,18 +109,18 @@ class WatchService : Service() {
         fun channels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
-                NotificationChannel(CH_ONGOING, "Connection", NotificationManager.IMPORTANCE_MIN).apply {
-                    description = "Keeps machines connected for alerts"
+                NotificationChannel(CH_ONGOING, ctx.getString(R.string.nf_connection), NotificationManager.IMPORTANCE_MIN).apply {
+                    description = ctx.getString(R.string.nf_connection_desc)
                 },
             )
             nm.createNotificationChannel(
-                NotificationChannel(CH_ALERT, "Needs you", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "A thread is waiting for approval or input"
+                NotificationChannel(CH_ALERT, ctx.getString(R.string.nf_attention), NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = ctx.getString(R.string.nf_attention_desc)
                 },
             )
             nm.createNotificationChannel(
-                NotificationChannel(CH_DONE, "Turn finished", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "A thread finished its turn"
+                NotificationChannel(CH_DONE, ctx.getString(R.string.nf_done), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = ctx.getString(R.string.nf_done_desc)
                 },
             )
         }
@@ -141,7 +161,7 @@ class Alerts(private val ctx: Context) {
     private val seen = HashMap<String, Pair<Boolean, Long>>()
     private var primed = false
 
-    fun update(sessions: List<Session>, alertOnDone: Boolean, visible: String?) {
+    fun update(sessions: List<Session>, alertOnDone: Boolean, visible: String?, strings: Context = ctx) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val allowed = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
@@ -161,7 +181,8 @@ class Alerts(private val ctx: Context) {
                 if (!now.first && prev.first) nm.cancel(s.key.hashCode())
                 continue
             }
-            val title = if (becameNeedy) "${s.attention.label}: ${s.title}" else "Done: ${s.title}"
+            val status = strings.getString(if (becameNeedy) s.attention.labelRes else R.string.st_status_done)
+            val title = strings.getString(R.string.nf_alert_title, status, s.title)
             val n = NotificationCompat.Builder(ctx, if (becameNeedy) WatchService.CH_ALERT else WatchService.CH_DONE)
                 .setSmallIcon(R.drawable.ic_stat_keep)
                 .setContentTitle(title)

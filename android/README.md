@@ -71,7 +71,10 @@ keepd has no single "create session" RPC. herdr-app normally creates the tab. Th
 | Area | In this build |
 |---|---|
 | Machines | Add by host, port, and user; phone-generated Ed25519 key stored encrypted with an Android Keystore key; host key pinned on first use; changed-key warning |
-| Inbox | Threads from all machines grouped as Needs you, Pinned, Working, Active, Snoozed, Settled; search; unread dots; helper counts; offline banner |
+| Sidebar | Same order and rows as the desktop `keep-sidebar`: headerless Pinned and Active, then Working, Snoozed, and Settled (10 rows, more on demand); optional Needs attention group; By Project mode with repository grouping; search with projects and results; project filter; add project; archived threads; header with toggle, previous, and next thread |
+| Sidebar gestures | On the unfolded screen, swipe the thread list left to hide the sidebar, and swipe the session header right to show it. On the cover screen, swiping the header right goes back to the list. A gesture belongs to the region where the first finger lands, so swipes, scrolls, and pinches that start on the terminal never move the sidebar. Long-press the sidebar's right edge, then drag to resize; the terminal is resized once when you let go. |
+| Settings | Desktop client settings in the desktop order: sidebar presets, organization, emphasis and density, appearance (system, dark, light) and language (system, English, Korean), and safety prompts. Phone settings: terminal size, font size, sidebar width, key bar. Daemon policies keep coming from keepd: snooze presets and auto-resume |
+| Key bar | Keys, order, and per-key size (XS 36, S 44, M 52, L 64 dp) are editable, in one or two rows. The bar shows the longest prefix of your order that fits; the rest open from ⋯. Ctrl and Alt latch for the next key from the bar or the keyboard |
 | Session | Live terminal; tabs for each pane and helper agent; key bar; compose bar with image attach; copy screen text; Dormant preview and Resume |
 | Actions | Pin, snooze presets, wake, settle (keep or end helpers), unsettle, rename, unload, archive, end a helper, mark seen on open |
 | New thread | Project, worktree, repo, or scratch; agent picked from what keepd finds on the machine |
@@ -100,7 +103,7 @@ Install on a phone: copy the APK over, open it, and allow installs from that app
 |---|---|---|
 | Core unit | `cargo test --manifest-path core/Cargo.toml` | frame layout, RPC errors, key, paste, and Hangul encoding, wide-glyph runs, history text, key generation |
 | Core end-to-end | `KEEP_SMOKE_HOST=… KEEP_SMOKE_PORT=… KEEP_SMOKE_KEY=… cargo run --example smoke` | real SSH, host-key pinning, hc and keepd handshakes, run, attach, Korean echo, kill |
-| App unit | `./gradlew :app:testDebugUnitTest` | inbox grouping and ordering, snooze presets |
+| App unit | `./gradlew :app:testDebugUnitTest` | sidebar order and grouping against desktop rules, swipe classification and settle, resize bounds and detents, key bar layout and config validation, time format, snooze presets |
 | Instrumented | `./gradlew :app:connectedDebugAndroidTest` | IME composition, backspace during composition, Enter paths, latched Ctrl |
 
 Manual QA ran on a Pixel 10 Pro Fold emulator (Android 17) against an isolated stack on the build machine: `sshd` on 127.0.0.1:2222 with its own host key and authorized_keys, plus `HC_SESSION=keepqa` for both herdr-core and herdr-keepd, so the real sessions stay untouched. The emulator reaches it at `10.0.2.2:2222`.

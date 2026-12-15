@@ -3,6 +3,8 @@ package io.github.isac322.keep.term
 import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.github.isac322.keep.core.AttachRequest
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 
 sealed interface AttachState {
     data object Connecting : AttachState
@@ -37,7 +40,7 @@ sealed interface AttachState {
     data class Error(val message: String) : AttachState
 }
 
-val terminalTheme = TermTheme(
+private fun currentTerminalTheme() = TermTheme(
     fg = K.termFg.toUInt(),
     bg = K.termBg.toUInt(),
     cursor = K.termCursor.toUInt(),
@@ -65,11 +68,27 @@ class TerminalController(
     private var attachJob: Job? = null
     private var phoneCols = 0
     private var phoneRows = 0
+    private var canvas: WeakReference<TerminalCanvasView>? = null
     var fit: FitMode = initialFit
         private set
 
-    var ctrlLatched = MutableStateFlow(false)
-    var altLatched = MutableStateFlow(false)
+    val ctrlLatched = MutableStateFlow(false)
+    val altLatched = MutableStateFlow(false)
+
+    val cellWidthPx: Float? get() = canvas?.get()?.takeIf { it.isAttachedToWindow }?.cellW
+
+    fun bindCanvas(view: TerminalCanvasView) {
+        canvas = WeakReference(view)
+    }
+
+    internal fun toggleKeyboard() {
+        val view = canvas?.get()?.takeIf { it.isAttachedToWindow } ?: return
+        if (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true) {
+            view.hideKeyboard()
+        } else {
+            view.showKeyboard()
+        }
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private var frameScheduled = false
@@ -104,6 +123,7 @@ class TerminalController(
             conn.state.map { it.status is ConnStatus.Online }.distinctUntilChanged().collect { online ->
                 if (online) attach() else if (session != null) {
                     session = null
+                    clearModifiers()
                     _state.value = AttachState.Connecting
                 }
             }
@@ -122,8 +142,18 @@ class TerminalController(
             val cols = if (phone) phoneCols else rec?.cols ?: phoneCols
             val rows = if (phone) phoneRows else rec?.rows ?: phoneRows
             try {
-                val s = m.attach(AttachRequest(address, cols.toUShort(), rows.toUShort(), observe = false, resumed = !phone), terminalTheme, listener)
+                val wasLight = K.isLight
+                val s = m.attach(
+                    AttachRequest(address, cols.toUShort(), rows.toUShort(), observe = false, resumed = !phone),
+                    currentTerminalTheme(),
+                    listener,
+                )
                 session = s
+                // A committed pane resize can arrive while the attach is suspended.
+                if (phone && fit == FitMode.Phone && (phoneCols != cols || phoneRows != rows)) {
+                    s.resize(phoneCols.toUShort(), phoneRows.toUShort())
+                }
+                if (K.isLight != wasLight) applyTheme()
                 _state.value = AttachState.Live
                 _frame.value = s.snapshot()
                 if (!phone) followDesktopSize()
@@ -148,6 +178,7 @@ class TerminalController(
 
     private fun onStreamClosed(reason: String) {
         session = null
+        clearModifiers()
         val v = runCatching { json.parseToJsonElement(reason) }.getOrNull()
         val why = v["reason"].str() ?: "closed"
         when (why) {
@@ -184,12 +215,32 @@ class TerminalController(
         }
     }
 
+    /** Repaint the live terminal without changing its grid or claiming the PTY size. */
+    fun applyTheme() {
+        session?.setTheme(currentTerminalTheme())
+    }
+
     fun takeModifiers(): Pair<Boolean, Boolean> {
         val c = ctrlLatched.value
         val a = altLatched.value
         if (c) ctrlLatched.value = false
         if (a) altLatched.value = false
         return c to a
+    }
+
+    private fun clearModifiers() {
+        ctrlLatched.value = false
+        altLatched.value = false
+    }
+
+    internal fun barKey(k: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) {
+        val (latchedCtrl, latchedAlt) = takeModifiers()
+        key(k, ctrl || latchedCtrl, alt || latchedAlt, shift)
+    }
+
+    internal fun barCharacter(value: String, ctrl: Boolean, alt: Boolean) {
+        val (latchedCtrl, latchedAlt) = takeModifiers()
+        text(value, ctrl || latchedCtrl, alt || latchedAlt)
     }
 
     fun text(t: String, ctrl: Boolean = false, alt: Boolean = false) = session?.sendText(t, ctrl, alt)
@@ -202,12 +253,23 @@ class TerminalController(
     /** Send a whole message: paste (bracketed when supported) then Enter. */
     fun submit(message: String): Boolean {
         val s = session ?: return false
+        pasteThenEnter(s, message)
+        return true
+    }
+
+    internal fun barPaste(message: String, enter: Boolean = false): Boolean {
+        val s = session ?: return false
+        clearModifiers()
+        if (enter) pasteThenEnter(s, message) else s.paste(message)
+        return true
+    }
+
+    private fun pasteThenEnter(s: TerminalSession, message: String) {
         scope.launch {
             s.paste(message)
             delay(60)
-            s.sendKey(TermKey.ENTER, false, false, false)
+            if (session === s) s.sendKey(TermKey.ENTER, false, false, false)
         }
-        return true
     }
 
     fun paste(text: String) = session?.paste(text)
@@ -218,5 +280,7 @@ class TerminalController(
         scope.cancel()
         session?.detach()
         session = null
+        canvas = null
+        clearModifiers()
     }
 }

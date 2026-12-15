@@ -62,6 +62,60 @@ data class ChildAgent(
     val detached: Boolean,
 )
 
+data class PrimaryAttention(
+    val kind: String,
+    val urgencyRank: Int,
+    val elevatesInActive: Boolean,
+    val sinceMs: Long?,
+    val source: String?,
+)
+
+data class WakeSignal(val sequence: Long, val origin: String?, val atMs: Long?)
+
+data class PullRequest(
+    val branch: String?,
+    val number: Long?,
+    val state: String?,
+    val draft: Boolean,
+    val additions: Long,
+    val deletions: Long,
+    val causedSettleAt: Long?,
+)
+
+internal fun parsePullRequest(value: JsonElement?) = PullRequest(
+    branch = value["branch"].str(),
+    number = value["number"].long()?.takeIf { it > 0 },
+    state = value["state"].str(),
+    draft = value["isDraft"].bool() == true,
+    additions = value["additions"].long() ?: 0,
+    deletions = value["deletions"].long() ?: 0,
+    causedSettleAt = value["causedSettleAt"].long(),
+)
+
+data class GitInfo(
+    val cwd: String,
+    val canonicalCwd: String?,
+    val root: String?,
+    val commonDir: String?,
+    val branch: String?,
+    val isGit: Boolean,
+    val isWorktree: Boolean,
+    val repoIdentity: String?,
+    val remoteSlug: String?,
+)
+
+internal fun parseGitInfo(value: JsonElement?, cwd: String) = GitInfo(
+    cwd = value["cwd"].str()?.takeIf(String::isNotBlank) ?: cwd,
+    canonicalCwd = value["canonicalCwd"].str()?.takeIf(String::isNotBlank),
+    root = value["root"].str()?.takeIf(String::isNotBlank),
+    commonDir = value["commonDir"].str()?.takeIf(String::isNotBlank),
+    branch = value["branch"].str()?.takeIf(String::isNotBlank),
+    isGit = value["isGit"].bool() == true,
+    isWorktree = value["isWorktree"].bool() == true,
+    repoIdentity = value["repoIdentity"].str()?.takeIf(String::isNotBlank),
+    remoteSlug = value["remoteSlug"].str()?.takeIf(String::isNotBlank),
+)
+
 /** One Keep thread (a herdr-app tab) as the phone shows it. */
 data class Session(
     /** Stable key across machines: `<coreId>/<tabId>`. */
@@ -95,6 +149,38 @@ data class Session(
     val childrenAttention: Int,
     val settleNeedsConfirm: Boolean,
     val raw: JsonObject,
+    val createdAt: Long = 0,
+    val settledAt: Long? = null,
+    val archivedAt: Long? = null,
+    val primaryAttention: PrimaryAttention? = null,
+    val ownActivity: String = activity,
+    val workingSince: Long? = null,
+    val workingLeftAt: Long? = null,
+    val awaitingChildrenSince: Long? = null,
+    val childrenTotal: Int = children.size,
+    val childrenFailed: Int = 0,
+    val recentChildFailure: Boolean = false,
+    val canArchive: Boolean = true,
+    /** keepd `guards.archiveBlockedReason`: self_busy | child_attention | child_working | children_active. */
+    val archiveBlockedReason: String? = null,
+    val activeChildCount: Int = 0,
+    /** Null on older daemons; an empty list means this thread did not push any PRs. */
+    val trackedPrs: List<PullRequest>? = null,
+    val branchPr: PullRequest? = null,
+    val isScratch: Boolean = false,
+    val isWorktree: Boolean = false,
+    val titleSource: String? = null,
+    val transcriptTitle: String? = null,
+    val terminalTitle: String? = null,
+    val snapshotTitle: String? = null,
+    val wake: WakeSignal? = null,
+    val settledReason: String? = null,
+    val spaceFolder: String? = null,
+    val spaceName: String? = null,
+    val tabName: String? = null,
+    val terminalCount: Int = 0,
+    val handoffTarget: String? = null,
+    val handoffProgress: Int? = null,
 ) {
     val needsYou get() = attention.needsYou && shelf != Shelf.Settled && shelf != Shelf.Archived
 }
@@ -105,7 +191,18 @@ data class Project(
     val folder: String,
     val color: Long?,
     val coreId: String,
+    val connId: String? = null,
+    val peerAlias: String? = null,
+    val machineName: String = "",
+    val isScratch: Boolean = false,
+    val registered: Boolean = true,
+    val customName: Boolean = false,
+    val customColor: Boolean = false,
+    val faviconPath: String? = null,
+    val icon: String? = null,
+    val updatedAt: Long = 0,
 )
+
 
 data class PaneRef(val paneId: String, val terminal: String)
 
@@ -128,6 +225,8 @@ data class TermRecord(
     val rows: Int,
     val foreground: String?,
     val labels: Map<String, String>,
+    val cwd: String? = null,
+    val agentTitle: String? = null,
 )
 
 fun parseColor(hex: String?): Long? {
@@ -138,7 +237,7 @@ fun parseColor(hex: String?): Long? {
 
 /** Walk a herdr-app doc into tab layouts. */
 fun parseHerdrAppDoc(doc: JsonElement?): Map<String, TabLayout> {
-    val out = HashMap<String, TabLayout>()
+    val out = LinkedHashMap<String, TabLayout>()
     for (sp in doc["spaces"].arr().orEmpty()) {
         val spaceId = sp["id"].str() ?: continue
         for (tab in sp["tabs"].arr().orEmpty()) {
@@ -176,6 +275,8 @@ fun parseTermRecord(t: JsonElement?): TermRecord? {
         rows = t["rows"].long()?.toInt() ?: 24,
         foreground = t["foreground"]["name"].str(),
         labels = labels,
+        cwd = t["cwd"].str(),
+        agentTitle = t["agent_title"].str() ?: t["report"]["title"].str(),
     )
 }
 
@@ -188,28 +289,36 @@ fun parseSession(
 ): Session? {
     val tabId = s["id"].str() ?: return null
     val snap = s["snapshot"]
-    val pa = s["primaryAttention"]
-    val children = s["children"]["items"].arr().orEmpty().mapNotNull { c ->
+    val pa = s["primaryAttention"].obj()
+    val own = s["ownActivity"].str() ?: "idle"
+    val childRollup = s["children"]
+    val guards = s["guards"]
+    val children = childRollup["items"].arr().orEmpty().mapNotNull { c ->
         val a = c["address"].str() ?: return@mapNotNull null
         ChildAgent(a, c["name"].str(), c["agent"].str(), c["status"].str() ?: c["termState"].str(), c["isDetached"].bool() == true)
     }
-    val activity = s["effectiveActivity"].str() ?: s["ownActivity"].str() ?: "idle"
+    val activity = s["effectiveActivity"].str() ?: own
+    val unloaded = s["residency"].str() == "unloaded"
+    val liveAgent = s["liveAgent"].str()
+    val lastAgent = s["lastKnownAgent"].str()
+    val snapshotAgent = snap["agent"].str()
     val lastTurn = s["lastTurn"].long() ?: 0
     val seenTurn = s["seenTurn"].long() ?: 0
     return Session(
         key = "$coreId/$tabId",
         tabId = tabId,
-        spaceId = s["spaceId"].str(),
+        spaceId = s["spaceId"].str()?.takeIf(String::isNotBlank),
         coreId = coreId,
         peerAlias = peerAlias,
         connId = connId,
         machineName = machineName,
         title = s["title"].str()?.takeIf { it.isNotBlank() } ?: snap["title"].str() ?: "Untitled",
-        agent = s["liveAgent"].str() ?: s["lastKnownAgent"].str() ?: snap["agent"].str(),
+        agent = if (unloaded) snapshotAgent ?: lastAgent ?: liveAgent else
+            liveAgent?.takeUnless { it == "shell" } ?: lastAgent ?: snapshotAgent ?: liveAgent,
         cwd = snap["cwd"].str(),
         branch = snap["branch"].str(),
         shelf = Shelf.of(s["shelf"].str()),
-        unloaded = s["residency"].str() == "unloaded",
+        unloaded = unloaded,
         working = s["isWorkingEffective"].bool() == true,
         activity = activity,
         attention = Attention.of(pa["kind"].str()),
@@ -217,13 +326,43 @@ fun parseSession(
         lastTurn = lastTurn,
         seenTurn = seenTurn,
         updatedAt = s["updatedAt"].long() ?: 0,
-        lastActivityAt = s["lastActivityAt"].long() ?: s["updatedAt"].long() ?: 0,
+        lastActivityAt = s["lastActivityAt"].long() ?: 0,
         snoozedUntil = s["snoozedUntil"].long() ?: s["snoozeUntil"].long(),
         pinnedAt = s["pinnedAt"].long(),
         children = children,
-        childrenWorking = s["children"]["working"].long()?.toInt() ?: 0,
-        childrenAttention = s["children"]["attention"].long()?.toInt() ?: 0,
-        settleNeedsConfirm = s["guards"]["settleNeedsCascadeConfirm"].bool() == true,
+        childrenWorking = childRollup["working"].long()?.toInt() ?: 0,
+        childrenAttention = childRollup["attention"].long()?.toInt() ?: 0,
+        settleNeedsConfirm = guards["settleNeedsCascadeConfirm"].bool() == true,
         raw = s,
+        createdAt = s["createdAt"].long() ?: 0,
+        settledAt = s["settledAt"].long(),
+        archivedAt = s["archivedAt"].long(),
+        primaryAttention = pa?.get("kind").str()?.let { kind ->
+            PrimaryAttention(
+                kind,
+                pa["urgencyRank"].long()?.toInt() ?: 0,
+                pa["elevatesInActive"].bool() == true,
+                pa["sinceMs"].long(),
+                pa["source"].str(),
+            )
+        },
+        ownActivity = own,
+        workingSince = s["workingSince"].long() ?: s["awaitingChildrenSince"].long(),
+        workingLeftAt = s["workingLeftAt"].long(),
+        awaitingChildrenSince = s["awaitingChildrenSince"].long(),
+        childrenTotal = childRollup["total"].long()?.toInt() ?: children.size,
+        childrenFailed = childRollup["failed"].long()?.toInt() ?: 0,
+        recentChildFailure = !s["recentFailedChildren"].arr().isNullOrEmpty(),
+        canArchive = guards["canArchive"].bool() != false,
+        archiveBlockedReason = guards["archiveBlockedReason"].str(),
+        activeChildCount = guards["activeChildCount"].long()?.toInt() ?: 0,
+        trackedPrs = s["trackedPrs"].arr()?.mapNotNull { it.obj()?.let(::parsePullRequest) },
+        isScratch = s["isScratch"].bool() == true || snap["isScratch"].bool() == true,
+        titleSource = s["titleSource"].str(),
+        transcriptTitle = s["jsonlTitle"].str(),
+        snapshotTitle = snap["title"].str(),
+        wake = s["wake"]["seq"].long()?.let { WakeSignal(it, s["wake"]["origin"]["kind"].str(), s["wake"]["wokeAtMs"].long()) },
+        settledReason = s["settledReason"].str(),
+        handoffTarget = s["handoffLineage"]["toMachine"].str(),
     )
 }

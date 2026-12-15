@@ -45,6 +45,8 @@ data class ConnSnapshot(
     val layouts: Map<String, Map<String, TabLayout>> = emptyMap(),
     /** Raw herdr-app doc (value + version) per core, for edits. */
     val docs: Map<String, Pair<JsonElement?, Long>> = emptyMap(),
+    /** keepd `state.snapshot` peer status records. */
+    val keepPeers: List<JsonObject> = emptyList(),
 )
 
 class MachineConn(
@@ -330,7 +332,8 @@ class MachineConn(
         }
         // The machine you added is named by you; peers keep their own names.
         if (local != null) names[local] = entry.label
-        _state.update { it.copy(localCoreId = local ?: it.localCoreId, keep = keep, aliases = aliases, names = names) }
+        val peers = res["peers"].arr().orEmpty().mapNotNull { it.obj() }
+        _state.update { it.copy(localCoreId = local ?: it.localCoreId, keep = keep, aliases = aliases, names = names, keepPeers = peers) }
         for ((core, alias) in aliases) {
             if (alias != null && core !in _state.value.layouts) refreshDoc(core, alias)
         }

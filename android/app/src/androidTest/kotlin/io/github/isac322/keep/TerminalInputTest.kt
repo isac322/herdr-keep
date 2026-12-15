@@ -16,6 +16,7 @@ class TerminalInputTest {
     private class Recorder : TerminalCanvasView.Sink {
         val out = mutableListOf<String>()
         var ctrlLatched = false
+        var altLatched = false
         override fun onGrid(cols: Int, rows: Int) {}
         override fun text(text: String, ctrl: Boolean, alt: Boolean) {
             out += buildString {
@@ -25,15 +26,17 @@ class TerminalInputTest {
             }
         }
         override fun key(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) {
-            out += "<$key${if (ctrl) "+ctrl" else ""}${if (shift) "+shift" else ""}>"
+            out += "<$key${if (ctrl) "+ctrl" else ""}${if (alt) "+alt" else ""}${if (shift) "+shift" else ""}>"
         }
         override fun scroll(lines: Int) {}
         override fun longPress() {}
         override fun zoom(factor: Float) {}
         override fun takeModifiers(): Pair<Boolean, Boolean> {
             val c = ctrlLatched
+            val a = altLatched
             ctrlLatched = false
-            return c to false
+            altLatched = false
+            return c to a
         }
     }
 
@@ -90,5 +93,24 @@ class TerminalInputTest {
         rec.ctrlLatched = true
         ic.commitText("cd", 1)
         assertEquals(listOf("C-c", "d"), rec.out)
+    }
+
+    @Test
+    fun explicitCtrlOnHardwareConsumesAndCombinesWithLatchedAlt() = withView { v, rec ->
+        val ic = v.onCreateInputConnection(EditorInfo())
+        rec.altLatched = true
+        ic.sendKeyEvent(KeyEvent(0, 0, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_C, 0, KeyEvent.META_CTRL_ON))
+        ic.commitText("d", 1)
+        assertEquals(listOf("C-M-c", "d"), rec.out)
+    }
+
+    @Test
+    fun namedKeyConsumesBothLatchesWithoutAffectingFollowingText() = withView { v, rec ->
+        val ic = v.onCreateInputConnection(EditorInfo())
+        rec.ctrlLatched = true
+        rec.altLatched = true
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+        ic.commitText("x", 1)
+        assertEquals(listOf("<UP+ctrl+alt>", "x"), rec.out)
     }
 }

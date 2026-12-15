@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -55,7 +56,7 @@ fun StatusDot(color: Color, pulse: Boolean = false, size: Dp = 8.dp) {
     Box(Modifier.size(size).alpha(a).clip(CircleShape).background(color))
 }
 
-/** Square icon button with a 44dp touch target. */
+/** Square icon button, with an optional indicator for attention outside the current view. */
 @Composable
 fun KIcon(
     icon: ImageVector,
@@ -63,15 +64,20 @@ fun KIcon(
     onClick: () -> Unit,
     tint: Color = K.muted,
     enabled: Boolean = true,
+    target: Dp = 44.dp,
+    indicator: Color? = null,
 ) {
     Box(
         Modifier
-            .size(44.dp)
-            .clickable(enabled = enabled, onClick = onClick)
+            .size(target)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = null, tint = if (enabled) tint else K.border, modifier = Modifier.size(20.dp))
+        if (indicator != null) {
+            Box(Modifier.align(Alignment.TopEnd).padding(8.dp).size(6.dp).clip(CircleShape).background(indicator))
+        }
     }
 }
 
@@ -87,9 +93,9 @@ fun KButton(
     icon: ImageVector? = null,
 ) {
     val (bg, fg) = when (tone) {
-        Tone.Primary -> K.accent to Color.White
+        Tone.Primary -> K.accent to K.accentFg
         Tone.Neutral -> K.raised to K.fg
-        Tone.Danger -> Color(0xFF3A1518) to K.error
+        Tone.Danger -> K.errorSurface to K.error
         Tone.Quiet -> Color.Transparent to K.accentText
     }
     Row(
@@ -165,7 +171,7 @@ fun KField(
                 .fillMaxWidth()
                 .background(K.input)
                 .border(1.dp, if (invalid) K.error else K.border)
-                .sizeIn(minHeight = 44.dp)
+                .sizeIn(minHeight = 48.dp)
                 .padding(horizontal = 12.dp, vertical = 12.dp)
                 .semantics { contentDescription = label },
             decorator = { inner ->
@@ -180,15 +186,3 @@ fun KField(
 
 @Composable
 fun Divider() = Box(Modifier.fillMaxWidth().height(1.dp).background(K.border))
-
-fun ago(ms: Long, now: Long = System.currentTimeMillis()): String {
-    if (ms <= 0) return ""
-    val s = (now - ms) / 1000
-    return when {
-        s < 45 -> "now"
-        s < 3600 -> "${s / 60}m"
-        s < 86400 -> "${s / 3600}h"
-        s < 7 * 86400 -> "${s / 86400}d"
-        else -> "${s / (7 * 86400)}w"
-    }
-}

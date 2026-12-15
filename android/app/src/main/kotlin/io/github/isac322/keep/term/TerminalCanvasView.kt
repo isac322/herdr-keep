@@ -16,8 +16,11 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
+import androidx.compose.ui.graphics.toArgb
+import io.github.isac322.keep.R
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
+import io.github.isac322.keep.ui.K
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -49,10 +52,12 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
             invalidate()
         }
 
-    var defaultBg = 0xFF08090B.toInt()
+    var defaultBg = K.termBg
         set(value) {
-            field = value
-            invalidate()
+            if (field != value) {
+                field = value
+                invalidate()
+            }
         }
 
     /** When > 0, scale the font so exactly this many columns fill the width. */
@@ -84,7 +89,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         italic = TermFonts.italic
         isFocusable = true
         isFocusableInTouchMode = true
-        contentDescription = "Terminal"
+        contentDescription = context.getString(R.string.kb_terminal)
     }
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { typeface = regular }
@@ -171,17 +176,18 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
                 fillPaint.color = defaultBg
                 canvas.drawRect(x, y, x + w, y + cellH, fillPaint)
                 textPaint.typeface = regular
-                textPaint.color = 0xFFFFFFFF.toInt()
+                textPaint.color = K.termFg
                 canvas.drawText(preedit, x, y + baseline, textPaint)
-                fillPaint.color = 0xFF60A5FA.toInt()
+                fillPaint.color = K.accentText.toArgb()
                 canvas.drawRect(x, y + cellH - linePaint.strokeWidth * 1.5f, x + w, y + cellH, fillPaint)
             } else {
-                fillPaint.color = 0xCCF3F4F6.toInt()
                 if (focusedCursor) {
+                    fillPaint.color = K.termCursor
                     fillPaint.alpha = 0x88
                     canvas.drawRect(x, y, x + cellW, y + cellH, fillPaint)
                 } else {
-                    linePaint.color = 0xCCF3F4F6.toInt()
+                    linePaint.color = K.termCursor
+                    linePaint.alpha = 0xCC
                     canvas.drawRect(x, y, x + cellW, y + cellH, linePaint)
                 }
             }
@@ -419,17 +425,17 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         return TermInputConnection()
     }
 
-    private fun sendText(t: String) {
+    private fun sendText(t: String, ctrlIn: Boolean = false, altIn: Boolean = false) {
         if (t.isEmpty()) return
         val (ctrl, alt) = sink.takeModifiers()
         if (!ctrl && !alt) {
-            sink.text(t, false, false)
+            sink.text(t, ctrlIn, altIn)
             return
         }
         // Latched modifiers apply to the first character only, like a physical chord.
-        val first = t.substring(0, t.offsetByCodePoints(0, 1))
-        sink.text(first, ctrl, alt)
-        if (t.length > first.length) sink.text(t.substring(first.length), false, false)
+        val firstEnd = t.offsetByCodePoints(0, 1)
+        sink.text(t.substring(0, firstEnd), ctrl || ctrlIn, alt || altIn)
+        if (t.length > firstEnd) sink.text(t.substring(firstEnd), ctrlIn, altIn)
     }
 
     private fun sendKey(key: TermKey, shift: Boolean = false, ctrlIn: Boolean = false, altIn: Boolean = false) {
@@ -512,8 +518,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         }
         val uc = e.getUnicodeChar(e.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
         if (uc != 0) {
-            val s = String(Character.toChars(uc))
-            if (ctrl || alt) sink.text(s, ctrl, alt) else sendText(s)
+            sendText(String(Character.toChars(uc)), ctrl, alt)
             return true
         }
         return false

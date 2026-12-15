@@ -1,6 +1,7 @@
 package io.github.isac322.keep
 
 import android.app.Application
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -10,6 +11,7 @@ import io.github.isac322.keep.core.initCore
 import io.github.isac322.keep.data.Hub
 import io.github.isac322.keep.data.Store
 import io.github.isac322.keep.notify.WatchService
+import io.github.isac322.keep.ui.K
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +33,11 @@ class KeepApp : Application() {
         initCore()
         io.github.isac322.keep.term.TermFonts.init(resources)
         store = Store(this)
+        val settings = store.settings.value
+        LocaleSupport.migrate(this, settings.language)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        K.applyAppearance(settings.appearance, systemDark)
         hub = Hub(store, scope)
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {

@@ -37,6 +37,50 @@ data class Settings(
     val fitMode: FitMode = FitMode.Phone,
     val backgroundAlerts: Boolean = true,
     val alertOnDone: Boolean = true,
+
+    // --- Sidebar layout (mobile) ---
+    val sidebarCollapsed: Boolean = false,
+    /** Two-pane sidebar width; null = default for the window width. */
+    val sidebarWidthDp: Int? = null,
+
+    // --- Desktop client settings (src/keep_types.ts KeepSettings, same keys and defaults) ---
+    val boringSidebarEnabled: Boolean = false,
+    /** repository | repository_path | separate */
+    val sidebarProjectGroupingMode: String = "repository",
+    val boringSidebarMultilineRows: Boolean = false,
+    val sidebarWorkingShelfEnabled: Boolean = true,
+    /** updated_at | created_at */
+    val sidebarThreadSortOrder: String = "updated_at",
+    /** relative | 12h | 24h */
+    val timestampFormat: String = "relative",
+    val uxGroupAttention: Boolean = false,
+    val uxHighlightNeedsYou: Boolean = false,
+    /** rail | surface | ring */
+    val uxSelectionStyle: String = "rail",
+    val uxCompactRows: Boolean = false,
+    val uxQuietChrome: Boolean = false,
+    /** system | dark | light (device appearance on mobile) */
+    val appearance: String = "system",
+    /** system | en | ko */
+    val language: String = "system",
+    val showRepoFavicons: Boolean = true,
+    /** auto | header | overlay */
+    val subtabsPlacement: String = "auto",
+    val confirmThreadUnpin: Boolean = false,
+    val confirmThreadArchive: Boolean = false,
+    val confirmThreadDelete: Boolean = true,
+    /** Shelf id → collapsed. Desktop default: snoozed and settled collapsed. */
+    val collapsedShelves: Map<String, Boolean> = mapOf("snoozed" to true, "settled" to true),
+    val collapsedProjectKeys: List<String> = emptyList(),
+    /** Selected project filter (unified project id), null = all projects. */
+    val projectFilter: String? = null,
+
+    // --- Key bar (mobile) ---
+    /**
+     * User key bar as raw JSON (decoded and validated by `ui.keybar`); null = default preset.
+     * Kept raw so a bad key bar can never fail decoding the whole settings file.
+     */
+    val keyBar: kotlinx.serialization.json.JsonElement? = null,
 )
 
 @Serializable

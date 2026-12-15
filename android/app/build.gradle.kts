@@ -51,6 +51,9 @@ android {
     sourceSets {
         getByName("main") {
             kotlin.directories += "src/generated/kotlin"
+            // Shared agent catalog and icons (single source of truth with the desktop mods).
+            assets.directories += rootProject.file("../protocol").path
+            assets.directories += rootProject.file("../src/icons").path
         }
     }
 
@@ -93,6 +96,8 @@ dependencies {
     implementation(libs.core.ktx)
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.svg)
     implementation("${libs.jna.get().module}:${libs.jna.get().version}@aar")
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)

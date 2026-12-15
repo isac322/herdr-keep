@@ -13,6 +13,7 @@ junit = "4.13.2"
 testRunner = "1.7.0"
 extJunit = "1.3.0"
 uiautomator = "2.4.1"
+coil = "3.7.0"
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -36,6 +37,8 @@ junit = { group = "junit", name = "junit", version.ref = "junit" }
 test-runner = { group = "androidx.test", name = "runner", version.ref = "testRunner" }
 test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "extJunit" }
 uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }
+coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
+coil-svg = { group = "io.coil-kt.coil3", name = "coil-svg", version.ref = "coil" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
