@@ -569,6 +569,8 @@ function lcPresetPills(v: LcVals): Array<{ label: string; on: boolean }> {
  * leave room for the widest chip value. Only the locale or the host font size changes it.
  */
 const LC_W = 880;
+// The worktree "settled for" steppers can show "0 days (now)", wider than the default value well.
+const WC_DAYS_STEPPER_W = 96;
 const LC_H = 264;
 const LC_NODE_H = 40;
 const LC_GROUP_TOP = 24;
@@ -4027,7 +4029,8 @@ export default class KeepSettings extends View {
             "set-wc-stld",
             days(v.wcSettledDays, true),
             () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, -1) }),
-            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) })
+            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) }),
+            WC_DAYS_STEPPER_W
           ),
           opts("worktreeCleanup.worktreeSettledAfterDays", v.wcSettledDays, { dimOff: wcOff })
         )
@@ -5099,7 +5102,8 @@ export default class KeepSettings extends View {
                                           effC.worktreeSettledAfterDays,
                                           1
                                         ),
-                                      })
+                                      }),
+                                    WC_DAYS_STEPPER_W
                                   )
                                 )
                               )

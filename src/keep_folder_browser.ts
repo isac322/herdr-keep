@@ -646,7 +646,6 @@ export class FolderBrowserController {
               zedBtn(c, {
                 id: "fb-go",
                 label: t("browser.go"),
-                kbd: "↵",
                 flush: true,
                 minW: 44,
                 onClick: (_e, c2) => {
