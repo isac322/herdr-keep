@@ -958,7 +958,7 @@ export default class KeepDormant extends View {
               .id("dormant-statusline")
               .flex_none()
               .w_full()
-              .h(28)
+              .h(UI.dlgFootH)
               .px(14)
               .bg(c.chrome)
               .border_t(1)

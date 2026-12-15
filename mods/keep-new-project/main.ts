@@ -973,7 +973,7 @@ export default class KeepNewProject extends View {
                         h_flex()
                           .w_full()
                           .flex_none()
-                          .h(22)
+                          .h(UI.listRowH)
                           .px(8)
                           .gap(6)
                           .items_center()

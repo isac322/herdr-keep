@@ -578,7 +578,7 @@ export default class KeepHeader extends View {
         const hdrX = sideHidden ? 0 : curSideW > 0 ? curSideW : layoutSidePx || 312;
         const prevHb = shared(HEADER_BOUNDS_KEY) as { x?: number; width?: number } | null;
         if (!prevHb || Math.abs((prevHb.width || 0) - roundedW) >= 8 || Math.abs((prevHb.x || 0) - hdrX) >= 8) {
-          setShared(HEADER_BOUNDS_KEY, { x: Math.round(hdrX), y: 46, width: roundedW, height: 46 });
+          setShared(HEADER_BOUNDS_KEY, { x: Math.round(hdrX), y: UI.barH, width: roundedW, height: UI.barH });
         }
         const nextB: "xs" | "sm" | "md" = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
         const changed = nextB !== this.headerBucket || wDelta >= 16;

@@ -296,7 +296,7 @@ export default class KeepBanner extends View {
       return h_flex()
         .id("banner-anim")
         .w_full()
-        .h(UI.btnH)
+        .h(UI.dlgFootH)
         .pl(8)
         .items_center()
         .gap(8)

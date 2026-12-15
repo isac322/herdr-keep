@@ -1052,7 +1052,7 @@ export default class KeepNewThread extends View {
                         .id("nt-branch-picks")
                         .flex_none()
                         .w_full()
-                        .h(26)
+                        .h(UI.listRowH)
                         .px(10)
                         .gap(4)
                         .bg(c.chrome)
@@ -1105,7 +1105,7 @@ export default class KeepNewThread extends View {
                       .id("nt-context-band")
                       .flex_none()
                       .w_full()
-                      .h(32)
+                      .h(UI.dlgFootH)
                       .px(10)
                       .gap(6)
                       .bg(c.raised)
@@ -1138,7 +1138,7 @@ export default class KeepNewThread extends View {
                                 zedInteractive(
                                   h_flex()
                                     .w(120)
-                                    .h(22)
+                                    .h(UI.btnSmH)
                                     .px(6)
                                     .gap(5)
                                     .items_center()
@@ -1255,7 +1255,7 @@ export default class KeepNewThread extends View {
                               .child(
                                 zedInteractive(
                                   h_flex()
-                                    .h(22)
+                                    .h(UI.btnSmH)
                                     .px(6)
                                     .gap(4)
                                     .items_center()
@@ -1348,7 +1348,7 @@ export default class KeepNewThread extends View {
                                               return zedListRow(
                                                 h_flex()
                                                   .w_full()
-                                                  .h(26)
+                                                  .h(UI.listRowH)
                                                   .px(9)
                                                   .bg(onR ? c.selected : "#00000000")
                                                   .items_center()
@@ -1381,7 +1381,7 @@ export default class KeepNewThread extends View {
                             zedInputField(c, this.branchInput, cx, {
                               id: "nt-branch-input",
                               flex: true,
-                              h: 22,
+                              h: UI.btnSmH,
                               px: 6,
                               textSize: UI.fsSub,
                             })
@@ -1403,7 +1403,7 @@ export default class KeepNewThread extends View {
                                   const mId = `nt-m-${m.name || "local"}`;
                                   return zedTab(
                                     h_flex()
-                                      .h(22)
+                                      .h(UI.btnSmH)
                                       .px(7)
                                       .gap(4)
                                       .items_center()
@@ -1668,7 +1668,7 @@ export default class KeepNewThread extends View {
                     zedInteractive(
                       h_flex()
                         .w_full()
-                        .h(26)
+                        .h(UI.listRowH)
                         .px(9)
                         .bg(c.chrome)
                         .border_t(1)

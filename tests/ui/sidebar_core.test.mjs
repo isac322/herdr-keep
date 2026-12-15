@@ -306,7 +306,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
       core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
       const stripTree = getTree();
-      assert.equal(nodeProps(findById(stripTree, "sb-toast-strip")?.node)?.h, 28, "undo strip is a 28px bar");
+      assert.equal(
+        nodeProps(findById(stripTree, "sb-toast-strip")?.node)?.h,
+        core.UI.dlgFootH,
+        "undo strip uses the overlay bar height"
+      );
       assert.ok(
         "h_full" in (nodeProps(findById(stripTree, "sb-toast-undo")?.node) || {}),
         "undo button is flush: it fills the strip height"
@@ -477,8 +481,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(expSetBody)?.h || 0);
         assert.equal(
           expTotalH,
-          732,
-          "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)"
+          900 - core.UI.barH - core.UI.statusH - 84,
+          "Uncapped expanded bottom shelves take the space left under the head, footer and one card at a 900px viewport"
         );
         assert.equal(
           "overflow_y_scrollbar" in (nodeProps(expBot) || {}),
@@ -495,12 +499,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           false,
           "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
         );
-        assert.equal(nodeProps(expWorkBody)?.h, 411, "Weighted water-filling gives 84px Working shelf 411px");
+        assert.equal(nodeProps(expWorkBody)?.h, 415, "Weighted water-filling gives 84px Working shelf 415px");
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
           "sb-shelf-body-working enables independent vertical scrollbar"
         );
-        assert.equal(nodeProps(expSetBody)?.h, 185, "Weighted water-filling gives 38px Settled shelf 185px");
+        assert.equal(nodeProps(expSetBody)?.h, 187, "Weighted water-filling gives 38px Settled shelf 187px");
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expSetBody) || {}),
           "sb-shelf-body-settled enables independent vertical scrollbar"
@@ -553,7 +557,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(fullWorkBody)?.h || 0) +
           (nodeProps(fullSnzBody)?.h || 0) +
           (nodeProps(fullSetBody)?.h || 0);
-        const availAt600 = 600 - (46 + 38);
+        const availAt600 = 600 - (core.UI.barH + core.UI.statusH);
         assert.ok(nodeProps(fullWorkBody)?.h > 0, "Expanded Working stays visible instead of 0px when top overflows");
         assert.ok(nodeProps(fullSnzBody)?.h > 0, "Expanded Snoozed stays visible when top overflows");
         assert.ok(nodeProps(fullSetBody)?.h > 0, "Expanded Settled stays visible when top overflows");

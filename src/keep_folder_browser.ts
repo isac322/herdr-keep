@@ -25,7 +25,7 @@ import {
 } from "./keep_core.ts";
 
 const PAGE_LIMIT = 100;
-const DIR_ROW_H = 22;
+const DIR_ROW_H = UI.listRowH;
 const DIR_CACHE_TTL_MS = 30_000;
 const DIR_REVALIDATE_AFTER_MS = 10_000;
 const DIR_CACHE_MAX_ENTRIES = 128;

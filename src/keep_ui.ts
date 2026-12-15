@@ -604,23 +604,37 @@ export const UI = {
   get fsMeta() {
     return Math.max(9, Math.round((hostUiFontSize() - 2) * 10) / 10);
   },
+  // One size ladder for the whole UI, so the window chrome and everything that opens over it scale
+  // together: chrome bars (46) > overlay bars (32) > controls and list rows (28) > small (24).
+  /** Window chrome bars: the header and the sidebar's top and search rows. */
   barH: 46,
+  /** The bottom row: the status bar and the sidebar footer, which share one line. */
+  statusH: 32,
   panelHeadH: 42,
-  dlgHeadH: 28,
-  dlgFootH: 28,
+  /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill them. */
+  dlgHeadH: 32,
+  dlgFootH: 32,
   colHeadH: 26,
   rowH: 30,
+  /** Controls inside rows: segments, steppers, inline inputs. */
+  ctlH: 28,
+  /** A standalone input bar (search fields over lists). */
+  inputH: 32,
+  /** Menu items and single-line list rows (archive, PRs, pickers, folders). */
+  listRowH: 28,
   btnH: 28,
-  btnSmH: 22,
+  btnSmH: 24,
   iconBtn: 28,
   icon: 14,
   iconSm: 13,
+  switchW: 32,
+  switchH: 18,
   popupPad: 0,
   popupPadTop: 0,
   popupPadBottom: 0,
-  popupMenuW: 220,
-  popupSnoozeW: 220,
-  popupFilterW: 220,
+  popupMenuW: 240,
+  popupSnoozeW: 240,
+  popupFilterW: 240,
 };
 
 export function getHerdrHostLanguage(): Locale | null {
@@ -2300,7 +2314,7 @@ export function zedBtn(
   }
 ): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
-  const px = flush ? 12 : size === "xs" ? 6 : 10;
+  const px = flush ? 12 : size === "xs" ? 8 : 10;
   let bg: Color = c.raised;
   let fg: Color = c.fg;
   let hovBg: Color = c.hover;
@@ -2372,8 +2386,8 @@ export function zedBtn(
   if (icon)
     el = el.child(
       svg(I(icon))
-        .w(size === "xs" ? 12 : 14)
-        .h(size === "xs" ? 12 : 14)
+        .w(size === "xs" ? UI.iconSm : UI.icon)
+        .h(size === "xs" ? UI.iconSm : UI.icon)
         .text_color(fg)
     );
   if (label != null && label !== "") {
@@ -2564,7 +2578,7 @@ export function zedInputBar(
     placeholder = null,
     input,
     cx = null,
-    h = 28,
+    h = UI.inputH,
     flush = false,
     px = null,
     gap = null,
@@ -3208,8 +3222,8 @@ export function zedSwitch(
   let el = h_flex()
     .id(id)
     .flex_none()
-    .w(28)
-    .h(16)
+    .w(UI.switchW)
+    .h(UI.switchH)
     .p(2)
     .rounded_full()
     .role("switch")
@@ -3228,8 +3242,8 @@ export function zedSwitch(
       .id(`${id}-knob`)
       .relative()
       .flex_none()
-      .left(checked ? 12 : 0)
-      .w(12)
+      .left(checked ? UI.switchW - UI.switchH : 0)
+      .w(UI.switchH - 4)
       .h_full()
       .rounded_full()
       .bg(checked ? c.accentFg : c.switchKnobOff)
@@ -3245,7 +3259,7 @@ export function zedSeg<T extends string = string>(
   onSelect: (value: T, cx: Context) => void,
   {
     flush = false,
-    h = 24,
+    h = UI.ctlH,
     enabled = true,
     allow,
   }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
@@ -3375,7 +3389,7 @@ export function zedStepper(
   }));
   let minusBtn = div()
     .id(`${idPrefix}-minus`)
-    .w(24)
+    .w(UI.ctlH)
     .h_full()
     .flex()
     .items_center()
@@ -3391,7 +3405,7 @@ export function zedStepper(
 
   let plusBtn = div()
     .id(`${idPrefix}-plus`)
-    .w(24)
+    .w(UI.ctlH)
     .h_full()
     .flex()
     .items_center()
@@ -3407,7 +3421,7 @@ export function zedStepper(
 
   return h_flex()
     .flex_none()
-    .h(24)
+    .h(UI.ctlH)
     .rounded(0)
     .bg(c.raised)
     .overflow_hidden()
