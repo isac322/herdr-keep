@@ -1590,4 +1590,240 @@ describe("UI SDK primitives & QA bridge", () => {
     const clickRes = drv.clickElement(frame, "side-toggle-btn");
     assert.ok(clickRes.node, "28: clickElement accepts wrapFrame object");
   });
+
+  test("29: onInputChange non-firing InputState dispatch & UiBridgeSession act spawn context", async () => {
+    const drv = createUiDriver({ qaBridge: false, enableUiBridge: false, nonFiringInputs: true });
+    activeDrv = drv;
+    drv.host.checking = false;
+
+    const uiBridgeMod = drv.loadModuleFile(path.join(JS_ROOT, "src", "keep_ui_bridge.js"), {
+      "./keep_client.js": drv.clientMod,
+    });
+    const uiWithBridge = drv.loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
+      "./keep_i18n.js": drv.i18nMod,
+      "./keep_client.js": drv.clientMod,
+      "./keep_ui_sdk.js": drv.uiSdkMod,
+      "./keep_ui_bridge.js": uiBridgeMod,
+    });
+
+    // 1. Non-firing MockInputState: onInputChange fires once when value changes, skips when next === cur
+    const nfInput = new drv.MockInputState({ value: "", emitChangeOnSetValue: false });
+    let nfCalls = 0;
+    let nfLatest = "";
+    assert.equal(
+      uiWithBridge.onInputChange(nfInput, (_ev, c2) => {
+        nfCalls++;
+        nfLatest = nfInput.value();
+        c2?.notify?.();
+      }),
+      true
+    );
+    // Firing MockInputState: onInputChange does not double-fire
+    const fInput = new drv.MockInputState({ value: "", emitChangeOnSetValue: true });
+    let fCalls = 0;
+    uiWithBridge.onInputChange(fInput, () => {
+      fCalls++;
+    });
+
+    // Non-extensible native-like InputState: WeakMap tracking does not mutate object
+    const sealedInput = Object.preventExtensions(new drv.MockInputState({ value: "", emitChangeOnSetValue: false }));
+    let sealedCalls = 0;
+    assert.equal(
+      uiWithBridge.onInputChange(sealedInput, () => {
+        sealedCalls++;
+      }),
+      true
+    );
+
+    const transport = new uiBridgeMod.InMemoryQaTransport();
+    let hostNotifyCount = 0;
+    let hostTimerCount = 0;
+    let hostSleepCount = 0;
+    let spawnReturnedUndefinedCalls = 0;
+    const mockCx = {
+      notify() {},
+      spawn(fn) {
+        spawnReturnedUndefinedCalls++;
+        const hostAsyncCx = {
+          notify() {
+            hostNotifyCount++;
+          },
+          timer: {
+            after(ms, cb) {
+              hostTimerCount++;
+              return drv.makeCx().timer.after(ms, cb);
+            },
+          },
+          sleep(ms = 0) {
+            hostSleepCount++;
+            return Promise.resolve();
+          },
+        };
+        Promise.resolve()
+          .then(() => fn(hostAsyncCx))
+          .catch(() => {});
+        // Return undefined intentionally (matches tests/ui driver cx.spawn)
+      },
+    };
+    let handlerSawTimer = false;
+    let handlerSawSleep = false;
+    const scope = uiWithBridge.createViewScope({ _modName: "test-act-ctx" }, mockCx, {
+      modName: "test-act-ctx",
+      instanceId: "test-act-ctx",
+      qaTransport: transport,
+    });
+
+    try {
+      await drv.flushMicrotasks();
+      uiWithBridge.withFrameSnapshot(() => {
+        const pal = uiWithBridge.C();
+        uiWithBridge.zedInputBar(pal, { id: "nf-bar", input: nfInput, cx: mockCx });
+        uiWithBridge.zedInputField(pal, fInput, mockCx, { id: "f-field" });
+        uiWithBridge.zedInputBar(pal, { id: "sealed-bar", input: sealedInput, cx: mockCx });
+        uiWithBridge.zedBtn(pal, {
+          id: "ctx-btn",
+          label: "Check Host Cx",
+          onClick: (_ev, c2) => {
+            handlerSawTimer = typeof c2?.timer?.after === "function";
+            handlerSawSleep = typeof c2?.sleep === "function";
+            c2?.timer?.after?.(0, () => {});
+            void c2?.sleep?.(0);
+            c2?.notify?.();
+          },
+        });
+        return true;
+      }, scope);
+
+      // type -> clear -> clear (no-op) on non-firing InputState
+      assert.equal((await transport.act({ id: "nf-bar", action: "type", text: "alpha" })).ok, true);
+      assert.equal(nfCalls, 1);
+      assert.equal(nfLatest, "alpha");
+      // replace with same value -> next === cur -> skipped
+      assert.equal((await transport.act({ id: "nf-bar", action: "type", text: "alpha", replace: true })).ok, true);
+      assert.equal(nfCalls, 1);
+      assert.equal((await transport.act({ id: "nf-bar", action: "clear" })).ok, true);
+      assert.equal(nfCalls, 2);
+      assert.equal(nfLatest, "");
+      // clear when already empty -> next === cur -> skipped
+      assert.equal((await transport.act({ id: "nf-bar", action: "clear" })).ok, true);
+      assert.equal(nfCalls, 2);
+
+      // firing InputState fires exactly once per change
+      assert.equal((await transport.act({ id: "f-field", action: "type", text: "beta" })).ok, true);
+      assert.equal(fCalls, 1);
+      assert.equal((await transport.act({ id: "f-field", action: "clear" })).ok, true);
+      assert.equal(fCalls, 2);
+
+      // frozen InputState fires without mutating object
+      assert.equal((await transport.act({ id: "sealed-bar", action: "type", text: "gamma" })).ok, true);
+      assert.equal(sealedCalls, 1);
+
+      // UiBridgeSession._handleRequest executes act inside this._spawn and forwards hostCx timer/sleep/notify
+      const spawnBefore = spawnReturnedUndefinedCalls;
+      assert.equal((await transport.act({ id: "ctx-btn", action: "click" })).ok, true);
+      assert.equal(spawnReturnedUndefinedCalls, spawnBefore + 1);
+      assert.equal(handlerSawTimer, true);
+      assert.equal(handlerSawSleep, true);
+      assert.ok(hostTimerCount >= 1);
+      assert.ok(hostSleepCount >= 1);
+      assert.ok(hostNotifyCount >= 1);
+    } finally {
+      scope.close();
+      nfInput.release();
+      fInput.release();
+      sealedInput.release();
+    }
+
+    // UiBridgeSession with spawn returning null (e.g. closed QaScopeSlot) -> act rejects with VIEW_CLOSED
+    const closedSpawnTransport = new uiBridgeMod.InMemoryQaTransport();
+    const closedSpawnSession = new uiBridgeMod.UiBridgeSession({
+      instanceId: "closed-spawn-test",
+      modName: "closed-spawn-test",
+      transport: closedSpawnTransport,
+      spawn: () => null,
+    });
+    closedSpawnSession.beginFrame();
+    closedSpawnSession.collector.register({
+      id: "btn",
+      role: "button",
+      handlers: { onClick: () => {} },
+    });
+    closedSpawnSession.endFrame(1);
+    await assert.rejects(
+      () => closedSpawnTransport.act({ id: "btn", action: "click" }),
+      (err) => err?.code === "VIEW_CLOSED"
+    );
+    closedSpawnSession.dispose();
+
+    // Pending spawned act rejected with VIEW_CLOSED when session disposes before callback runs
+    let pendingCallback = null;
+    const pendingTransport = new uiBridgeMod.InMemoryQaTransport();
+    const pendingSession = new uiBridgeMod.UiBridgeSession({
+      instanceId: "pending-dispose-test",
+      modName: "pending-dispose-test",
+      transport: pendingTransport,
+      spawn: (fn) => {
+        pendingCallback = fn;
+        return { cancel() {} };
+      },
+    });
+    pendingSession.beginFrame();
+    pendingSession.collector.register({
+      id: "btn",
+      role: "button",
+      handlers: { onClick: () => {} },
+    });
+    pendingSession.endFrame(1);
+    const pendingAct = pendingTransport.act({ id: "btn", action: "click" });
+    pendingSession.dispose();
+    await assert.rejects(
+      () => pendingAct,
+      (err) => err?.code === "VIEW_CLOSED"
+    );
+    assert.equal(typeof pendingCallback, "function");
+  });
+
+  test("30: nullPropsDuringAct & nonFiringInputs mod bridge actions (settings, confirm, context-menu, new-project, snooze)", async () => {
+    const drv = createUiDriver({
+      qaBridge: true,
+      enableUiBridge: true,
+      nullPropsDuringAct: true,
+      nonFiringInputs: true,
+    });
+    activeDrv = drv;
+    drv.seedWorkspace();
+
+    const setM = await drv.mountReady("keep-settings", { overlay: "br-set-null", tab: "display" });
+    setM.render();
+    assert.equal((await setM.act({ id: "set-close-btn", action: "click" })).ok, true);
+    assert.ok(drv.host.closedOverlays.includes("br-set-null"));
+
+    const cfgM = await drv.mountReady("keep-confirm", {
+      overlay: "br-cfg-null",
+      destructive: true,
+      title: "Delete thread?",
+      action: { type: "archive", tabId: "tb4" },
+    });
+    cfgM.render();
+    assert.equal((await cfgM.act({ id: "confirm-ok", action: "click", allowConfirm: true })).ok, true);
+    assert.ok(drv.host.closedOverlays.includes("br-cfg-null"));
+
+    const cmM = await drv.mountReady("keep-context-menu", { overlay: "br-cm-null", tabId: "tb1", spaceId: "sp1" });
+    cmM.render();
+    const cmSnap = await cmM.snapshot();
+    const renameNode = cmSnap.nodes.find((n) => n.id.startsWith("cm-rename-"));
+    assert.ok(renameNode);
+    assert.equal((await cmM.act({ id: renameNode.id, action: "click" })).ok, true);
+    assert.equal(cmM.view._threadRenameActive, true);
+
+    const npM = await drv.mountReady("keep-new-project", { overlay: "br-np-nf" });
+    npM.render();
+    assert.equal((await npM.act({ id: "np-query-bar", action: "type", text: "repo" })).ok, true);
+    assert.equal(npM.view.query, "repo");
+
+    const snzM = await drv.mountReady("keep-snooze", { overlay: "br-snz-nf", tabId: "tb1" });
+    snzM.render();
+    assert.equal((await snzM.act({ id: "snz-custom-bar", action: "type", text: "15m", replace: true })).ok, true);
+    assert.equal(snzM.view.customText, "15m");
+  });
 });

@@ -41,6 +41,7 @@ import {
   zedBtn,
   zedInputBar,
   trackInputFocus,
+  onInputChange,
   isInputFocused,
   t,
   setUi,
@@ -153,7 +154,7 @@ export default class KeepFiles extends View {
     this._lastClickAt = 0;
 
     this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }));
-    this.filterInput.on("change", (_e, c2) => {
+    onInputChange(this.filterInput, (_e, c2) => {
       this.filterQuery = this.filterInput?.value() || "";
       c2.notify();
     });

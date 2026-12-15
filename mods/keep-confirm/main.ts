@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay } from "herdr";
+import { props } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -22,18 +22,37 @@ import {
   zedDlgHead,
   zedDlgFoot,
   zedDialogFrame,
+  safeCloseOverlay,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
 export default class KeepConfirm extends View {
   _scope!: ViewScope | null;
   _submitting!: boolean;
+  _props!: Record<string, any>;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-confirm",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       modal: true,
       autoReconnect: false,
     });
@@ -50,10 +69,9 @@ export default class KeepConfirm extends View {
 
   async runAction(act: Record<string, any> | null | undefined, cx: KeepCx | null = null): Promise<void> {
     if (this._submitting) return;
-    const p = props() || {};
     const action = act || {};
     if (action.type === "settleCascade" && action.tabId) {
-      closeOverlay(p.overlay);
+      safeCloseOverlay(this.liveProps().overlay);
       settleThread(action.tabId, action.reason || "manual", { cascade: action.cascade });
       return;
     }
@@ -64,7 +82,7 @@ export default class KeepConfirm extends View {
         await deleteThread(action.tabId, true);
       } finally {
         this._submitting = false;
-        closeOverlay(p.overlay);
+        safeCloseOverlay(this.liveProps().overlay);
       }
       return;
     }
@@ -75,7 +93,7 @@ export default class KeepConfirm extends View {
         await removeProject(action.projectKey, { closeSpaces: Boolean(action.closeSpaces) });
       } finally {
         this._submitting = false;
-        closeOverlay(p.overlay);
+        safeCloseOverlay(this.liveProps().overlay);
       }
       return;
     }
@@ -86,11 +104,11 @@ export default class KeepConfirm extends View {
         await removeUnifiedProject(action.projectKey, { closeSpaces: Boolean(action.closeSpaces) });
       } finally {
         this._submitting = false;
-        closeOverlay(p.overlay);
+        safeCloseOverlay(this.liveProps().overlay);
       }
       return;
     }
-    closeOverlay(p.overlay);
+    safeCloseOverlay(this.liveProps().overlay);
     if (action.type === "worktreeKeepNever") {
       // Settings asked before turning worktree protection off: write it to the scope it was edited in.
       const scope = typeof action.scope === "string" ? action.scope : null;
@@ -103,19 +121,19 @@ export default class KeepConfirm extends View {
   }
 
   async confirm(cx: KeepCx | null = null): Promise<void> {
-    const p = props() || {};
+    const p = this.liveProps();
     return this.runAction(p.action, cx);
   }
 
   async confirmSecondary(cx: KeepCx | null = null): Promise<void> {
-    const p = props() || {};
+    const p = this.liveProps();
     return this.runAction(p.secondaryAction, cx);
   }
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
       const c = C();
-      const p = props() || {};
+      const p = this.liveProps();
       const hasSecondary = Boolean(p.secondaryLabel && p.secondaryAction);
       const triggerConfirm = (c2: Context): void => {
         if (this._submitting) return;
@@ -132,12 +150,12 @@ export default class KeepConfirm extends View {
         width: hasSecondary ? 480 : 420,
         modal: true,
         onClose: () => {
-          if (!this._submitting) closeOverlay(p.overlay);
+          if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
         },
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified && !this._submitting) closeOverlay(p.overlay);
+          if (nk.key === "escape" && nk.unmodified && !this._submitting) safeCloseOverlay(this.liveProps().overlay);
           else if (nk.key === "enter" && nk.unmodified) triggerConfirm(c2);
         },
         child: v_flex()
@@ -150,7 +168,7 @@ export default class KeepConfirm extends View {
               iconColor: p.destructive ? c.error : c.muted,
               title: p.title || t("confirm.defaultTitle"),
               onClose: () => {
-                if (!this._submitting) closeOverlay(p.overlay);
+                if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
               },
               closeId: "confirm-close",
             })
@@ -179,7 +197,7 @@ export default class KeepConfirm extends View {
                     flush: true,
                     minW: 64,
                     disabled: this._submitting,
-                    onClick: () => closeOverlay(p.overlay),
+                    onClick: () => safeCloseOverlay(this.liveProps().overlay),
                   })
                 )
                 .when(hasSecondary, (el) =>

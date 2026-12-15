@@ -40,15 +40,33 @@ type AnchorBounds = { x: number; y: number; width: number; height: number };
 
 export default class KeepProjectFilter extends View {
   _scope!: ViewScope | null;
+  _props!: Record<string, any>;
   at!: number;
   handle!: FocusHandle | null;
   scroll!: ScrollHandle | null;
   _menuBounds!: AnchorBounds | null;
 
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-project-filter",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -56,14 +74,13 @@ export default class KeepProjectFilter extends View {
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.handle.focus();
-    const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
   close() {
     this._scope?.close();
     this._scope = null;
-    const p = props();
+    const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.scroll?.release();
     this.scroll = null;
@@ -72,12 +89,13 @@ export default class KeepProjectFilter extends View {
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
+      const p = this.liveProps();
       const c = C();
       const s = getSettings();
       const st = getState();
       const allSpaces = spaces();
       const rawActive: string | null = st.ui.projectFilter || null;
-      const list = props()?.projects as any[] | undefined;
+      const list = p.projects as any[] | undefined;
 
       const unifiedList: UnifiedProject[] = getUnifiedProjects(st, allSpaces);
       const byId = new Map<string, UnifiedProject>();
@@ -115,7 +133,7 @@ export default class KeepProjectFilter extends View {
 
       const selectFilter = (keyVal: string | null) => {
         setUi({ projectFilter: keyVal });
-        closePopupAction(props());
+        closePopupAction(this.liveProps());
       };
 
       const rowH = 24;
@@ -126,10 +144,10 @@ export default class KeepProjectFilter extends View {
         id: "keep-project-filter-popup",
         width: UI.popupFilterW,
         focusHandle: this.handle,
-        onEscape: () => closePopupAction(props(), "escape"),
+        onEscape: () => closePopupAction(this.liveProps(), "escape"),
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
+          if (nk.key === "escape" && nk.unmodified) return closePopupAction(this.liveProps(), "escape");
           if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
             this.at = (this.at + 1) % entries.length;
             this.scroll?.scroll_to_item?.(this.at);
@@ -306,7 +324,7 @@ export default class KeepProjectFilter extends View {
                                     quiet: true,
                                     onClick: () => {
                                       openProjectHome(pid);
-                                      closePopupAction(props());
+                                      closePopupAction(this.liveProps());
                                     },
                                   })
                                 )

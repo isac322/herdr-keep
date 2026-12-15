@@ -3252,4 +3252,139 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
     }
   });
+
+  test("24: overlay live-first props fallback under null props() during ui act, non-stale reuse & non-firing inputs", async () => {
+    const drv = createUiDriver({
+      qaBridge: true,
+      enableUiBridge: true,
+      nullPropsDuringAct: true,
+      nonFiringInputs: true,
+    });
+    activeDrv = drv;
+    drv.seedWorkspace();
+
+    // 1. keep-settings: set-close-btn closes overlay when props() returns null during ui act
+    {
+      const m = await drv.mountReady("keep-settings", { overlay: "ov-set-null", tab: "display" });
+      m.render();
+      const closeRes = await m.act({ id: "set-close-btn", action: "click" });
+      assert.equal(closeRes.ok, true);
+      assert.ok(
+        drv.host.closedOverlays.includes("ov-set-null"),
+        "keep-settings closes cached overlay when props() === null"
+      );
+    }
+
+    // 2. keep-confirm: confirm-ok executes action and closes overlay, and overlay reuse updates cached props
+    {
+      const m = await drv.mountReady("keep-confirm", {
+        overlay: "ov-confirm-1",
+        destructive: false,
+        title: "Confirm 1",
+        action: { type: "archive", tabId: "tb1" },
+      });
+      m.render();
+      // Simulate overlay reuse with updated props before act (with props() === null during act)
+      drv.setProps({
+        overlay: "ov-confirm-2",
+        destructive: false,
+        title: "Confirm 2",
+        action: { type: "archive", tabId: "tb2" },
+      });
+      m.render();
+      const okRes = await m.act({ id: "confirm-ok", action: "click" });
+      assert.equal(okRes.ok, true);
+      await drv.flushAsync();
+      assert.equal(drv.host.closedOverlays.includes("ov-confirm-1"), false, "stale overlay id not closed after reuse");
+      assert.ok(drv.host.closedOverlays.includes("ov-confirm-2"), "keep-confirm uses refreshed live props after reuse");
+    }
+
+    // 3. keep-context-menu: cm-rename-* works when props() === null during ui act and commits rename
+    {
+      const m = await drv.mountReady("keep-context-menu", {
+        overlay: "ov-cm-null",
+        tabId: "tb1",
+        spaceId: "sp1",
+        triggerId: "hdr-more",
+      });
+      m.render();
+      const snap = await m.snapshot();
+      const renameNode = snap.nodes.find((n) => n.id.startsWith("cm-rename-"));
+      assert.ok(renameNode, "keep-context-menu snapshot includes cm-rename-* node");
+      const renameClick = await m.act({ id: renameNode.id, action: "click" });
+      assert.equal(renameClick.ok, true);
+      assert.equal(m.view._threadRenameActive, true, "cm-rename-* activates thread rename even when props() === null");
+      m.render();
+      const renameSnap = await m.snapshot();
+      assert.ok(
+        renameSnap.nodes.some((n) => n.id === "cm-thread-rename-bar"),
+        "cm-thread-rename-bar mounted"
+      );
+      assert.equal(
+        (await m.act({ id: "cm-thread-rename-bar", action: "type", text: "Renamed Thread", replace: true })).ok,
+        true
+      );
+      assert.equal((await m.act({ id: "cm-thread-rename-ok", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-cm-null"), "commitThreadRename closes cached overlay");
+    }
+
+    // 4. Non-firing MockInputState: np-query-bar, snz-custom-bar, nt-search-bar update via onInputChange
+    {
+      const np = await drv.mountReady("keep-new-project", { overlay: "ov-np-nf" });
+      np.render();
+      assert.equal((await np.act({ id: "np-query-bar", action: "type", text: "alpha" })).ok, true);
+      assert.equal(np.view.query, "alpha", "np-query-bar updates query once under non-firing MockInputState");
+      assert.equal((await np.act({ id: "np-query-bar", action: "type", text: "alpha", replace: true })).ok, true);
+      assert.equal(np.view.query, "alpha");
+      assert.equal((await np.act({ id: "np-query-bar", action: "clear" })).ok, true);
+      assert.equal(np.view.query, "");
+      assert.equal((await np.act({ id: "np-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-np-nf"));
+
+      const snz = await drv.mountReady("keep-snooze", { overlay: "ov-snz-nf", tabId: "tb1", triggerId: "hdr-snooze" });
+      snz.render();
+      assert.equal((await snz.act({ id: "snz-custom-bar", action: "type", text: "25m", replace: true })).ok, true);
+      assert.equal(snz.view.customText, "25m", "snz-custom-bar updates customText under non-firing MockInputState");
+      assert.equal((await snz.act({ id: "snz-custom-bar", action: "clear" })).ok, true);
+      assert.equal(snz.view.customText, "");
+
+      const nt = await drv.mountReady("keep-new-thread", { overlay: "ov-nt-nf" });
+      nt.render();
+      assert.equal((await nt.act({ id: "nt-search-bar", action: "type", text: "alpha" })).ok, true);
+      assert.equal(nt.view.query, "alpha", "nt-search-bar updates query under non-firing MockInputState");
+      assert.equal((await nt.act({ id: "nt-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-nt-nf"));
+    }
+
+    // 5. Remaining overlay mods close cleanly under null props() during ui act
+    {
+      const prs = await drv.mountReady("keep-prs", { overlay: "ov-prs-null" });
+      prs.render();
+      assert.equal((await prs.act({ id: "prs-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-prs-null"));
+
+      const ho = await drv.mountReady("keep-handoff", { overlay: "ov-ho-null", tabId: "tb1" });
+      ho.render();
+      assert.equal((await ho.act({ id: "ho-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-ho-null"));
+
+      const pf = await drv.mountReady("keep-project-filter", { overlay: "ov-pf-null" });
+      pf.render();
+      assert.equal((await pf.act({ id: "pf-all", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-pf-null"));
+
+      drv.core.openFileInStage("tb1", { path: "/tmp/alpha/a.ts", name: "a.ts", machine: null });
+      const fp = await drv.mountReady("keep-file-picker", { overlay: "ov-fp-null", tabId: "tb1", mode: "stage" });
+      fp.render();
+      assert.equal((await fp.act({ id: "fp-close-0", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-fp-null"));
+
+      const arch = await drv.mountReady("keep-archive", { overlay: "ov-arch-1" });
+      arch.render();
+      drv.setProps({ overlay: "ov-arch-2" });
+      arch.render();
+      assert.equal((await arch.act({ id: "archive-close", action: "click" })).ok, true);
+      assert.ok(drv.host.closedOverlays.includes("ov-arch-2"), "keep-archive refreshes overlay on reuse");
+    }
+  });
 });

@@ -23,6 +23,7 @@ import {
   scheduleSafeTimer,
   setRememberedBrowsePath,
 } from "./keep_core.ts";
+import { onInputChange } from "./keep_ui.ts";
 
 const PAGE_LIMIT = 100;
 const DIR_ROW_H = UI.listRowH;
@@ -140,7 +141,7 @@ export class FolderBrowserController {
     this._pendingRemembered = null;
     this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }));
     this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }));
-    this.filterInput.on("change", (_e, c2) => {
+    onInputChange(this.filterInput, (_e, c2) => {
       if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();
       const fg = ++this.filterGen;

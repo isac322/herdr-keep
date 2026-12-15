@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, spaces } from "herdr";
+import { props, spaces } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -31,6 +31,7 @@ import {
   zedSeg,
   zedScrollRegion,
   setQaScopeMeta,
+  safeCloseOverlay,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
 
@@ -65,6 +66,7 @@ export default class KeepPullRequests extends View {
   _loader!: AsyncLoader;
   _closed!: boolean;
   _keepLayoutRequired!: boolean;
+  _props!: Record<string, any>;
   filter!: PrFilter;
   loading!: boolean;
   prs!: PullRequestItem[];
@@ -72,11 +74,28 @@ export default class KeepPullRequests extends View {
   listScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-prs",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     this.handle = cx.focus_handle();
@@ -120,7 +139,7 @@ export default class KeepPullRequests extends View {
         }
         const st = getState();
         const s = getSettings();
-        const pId = props()?.projectId as string | undefined;
+        const pId = this.liveProps().projectId as string | undefined;
         const targetProj = pId ? findUnifiedProjectByKey(pId, st, spaces(), s) : null;
         const projectsToQuery = targetProj
           ? [targetProj]
@@ -147,6 +166,7 @@ export default class KeepPullRequests extends View {
 
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
         setQaScopeMeta(this._scope, { busy: false });
@@ -154,7 +174,7 @@ export default class KeepPullRequests extends View {
           id: "prs-keep-required",
           title: t("palette.pullRequests"),
           focusHandle: this.handle,
-          onClose: () => closeOverlay(props()?.overlay),
+          onClose: () => safeCloseOverlay(this.liveProps().overlay),
         });
       }
       setQaScopeMeta(this._scope, { busy: Boolean(this.loading) });
@@ -166,11 +186,11 @@ export default class KeepPullRequests extends View {
         id: "keep-prs-card",
         width: 660,
         height: 470,
-        onClose: () => closeOverlay(props()?.overlay),
+        onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) closeOverlay(props()?.overlay);
+          if (nk.key === "escape" && nk.unmodified) safeCloseOverlay(this.liveProps().overlay);
         },
         child: v_flex()
           .size_full()
@@ -210,7 +230,7 @@ export default class KeepPullRequests extends View {
                     },
                   })
                 ),
-              onClose: () => closeOverlay(props()?.overlay),
+              onClose: () => safeCloseOverlay(this.liveProps().overlay),
               closeId: "prs-close",
             })
           )
