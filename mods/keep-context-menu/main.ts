@@ -1,8 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { props, closeOverlay, panes, terminals, spaces } from "herdr";
+import { props, closeOverlay } from "herdr";
 import {
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameSpaces as spaces,
   C,
   I,
   UI,

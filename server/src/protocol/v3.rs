@@ -220,6 +220,35 @@ impl WireCodec for V3Codec {
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
                 tail: opt_i64(&params, &["tail"]).map(|n| n.clamp(1, 100) as usize),
             }),
+            "session.open" => Ok(DomainRequest::SessionOpen {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "session.report_focus" => {
+                let tab_id = match params.get("tab_id").or_else(|| params.get("tabId")) {
+                    Some(Value::Null) => None,
+                    _ => Some(req_str(&params, &["tab_id", "tabId"])?),
+                };
+                if target.machine.is_some() || target.target_core.is_some() {
+                    return Err(ProtocolError::InvalidParams(
+                        "Focus reports are local".into(),
+                    ));
+                }
+                let recent = params.get("recent_tab_ids").or_else(|| params.get("recentTabIds"));
+                let recent_tab_ids = match recent {
+                    None => Vec::new(),
+                    Some(Value::Array(ids)) if ids.len() <= 32 => ids
+                        .iter()
+                        .map(|id| id.as_str().map(str::to_owned).ok_or_else(|| {
+                            ProtocolError::InvalidParams("Expected local tab ids".into())
+                        }))
+                        .collect::<Result<_, _>>()?,
+                    _ => return Err(ProtocolError::InvalidParams(
+                        "Expected an array of at most 32 recent tab ids".into(),
+                    )),
+                };
+                Ok(DomainRequest::SessionReportFocus { tab_id, recent_tab_ids })
+            }
             "session.resume" => Ok(DomainRequest::SessionResume {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
@@ -614,6 +643,8 @@ impl WireCodec for V3Codec {
                 "session.unload",
                 "session.ack_dormant_pane",
                 "session.preview",
+                "session.open",
+                "session.report_focus",
                 "session.resume",
                 "project.upsert",
                 "project.rename",
@@ -813,6 +844,16 @@ pub fn encode_domain_request_v3(req: &DomainRequest) -> (String, Value) {
             }
             ("session.preview".into(), p)
         }
+        DomainRequest::SessionOpen { tab_id, .. } => {
+            ("session.open".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::SessionReportFocus {
+            tab_id,
+            recent_tab_ids,
+        } => (
+            "session.report_focus".into(),
+            json!({ "tab_id": tab_id, "recent_tab_ids": recent_tab_ids }),
+        ),
         DomainRequest::SessionResume {
             tab_id,
             unsettle,

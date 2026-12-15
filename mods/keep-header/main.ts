@@ -80,6 +80,8 @@ import {
   frameHostSettings as hostSettings,
   frameSpaces as spaces,
   framePanes as panes,
+  frameHostPanes,
+  frameHostSpaces,
   frameTerminals as terminals,
   frameAgents as agents,
   frameFocused as focused,
@@ -99,8 +101,10 @@ import {
   checkPendingDaemonReconnect,
   flushDaemonRpcOutbox,
   flushDaemonRpcActions,
+  flushPendingThreadSelection,
   syncToastTimer,
   syncSessionNotices,
+  syncParkingFocus,
   syncHostChrome,
   resolveFocusedTab,
   sweepUiFlightHints,
@@ -314,7 +318,9 @@ export default class KeepHeader extends View {
     this._renameInput?.release?.();
     this._renameInput = null;
     renameThread(tabId, val);
-    const tp = panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane;
+    const livePanes = frameHostPanes();
+    const tp =
+      livePanes.find((p) => p.tab === tabId && p.terminal)?.pane || livePanes.find((p) => p.tab === tabId)?.pane;
     if (tp) run("pane.focus", { pane: tp });
     cx?.notify?.();
   }
@@ -325,8 +331,9 @@ export default class KeepHeader extends View {
     this._renameTabId = null;
     this._renameInput?.release?.();
     this._renameInput = null;
+    const livePanes = frameHostPanes();
     const tp = tabId
-      ? panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane
+      ? livePanes.find((p) => p.tab === tabId && p.terminal)?.pane || livePanes.find((p) => p.tab === tabId)?.pane
       : null;
     if (tp) run("pane.focus", { pane: tp });
     cx?.notify?.();
@@ -400,6 +407,7 @@ export default class KeepHeader extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      if (!checking()) flushPendingThreadSelection();
       const c = C();
       const s = getSettings();
       const st = getState();
@@ -417,9 +425,11 @@ export default class KeepHeader extends View {
       const termMap = new Map(allTerms.map((t) => [t.address, t]));
       const agentMap = new Map(allAgents.map((a) => [a.address, a]));
       const f = focused();
+      const { space: sp, tab, tabId: resolvedFocusTabId } = resolveFocusedTab(f, allSpaces);
       const lTree = layout() as Record<string, any> | null;
 
       if (!checking()) {
+        syncParkingFocus();
         checkPendingDaemonReconnect();
         flushDaemonRpcOutbox(cx);
         flushDaemonRpcActions(cx);
@@ -431,7 +441,6 @@ export default class KeepHeader extends View {
         const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
         const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
         const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
-        const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
         const activeFileStageSig = resolvedFocusTabId ? fileStageSignature(getThreadFileStage(resolvedFocusTabId)) : "";
         const stateRev = readStateRev();
         const outboxArr = shared("keep.rpcOutbox") as any[] | null;
@@ -442,7 +451,7 @@ export default class KeepHeader extends View {
         const syncSig = [
           f?.space || "",
           f?.tab || "",
-          resolvedFocusTabId,
+          resolvedFocusTabId || "",
           f?.shown || "",
           w?.active !== false ? "active" : "inactive",
           st.ui?.projectHomeKey || "",
@@ -461,13 +470,15 @@ export default class KeepHeader extends View {
           JSON.stringify(shared("keep.machineHomes") || {}),
           // A host alert keep-toast just held must sync once so its deadline can be scheduled.
           JSON.stringify(shared("keep.heldDoneAlerts") || {}),
-          allSpaces
+          frameHostSpaces()
             .map(
               (x) =>
                 `${x.id}:${x.active ? 1 : 0}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`
             )
             .join(";"),
-          allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
+          frameHostPanes()
+            .map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`)
+            .join(";"),
           allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}:${t.parent || ""}`).join(";"),
           useDetailedDomainSig
             ? Object.entries(st.sessions || {})
@@ -546,9 +557,6 @@ export default class KeepHeader extends View {
           this._cancelFocusRetainTimer = null;
         }
       }
-
-      const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
-      const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active) || null;
 
       if (this._renameTabId && (!tab || tab.id !== this._renameTabId)) {
         this._renameTabId = null;

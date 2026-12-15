@@ -1,9 +1,10 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, spaces } from "herdr";
+import { props, closeOverlay } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
+  frameSpaces as spaces,
   C,
   UI,
   createViewScope,

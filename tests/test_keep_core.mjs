@@ -470,6 +470,7 @@ const mkSessionView = (overrides = {}) => ({
   snoozedUntil: null,
   archivedAt: null,
   unloadedAt: null,
+  parked: null,
   snapshot: null,
   ownActivity: "idle",
   effectiveActivity: "idle",
@@ -8513,7 +8514,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(core.getState().sessions["tb-q"]?.title, "Committed Pre-Abort");
 
-    // Case A: exception thrown inside withStateBatch after seqBase + 2 was applied discards draft, rolls back cursor, and resyncs
+    // Case A: abort during a residency change's host focus read; discard the draft and resync.
     const snapsBeforeMidAbort = snapDelayCalls;
     const origSpacesDescA = Object.getOwnPropertyDescriptor(host, "spaces");
     const savedSpacesA = host.spaces;
@@ -8534,7 +8535,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       event: "session.upserted",
       core_id: "local-1",
       seq: seqBase + 2,
-      data: { machine: null, session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Aborted Mid-Batch" }) },
+      data: {
+        machine: null,
+        session: mkSessionView({ id: "tb-q", spaceId: "sp1", title: "Aborted Mid-Batch", residency: "unloaded" }),
+      },
     });
     await waitUntil(
       () =>
@@ -8554,6 +8558,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Q Thread",
       "full resync restores authoritative title after mid-batch abort"
     );
+    assert.equal(core.getSessionView("tb-q")?.residency, "live");
 
     // Case B: throw during shared.set commit after seq advances rolls back _lastSeqByCore and resyncs
     await new Promise((r) => setTimeout(r, 70));
@@ -12598,4 +12603,138 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     }
   }
   console.log("PASS Part Z: Release v0.11.1 QA contracts (QA-F1-01..04, QA-F2-01..07)");
+}
+
+{
+  const parkingCore = loadCore();
+  const saved = {
+    spaces: host.spaces,
+    panes: host.panes,
+    focused: host.focused,
+    shared: host.shared,
+    rpcHandler: host.rpcHandler,
+    wsMockActive: host.wsMockActive,
+  };
+  const tab = { id: "parked-tab", name: "Unloaded", index: 1, named: true, settled: true, active: false };
+  const space = {
+    id: "parked-space",
+    name: "Hidden project",
+    named: true,
+    index: 2,
+    folder: "/tmp/hidden",
+    machine: null,
+    tabs: [],
+  };
+  const parked = {
+    at: 2000,
+    tab: { name: tab.name, index: tab.index, named: tab.named, settled: true, settledAt: 1000, changedAt: null },
+    space: {
+      id: space.id,
+      name: space.name,
+      named: space.named,
+      index: space.index,
+      folder: space.folder,
+      machine: null,
+      removed: true,
+    },
+  };
+  const view = mkSessionView({
+    id: tab.id,
+    spaceId: space.id,
+    shelf: "settled",
+    residency: "unloaded",
+    settledAt: 1000,
+    parked,
+  });
+  const { parked: _parked, ...reopened } = view;
+  const wirePeer = { name: "edge", core_id: "peer-1", state: "unreachable" };
+  const rpc = [];
+  host.shared = new Map();
+  host.spaces = [
+    { ...space, id: "first", index: 1 },
+    { ...space, id: "last" },
+  ];
+  host.panes = [];
+  host.focused = { space: "first", tab: null, pane: null };
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    rpc.push({ method, params });
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": { machine: null, head_seq: 1, sessions: { [tab.id]: view } },
+          "peer-1": { machine: "edge", head_seq: 1, sessions: { [tab.id]: view } },
+        },
+        peers: [wirePeer],
+      };
+    }
+    if (method === "sync.since") {
+      return {
+        core_id: "local-1",
+        head_seq: 2,
+        mode: "delta",
+        events: [
+          {
+            seq: 2,
+            kind: "upsert_session",
+            entity_id: tab.id,
+            payload: { ...view, revision: 2, parked: { ...parked, tab: { ...parked.tab, name: "Renamed offline" } } },
+          },
+        ],
+      };
+    }
+    if (method === "session.open") return { seq: 3, session: { ...reopened, revision: 3 }, restored: true };
+    return {};
+  };
+  try {
+    parkingCore.startDaemonSync();
+    const peerTabId = `edge/${tab.id}`;
+    const peerSpaceId = `edge/${space.id}`;
+    await waitUntil(() => parkingCore.getSessionView(peerTabId)?.parked, { label: "peer parked snapshot" });
+    assert.deepEqual(
+      Array.from(parkingCore.frameSpaces(), (sp) => sp.id),
+      ["first", space.id, "last", peerSpaceId],
+      "local slots and peer namespaces remain independent"
+    );
+    assert.equal(parkingCore.getSessionView(peerTabId).spaceId, peerSpaceId);
+    assert.equal(parkingCore.resolveTabContext(peerTabId).panes[0]?.pane, `parked:${peerTabId}`);
+    assert.equal(parkingCore.resolveTabContext(tab.id).tab?.index, 1);
+
+    host.pushWsEvent({
+      type: "event",
+      event: "session.upserted",
+      core_id: "peer-1",
+      seq: 2,
+      data: { machine: "edge", session: { ...view, revision: 2, parked: { ...parked, at: 2500 } } },
+    });
+    await waitUntil(() => parkingCore.getSessionView(peerTabId)?.parked?.at === 2500, {
+      label: "peer session.upserted preserves parked metadata",
+    });
+
+    await parkingCore.reconnectDaemon();
+    await waitUntil(() => parkingCore.resolveTabContext(tab.id).tab?.name === "Renamed offline", {
+      label: "sync.since rehydrates parked tab metadata",
+    });
+    host.runs.length = 0;
+    parkingCore.selectThread(peerTabId);
+    await waitUntil(() => parkingCore.getSessionView(peerTabId)?.parked === null, {
+      label: "session.open reply clears optional parked metadata",
+    });
+    assert.deepEqual(rpc.find((r) => r.method === "session.open")?.params, { machine: "edge", tab_id: tab.id });
+    assert.ok(!host.runs.some((r) => r.cmd === "tab.select"), "selection waits for the peer's raw tab");
+
+    host.spaces = [...host.spaces, { ...space, id: peerSpaceId, machine: "edge", tabs: [{ ...tab, id: peerTabId }] }];
+    parkingCore.flushPendingThreadSelection();
+    parkingCore.flushPendingThreadSelection();
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      [peerTabId],
+      "select the restored peer tab exactly once"
+    );
+  } finally {
+    parkingCore.stopDaemonSync({ disconnect: true });
+    Object.assign(host, saved);
+  }
+  console.log("PASS parked threads: snapshot, peer event, sync delta, and restore ordering");
 }

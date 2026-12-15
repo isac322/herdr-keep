@@ -1,9 +1,15 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout, checking } from "herdr";
+import { checking } from "herdr";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameAgents as agents,
+  frameLayout as layout,
   C,
   I,
   UI,
@@ -14,6 +20,7 @@ import {
   findLayoutNode,
   lookupSessionView,
   resolveSessionView,
+  resolveFocusedTab,
   resolveShownTerminalContext,
   locKey,
   projectStorageKey,
@@ -199,8 +206,7 @@ export default class KeepDetails extends View {
     const s = getSettings();
     const st = getState();
     const f = focused();
-    const sp = spaces().find((x) => x.id === f?.space) || spaces().find((x) => x.active);
-    const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active);
+    const { space: sp, tab } = resolveFocusedTab(f, spaces());
     const panelOut = getPanelAnim() !== "open";
 
     if (!sp || !tab) {

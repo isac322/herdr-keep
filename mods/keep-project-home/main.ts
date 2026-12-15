@@ -1,9 +1,13 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle, Popup } from "gpui-base";
-import { agents, checking, knownAgents, nextCommand, panes, settings as hostSettings, spaces, terminals } from "herdr";
+import { checking, knownAgents, nextCommand, settings as hostSettings } from "herdr";
 import type { Color, KeepCx, KeepUiState, ResolvedMachineAgent, ViewScope } from "../../src/keep_types.ts";
 import {
+  frameAgents as agents,
+  framePanes as panes,
+  frameSpaces as spaces,
+  frameTerminals as terminals,
   C,
   I,
   UI,
@@ -515,6 +519,7 @@ export default class KeepProjectHome extends View {
         agentKind: launchAgentKind,
         customArgv: launchAgentEntry?.run || null,
         isScratch: false,
+        shouldDispatch: () => !isClosed(),
       });
       if (isClosed()) return;
       this._submitting = false;

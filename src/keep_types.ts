@@ -455,6 +455,27 @@ export interface SessionHandoffSettings {
 
 export type DormantSnapshot = SessionSnapshot;
 
+export interface ParkedInfo {
+  at: number;
+  tab: {
+    name: string;
+    named: boolean;
+    index: number;
+    settled: boolean;
+    settledAt: number | null;
+    changedAt: number | null;
+  };
+  space: {
+    id: string;
+    name: string;
+    named: boolean;
+    folder: string;
+    machine: string | null;
+    index: number;
+    removed: boolean;
+  };
+}
+
 export interface SessionView {
   id: string;
   spaceId: string;
@@ -474,6 +495,7 @@ export interface SessionView {
   snoozedUntil?: number | null;
   archivedAt?: number | null;
   unloadedAt?: number | null;
+  parked: ParkedInfo | null;
   snapshot?: SessionSnapshot | null;
   ownActivity: string;
   effectiveActivity: string;

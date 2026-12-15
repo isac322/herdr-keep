@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import { checking, run, openOverlay, closeOverlay, nextCommand, setShared, home } from "herdr";
+import type { PaneInfo } from "herdr";
 import {
   C,
   I,
@@ -106,6 +107,8 @@ import {
   frameHostSettings as hostSettings,
   frameSpaces as spaces,
   framePanes as panes,
+  frameHostSpaces,
+  frameHostPanes,
   frameTerminals as terminals,
   frameAgents as agents,
   frameFocused as focused,
@@ -2251,23 +2254,12 @@ export default class KeepSidebar extends View {
       this._waitingRows = [];
       const s = getSettings();
       const st = getState();
-      const allSpaces = spaces();
-      const allPanes = panes();
+      const liveSpaces = frameHostSpaces();
+      const livePanes = frameHostPanes();
       const allTerms = terminals();
       const allAgents = agents();
       const allMachines = machines();
       const curFocused = focused();
-
-      const panesByTab = new Map<string, ReturnType<typeof panes>>();
-      for (const p of allPanes) {
-        if (!p?.tab) continue;
-        let arr = panesByTab.get(p.tab);
-        if (!arr) {
-          arr = [];
-          panesByTab.set(p.tab, arr);
-        }
-        arr.push(p);
-      }
 
       const dStatus = getDaemonStatus();
       const dPeers = getDaemonPeers();
@@ -2295,13 +2287,13 @@ export default class KeepSidebar extends View {
       const liveSig = [
         curFocused?.tab || "",
         daemonSig,
-        allSpaces
+        liveSpaces
           .map(
             (sp) =>
               `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`
           )
           .join(";"),
-        allPanes
+        livePanes
           .map((p: Record<string, any>) => {
             const pAgent = (typeof p.program === "object" ? p.program?.key : null) || p.app || null;
             return `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${normalizeTitleForCacheSig(p.title, pAgent)}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`;
@@ -2324,7 +2316,7 @@ export default class KeepSidebar extends View {
           ? Object.entries(st.sessions || {})
               .map(
                 ([id, sv]) =>
-                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}:${sv.parked ? JSON.stringify(sv.parked) : ""}`
               )
               .join(";")
           : `rev:${stateRev}`,
@@ -2352,9 +2344,9 @@ export default class KeepSidebar extends View {
 
       const c = C();
       const quiet = Boolean(s.uxQuietChrome);
-      const activeTabId = st.ui?.projectHomeKey
-        ? null
-        : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+      const selectedTabId =
+        curFocused?.tab || liveSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+      const activeTabId = st.ui?.projectHomeKey ? null : selectedTabId;
       const rawQuery = this.searchQuery || st.ui.searchQuery || "";
       const q = rawQuery.trim().toLowerCase();
       const projFilter = st.ui.projectFilter || null;
@@ -2419,6 +2411,14 @@ export default class KeepSidebar extends View {
           home(),
         ].join("\u0001");
         beginSessionRowPass(this._rowMemo, rowEpoch);
+        const allSpaces = spaces();
+        const panesByTab = new Map<string, PaneInfo[]>();
+        for (const pane of panes()) {
+          if (!pane?.tab) continue;
+          const group = panesByTab.get(pane.tab);
+          if (group) group.push(pane);
+          else panesByTab.set(pane.tab, [pane]);
+        }
         const nextSpaceProjects = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
         let nextTimeTransitionAt = Infinity;
         const termMap = new Map(allTerms.map((t) => [t.address, t]));
@@ -3743,10 +3743,9 @@ export default class KeepSidebar extends View {
           ]).overflow_hidden();
 
       const focusActiveTerminal = () => {
-        const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
-        const tp = curTabId
-          ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane ||
-            allPanes.find((p) => p.tab === curTabId)?.pane
+        const tp = selectedTabId
+          ? livePanes.find((p) => p.tab === selectedTabId && p.terminal)?.pane ||
+            livePanes.find((p) => p.tab === selectedTabId)?.pane
           : null;
         if (tp) run("pane.focus", { pane: tp });
       };

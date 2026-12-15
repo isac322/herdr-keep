@@ -14,8 +14,9 @@ use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use serde_json::{Map, Value};
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct AppliedSession {
@@ -29,7 +30,8 @@ pub struct AppliedSession {
 /// Single authoritative coordinator serializing all persisted + runtime `Session` mutations.
 ///
 /// Strict unidirectional lock DAG:
-/// `TabLockRegistry` (lexicographic if multiple) -> `Store` (synchronous SQLite TX) -> `LiveTerminalForest::read()`.
+/// `TabLockRegistry` (lexicographic if multiple) -> optional parking lock ->
+/// `Store` (synchronous SQLite TX) -> `LiveTerminalForest::read()`.
 /// `Store` and `LiveTerminalForest` locks are never held simultaneously and never held across `.await` I/O.
 #[derive(Clone)]
 pub struct SessionCoordinator {
@@ -38,6 +40,7 @@ pub struct SessionCoordinator {
     store: Arc<Store>,
     tab_locks: Arc<TabLockRegistry>,
     forest: Arc<RwLock<LiveTerminalForest>>,
+    parking_lock: Arc<Mutex<HashMap<String, i64>>>,
     events: Option<EventBus>,
 }
 
@@ -55,6 +58,7 @@ impl SessionCoordinator {
             store,
             tab_locks,
             forest,
+            parking_lock: Arc::default(),
             events,
         }
     }
@@ -80,6 +84,10 @@ impl SessionCoordinator {
 
     pub fn tab_locks(&self) -> &Arc<TabLockRegistry> {
         &self.tab_locks
+    }
+
+    pub(crate) fn parking_lock(&self) -> &Mutex<HashMap<String, i64>> {
+        &self.parking_lock
     }
 
     pub fn forest(&self) -> &Arc<RwLock<LiveTerminalForest>> {
@@ -512,6 +520,7 @@ mod tests {
             child_baseline: None,
             dormant: false,
             unloaded_at: None,
+            parked: None,
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,

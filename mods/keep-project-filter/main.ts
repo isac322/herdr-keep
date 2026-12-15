@@ -1,8 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, spaces } from "herdr";
+import { props } from "herdr";
 import {
+  frameSpaces as spaces,
   C,
   I,
   UI,

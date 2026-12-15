@@ -1,13 +1,12 @@
 import { View, div, type AsyncContext, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { run } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   t,
   getSettings,
   toggleLeftSidebar,
-  closeProjectHome,
+  selectAdjacentThread,
   getSideAnim,
   isSidebarHidden,
   titlebarLeftPadding,
@@ -84,10 +83,7 @@ export default class KeepSideHead extends View {
                 icon: "chevron-left",
                 tip: prevTip,
                 quiet,
-                onClick: () => {
-                  closeProjectHome({ restorePrev: false });
-                  run("tab.prev");
-                },
+                onClick: () => selectAdjacentThread(-1),
               })
             )
             .child(
@@ -96,10 +92,7 @@ export default class KeepSideHead extends View {
                 icon: "chevron-right",
                 tip: nextTip,
                 quiet,
-                onClick: () => {
-                  closeProjectHome({ restorePrev: false });
-                  run("tab.next");
-                },
+                onClick: () => selectAdjacentThread(1),
               })
             )
         );

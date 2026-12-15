@@ -1,8 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element, Size } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, settings as hostSettings } from "herdr";
+import { settings as hostSettings } from "herdr";
 import {
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameFocused as focused,
   C,
   I,
   UI,

@@ -197,7 +197,7 @@ pub struct DescendantTabs {
 
 pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
     let mut out = DescendantTabs::default();
-    for_each_live_descendant(snap, |term, root_tab| {
+    for_each_live_descendant(snap, None, |term, root_tab| {
         if matches!(
             effective_terminal_status(term, None).as_str(),
             "working" | "pending_approval" | "awaiting_input"
@@ -212,7 +212,7 @@ pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
 
 pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
     let mut found = false;
-    for_each_live_descendant(snap, |_, root_tab| {
+    for_each_live_descendant(snap, Some(tab_id), |_, root_tab| {
         found = root_tab == tab_id;
         !found
     });
@@ -221,9 +221,14 @@ pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str
 
 fn for_each_live_descendant(
     snap: &CoreSnapshot,
+    known_tab_id: Option<&str>,
     mut visit: impl FnMut(&CoreTerminal, String) -> bool,
 ) {
-    let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
+    let (mut live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
+    if let Some(id) = known_tab_id.filter(|id| !id.contains('/') && !live_tab_space.contains_key(*id)) {
+        // A parked session still owns descendants claimed by this tab id.
+        live_tab_space.insert(id.to_string(), (String::new(), String::new()));
+    }
     for term in snap.terminals.values() {
         if term.term_state == "finished" || pane_by_term.contains_key(&term.address) {
             continue;
@@ -419,6 +424,14 @@ impl LiveTerminalForest {
             }
             for tab in &sp.tabs {
                 live_tab_space.insert(tab.id.clone(), (sp.id.clone(), sp.folder.clone()));
+            }
+        }
+
+        for session in sessions.values() {
+            if let Some(parked) = session.parked() {
+                live_tab_space
+                    .entry(session.id().to_string())
+                    .or_insert_with(|| (parked.info.space.id.clone(), parked.info.space.folder.clone()));
             }
         }
 

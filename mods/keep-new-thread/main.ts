@@ -1,9 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
+import { props, closeOverlay, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
   C,
   I,
   UI,

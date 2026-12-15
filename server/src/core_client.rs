@@ -1140,7 +1140,7 @@ impl CoreClient {
         }
     }
 
-    async fn doc_get_raw_for_core(
+    pub(crate) async fn doc_get_raw_for_core(
         &self,
         name: &str,
         expected_core_id: Option<&str>,
@@ -1376,23 +1376,24 @@ impl CoreClient {
                         .await
                     {
                         if actual_ver > version {
-                            if actual_val == val {
-                                {
-                                    let mut guard = self.snapshot.write().await;
-                                    let _ = apply_doc_value_to_snapshot(
-                                        Arc::make_mut(&mut *guard),
-                                        &actual_val,
-                                        Some(actual_ver),
-                                        true,
-                                    );
-                                }
-                                self.send_update(CoreUpdate::DocChanged);
-                                self.send_update(CoreUpdate::DocWriteCompleted {
-                                    version: actual_ver,
-                                });
+                            let matches_proposal = actual_val == val;
+                            {
+                                let mut guard = self.snapshot.write().await;
+                                let _ = apply_doc_value_to_snapshot(
+                                    Arc::make_mut(&mut *guard),
+                                    &actual_val,
+                                    Some(actual_ver),
+                                    true,
+                                );
+                            }
+                            self.send_update(CoreUpdate::DocChanged);
+                            self.send_update(CoreUpdate::DocWriteCompleted {
+                                version: actual_ver,
+                            });
+                            if matches_proposal {
                                 return Ok(res);
                             }
-                            return Err(DocUpdateError::Definitive(msg));
+                            // A later edit may have changed a successfully committed document.
                         }
                     }
                     return Err(DocUpdateError::Uncertain {
@@ -3392,6 +3393,13 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
     Some(term)
 }
 
+pub(crate) fn doc_space_machine(space: &Value) -> Option<&str> {
+    space.get("machine")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|machine| !machine.is_empty() && *machine != "local")
+}
+
 pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
     let mut spaces = Vec::new();
     let mut panes = Vec::new();
@@ -3424,12 +3432,7 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let sp_machine = sp
-            .get("machine")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "local")
-            .map(str::to_string);
+        let sp_machine = doc_space_machine(sp).map(str::to_string);
         let sp_branch = sp
             .get("branch")
             .and_then(|v| v.as_str())
@@ -3591,6 +3594,8 @@ pub(crate) mod test_mock {
         pub next_term_seq: u64,
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
+        pub fail_doc_set: bool,
+        pub edit_doc_after_next_set_and_drop_reply: Option<(String, Value)>,
         pub fail_rm_terminals: HashMap<String, String>,
         pub fail_label_terminals: HashMap<String, String>,
         pub inject_on_next_terminal_get: Option<(String, Value)>,
@@ -3635,6 +3640,8 @@ pub(crate) mod test_mock {
                 next_term_seq: 1,
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
+                fail_doc_set: false,
+                edit_doc_after_next_set_and_drop_reply: None,
                 fail_rm_terminals: HashMap::new(),
                 fail_label_terminals: HashMap::new(),
                 inject_on_next_terminal_get: None,
@@ -3709,7 +3716,9 @@ pub(crate) mod test_mock {
                                             .get("version")
                                             .and_then(|v| v.as_u64())
                                             .unwrap_or(0);
-                                        if guard.force_next_doc_set_conflict
+                                        if guard.fail_doc_set {
+                                            Err(json!({ "code": -32002, "message": "mock doc.set failed" }))
+                                        } else if guard.force_next_doc_set_conflict
                                             || (!guard.doc.is_null()
                                                 && req_ver != guard.doc_version)
                                         {
@@ -3721,6 +3730,14 @@ pub(crate) mod test_mock {
                                             guard.doc =
                                                 params.get("value").cloned().unwrap_or(json!({}));
                                             guard.doc_version += 1;
+                                            if let Some((key, value)) =
+                                                guard.edit_doc_after_next_set_and_drop_reply.take()
+                                            {
+                                                guard.doc[key] = value;
+                                                guard.doc_version += 1;
+                                                drop(guard);
+                                                break 'conn_loop;
+                                            }
                                             Ok(json!({ "version": guard.doc_version }))
                                         }
                                     }

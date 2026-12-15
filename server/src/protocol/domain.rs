@@ -420,6 +420,37 @@ pub struct HandoffTransferView {
     pub logs: Vec<HandoffLogEntry>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedTab {
+    pub name: String,
+    pub named: bool,
+    pub index: usize,
+    pub settled: bool,
+    pub settled_at: Option<i64>,
+    pub changed_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedSpace {
+    pub id: String,
+    pub name: String,
+    pub named: bool,
+    pub folder: String,
+    pub machine: Option<String>,
+    pub index: usize,
+    pub removed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedInfo {
+    pub at: i64,
+    pub tab: ParkedTab,
+    pub space: ParkedSpace,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
@@ -457,6 +488,8 @@ pub struct SessionView {
     pub archived_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unloaded_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<Box<ParkedInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SessionSnapshot>,
 
@@ -845,6 +878,14 @@ pub enum DomainRequest {
         #[serde(default)]
         tail: Option<usize>,
     },
+    SessionOpen {
+        target: TargetSpec,
+        tab_id: String,
+    },
+    SessionReportFocus {
+        tab_id: Option<String>,
+        recent_tab_ids: Vec<String>,
+    },
     SessionResume {
         target: TargetSpec,
         tab_id: String,
@@ -1115,6 +1156,7 @@ impl DomainRequest {
         match self {
             Self::ProtocolDescribe
             | Self::PeerRefresh
+            | Self::SessionReportFocus { .. }
             | Self::ProjectSyncFavicon { .. }
             | Self::SessionHandoffPreflight { .. }
             | Self::SessionHandoffStart { .. }
@@ -1147,6 +1189,7 @@ impl DomainRequest {
             | Self::SessionUnload { target, .. }
             | Self::SessionAckDormantPane { target, .. }
             | Self::SessionPreview { target, .. }
+            | Self::SessionOpen { target, .. }
             | Self::SessionResume { target, .. }
             | Self::SessionHandoffDismissBanner { target, .. }
             | Self::HandoffPeerProbe { target, .. }
@@ -1206,6 +1249,8 @@ impl DomainRequest {
             Self::SessionUnload { .. } => "session.unload",
             Self::SessionAckDormantPane { .. } => "session.ack_dormant_pane",
             Self::SessionPreview { .. } => "session.preview",
+            Self::SessionOpen { .. } => "session.open",
+            Self::SessionReportFocus { .. } => "session.report_focus",
             Self::SessionResume { .. } => "session.resume",
             Self::ProjectUpsert { .. } => "project.upsert",
             Self::ProjectRename { .. } => "project.rename",
@@ -1288,6 +1333,7 @@ impl DomainRequest {
             | Self::SessionUnload { tab_id, .. }
             | Self::SessionAckDormantPane { tab_id, .. }
             | Self::SessionHandoffDismissBanner { tab_id, .. }
+            | Self::SessionOpen { tab_id, .. }
             | Self::SessionResume { tab_id, .. } => {
                 let (effective_target, raw_tab) =
                     if let Some((alias, rest)) = tab_id.split_once('/') {
@@ -1345,6 +1391,7 @@ impl DomainRequest {
             | Self::GitRefresh { .. }
             | Self::PrList { .. }
             | Self::SessionPreview { .. }
+            | Self::SessionReportFocus { .. }
             | Self::ProjectReadFavicon { .. }
             | Self::ProjectSyncFavicon { .. }
             | Self::SessionHandoffPreflight { .. }
@@ -1425,6 +1472,7 @@ impl DomainRequest {
             | Self::SessionDelete { target, tab_id }
             | Self::SessionUnload { target, tab_id, .. }
             | Self::SessionAckDormantPane { target, tab_id }
+            | Self::SessionOpen { target, tab_id }
             | Self::SessionPreview { target, tab_id, .. } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);
@@ -1503,7 +1551,7 @@ impl DomainRequest {
             | Self::HandoffPeerRollback { target, .. } => {
                 *target = TargetSpec::default();
             }
-            Self::ProtocolDescribe | Self::PeerRefresh => {}
+            Self::ProtocolDescribe | Self::PeerRefresh | Self::SessionReportFocus { .. } => {}
             #[cfg(any(debug_assertions, feature = "ui-bridge"))]
             Self::UiInstances
             | Self::UiSnapshot { .. }

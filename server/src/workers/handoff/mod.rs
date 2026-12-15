@@ -19,13 +19,15 @@ use crate::core_client::TerminalRunOpts;
 use crate::domain::doc_canonical::{rollback_detach_owned_tab, AttachOutcome};
 use crate::domain::session::{ActivityState, SessionAggregate, SessionEvent, TransitionCtx};
 use crate::domain::DomainError;
-use crate::hub::{Hub, RpcErr};
+use crate::hub::{map_resume_err, Hub, RpcErr};
 use crate::protocol::domain::{
     AgentRuntimeInfo, DomainEvent, DomainRequest, HandoffBanner, HandoffGitignoredCandidate,
     HandoffLineage, HandoffLogEntry, HandoffPreflightReport, HandoffTransferView, PeerStatusInfo,
     PrInfoRecord, SessionSnapshot, TargetSpec,
 };
 use crate::store::{now_ms, MutationPolicy, PendingPrRow, StoreMutationError};
+use crate::tab_locks::TabLockGuard;
+use crate::workers::parking::open_parked_session_locked;
 use crate::workers::reconciler::{
     attach_tab_into_doc_or_recreate_space, build_keep_dormant_root, build_terminal_spawn_labels,
     cleanup_spawned_after_doc_update_err, collect_doc_terminal_ids, detect_terminal_agent_kind,
@@ -568,6 +570,20 @@ impl HandoffManager {
             .map_err(|e| RpcErr::internal_error(format!("serialize preflight: {}", e)))
     }
 
+    async fn open_parked_source_locked(
+        hub: &Hub,
+        guard: &TabLockGuard,
+        tab_id: &str,
+    ) -> Result<(), RpcErr> {
+        let session = hub.store.get_session(tab_id)
+            .map_err(|e| RpcErr::internal_error(e.to_string()))?;
+        if let Some((session, _)) = session {
+            open_parked_session_locked(guard, &hub.coordinator, &hub.core_client, &session, true)
+                .await.map_err(map_resume_err)?;
+        }
+        Ok(())
+    }
+
     pub async fn start(&self, hub: &Arc<Hub>, params: StartParamsInput) -> Result<Value, RpcErr> {
         let tab_id = params.tab_id.trim().to_string();
         if tab_id.is_empty() {
@@ -586,6 +602,14 @@ impl HandoffManager {
                 "Source and destination machines must differ",
             ));
         }
+
+        // A local handoff owns the tab from reopening until its transfer is durable.
+        let is_src_local = is_machine_local(hub, &src_machine).await;
+        let local_tab_guard = if is_src_local {
+            Some(hub.tab_locks.lock(&tab_id).await)
+        } else {
+            None
+        };
 
         // Prevent concurrent active handoffs for the same source tab
         let bare_tab = normalize_tab_id(&tab_id);
@@ -627,8 +651,8 @@ impl HandoffManager {
         };
 
         // Quick metadata read for immediate optimistic UI view
-        let is_src_local = is_machine_local(hub, &src_machine).await;
-        let src_summary = if is_src_local {
+        let src_summary = if let Some(guard) = &local_tab_guard {
+            Self::open_parked_source_locked(hub, guard, &tab_id).await?;
             self.collect_local_source_summary(hub, &tab_id, false)
                 .await?
         } else {
@@ -639,7 +663,7 @@ impl HandoffManager {
                         target_core: None,
                         machine: Some(src_machine.clone()),
                     },
-                    payload: json!({ "tabId": tab_id, "includeGitignored": false }),
+                    payload: json!({ "tabId": tab_id, "includeGitignored": false, "openParked": true }),
                 },
             )
             .await?
@@ -760,6 +784,7 @@ impl HandoffManager {
         hub.store
             .upsert_handoff_transfer(&view)
             .map_err(|e| RpcErr::internal_error(format!("persist transfer: {}", e)))?;
+        drop(local_tab_guard);
         emit_transfer_event(hub, &view).await;
 
         let rt = Arc::new(TransferRuntime {
@@ -2078,6 +2103,10 @@ impl HandoffManager {
                 .get("includeGitignored")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if payload.get("openParked").and_then(Value::as_bool) == Some(true) {
+                let guard = hub.tab_locks.lock(tab_id).await;
+                Self::open_parked_source_locked(hub, &guard, tab_id).await?;
+            }
             return self.collect_local_source_summary(hub, tab_id, inc_gi).await;
         }
 
@@ -2195,6 +2224,7 @@ impl HandoffManager {
             .and_then(|v| serde_json::from_value(v.clone()).ok());
 
         let guard = hub.tab_locks.lock(&tab_id).await;
+        Self::open_parked_source_locked(hub, &guard, &tab_id).await?;
         let core_snap = hub.core_client.snapshot().await;
         let sess = hub
             .store

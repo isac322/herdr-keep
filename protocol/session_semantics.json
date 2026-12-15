@@ -10,6 +10,10 @@
     "idle": 0
   },
   "shelves": ["active", "pinned", "snoozed", "settled", "archived"],
+  "parking": {
+    "shelves": ["settled", "snoozed", "archived"],
+    "index_base": 1
+  },
   "attention_priority": [
     "pending_approval",
     "awaiting_input",

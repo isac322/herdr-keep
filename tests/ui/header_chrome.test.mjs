@@ -62,8 +62,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       clickElement(tree, "side-nav-back");
       clickElement(tree, "side-nav-fwd");
       clickElement(tree, "side-toggle-btn");
-      assert.ok(host.runs.some((r) => r.cmd === "tab.prev"));
-      assert.ok(host.runs.some((r) => r.cmd === "tab.next"));
+      assert.deepEqual(
+        host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+        ["tb4", "tb2"],
+        "back wraps from the first thread; forward goes to its next neighbor"
+      );
 
       resetLayout({ sideHidden: true });
       assert.deepEqual(collectIds(view.render(cx)), [], "keep-side-head hidden fast-path returns empty div");

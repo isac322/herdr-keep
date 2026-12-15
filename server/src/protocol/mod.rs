@@ -382,6 +382,20 @@ mod tests {
     }
 
     #[test]
+    fn parking_open_wire_request_forwards_peer_alias_without_target() {
+        let codec = codec_for(3).unwrap();
+        let mut req = codec.decode_request(
+            "session.open",
+            serde_json::json!({ "tab_id": "remote/t1", "machine": "remote" }),
+        ).unwrap();
+        assert_eq!(req.mutation_scope().as_deref(), Some("remote::session::t1"));
+        req.strip_peer_alias("remote");
+        let (method, params) = codec.encode_request(&req);
+        assert_eq!(method, "session.open");
+        assert_eq!(params, serde_json::json!({ "tab_id": "t1" }));
+    }
+
+    #[test]
     fn v3_codec_encode_response_raw_matches_encode_response() {
         let codec = codec_for(3).unwrap();
         let payload = serde_json::json!({"headSeq": 7, "ok": true});
@@ -402,6 +416,8 @@ mod tests {
         assert!(methods.iter().any(|v| v == "session.dismiss_woke"));
         assert!(methods.iter().any(|v| v == "session.await_children"));
         assert!(methods.iter().any(|v| v == "session.kill_child"));
+        assert!(methods.iter().any(|v| v == "session.open"));
+        assert!(methods.iter().any(|v| v == "session.report_focus"));
         assert!(!methods.iter().any(|v| v == "thread.settle"));
         let decoded = codec3
             .decode_request(

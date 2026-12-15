@@ -1,11 +1,12 @@
 use crate::coordinator::SessionCoordinator;
-use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreTerminal, CoreUpdate};
 use crate::domain::path::{
     canonical_existing_path_for_compare, canonical_folder_key, canonical_worktree_key,
     is_managed_worktree_folder, normalize_folder,
 };
 use crate::domain::session::{
-    SessionAggregate, SessionAutomationPolicy, SessionEvent, UnloadEligibility,
+    apply_event, ActivityState, RuntimeTickInput, SessionAggregate, SessionAutomationPolicy, SessionEvent,
+    SnoozeWakePolicy, TransitionCtx, UnloadEligibility,
 };
 pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
@@ -14,10 +15,13 @@ pub(crate) use crate::domain::settings::{
 use crate::domain::terminal_tree::{descendant_tabs_in_snapshot, has_live_descendants_in_snapshot};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, SessionView};
 use crate::store::{now_ms, MutationPolicy, Store, WorktreeQuarantineRow};
-use crate::tab_locks::TabLockRegistry;
+use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
+use crate::workers::parking::{
+    open_parked_session_locked, park_local_session_locked, parking_focus_for_doc,
+};
 use crate::workers::pending_prs::{
     parse_worktree_heads, pick_push_tab, summarize_pending, ObservedPush, PushRecord,
     PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
@@ -538,7 +542,11 @@ pub(crate) fn is_worktree_in_use_by_other(
         if tid == excluded_tab_id {
             continue;
         }
-        if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp) {
+        if path_in_worktree_root(sess.workspace_folder(), &wt_root_cmp)
+            || sess.parked().is_some_and(|parked| {
+                path_in_worktree_root(&parked.info.space.folder, &wt_root_cmp)
+            })
+        {
             return true;
         }
         if let Some(s) = sess.snapshot() {
@@ -1173,18 +1181,28 @@ pub async fn run_storage_cleanup(
         .unwrap_or("delete_thread");
 
     let descendant_tabs = descendant_tabs_in_snapshot(&snap);
-    for sp in &snap.spaces {
-        if sp.machine.is_some() {
-            continue;
+    let local_spaces = snap.spaces.iter().filter(|sp| sp.machine.is_none());
+    let live = local_spaces.clone().flat_map(|sp| {
+        sp.tabs.iter().map(move |tab: &CoreTab| (tab.id.as_str(), sp.folder.as_str()))
+    });
+    let parked = sessions.values().filter_map(|session| {
+        let parked = session.parked()?;
+        let tab_id = session.id();
+        if local_spaces.clone().any(|sp| sp.tabs.iter().any(|tab| tab.id == tab_id)) {
+            return None;
         }
-        let norm_sp = normalize_folder(&sp.folder);
-        for tab in &sp.tabs {
-            let Some(meta) = sessions.get(&tab.id).cloned() else {
+        let folder = local_spaces.clone().find(|sp| sp.id == parked.info.space.id)
+            .map(|sp| sp.folder.as_str()).unwrap_or(&parked.info.space.folder);
+        Some((tab_id, folder))
+    });
+    let candidates: Vec<_> = live.chain(parked).collect();
+    for (tab_id, space_folder) in candidates {
+            let Some(meta) = sessions.get(tab_id) else {
                 continue;
             };
-            let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
+            let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab_id).collect();
             let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
-            if has_busy_pane || meta.is_pinned() || descendant_tabs.live.contains(&tab.id) {
+            if has_busy_pane || meta.is_pinned() || descendant_tabs.live.contains(tab_id) {
                 kept += 1;
                 continue;
             }
@@ -1192,8 +1210,9 @@ pub async fn run_storage_cleanup(
                 continue;
             }
 
-            let folder = resolve_session_cwd(&meta, &tab_panes, &sp.folder);
+            let folder = resolve_session_cwd(meta, &tab_panes, space_folder);
             let norm_folder = normalize_folder(&folder);
+            let norm_sp = normalize_folder(space_folder);
             let gi = git_cache
                 .get(&format!("local::{}", norm_folder))
                 .or_else(|| git_cache.get(&format!("local::{}", folder)))
@@ -1214,15 +1233,15 @@ pub async fn run_storage_cleanup(
                 (Some(g), Some(mr)) => resolve_project_cleanup_rule(
                     &global_rule,
                     &settings,
-                    &[&folder, &g.root, mr, &sp.folder],
+                    &[&folder, &g.root, mr, space_folder],
                 ),
                 (Some(g), None) => resolve_project_cleanup_rule(
                     &global_rule,
                     &settings,
-                    &[&folder, &g.root, &sp.folder],
+                    &[&folder, &g.root, space_folder],
                 ),
                 (None, _) => {
-                    resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &sp.folder])
+                    resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, space_folder])
                 }
             };
             if !rule_is_active(&eff_rule) {
@@ -1278,12 +1297,12 @@ pub async fn run_storage_cleanup(
             }
 
             let Some(match_reason) = reason else { continue };
-            let tab_guard = tab_locks.lock(&tab.id).await;
-            let Some((cur_meta, _)) = store.get_session(&tab.id).ok().flatten() else {
+            let tab_guard = tab_locks.lock(tab_id).await;
+            let Some((cur_meta, _)) = store.get_session(tab_id).ok().flatten() else {
                 continue;
             };
             if !(cur_meta.is_settled() || cur_meta.is_archived())
-                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &tab.id)
+                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, tab_id)
             {
                 kept += 1;
                 continue;
@@ -1302,13 +1321,13 @@ pub async fn run_storage_cleanup(
                             tab_locks,
                             &ws_root,
                             keep_when,
-                            &tab.id,
+                            tab_id,
                             &excluded_terms,
                         )
                         .await;
                         if !rm_ok {
                             kept += 1;
-                            entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": wt_reason }));
+                            entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "kept", "reason": wt_reason }));
                             continue;
                         }
                         removed_worktree = true;
@@ -1321,7 +1340,7 @@ pub async fn run_storage_cleanup(
                     Err(_) => {
                         kept += 1;
                         entries.push(json!({
-                            "tabId": tab.id,
+                            "tabId": tab_id,
                             "title": cur_meta.title(),
                             "outcome": "kept",
                             "reason": "workspace-inaccessible",
@@ -1338,14 +1357,14 @@ pub async fn run_storage_cleanup(
                     &tab_guard,
                     coordinator,
                     core_client,
-                    &tab.id,
+                    tab_id,
                     true,
                 )
                 .await
                 .is_ok()
                 {
                     removed += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "delete_thread", "reason": match_reason }));
+                    entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "delete_thread", "reason": match_reason }));
                 }
             } else if action == "archive_thread" {
                 if cur_meta.is_archived() {
@@ -1354,23 +1373,18 @@ pub async fn run_storage_cleanup(
                     }
                     if !cur_meta.is_dormant() {
                         let _ = unload_local_session_locked(
-                            &tab_guard,
-                            coordinator,
-                            core_client,
-                            &tab.id,
-                            true,
-                        )
-                        .await;
+                            &tab_guard, coordinator, core_client, tab_id, true,
+                        ).await;
                     }
                     removed += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
+                    entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
                 } else {
                     let ctx = SessionCoordinator::transition_ctx_from_settings(now, &settings);
                     let mut archived_now = false;
                     if let Ok(applied) = coordinator
                         .apply_locked(
                             &tab_guard,
-                            &tab.id,
+                            tab_id,
                             MutationPolicy::ExistingOnly,
                             &ctx,
                             |_| Ok((None, SessionEvent::CleanupArchive)),
@@ -1380,39 +1394,30 @@ pub async fn run_storage_cleanup(
                         archived_now = applied.changed && applied.aggregate.is_archived();
                     }
                     if archived_now {
-                        let _ = unload_local_session_locked(
-                            &tab_guard,
-                            coordinator,
-                            core_client,
-                            &tab.id,
-                            true,
-                        )
-                        .await;
+                        if !cur_meta.is_dormant() {
+                            let _ = unload_local_session_locked(
+                                &tab_guard, coordinator, core_client, tab_id, true,
+                            ).await;
+                        }
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "archive_thread", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "archive_thread", "reason": match_reason }));
                     } else if removed_worktree {
                         if !cur_meta.is_dormant() {
                             let _ = unload_local_session_locked(
-                                &tab_guard,
-                                coordinator,
-                                core_client,
-                                &tab.id,
-                                true,
-                            )
-                            .await;
+                                &tab_guard, coordinator, core_client, tab_id, true,
+                            ).await;
                         }
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
                     } else {
                         kept += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "kept", "reason": "archive-skipped" }));
+                        entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "kept", "reason": "archive-skipped" }));
                     }
                 }
             } else {
                 removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
+                entries.push(json!({ "tabId": tab_id, "title": cur_meta.title(), "outcome": "worktree_removed", "reason": match_reason }));
             }
-        }
     }
 
     let cleanup_val = json!({
@@ -1452,6 +1457,44 @@ pub async fn evaluate_deadlines_with_ctx(
         None,
     )
     .await
+}
+
+async fn wake_expired_session_locked(
+    guard: &TabLockGuard,
+    coordinator: &SessionCoordinator,
+    core_client: &CoreClient,
+    app_home: &Path,
+    session: &SessionAggregate,
+    tctx: &TransitionCtx,
+    auto_resume: bool,
+) -> Option<SessionView> {
+    let tab_id = session.id();
+    if session.is_dormant() && auto_resume {
+        let out = resume_local_session_locked(
+            guard,
+            coordinator,
+            core_client,
+            app_home,
+            tab_id,
+            CompoundResumeSpec {
+                snooze_expired: true,
+                resume_if_unloaded: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .ok()?;
+        return out.seq.map(|_| out.view);
+    }
+
+    open_parked_session_locked(guard, coordinator, core_client, session, true)
+        .await.ok()?;
+    let applied = coordinator
+        .apply_locked(guard, tab_id, MutationPolicy::ExistingOnly, tctx, |_| {
+            Ok((None, SessionEvent::SnoozeExpired { will_auto_resume: false }))
+        })
+        .await.ok()?;
+    applied.seq.map(|_| applied.view)
 }
 
 async fn evaluate_deadlines_inner(
@@ -1497,11 +1540,10 @@ async fn evaluate_deadlines_inner(
             BTreeMap::new()
         };
 
-        let grace_ms = settings
+        let parking_grace_ms = settings
             .get("unloadGraceSeconds")
             .and_then(|v| v.as_i64())
             .unwrap_or(10)
-            .max(1)
             * 1000;
         let unload_settled = settings
             .get("unloadSettledWhenIdle")
@@ -1529,7 +1571,7 @@ async fn evaluate_deadlines_inner(
             keep_open_prs: keep_open_prs_setting(&settings),
             unload_settled,
             unload_snoozed,
-            unload_grace_ms: grace_ms,
+            unload_grace_ms: parking_grace_ms.max(1_000),
             auto_resume_on_unsettle,
         };
 
@@ -1540,241 +1582,229 @@ async fn evaluate_deadlines_inner(
             }
         };
 
-        let runtimes = if needs_forest_rebuild {
+        if needs_forest_rebuild {
             let projects = store.list_projects().unwrap_or_default();
             let git_cache = store.list_git_cache().unwrap_or_default();
-            let mut f = forest.write().await;
-            f.rebuild(&snap, &sessions, &projects, &git_cache, now);
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
-        } else {
-            let f = forest.read().await;
-            snap.spaces
-                .iter()
-                .filter(|sp| sp.machine.is_none())
-                .flat_map(|sp| sp.tabs.iter())
-                .map(|tab| (tab.id.clone(), f.live_runtime_for_tab(&tab.id)))
-                .collect::<std::collections::HashMap<_, _>>()
+            forest.write().await.rebuild(&snap, &sessions, &projects, &git_cache, now);
+        }
+
+        // Session automation applies to parked rows even when they have no host tab.
+        // Read each runtime once and release the forest lock before taking tab locks.
+        let candidates: Vec<_> = {
+            let forest = forest.read().await;
+            let live = snap.spaces.iter()
+                .filter(|space| space.machine.is_none())
+                .flat_map(|space| space.tabs.iter())
+                .filter_map(|tab| sessions.get(&tab.id).filter(|session| session.parked().is_none()));
+            let parked = sessions.values()
+                .filter(|session| snap.connected && session.parked().is_some());
+            live.chain(parked)
+                .map(|session| (session, forest.live_runtime_for_tab(session.id())))
+                .collect()
+        };
+        let parking_focus = parking_focus_for_doc(store, &snap);
+        let can_escalate = |session: &SessionAggregate| {
+            session.parked().is_some() && snap.terminals_loaded
+                && (session.is_settled() || (session.snooze_expires_at().is_some()
+                    && tctx.snooze_wake_policy == SnoozeWakePolicy::OnEscalation))
         };
 
-        for sp in &snap.spaces {
-            if sp.machine.is_some() {
+        for (session, rt) in candidates {
+            let tab_id = session.id();
+            let is_busy = rt.has_busy_pane || rt.children.has_active;
+            let pending = pending_prs.get(tab_id);
+            let pr_settle_reason = if policy.auto_settle_on_merge && !is_busy {
+                pending.and_then(pr_settle_reason_of)
+            } else {
+                None
+            };
+            let dl = session.next_deadlines(
+                &rt,
+                pending.is_some_and(|p| p.open),
+                pr_settle_reason.is_some(),
+                &policy,
+                shared_evaluated_at,
+                now,
+            );
+            if let Some(ts) = dl.next_deadline_ms {
+                push_dl(ts);
+            }
+            let parking_due = parking_focus.as_deref()
+                .and_then(|focus| session.park_due_at(focus, parking_grace_ms));
+            let park_now = parking_due.is_some_and(|due| due <= now);
+            if let Some(due) = parking_due.filter(|&due| due > now) {
+                push_dl(due);
+            }
+            let escalation_possible = can_escalate(session)
+                && (rt.children.has_active || rt.has_pending_child_failure);
+            let lifecycle_due = dl.wake_due || pr_settle_reason.is_some() || dl.days_settle_due
+                || matches!(dl.unload, Some(UnloadEligibility::Due)) || escalation_possible;
+            if !lifecycle_due && !park_now {
                 continue;
             }
-            for tab in &sp.tabs {
-                let Some(m) = sessions.get(&tab.id).cloned() else {
-                    continue;
-                };
-                let rt = runtimes.get(&tab.id).cloned().unwrap_or_default();
-                let is_busy = rt.has_busy_pane || rt.children.has_active;
-                let pending = pending_prs.get(&tab.id);
-                let pr_settle_reason = if policy.auto_settle_on_merge && !is_busy {
-                    pending.and_then(pr_settle_reason_of)
-                } else {
-                    None
-                };
-                let pending_open_pr = pending.is_some_and(|p| p.open);
-                let dl = m.next_deadlines(
-                    &rt,
-                    pending_open_pr,
-                    pr_settle_reason.is_some(),
-                    &policy,
-                    shared_evaluated_at,
-                    now,
-                );
-                if let Some(ts) = dl.next_deadline_ms {
-                    push_dl(ts);
-                }
-                let wake_due = dl.wake_due;
-                let days_settle_due = dl.days_settle_due;
-                let unload_due = matches!(dl.unload, Some(UnloadEligibility::Due));
 
-                if !wake_due && pr_settle_reason.is_none() && !days_settle_due && !unload_due {
-                    continue;
-                }
+            let tab_guard = if lifecycle_due && session.parked().is_none() {
+                tab_locks.lock(tab_id).await
+            } else if let Some(guard) = tab_locks.try_lock(tab_id) {
+                guard
+            } else {
+                push_dl(now + 100);
+                continue;
+            };
+            let Some((mut cur_m, _)) = store.get_session(tab_id).ok().flatten() else {
+                continue;
+            };
 
-                // Serialize steps 1-4 per tab cleanly under one TabLockGuard.
-                let tab_guard = tab_locks.lock(&tab.id).await;
-                let Some((mut cur_m, _)) = store.get_session(&tab.id).ok().flatten() else {
-                    continue;
-                };
-                // Re-read runtime and recompute idle-days eligibility under the tab lock:
-                // the pre-lock snapshot can predate an intervening wake/unsettle/activity update,
-                // a push the reconciler recorded, or a PR the poller saw reopen.
-                let cur_rt = forest.read().await.live_runtime_for_tab(&tab.id);
-                let cur_is_busy = cur_rt.has_busy_pane || cur_rt.children.has_active;
-                let has_child_failure = cur_rt.has_pending_child_failure;
-                let locked_days_due = if !cur_is_busy && !has_child_failure {
-                    match cur_m.idle_settle_due_at(&policy) {
-                        Some(due) if due <= now => true,
-                        Some(due) => {
-                            push_dl(due);
-                            false
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                let pr_candidate = pr_settle_reason.is_some() && !cur_is_busy && !has_child_failure;
-                let (tab_summary, pr_lookup_failed) =
-                    if pr_candidate || (locked_days_due && policy.keep_open_prs) {
-                        match store.list_pending_prs() {
-                            Ok(all_rows) => {
-                                let rows: Vec<_> = all_rows
-                                    .into_iter()
-                                    .filter(|r| r.tab_id == tab.id)
-                                    .collect();
-                                (summarize_pending(&rows, now).remove(&tab.id), false)
-                            }
-                            Err(_) => (None, true),
-                        }
-                    } else {
-                        (None, false)
-                    };
-                let pr_settle_reason = if pr_candidate {
-                    tab_summary.as_ref().and_then(pr_settle_reason_of)
-                } else {
-                    None
-                };
-                let days_settle_due = locked_days_due
-                    && !(policy.keep_open_prs
-                        && (pr_lookup_failed || tab_summary.as_ref().is_some_and(|p| p.open)));
-
-                // 1. Wake snoozed sessions (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
-                if cur_m.is_snooze_expired(now) {
-                    let will_auto_resume = cur_m.is_dormant() && policy.auto_resume_on_unsettle;
-                    if will_auto_resume {
-                        if let Ok(out) = resume_local_session_locked(
-                            &tab_guard,
-                            coordinator,
-                            core_client,
-                            app_home,
-                            &tab.id,
-                            CompoundResumeSpec {
-                                snooze_expired: true,
-                                resume_if_unloaded: Some(true),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        {
-                            if out.seq.is_some() {
-                                if let Some(ref mut lv) = last_live_views {
-                                    lv.insert(tab.id.clone(), out.view);
-                                }
-                            }
-                            woken_count += 1;
-                            continue;
-                        }
-                    } else if let Ok(applied) = coordinator
-                        .apply_locked(
-                            &tab_guard,
-                            &tab.id,
-                            MutationPolicy::ExistingOnly,
-                            &tctx,
-                            |_| {
-                                Ok((
-                                    None,
-                                    SessionEvent::SnoozeExpired {
-                                        will_auto_resume: false,
-                                    },
-                                ))
-                            },
-                        )
-                        .await
+            // Unlike visible tabs, parked rows didn't see the reconciler's child tick.
+            // Apply an escalation before expiry, the same order as in the visible path.
+            if escalation_possible && can_escalate(&cur_m) {
+                let signals = forest.read().await.child_signals_for_tab(tab_id, cur_m.child_baseline(), true);
+                let event = SessionEvent::RuntimeTick(Box::new(RuntimeTickInput {
+                    live_activity: Some(ActivityState::Idle),
+                    has_active_children: signals.has_active_children,
+                    has_working_children: signals.has_working_children,
+                    has_attention_children: signals.has_attention_children,
+                    has_new_unsettled_child: signals.has_new_unsettled_child,
+                    child_failed: signals.child_failed,
+                    ratcheted_child_baseline: signals.ratcheted_baseline,
+                    ..Default::default()
+                }));
+                if apply_event(&cur_m, event.clone(), &tctx)
+                    .is_ok_and(|outcome| outcome.next.is_auto_settle_eligible())
+                {
+                    if open_parked_session_locked(&tab_guard, coordinator, core_client, &cur_m, true)
+                        .await.is_err()
                     {
-                        if applied.seq.is_some() {
-                            if let Some(ref mut lv) = last_live_views {
-                                lv.insert(tab.id.clone(), applied.view);
-                            }
-                            woken_count += 1;
-                            continue;
+                        continue;
+                    }
+                    if let Ok(applied) = coordinator.apply_locked(
+                        &tab_guard, tab_id, MutationPolicy::ExistingOnly, &tctx, |_| Ok((None, event)),
+                    ).await {
+                        if let Some(lv) = &mut last_live_views {
+                            lv.insert(tab_id.to_string(), applied.view);
                         }
+                        woken_count += 1;
+                        continue;
                     }
                 }
+            }
 
-                // 2 & 3. Auto-settle (pending PRs finished or inactive days).
-                let settle_reason = pr_settle_reason
-                    .map(str::to_string)
-                    .or_else(|| days_settle_due.then(|| "inactive".to_string()));
-                let stale_before = now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS;
-                let mut settled_by_prs = false;
-                if let Some(reason) = settle_reason {
-                    let settleable = cur_m.is_auto_settle_eligible();
-                    if settleable {
-                        let settled = if pr_settle_reason.is_some() {
-                            coordinator
-                                .settle_from_prs_locked(
-                                    &tab_guard,
-                                    &tab.id,
-                                    stale_before,
-                                    &tctx,
-                                    |_| Ok(SessionEvent::AutoSettle { reason }),
-                                )
-                                .await
-                        } else {
-                            coordinator
-                                .apply_locked(
-                                    &tab_guard,
-                                    &tab.id,
-                                    MutationPolicy::ExistingOnly,
-                                    &tctx,
-                                    |_| Ok((None, SessionEvent::AutoSettle { reason })),
-                                )
-                                .await
-                        };
-                        if let Ok(applied) = settled {
-                            if applied.seq.is_some() {
-                                settled_by_prs = pr_settle_reason.is_some();
-                                if let Some(ref mut lv) = last_live_views {
-                                    lv.insert(tab.id.clone(), applied.view);
-                                }
-                            }
-                            cur_m = applied.aggregate;
-                        }
-                    }
-                }
-                // Finished PRs are consumed once: whether they settled the session (consumed above) or the user
-                // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
-                // is never undone. They stay listed so the session still shows what it shipped.
-                if pr_settle_reason.is_some() && !settled_by_prs {
-                    if let Ok((_, Some((agg, prs, _ev, ticket)))) =
-                        store.consume_finished_pending_prs(&tab.id, stale_before)
-                    {
-                        let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
-                        if let Some(ref mut lv) = last_live_views {
-                            lv.insert(tab.id.clone(), view);
-                        }
-                    }
-                }
-
-                // 4. Headless idle unload
-                match cur_m.unload_eligibility(&cur_rt, &policy, now) {
-                    UnloadEligibility::Due => {
-                        if let Ok(Some(applied)) = unload_local_session_locked(
-                            &tab_guard,
-                            coordinator,
-                            core_client,
-                            &tab.id,
-                            false,
-                        )
-                        .await
-                        {
-                            if let Some(ref mut lv) = last_live_views {
-                                lv.insert(tab.id.clone(), applied.view);
-                            }
-                            unloaded_count += 1;
-                        }
-                    }
-                    UnloadEligibility::DeferredUntil(due) => {
+            // Re-read the runtime under the tab lock; the initial candidate may predate
+            // an intervening lifecycle change, recorded push, or PR reopening.
+            let cur_rt = forest.read().await.live_runtime_for_tab(tab_id);
+            let cur_is_busy = cur_rt.has_busy_pane || cur_rt.children.has_active;
+            let has_child_failure = cur_rt.has_pending_child_failure;
+            let locked_days_due = if !cur_is_busy && !has_child_failure {
+                match cur_m.idle_settle_due_at(&policy) {
+                    Some(due) if due <= now => true,
+                    Some(due) => {
                         push_dl(due);
+                        false
                     }
-                    UnloadEligibility::Ineligible => {}
+                    None => false,
+                }
+            } else {
+                false
+            };
+            let pr_candidate = pr_settle_reason.is_some() && !cur_is_busy && !has_child_failure;
+            let (tab_summary, pr_lookup_failed) =
+                if pr_candidate || (locked_days_due && policy.keep_open_prs) {
+                    match store.list_pending_prs() {
+                        Ok(all_rows) => {
+                            let rows: Vec<_> = all_rows.into_iter()
+                                .filter(|row| row.tab_id == tab_id)
+                                .collect();
+                            (summarize_pending(&rows, now).remove(tab_id), false)
+                        }
+                        Err(_) => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
+            let pr_settle_reason = if pr_candidate {
+                tab_summary.as_ref().and_then(pr_settle_reason_of)
+            } else {
+                None
+            };
+            let days_settle_due = locked_days_due
+                && !(policy.keep_open_prs
+                    && (pr_lookup_failed || tab_summary.as_ref().is_some_and(|p| p.open)));
+
+            // 1. Wake snoozed sessions (F-05 auto-resume if unloaded & configured).
+            if cur_m.is_snooze_expired(now) {
+                if let Some(view) = wake_expired_session_locked(
+                    &tab_guard, coordinator, core_client, app_home, &cur_m, &tctx,
+                    policy.auto_resume_on_unsettle,
+                ).await {
+                    if let Some(lv) = &mut last_live_views {
+                        lv.insert(tab_id.to_string(), view);
+                    }
+                    woken_count += 1;
+                    continue;
+                }
+            }
+
+            // 2 & 3. Auto-settle (pending PRs finished or inactive days).
+            let settle_reason = pr_settle_reason
+                .map(str::to_string)
+                .or_else(|| days_settle_due.then(|| "inactive".to_string()));
+            let stale_before = now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS;
+            let mut settled_by_prs = false;
+            if let Some(reason) = settle_reason.filter(|_| cur_m.is_auto_settle_eligible()) {
+                let settled = if pr_settle_reason.is_some() {
+                    coordinator.settle_from_prs_locked(&tab_guard, tab_id, stale_before, &tctx, |_| {
+                        Ok(SessionEvent::AutoSettle { reason })
+                    }).await
+                } else {
+                    coordinator.apply_locked(&tab_guard, tab_id, MutationPolicy::ExistingOnly, &tctx, |_| {
+                        Ok((None, SessionEvent::AutoSettle { reason }))
+                    }).await
+                };
+                if let Ok(applied) = settled {
+                    if applied.seq.is_some() {
+                        settled_by_prs = pr_settle_reason.is_some();
+                        if let Some(lv) = &mut last_live_views {
+                            lv.insert(tab_id.to_string(), applied.view);
+                        }
+                    }
+                    cur_m = applied.aggregate;
+                }
+            }
+            // Consume finished PRs even if the session was already shelved so a later
+            // wake or resume is not undone. They stay listed as shipped.
+            if pr_settle_reason.is_some() && !settled_by_prs {
+                if let Ok((_, Some((agg, prs, _ev, ticket)))) =
+                    store.consume_finished_pending_prs(tab_id, stale_before)
+                {
+                    let view = coordinator.publish_session_refresh(&agg, prs, ticket).await;
+                    if let Some(lv) = &mut last_live_views {
+                        lv.insert(tab_id.to_string(), view);
+                    }
+                }
+            }
+
+            // 4. Headless idle unload
+            match cur_m.unload_eligibility(&cur_rt, &policy, now) {
+                UnloadEligibility::Due => {
+                    if let Ok(Some(applied)) = unload_local_session_locked(
+                        &tab_guard, coordinator, core_client, tab_id, false,
+                    ).await {
+                        if let Some(lv) = &mut last_live_views {
+                            lv.insert(tab_id.to_string(), applied.view);
+                        }
+                        unloaded_count += 1;
+                    }
+                }
+                UnloadEligibility::DeferredUntil(due) => push_dl(due),
+                UnloadEligibility::Ineligible => {}
+            }
+            if park_now && !cur_m.is_snooze_expired(now) {
+                match park_local_session_locked(
+                    &tab_guard, coordinator, core_client, tab_id, parking_grace_ms, now,
+                ).await {
+                    Ok(Some(due)) => push_dl(due),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%tab_id, %error, "parking failed"),
                 }
             }
         }
@@ -1901,6 +1931,9 @@ async fn run_periodic_store_maintenance(
     for sess in sessions.values() {
         if let Some(s) = sess.snapshot() {
             push_raw(&s.cwd);
+        }
+        if let Some(parked) = sess.parked() {
+            push_raw(&parked.info.space.folder);
         }
     }
     for t in snap.terminals.values() {

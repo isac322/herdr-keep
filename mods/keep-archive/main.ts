@@ -1,8 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { h_flex, InputState, ScrollHandle, v_flex } from "gpui-base";
-import { closeOverlay, props, spaces } from "herdr";
+import { closeOverlay, props } from "herdr";
 import {
+  frameSpaces as spaces,
   archiveThread,
   C,
   createViewScope,

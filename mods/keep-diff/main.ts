@@ -1,9 +1,15 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
+import { watchFolder, home, checking } from "herdr";
 import type { FolderWatch, PaneInfo } from "herdr";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameAgents as agents,
+  frameLayout as layout,
   C,
   I,
   UI,

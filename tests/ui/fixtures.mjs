@@ -67,6 +67,7 @@ export function mkSessionView(overrides = {}) {
     snoozedUntil: overrides.snoozedUntil ?? null,
     archivedAt: overrides.archivedAt ?? null,
     unloadedAt: overrides.unloadedAt ?? null,
+    parked: overrides.parked ?? null,
     snapshot: overrides.snapshot ?? null,
     ownActivity,
     effectiveActivity,

@@ -1,8 +1,8 @@
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    ChildAgentView, ChildrenRollup, HandoffBanner, HandoffLineage, SecondaryPaneSnapshot,
-    SessionAttention, SessionGuards, SessionSnapshot, SessionView, TrackedPr, WakeOrigin,
-    WakeSignalView,
+    ChildAgentView, ChildrenRollup, HandoffBanner, HandoffLineage, ParkedInfo,
+    SecondaryPaneSnapshot, SessionAttention, SessionGuards, SessionSnapshot, SessionView,
+    TrackedPr, WakeOrigin, WakeSignalView,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -774,6 +774,53 @@ impl Default for PersistedActivity {
     }
 }
 
+/// The public placement plus the dormant pane's private doc identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedSession {
+    #[serde(flatten)]
+    pub info: ParkedInfo,
+    pub row_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ParkingFocus {
+    pub core_id: String,
+    pub tab_id: Option<String>,
+    pub recent_tab_ids: Vec<String>,
+    pub left_at: BTreeMap<String, i64>,
+}
+
+impl ParkingFocus {
+    pub(crate) fn protects(&self, tab_id: &str) -> bool {
+        self.tab_id.as_deref() == Some(tab_id) || self.recent_tab_ids.iter().any(|id| id == tab_id)
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        tab_id: Option<String>,
+        recent_tab_ids: Vec<String>,
+        now: i64,
+    ) -> bool {
+        if self.tab_id == tab_id && self.recent_tab_ids == recent_tab_ids {
+            return false;
+        }
+        // No setting can require a grace longer than one day.
+        self.left_at.retain(|_, at| *at >= now - 86_400_000);
+        let old_tab = std::mem::replace(&mut self.tab_id, tab_id);
+        let old_recent = std::mem::replace(&mut self.recent_tab_ids, recent_tab_ids);
+        for id in old_tab.into_iter().chain(old_recent) {
+            if !self.protects(&id) {
+                self.left_at.insert(id, now);
+            }
+        }
+        true
+    }
+}
+
 /// Encapsulated First-Class Session Aggregate (SSOT for durable intent + attention).
 /// External callers mutate via `apply_event` and query via domain methods / `project`.
 #[derive(Clone, Debug, PartialEq)]
@@ -791,6 +838,7 @@ pub struct SessionAggregate {
     last_activity_at: i64,
     shelf: Shelf,
     dormancy: Dormancy,
+    parked: Option<Box<ParkedSession>>,
     awaiting_children_since: Option<i64>,
     activity: PersistedActivity,
     attention: AttentionLedger,
@@ -832,6 +880,8 @@ pub struct StoredSessionRow {
     pub child_baseline: Option<BTreeMap<String, String>>,
     pub dormant: bool,
     pub unloaded_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<Box<ParkedSession>>,
     pub last_status: String,
     pub working_since: Option<i64>,
     pub working_left_at: Option<i64>,
@@ -907,6 +957,7 @@ impl SessionAggregate {
                 activated_at: now_ms,
             },
             dormancy: Dormancy::Live,
+            parked: None,
             awaiting_children_since: None,
             activity: PersistedActivity::default(),
             attention: AttentionLedger {
@@ -1058,6 +1109,7 @@ impl SessionAggregate {
             last_activity_at: row.last_activity_at,
             shelf,
             dormancy,
+            parked: row.parked,
             awaiting_children_since,
             activity: PersistedActivity {
                 state: activity_state,
@@ -1193,6 +1245,7 @@ impl SessionAggregate {
             child_baseline,
             dormant: self.dormancy.is_unloaded(),
             unloaded_at: self.dormancy.unloaded_at(),
+            parked: self.parked.clone(),
             last_status: self.activity.state.as_wire_status().to_string(),
             working_since: self.activity.working_since,
             working_left_at: self.activity.working_left_at,
@@ -1322,6 +1375,25 @@ impl SessionAggregate {
     pub fn is_dormant(&self) -> bool {
         self.dormancy.is_unloaded()
     }
+
+    pub fn parked(&self) -> Option<&ParkedSession> {
+        self.parked.as_deref()
+    }
+
+    pub(crate) fn park_due_at(&self, focus: &ParkingFocus, grace_ms: i64) -> Option<i64> {
+        if !self.can_park() || focus.protects(&self.id) {
+            return None;
+        }
+        let unloaded = self.dormancy.unloaded_at()?;
+        Some(unloaded.max(focus.left_at.get(&self.id).copied().unwrap_or(unloaded)) + grace_ms)
+    }
+
+    fn can_park(&self) -> bool {
+        self.parked.is_none()
+            && self.is_dormant()
+            && self.snapshot.is_some()
+            && matches!(self.shelf, Shelf::Settled { .. } | Shelf::Snoozed { .. } | Shelf::Archived { .. })
+    }
 }
 
 #[cfg(test)]
@@ -1384,8 +1456,15 @@ impl SessionAggregate {
     }
 
     // ---- Domain Policy & Deadline Queries (Zero external raw field re-derivation) ----
+    pub fn snooze_expires_at(&self) -> Option<i64> {
+        match self.shelf {
+            Shelf::Snoozed { until_ms, .. } => Some(until_ms),
+            _ => None,
+        }
+    }
+
     pub fn is_snooze_expired(&self, now_ms: i64) -> bool {
-        matches!(self.shelf, Shelf::Snoozed { until_ms, .. } if until_ms <= now_ms)
+        self.snooze_expires_at().is_some_and(|until| until <= now_ms)
     }
 
     pub fn is_auto_settle_eligible(&self) -> bool {
@@ -1788,6 +1867,7 @@ impl SessionAggregate {
             snoozed_until,
             archived_at,
             unloaded_at: self.dormancy.unloaded_at(),
+            parked: self.parked().map(|parked| Box::new(parked.info.clone())),
             snapshot: self.snapshot.as_ref().map(|snap| {
                 let mut light = snap.clone();
                 light.preview_lines.clear();
@@ -2001,6 +2081,8 @@ pub enum SessionEvent {
         live_activity: Option<ActivityState>,
         has_live_children: bool,
     },
+    Park(Box<ParkedSession>),
+    OpenParked,
     CompoundResume {
         unsettle: bool,
         unarchive: bool,
@@ -2092,6 +2174,7 @@ fn fields_semantically_equal(a: &SessionAggregate, b: &SessionAggregate) -> bool
         && a.last_activity_at == b.last_activity_at
         && a.shelf == b.shelf
         && a.dormancy == b.dormancy
+        && a.parked == b.parked
         && a.awaiting_children_since == b.awaiting_children_since
         && a.activity == b.activity
         && a.attention == b.attention
@@ -2360,7 +2443,17 @@ pub fn apply_event(
             } else {
                 next.title_source = "auto".to_string();
             }
-            if let Some(st_name) = synced_tab_name {
+            if let Some(parked) = next.parked.as_mut() {
+                let tab = &mut parked.info.tab;
+                tab.named = next.title_source == "manual";
+                tab.name = if tab.named {
+                    next.last_seen_tab_name.clone_from(&next.title);
+                    next.title.clone()
+                } else {
+                    next.last_seen_tab_name.clear();
+                    tab.index.to_string()
+                };
+            } else if let Some(st_name) = synced_tab_name {
                 next.last_seen_tab_name = st_name;
             }
         }
@@ -2430,6 +2523,16 @@ pub fn apply_event(
             next.activity.working_left_at = None;
             next.transcript = AgentTranscript::default();
             next.dormancy = Dormancy::Dormant { unloaded_at: now };
+        }
+        SessionEvent::Park(parked) => {
+            preserve_updated_at = true;
+            if state.can_park() && parked.info.space.id == state.space_id {
+                next.parked = Some(parked);
+            }
+        }
+        SessionEvent::OpenParked => {
+            preserve_updated_at = true;
+            next.parked = None;
         }
         SessionEvent::CompoundResume {
             unsettle,
@@ -2617,7 +2720,7 @@ pub fn apply_event(
             resolved_root_id,
             title_if_auto,
         } => {
-            if state.dormancy.is_unloaded() {
+            if state.dormancy.is_unloaded() && state.parked.is_none() {
                 if let Some(ref mut snap_mut) = next.snapshot {
                     if snap_mut.pending_transcript_id.as_deref().map(str::trim)
                         == Some(pending_transcript_id.trim())

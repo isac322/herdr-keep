@@ -3,14 +3,12 @@ import type { AsyncContext, Color, Context, Element, FocusHandle, Size } from "g
 import { v_flex, h_flex, EditorState, InputState, ScrollHandle } from "gpui-base";
 import {
   checking,
-  focused,
   nextCommand,
   props,
   readTextFile,
   setShared,
   settings as hostSettings,
   shared,
-  spaces,
   theme,
   watchFolder,
   layout,
@@ -18,6 +16,8 @@ import {
 } from "herdr";
 import type { FolderWatch } from "herdr";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
   C,
   I,
   UI,

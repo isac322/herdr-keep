@@ -1,9 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, focused, spaces } from "herdr";
+import { props } from "herdr";
 import type { HandoffPreflightReport, KeepCx, KeepState, ViewScope } from "../../src/keep_types.ts";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
   C,
   I,
   UI,

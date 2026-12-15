@@ -376,6 +376,7 @@ export function createUiDriver(opts = {}) {
       { name: null, status: "connected" },
       { name: "gpu-box", status: "connected", layout: "ready" },
     ],
+    agentOrders: [],
     layout: null,
     layoutOptions: {},
     unavailableLayoutOptions: {},
@@ -896,7 +897,7 @@ export function createUiDriver(opts = {}) {
     },
     setWindowTitle: () => {},
     setBadge: () => {},
-    setAgentOrder: () => {},
+    setAgentOrder: (addresses) => host.agentOrders.push([...addresses]),
     checking: () => Boolean(host.checking),
     props: () => host.props,
   };

@@ -32,6 +32,8 @@
     "session.unload",
     "session.ack_dormant_pane",
     "session.preview",
+    "session.open",
+    "session.report_focus",
     "session.resume",
     "project.upsert",
     "project.rename",
@@ -162,6 +164,38 @@
         "childAddress": { "type": ["string", "null"] }
       }
     },
+    "ParkedInfo": {
+      "type": "object",
+      "required": ["at", "tab", "space"],
+      "properties": {
+        "at": { "type": "integer" },
+        "tab": {
+          "type": "object",
+          "required": ["name", "named", "index", "settled", "settledAt", "changedAt"],
+          "properties": {
+            "name": { "type": "string" },
+            "named": { "type": "boolean" },
+            "index": { "type": "integer", "minimum": 1 },
+            "settled": { "type": "boolean" },
+            "settledAt": { "type": ["integer", "null"] },
+            "changedAt": { "type": ["integer", "null"] }
+          }
+        },
+        "space": {
+          "type": "object",
+          "required": ["id", "name", "named", "folder", "machine", "index", "removed"],
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "named": { "type": "boolean" },
+            "folder": { "type": "string" },
+            "machine": { "type": ["string", "null"] },
+            "index": { "type": "integer", "minimum": 1 },
+            "removed": { "type": "boolean" }
+          }
+        }
+      }
+    },
     "SessionView": {
       "type": "object",
       "required": [
@@ -208,6 +242,9 @@
         "snoozedUntil": { "type": ["integer", "null"] },
         "archivedAt": { "type": ["integer", "null"] },
         "unloadedAt": { "type": ["integer", "null"] },
+        "parked": {
+          "oneOf": [{ "$ref": "#/$defs/ParkedInfo" }, { "type": "null" }]
+        },
         "snapshot": { "type": ["object", "null"] },
         "ownActivity": { "type": "string" },
         "effectiveActivity": { "type": "string" },

@@ -33,6 +33,7 @@ use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_cmd::{run_git_async, GitError};
 use crate::workers::git_pr::GitPrWorker;
+use crate::workers::parking::{find_local_tab, is_local_space, open_parked_session_locked};
 use crate::workers::scheduler::{
     resolve_session_workspace_root, ClosedWorktreeCandidate, DeadlineEvalCtx,
 };
@@ -2066,6 +2067,24 @@ pub async fn reconcile_local_with_coordinator(
                 if !cur_sessions.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
                     continue;
                 }
+                if let Some(session) = cur_sessions.get(&tab.id).filter(|s| s.parked().is_some()) {
+                    // Recover the benign overlap after an interrupted park or open. An
+                    // authoritative core read must still find the tab before clearing it.
+                    match open_parked_session_locked(
+                        &_tab_guard, coordinator, core_client, session, false,
+                    )
+                    .await
+                    {
+                        Ok(Some(applied)) => {
+                            if let Ok(Some((current, _))) = store.get_session(&tab.id) {
+                                cur_sessions.insert(tab.id.clone(), current);
+                            }
+                            state.last_live_views.insert(tab.id.clone(), applied.view);
+                            did_local_mutate = true;
+                        }
+                        _ => continue,
+                    }
+                }
                 total_tabs += 1;
                 let tab_panes = panes_by_tab
                     .get(&tab.id)
@@ -2742,44 +2761,48 @@ pub async fn reconcile_local_with_coordinator(
         if !(snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0) {
             state.first_missing_at_by_tab.clear();
         } else {
-            state
-                .first_missing_at_by_tab
-                .retain(|tid, _| !active_tab_ids.contains(tid) && cur_sessions.contains_key(tid));
-            let orphan_candidates: Vec<(String, i64)> = cur_sessions
+            let is_orphan = |tid: &String, sess: &SessionAggregate| {
+                !sess.is_archived() && sess.parked().is_none() && !active_tab_ids.contains(tid)
+            };
+            state.first_missing_at_by_tab.retain(|tid, _| {
+                cur_sessions.get(tid).is_some_and(|session| is_orphan(tid, session))
+            });
+            let orphan_candidates: Vec<String> = cur_sessions
                 .iter()
-                .filter(|(tid, sess)| !sess.is_archived() && !active_tab_ids.contains(*tid))
-                .map(|(tid, sess)| (tid.clone(), sess.created_at()))
+                .filter(|(tid, session)| is_orphan(tid, session))
+                .map(|(tid, _)| tid.clone())
                 .collect();
-            for (tid, _created_at) in orphan_candidates {
+            for tid in orphan_candidates {
                 let Some(guard) = tab_locks.try_lock(&tid) else {
                     continue;
                 };
                 let first_at = *state.first_missing_at_by_tab.entry(tid.clone()).or_insert(now);
                 if now - first_at >= 5_000 {
-                    let orphan_folder = store
-                        .get_session(&tid)
-                        .ok()
-                        .flatten()
-                        .map(|(sess, _)| sess)
-                        .or_else(|| cur_sessions.get(&tid).cloned())
-                        .map(|sess| {
-                            let wf = sess.workspace_folder().trim();
-                            if !wf.is_empty() {
-                                wf.to_string()
-                            } else {
-                                sess.snapshot()
-                                    .map(|s| s.cwd.trim().to_string())
-                                    .unwrap_or_default()
-                            }
-                        })
-                        .unwrap_or_default();
+                    let current = core_client.snapshot().await;
+                    if !(current.connected && current.doc_loaded && current.doc_version.unwrap_or(0) > 0)
+                        || current.spaces.iter().any(|space| space.tabs.iter().any(|tab| tab.id == tid))
+                    {
+                        state.first_missing_at_by_tab.remove(&tid);
+                        continue;
+                    }
+                    let Ok(Some((session, _))) = store.get_session(&tid) else { continue };
+                    if session.parked().is_some() || session.is_archived() {
+                        state.first_missing_at_by_tab.remove(&tid);
+                        continue;
+                    }
+                    let workspace = session.workspace_folder().trim();
+                    let orphan_folder = if workspace.is_empty() {
+                        session.snapshot().map(|s| s.cwd.trim()).unwrap_or("")
+                    } else {
+                        workspace
+                    };
                     if let Ok(ev_opt) = coordinator.delete_session_locked(&guard, &tid, false).await {
                         if ev_opt.is_some() {
                             sessions_written += 1;
                             if !orphan_folder.is_empty() {
                                 closed_worktree_candidates.push(ClosedWorktreeCandidate {
                                     tab_id: tid.clone(),
-                                    folder: orphan_folder,
+                                    folder: orphan_folder.to_string(),
                                 });
                             }
                         }
@@ -3261,6 +3284,9 @@ pub async fn reconcile_local_with_coordinator(
                         let discovered_at = matches!(task.key, TitleProbeKey::DiscoverAndJsonl { .. })
                             .then_some(now);
                         if let Ok(Some((mut cur_sess, _))) = store.get_session(&task.tab_id) {
+                            if cur_sess.parked().is_some() {
+                                continue;
+                            }
                             let sp_info = fresh_proj
                                 .as_ref()
                                 .and_then(|pr| pr.tab_to_space_idx.get(&task.tab_id))
@@ -3595,6 +3621,10 @@ pub async fn reconcile_local_with_coordinator(
             if is_local_child_terminal_for_git_refresh(term) {
                 push_refresh_folder(&term.cwd);
             }
+        }
+
+        for parked in cur_sessions.values().filter_map(SessionAggregate::parked) {
+            push_refresh_folder(&parked.info.space.folder);
         }
 
         // Hydrate 0-thread persisted local projects that lack git_cache or repo_identity.
@@ -5677,7 +5707,7 @@ pub async fn unload_local_session_locked(
     .await
 }
 
-fn check_core_disconnect_err(connected: bool, err: String) -> ResumeError {
+pub(crate) fn check_core_disconnect_err(connected: bool, err: String) -> ResumeError {
     let low = err.to_ascii_lowercase();
     if !connected
         || low.contains("disconnected")
@@ -5728,6 +5758,7 @@ pub async fn resume_local_session_locked(
             tab_id
         )));
     };
+    open_parked_session_locked(guard, coordinator, core_client, &ex, true).await?;
 
     let snap = core_client.snapshot().await;
     if !snap.connected {
@@ -6632,17 +6663,33 @@ pub async fn delete_local_session_locked(
 ) -> Result<DeleteOutcome, DeleteSessionError> {
     debug_assert_eq!(guard.tab_id(), tab_id);
     let store = coordinator.store();
-    let snap = core_client.snapshot().await;
     let existing = store
         .get_session(tab_id)
         .map_err(|e| DeleteSessionError::Internal(e.to_string()))?;
 
-    if !snap.connected {
-        if existing.as_ref().is_some_and(|(m, _)| !m.is_archived()) {
-            return Err(DeleteSessionError::CoreDisconnected(
-                "herdr-core is disconnected; cannot remove active session from workspace".into(),
-            ));
-        }
+    let parked = existing.as_ref().is_some_and(|(session, _)| session.parked().is_some());
+    let _layout = if parked {
+        Some(coordinator.parking_lock().lock().await)
+    } else {
+        None
+    };
+    let mut snap = core_client.snapshot().await;
+    if !snap.connected && (parked || existing.as_ref().is_some_and(|(m, _)| !m.is_archived())) {
+        let reason = if parked {
+            "herdr-core is disconnected; cannot confirm the session's tab is absent"
+        } else {
+            "herdr-core is disconnected; cannot remove active session from workspace"
+        };
+        return Err(DeleteSessionError::CoreDisconnected(reason.into()));
+    }
+    let parked_tab_absent = if parked {
+        let doc = core_client.doc_get_raw_for_core("herdr-app", snap.core_id.as_deref())
+            .await.map_err(DeleteSessionError::Internal)?;
+        doc.is_none_or(|(doc, _)| find_local_tab(&doc, tab_id).is_none())
+    } else {
+        false
+    };
+    if !snap.connected || parked_tab_absent {
         let seq = coordinator
             .delete_session_locked(guard, tab_id, force_tombstone)
             .await
@@ -6654,25 +6701,47 @@ pub async fn delete_local_session_locked(
         });
     }
 
-    let mut tids_to_kill: Vec<String> = snap
-        .panes
-        .iter()
-        .filter(|p| p.tab == tab_id)
-        .filter_map(|p| p.terminal.clone())
-        .collect();
+    if parked {
+        // A crash or lost acknowledgement can leave both the row and the host tab.
+        // Refresh before deleting so we can see terminals attached during that overlap.
+        core_client
+            .refresh_live_state_strict()
+            .await
+            .map_err(DeleteSessionError::Internal)?;
+        let fresh = core_client.snapshot().await;
+        if fresh.core_id != snap.core_id {
+            return Err(DeleteSessionError::CoreDisconnected(
+                "herdr-core changed while locating the session's tab".into(),
+            ));
+        }
+        snap = fresh;
+    }
+
+    let mut tids_to_kill: Vec<String> = if parked {
+        Vec::new() // Use the exact local layout from the removal CAS.
+    } else {
+        snap.panes
+            .iter()
+            .filter(|p| p.tab == tab_id)
+            .filter_map(|p| p.terminal.clone())
+            .collect()
+    };
     let tid_bare = normalize_tab_id(tab_id);
 
-    core_client
-        .update_herdr_app_doc(|existed, val| {
+    let removed_tab = core_client
+        .update_herdr_app_doc_for_core(snap.core_id.as_deref(), |existed, val| {
             if !existed {
-                return Ok(((), false));
+                return Ok((false, false));
             }
             let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) else {
-                return Ok(((), false));
+                return Ok((false, false));
             };
             let mut removed_any = false;
             let mut removed_space_id: Option<String> = None;
             spaces.retain_mut(|sp| {
+                if parked && !is_local_space(sp) {
+                    return true;
+                }
                 let sp_id = sp
                     .get("id")
                     .and_then(|v| v.as_str())
@@ -6686,7 +6755,7 @@ pub async fn delete_local_session_locked(
                     let m = tb
                         .get("id")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare);
+                        .is_some_and(|s| s == tab_id || (!parked && normalize_tab_id(s) == tid_bare));
                     if m {
                         if let Some(root) = tb.get("root") {
                             collect_doc_terminal_ids(root, &mut tids_to_kill);
@@ -6707,14 +6776,18 @@ pub async fn delete_local_session_locked(
             if removed_any {
                 scrub_doc_after_tab_removed(val, tab_id, removed_space_id.as_deref());
             }
-            Ok(((), removed_any))
+            Ok((removed_any, removed_any))
         })
         .await
         .map_err(DeleteSessionError::Internal)?;
 
-    for child_tid in descendant_terminals_in_snapshot(&snap, tab_id) {
-        if !tids_to_kill.iter().any(|t| t == &child_tid) {
-            tids_to_kill.push(child_tid);
+    if parked && !removed_tab {
+        tids_to_kill.clear();
+    } else {
+        for child_tid in descendant_terminals_in_snapshot(&snap, tab_id) {
+            if !tids_to_kill.iter().any(|t| t == &child_tid) {
+                tids_to_kill.push(child_tid);
+            }
         }
     }
 
@@ -9702,6 +9775,26 @@ mod tests {
         store
             .upsert_session(&SessionAggregate::from_persisted_row(orphan_arch))
             .unwrap();
+        let parked_tab = crate::workers::parking::tests::seed_dormant(
+            &store, "tb-orphan-parked", "sp-parked", dir.path(), "settled",
+        );
+        {
+            let mut core = mock.state.lock().unwrap();
+            core.doc["spaces"].as_array_mut().unwrap().push(json!({
+                "id": "sp-parked", "folder": dir.path(), "tabs": [parked_tab],
+            }));
+            core.doc_version += 1;
+        }
+        core_client.refresh_herdr_app_doc().await;
+        store.report_parking_focus("core-test", Some("tb-sh".into()), vec![], now).unwrap();
+        let coord = make_coord(&store, &events, &tab_locks);
+        {
+            let guard = tab_locks.lock("tb-orphan-parked").await;
+            crate::workers::parking::park_local_session_locked(
+                &guard, &coord, &core_client, "tb-orphan-parked", 1_000, now,
+            ).await.unwrap();
+        }
+        assert!(store.get_session("tb-orphan-parked").unwrap().unwrap().0.parked().is_some());
 
         let out1 = reconcile_local_once(
             &store,
@@ -9752,6 +9845,7 @@ mod tests {
         if let Some(ts) = rstate.first_missing_at_by_tab.get_mut("tb-orphan-live") {
             *ts -= 6_000;
         }
+        rstate.first_missing_at_by_tab.insert("tb-orphan-parked".into(), now - 6_000);
         reconcile_local_once(
             &store,
             &core_client,
@@ -9776,9 +9870,10 @@ mod tests {
         );
         assert!(store.get_session("tb-orphan-live").unwrap().is_none());
         assert!(store.get_session("tb-orphan-arch").unwrap().is_some());
+        assert!(store.get_session("tb-orphan-parked").unwrap().unwrap().0.parked().is_some());
+        assert!(!rstate.first_missing_at_by_tab.contains_key("tb-orphan-parked"));
 
         // F-11 unload: stays "shell" even if pane.app was "codex"
-        let coord = make_coord(&store, &events, &tab_locks);
         assert!(unload_local_session(&coord, &core_client, "tb-sh", false)
             .await
             .unwrap()

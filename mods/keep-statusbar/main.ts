@@ -1,8 +1,13 @@
 import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, openOverlay } from "herdr";
+import { openOverlay } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
+  frameFocused as focused,
+  frameSpaces as spaces,
+  framePanes as panes,
+  frameTerminals as terminals,
+  frameAgents as agents,
   C,
   I,
   UI,

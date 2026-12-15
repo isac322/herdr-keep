@@ -1,5 +1,5 @@
 use crate::domain::path::verified_folder_key;
-use crate::domain::session::{LiveRuntime, SessionAggregate, StoredSessionRow, WakeSignal};
+use crate::domain::session::{LiveRuntime, ParkingFocus, SessionAggregate, StoredSessionRow, WakeSignal};
 use crate::domain::settings::{
     compare_hlc, compute_effective_settings, default_session_handoff_map, inherited_setting,
     normalize_stored_override_entry, normalize_stored_setting_entry, parse_hlc_timestamp,
@@ -9,7 +9,7 @@ use crate::domain::settings::{
 use crate::domain::DomainError;
 use crate::protocol::domain::{
     DomainEvent, EventLogEntry, GitInfoRecord, HandoffBanner, HandoffLineage, HandoffTransferView,
-    MachineStateSnapshot, PaneLayoutNode, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot,
+    MachineStateSnapshot, PaneLayoutNode, ParkedInfo, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot,
     SessionSnapshot, SessionView, SyncSinceOutcome, TrackedPr, WakeOrigin,
 };
 use crate::protocol::EventBus;
@@ -119,6 +119,7 @@ impl Drop for PublishTicket {
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
 const DEFERRED_ORPHAN_CLEANUPS_META_KEY: &str = "deferred_orphan_cleanups";
+const PARKING_FOCUS_META_KEY: &str = "parking_focus";
 const LEGACY_SHELVED_CHILD_SNAPSHOTS_META_KEY: &str = "shelved_child_snapshots";
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 
@@ -508,6 +509,7 @@ fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(s: &str) -> Vec<T> {
 pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
+    parking_focus: RwLock<Option<Arc<ParkingFocus>>>,
     hlc: HLC,
     publish_queue: Arc<Mutex<PublishQueueState>>,
     startup_reclaim_terminals: Mutex<Vec<String>>,
@@ -582,6 +584,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            parking_focus: RwLock::new(None),
             hlc: build_fleet_hlc(),
             publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
@@ -608,6 +611,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            parking_focus: RwLock::new(None),
             hlc: build_fleet_hlc(),
             publish_queue: Arc::new(Mutex::new(PublishQueueState::default())),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
@@ -640,6 +644,17 @@ impl Store {
 
     fn hydrate_cache(&self) -> Result<(), StoreError> {
         let conn = self.conn_lock();
+        let focus: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [PARKING_FOCUS_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(focus) = focus {
+            *self.parking_focus.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(Arc::new(serde_json::from_str(&focus)?));
+        }
         let head_seq = Self::head_seq_conn(&conn)?;
         let min_keep_seq = head_seq - EVENT_LOG_RING_LIMIT;
         let mut stmt = conn.prepare_cached(
@@ -989,6 +1004,7 @@ impl Store {
                 } else {
                     None
                 },
+                parked: None,
                 last_status: r.get(11)?,
                 working_since: r.get(12)?,
                 working_left_at: r.get(13)?,
@@ -1030,8 +1046,14 @@ impl Store {
     }
 
     fn init_schema(&self, db_path: Option<&Path>) -> Result<(), StoreError> {
-        const SESSIONS_V3_DDL: &str = "
-            CREATE TABLE IF NOT EXISTS sessions (
+        const PARKED_JSON_DDL: &str = "parked_json TEXT CHECK (
+            parked_json IS NULL OR (
+                dormant = 1 AND unloaded_at IS NOT NULL AND
+                json_valid(parked_json) AND json_extract(parked_json, '$.space.id') IS space_id
+            )
+        )";
+        let sessions_v3_ddl = format!(
+            "CREATE TABLE IF NOT EXISTS sessions (
                 tab_id                        TEXT PRIMARY KEY,
                 space_id                      TEXT NOT NULL DEFAULT '',
                 title                         TEXT NOT NULL,
@@ -1082,6 +1104,7 @@ impl Store {
                 revision                      INTEGER NOT NULL DEFAULT 0,
                 workspace_folder              TEXT NOT NULL DEFAULT '',
                 activated_at                  INTEGER,
+                {PARKED_JSON_DDL},
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND child_baseline_json IS NULL AND wake_seq IS NULL) OR
@@ -1109,7 +1132,8 @@ impl Store {
                 captured_at              INTEGER NOT NULL,
                 secondary_panes_json     TEXT NOT NULL DEFAULT '[]',
                 pane_layout_json         TEXT
-            );";
+            );"
+        );
 
         let mut conn = self.conn_lock();
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1144,7 +1168,7 @@ impl Store {
                     archived_at        INTEGER
                  );
 
-                 {SESSIONS_V3_DDL}
+                 {sessions_v3_ddl}
 
                  CREATE TABLE IF NOT EXISTS machine_settings (
                     key        TEXT PRIMARY KEY,
@@ -1310,7 +1334,7 @@ impl Store {
                  DROP TABLE IF EXISTS session_snapshots;
                  DROP TABLE IF EXISTS thread_pending_prs_v3;",
             )?;
-            tx.execute_batch(SESSIONS_V3_DDL)?;
+            tx.execute_batch(&sessions_v3_ddl)?;
             for agg in &migrated_sessions {
                 Self::write_session_row_tx(&tx, agg)?;
             }
@@ -1380,7 +1404,7 @@ impl Store {
             tx.commit()?;
         } else {
             // Existing v3 database: ensure additive helper tables/columns exist.
-            conn.execute_batch(SESSIONS_V3_DDL)?;
+            conn.execute_batch(&sessions_v3_ddl)?;
             conn.execute_batch(&pending_prs_ddl)?;
             conn.execute_batch(FLEET_SETTINGS_DDL)?;
             conn.execute_batch(WORKTREE_QUARANTINES_DDL)?;
@@ -1430,6 +1454,9 @@ impl Store {
             }
             if !Self::table_has_column(&conn, "sessions", "activated_at")? {
                 conn.execute_batch("ALTER TABLE sessions ADD COLUMN activated_at INTEGER;")?;
+            }
+            if !Self::table_has_column(&conn, "sessions", "parked_json")? {
+                conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {PARKED_JSON_DDL};"))?;
             }
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3')",
@@ -1524,6 +1551,40 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn parking_focus(&self) -> Option<Arc<ParkingFocus>> {
+        self.parking_focus
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn report_parking_focus(
+        &self,
+        core_id: &str,
+        tab_id: Option<String>,
+        recent_tab_ids: Vec<String>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn_lock();
+        let mut current = self.parking_focus.write().unwrap_or_else(|e| e.into_inner());
+        let same_core = current.as_deref().filter(|focus| focus.core_id == core_id);
+        if same_core.is_some_and(|focus| focus.tab_id == tab_id && focus.recent_tab_ids == recent_tab_ids) {
+            return Ok(false);
+        }
+        let mut next = same_core.cloned().unwrap_or_else(|| ParkingFocus {
+            core_id: core_id.to_string(),
+            ..Default::default()
+        });
+        next.update(tab_id, recent_tab_ids, now);
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![PARKING_FOCUS_META_KEY, serde_json::to_string(&next)?],
+        )?;
+        *current = Some(Arc::new(next));
+        Ok(true)
     }
 
     pub fn has_deferred_orphan_cleanups(&self) -> bool {
@@ -1831,7 +1892,7 @@ impl Store {
                     wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                     unread, seen_turn, last_turn, turn_starts,
                     last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
-                    awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at
+                    awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at, parked_json
              FROM sessions";
 
     const SESSION_SNAPSHOTS_SELECT_SQL: &'static str = "SELECT tab_id, agent, transcript_id, transcript_file, transcript_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_transcript_id
@@ -1839,6 +1900,20 @@ impl Store {
 
     pub fn list_sessions(&self) -> Result<BTreeMap<String, SessionAggregate>, StoreError> {
         Ok(self.cached_tables_for_snapshot()?.sessions.clone())
+    }
+
+    pub(crate) fn list_parked_placements(&self) -> Result<Vec<(String, ParkedInfo)>, StoreError> {
+        let conn = self.conn_lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT tab_id, parked_json FROM sessions WHERE parked_json IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut placements = Vec::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(1)?;
+            placements.push((row.get(0)?, serde_json::from_str(&json)?));
+        }
+        Ok(placements)
     }
 
     pub fn list_tracked_prs_by_tab(&self) -> Result<BTreeMap<String, Vec<TrackedPr>>, StoreError> {
@@ -1941,6 +2016,18 @@ impl Store {
             child_baseline,
             dormant: r.get::<_, i64>(20)? != 0,
             unloaded_at: r.get(21)?,
+            parked: r
+                .get::<_, Option<String>>(49)?
+                .map(|value| {
+                    serde_json::from_str(&value).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            49,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .transpose()?,
             last_status: r.get(22)?,
             working_since: r.get(23)?,
             working_left_at: r.get(24)?,
@@ -3615,7 +3702,7 @@ impl Store {
                 wake_seq, wake_origin_json, wake_at_ms, wake_awaiting_restore_settle, wake_restore_grace_until_ms, next_wake_seq,
                 unread, seen_turn, last_turn, turn_starts,
                 last_known_agent, live_agent, transcript_id, transcript_file, agent_started_at_ms, revision, workspace_folder,
-                awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at
+                awaiting_children_since, handoff_lineage_json, handoff_banner_json, activated_at, parked_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
@@ -3626,7 +3713,7 @@ impl Store {
                 ?29, ?30, ?31, ?32, ?33, ?34,
                 ?35, ?36, ?37, ?38,
                 ?39, ?40, ?41, ?42, ?43, ?44, ?45,
-                ?46, ?47, ?48, ?49
+                ?46, ?47, ?48, ?49, ?50
              )
              ON CONFLICT(tab_id) DO UPDATE SET
                 space_id = excluded.space_id,
@@ -3675,7 +3762,8 @@ impl Store {
                 awaiting_children_since = excluded.awaiting_children_since,
                 handoff_lineage_json = excluded.handoff_lineage_json,
                 handoff_banner_json = excluded.handoff_banner_json,
-                activated_at = excluded.activated_at",
+                activated_at = excluded.activated_at,
+                parked_json = excluded.parked_json",
         )?;
         stmt.execute(params![
             row.id,
@@ -3727,6 +3815,7 @@ impl Store {
             handoff_lineage_json,
             handoff_banner_json,
             row.activated_at,
+            row.parked.as_ref().map(serde_json::to_string).transpose()?,
         ])?;
         Ok(())
     }
@@ -4968,6 +5057,7 @@ impl Store {
                                         .and_then(|x| x.as_bool())
                                         .unwrap_or(false),
                                     unloaded_at: None,
+                                    parked: None,
                                     last_status: "idle".into(),
                                     working_since: None,
                                     working_left_at: None,
@@ -5072,6 +5162,18 @@ impl Store {
             conn.prepare_cached("SELECT transfer_json FROM handoff_transfers WHERE id = ?1")?;
         let raw: Option<String> = stmt.query_row(params![id], |r| r.get(0)).optional()?;
         Ok(raw.and_then(|s| serde_json::from_str::<HandoffTransferView>(&s).ok()))
+    }
+
+    pub(crate) fn has_active_handoff_for_tab(&self, tab_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn_lock().prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM handoff_transfers
+                WHERE status IN ('queued_busy', 'running', 'staged', 'activated')
+                  AND (src_tab_id = ?1
+                    OR substr(src_tab_id, instr(src_tab_id, '/') + 1) = ?1
+                    OR json_extract(transfer_json, '$.targetTabId') = ?1)
+             )",
+        )?.query_row([tab_id], |r| r.get(0))?)
     }
 
     pub fn list_active_handoff_transfers(&self) -> Result<Vec<HandoffTransferView>, StoreError> {
@@ -5311,6 +5413,7 @@ mod tests {
             child_baseline: None,
             dormant: false,
             unloaded_at: None,
+            parked: None,
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,
@@ -5387,6 +5490,7 @@ mod tests {
             child_baseline: None,
             dormant: true,
             unloaded_at: Some(250),
+            parked: None,
             last_status: "idle".into(),
             working_since: None,
             working_left_at: None,

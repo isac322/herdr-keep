@@ -39,6 +39,7 @@ use crate::workers::fs_api::{
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::handoff::{HandoffManager, StartParamsInput};
+use crate::workers::parking::{open_local_session_locked, open_parked_session_locked};
 use crate::workers::reconciler::{
     delete_local_session_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
     is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
@@ -858,6 +859,9 @@ impl Hub {
         ctx: &ConnContext,
     ) -> Result<RpcResult, RpcErr> {
         let method = req.method_name();
+        if ctx.is_peer && matches!(req, DomainRequest::SessionReportFocus { .. }) {
+            return Err(RpcErr::new("forbidden_peer", "Focus reports are local"));
+        }
         #[cfg(any(debug_assertions, feature = "ui-bridge"))]
         if matches!(
             req,
@@ -2297,7 +2301,9 @@ impl Hub {
                     .map(str::to_string);
                 let doc_name_str = clean_opt.clone().unwrap_or_default();
                 let mut synced_doc = false;
-                if self.core_client.snapshot().await.connected {
+                let parked = self.store.get_session(&tab_id).map_err(|err| RpcErr::internal_error(err.to_string()))?
+                    .is_some_and(|(session, _)| session.parked().is_some());
+                if !parked && self.core_client.snapshot().await.connected {
                     let tid_s = tab_id.clone();
                     let name_s = doc_name_str.clone();
                     if let Ok(outcome) = self
@@ -2409,9 +2415,17 @@ impl Hub {
 
                     // Closed archived session unarchived with autoResumeOnUnsettle == false (F-06):
                     // restore tab+space with keep-dormant atomically if absent from live docs.json.
-                    let cs = self.core_client.snapshot().await;
-                    let tab_in_doc = self.lookup_tab_in_core_doc(&tab_id).await.is_some();
-                    if !tab_in_doc && cs.connected {
+                    let existing = self.store.get_session(&tab_id).map_err(|err| RpcErr::internal_error(err.to_string()))?;
+                    let opened_parked = if let Some((session, _)) = existing {
+                        open_parked_session_locked(&_tab_guard, &self.coordinator, &self.core_client, &session, true)
+                            .await.map_err(map_resume_err)?.is_some()
+                    } else {
+                        false
+                    };
+                    if !opened_parked
+                        && self.core_client.snapshot().await.connected
+                        && self.lookup_tab_in_core_doc(&tab_id).await.is_none()
+                    {
                         let (_agg, view, seq_opt) = restore_closed_tab_dormant_locked(
                             &_tab_guard,
                             &self.coordinator,
@@ -2707,6 +2721,36 @@ impl Hub {
                     "lines": lines,
                     "capturedAt": captured_at,
                 }))
+            }
+            DomainRequest::SessionOpen { tab_id, .. } => {
+                let guard = self.tab_locks.lock(&tab_id).await;
+                let opened = open_local_session_locked(&guard, &self.coordinator, &self.core_client, &tab_id)
+                    .await.map_err(map_resume_err)?;
+                let seq = opened.seq.unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "seq": seq, "session": opened.view, "restored": opened.restored }))
+            }
+            DomainRequest::SessionReportFocus { tab_id, mut recent_tab_ids } => {
+                const MAX_RECENT: usize = 32;
+                if tab_id.as_deref().is_some_and(|id| id.contains('/'))
+                    || recent_tab_ids.len() > MAX_RECENT
+                    || recent_tab_ids.iter().any(|id| id.is_empty() || id.contains('/'))
+                {
+                    return Err(RpcErr::invalid_params("Expected local tab ids and at most 32 recent tabs"));
+                }
+                recent_tab_ids.sort_unstable();
+                recent_tab_ids.dedup();
+                let snap = self.core_client.snapshot().await;
+                if !snap.connected {
+                    return Err(RpcErr::new("core_disconnected", "herdr-core is disconnected"));
+                }
+                let reported_core = snap.core_id.as_deref().unwrap_or(&core_id);
+                if self.store.report_parking_focus(reported_core, tab_id, recent_tab_ids, now_ms())
+                    .map_err(|err| RpcErr::internal_error(err.to_string()))?
+                {
+                    self.scheduler_notify.notify_one();
+                }
+                Ok(json!({}))
             }
             DomainRequest::SessionResume {
                 tab_id,
@@ -3844,7 +3888,7 @@ fn init_session_from_doc(
     SessionAggregate::from_persisted_row(row)
 }
 
-fn map_resume_err(e: ResumeError) -> RpcErr {
+pub(crate) fn map_resume_err(e: ResumeError) -> RpcErr {
     match e {
         ResumeError::InvalidInput(msg) => RpcErr::new("invalid_params", msg),
         ResumeError::NotFound(msg) => RpcErr::new("not_found", msg),
@@ -7356,6 +7400,96 @@ mod tests {
             .await
             .expect_err("tombstoned tab must reject");
         assert_eq!(err_tomb.code, "session_deleted");
+    }
+
+    #[tokio::test]
+    async fn parking_rpcs_restore_original_placement_and_preserve_lifecycle() {
+        use crate::workers::parking::{park_local_session_locked, tests::seed_dormant};
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = [
+            ("open", "settled"),
+            ("renamed", "settled"),
+            ("removed", "settled"),
+            ("resume", "archived"),
+            ("unarchive", "archived"),
+            ("wake", "snoozed"),
+            ("pin", "settled"),
+        ];
+        let spaces: Vec<_> = setup.iter().map(|&(id, shelf)| {
+            let space_id = format!("space-{id}");
+            let tab = seed_dormant(&store, id, &space_id, tmp.path(), shelf);
+            json!({ "id": space_id, "name": space_id, "folder": tmp.path(), "tabs": [tab] })
+        }).collect();
+        let (mock, core) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(), json!({ "spaces": spaces }), vec![],
+        );
+        core.refresh_all().await.unwrap();
+        let hub = make_test_hub(store.clone(), core.clone(), EventBus::new(32), tmp.path());
+        let codec = codec_for(3).unwrap();
+        let call = |method: &str, params: Value| {
+            let req = codec.decode_request(method, params).unwrap();
+            hub.execute_local_json(codec.as_ref(), "core-test".into(), req)
+        };
+        call("session.report_focus", json!({ "tab_id": null, "recent_tab_ids": [] })).await.unwrap();
+        for (id, _) in setup {
+            let guard = hub.tab_locks.lock(id).await;
+            park_local_session_locked(&guard, &hub.coordinator, &core, id, 1_000, now_ms())
+                .await.unwrap();
+            assert!(store.get_session(id).unwrap().unwrap().0.parked().is_some());
+        }
+        assert_eq!(mock.state.lock().unwrap().doc["spaces"], json!([]));
+
+        let result = call("session.rename", json!({ "tab_id": "renamed", "title": "New name" }))
+            .await.unwrap();
+        assert_eq!(result["session"]["parked"]["tab"]["name"], "New name");
+        assert_eq!(result["session"]["parked"]["tab"]["named"], true);
+        let delete_version = mock.state.lock().unwrap().doc_version;
+        let deleted = call("session.delete", json!({ "tab_id": "removed" })).await.unwrap();
+        assert_eq!(deleted["deleted"], true);
+        assert!(store.get_session("removed").unwrap().is_none());
+        assert_eq!(mock.state.lock().unwrap().doc_version, delete_version);
+        let removed = call("session.open", json!({ "tab_id": "removed" })).await.unwrap_err();
+        assert_eq!(removed.code, "session_deleted");
+
+        let opened = call("session.open", json!({ "tab_id": "renamed" })).await.unwrap();
+        assert_eq!(opened["restored"], true);
+        assert_eq!(opened["session"]["title"], "New name");
+        let mut already_present = spaces[0].clone();
+        already_present["tabs"][0]["name"] = json!("Host name wins");
+        {
+            let mut core = mock.state.lock().unwrap();
+            core.doc["spaces"].as_array_mut().unwrap().push(already_present);
+            core.doc_version += 1;
+        }
+        let same = call("session.open", json!({ "tab_id": "open" })).await.unwrap();
+        assert_eq!(same["restored"], false);
+        assert!(same["session"]["parked"].is_null());
+        assert!(store.get_session("open").unwrap().unwrap().0.parked().is_none());
+
+        for (method, id, flags, shelf, residency) in [
+            ("session.resume", "resume", json!({ "unarchive": true }), "active", "live"),
+            ("session.archive", "unarchive", json!({ "archived": false, "resume_if_unloaded": false }), "active", "unloaded"),
+            ("session.wake", "wake", json!({ "resume_if_unloaded": true }), "active", "live"),
+            ("session.pin", "pin", json!({ "pinned": true, "resume_if_unloaded": true }), "pinned", "live"),
+        ] {
+            let mut params = flags;
+            params["tab_id"] = json!(id);
+            let result = call(method, params).await.unwrap();
+            assert_eq!(result["session"]["spaceId"], format!("space-{id}"));
+            assert_eq!(result["session"]["shelf"], shelf);
+            assert_eq!(result["session"]["residency"], residency);
+            assert!(result["session"]["parked"].is_null());
+            let core = mock.state.lock().unwrap();
+            let restored = core.doc["spaces"].as_array().unwrap()
+                .iter().find(|space| space["id"] == format!("space-{id}")).unwrap();
+            assert_eq!(restored["tabs"][0]["id"], id);
+        }
+        let core = mock.state.lock().unwrap();
+        let spaces = core.doc["spaces"].as_array().unwrap();
+        assert!(spaces.iter().any(|space| space["tabs"][0]["id"] == "renamed" && space["tabs"][0]["name"] == "New name"));
+        assert!(spaces.iter().any(|space| space["tabs"][0]["id"] == "open" && space["tabs"][0]["name"] == "Host name wins"));
     }
 
     #[tokio::test]

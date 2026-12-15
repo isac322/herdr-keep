@@ -57,6 +57,7 @@ import type {
   KeepState,
   KeepTarget,
   KeepUiState,
+  ParkedInfo,
   PendingIntent,
   PopupPressState,
   ProjectMeta,
@@ -384,7 +385,7 @@ import {
   setBadge,
   checking,
 } from "herdr";
-import type { SpaceInfo } from "herdr";
+import type { PaneInfo, SpaceInfo, TabInfo } from "herdr";
 import * as _herdrNs from "herdr";
 
 function frameRaw<T>(slot: string, fn: () => T): T {
@@ -396,13 +397,171 @@ function frameRaw<T>(slot: string, fn: () => T): T {
   return val;
 }
 
-export const frameSpaces = () => frameRaw("spaces", _rawSpaces);
-export const framePanes = () => frameRaw("panes", _rawPanes);
+export const frameHostSpaces = () => frameRaw("hostSpaces", _rawSpaces);
+export const frameHostPanes = () => frameRaw("hostPanes", _rawPanes);
 export const frameTerminals = () => frameRaw("terminals", _rawTerminals);
 export const frameAgents = () => frameRaw("agents", _rawAgents);
 export const frameMachines = () => frameRaw("machines", _rawMachines);
 export const frameFocused = () => frameRaw("focused", _rawFocused);
 export const frameLayout = () => frameRaw("layout", _rawLayout);
+
+interface ParkedThread {
+  info: ParkedInfo;
+  tab: TabInfo;
+  pane: PaneInfo;
+}
+
+const parkedBySessionMap = new WeakMap<Record<string, SessionView>, Map<string, ParkedThread[]>>();
+const noParkedPanes: PaneInfo[] = [];
+
+function parkedBySpace(sessions: Record<string, SessionView>): Map<string, ParkedThread[]> {
+  const cached = parkedBySessionMap.get(sessions);
+  if (cached) return cached;
+  const grouped = new Map<string, ParkedThread[]>();
+  for (const id in sessions) {
+    const info = sessions[id]?.parked;
+    if (!info) continue;
+    const items = grouped.get(info.space.id) || [];
+    items.push({
+      info,
+      tab: {
+        id,
+        index: info.tab.index,
+        name: info.tab.name,
+        named: info.tab.named,
+        active: false,
+        status: null,
+        panes: 1,
+        zoomed: false,
+        settled: info.tab.settled,
+        settled_at: info.tab.settledAt,
+        changed_at: info.tab.changedAt,
+        working_since: null,
+      },
+      // Like a host mod pane, this has no terminal fields.
+      pane: {
+        pane: `parked:${id}`,
+        terminal: null,
+        mod: "keep-dormant",
+        tab: id,
+        title: "keep-dormant",
+        name: null,
+        focused: false,
+        zoomed: false,
+        movable: false,
+      } as PaneInfo,
+    });
+    grouped.set(info.space.id, items);
+  }
+  for (const items of grouped.values()) items.sort((a, b) => a.tab.index - b.tab.index);
+  parkedBySessionMap.set(sessions, grouped);
+  return grouped;
+}
+
+function insertParkedSpace(spaces: SpaceInfo[], space: SpaceInfo): void {
+  // A daemon records positions within its own doc, not the merged app model.
+  const machine = normalizeMachineKey(space.machine);
+  let slot = space.index;
+  let after = -1;
+  for (let i = 0; i < spaces.length; i++) {
+    if (normalizeMachineKey(spaces[i].machine) !== machine) continue;
+    if (--slot === 0) {
+      spaces.splice(i, 0, space);
+      return;
+    }
+    after = i;
+  }
+  if (after >= 0) {
+    spaces.splice(after + 1, 0, space);
+  } else if (machine === "local") {
+    spaces.unshift(space);
+  } else {
+    const machines = frameMachines();
+    const rank = machines.findIndex((m) => normalizeMachineKey(m.name) === machine);
+    const next =
+      rank < 0
+        ? -1
+        : spaces.findIndex((sp) => {
+            const key = normalizeMachineKey(sp.machine);
+            return machines.findIndex((m) => normalizeMachineKey(m.name) === key) > rank;
+          });
+    spaces.splice(next < 0 ? spaces.length : next, 0, space);
+  }
+}
+
+/** The Keep thread layout. Use host reads instead when sending actual pane or space commands. */
+function frameThreadLayout(): { spaces: SpaceInfo[]; parkedPanes: PaneInfo[] } {
+  return frameRaw("threadLayout", () => {
+    const liveSpaces = frameHostSpaces();
+    const grouped = parkedBySpace(rawDomainState().sessions);
+    if (grouped.size === 0) return { spaces: liveSpaces, parkedPanes: noParkedPanes };
+    const liveIds = new Set<string>();
+    const spaceOffsets = new Map<string, number>();
+    for (let i = 0; i < liveSpaces.length; i++) {
+      const sp = liveSpaces[i];
+      spaceOffsets.set(sp.id, i);
+      for (const tab of sp.tabs) liveIds.add(tab.id);
+    }
+
+    let projected: SpaceInfo[] | null = null;
+    let parkedPanes: PaneInfo[] | null = null;
+    const removed: SpaceInfo[] = [];
+    for (const [spaceId, entries] of grouped) {
+      const offset = spaceOffsets.get(spaceId);
+      const live = offset === undefined ? null : liveSpaces[offset];
+      let tabs: TabInfo[] | null = null;
+      let latest: ParkedInfo | null = null;
+      for (const { info, tab, pane } of entries) {
+        // The park/open event can overlap the physical host tab. The host wins.
+        if (liveIds.has(tab.id)) continue;
+        if (!tabs) tabs = live ? [...live.tabs] : [];
+        tabs.splice(tab.index - 1, 0, tab);
+        parkedPanes ??= [];
+        parkedPanes.push(pane);
+        if (!latest || info.at > latest.at || (info.at === latest.at && info.space.removed)) latest = info;
+      }
+      if (!tabs || !latest) continue;
+      for (let i = 0; i < tabs.length; i++) {
+        const tab = tabs[i];
+        const index = i + 1;
+        if (tab.index !== index) tabs[i] = { ...tab, index, name: tab.named === false ? String(index) : tab.name };
+      }
+      if (live && offset !== undefined) {
+        projected ??= [...liveSpaces];
+        projected[offset] = { ...live, tabs };
+      } else {
+        const { id, index, name, named, folder, machine } = latest.space;
+        const machineKey = normalizeMachineKey(machine);
+        removed.push({
+          id,
+          index,
+          name,
+          named,
+          folder,
+          machine: machineKey === "local" ? null : machineKey,
+          branch: null,
+          active: false,
+          status: null,
+          tabs,
+        });
+      }
+    }
+    if (removed.length) {
+      projected ??= [...liveSpaces];
+      removed.sort((a, b) => a.index - b.index);
+      for (const sp of removed) insertParkedSpace(projected, sp);
+    }
+    return { spaces: projected ?? liveSpaces, parkedPanes: parkedPanes ?? noParkedPanes };
+  });
+}
+
+export const frameSpaces = () => frameThreadLayout().spaces;
+export const framePanes = () =>
+  frameRaw("threadPanes", () => {
+    const { parkedPanes } = frameThreadLayout();
+    const live = frameHostPanes();
+    return parkedPanes.length ? live.concat(parkedPanes) : live;
+  });
 const spaces = frameSpaces;
 const panes = framePanes;
 const terminals = frameTerminals;
@@ -3907,7 +4066,7 @@ export function reconcileFocusRetain(
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
 
-  if (tabInSpaces && targetReady && activeFocused?.tab !== retain.tabId) {
+  if (tabInSpaces && targetReady && activeFocused?.tab !== retain.tabId && hostTabExists(retain.tabId)) {
     if (now - (retain.lastSelectAt || 0) >= FOCUS_SELECT_THROTTLE_MS) {
       setShared("keep.focusRetain", {
         ...retain,
@@ -3930,6 +4089,14 @@ const ACTION_FLIGHT_SHARED_KEY = "keep.rpcActionFlight";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
 const ACTION_STALE_TTL_MS = 15000;
 const HEADER_OWNER_SHARED_KEY = "keep.headerOwnerAlive";
+const PENDING_THREAD_SELECT_KEY = "keep.pendingThreadSelect";
+
+interface PendingThreadSelection {
+  tabId: string;
+  fromTabId: string | null;
+  expiresAt: number;
+  ready: boolean;
+}
 let _headerSlotId: string | null = null;
 let _actionSeq = 0;
 
@@ -3961,13 +4128,13 @@ function listVisibleActions(): ActionEntry[] {
 }
 
 function hasVisibleAction(
-  kind: "unload" | "resume",
+  kind: "unload" | "resume" | "open",
   tabId: string | null | undefined,
   metaKey?: string | null
 ): boolean {
   return listVisibleActions().some((entry) => {
     if (!entry) return false;
-    if (kind === "unload" ? entry.kind !== "unload" : !isResumeAction(entry)) return false;
+    if (kind === "resume" ? !isResumeAction(entry) : entry.kind !== kind) return false;
     return actionMatchesTab(entry, tabId, metaKey);
   });
 }
@@ -4026,8 +4193,8 @@ function derivedFlightMaps(): FlightHints {
     const { createdAt: startedAt, tabId } = entry;
     const unknown = entry.phase === "sent-unknown";
     const hints = entry.kind === "unload" ? unloadingByTab : isResumeAction(entry) ? resumingByTab : null;
+    if (entry.kind === "open" || hints) checkingResult ||= unknown;
     if (hints) {
-      checkingResult ||= unknown;
       const hint: LifecycleHint = {
         startedAt,
         checkingResult: unknown,
@@ -4611,6 +4778,13 @@ function reconcileSentUnknown(
     const key = actionMetaKey(entry);
     if (entity && ((entity.kind !== "session" && entity.kind !== "thread") || entity.key !== key)) return true;
     const session = state.sessions[key];
+    if (entry.kind === "open") {
+      const restored = Boolean(session && !session.parked);
+      if (!restored && entity) return true;
+      if (!restored) disagree = true;
+      markPendingThreadOpen(entry.tabId, restored);
+      return false;
+    }
     const matchesShelf =
       !entry.method ||
       outboxResultMatches(
@@ -4871,13 +5045,16 @@ export async function flushDaemonRpcActions(cx: KeepCx | Record<string, any> | n
   const now = Date.now();
   const fresh = pending.filter((entry) => entry?.kind && now - (entry.createdAt || 0) < ACTION_STALE_TTL_MS);
   const stale = pending.filter((entry) => !entry?.kind || now - (entry.createdAt || 0) >= ACTION_STALE_TTL_MS);
-  const lifecycle = fresh.filter((entry) => entry.kind === "unload" || isResumeAction(entry));
+  const lifecycle = fresh.filter((entry) => entry.kind === "open" || entry.kind === "unload" || isResumeAction(entry));
   if (lifecycle.length) writeActionFlight([...readActionFlight(), ...lifecycle]);
   setShared(ACTION_QUEUE_SHARED_KEY, []);
   toastNotSent(stale);
   if (fresh.length === 0) return 0;
 
   const tasks = fresh.map((entry) => {
+    if (entry.kind === "open") {
+      return openThreadForSelection(entry.tabId, true).catch(() => false);
+    }
     if (entry.kind === "resume") {
       return resumeThread(entry.tabId, entry.fallbackSnapshot || null, {
         ...(entry.opts || {}),
@@ -5671,8 +5848,9 @@ export function isTabPendingDeletion(tabId: string | null | undefined): boolean 
 }
 
 export function sweepUiFlightHints(): void {
+  if (_pendingDeletedTabs.size === 0) return;
   const liveTabs = new Set<string>();
-  for (const sp of spaces()) {
+  for (const sp of frameHostSpaces()) {
     for (const tb of sp.tabs || []) liveTabs.add(tb.id);
   }
   let delChanged = false;
@@ -5790,6 +5968,15 @@ function normalizeChildAgentView(child: ChildAgentView, machine: string | null):
   return child.machine === machine && child.rootTabId === rootTabId ? child : { ...child, machine, rootTabId };
 }
 
+function normalizeParkedInfo(parked: ParkedInfo | null | undefined, machine: string | null): ParkedInfo | null {
+  if (!parked) return null;
+  if (!machine || machine === "local") return parked;
+  const id = remoteScopedTabKey(machine, parked.space.id);
+  return id === parked.space.id && machine === parked.space.machine
+    ? parked
+    : { ...parked, space: { ...parked.space, id, machine } };
+}
+
 function normalizeSessionView(
   raw: any,
   isLocal: boolean,
@@ -5801,6 +5988,7 @@ function normalizeSessionView(
   if (!rawId) return null;
   const childMachine = isLocal ? null : mAlias;
   const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, rawId);
+  const parked = normalizeParkedInfo(raw.parked, childMachine);
   const baseSnap = compactSessionSnapshot(raw.snapshot);
   const snapObj = baseSnap
     ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : (baseSnap.machine ?? mAlias) }
@@ -5824,7 +6012,8 @@ function normalizeSessionView(
   return {
     ...raw,
     id: tabKey,
-    spaceId: raw.spaceId || "",
+    spaceId: parked?.space.id ?? (raw.spaceId || ""),
+    parked,
     machine: isLocal ? (raw.machine ?? null) : (raw.machine ?? mAlias),
     title: raw.title || "",
     titleSource: raw.titleSource === "manual" ? "manual" : "auto",
@@ -5907,18 +6096,8 @@ function applySessionUpsertedEvent(ev: Record<string, any>): void {
 
   const wasUnloaded = prevSession?.residency === "unloaded";
   const isUnloaded = norm.residency === "unloaded";
-  const curSpaces = typeof spaces === "function" ? spaces() : [];
-  const curPanes = typeof panes === "function" ? panes() : [];
-  const curTerms = typeof terminals === "function" ? terminals() : [];
-  const curFocused = typeof focused === "function" ? focused() : null;
-  if (!wasUnloaded && isUnloaded) {
-    if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
-      armFocusRetain(tabKey, "unload");
-    }
-  } else if (wasUnloaded && !isUnloaded) {
-    if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
-      armFocusRetain(tabKey, "resume");
-    }
+  if (wasUnloaded !== isUnloaded && shouldRetainFocusForTransition(tabKey, focused())) {
+    armFocusRetain(tabKey, isUnloaded ? "unload" : "resume");
   }
   reconcileSentUnknown(mAlias, { kind: "session", key: tabKey });
 }
@@ -6321,18 +6500,8 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
   } else if (kind === "upsert_session" && normSession && tabKey) {
     const wasUnloaded = prevSession?.residency === "unloaded";
     const isUnloaded = normSession.residency === "unloaded";
-    const curSpaces = typeof spaces === "function" ? spaces() : [];
-    const curPanes = typeof panes === "function" ? panes() : [];
-    const curTerms = typeof terminals === "function" ? terminals() : [];
-    const curFocused = typeof focused === "function" ? focused() : null;
-    if (!wasUnloaded && isUnloaded) {
-      if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
-        armFocusRetain(tabKey, "unload");
-      }
-    } else if (wasUnloaded && !isUnloaded) {
-      if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
-        armFocusRetain(tabKey, "resume");
-      }
+    if (wasUnloaded !== isUnloaded && shouldRetainFocusForTransition(tabKey, focused())) {
+      armFocusRetain(tabKey, isUnloaded ? "unload" : "resume");
     }
   }
 
@@ -6785,6 +6954,50 @@ function flushLiveCoalesceQueue(): void {
   cx?.notify?.();
 }
 
+const REPORT_FOCUS_CAPABILITY = "session.report_focus";
+
+interface ParkingFocusReport {
+  desired: string | null | undefined;
+  sent: string | null | undefined;
+  cancel: (() => void) | null;
+  inFlight: boolean;
+}
+
+let _parkingFocusReport: ParkingFocusReport | null = null;
+
+/** keep-header calls this on render; the timer sends outside the render and coalesces focus changes. */
+export function syncParkingFocus(): void {
+  const report = _parkingFocusReport;
+  const client = _daemonClient;
+  if (!report || !client) return;
+  const f = focused();
+  const localTab = f?.tab && !f.tab.includes("/") && !f.space?.includes("/") ? f.tab : null;
+  if (localTab === report.desired || frameMachines().some((m) => m.name == null && m.layout === "loading")) return;
+  report.desired = localTab;
+  report.cancel?.();
+  report.cancel = null;
+  scheduleParkingFocusReport(client, report);
+}
+
+function scheduleParkingFocusReport(client: KeepClient, report: ParkingFocusReport): void {
+  if (_parkingFocusReport !== report || report.inFlight || report.desired === report.sent) return;
+  report.cancel = scheduleSafeTimer(250, () => {
+    report.cancel = null;
+    const tab = report.desired;
+    if (tab === undefined || !client.isConnected()) return;
+    report.sent = tab;
+    report.inFlight = true;
+    // Herdr currently has no tab-navigation history. The daemon tracks when focus leaves each tab.
+    client
+      .request(REPORT_FOCUS_CAPABILITY, { tab_id: tab, recent_tab_ids: [] })
+      .catch(() => {})
+      .finally(() => {
+        report.inFlight = false;
+        scheduleParkingFocusReport(client, report);
+      });
+  });
+}
+
 export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null): void {
   if (typeof checking === "function" && checking()) return;
   stopDaemonSync({ disconnect: true });
@@ -6827,12 +7040,18 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   });
 
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
+    _parkingFocusReport?.cancel?.();
+    _parkingFocusReport =
+      st.status === "connected" && st.capabilities?.includes(REPORT_FOCUS_CAPABILITY)
+        ? { desired: undefined, sent: undefined, cancel: null, inFlight: false }
+        : null;
     setShared("keep.daemonStatus", st);
     const uiBridgeEnabled =
       st.status === "connected" && Array.isArray(st.capabilities) && st.capabilities.includes("ui-bridge");
     setShared("keep.ui_bridge.enabled", uiBridgeEnabled);
     if (st.status === "connected") {
       setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+      syncParkingFocus();
       syncSnapshotFromDaemon(cx);
       scheduleOutboxReconcile();
     } else {
@@ -6994,6 +7213,8 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   const ownerClosing = disconnect && (_daemonSyncOwner || _headerMountedLocal);
   _daemonSyncOwner = false;
   _headerMountedLocal = false;
+  _parkingFocusReport?.cancel?.();
+  _parkingFocusReport = null;
   if (_liveCoalesceCancel) {
     _liveCoalesceCancel();
     _liveCoalesceCancel = null;
@@ -7449,10 +7670,12 @@ function rehydrateSessionMap(raw: any): Record<string, SessionView> {
       continue;
     }
     const s = sess as Record<string, any>;
+    const parked = normalizeParkedInfo(s.parked, s.machine ?? null);
     const next: Record<string, any> = {
       ...s,
       id: s.id ?? id,
-      spaceId: s.spaceId ?? "",
+      spaceId: parked?.space.id ?? s.spaceId ?? "",
+      parked,
       machine: s.machine ?? null,
       revision: Number(s.revision) || 0,
       liveEpoch: Number(s.liveEpoch) || 0,
@@ -10602,8 +10825,8 @@ export function renameProject(projectKey: string, newName: string): ProjectMeta 
     customName: true,
     updatedAt: Date.now(),
   };
-  for (const spId of proj.spaceIds || []) {
-    run("space.rename", { id: spId, name: cleanName });
+  for (const sp of frameHostSpaces()) {
+    if (proj.spaceIds?.includes(sp.id)) run("space.rename", { id: sp.id, name: cleanName });
   }
   const m = proj.machine ?? null;
   enqueueDaemonMutation({
@@ -10801,7 +11024,7 @@ export async function removeProject(
         const ok = await deleteThread(tb.id, true);
         if (ok === false) return false;
       }
-      if (spaces().some((sp) => sp.id === spId)) {
+      if (frameHostSpaces().some((sp) => sp.id === spId)) {
         run("space.close", { id: spId, confirmed: true });
       }
     }
@@ -11535,6 +11758,7 @@ export function openProjectHome(
 ): boolean {
   const uProj = findUnifiedProjectByKey(keyOrId);
   if (!uProj || uProj.isScratch) return false;
+  if (pendingThreadSelection()) setShared(PENDING_THREAD_SELECT_KEY, null);
   const curUi = getUi();
   const prevTabId =
     opts.prevTabId !== undefined
@@ -11587,13 +11811,9 @@ export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean 
     projectHomePrevTabId: null,
   });
   run("layout.select", { stack: "work-content", child: workStageStackChildId() });
-  if (opts.restorePrev !== false && prevTab) {
-    const isLivePrev = spaces().some(
-      (sp: any) => Array.isArray(sp?.tabs) && sp.tabs.some((tb: any) => tb?.id === prevTab)
-    );
-    if (isLivePrev && focused()?.tab !== prevTab) {
-      run("tab.select", { id: prevTab });
-    }
+  if (opts.restorePrev !== false && prevTab && focused()?.tab !== prevTab) {
+    if (getSessionView(prevTab)?.parked) selectThread(prevTab);
+    else if (hostTabExists(prevTab)) run("tab.select", { id: prevTab });
   }
   if (_projectHomeHidPanel) {
     _projectHomeHidPanel = false;
@@ -11964,7 +12184,7 @@ export function resetAutoTitle(tabId: string | null | undefined): SessionView | 
     (sp?.name && sp.name !== "No project" ? sp.name : null) ||
     (tabNameUsable ? tab.name : `Thread ${(tab as any)?.index || 1}`);
   const machine = getTabMachine(metaKey);
-  if (!isDaemonConnected()) {
+  if (!isDaemonConnected() && !existing?.parked) {
     run("tab.rename", { id: tabId, name: "" });
   }
   enqueueDaemonMutation({
@@ -12002,7 +12222,7 @@ export async function renameThread(
   const title =
     cleanHarnessTitle(clean, { cwd: sp?.folder || "", spaceFolder: sp?.folder || "" }) || codePointSlice(clean, 0, 84);
   const machine = getTabMachine(metaKey);
-  if (!isDaemonConnected()) {
+  if (!isDaemonConnected() && !existing?.parked) {
     run("tab.rename", { id: tabId, name: title });
   }
   enqueueDaemonMutation({
@@ -12269,15 +12489,17 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   const tabMachine = slashIdx > 0 ? sTabId.slice(0, slashIdx) : null;
   const normTab = normalizeTabId(sTabId);
   const f = typeof focused === "function" ? (focused() as Record<string, any> | null) : null;
-  const allPanes = (typeof panes === "function" ? panes() : []) as Array<Record<string, any>>;
-  const allSpaces = (typeof spaces === "function" ? spaces() : []) as Array<Record<string, any>>;
+  const allPanes = frameHostPanes() as Array<Record<string, any>>;
+  const allSpaces = frameHostSpaces() as Array<Record<string, any>>;
   const allTerms = (typeof terminals === "function" ? terminals() : []) as Array<Record<string, any>>;
   const termByAddr = new Map<string, any>();
   for (const tm of allTerms) {
     if (tm?.address) termByAddr.set(tm.address, tm);
   }
   const ctx = resolveTabContext(sTabId, { exactFirst: true, machine: tabMachine });
-  let candidatePanes = ctx.panes.filter((p) => paneBelongsToMachine(p, tabMachine, termByAddr));
+  let candidatePanes = ctx.panes.filter(
+    (p) => !p.pane?.startsWith("parked:") && paneBelongsToMachine(p, tabMachine, termByAddr)
+  );
   if (candidatePanes.length === 0) {
     const resolvedFocus = resolveFocusedTab(f, allSpaces);
     const activeTab = resolvedFocus.tab;
@@ -12397,6 +12619,7 @@ function buildOfflineSyntheticSessionView(
     snoozedUntil: null,
     archivedAt: null,
     unloadedAt: null,
+    parked: null,
     snapshot: null,
     ownActivity: effActivity,
     effectiveActivity: effActivity,
@@ -12542,12 +12765,16 @@ export function resolveSessionViewMemo(
   const { gitInfo, pr } = resolveSessionLocation(space, session, panesOfTab, st);
   let spaceJson = memo.spaceJson.get(space);
   if (spaceJson === undefined) {
-    spaceJson = JSON.stringify(space ?? null, (k, v) => (k === "tabs" ? undefined : v));
+    spaceJson = JSON.stringify([space?.id, space?.name, space?.folder, space?.machine]);
     memo.spaceJson.set(space, spaceJson);
   }
   let panesJson = "";
   for (const p of panesOfTab) {
-    panesJson += JSON.stringify(p);
+    panesJson += JSON.stringify(
+      !p.terminal && (p.mod === "keep-dormant" || p.mod === "t3-dormant")
+        ? [p.mod, p.cwd, p.branch, p.status, p.app, p.program, p.active]
+        : p
+    );
     const addr = p?.terminal;
     if (!addr) continue;
     let tj = memo.termJson.get(addr);
@@ -12559,11 +12786,12 @@ export function resolveSessionViewMemo(
   }
   let sessionJson = memo.sessionJson.get(session);
   if (sessionJson === undefined) {
-    sessionJson = JSON.stringify(session);
+    const { parked: _parked, revision: _revision, ...renderedSession } = session;
+    sessionJson = JSON.stringify(renderedSession);
     memo.sessionJson.set(session, sessionJson);
   }
   const key = [
-    JSON.stringify(tab ?? null),
+    JSON.stringify([tab?.id, tab?.name, tab?.status, tab?.settled, tab?.working_since]),
     spaceJson,
     panesJson,
     sessionJson,
@@ -12573,6 +12801,10 @@ export function resolveSessionViewMemo(
   const id = String(tab?.id || session.id || "");
   const hit = memo.rows.get(id);
   if (hit && hit.key === key) {
+    hit.item.tab = tab;
+    hit.item.space = space;
+    hit.item.session = session;
+    hit.item.panes = panesOfTab;
     memo.next.set(id, hit);
     return hit.item;
   }
@@ -13182,7 +13414,7 @@ export function pinThread(
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
   const shouldResume = Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
-  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  if (!isDaemonConnected() && !existing?.parked) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
   return dispatchCompoundShelfTransition({
@@ -13255,7 +13487,7 @@ export function settleThread(tabId: string, reason = "manual", opts: { cascade?:
   const nextLastTurn = Math.max(existing?.lastTurn || 0, maxTurn || 0);
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, nextLastTurn);
   const activeTab = focused()?.tab;
-  if (!isDaemonConnected() && tabId && tabId !== activeTab) {
+  if (!isDaemonConnected() && !existing?.parked && tabId && tabId !== activeTab) {
     run("tab.settle", { id: tabId });
   }
   const extraParams: Record<string, any> = {};
@@ -13298,7 +13530,7 @@ export function unsettleThread(
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
   const shouldResume = !skipAutoResume && Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
-  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  if (!isDaemonConnected() && !existing?.parked) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
   return dispatchCompoundShelfTransition({
@@ -13512,7 +13744,7 @@ export async function detachChild(
   const { machine, rpcTabId } = resolveChildRpcTarget(tabId);
   const scopedAddress = machine && !address.includes("/") ? remoteScopedTabKey(machine, address) : address;
   if (!internalOpts?._delegatedFromUi && !spaceId) {
-    const allSpaces = spaces();
+    const allSpaces = frameHostSpaces();
     const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
     const child: ChildAgentRef = resolveSubtabChildren(tabId).find(
       (c: ChildAgentRef) => c?.address === scopedAddress || c?.wireAddress === scopedAddress || c?.address === address
@@ -13565,12 +13797,7 @@ export async function reattachThread(
   } finally {
     // The delegated runner also restores: the caller already moved to the parent. Only while
     // focus is still on that parent and the child tab is still open, so a newer selection wins.
-    if (
-      !ok &&
-      parentKey &&
-      focused()?.tab === parentKey &&
-      spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId))
-    ) {
+    if (!ok && parentKey && focused()?.tab === parentKey && hostTabExists(tabId)) {
       selectThread(tabId);
     }
   }
@@ -13582,7 +13809,7 @@ export function snoozeThread(tabId: string, untilMs: number): void {
   const existing = lookupSessionView(getState().sessions, tabId);
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
-  if (!isDaemonConnected()) run("tab.settle", { id: tabId });
+  if (!isDaemonConnected() && !existing?.parked) run("tab.settle", { id: tabId });
   enqueueDaemonMutation({
     method: "session.snooze",
     params: {
@@ -13616,7 +13843,7 @@ export function wakeThread(
   const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
   const shouldResume = Boolean(isRawSessionUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
-  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  if (!isDaemonConnected() && !existing?.parked) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
   return dispatchCompoundShelfTransition({
@@ -13758,7 +13985,7 @@ export function unarchiveThread(
   const ms = getMachineSettings(machine);
   const tabInSpaces = spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
   const shouldResume = Boolean((isRawSessionUnloaded(metaKey, existing) || !tabInSpaces) && ms.autoResumeOnUnsettle);
-  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  if (!isDaemonConnected() && !existing?.parked) run("tab.unsettle", { id: tabId });
   const target = resolveDaemonTarget(machine);
   const wireId = wireTabIdForMachine(metaKey, machine);
   return dispatchCompoundShelfTransition({
@@ -13792,9 +14019,9 @@ export async function deleteThread(
   }
   const st = getState();
   const m = lookupSessionView(st.sessions, tabId);
-  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId)) as any;
-  const machine: string | null = spaceObj?.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
-  const termIds = panes()
+  const spaceObj = frameHostSpaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
+  const machine = spaceObj?.machine ?? m?.parked?.space.machine ?? m?.machine ?? m?.snapshot?.machine ?? null;
+  const termIds = frameHostPanes()
     .filter((p) => p.tab === tabId && p.terminal)
     .map((p) => p.terminal)
     .filter((id): id is string => Boolean(id));
@@ -13830,6 +14057,10 @@ export async function deleteThread(
     }
   }
   if (!daemonHandled) {
+    if (m?.parked) {
+      showToast(t("toast.daemonDisconnected", { host: getLocalHostLabel() }));
+      return false;
+    }
     if (spaceObj && spaceObj.tabs.length <= 1) {
       run("space.close", { id: spaceObj.id, confirmed: true });
     } else {
@@ -13854,8 +14085,118 @@ export async function deleteThread(
   return true;
 }
 
+function pendingThreadSelection(): PendingThreadSelection | null {
+  return (shared(PENDING_THREAD_SELECT_KEY) as PendingThreadSelection | null) || null;
+}
+
+function markPendingThreadOpen(tabId: string, ready: boolean): void {
+  const pending = pendingThreadSelection();
+  if (pending?.tabId === tabId) setShared(PENDING_THREAD_SELECT_KEY, ready ? { ...pending, ready } : null);
+}
+
+function hostTabExists(tabId: string): boolean {
+  return frameHostSpaces().some((sp) => sp.tabs.some((tab) => tab.id === tabId));
+}
+
+/** The open result and the host layout are delivered separately. Select only a real tab. */
+export function flushPendingThreadSelection(): void {
+  const pending = pendingThreadSelection();
+  if (!pending) return;
+  const current = focused()?.tab || null;
+  if (
+    Date.now() >= pending.expiresAt ||
+    (pending.fromTabId && current && current !== pending.fromTabId && current !== pending.tabId)
+  ) {
+    setShared(PENDING_THREAD_SELECT_KEY, null);
+    return;
+  }
+  if (!pending.ready || !hostTabExists(pending.tabId)) return;
+  setShared(PENDING_THREAD_SELECT_KEY, null);
+  selectThreadNow(pending.tabId, getState());
+}
+
+async function openThreadForSelection(tabId: string, delegated = false): Promise<boolean> {
+  const sess = getSessionView(tabId);
+  const metaKey = sess?.id || tabId;
+  if (!delegated && hasVisibleAction("open", tabId, metaKey)) return false;
+  if (!isDaemonConnected()) {
+    if (delegated) {
+      endActionFlightMatching((e) => !e.phase && e.kind === "open" && actionMatchesTab(e, tabId, metaKey));
+    }
+    markPendingThreadOpen(tabId, false);
+    showToast(t("toast.daemonDisconnected", { host: getLocalHostLabel() }));
+    return false;
+  }
+  const machine = sess?.parked?.space.machine ?? getTabMachine(metaKey);
+  const entry = { kind: "open", dedupeKey: `open:${metaKey}`, tabId, metaKey, machine } as const;
+  if (!delegated && shouldDelegateLifecycleRpcToHeader()) return enqueueDaemonAction(entry);
+  if (await restoreParkedTab(entry, delegated)) {
+    markPendingThreadOpen(tabId, true);
+    flushPendingThreadSelection();
+    return true;
+  }
+  if (!hasVisibleAction("open", tabId, metaKey)) markPendingThreadOpen(tabId, false);
+  return false;
+}
+
+async function restoreParkedTab(
+  entry: { kind: "open"; tabId: string; metaKey: string; machine: string | null },
+  delegated = false
+): Promise<boolean> {
+  const { metaKey, machine } = entry;
+  markKeepDocWrite({ machine });
+  const res = await callLifecycleMutation(
+    entry,
+    "session.open",
+    { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(metaKey, machine) },
+    delegated
+  );
+  if (res?.session && typeof res.session === "object") {
+    applyLifecycleSession(metaKey, machine, res.session as SessionView);
+  }
+  return Boolean(res);
+}
+
 export function selectThread(tabId: string): void {
   const st = getState();
+  const sess = lookupSessionView(st.sessions, tabId);
+  const pending = pendingThreadSelection();
+  const openId = sess?.id || tabId;
+  if (
+    pending?.tabId === openId &&
+    Date.now() < pending.expiresAt &&
+    (pending.ready || hasVisibleAction("open", openId))
+  ) {
+    flushPendingThreadSelection();
+    return;
+  }
+  if (!sess?.parked) {
+    if (pending) setShared(PENDING_THREAD_SELECT_KEY, null);
+    selectThreadNow(tabId, st);
+    return;
+  }
+  if (checking()) return;
+  setShared(PENDING_THREAD_SELECT_KEY, {
+    tabId: openId,
+    fromTabId: focused()?.tab || null,
+    expiresAt: Date.now() + MUTATION_RPC_OPTIONS.timeoutMs + ACTION_STALE_TTL_MS,
+    ready: false,
+  } satisfies PendingThreadSelection);
+  void openThreadForSelection(openId);
+}
+
+export function selectAdjacentThread(by: -1 | 1): void {
+  const { space, tabId } = resolveFocusedTab();
+  const tabs: TabInfo[] | undefined = space?.tabs;
+  const index = tabs?.findIndex((tab) => tab.id === tabId) ?? -1;
+  if (tabs && index >= 0) {
+    selectThread(tabs[(index + by + tabs.length) % tabs.length].id);
+  } else {
+    closeProjectHome({ restorePrev: false });
+  }
+}
+
+function selectThreadNow(tabId: string, st: KeepState): void {
   if (st.ui?.projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
@@ -14341,7 +14682,7 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
 
 export function focusActiveTerminalPane(tabId: string | null | undefined): void {
   const f = focused();
-  const allPanes = panes();
+  const allPanes = frameHostPanes();
   const isDormantPane = (paneId: string | null | undefined): boolean => {
     if (!paneId) return false;
     const m = allPanes.find((p) => p?.pane === paneId)?.mod;
@@ -14891,7 +15232,9 @@ export function handleUndoToast(): void {
   if (act.type === "restore_thread_meta" && act.prev) {
     const machine = getTabMachine(act.tabId);
     const wasSettled = Boolean(act.prev.settled ?? act.prev.shelf === "settled");
-    if (!isDaemonConnected() && !wasSettled) run("tab.unsettle", { id: act.tabId });
+    if (!isDaemonConnected() && !wasSettled && !getSessionView(act.tabId)?.parked) {
+      run("tab.unsettle", { id: act.tabId });
+    }
     enqueueDaemonMutation({
       method: "session.settle",
       params: {
@@ -15112,6 +15455,41 @@ export async function createNewThread({
     argv = [...customArgv];
   }
 
+  // A launcher can still target a project whose last tab was parked. Restore that space
+  // rather than creating another space for the same project.
+  const findLaunchSpace = (allSpaces: SpaceInfo[]) =>
+    targetSpaceId
+      ? allSpaces.find((sp) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
+      : findProjectSpace(targetFolder, targetMachine, allSpaces);
+  let matchedSpace = !isScratch && !isWorktree ? findLaunchSpace(frameHostSpaces()) : null;
+  if (!matchedSpace && !isScratch && !isWorktree) {
+    const projectedSpace = findLaunchSpace(spaces());
+    const parkedTab = projectedSpace?.tabs.find((tab) => getSessionView(tab.id)?.parked);
+    if (projectedSpace && parkedTab && daemonPrepared) {
+      const opened = await restoreParkedTab({
+        kind: "open",
+        tabId: parkedTab.id,
+        metaKey: parkedTab.id,
+        machine: targetMachine,
+      });
+      if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
+      if (!opened) return { ok: false, error: t("toast.resultUnknown") };
+      // Unlike tab selection, launch owns an awaited result in this view. Give the host's
+      // independent doc watch time to expose the restored space before sending tab.new.
+      const deadline = Date.now() + 2500;
+      matchedSpace = findLaunchSpace(frameHostSpaces());
+      while (!matchedSpace && Date.now() < deadline) {
+        const waited = await new Promise<boolean>((resolve) => {
+          scheduleSafeTimer(50, () => resolve(true), { onCancel: () => resolve(false) });
+        });
+        if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
+        if (!waited) break;
+        matchedSpace = findLaunchSpace(frameHostSpaces());
+      }
+      if (!matchedSpace) return { ok: false, error: t("toast.resultUnknown") };
+    }
+  }
+
   // Remember last used agent, machine, and workspace isolation locally
   if (agentKind) {
     setUi({ lastAgent: agentKind });
@@ -15165,14 +15543,7 @@ export async function createNewThread({
     }
   }
 
-  // If project folder changed (e.g. worktree) or no target space exists, open in matching space or create one
-  const matchedSpace = isScratch
-    ? null
-    : targetSpaceId
-      ? spaces().find((sp) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
-      : findProjectSpace(targetFolder, targetMachine);
-
-  if (matchedSpace && !isWorktree) {
+  if (matchedSpace) {
     run("tab.new", {
       space: matchedSpace.id,
       name: name || undefined,

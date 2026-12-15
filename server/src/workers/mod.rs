@@ -3,6 +3,7 @@ pub mod fs_api;
 pub mod git_cmd;
 pub mod git_pr;
 pub mod handoff;
+pub(crate) mod parking;
 pub mod pending_prs;
 pub mod reconciler;
 pub mod scheduler;
