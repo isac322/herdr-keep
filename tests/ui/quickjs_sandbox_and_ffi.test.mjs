@@ -540,6 +540,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.ok(ffiCounts.sharedGet < 30, `25: KeepSidebar WARM sharedGet=${ffiCounts.sharedGet} < 30`);
         assert.ok(ffiCounts.window <= 2, `25: KeepSidebar WARM window=${ffiCounts.window} <= 2`);
         assert.ok(ffiCounts.settings <= 2, `25: KeepSidebar WARM settings=${ffiCounts.settings} <= 2`);
+        assert.ok(ffiCounts.home <= 2, `25: KeepSidebar WARM home=${ffiCounts.home} <= 2`);
         assert.equal(ffiCounts.sharedSet, 0, "25: KeepSidebar WARM render emits 0 setShared calls");
 
         resetCounts();

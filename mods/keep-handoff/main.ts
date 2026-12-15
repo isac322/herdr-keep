@@ -42,6 +42,7 @@ function formatSize(bytes: number): string {
 
 export default class KeepHandoff extends View {
   _scope!: ViewScope | null;
+  _props!: Record<string, any>;
   peerScroll!: ScrollHandle | null;
   handle!: FocusHandle;
   _preflightSeq!: number;
@@ -57,10 +58,27 @@ export default class KeepHandoff extends View {
   waitForIdle!: boolean;
   starting!: boolean;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-handoff",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -80,7 +98,6 @@ export default class KeepHandoff extends View {
     this.waitForIdle = true;
     this.starting = false;
 
-    const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
 
     const candidates = this.buildCandidates(getState());
@@ -100,12 +117,12 @@ export default class KeepHandoff extends View {
     this.peerScroll?.release?.();
     this.peerScroll = null;
     this.handle?.release();
-    const p = props();
+    const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
   }
 
   tabId(): string | null {
-    return props()?.tabId || focused()?.tab || null;
+    return this.liveProps().tabId || focused()?.tab || null;
   }
 
   srcMachine(st: KeepState): string {
@@ -259,7 +276,7 @@ export default class KeepHandoff extends View {
       .then(() => {
         if (this._scope?.closed) return;
         this.starting = false;
-        closePopupAction(props(), "handoff_started");
+        closePopupAction(this.liveProps(), "handoff_started");
       })
       .catch((err: any) => {
         if (this._scope?.closed) return;
@@ -271,6 +288,7 @@ export default class KeepHandoff extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      const p = this.liveProps();
       const c = C();
       const st = getState();
       const id = this.tabId();
@@ -308,14 +326,14 @@ export default class KeepHandoff extends View {
         (!pf || pf.canMove);
 
       const pickerTitle = t("handoff.pickerTitle");
-      const threadTitle = sess?.title || props()?.title || "";
+      const threadTitle = sess?.title || p.title || "";
       const srcHostDisplay = formatHostLabel(src === "local" ? null : src, { atPrefix: true });
 
       return zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: 288,
         focusHandle: this.handle,
-        onEscape: () => closePopupAction(props(), "escape"),
+        onEscape: () => closePopupAction(this.liveProps(), "escape"),
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "enter" && nk.unmodified && canStart) {
@@ -332,7 +350,7 @@ export default class KeepHandoff extends View {
               iconColor: c.accentText,
               title: threadTitle && threadTitle !== pickerTitle ? `${pickerTitle} · ${threadTitle}` : pickerTitle,
               rightEl: zedPill(c, { label: srcHostDisplay, tone: "neutral", size: "xs", maxW: 72 }),
-              onClose: () => closePopupAction(props(), "cancel"),
+              onClose: () => closePopupAction(this.liveProps(), "cancel"),
               closeId: "ho-close",
             })
           )
@@ -352,7 +370,7 @@ export default class KeepHandoff extends View {
                     variant: "default",
                     size: "sm",
                     onClick: () => {
-                      closePopupAction(props(), "machines");
+                      closePopupAction(this.liveProps(), "machines");
                       openSettingsDialog({ tab: "machines" });
                     },
                   })
@@ -741,7 +759,7 @@ export default class KeepHandoff extends View {
                     variant: "ghost",
                     flush: true,
                     minW: 64,
-                    onClick: () => closePopupAction(props(), "cancel"),
+                    onClick: () => closePopupAction(this.liveProps(), "cancel"),
                   })
                 )
                 .child(

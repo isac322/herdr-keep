@@ -327,6 +327,7 @@ export function createUiDriver(opts = {}) {
   };
 
   let inRender = false;
+  let inUiAct = false;
   let activeFocusedInput = null;
   let activeMountCx = null;
   let ovSeq = 0;
@@ -403,6 +404,8 @@ export function createUiDriver(opts = {}) {
     watches: [],
     notifications: [],
     checking: false, // false under tests/ui runner; production `herdr-app check` sets true
+    nullPropsDuringAct: Boolean(opts.nullPropsDuringAct),
+    emitChangeOnSetValue: opts.nonFiringInputs ? false : true,
   };
 
   function resetLayout({ sideHidden = false, panelHidden = false, panelTab = "diff", bannerHidden = false } = {}) {
@@ -598,6 +601,7 @@ export function createUiDriver(opts = {}) {
       this._focused = false;
       this.released = false;
       this._boundCx = activeMountCx || makeCx();
+      this._emitChangeOnSetValue = inputOpts.emitChangeOnSetValue;
     }
     static new(inputOpts) {
       if (inRender) throw new Error("InputState.new() cannot be called during render");
@@ -610,7 +614,9 @@ export function createUiDriver(opts = {}) {
       const prev = this._val;
       const next = String(v ?? "");
       this._val = next;
-      if (next !== prev) {
+      const shouldEmit =
+        this._emitChangeOnSetValue !== undefined ? this._emitChangeOnSetValue : host.emitChangeOnSetValue !== false;
+      if (shouldEmit && next !== prev) {
         this.emit("change", {}, this._boundCx || makeCx());
       }
     }
@@ -898,7 +904,7 @@ export function createUiDriver(opts = {}) {
     setBadge: () => {},
     setAgentOrder: () => {},
     checking: () => Boolean(host.checking),
-    props: () => host.props,
+    props: () => (inUiAct && host.nullPropsDuringAct ? null : host.props),
   };
 
   function loadModuleFile(filePath, extraImports = {}) {
@@ -1087,7 +1093,10 @@ export function createUiDriver(opts = {}) {
     "./keep_session_semantics.js": semanticsMod,
     "./keep_agents.js": agentsMod,
   });
-  const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
+  const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), {
+    "./keep_core.js": core,
+    "./keep_ui.js": uiMod,
+  });
   const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
   const modClasses = {};
   for (const entry of manifest.mods) {
@@ -1258,7 +1267,12 @@ export function createUiDriver(opts = {}) {
             `UI Bridge transport for '${name}' is not connected yet. Call await drv.mountReady('${name}', ...) (or await drv.flushMicrotasks()) BEFORE m.render().`
           );
         }
-        return await transport.act(p);
+        inUiAct = true;
+        try {
+          return await transport.act(p);
+        } finally {
+          inUiAct = false;
+        }
       },
       dispatchSizeChange(id, width, height, c2 = cx) {
         const tree = view.render(cx);
@@ -1385,6 +1399,12 @@ export function createUiDriver(opts = {}) {
     now: nowFn,
     makeCx,
     resetLayout,
+    setNullPropsDuringAct: (enabled) => {
+      host.nullPropsDuringAct = Boolean(enabled);
+    },
+    setProps: (nextProps) => {
+      host.props = nextProps;
+    },
     seedWorkspace: () => {
       seedWorkspace(drv);
       if (enableUiBridge) host.shared.set("keep.ui_bridge.enabled", true);

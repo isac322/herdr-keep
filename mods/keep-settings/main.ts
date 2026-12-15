@@ -11,7 +11,7 @@ import {
   type FocusHandle,
 } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, home, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
+import { props, home, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
 import type { Locale } from "../../src/keep_i18n.ts";
 import type {
   KeepCx,
@@ -105,6 +105,7 @@ import {
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   isInputFocused,
   flexTruncateText,
@@ -118,6 +119,7 @@ import {
   measureHeight,
   measuredHeight,
   isMacPlatform,
+  safeCloseOverlay,
 } from "../../src/keep_core.ts";
 
 const updateSettings: typeof _updateSettings = (...args) => {
@@ -882,16 +884,34 @@ export default class KeepSettings extends View {
     this._targetScope = clean === "local" ? LOCAL_SCOPE_ID : clean;
   }
 
+  _props!: Record<string, any>;
+
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
     this._rc = null;
     this._agentProbeInFlight = false;
     this._agentProbeScope = null;
     this._pendingLocEdits = new Map();
-    const p = props() || {};
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-settings",
-      overlay: (_props?.overlay ?? p?.overlay) as string | undefined,
+      overlay: p?.overlay as string | undefined,
       autoReconnect: false,
     });
     if (!isKeepLayoutActive()) {
@@ -946,7 +966,7 @@ export default class KeepSettings extends View {
         updateScopeSettings(this._targetScope, { [key]: inp.value().trim() });
         notifyCx?.notify?.();
       };
-      inp.on("change", (_e, c2) => {
+      onInputChange(inp, (_e, c2) => {
         if (this._syncingLocInputs || this._closed) return;
         if (!isKeepLayoutActive()) {
           this.cancelPendingLocEdit(key);
@@ -4072,7 +4092,7 @@ export default class KeepSettings extends View {
       if (v.action === "archive_thread") {
         rows.push(
           this.lcLinkRow(c, "set-wc-go-archive", "archive", t("settings.lcArchiveLink"), () => {
-            closeOverlay(props()?.overlay);
+            safeCloseOverlay(this.liveProps().overlay);
             run("mod.open", { name: "keep-archive" });
           })
         );
@@ -5787,7 +5807,7 @@ export default class KeepSettings extends View {
             variant: "primary",
             size: "xs",
             onClick: () => {
-              closeOverlay(props()?.overlay);
+              safeCloseOverlay(this.liveProps().overlay);
               run("mod.open", { name: "machine-add" });
             },
           })
@@ -6017,7 +6037,7 @@ export default class KeepSettings extends View {
         icon: "external-link",
         size: "xs",
         onClick: () => {
-          closeOverlay(props()?.overlay);
+          safeCloseOverlay(this.liveProps().overlay);
           run("app.settings", section);
         },
       });
@@ -6299,6 +6319,7 @@ export default class KeepSettings extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
         setQaScopeMeta(this._scope, { busy: false });
@@ -6306,7 +6327,7 @@ export default class KeepSettings extends View {
           id: "settings-keep-required",
           title: t("palette.settings"),
           focusHandle: this.handle,
-          onClose: () => closeOverlay(props()?.overlay),
+          onClose: () => safeCloseOverlay(this.liveProps().overlay),
         });
       }
       const activeLocale = getActiveLocale();
@@ -6535,7 +6556,7 @@ export default class KeepSettings extends View {
             id: "keep-settings-card",
             width: 940,
             height: dialogH,
-            onClose: () => closeOverlay(props()?.overlay),
+            onClose: () => safeCloseOverlay(this.liveProps().overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
               const nk = normalizeKey(ev);
@@ -6546,7 +6567,7 @@ export default class KeepSettings extends View {
                   (c2 || cx).notify();
                   return;
                 }
-                closeOverlay(props()?.overlay);
+                safeCloseOverlay(this.liveProps().overlay);
               }
             },
             // The chrome paints over the body so the scope menu can hang from its own control
@@ -6597,7 +6618,7 @@ export default class KeepSettings extends View {
                             .px(12)
                             .child(zedKbd(c, shortcut("mod.open:keep-settings")))
                         : null,
-                      onClose: () => closeOverlay(props()?.overlay),
+                      onClose: () => safeCloseOverlay(this.liveProps().overlay),
                       closeId: "set-close-btn",
                     })
                   )

@@ -164,6 +164,7 @@ import {
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
+  onInputChange,
   setInputFocusTracked,
   isInputFocused,
   anyInputFocused,
@@ -320,6 +321,7 @@ export {
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
+  onInputChange,
   setInputFocusTracked,
   isInputFocused,
   anyInputFocused,
@@ -413,7 +415,8 @@ const layout = frameLayout;
 const hostSettings = () => frameHostSettings();
 const hostWindow = () => frameRaw("window", _rawHostWindow);
 const hostKeys = () => frameRaw("keys", () => (typeof _rawHostKeys === "function" ? _rawHostKeys() || [] : []));
-const home = () => frameRaw("home", _rawHome);
+export const frameHome = () => frameRaw("home", _rawHome);
+const home = frameHome;
 const appHome = () => frameRaw("appHome", _rawAppHome);
 const shared = (key: string): any => frameShared(key);
 function setShared(key: string, value: unknown): any {
@@ -740,7 +743,7 @@ export function isNewThreadDraftOpen(): boolean {
 }
 
 export function closeNewThreadDraft(overlayId: string | null = null): void {
-  if (overlayId) closeOverlay(overlayId);
+  safeCloseOverlay(overlayId);
 }
 
 export function openNewThreadDialog(props: Record<string, any> = {}): string {
@@ -879,9 +882,17 @@ export function markPopupClosed(
   });
 }
 
+export function safeCloseOverlay(id: unknown): boolean {
+  if (typeof id === "string" && id.length > 0) {
+    closeOverlay(id);
+    return true;
+  }
+  return false;
+}
+
 export function closePopupAction(popupProps: Record<string, any> | null | undefined, reason = "action"): void {
   markPopupClosed(popupProps?.triggerId, popupProps?.overlay, reason);
-  if (popupProps?.overlay) closeOverlay(popupProps.overlay);
+  safeCloseOverlay(popupProps?.overlay);
   if (
     reason === "escape" &&
     !isSidebarHidden() &&
@@ -898,7 +909,7 @@ export function closeActivePopup(reason = "toggle"): boolean {
   const cur = shared("keep.activePopup") as Record<string, any> | null;
   if (!cur?.open) return false;
   markPopupClosed(cur.triggerId, cur.overlayId, reason);
-  if (cur.overlayId) closeOverlay(cur.overlayId);
+  safeCloseOverlay(cur.overlayId);
   return true;
 }
 
@@ -5478,6 +5489,15 @@ export function getDaemonPeers(): DaemonPeer[] {
   const res = Array.isArray(p) ? p : [];
   if (snap) snap.core.daemonPeers = res;
   return res;
+}
+
+export function daemonPeersSignature(peers: any[]): string {
+  return (Array.isArray(peers) ? peers : [])
+    .map(
+      (p) =>
+        `${p?.core_id || ""}:${p?.name || ""}:${p?.state || ""}:${p?.error_code || ""}:${p?.protocol_mismatch ? 1 : 0}`
+    )
+    .join(",");
 }
 
 function mergeSyncedSettingsIntoShared(

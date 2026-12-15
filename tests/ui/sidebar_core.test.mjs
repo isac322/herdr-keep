@@ -1545,4 +1545,375 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       }
     }
   });
+
+  test("Slice A regressions: memo keys (remote effective/v2/fleet/settings outbox/theme/deleted), peer sig, frameHome & safeCloseOverlay", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, uiMod, collectIds, findById, nodeProps: _np, mkSessionView } = drv;
+    drv.seedWorkspace();
+
+    // 1) KeepSidebar 3-tier memo & cacheSig invalidation for remoteMachineEffective, remoteV2Peers, fleetSettings, settings.* outbox vs session.* outbox
+    {
+      const savedSpaces = [...host.spaces];
+      const savedPanes = [...host.panes];
+      const savedTerms = [...host.terminals];
+      const savedAgents = [...host.agents];
+      const savedMachines = [...host.machines];
+      const savedFocused = { ...host.focused };
+      const savedSettings = { ...core.getSettings() };
+      const savedState = core.getState();
+      const { view, cx } = mountView("keep-sidebar");
+      try {
+        host.machines = [
+          { name: null, status: "connected" },
+          { name: "gpu-box", status: "connected", layout: "ready" },
+        ];
+        host.spaces = [
+          {
+            id: "sp-loc",
+            name: "alpha",
+            folder: "/tmp/alpha",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-loc", index: 1, name: "Local Thread", named: true, active: true, settled: false }],
+          },
+          {
+            id: "sp-rem",
+            name: "rem-work",
+            folder: "/remote/scratch/task-1",
+            machine: "gpu-box",
+            active: false,
+            tabs: [{ id: "tb-rem", index: 2, name: "Remote Thread", named: true, active: false, settled: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-loc", tab: "tb-loc", terminal: "t-loc", cwd: "/tmp/alpha", program: "claude" },
+          { pane: "p-rem", tab: "tb-rem", terminal: "t-rem", cwd: "/remote/scratch/task-1", program: "claude" },
+        ];
+        host.terminals = [
+          { address: "t-loc", status: "idle", state: "running", turn: 1 },
+          { address: "t-rem", status: "idle", state: "running", turn: 1 },
+        ];
+        host.agents = [];
+        host.focused = { space: "sp-loc", tab: "tb-loc", pane: "p-loc" };
+        core.mutateState((d) => {
+          d.sessions = {
+            "tb-loc": mkSessionView({ id: "tb-loc", spaceId: "sp-loc", title: "Local Thread" }),
+            "tb-rem": mkSessionView({ id: "tb-rem", spaceId: "sp-rem", title: "Remote Thread" }),
+          };
+          d.gitCache = {};
+        });
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/remote/scratch" } });
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.delete("keep.fleetSettings");
+        host.shared.delete("keep.rpcOutbox");
+        host.shared.delete("keep.pendingDeletedTabs");
+        host.shared.delete("keep.localSettingsOverrides");
+        core.updateSettings({ scratchBaseDir: "/local/scratch", worktreeBaseDir: "" });
+
+        view.render(cx);
+        const remRow0 = view._modelCache.activeRows.find((r) => r.tabId === "tb-rem");
+        assert.equal(
+          remRow0.isScratch,
+          true,
+          "remote effective scratchBaseDir marks tb-rem as scratch before remoteV2Peers"
+        );
+
+        // 1a) keep.remoteV2Peers flip with no fleet value resets v2 peer to isolated defaults -> rowEpoch must rebuild isScratch=false
+        const epochBeforeV2 = view._rowMemo.epoch;
+        host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeV2, "keep.remoteV2Peers invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          false,
+          "v2 remote peer without fleet value drops effective scratchBaseDir and updates isScratch"
+        );
+
+        // 1b) keep.remoteMachineEffective change while remoteV2Peers is cleared -> cacheSig + rowEpoch rebuild isScratch=true
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/other/scratch" } });
+        view.render(cx);
+        assert.equal(view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch, false);
+        const epochBeforeEff = view._rowMemo.epoch;
+        host.shared.set("keep.remoteMachineEffective", { "gpu-box": { scratchBaseDir: "/remote/scratch" } });
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeEff, "keep.remoteMachineEffective invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "keep.remoteMachineEffective scratchBaseDir updates remote row isScratch"
+        );
+
+        // 1c) keep.fleetSettings change while local has override -> remote still inherits Fleet -> cacheSig + rowEpoch rebuild
+        host.shared.set("keep.remoteV2Peers", { "gpu-box": true });
+        host.shared.set("keep.remoteMachineEffective", {});
+        host.shared.set("keep.localSettingsOverrides", { scratchBaseDir: "/local/only" });
+        core.updateSettings({ scratchBaseDir: "/local/only" });
+        view.render(cx);
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          false,
+          "v2 remote without fleet scratchBaseDir is not scratch"
+        );
+        const epochBeforeFleet = view._rowMemo.epoch;
+        host.shared.set("keep.fleetSettings", { scratchBaseDir: "/remote/scratch" });
+        view.render(cx);
+        assert.notEqual(
+          view._rowMemo.epoch,
+          epochBeforeFleet,
+          "keep.fleetSettings invalidates rowEpoch even with local override"
+        );
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "keep.fleetSettings scratchBaseDir updates remote row isScratch"
+        );
+
+        // 1d) settings.* outbox updates rowEpoch while session.*/project.* outbox preserves rowEpoch & _rowMemo
+        host.shared.set("keep.fleetSettings", {});
+        host.shared.delete("keep.rpcOutbox");
+        view.render(cx);
+        assert.equal(view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch, false);
+
+        const epochBeforeSessionOutbox = view._rowMemo.epoch;
+        const cachedLocEntryBefore = view._rowMemo.rows.get("tb-loc");
+        assert.ok(cachedLocEntryBefore, "_rowMemo populated for tb-loc");
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "out-sess-1",
+            method: "session.pin",
+            params: { tab_id: "tb-rem" },
+            phase: "queued",
+            createdAt: Date.now(),
+          },
+        ]);
+        // Force cacheSig miss via unrelated query toggle so rowEpoch is actually evaluated
+        core.setUi({ projectFilter: null });
+        view.searchQuery = "thread";
+        view.render(cx);
+        assert.equal(
+          view._rowMemo.epoch,
+          epochBeforeSessionOutbox,
+          "session.* outbox entry must NOT invalidate rowEpoch"
+        );
+        assert.equal(
+          view._rowMemo.rows.get("tb-loc"),
+          cachedLocEntryBefore,
+          "session.* outbox preserves _rowMemo entries for unaffected tabs"
+        );
+        view.searchQuery = "";
+        view.render(cx);
+
+        const epochBeforeSettingsOutbox = view._rowMemo.epoch;
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "out-set-1",
+            method: "settings.update",
+            params: { machine: "gpu-box", patch: { scratchBaseDir: "/remote/scratch" } },
+            phase: "queued",
+            createdAt: Date.now(),
+          },
+        ]);
+        view.render(cx);
+        assert.notEqual(view._rowMemo.epoch, epochBeforeSettingsOutbox, "settings.* outbox invalidates rowEpoch");
+        assert.equal(
+          view._modelCache.activeRows.find((r) => r.tabId === "tb-rem").isScratch,
+          true,
+          "optimistic settings.update outbox for remote machine updates remote row isScratch"
+        );
+        host.shared.delete("keep.rpcOutbox");
+        view.render(cx);
+
+        // 1e) worktreeBaseDir / scratchBaseDir / machineSettings in s invalidate cacheSig (even with empty outbox)
+        const baseSettings = { ...core.getSettings() };
+        host.shared.set("keep.settings", { ...baseSettings, worktreeBaseDir: "/tmp/wt-a" });
+        view.render(cx);
+        const cacheBeforeWorktreeBase = view._modelCache;
+        host.shared.set("keep.settings", { ...baseSettings, worktreeBaseDir: "/tmp/wt-custom" });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeWorktreeBase, "s.worktreeBaseDir invalidates _modelCache");
+
+        const cacheBeforeScratchBase = view._modelCache;
+        host.shared.set("keep.settings", {
+          ...baseSettings,
+          worktreeBaseDir: "/tmp/wt-custom",
+          scratchBaseDir: "/tmp/scratch-custom",
+        });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeScratchBase, "s.scratchBaseDir invalidates _modelCache");
+
+        const cacheBeforeMachineSet = view._modelCache;
+        host.shared.set("keep.settings", {
+          ...baseSettings,
+          worktreeBaseDir: "/tmp/wt-custom",
+          scratchBaseDir: "/tmp/scratch-custom",
+          machineSettings: { "gpu-box": { scratchBaseDir: "/remote/other" } },
+        });
+        view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeMachineSet, "s.machineSettings invalidates _modelCache");
+
+        // 1f) Same-polarity theme switch (isDark stays true, palette reference changes) invalidates _modelCache & rowEpoch
+        const themeObj = uiMod.frameTheme();
+        const prevAccent = Object.hasOwn(themeObj, "accent") ? themeObj.accent : undefined;
+        try {
+          themeObj.accent = "#3b82f6";
+          view.render(cx);
+          const modelThemeA = view._modelCache;
+          const epochThemeA = view._rowMemo.epoch;
+          assert.ok(modelThemeA.palette, "SidebarModelCache stores palette reference");
+
+          themeObj.accent = "#ef4444";
+          view.render(cx);
+          assert.notEqual(view._modelCache, modelThemeA, "Same-polarity theme switch invalidates _modelCache");
+          assert.notEqual(view._modelCache.palette, modelThemeA.palette, "Palette reference updates on theme switch");
+          assert.notEqual(view._rowMemo.epoch, epochThemeA, "Same-polarity theme switch invalidates rowEpoch");
+        } finally {
+          if (prevAccent === undefined) delete themeObj.accent;
+          else themeObj.accent = prevAccent;
+        }
+
+        // 1g) keep.pendingDeletedTabs shared change invalidates _modelCache and hides deleted tab
+        const treeBeforeDel = view.render(cx);
+        assert.ok(collectIds(treeBeforeDel).includes("th-item-tb-rem"), "Remote tab visible before pending deletion");
+        const cacheBeforeDel = view._modelCache;
+        host.shared.set("keep.pendingDeletedTabs", { "tb-rem": true });
+        const treeAfterDel = view.render(cx);
+        assert.notEqual(view._modelCache, cacheBeforeDel, "keep.pendingDeletedTabs invalidates _modelCache");
+        assert.ok(!collectIds(treeAfterDel).includes("th-item-tb-rem"), "Pending deleted tab disappears immediately");
+        host.shared.delete("keep.pendingDeletedTabs");
+      } finally {
+        view.close?.();
+        host.shared.delete("keep.remoteMachineEffective");
+        host.shared.delete("keep.remoteV2Peers");
+        host.shared.delete("keep.fleetSettings");
+        host.shared.delete("keep.rpcOutbox");
+        host.shared.delete("keep.pendingDeletedTabs");
+        host.shared.delete("keep.localSettingsOverrides");
+        host.spaces = savedSpaces;
+        host.panes = savedPanes;
+        host.terminals = savedTerms;
+        host.agents = savedAgents;
+        host.machines = savedMachines;
+        host.focused = savedFocused;
+        core.updateSettings(savedSettings);
+        core.mutateState((d) => Object.assign(d, savedState));
+      }
+    }
+
+    // 2) daemonPeersSignature in KeepSidebar and KeepHeader (name & error_code transitions)
+    {
+      assert.equal(typeof core.daemonPeersSignature, "function", "core exports daemonPeersSignature");
+      const sig1 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-a", state: "offline", error_code: "", protocol_mismatch: false },
+      ]);
+      const sig2 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-b", state: "offline", error_code: "", protocol_mismatch: false },
+      ]);
+      const sig3 = core.daemonPeersSignature([
+        { core_id: "c1", name: "box-a", state: "offline", error_code: "not_installed", protocol_mismatch: false },
+      ]);
+      assert.notEqual(sig1, sig2, "daemonPeersSignature includes peer.name");
+      assert.notEqual(sig1, sig3, "daemonPeersSignature includes peer.error_code");
+
+      const prevPeers = host.shared.get("keep.daemonPeers");
+      const prevBannerId = globalThis.__keepBannerOverlayId;
+      const prevBannerSig = globalThis.__keepLastBannerOverlaySig;
+      const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
+      const { view: hdView, cx: hdCx } = mountView("keep-header");
+      try {
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-a", state: "connected", error_code: "", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        const sbCache0 = sbView._modelCache;
+        const hdSyncSig0 = hdView._lastSyncSig;
+        const ovCount0 = host.overlays.length;
+
+        // Change error_code only (same core_id/state/protocol_mismatch)
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-a", state: "connected", error_code: "not_installed", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        assert.notEqual(
+          sbView._modelCache,
+          sbCache0,
+          "KeepSidebar invalidates _modelCache when peer.error_code changes"
+        );
+        assert.notEqual(
+          hdView._lastSyncSig,
+          hdSyncSig0,
+          "KeepHeader invalidates _lastSyncSig when peer.error_code changes"
+        );
+        assert.equal(
+          host.overlays.length,
+          ovCount0 + 1,
+          "KeepHeader opens keep-banner when peer.error_code becomes not_installed"
+        );
+        assert.equal(host.overlays.at(-1).spec.mod, "keep-banner");
+
+        // Change name only (same core_id/state/error_code/protocol_mismatch)
+        const sbCache1 = sbView._modelCache;
+        const hdSyncSig1 = hdView._lastSyncSig;
+        host.shared.set("keep.daemonPeers", [
+          { core_id: "c1", name: "box-b", state: "connected", error_code: "not_installed", protocol_mismatch: false },
+        ]);
+        sbView.render(sbCx);
+        hdView.render(hdCx);
+        assert.notEqual(sbView._modelCache, sbCache1, "KeepSidebar invalidates _modelCache when peer.name changes");
+        assert.notEqual(hdView._lastSyncSig, hdSyncSig1, "KeepHeader invalidates _lastSyncSig when peer.name changes");
+        assert.equal(host.overlays.length, ovCount0 + 2, "KeepHeader updates keep-banner when peer.name changes");
+      } finally {
+        sbView.close?.();
+        hdView.close?.();
+        if (prevPeers === undefined) host.shared.delete("keep.daemonPeers");
+        else host.shared.set("keep.daemonPeers", prevPeers);
+        globalThis.__keepBannerOverlayId = prevBannerId;
+        globalThis.__keepLastBannerOverlaySig = prevBannerSig;
+      }
+    }
+
+    // 3) safeCloseOverlay & frameHome contracts
+    {
+      assert.equal(typeof core.safeCloseOverlay, "function", "core exports safeCloseOverlay");
+      const closedBefore = host.closedOverlays.length;
+      assert.equal(core.safeCloseOverlay(null), false, "safeCloseOverlay(null) returns false");
+      assert.equal(core.safeCloseOverlay(undefined), false, "safeCloseOverlay(undefined) returns false");
+      assert.equal(core.safeCloseOverlay(""), false, "safeCloseOverlay('') returns false");
+      assert.equal(core.safeCloseOverlay({ id: "x" }), false, "safeCloseOverlay(object) returns false");
+      assert.equal(host.closedOverlays.length, closedBefore, "safeCloseOverlay skips closeOverlay for invalid IDs");
+
+      core.closePopupAction({ overlay: "" }, "action");
+      core.closePopupAction({ overlay: null }, "action");
+      assert.equal(host.closedOverlays.length, closedBefore, "closePopupAction ignores empty/null overlay IDs");
+
+      assert.equal(core.safeCloseOverlay("ov-safe-1"), true, "safeCloseOverlay(valid) returns true");
+      assert.equal(host.closedOverlays.at(-1), "ov-safe-1", "safeCloseOverlay calls closeOverlay with valid ID");
+
+      assert.equal(typeof core.frameHome, "function", "core exports frameHome");
+      let homeCalls = 0;
+      const origHomeDesc = Object.getOwnPropertyDescriptor(host, "home");
+      const origHomeVal = host.home;
+      Object.defineProperty(host, "home", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          homeCalls++;
+          return origHomeVal;
+        },
+      });
+      try {
+        core.withFrameSnapshot(() => {
+          assert.equal(core.frameHome(), origHomeVal);
+          assert.equal(core.frameHome(), origHomeVal);
+          assert.equal(core.frameHome(), origHomeVal);
+        });
+        assert.equal(homeCalls, 1, "frameHome pins host.home to <= 1 FFI read per frame");
+      } finally {
+        if (origHomeDesc) Object.defineProperty(host, "home", origHomeDesc);
+      }
+    }
+  });
 });

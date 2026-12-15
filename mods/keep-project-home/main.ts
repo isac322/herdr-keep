@@ -22,6 +22,7 @@ import {
   resolveSessionView,
   createViewScope,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   isInputFocused,
   anyInputFocused,
@@ -156,14 +157,14 @@ export default class KeepProjectHome extends View {
       onFocus: (_e, c2) => c2?.notify?.(),
       onBlur: (_e, c2) => c2?.notify?.(),
     });
-    this.branchInput.on("change", (_e, c2) => c2.notify());
+    onInputChange(this.branchInput, (_e, c2) => c2.notify());
     this.branchInput.on("submit", (_e, c2) => this.launch(c2));
 
     this.titleInput = trackInputFocus(InputState.new({ placeholder: t("projectHome.localNamePlaceholder") }), {
       onFocus: (_e, c2) => c2?.notify?.(),
       onBlur: (_e, c2) => c2?.notify?.(),
     });
-    this.titleInput.on("change", (_e, c2) => c2.notify());
+    onInputChange(this.titleInput, (_e, c2) => c2.notify());
     this.titleInput.on("submit", (_e, c2) => this.launch(c2));
 
     this._scope?.spawn(async (cCmd, isClosed) => {

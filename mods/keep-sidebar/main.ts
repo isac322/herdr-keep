@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, run, openOverlay, closeOverlay, nextCommand, setShared, home } from "herdr";
+import { checking, run, openOverlay, closeOverlay, nextCommand, setShared } from "herdr";
 import {
   C,
   I,
@@ -44,10 +44,12 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  onInputChange,
   isInputFocused,
   flexTruncateText,
   getDaemonStatus,
   getDaemonPeers,
+  daemonPeersSignature,
   normalizeTitleForCacheSig,
   isTabPendingDeletion,
   isSidebarHidden,
@@ -111,6 +113,7 @@ import {
   frameFocused as focused,
   frameMachines as machines,
   frameLayout as layout,
+  frameHome as home,
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
@@ -218,8 +221,22 @@ function flatMapSig(obj: unknown): string {
   return out;
 }
 
+function settingsOutboxSig(outboxArr: any[] | null | undefined): string {
+  if (!Array.isArray(outboxArr) || outboxArr.length === 0) return "";
+  let settingsEntries: any[] | null = null;
+  for (let i = 0; i < outboxArr.length; i++) {
+    const entry = outboxArr[i];
+    if (typeof entry?.method === "string" && entry.method.startsWith("settings.")) {
+      if (!settingsEntries) settingsEntries = [];
+      settingsEntries.push(entry);
+    }
+  }
+  return settingsEntries ? JSON.stringify(settingsEntries) : "";
+}
+
 interface SidebarModelCache {
   sig: string;
+  palette: ThemePalette;
   nextTimeTransitionAt: number | null;
   projectsMap: Map<string, SidebarProjectEntry>;
   projectList: SidebarProjectEntry[];
@@ -317,7 +334,7 @@ export default class KeepSidebar extends View {
   createSearchInput() {
     this._searchLocale = getActiveLocale();
     this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
-    this.search.on("change", (_e, c2) => {
+    onInputChange(this.search, (_e, c2) => {
       this.searchQuery = this.search.value();
       setUi({ searchQuery: this.searchQuery });
       c2.notify();
@@ -341,7 +358,7 @@ export default class KeepSidebar extends View {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
       });
-      next.on("change", (_e, c2) => {
+      onInputChange(next, (_e, c2) => {
         this.searchQuery = next!.value();
         setUi({ searchQuery: this.searchQuery });
         c2.notify();
@@ -2276,10 +2293,11 @@ export default class KeepSidebar extends View {
       const stateRev = readStateRev();
       const outboxArr = shared("keep.rpcOutbox") as any[] | null;
       const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
+      const settingsOutbox = settingsOutboxSig(outboxArr);
       const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
       const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
       const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
-      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
+      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${daemonPeersSignature(dPeers)}`;
       const machinesSig = [
         allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
         useDetailedDomainSig
@@ -2367,11 +2385,18 @@ export default class KeepSidebar extends View {
         machinesSig,
         flatMapSig(shared("keep.machineHomes")),
         flatMapSig(shared("keep.remoteMachineEffective")),
+        flatMapSig(shared("keep.remoteV2Peers")),
+        flatMapSig(shared("keep.fleetSettings")),
+        settingsOutbox,
+        flatMapSig(shared("keep.pendingDeletedTabs")),
+        home(),
         localHostLabel,
         activeLocale,
         q,
         projFilter || "",
-        c.isDark ? 1 : 0,
+        s.worktreeBaseDir || "",
+        s.scratchBaseDir || "",
+        flatMapSig(s.machineSettings),
         s.sidebarWorkingShelfEnabled ? 1 : 0,
         s.uxGroupAttention ? 1 : 0,
         s.sidebarProjectGroupingMode || "",
@@ -2406,6 +2431,7 @@ export default class KeepSidebar extends View {
 
       let model =
         this._modelCache?.sig === cacheSig &&
+        this._modelCache.palette === c &&
         (this._modelCache.nextTimeTransitionAt == null || now < this._modelCache.nextTimeTransitionAt)
           ? this._modelCache
           : null;
@@ -2416,6 +2442,11 @@ export default class KeepSidebar extends View {
           JSON.stringify(c),
           localHostLabel,
           flatMapSig(shared("keep.machineHomes")),
+          flatMapSig(shared("keep.remoteMachineEffective")),
+          flatMapSig(shared("keep.remoteV2Peers")),
+          flatMapSig(shared("keep.fleetSettings")),
+          settingsOutbox,
+          settingsOutbox ? flatMapSig((shared("keep.settings") as KeepSettings | null)?.machineSettings) : "",
           home(),
         ].join("\u0001");
         beginSessionRowPass(this._rowMemo, rowEpoch);
@@ -2664,6 +2695,7 @@ export default class KeepSidebar extends View {
 
         model = {
           sig: cacheSig,
+          palette: c,
           nextTimeTransitionAt: Number.isFinite(nextTimeTransitionAt) ? nextTimeTransitionAt : null,
           projectsMap,
           projectList: Array.from(projectsMap.values()),

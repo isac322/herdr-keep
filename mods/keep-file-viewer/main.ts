@@ -29,6 +29,7 @@ import {
   zedIconBtn,
   zedInputBar,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   isInputFocused,
   getState,
@@ -308,7 +309,7 @@ export default class KeepFileViewer extends View {
     this.scroll = ScrollHandle.new();
     this.focusHandle = cx.focus_handle();
     this.findInput = trackInputFocus(InputState.new({ placeholder: t("files.findPlaceholder") }));
-    this.findInput.on("change", (_e, c2) => {
+    onInputChange(this.findInput, (_e, c2) => {
       const nextQ = this.findInput?.value() || "";
       if (nextQ !== this.findQuery) {
         this.findQuery = nextQ;
