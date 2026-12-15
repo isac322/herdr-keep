@@ -57,12 +57,11 @@ const EN = {
 
   // Time & dates
   "time.now": "now",
-  "time.sec": "{n}s",
+  "time.underMin": "<1m",
   "time.min": "{n}m",
   "time.hour": "{n}h",
   "time.day": "{n}d",
   "time.month": "{n}mo",
-  "time.minSec": "{m}m {s}s",
   "time.hourMin": "{h}h {m}m",
   "time.dayHour": "{d}d {h}h",
   "time.am": "AM",
@@ -1174,12 +1173,11 @@ const KO = {
 
   // Time & dates
   "time.now": "방금",
-  "time.sec": "{n}초",
+  "time.underMin": "<1분",
   "time.min": "{n}분",
   "time.hour": "{n}시간",
   "time.day": "{n}일",
   "time.month": "{n}개월",
-  "time.minSec": "{m}분 {s}초",
   "time.hourMin": "{h}시간 {m}분",
   "time.dayHour": "{d}일 {h}시간",
   "time.am": "오전",
