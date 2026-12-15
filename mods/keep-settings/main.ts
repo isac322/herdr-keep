@@ -465,8 +465,12 @@ function lcCleanupName(action: string): string {
       : t("settings.lcChipCleanupDelete");
 }
 
-/** A chip's rule name and current value: ‘자동 정리’ + ‘7일 · PR 종료’. */
-function lcChipLabel(id: LcEdgeId, v: LcVals): [string, string] {
+/**
+ * A chip's rule name and current value: ‘자동 정리’ + ‘7일 · PR 종료’. `full` spells out every cleanup
+ * condition; without it the cleanup chip shows the first one and a count, so compare and announce with
+ * `full`, never with the shortened text.
+ */
+function lcChipLabel(id: LcEdgeId, v: LcVals, full = false): [string, string] {
   const off = t("settings.lcValOff");
   switch (id) {
     case "snztimes":
@@ -502,7 +506,10 @@ function lcChipLabel(id: LcEdgeId, v: LcVals): [string, string] {
       ].filter(Boolean);
       // The chip sits in the gap between Settled and the results and must never be cut off: the first
       // condition and a count of the rest always fit; the pane lists them all.
-      const value = parts.length > 1 ? `${parts[0]} ${t("settings.lcValMore", { n: parts.length - 1 })}` : parts[0];
+      const value =
+        full || parts.length < 2
+          ? parts.join(" · ")
+          : `${parts[0]} ${t("settings.lcValMore", { n: parts.length - 1 })}`;
       return [lcCleanupName(v.action), value];
     }
     case "worktree": {
@@ -3301,7 +3308,7 @@ export default class KeepSettings extends View {
             {
               id: `set-lc-hit-${id}-${li}-${si}`,
               role: "button",
-              label: lcChipLabel(id, v).join(" "),
+              label: lcChipLabel(id, v, true).join(" "),
               onHover: hover(id),
               onClick: (_e, c2) => pick(id, c2),
             }
@@ -3360,17 +3367,19 @@ export default class KeepSettings extends View {
     for (const ch of g.chips) {
       const id = ch.id;
       const [name, value] = lcChipLabel(id, shown);
+      const fullValue = lcChipLabel(id, shown, true)[1];
       const kind = lcEdgeKind(id, shown);
       const sel = this._lcSel === id;
       const hot = this._lcHot === id && !sel;
-      const peek = Boolean(peekVals) && lcChipLabel(id, v).join("|") + lcEdgeKind(id, v) !== `${name}|${value}${kind}`;
+      const peek =
+        Boolean(peekVals) && lcChipLabel(id, v, true).join("|") + lcEdgeKind(id, v) !== `${name}|${fullValue}${kind}`;
       const bg = sel || peek ? c.selected : hot ? c.hover : kind === "on" ? c.accentSurface : c.raised;
       const fg = sel || peek || hot ? c.fg : kind === "on" ? c.accentText : c.muted;
       const [from, to] = lcEdgeEnds(id, shown);
       const chip = zedInteractive(this.lcChipBody(c, id, name, value, { bg, fg, sel }, ch.maxW), {
         id: `set-lc-chip-${id}`,
         role: "button",
-        label: t("settings.lcChipTip", { from, to, name, value }),
+        label: t("settings.lcChipTip", { from, to, name, value: fullValue }),
         selected: sel,
         onHover: hover(id),
         onClick: (_e, c2) => pick(id, c2),
@@ -3440,8 +3449,8 @@ export default class KeepSettings extends View {
     if (peek && peekVals) {
       const n = g.chips.filter(
         (ch) =>
-          lcChipLabel(ch.id, v).join("|") + lcEdgeKind(ch.id, v) !==
-          lcChipLabel(ch.id, peekVals).join("|") + lcEdgeKind(ch.id, peekVals)
+          lcChipLabel(ch.id, v, true).join("|") + lcEdgeKind(ch.id, v) !==
+          lcChipLabel(ch.id, peekVals, true).join("|") + lcEdgeKind(ch.id, peekVals)
       ).length;
       const name = t(peek.titleKey);
       peekHint = n > 0 ? t("settings.lcPeekChanges", { name, n }) : t("settings.lcPeekSame", { name });
