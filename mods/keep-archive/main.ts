@@ -368,7 +368,54 @@ export default class KeepArchive extends View {
     );
   }
 
-  private renderFooter(c: ThemePalette, picked: ArchiveRow[]): Element {
+  /** A text action in the footer; a disabled one stays in place, dimmed, so the row never shifts. */
+  private footerLink(
+    c: ThemePalette,
+    id: string,
+    label: string,
+    enabled: boolean,
+    onClick: (cx: Context) => void
+  ): Element {
+    return zedInteractive(
+      div()
+        .flex_none()
+        .py(3)
+        .text_size(UI.fsMeta)
+        .text_color(enabled ? c.accentText : c.dim)
+        .when(enabled, (el) => el.underline())
+        .tooltip(label)
+        .child(label),
+      {
+        id,
+        label,
+        enabled,
+        onClick: (_ev, cx) => {
+          onClick(cx);
+          cx?.notify?.();
+        },
+      }
+    );
+  }
+
+  /** Select all / deselect all. "All" means the rows the search shows; clearing drops every pick. */
+  private renderSelectLinks(c: ThemePalette, visible: ArchiveRow[]): Element {
+    const canSelect = !this.busy && visible.some(({ id }) => !this.selected.has(id));
+    const canClear = !this.busy && this.selected.size > 0;
+    return h_flex()
+      .flex_none()
+      .gap(10)
+      .items_center()
+      .child(
+        this.footerLink(c, "archive-select-all", t("archive.selectAll"), canSelect, () => {
+          for (const { id } of visible) this.selected.add(id);
+        })
+      )
+      .child(
+        this.footerLink(c, "archive-deselect-all", t("archive.deselectAll"), canClear, () => this.selected.clear())
+      );
+  }
+
+  private renderFooter(c: ThemePalette, picked: ArchiveRow[], visible: ArchiveRow[]): Element {
     const n = picked.length;
     if (!n)
       return zedDlgFoot(c, {
@@ -377,11 +424,11 @@ export default class KeepArchive extends View {
           .pr(12)
           .gap(7)
           .items_center()
+          .when(visible.length > 0, (el) => el.child(this.renderSelectLinks(c, visible)))
           .child(svg(I("info")).size(13).flex_none().text_color(c.muted))
           .child(flexTruncateText(t("archive.hint"), { size: UI.fsMeta, color: c.muted })),
       });
 
-    const clear = t("archive.clearSelection");
     return h_flex()
       .flex_none()
       .w_full()
@@ -399,20 +446,7 @@ export default class KeepArchive extends View {
           .gap(8)
           .items_center()
           .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(t("archive.selected", { n })))
-          .child(
-            zedInteractive(
-              div().py(3).text_size(UI.fsMeta).text_color(c.accentText).underline().tooltip(clear).child(clear),
-              {
-                id: "archive-clear-selection",
-                label: clear,
-                enabled: !this.busy,
-                onClick: (_ev, cx) => {
-                  this.selected.clear();
-                  cx?.notify?.();
-                },
-              }
-            )
-          )
+          .child(this.renderSelectLinks(c, visible))
       )
       .child(
         h_flex()
@@ -631,7 +665,7 @@ export default class KeepArchive extends View {
           { trackScroll: true, label: t("archive.title") }
         )
       )
-      .child(this.renderFooter(c, picked))
+      .child(this.renderFooter(c, picked, visible))
       .when(Boolean(toast), (el) =>
         el.child(
           div()
