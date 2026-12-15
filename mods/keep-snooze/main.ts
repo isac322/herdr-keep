@@ -158,7 +158,7 @@ export default class KeepSnooze extends View {
                   invalid: this.invalid,
                   leading: h_flex()
                     .flex_none()
-                    .w(28)
+                    .w(UI.dlgHeadH)
                     .h_full()
                     .items_center()
                     .justify_center()
