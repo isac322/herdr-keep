@@ -184,7 +184,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           cx: focusCx,
           focused: core.isInputFocused(barInput),
         });
-        assert.equal(nodeProps(barFocused).border_b, 2, "focused zedInputBar draws 2px bottom ring border");
+        assert.equal(
+          nodeProps(barFocused).border_color,
+          c.focusBorder,
+          "focused zedInputBar border takes c.focusBorder"
+        );
         barInput.emit("blur", {}, focusCx);
         assert.equal(core.isInputFocused(barInput), false, "trackInputFocus flips focused false on blur");
         assert.equal(notifyCount, 2, "trackInputFocus notifies by default on blur");

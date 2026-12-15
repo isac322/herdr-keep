@@ -215,61 +215,58 @@ export default class KeepToast extends View {
 
   renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {
     const tone = c[s.colorKey];
-    return this.frame(c, p)
-      .child(
-        div()
-          .id("toast-agent-icon")
-          .relative()
-          .flex_none()
-          .size(20)
-          .child(renderAgentIcon(s.agent, 20, { c }))
-          .child(
-            div().absolute().right(-3).bottom(-3).size(10).rounded_full().border_2().border_color(c.popover).bg(tone)
-          )
-      )
-      .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .overflow_hidden()
-          .child(
-            s.parentTitle
-              ? h_flex()
-                  .id("toast-session-title")
-                  .min_w(0)
-                  .overflow_hidden()
-                  .text_size(UI.fsBody)
-                  .child(
-                    div()
-                      .id("toast-subagent-name")
-                      .flex_initial()
-                      .min_w(0)
-                      .max_w(180)
-                      .truncate()
-                      .font_semibold()
-                      .text_color(c.fg)
-                      .child(s.title)
-                  )
-                  .child(
-                    div()
-                      .id("toast-parent-title")
-                      .flex_1()
-                      .min_w(0)
-                      .truncate()
-                      .text_color(c.muted)
-                      .child(` · ${s.parentTitle}`)
-                  )
-              : div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title)
-          )
-          .child(
-            h_flex()
-              .min_w(0)
-              .overflow_hidden()
-              .text_size(UI.fsSub)
-              .child(div().id("toast-session-status").flex_none().font_semibold().text_color(tone).child(s.phrase))
-              .child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(` · ${s.place}`))
-          )
-      );
+    return this.frame(c, p, [
+      div()
+        .id("toast-agent-icon")
+        .relative()
+        .flex_none()
+        .size(20)
+        .child(renderAgentIcon(s.agent, 20, { c }))
+        .child(
+          div().absolute().right(-3).bottom(-3).size(10).rounded_full().border_2().border_color(c.popover).bg(tone)
+        ),
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .overflow_hidden()
+        .child(
+          s.parentTitle
+            ? h_flex()
+                .id("toast-session-title")
+                .min_w(0)
+                .overflow_hidden()
+                .text_size(UI.fsBody)
+                .child(
+                  div()
+                    .id("toast-subagent-name")
+                    .flex_initial()
+                    .min_w(0)
+                    .max_w(180)
+                    .truncate()
+                    .font_semibold()
+                    .text_color(c.fg)
+                    .child(s.title)
+                )
+                .child(
+                  div()
+                    .id("toast-parent-title")
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_color(c.muted)
+                    .child(` · ${s.parentTitle}`)
+                )
+            : div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title)
+        )
+        .child(
+          h_flex()
+            .min_w(0)
+            .overflow_hidden()
+            .text_size(UI.fsSub)
+            .child(div().id("toast-session-status").flex_none().font_semibold().text_color(tone).child(s.phrase))
+            .child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(` · ${s.place}`))
+        ),
+    ]);
   }
 
   render(_cx: Context): Element {
@@ -314,59 +311,59 @@ export default class KeepToast extends View {
               .flex_none()
               .bg(c[dotKey] ?? c.accent),
         v_flex()
-            .flex_1()
-            .overflow_hidden()
-            .child(
-              (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
-                .font_semibold()
-                .text_size(UI.fsBody)
-                .text_color(c.fg)
+          .flex_1()
+          .overflow_hidden()
+          .child(
+            (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
+              .font_semibold()
+              .text_size(UI.fsBody)
+              .text_color(c.fg)
+          )
+          .when(!login && Boolean(body), (el) =>
+            el.child(
+              (p.fitHeight
+                ? div().child(body)
+                : div()
+                    .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
+                    .overflow_hidden()
+                    .child(String(body).replace(/\s*\n\s*/g, " "))
+              )
+                .text_size(UI.fsSub)
+                .text_color(c.muted)
             )
-            .when(!login && Boolean(body), (el) =>
-              el.child(
-                (p.fitHeight
-                  ? div().child(body)
-                  : div()
-                      .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
-                      .overflow_hidden()
-                      .child(String(body).replace(/\s*\n\s*/g, " "))
+          )
+          .when(Boolean(login), (el) =>
+            el.child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .tooltip(command!)
+                    .text_size(UI.fsSub)
+                    .text_color(c.muted)
+                    .child(command!)
                 )
-                  .text_size(UI.fsSub)
-                  .text_color(c.muted)
-              )
+                .child(
+                  zedBtn(c, {
+                    id: "toast-login-copy",
+                    label: this.copied ? "Copied" : "Copy",
+                    size: "xs",
+                    variant: "default",
+                    onClick: (_e, cx) => {
+                      cx.stop_propagation();
+                      cx.write_to_clipboard(command!);
+                      this.copied = true;
+                      cx.notify();
+                    },
+                  })
+                )
             )
-            .when(Boolean(login), (el) =>
-              el.child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .truncate()
-                      .tooltip(command!)
-                      .text_size(UI.fsSub)
-                      .text_color(c.muted)
-                      .child(command!)
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "toast-login-copy",
-                      label: this.copied ? "Copied" : "Copy",
-                      size: "xs",
-                      variant: "default",
-                      onClick: (_e, cx) => {
-                        cx.stop_propagation();
-                        cx.write_to_clipboard(command!);
-                        this.copied = true;
-                        cx.notify();
-                      },
-                    })
-                  )
-              )
-            )
-        );
+          ),
+      ]);
     }, this._scope);
   }
 }

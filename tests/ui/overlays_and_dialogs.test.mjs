@@ -891,14 +891,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Close",
         "zedDlgHead uses localized t('common.close') tooltip"
       );
-      for (const id of [
-        "prs-flt-OPEN",
-        "prs-flt-MERGED",
-        "prs-flt-CLOSED",
-        "prs-flt-ALL",
-        "pr-open-7",
-        "prs-close",
-      ]) {
+      for (const id of ["prs-flt-OPEN", "prs-flt-MERGED", "prs-flt-CLOSED", "prs-flt-ALL", "pr-open-7", "prs-close"]) {
         clickElement(prTree, id);
       }
 
