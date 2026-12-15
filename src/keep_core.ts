@@ -421,6 +421,60 @@ function setShared(key: string, value: unknown): any {
   invalidateFrameShared(key, value, true);
   return res;
 }
+
+/**
+ * Every shared value settings resolution reads. Resolution runs once per change of these inputs
+ * (compared by value), not once per call: renders read the memoized result.
+ */
+const SETTINGS_INPUT_KEYS = [
+  "keep.settings",
+  "keep.fleetSettings",
+  "keep.localSettingsOverrides",
+  "keep.remoteMachineEffective",
+  "keep.remoteV2Peers",
+  "keep.rpcOutbox",
+] as const;
+
+interface ResolvedSettingsMemo {
+  inputs: string;
+  local: ResolvedKeepSettings;
+  machines: Map<string, ResolvedKeepSettings>;
+}
+
+let _resolvedSettingsMemo: ResolvedSettingsMemo | null = null;
+
+function resolvedSettingsMemo(): ResolvedSettingsMemo {
+  const snap = getActiveFrameSnapshot();
+  const pinned = snap?.core.resolvedSettings as ResolvedSettingsMemo | undefined;
+  if (pinned) return pinned;
+  const inputs = JSON.stringify(SETTINGS_INPUT_KEYS.map((k) => shared(k) ?? null));
+  if (_resolvedSettingsMemo?.inputs !== inputs) {
+    _resolvedSettingsMemo = {
+      inputs,
+      local: brandResolvedSettings(computeLocalSettings(), "local"),
+      machines: new Map(),
+    };
+  }
+  if (snap) snap.core.resolvedSettings = _resolvedSettingsMemo;
+  return _resolvedSettingsMemo;
+}
+
+/** Brands objects that are already fully resolved for one machine key. */
+const _resolvedSettingsMachine = new WeakMap<object, string>();
+
+function brandResolvedSettings<T extends object>(settings: T, machineKey: string): T {
+  _resolvedSettingsMachine.set(settings, machineKey);
+  return settings;
+}
+
+function isResolvedSettingsFor(settings: unknown, machine: string | null | undefined): boolean {
+  return (
+    !!settings &&
+    typeof settings === "object" &&
+    _resolvedSettingsMachine.get(settings as object) === normalizeMachineKey(machine)
+  );
+}
+
 function run(cmd: string, args?: any): any {
   const snap = getActiveFrameSnapshot();
   if (snap && typeof cmd === "string" && cmd.startsWith("layout.")) {
@@ -1585,7 +1639,7 @@ export function isScratchFolder(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (/(^|\/)\.(herdr|keep)\/scratch(\/|$)/.test(norm)) return true;
-  const ms = (settings as any)?._resolvedMachineSettings
+  const ms = isResolvedSettingsFor(settings, machine)
     ? settings
     : settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
       ? settings
@@ -1603,7 +1657,7 @@ export function extractWorktreeRepoName(
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
   if (wtMatch) return wtMatch[1];
-  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
+  const ms = isResolvedSettingsFor(settings, machine) ? settings : getMachineSettings(machine, settings);
   const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome);
   if (rel) {
     const first = rel.split("/").filter(Boolean)[0];
@@ -1621,7 +1675,7 @@ export function isManagedWorktreePath(
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
-  const ms = (settings as any)?._resolvedMachineSettings ? settings : getMachineSettings(machine, settings);
+  const ms = isResolvedSettingsFor(settings, machine) ? settings : getMachineSettings(machine, settings);
   return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
@@ -2761,13 +2815,43 @@ export function getMachineSettings(
   rawSettings: KeepSettings | null = null
 ): ResolvedKeepSettings {
   const mk = normalizeMachineKey(machine);
-  const snap = !rawSettings ? getActiveFrameSnapshot() : null;
+  // Already-resolved settings carry no raw layers to re-merge; read the published resolution.
+  const raw = rawSettings && _resolvedSettingsMachine.has(rawSettings) ? null : rawSettings;
+  const snap = !raw ? getActiveFrameSnapshot() : null;
   if (snap) {
     const cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
     const hit = cache?.get(mk);
     if (hit) return hit;
   }
-  const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
+  let result: ResolvedKeepSettings;
+  if (raw) {
+    result = computeMachineSettings(mk, raw, mergeSettings(raw));
+  } else {
+    const memo = resolvedSettingsMemo();
+    const hit = mk === "local" ? memo.local : memo.machines.get(mk);
+    if (hit) {
+      result = hit;
+    } else {
+      result = brandResolvedSettings(computeMachineSettings(mk, null, memo.local), mk);
+      memo.machines.set(mk, result);
+    }
+  }
+  if (snap) {
+    let cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
+    if (!cache) {
+      cache = new Map();
+      snap.core.machineSettings = cache;
+    }
+    cache.set(mk, result);
+  }
+  return result;
+}
+
+function computeMachineSettings(
+  mk: string,
+  rawSettings: KeepSettings | null,
+  s: ResolvedKeepSettings
+): ResolvedKeepSettings {
   let result: ResolvedKeepSettings;
   if (mk === "local") {
     result = s;
@@ -2836,14 +2920,6 @@ export function getMachineSettings(
       result = merged;
     }
   }
-  if (snap) {
-    let cache = snap.core.machineSettings as Map<string, ResolvedKeepSettings> | undefined;
-    if (!cache) {
-      cache = new Map();
-      snap.core.machineSettings = cache;
-    }
-    cache.set(mk, result);
-  }
   return result;
 }
 
@@ -2866,6 +2942,12 @@ export function hasMachineOverride(
 export function getSettings(): ResolvedKeepSettings {
   const snap = getActiveFrameSnapshot();
   if (snap && "settings" in snap.core) return snap.core.settings;
+  const settings = resolvedSettingsMemo().local;
+  if (snap) snap.core.settings = settings;
+  return settings;
+}
+
+function computeLocalSettings(): ResolvedKeepSettings {
   const settings = mergeSettings(shared("keep.settings"));
   const fleet = getExplicitFleetValues();
   const localOv = getLocalMachineOverrides();
@@ -2934,7 +3016,6 @@ export function getSettings(): ResolvedKeepSettings {
       }
     }
   }
-  if (snap) snap.core.settings = settings;
   return settings;
 }
 
@@ -10951,7 +11032,7 @@ export function getAllProjects(
     let hit = resolvedByMachine.get(mk);
     if (!hit) {
       const base = mk === "local" ? (s as ResolvedKeepSettings) : getMachineSettings(pm, settings);
-      hit = { ...base, _resolvedMachineSettings: true };
+      hit = brandResolvedSettings(base, mk);
       resolvedByMachine.set(mk, hit);
     }
     return hit;
@@ -12378,6 +12459,129 @@ export function canSessionAwaitChildren(session: SessionView | null | undefined)
   );
 }
 
+/** Machine, cwd and the git/PR cache entries a resolved row reads. */
+function resolveSessionLocation(
+  space: { machine?: string | null; folder?: string | null } | null | undefined,
+  session: SessionView,
+  panesOfTab: Array<{ cwd?: string | null; branch?: string | null }>,
+  st: KeepState
+) {
+  const machine = space?.machine ?? session.machine ?? session.snapshot?.machine ?? null;
+  const leadPane = panesOfTab[0] || null;
+  const cwd = session.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
+  const gitInfo =
+    st.gitCache?.[locKey(machine, cwd)] ||
+    st.gitCache?.[locKey(machine, space?.folder)] ||
+    st.gitCache?.[cwd] ||
+    st.gitCache?.[space?.folder || ""] ||
+    null;
+  const branch = session.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
+  const pr = branch
+    ? st.prCache?.[prCacheKey(machine, gitInfo?.root || cwd, branch)] ||
+      st.prCache?.[`${gitInfo?.root || cwd}:${branch}`] ||
+      null
+    : null;
+  return { machine, cwd, gitInfo, branch, pr };
+}
+
+interface SessionRowMemoEntry {
+  key: string;
+  item: ResolvedSession;
+}
+
+/**
+ * Per-view memo of resolved rows. A row is recomputed only when its own inputs (tab, space,
+ * panes with their terminals and agents, session view, git/PR entries) change; `epoch` covers
+ * the inputs every row shares (settings, locale, palette, homes).
+ */
+export interface SessionRowMemo {
+  epoch: string;
+  rows: Map<string, SessionRowMemoEntry>;
+  next: Map<string, SessionRowMemoEntry>;
+  spaceJson: Map<unknown, string>;
+  termJson: Map<string, string>;
+  /** Session views keep their identity while `keep.state` is unchanged. */
+  sessionJson: WeakMap<object, string>;
+}
+
+export function createSessionRowMemo(): SessionRowMemo {
+  return {
+    epoch: "",
+    rows: new Map(),
+    next: new Map(),
+    spaceJson: new Map(),
+    termJson: new Map(),
+    sessionJson: new WeakMap(),
+  };
+}
+
+export function beginSessionRowPass(memo: SessionRowMemo, epoch: string): void {
+  if (memo.epoch !== epoch) {
+    memo.epoch = epoch;
+    memo.rows.clear();
+  }
+  memo.next = new Map();
+  memo.spaceJson.clear();
+  memo.termJson.clear();
+}
+
+/** Drops rows for tabs that were not resolved in this pass. */
+export function endSessionRowPass(memo: SessionRowMemo): void {
+  memo.rows = memo.next;
+  memo.next = new Map();
+}
+
+export function resolveSessionViewMemo(
+  memo: SessionRowMemo,
+  ...args: Parameters<typeof resolveSessionView>
+): ResolvedSession {
+  const [tab, space, sessionArg, settings, st, panesOfTab, termMap, agentMap, cArg] = args;
+  const session =
+    sessionArg ||
+    lookupSessionView(st.sessions, tab?.id) ||
+    buildOfflineSyntheticSessionView(tab, space, panesOfTab, termMap, agentMap ?? null);
+  const { gitInfo, pr } = resolveSessionLocation(space, session, panesOfTab, st);
+  let spaceJson = memo.spaceJson.get(space);
+  if (spaceJson === undefined) {
+    spaceJson = JSON.stringify(space ?? null, (k, v) => (k === "tabs" ? undefined : v));
+    memo.spaceJson.set(space, spaceJson);
+  }
+  let panesJson = "";
+  for (const p of panesOfTab) {
+    panesJson += JSON.stringify(p);
+    const addr = p?.terminal;
+    if (!addr) continue;
+    let tj = memo.termJson.get(addr);
+    if (tj === undefined) {
+      tj = JSON.stringify([termMap?.get(addr) ?? null, agentMap?.get(addr) ?? null]);
+      memo.termJson.set(addr, tj);
+    }
+    panesJson += tj;
+  }
+  let sessionJson = memo.sessionJson.get(session);
+  if (sessionJson === undefined) {
+    sessionJson = JSON.stringify(session);
+    memo.sessionJson.set(session, sessionJson);
+  }
+  const key = [
+    JSON.stringify(tab ?? null),
+    spaceJson,
+    panesJson,
+    sessionJson,
+    JSON.stringify(gitInfo),
+    JSON.stringify(pr),
+  ].join("\u0001");
+  const id = String(tab?.id || session.id || "");
+  const hit = memo.rows.get(id);
+  if (hit && hit.key === key) {
+    memo.next.set(id, hit);
+    return hit.item;
+  }
+  const item = resolveSessionView(tab, space, session, settings, st, panesOfTab, termMap, agentMap, cArg);
+  memo.next.set(id, { key, item });
+  return item;
+}
+
 export function resolveSessionView(
   tab: any,
   space: any,
@@ -12440,21 +12644,7 @@ export function resolveSessionView(
           "shell");
   const agent = agentMeta(agentKind, c);
 
-  const machine = space?.machine ?? session.machine ?? session.snapshot?.machine ?? null;
-  const leadPane = panesOfTab[0] || null;
-  const cwd = session.snapshot?.cwd || leadPane?.cwd || space?.folder || "";
-  const gitInfo =
-    st.gitCache?.[locKey(machine, cwd)] ||
-    st.gitCache?.[locKey(machine, space?.folder)] ||
-    st.gitCache?.[cwd] ||
-    st.gitCache?.[space?.folder] ||
-    null;
-  const branch = session.snapshot?.branch || leadPane?.branch || gitInfo?.branch || null;
-  const pr = branch
-    ? st.prCache?.[prCacheKey(machine, gitInfo?.root || cwd, branch)] ||
-      st.prCache?.[`${gitInfo?.root || cwd}:${branch}`] ||
-      null
-    : null;
+  const { machine, cwd, gitInfo, branch, pr } = resolveSessionLocation(space, session, panesOfTab, st);
 
   const isAwaitingChildren = isSessionAwaitingChildren(session);
   const canAwaitChildren = canSessionAwaitChildren(session);
