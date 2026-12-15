@@ -49,7 +49,6 @@ import io.github.isac322.keep.ui.SessionScreen
 import io.github.isac322.keep.ui.SettingsScreen
 import io.github.isac322.keep.ui.keybar.KeyBarEditorScreen
 import io.github.isac322.keep.ui.sidebar.SidebarFrame
-import io.github.isac322.keep.ui.sidebar.SidebarLeadingAction
 import io.github.isac322.keep.ui.sidebar.sidebarOrder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -214,8 +213,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     )
                 }
             },
-            session = { leading ->
-                val onLeading = if (leading == SidebarLeadingAction.ShowSidebar) ({ setCollapsed(false) }) else onBack
+            session = { leading, onLeading ->
                 if (session == null) {
                     val note = stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread)
                     SessionPlaceholder(note, leading, onLeading)

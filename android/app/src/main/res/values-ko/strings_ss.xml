@@ -32,10 +32,9 @@
     <string name="ss_finished">프로그램 완료됨</string>
     <string name="ss_exit_code">%1$s (종료 코드 %2$d)</string>
     <string name="ss_attach_image">이미지 첨부</string>
-    <string name="ss_message">메시지</string>
-    <string name="ss_message_agent">에이전트에 메시지 보내기</string>
+    <string name="ss_message">실시간 입력</string>
+    <string name="ss_message_agent">입력하는 대로 에이전트에 전달됩니다</string>
     <string name="ss_send">보내기</string>
-    <string name="ss_message_not_sent">아직 연결되지 않았습니다. 입력한 메시지는 그대로 있습니다.</string>
     <string name="ss_image_too_large">이미지 크기가 8 MB를 초과합니다.</string>
     <string name="ss_image_no_path">머신에서 경로를 반환하지 않았습니다.</string>
     <string name="ss_image_unreadable">이미지를 읽을 수 없습니다.</string>

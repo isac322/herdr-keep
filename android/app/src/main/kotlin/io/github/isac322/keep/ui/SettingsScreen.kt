@@ -1,18 +1,22 @@
 package io.github.isac322.keep.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
@@ -25,8 +29,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
@@ -36,20 +50,25 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
@@ -58,6 +77,7 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.notify.WatchService
+import io.github.isac322.keep.ui.keybar.KeyBarConfig
 import io.github.isac322.keep.ui.sidebar.SidebarWidth
 import kotlin.math.roundToInt
 
@@ -70,26 +90,177 @@ fun SettingsScreen(
     onArchived: () -> Unit,
 ) {
     val settings by app.store.settings.collectAsState()
-    val machines by app.store.machines.collectAsState()
     val context = LocalContext.current
     val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
+    var selectedName by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = selectedName?.let { SettingsCategory.valueOf(it) }
+    val showCategories: () -> Unit = { selectedName = null }
+    val listScroll = rememberScrollState()
+
+    BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
+        val expanded = maxWidth >= 700.dp
+        val compactDetail = if (expanded) null else selected
+        val expandedDetail = if (expanded) selected ?: SettingsCategory.Sidebar else null
+        BackHandler(enabled = compactDetail != null, onBack = showCategories)
+
+        Column(Modifier.fillMaxSize()) {
+            KeepPageHeader(
+                stringResource(compactDetail?.title ?: R.string.st_title),
+                if (compactDetail != null) showCategories else onBack,
+            )
+            if (compactDetail != null) {
+                SettingsDetail(compactDetail, app, settings, version)
+            } else {
+                Row(Modifier.fillMaxSize()) {
+                    Column(
+                        (if (expanded) Modifier.width(320.dp) else Modifier.fillMaxWidth())
+                            .fillMaxHeight().verticalScroll(listScroll).wrapContentWidth()
+                            .widthIn(max = 640.dp).fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        for (section in SettingsSection.entries) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    stringResource(section.title), color = K.muted, fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
+                                        .semantics { heading() },
+                                )
+                                for (category in section.categories) {
+                                    Destination(category, category.summary(app, settings, version), category == expandedDetail) {
+                                        when (category) {
+                                            SettingsCategory.KeyBar -> onKeyBar()
+                                            SettingsCategory.Machines -> onMachines()
+                                            SettingsCategory.Archived -> onArchived()
+                                            else -> selectedName = category.name
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (expandedDetail != null) {
+                        Box(Modifier.fillMaxHeight().width(1.dp).background(K.border))
+                        SettingsDetail(expandedDetail, app, settings, version, Modifier.weight(1f), showTitle = true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private enum class SettingsCategory(@StringRes val title: Int, val icon: ImageVector) {
+    Sidebar(R.string.st_sidebar, Icons.Outlined.ViewSidebar),
+    Emphasis(R.string.st_emphasis, Icons.Filled.Tune),
+    Appearance(R.string.st_appearance_language, Icons.Filled.Palette),
+    Terminal(R.string.st_terminal, Icons.Filled.Terminal),
+    KeyBar(R.string.st_key_bar, Icons.Filled.Keyboard),
+    Alerts(R.string.st_alerts, Icons.Filled.Notifications),
+    Confirmations(R.string.st_confirmations, Icons.Filled.VerifiedUser),
+    Machines(R.string.mc_title, Icons.Filled.Computer),
+    Archived(R.string.st_archived, Icons.Filled.Archive),
+    About(R.string.st_about, Icons.Filled.Info),
+}
+
+private enum class SettingsSection(@StringRes val title: Int, vararg val categories: SettingsCategory) {
+    Display(R.string.st_display, SettingsCategory.Sidebar, SettingsCategory.Emphasis, SettingsCategory.Appearance),
+    Input(R.string.st_input_terminal, SettingsCategory.Terminal, SettingsCategory.KeyBar),
+    Safety(R.string.st_alerts_safety, SettingsCategory.Alerts, SettingsCategory.Confirmations),
+    System(R.string.st_system, SettingsCategory.Machines, SettingsCategory.Archived, SettingsCategory.About),
+}
+
+@Composable
+private fun SettingsCategory.summary(app: KeepApp, settings: Settings, version: String): String = when (this) {
+    SettingsCategory.Sidebar -> {
+        val preset = SidebarPreset.entries.firstOrNull { it.matches(settings) }
+        stringResource(
+            R.string.st_summary_pair,
+            stringResource(preset?.title ?: R.string.st_summary_custom),
+            stringResource(if (settings.sidebarThreadSortOrder == "created_at") R.string.st_created else R.string.st_activity),
+        )
+    }
+    SettingsCategory.Emphasis -> {
+        val selection = when (settings.uxSelectionStyle) {
+            "surface" -> R.string.st_surface
+            "ring" -> R.string.st_ring
+            else -> R.string.st_bar
+        }
+        stringResource(
+            R.string.st_summary_pair,
+            stringResource(if (settings.uxCompactRows) R.string.st_compact else R.string.st_summary_standard_rows),
+            stringResource(R.string.st_summary_selection, stringResource(selection)),
+        )
+    }
+    SettingsCategory.Appearance -> {
+        val theme = when (settings.appearance) {
+            "dark" -> R.string.st_dark
+            "light" -> R.string.st_light
+            else -> R.string.st_follow_system
+        }
+        val language = when (LocaleSupport.selected(LocalContext.current, settings.language)) {
+            "en" -> R.string.st_english
+            "ko" -> R.string.st_korean
+            else -> R.string.st_follow_system
+        }
+        stringResource(R.string.st_summary_pair, stringResource(theme), stringResource(language))
+    }
+    SettingsCategory.Terminal -> stringResource(
+        R.string.st_summary_pair,
+        stringResource(if (settings.fitMode == FitMode.Phone) R.string.st_fit_phone else R.string.st_fit_desktop),
+        stringResource(R.string.st_sp, settings.fontSizeSp),
+    )
+    SettingsCategory.KeyBar -> {
+        val usesDefault = remember(settings.keyBar) { KeyBarConfig.decode(settings.keyBar) == KeyBarConfig.default }
+        stringResource(if (usesDefault) R.string.st_summary_default_layout else R.string.st_summary_custom)
+    }
+    SettingsCategory.Alerts -> stringResource(
+        R.string.st_summary_pair,
+        stringResource(if (settings.backgroundAlerts) R.string.st_summary_background_on else R.string.st_summary_background_off),
+        stringResource(if (settings.alertOnDone) R.string.st_summary_turn_alerts_on else R.string.st_summary_turn_alerts_off),
+    )
+    SettingsCategory.Confirmations -> {
+        val count = (if (settings.confirmThreadUnpin) 1 else 0) +
+            (if (settings.confirmThreadArchive) 1 else 0) + (if (settings.confirmThreadDelete) 1 else 0)
+        stringResource(R.string.st_summary_confirmations, count)
+    }
+    SettingsCategory.Machines -> {
+        val machines by app.store.machines.collectAsState()
+        stringResource(R.string.st_summary_machine_count, machines.size)
+    }
+    SettingsCategory.Archived -> {
+        val state by app.hub.state.collectAsState()
+        stringResource(R.string.st_summary_archive_count, state.archived.size)
+    }
+    SettingsCategory.About -> stringResource(R.string.st_version, version)
+}
+
+@Composable
+private fun SettingsDetail(
+    category: SettingsCategory,
+    app: KeepApp,
+    settings: Settings,
+    version: String,
+    modifier: Modifier = Modifier,
+    showTitle: Boolean = false,
+) {
     val update = app.store::updateSettings
-
-    Column(Modifier.fillMaxSize().background(K.canvas)) {
-        KeepPageHeader(stringResource(R.string.st_title), onBack)
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).wrapContentWidth()
-                .widthIn(max = 640.dp).fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            GroupHeading(R.string.st_display)
-            DisplaySettings(settings, update)
-
-            GroupHeading(R.string.st_terminal)
-            TerminalSettings(settings, update, onKeyBar)
-
-            GroupHeading(R.string.st_alerts)
-            SettingsCard {
+    val scroll = key(category) { rememberScrollState() }
+    Column(
+        modifier.fillMaxSize().verticalScroll(scroll).wrapContentWidth()
+            .widthIn(max = 640.dp).fillMaxWidth().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (showTitle) {
+            Text(stringResource(category.title), color = K.fg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { heading() },
+            )
+        }
+        when (category) {
+            SettingsCategory.Sidebar -> SidebarSettings(settings, update)
+            SettingsCategory.Emphasis -> EmphasisSettings(settings, update)
+            SettingsCategory.Appearance -> AppearanceSettings(settings, update)
+            SettingsCategory.Terminal -> TerminalSettings(settings, update)
+            SettingsCategory.Alerts -> SettingsCard {
                 Toggle(R.string.st_background_alerts, R.string.st_background_alerts_desc, settings.backgroundAlerts) { value ->
                     update { it.copy(backgroundAlerts = value) }
                     WatchService.sync(app)
@@ -98,26 +269,18 @@ fun SettingsScreen(
                     update { it.copy(alertOnDone = value) }
                 }
             }
-
-            GroupHeading(R.string.st_system)
-            Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border)) {
-                Destination(R.string.mc_title, onMachines, stringResource(R.string.st_count, machines.size))
-                Divider()
-                Destination(R.string.st_archived, onArchived)
-            }
-
-            GroupHeading(R.string.st_about)
-            SettingsCard {
+            SettingsCategory.Confirmations -> ConfirmationSettings(settings, update)
+            SettingsCategory.About -> SettingsCard {
                 Text(stringResource(R.string.st_version, version), color = K.fg, fontSize = 14.sp)
                 Text(stringResource(R.string.st_fonts), color = K.muted, fontSize = 12.sp)
             }
+            SettingsCategory.KeyBar, SettingsCategory.Machines, SettingsCategory.Archived -> Unit
         }
     }
 }
 
 @Composable
-private fun DisplaySettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
-    val context = LocalContext.current
+private fun SidebarSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
     SettingsCard(R.string.st_presets, R.string.st_presets_desc) {
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             for (preset in SidebarPreset.entries) {
@@ -159,7 +322,10 @@ private fun DisplaySettings(settings: Settings, update: ((Settings) -> Settings)
             "relative" to R.string.st_relative, "12h" to R.string.st_twelve_hour, "24h" to R.string.st_twenty_four_hour,
         ) { value -> update { it.copy(timestampFormat = value) } }
     }
+}
 
+@Composable
+private fun EmphasisSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
     SettingsCard(R.string.st_emphasis, R.string.st_emphasis_desc) {
         Toggle(R.string.st_group_attention, R.string.st_group_attention_desc, settings.uxGroupAttention) { value ->
             update { it.copy(uxGroupAttention = value) }
@@ -177,7 +343,11 @@ private fun DisplaySettings(settings: Settings, update: ((Settings) -> Settings)
             update { it.copy(uxQuietChrome = value) }
         }
     }
+}
 
+@Composable
+private fun AppearanceSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
+    val context = LocalContext.current
     SettingsCard(R.string.st_appearance_language, R.string.st_appearance_language_desc) {
         Choice(R.string.st_theme, R.string.st_theme_desc, settings.appearance,
             "system" to R.string.st_follow_system, "dark" to R.string.st_dark, "light" to R.string.st_light,
@@ -195,8 +365,11 @@ private fun DisplaySettings(settings: Settings, update: ((Settings) -> Settings)
             "auto" to R.string.st_auto, "header" to R.string.st_header, "overlay" to R.string.st_overlay,
         ) { value -> update { it.copy(subtabsPlacement = value) } }
     }
+}
 
-    SettingsCard(R.string.st_safety, R.string.st_confirm_actions) {
+@Composable
+private fun ConfirmationSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
+    SettingsCard(R.string.st_confirmations, R.string.st_confirm_actions) {
         Toggle(R.string.st_confirm_unpin, R.string.st_confirm_unpin_desc, settings.confirmThreadUnpin) { value ->
             update { it.copy(confirmThreadUnpin = value) }
         }
@@ -210,7 +383,7 @@ private fun DisplaySettings(settings: Settings, update: ((Settings) -> Settings)
 }
 
 @Composable
-private fun TerminalSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit, onKeyBar: () -> Unit) {
+private fun TerminalSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
     SettingsCard {
         Choice(R.string.st_terminal_size, R.string.st_terminal_size_desc, settings.fitMode,
             FitMode.Phone to R.string.st_fit_phone, FitMode.Desktop to R.string.st_fit_desktop,
@@ -226,7 +399,6 @@ private fun TerminalSettings(settings: Settings, update: ((Settings) -> Settings
             ) { Icon(Icons.Default.Add, stringResource(R.string.st_larger_text)) }
         }
         SidebarWidthSetting(settings.sidebarWidthDp) { width -> update { it.copy(sidebarWidthDp = width) } }
-        Destination(R.string.st_key_bar, onKeyBar)
     }
 }
 
@@ -272,13 +444,6 @@ internal fun KeepPageHeader(title: String, onBack: (() -> Unit)?, trailing: @Com
         trailing()
     }
     Divider()
-}
-
-@Composable
-private fun GroupHeading(@StringRes title: Int) {
-    Text(stringResource(title), color = K.fg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 8.dp).semantics { heading() },
-    )
 }
 
 @Composable
@@ -342,15 +507,22 @@ private fun <T> Choice(@StringRes title: Int, @StringRes description: Int, value
 }
 
 @Composable
-private fun Destination(@StringRes title: Int, onClick: () -> Unit, detail: String? = null) {
+private fun Destination(category: SettingsCategory, summary: String, active: Boolean, onClick: () -> Unit) {
+    val surface = if (active) Modifier.background(K.selected).border(1.dp, K.ring) else Modifier.background(K.chrome)
     Row(
-        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+        Modifier.fillMaxWidth().then(surface).clickable(role = Role.Button, onClick = onClick)
+            .semantics { if (active) selected = true }
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(stringResource(title), color = K.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
-        if (detail != null) Text(detail, color = K.muted, fontSize = 13.sp)
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = K.dim)
+        Icon(category.icon, null, tint = if (active) K.accentText else K.muted, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(category.title), color = K.fg, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(summary, color = K.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = K.dim, modifier = Modifier.size(16.dp))
     }
 }
 

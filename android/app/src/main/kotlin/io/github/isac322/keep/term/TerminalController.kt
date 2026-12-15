@@ -75,6 +75,13 @@ class TerminalController(
     val ctrlLatched = MutableStateFlow(false)
     val altLatched = MutableStateFlow(false)
 
+    /**
+     * Bumped whenever input that did not come from the live field reaches the PTY
+     * (keys, key bar text, canvas typing, chords, pastes). The field mirrors only the run typed since then.
+     */
+    private val _lineEpoch = MutableStateFlow(0)
+    val lineEpoch: StateFlow<Int> = _lineEpoch.asStateFlow()
+
     val cellWidthPx: Float? get() = canvas?.get()?.takeIf { it.isAttachedToWindow }?.cellW
 
     fun bindCanvas(view: TerminalCanvasView) {
@@ -243,23 +250,54 @@ class TerminalController(
         text(value, ctrl || latchedCtrl, alt || latchedAlt)
     }
 
-    fun text(t: String, ctrl: Boolean = false, alt: Boolean = false) = session?.sendText(t, ctrl, alt)
-    fun key(k: TermKey, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) =
+    fun text(t: String, ctrl: Boolean = false, alt: Boolean = false) {
+        _lineEpoch.value++
+        session?.sendText(t, ctrl, alt)
+    }
+
+    fun key(k: TermKey, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) {
+        _lineEpoch.value++
         session?.sendKey(k, ctrl, alt, shift)
+    }
+
+    /**
+     * Live field edits: the field already shows them, so they must not reset it.
+     * Latched Ctrl/Alt turns the first inserted character into a chord and resets the field.
+     * Returns false when nothing is attached, so the field can keep its text.
+     */
+    internal fun fieldEdit(backspaces: Int, inserted: String): Boolean {
+        val s = session ?: return false
+        repeat(backspaces) { s.sendKey(TermKey.BACKSPACE, false, false, false) }
+        if (inserted.isEmpty()) return true
+        val (ctrl, alt) = takeModifiers()
+        if (ctrl || alt) {
+            val first = inserted.offsetByCodePoints(0, 1)
+            _lineEpoch.value++
+            s.sendText(inserted.substring(0, first), ctrl, alt)
+            if (first < inserted.length) s.sendText(inserted.substring(first), false, false)
+        } else if (inserted.length > 1 && inserted.contains('\n')) {
+            s.paste(inserted)
+        } else {
+            s.sendText(inserted, false, false)
+        }
+        return true
+    }
+
+    internal fun fieldKey(k: TermKey): Boolean {
+        val s = session ?: return false
+        val (ctrl, alt) = takeModifiers()
+        s.sendKey(k, ctrl, alt, false)
+        return true
+    }
+
     fun scroll(lines: Int) = session?.scroll(lines)
     fun scrollToBottom() = session?.scrollToBottom()
     fun copyText(lines: Int = 500): String = session?.text(lines.toUInt()) ?: ""
 
-    /** Send a whole message: paste (bracketed when supported) then Enter. */
-    fun submit(message: String): Boolean {
-        val s = session ?: return false
-        pasteThenEnter(s, message)
-        return true
-    }
-
     internal fun barPaste(message: String, enter: Boolean = false): Boolean {
         val s = session ?: return false
         clearModifiers()
+        _lineEpoch.value++
         if (enter) pasteThenEnter(s, message) else s.paste(message)
         return true
     }
@@ -272,7 +310,10 @@ class TerminalController(
         }
     }
 
-    fun paste(text: String) = session?.paste(text)
+    fun paste(text: String) {
+        _lineEpoch.value++
+        session?.paste(text)
+    }
 
     fun isLive() = session != null
 

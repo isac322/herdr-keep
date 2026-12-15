@@ -1,5 +1,19 @@
 package io.github.isac322.keep.ui
 
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import io.github.isac322.keep.term.LiveEdit
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -38,8 +52,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -496,10 +510,39 @@ private fun SessionInput(
     onEdit: () -> Unit,
     toast: (String) -> Unit,
 ) {
-    val state = rememberTextFieldState()
+    // Not saveable: the terminal line already holds what was typed, so a new view starts a new run.
+    val state = remember(c) { TextFieldState() }
     val hasMessage = state.text.isNotEmpty()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    // What the PTY has already received from this field since the last reset.
+    val sent = remember(c) { arrayOf("") }
+    val flush = {
+        val shown = state.text.toString()
+        if (shown != sent[0]) {
+            val edit = LiveEdit.between(sent[0], shown)
+            if (c.fieldEdit(edit.backspaces, edit.inserted)) sent[0] = shown
+        }
+    }
+    val reset = {
+        sent[0] = ""
+        state.clearText()
+    }
+    LaunchedEffect(c) {
+        // Retry an edit that found no PTY once the terminal is live again.
+        combine(snapshotFlow { state.text.toString() }, c.state) { _, _ -> }.collect { flush() }
+    }
+    LaunchedEffect(c) {
+        c.lineEpoch.drop(1).collect { reset() }
+    }
+    val enter = {
+        flush()
+        if (c.fieldKey(TermKey.ENTER)) reset()
+    }
+    val forward = { key: TermKey ->
+        flush()
+        c.key(key) // Resets the field: the line changed in ways the field cannot mirror.
+    }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) scope.launch {
             uploadImage(ctx, conn, c.address, uri, toast)?.let { path ->
@@ -524,11 +567,26 @@ private fun SessionInput(
             textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
             cursorBrush = SolidColor(K.ring),
             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Text,
+                imeAction = ImeAction.Send,
+            ),
+            onKeyboardAction = { enter() },
             modifier = Modifier
                 .weight(1f)
                 .background(K.input)
                 .border(1.dp, K.border)
                 .heightIn(min = 48.dp)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (event.key) {
+                        Key.Enter, Key.NumPadEnter -> if (event.isShiftPressed) false else true.also { enter() }
+                        Key.Backspace -> if (state.text.isEmpty()) true.also { c.fieldKey(TermKey.BACKSPACE) } else false
+                        else -> fieldForwardKey(event.key)?.let { forward(it); true } ?: false
+                    }
+                }
                 .padding(horizontal = 12.dp, vertical = 11.dp)
                 .semantics { contentDescription = messageLabel },
             decorator = { inner ->
@@ -538,14 +596,25 @@ private fun SessionInput(
                 }
             },
         )
-        SidebarIconButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), {
-            when {
-                state.text.isEmpty() -> c.key(TermKey.ENTER)
-                c.submit(state.text.toString()) -> state.clearText()
-                else -> toast(ctx.getString(R.string.ss_message_not_sent))
-            }
-        }, tint = if (hasMessage) K.accentText else K.muted)
+        SidebarIconButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), { enter() },
+            tint = if (hasMessage) K.accentText else K.muted,
+        )
     }
+}
+
+/** Hardware keys the live field hands to the terminal instead of editing its own text. */
+private fun fieldForwardKey(key: Key): TermKey? = when (key) {
+    Key.Tab -> TermKey.TAB
+    Key.Escape -> TermKey.ESCAPE
+    Key.DirectionUp -> TermKey.UP
+    Key.DirectionDown -> TermKey.DOWN
+    Key.DirectionLeft -> TermKey.LEFT
+    Key.DirectionRight -> TermKey.RIGHT
+    Key.MoveHome -> TermKey.HOME
+    Key.MoveEnd -> TermKey.END
+    Key.PageUp -> TermKey.PAGE_UP
+    Key.PageDown -> TermKey.PAGE_DOWN
+    else -> null
 }
 
 private suspend fun uploadImage(

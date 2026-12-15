@@ -48,7 +48,7 @@ private val SQRT_3 = sqrt(3f)
 /** All distances are in pixels, and velocities in pixels per second. */
 internal class SidebarSwipe(
     private val start: SidebarStart,
-    panelWidthPx: Float,
+    private val panelWidthPx: Float,
     density: Float,
     touchSlopPx: Float,
     minFlingVelocityPx: Float,
@@ -74,7 +74,12 @@ internal class SidebarSwipe(
         return phase
     }
 
+    val direction: Int get() = start.direction
+
     fun previewDistance(dx: Float): Float = (start.direction * dx).coerceIn(0f, track)
+
+    /** How far the panel follows the finger: the whole panel, unlike the shorter decision track. */
+    fun visualDistance(dx: Float): Float = (start.direction * dx).coerceIn(0f, panelWidthPx)
 
     fun settles(dx: Float, vx: Float, vy: Float, horizontalAgeMs: Long): Boolean {
         if (phase != SwipePhase.Locked) return false

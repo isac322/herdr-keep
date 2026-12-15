@@ -1,7 +1,18 @@
 package io.github.isac322.keep.ui.sidebar
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -33,7 +44,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,8 +51,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -94,6 +102,7 @@ internal fun Modifier.sidebarRegion(region: SidebarRegion): Modifier {
     }
 }
 
+
 @Composable
 internal fun SidebarFrame(
     settings: Settings,
@@ -105,7 +114,7 @@ internal fun SidebarFrame(
     onPrevious: (() -> Unit)?,
     onNext: (() -> Unit)?,
     inbox: @Composable (wide: Boolean) -> Unit,
-    session: @Composable (leading: SidebarLeadingAction?) -> Unit,
+    session: @Composable (leading: SidebarLeadingAction?, onLeading: () -> Unit) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 700.dp
@@ -130,79 +139,215 @@ internal fun SidebarFrame(
         }
         val latestLayout by rememberUpdatedState(layout)
         val registry = remember { SidebarRegistry() }
-        val guide = remember { mutableStateOf<FrameGuide?>(null) }
+        // The sidebar follows the finger; the session keeps its committed width until the new layout lands.
+        val live = remember { mutableStateOf<LiveFrame?>(null) }
+        val motion = remember { FrameMotion() }
+        val scope = rememberCoroutineScope()
         val viewConfig by rememberUpdatedState(LocalViewConfiguration.current)
         val haptic by rememberUpdatedState(LocalHapticFeedback.current)
         val collapse by rememberUpdatedState(onCollapsed)
         val resize by rememberUpdatedState(onResize)
         val back by rememberUpdatedState(onBack)
 
+        LaunchedEffect(layout) {
+            if (live.value?.layout !== layout && motion.job == null) live.value = null
+        }
+
+        /** Keep the final frame on screen until the committed layout replaces it. */
+        fun holdUntilCommitted(frame: FrameLayout) {
+            scope.launch {
+                delay(COMMIT_GRACE_MS)
+                if (live.value?.layout === frame) live.value = null
+            }
+        }
+
+        fun commitSlide(origin: SidebarStart) {
+            when (origin) {
+                SidebarStart.Back -> back()
+                SidebarStart.Collapse -> collapse(true)
+                SidebarStart.Expand -> collapse(false)
+                else -> Unit
+            }
+        }
+
+        fun settle(frame: FrameLayout, origin: SidebarStart, from: Float, panelPx: Float, commit: Boolean, velocity: Float) {
+            motion.job = scope.launch {
+                var arrived = false
+                try {
+                    animate(from, if (commit) panelPx else 0f, velocity, spring(dampingRatio = 1f, stiffness = SETTLE_STIFFNESS)) { value, _ ->
+                        live.value = LiveFrame.Slide(frame, origin, value.coerceIn(0f, panelPx))
+                    }
+                    arrived = true
+                } finally {
+                    motion.job = null
+                    if (arrived && commit) {
+                        commitSlide(origin)
+                        holdUntilCommitted(frame)
+                    } else {
+                        live.value = null
+                    }
+                }
+            }
+        }
+
+        fun panelPx(frame: FrameLayout, origin: SidebarStart): Float =
+            (if (origin == SidebarStart.Back) frame.windowDp else frame.sidebarDp.toFloat()) * displayDensity
+
+        /** Buttons run the same motion as a completed swipe. */
+        val animateTo = { origin: SidebarStart ->
+            val frame = latestLayout
+            if (motion.job == null && live.value == null) {
+                live.value = LiveFrame.Slide(frame, origin, 0f)
+                settle(frame, origin, 0f, panelPx(frame, origin), commit = true, velocity = 0f)
+            }
+        }
+        val onLeading = {
+            when (leading) {
+                SidebarLeadingAction.ShowSidebar -> animateTo(SidebarStart.Expand)
+                SidebarLeadingAction.Back -> animateTo(SidebarStart.Back)
+                null -> Unit
+            }
+        }
+
         BackHandler(enabled = mode == SidebarMode.FoldedSession, onBack = onBack)
         CompositionLocalProvider(LocalSidebarRegistry provides registry) {
-            Box(
-                Modifier.fillMaxSize().onGloballyPositioned { registry.root = it }.pointerInput(registry) {
+            val now = live.value?.takeIf { it.layout === layout }
+            val slide = now as? LiveFrame.Slide
+            val sizing = now as? LiveFrame.Resize
+            val showSide = mode == SidebarMode.WideOpen || mode == SidebarMode.FoldedInbox || slide != null
+            val showMain = mode != SidebarMode.FoldedInbox
+            Layout(
+                modifier = Modifier.fillMaxSize().clipToBounds().onGloballyPositioned { registry.root = it }.pointerInput(registry) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         val frame = latestLayout
-                        if (!frame.enabled || currentEvent.hasAnotherPointer(down.id)) return@awaitEachGesture
+                        if (!frame.enabled || motion.job != null || live.value != null) return@awaitEachGesture
+                        if (currentEvent.hasAnotherPointer(down.id)) return@awaitEachGesture
                         val root = registry.root?.takeIf { it.isAttached } ?: return@awaitEachGesture
                         val point = root.localToRoot(down.position)
                         val origin = classifyStart(frame.mode, registry.hits, point.x, point.y)
                         if (origin == SidebarStart.Ignore) return@awaitEachGesture
                         val stillCurrent = { latestLayout === frame }
+                        var handedOff = false
                         try {
                             when (origin) {
                                 SidebarStart.Resize -> {
                                     val width = routeResize(
                                         down, frame, viewConfig.touchSlop, viewConfig.longPressTimeoutMillis, stillCurrent,
                                         onHeld = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-                                        onPreview = { guide.value = FrameGuide.Resize(frame, it) },
+                                        onPreview = { live.value = LiveFrame.Resize(frame, it) },
                                     )
-                                    if (width != null) resize(width)
+                                    if (width != null) {
+                                        handedOff = true
+                                        resize(width)
+                                        holdUntilCommitted(frame)
+                                    }
                                 }
                                 SidebarStart.Collapse, SidebarStart.Expand, SidebarStart.Back -> {
-                                    val panelDp = if (origin == SidebarStart.Back) frame.windowDp else frame.sidebarDp.toFloat()
-                                    val swipe = SidebarSwipe(origin, panelDp.dp.toPx(), density, viewConfig.touchSlop, viewConfig.minimumFlingVelocity)
-                                    val commit = routeSwipe(down, swipe, frame.xSign, stillCurrent) {
-                                        guide.value = FrameGuide.Swipe(frame, origin, it)
+                                    val panel = panelPx(frame, origin)
+                                    val swipe = SidebarSwipe(origin, panel, density, viewConfig.touchSlop, viewConfig.minimumFlingVelocity)
+                                    val end = routeSwipe(down, swipe, frame.xSign, stillCurrent) {
+                                        live.value = LiveFrame.Slide(frame, origin, it)
                                     }
-                                    if (commit) {
-                                        if (origin == SidebarStart.Back) back() else collapse(origin == SidebarStart.Collapse)
+                                    val from = (live.value as? LiveFrame.Slide)?.takeIf { it.layout === frame && stillCurrent() }?.distancePx
+                                    if (from != null) {
+                                        handedOff = true
+                                        settle(frame, origin, from, panel, end.commit, end.velocity)
+                                    } else if (end.commit) {
+                                        commitSlide(origin)
                                     }
                                 }
                                 SidebarStart.Ignore -> Unit
                             }
                         } finally {
-                            guide.value = null
+                            if (!handedOff) live.value = null
                         }
                     }
                 },
-            ) {
-                Row(Modifier.fillMaxSize()) {
-                    if (mode == SidebarMode.WideOpen || mode == SidebarMode.FoldedInbox) {
-                        Box(if (wide) Modifier.width(sidebarDp.dp).fillMaxHeight() else Modifier.weight(1f).fillMaxHeight()) {
-                            Column(Modifier.fillMaxSize()) {
-                                if (wide) SideHead({ onCollapsed(true) }, onPrevious, onNext)
+                content = {
+                    if (showSide) {
+                        Box(Modifier.layoutId(SLOT_SIDE)) {
+                            Column(Modifier.fillMaxSize().background(K.canvas)) {
+                                if (wide) SideHead({ animateTo(SidebarStart.Collapse) }, onPrevious, onNext)
                                 inbox(wide)
                             }
                             if (wide) {
                                 Box(Modifier.align(Alignment.CenterEnd).width(20.dp).fillMaxHeight().sidebarRegion(SidebarRegion.ResizeStrip)) {
-                                    Box(Modifier.align(Alignment.CenterEnd).size(4.dp, 32.dp).background(K.muted))
+                                    Box(
+                                        Modifier.align(Alignment.CenterEnd).size(4.dp, 32.dp)
+                                            .background(if (sizing != null) K.accentText else K.muted),
+                                    )
                                 }
                             }
                         }
-                        if (wide) Box(Modifier.width(1.dp).fillMaxHeight().background(K.border))
+                        Box(Modifier.layoutId(SLOT_DIVIDER).background(K.border))
                     }
                     // Keep one detail call site even when its siblings disappear.
-                    if (mode != SidebarMode.FoldedInbox) {
-                        Box(Modifier.weight(1f).fillMaxHeight()) { session(leading) }
+                    if (showMain) {
+                        Box(Modifier.layoutId(SLOT_MAIN).background(K.canvas)) { session(leading, onLeading) }
+                    }
+                },
+            ) { measurables, constraints ->
+                val total = constraints.maxWidth
+                val height = constraints.maxHeight
+                val openPx = sidebarDp.dp.roundToPx()
+                val dividerPx = 1.dp.roundToPx().coerceAtLeast(1)
+                val distance = slide?.distancePx?.roundToInt() ?: 0
+                val sideWidth: Int
+                val sideX: Int
+                val dividerX: Int
+                val mainWidth: Int
+                val mainX: Int
+                if (wide) {
+                    sideWidth = sizing?.let { it.widthDp.dp.roundToPx() } ?: openPx
+                    val edge = when {
+                        slide != null -> if (slide.origin == SidebarStart.Collapse) openPx - distance else distance
+                        sizing != null -> sideWidth
+                        mode == SidebarMode.WideOpen -> openPx
+                        else -> 0
+                    }
+                    sideX = if (slide != null) edge - openPx else 0
+                    dividerX = edge
+                    // Committed width: the PTY is resized once, after the new layout lands.
+                    mainWidth = if (mode == SidebarMode.WideOpen) total - openPx - dividerPx else total
+                    mainX = if (showSide) edge + dividerPx else 0
+                } else {
+                    sideWidth = total
+                    sideX = 0
+                    dividerX = distance - dividerPx
+                    mainWidth = total
+                    mainX = distance
+                }
+                val placeables = measurables.map { m ->
+                    val w = when (m.layoutId) {
+                        SLOT_SIDE -> sideWidth
+                        SLOT_DIVIDER -> dividerPx
+                        else -> mainWidth
+                    }
+                    m.layoutId to m.measure(Constraints.fixed(w.coerceAtLeast(0), height))
+                }
+                layout(total, height) {
+                    for ((id, placeable) in placeables) {
+                        val x = when (id) {
+                            SLOT_SIDE -> sideX
+                            SLOT_DIVIDER -> dividerX
+                            else -> mainX
+                        }
+                        if (id == SLOT_DIVIDER && !wide && slide == null) continue
+                        placeable.placeRelative(x, 0)
                     }
                 }
-                GestureGuide(guide, layout, registry, settings.fitMode)
             }
+            if (sizing != null) ResizeChip(sizing, registry, settings.fitMode)
         }
     }
 }
+
+private const val SLOT_SIDE = "side"
+private const val SLOT_DIVIDER = "divider"
+private const val SLOT_MAIN = "main"
+private const val SETTLE_STIFFNESS = 700f
+private const val COMMIT_GRACE_MS = 1_000L
 
 @Composable
 private fun SideHead(onToggle: () -> Unit, onPrevious: (() -> Unit)?, onNext: (() -> Unit)?) {
@@ -236,49 +381,39 @@ internal fun SidebarIconButton(
 
 private class FrameLayout(val mode: SidebarMode, val windowDp: Float, val sidebarDp: Int, val xSign: Float, val enabled: Boolean)
 
-private sealed interface FrameGuide {
-    val layout: FrameLayout
-    data class Swipe(override val layout: FrameLayout, val origin: SidebarStart, val distancePx: Float) : FrameGuide
-    data class Resize(override val layout: FrameLayout, val widthDp: Int) : FrameGuide
+private class FrameMotion {
+    var job: Job? = null
 }
 
-@Composable
-private fun BoxScope.GestureGuide(guide: State<FrameGuide?>, layout: FrameLayout, registry: SidebarRegistry, fit: FitMode) {
-    when (val preview = guide.value?.takeIf { it.layout === layout }) {
-        is FrameGuide.Swipe -> {
-            val color = K.accentText
-            val shade = K.popover.copy(alpha = 0.68f)
-            Canvas(Modifier.matchParentSize()) {
-                val edge = if (preview.origin == SidebarStart.Collapse) layout.sidebarDp.dp.roundToPx() - preview.distancePx else preview.distancePx
-                val line = if (layout.xSign > 0f) edge else size.width - edge
-                val left = if (layout.xSign > 0f) 0f else line
-                drawRect(shade, topLeft = Offset(left, 0f), size = Size(edge, size.height))
-                drawLine(color, Offset(line, 0f), Offset(line, size.height), strokeWidth = 2.dp.toPx())
-            }
-        }
-        is FrameGuide.Resize -> {
-            val columns = with(LocalDensity.current) {
-                registry.terminalView?.let { view ->
-                    if (fit == FitMode.Desktop) view.frame?.cols?.toInt()?.takeIf { it > 0 }
-                    else if (view.width > 0) {
-                        val canvasPx = view.width + layout.sidebarDp.dp.roundToPx() - preview.widthDp.dp.roundToPx()
-                        (canvasPx / view.cellW).toInt().coerceAtLeast(10)
-                    } else null
-                }
-            }
-            Box(Modifier.offset(x = preview.widthDp.dp - 1.dp).width(2.dp).fillMaxHeight().background(K.accentText))
-            Text(
-                if (columns == null) stringResource(R.string.ss_resize_width, preview.widthDp)
-                else stringResource(R.string.ss_resize_columns, preview.widthDp, columns),
-                modifier = Modifier.offset(x = preview.widthDp.dp + 10.dp, y = 8.dp).background(K.popover).padding(horizontal = 8.dp, vertical = 4.dp),
-                color = K.fg,
-                fontFamily = Mono,
-                fontSize = 12.sp,
-            )
-        }
-        null -> Unit
-    }
+private sealed interface LiveFrame {
+    val layout: FrameLayout
+    data class Slide(override val layout: FrameLayout, val origin: SidebarStart, val distancePx: Float) : LiveFrame
+    data class Resize(override val layout: FrameLayout, val widthDp: Int) : LiveFrame
 }
+
+/** The terminal keeps its size while dragging, so show what it will become. */
+@Composable
+private fun BoxScope.ResizeChip(sizing: LiveFrame.Resize, registry: SidebarRegistry, fit: FitMode) {
+    val columns = with(LocalDensity.current) {
+        registry.terminalView?.let { view ->
+            if (fit == FitMode.Desktop) view.frame?.cols?.toInt()?.takeIf { it > 0 }
+            else if (view.width > 0) {
+                val canvasPx = view.width + sizing.layout.sidebarDp.dp.roundToPx() - sizing.widthDp.dp.roundToPx()
+                (canvasPx / view.cellW).toInt().coerceAtLeast(10)
+            } else null
+        }
+    }
+    Text(
+        if (columns == null) stringResource(R.string.ss_resize_width, sizing.widthDp)
+        else stringResource(R.string.ss_resize_columns, sizing.widthDp, columns),
+        modifier = Modifier.offset(x = sizing.widthDp.dp + 10.dp, y = 8.dp).background(K.popover).padding(horizontal = 8.dp, vertical = 4.dp),
+        color = K.fg,
+        fontFamily = Mono,
+        fontSize = 12.sp,
+    )
+}
+
+internal class SwipeEnd(val commit: Boolean, val velocity: Float)
 
 private suspend fun AwaitPointerEventScope.routeSwipe(
     down: PointerInputChange,
@@ -286,7 +421,8 @@ private suspend fun AwaitPointerEventScope.routeSwipe(
     xSign: Float,
     stillCurrent: () -> Boolean,
     onPreview: (Float) -> Unit,
-): Boolean {
+): SwipeEnd {
+    val cancelled = SwipeEnd(false, 0f)
     val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
     var lastX = down.position.x
     var lastHorizontalMove = down.uptimeMillis
@@ -303,30 +439,32 @@ private suspend fun AwaitPointerEventScope.routeSwipe(
     while (true) {
         val locked = swipe.phase == SwipePhase.Locked
         val event = awaitPointerEvent(if (locked) PointerEventPass.Initial else PointerEventPass.Main)
-        val owner = event.changes.firstOrNull { it.id == down.id } ?: return false
-        if (!stillCurrent()) return false
+        val owner = event.changes.firstOrNull { it.id == down.id } ?: return cancelled
+        if (!stillCurrent()) return cancelled
         val dx = (owner.position.x - down.position.x) * xSign
         if (locked) {
             // Compose's synthetic CANCEL is an already-consumed UP at Initial.
-            if (owner.isConsumed) return false
+            if (owner.isConsumed) return cancelled
             owner.consume()
         }
         val anotherPointer = event.hasAnotherPointer(down.id)
         if (!owner.pressed) {
-            if (!locked || anotherPointer) return false // UP cannot establish ownership.
+            if (!locked || anotherPointer) return cancelled // UP cannot establish ownership.
             track(owner) // A one-frame flick arrives as samples on the UP itself.
+            onPreview(swipe.visualDistance(dx))
             val velocity = tracker.calculateVelocity()
-            return swipe.settles(dx, velocity.x * xSign, velocity.y, owner.uptimeMillis - lastHorizontalMove)
+            val along = swipe.direction * velocity.x * xSign
+            return SwipeEnd(swipe.settles(dx, velocity.x * xSign, velocity.y, owner.uptimeMillis - lastHorizontalMove), along)
         }
         if (!owner.previousPressed) continue // Main for the same DOWN seen at Initial.
         val phase = swipe.advance(
             dx, owner.position.y - down.position.y, childConsumed = !locked && owner.isConsumed, secondPointer = anotherPointer,
         )
-        if (phase == SwipePhase.Abandoned) return false
+        if (phase == SwipePhase.Abandoned) return cancelled
         track(owner)
         if (phase == SwipePhase.Locked) {
             if (!locked) owner.consume() // Claim the locking move after children had Main.
-            onPreview(swipe.previewDistance(dx))
+            onPreview(swipe.visualDistance(dx))
         }
     }
 }

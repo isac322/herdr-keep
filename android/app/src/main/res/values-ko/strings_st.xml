@@ -2,7 +2,10 @@
 <resources>
     <string name="st_title">설정</string>
     <string name="st_back">뒤로</string>
-    <string name="st_display">화면 · 사이드바</string>
+    <string name="st_display">화면</string>
+    <string name="st_input_terminal">입력 · 터미널</string>
+    <string name="st_alerts_safety">알림 · 안전</string>
+    <string name="st_sidebar">사이드바</string>
     <string name="st_presets">사이드바 모드 (1클릭 프리셋)</string>
     <string name="st_presets_desc">작업 목록 구성을 클릭 한 번으로 전환합니다.</string>
     <string name="st_preset_inbox">집중 Inbox</string>
@@ -66,7 +69,7 @@
     <string name="st_auto">반응형</string>
     <string name="st_header">상단 탭</string>
     <string name="st_overlay">오버레이</string>
-    <string name="st_safety">터미널 · 안전 확인</string>
+    <string name="st_confirmations">조작 전 확인</string>
     <string name="st_confirm_actions">스레드 조작 전 확인</string>
     <string name="st_confirm_unpin">고정 해제 전</string>
     <string name="st_confirm_unpin_desc">스레드 고정을 풀 때 한 번 더 묻습니다.</string>
@@ -95,10 +98,21 @@
     <string name="st_alert_on_done_desc">승인이나 입력 요청뿐 아니라 응답이 끝났을 때도 알립니다.</string>
     <string name="st_system">시스템</string>
     <string name="st_archived">보관된 스레드</string>
-    <string name="st_count">%1$d</string>
     <string name="st_about">앱 정보</string>
     <string name="st_version">Android용 Keep %1$s</string>
     <string name="st_fonts">포함된 글꼴: JetBrains Mono (OFL), Nerd Fonts 기호 (MIT/OFL), Noto Sans Symbols 2 (OFL).</string>
+    <string name="st_summary_pair">%1$s · %2$s</string>
+    <string name="st_summary_custom">사용자 설정</string>
+    <string name="st_summary_standard_rows">기본 행 높이</string>
+    <string name="st_summary_selection">선택 표시: %1$s</string>
+    <string name="st_summary_default_layout">기본 배치</string>
+    <string name="st_summary_background_on">백그라운드 켜짐</string>
+    <string name="st_summary_background_off">백그라운드 꺼짐</string>
+    <string name="st_summary_turn_alerts_on">완료 알림 켜짐</string>
+    <string name="st_summary_turn_alerts_off">완료 알림 꺼짐</string>
+    <string name="st_summary_confirmations">3개 중 %1$d개 켜짐</string>
+    <string name="st_summary_machine_count">등록된 머신 %1$d대</string>
+    <string name="st_summary_archive_count">보관 중 %1$d개</string>
     <string name="st_status_dormant">절전 중</string>
     <string name="st_status_working">작업 중</string>
     <string name="st_status_done">완료</string>
