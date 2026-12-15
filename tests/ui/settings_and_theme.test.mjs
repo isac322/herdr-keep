@@ -863,31 +863,17 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(core.getFleetSettings().worktreeCleanup.worktreeOnClose, true);
         perfView._tab = "storage";
 
-        // E3: Fleet Common worktreeKeepWhen="never" warning restores fleet scope from both All scope & inheriting machine scope
-        host.shared.set("keep.rpcOutbox", []);
+        // A worktreeKeepWhen="never" choice is made (and confirmed) in the worktree pane, so the
+        // storage tab shows no separate warning banner for it, in the All scope or a machine scope.
+        const fleetBeforeNever = host.shared.get("keep.fleetSettings");
         host.shared.set("keep.fleetSettings", {
           worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
         });
-        const neverTree = perfView.render(perfCx);
-        assert.ok(collectIds(neverTree).includes("set-ext-never-restore-0"));
-        clickElement(neverTree, "set-ext-never-restore-0");
-        const lastFleetRestore = host.shared.get("keep.rpcOutbox").at(-1);
-        assert.equal(lastFleetRestore?.params?.scope, "fleet", "24 (E3): Fleet never restore targets fleet scope");
-
-        host.shared.set("keep.rpcOutbox", []);
-        host.shared.set("keep.fleetSettings", {
-          worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeKeepWhen: "never" },
-        });
+        assert.ok(!collectIds(perfView.render(perfCx)).some((id) => id.startsWith("set-ext-never")));
         perfView.selectTargetScope("gpu-box", perfCx);
-        const machineNeverTree = perfView.render(perfCx);
-        assert.ok(collectIds(machineNeverTree).includes("set-ext-never-restore-0"));
-        clickElement(machineNeverTree, "set-ext-never-restore-0");
-        assert.equal(
-          host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope,
-          "fleet",
-          "24 (E3-inherited): Machine scope inheriting Fleet never restores fleet scope"
-        );
+        assert.ok(!collectIds(perfView.render(perfCx)).some((id) => id.startsWith("set-ext-never")));
         perfView.selectTargetScope(null, perfCx);
+        host.shared.set("keep.fleetSettings", fleetBeforeNever);
 
         // E1-agg: All scope aggregates remote cleanupByMachine running & lastRun when local cleanup is idle
         core.mutateState((d) => {
