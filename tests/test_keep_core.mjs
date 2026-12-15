@@ -8692,7 +8692,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const storedRaw = host.shared.get("keep.state");
   assert.ok(Number(storedRaw?._rev) > 0, "keep.state embeds monotonic _rev");
   assert.equal(core.readStateRev(), Number(storedRaw._rev), "readStateRev returns embedded _rev");
-  assert.equal(host.shared.get("keep.stateRev"), undefined, "legacy keep.stateRev key is not written");
+  assert.equal(
+    host.shared.get("keep.stateRev"),
+    Number(storedRaw._rev),
+    "keep.stateRev mirrors the committed _rev so readers skip unchanged keep.state"
+  );
   assert.equal(host.shared.get("keep.previews"), undefined, "legacy keep.previews shard is not written");
   assert.equal("previewLines" in storedRaw.sessions["tb-q"].snapshot, false, "previewLines stripped from keep.state");
   assert.equal(
@@ -8790,7 +8794,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     d.prCache["local::/tmp/repo::feat/keep-me"] = { root: "/tmp/repo", branch: "feat/keep-me", none: true };
   });
   host.shared.set = origSetCompact;
-  assert.deepEqual(compactWriteKeys, ["keep.state"], "compacted commit writes only single keep.state key");
+  assert.deepEqual(
+    compactWriteKeys,
+    ["keep.state", "keep.stateRev"],
+    "compacted commit writes keep.state once, then its revision key"
+  );
   const wireCompact = host.shared.get("keep.state");
   assert.ok(
     Array.isArray(wireCompact.sessions["compact-active"]?.trackedPrs),
@@ -9015,7 +9023,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
     stB.sessions["tb-rev"].title = "State B";
     stB._rev = extRev;
+    // Another mod commits through the same writer: keep.state, then its revision key.
     host.shared.set("keep.state", stB);
+    host.shared.set("keep.stateRev", extRev);
     assert.equal(core.getState().sessions["tb-rev"].title, "State B", "reads external mod write State B");
     core.mutateState((d) => {
       d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });

@@ -3557,6 +3557,23 @@ export interface SidebarUserMove {
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
  */
+/**
+ * Whether every row kept its container, visibility and section and no row entered or left. Then
+ * `planSidebarMotion` has nothing to plan whatever the positions, so a caller may skip placing
+ * the previous frame's rows.
+ */
+export function sidebarPlacementUnchanged(
+  prev: Map<string, SidebarRowSlot> | null,
+  next: Map<string, SidebarRowSlot>
+): boolean {
+  if (!prev || prev.size !== next.size) return false;
+  for (const [tabId, to] of next) {
+    const from = prev.get(tabId);
+    if (!from || from.container !== to.container || from.hidden !== to.hidden || from.sec !== to.sec) return false;
+  }
+  return true;
+}
+
 export function planSidebarMotion(
   prev: Map<string, SidebarRowSlot> | null,
   next: Map<string, SidebarRowSlot>,

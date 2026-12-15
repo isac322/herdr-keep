@@ -195,6 +195,7 @@ import {
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
+  sidebarPlacementUnchanged,
   sidebarMoveMarks,
   placeSidebarFlip,
   sidebarSpringOffset,
@@ -351,6 +352,7 @@ export {
   zedStepper,
   SIDEBAR_MOTION,
   planSidebarMotion,
+  sidebarPlacementUnchanged,
   sidebarMoveMarks,
   placeSidebarFlip,
   sidebarSpringOffset,
@@ -458,6 +460,13 @@ function resolvedSettingsMemo(): ResolvedSettingsMemo {
   if (snap) snap.core.resolvedSettings = _resolvedSettingsMemo;
   return _resolvedSettingsMemo;
 }
+
+// Pure string memos (see `stringMemo`); declared before any top-level code can normalize a path.
+const _normalizedFolderPaths = stringMemo();
+const _canonicalComparePaths = stringMemo();
+const _cleanHarnessTitles = stringMemo();
+const _basePrefixMatches = new Map<string, string | null>();
+const _homeFolderChecks = new Map<string, boolean>();
 
 /** Brands objects that are already fully resolved for one machine key. */
 const _resolvedSettingsMachine = new WeakMap<object, string>();
@@ -1554,11 +1563,41 @@ export function pickDistinctProjectColor(existingColors: Array<string | null | u
   return leastUsed[fnv1aHash(seed) % leastUsed.length].hex;
 }
 
+/**
+ * The settings and homes that decide how a folder is classified (scratch folder, managed
+ * worktree, home folder) on each given machine. Derived folder classifications stay valid while
+ * this string is unchanged, whatever other setting changes.
+ */
+export function folderClassificationSig(machines: Iterable<string | null | undefined>): string {
+  const seen = new Set<string>();
+  let out = normalizeFolderPath(home() || "");
+  for (const m of machines) {
+    const mk = normalizeMachineKey(m);
+    if (seen.has(mk)) continue;
+    seen.add(mk);
+    const machine = mk === "local" ? null : mk;
+    const ms = getMachineSettings(machine);
+    out += `\u0001${mk}\u0002${ms.scratchBaseDir ?? ""}\u0002${ms.worktreeBaseDir ?? ""}\u0002${getCachedMachineHome(machine)}`;
+  }
+  return out;
+}
+
 export function isHomeFolder(folder: string | null | undefined, machineHome: string | null = null): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm === "~") return true;
   const localHome = normalizeFolderPath(home() || "");
+  const key = `${localHome}\0${machineHome ?? ""}\0${norm}`;
+  let hit = _homeFolderChecks.get(key);
+  if (hit === undefined) {
+    hit = isHomeFolderUncached(norm, localHome, machineHome);
+    if (_homeFolderChecks.size >= 4096) _homeFolderChecks.clear();
+    _homeFolderChecks.set(key, hit);
+  }
+  return hit;
+}
+
+function isHomeFolderUncached(norm: string, localHome: string, machineHome: string | null): boolean {
   if (localHome && norm === localHome) return true;
   const mh = normalizeFolderPath(machineHome || "");
   if (mh && norm === mh) return true;
@@ -1599,6 +1638,22 @@ function matchesConfiguredBasePrefix(
   const custom = normalizeFolderPath(settingVal || "");
   if (!custom) return null;
   const targetHome = normalizeResolvedHome(machineHome) || getCachedMachineHome(machine);
+  const key = `${!machine && isMacPlatform() ? 1 : 0}\0${machine ?? ""}\0${targetHome}\0${custom}\0${normFolder}`;
+  let hit = _basePrefixMatches.get(key);
+  if (hit === undefined) {
+    hit = matchesConfiguredBasePrefixUncached(normFolder, custom, targetHome, machine);
+    if (_basePrefixMatches.size >= 4096) _basePrefixMatches.clear();
+    _basePrefixMatches.set(key, hit);
+  }
+  return hit;
+}
+
+function matchesConfiguredBasePrefixUncached(
+  normFolder: string,
+  custom: string,
+  targetHome: string,
+  machine: string | null
+): string | null {
   const exp =
     custom === "~"
       ? targetHome
@@ -3580,8 +3635,17 @@ let _stateBatchDraft: KeepDomainState | null = null;
 let _stateBatchDirty = false;
 let _stateBatchCommitPending = false;
 let _cachedStateRev = 0;
+/** `keep.stateRev` value the cached domain state was read under. */
+let _cachedStateRevHint = 0;
+const STATE_REV_KEY = "keep.stateRev";
 let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
+/** Per-part JSON this runtime last wrote, and the stamps it wrote them with. */
+let _lastWrittenParts: { sessions: Map<string, string>; projects: string; gitCache: string; prCache: string } | null =
+  null;
+let _lastWrittenStamps: StateStamps | null = null;
+/** Stamps of the `keep.state` revision `_cachedDomainState` holds. */
+let _cachedStateStamps: StateStamps | null = null;
 let _lastWrittenStateRev = 0;
 let _nextStateRev = 0;
 const LIVE_COALESCE_WINDOW_MS = 50;
@@ -7007,7 +7071,11 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _stateBatchDirty = false;
   _stateBatchCommitPending = false;
   _cachedStateRev = 0;
+  _cachedStateRevHint = 0;
   _cachedDomainState = null;
+  _cachedStateStamps = null;
+  _lastWrittenParts = null;
+  _lastWrittenStamps = null;
   _lastWrittenStateJson = null;
   _lastWrittenStateRev = 0;
   _settingsAckSeqByMachine.clear();
@@ -7443,164 +7511,158 @@ function isDefaultSessionGuards(g: any): boolean {
 function rehydrateSessionMap(raw: any): Record<string, SessionView> {
   const out: Record<string, SessionView> = {};
   if (!raw || typeof raw !== "object") return out;
-  for (const [id, sess] of Object.entries(raw)) {
-    if (!sess || typeof sess !== "object") {
-      out[id] = sess as SessionView;
-      continue;
-    }
-    const s = sess as Record<string, any>;
-    const next: Record<string, any> = {
-      ...s,
-      id: s.id ?? id,
-      spaceId: s.spaceId ?? "",
-      machine: s.machine ?? null,
-      revision: Number(s.revision) || 0,
-      liveEpoch: Number(s.liveEpoch) || 0,
-      title: s.title ?? "",
-      titleSource: s.titleSource === "manual" ? "manual" : "auto",
-      jsonlTitle: s.jsonlTitle ?? "",
-      shelf: s.shelf || "active",
-      residency: s.residency === "unloaded" ? "unloaded" : "live",
-      settledWhileWorking: Boolean(s.settledWhileWorking),
-      ownActivity: s.ownActivity || "idle",
-      effectiveActivity: s.effectiveActivity || "idle",
-      isWorkingEffective: Boolean(s.isWorkingEffective),
-      hasBusyPane: Boolean(s.hasBusyPane),
-      awaitingChildrenSince: s.awaitingChildrenSince ?? null,
-      wake: s.wake ?? null,
-      unread: Boolean(s.unread),
-      seenTurn: Number(s.seenTurn) || 0,
-      lastTurn: Number(s.lastTurn) || 0,
-      turnStarts: Number(s.turnStarts) || 0,
-      primaryAttention: s.primaryAttention ?? null,
-      createdAt: Number(s.createdAt) || 0,
-      updatedAt: Number(s.updatedAt) || 0,
-      lastActivityAt: Number(s.lastActivityAt) || 0,
-      children:
-        s.children && typeof s.children === "object"
-          ? { ...EMPTY_CHILDREN_ROLLUP, ...s.children, items: Array.isArray(s.children.items) ? s.children.items : [] }
-          : { ...EMPTY_CHILDREN_ROLLUP, items: [] },
-      recentFailedChildren: Array.isArray(s.recentFailedChildren) ? s.recentFailedChildren : [],
-      guards:
-        s.guards && typeof s.guards === "object"
-          ? { ...EMPTY_SESSION_GUARDS, ...s.guards }
-          : { ...EMPTY_SESSION_GUARDS },
-      handoffLineage: s.handoffLineage ?? null,
-      handoffBanner: s.handoffBanner ?? null,
-    };
-    if (s.snapshot && typeof s.snapshot === "object") {
-      const snap = s.snapshot as Record<string, any>;
-      const { dirty: _dirty, isWorktree: _isWorktree, aheadCount: _aheadCount, ...snapRest } = snap;
-      next.snapshot = {
-        ...snapRest,
-        ...(snap.tabId !== undefined ? { tabId: snap.tabId } : {}),
-        agent: snap.agent ?? "",
-        machine: snap.machine ?? null,
-        transcriptId: snap.transcriptId ?? "",
-        pendingTranscriptId: snap.pendingTranscriptId ?? null,
-        transcriptFile: snap.transcriptFile ?? "",
-        transcriptFileExists: Boolean(snap.transcriptFileExists),
-        cwd: snap.cwd ?? "",
-        branch: snap.branch ?? null,
-        isScratch: Boolean(snap.isScratch),
-        title: snap.title ?? "",
-        capturedAt: Number(snap.capturedAt) || 0,
-      };
-    }
-    if (Array.isArray(s.trackedPrs)) {
-      next.trackedPrs = s.trackedPrs.map((pr: any) =>
-        pr && typeof pr === "object"
-          ? {
-              ...pr,
-              title: pr.title ?? "",
-              isDraft: Boolean(pr.isDraft),
-              additions: Number(pr.additions) || 0,
-              deletions: Number(pr.deletions) || 0,
-              lastPushedAt: Number(pr.lastPushedAt) || 0,
-            }
-          : pr
-      );
-    }
-    out[id] = next as SessionView;
-  }
+  for (const [id, sess] of Object.entries(raw)) out[id] = rehydrateSession(id, sess);
   return out;
+}
+
+function rehydrateSession(id: string, sess: unknown): SessionView {
+  if (!sess || typeof sess !== "object") return sess as SessionView;
+  const s = sess as Record<string, any>;
+  const next: Record<string, any> = {
+    ...s,
+    id: s.id ?? id,
+    spaceId: s.spaceId ?? "",
+    machine: s.machine ?? null,
+    revision: Number(s.revision) || 0,
+    liveEpoch: Number(s.liveEpoch) || 0,
+    title: s.title ?? "",
+    titleSource: s.titleSource === "manual" ? "manual" : "auto",
+    jsonlTitle: s.jsonlTitle ?? "",
+    shelf: s.shelf || "active",
+    residency: s.residency === "unloaded" ? "unloaded" : "live",
+    settledWhileWorking: Boolean(s.settledWhileWorking),
+    ownActivity: s.ownActivity || "idle",
+    effectiveActivity: s.effectiveActivity || "idle",
+    isWorkingEffective: Boolean(s.isWorkingEffective),
+    hasBusyPane: Boolean(s.hasBusyPane),
+    awaitingChildrenSince: s.awaitingChildrenSince ?? null,
+    wake: s.wake ?? null,
+    unread: Boolean(s.unread),
+    seenTurn: Number(s.seenTurn) || 0,
+    lastTurn: Number(s.lastTurn) || 0,
+    turnStarts: Number(s.turnStarts) || 0,
+    primaryAttention: s.primaryAttention ?? null,
+    createdAt: Number(s.createdAt) || 0,
+    updatedAt: Number(s.updatedAt) || 0,
+    lastActivityAt: Number(s.lastActivityAt) || 0,
+    children:
+      s.children && typeof s.children === "object"
+        ? { ...EMPTY_CHILDREN_ROLLUP, ...s.children, items: Array.isArray(s.children.items) ? s.children.items : [] }
+        : { ...EMPTY_CHILDREN_ROLLUP, items: [] },
+    recentFailedChildren: Array.isArray(s.recentFailedChildren) ? s.recentFailedChildren : [],
+    guards:
+      s.guards && typeof s.guards === "object" ? { ...EMPTY_SESSION_GUARDS, ...s.guards } : { ...EMPTY_SESSION_GUARDS },
+    handoffLineage: s.handoffLineage ?? null,
+    handoffBanner: s.handoffBanner ?? null,
+  };
+  if (s.snapshot && typeof s.snapshot === "object") {
+    const snap = s.snapshot as Record<string, any>;
+    const { dirty: _dirty, isWorktree: _isWorktree, aheadCount: _aheadCount, ...snapRest } = snap;
+    next.snapshot = {
+      ...snapRest,
+      ...(snap.tabId !== undefined ? { tabId: snap.tabId } : {}),
+      agent: snap.agent ?? "",
+      machine: snap.machine ?? null,
+      transcriptId: snap.transcriptId ?? "",
+      pendingTranscriptId: snap.pendingTranscriptId ?? null,
+      transcriptFile: snap.transcriptFile ?? "",
+      transcriptFileExists: Boolean(snap.transcriptFileExists),
+      cwd: snap.cwd ?? "",
+      branch: snap.branch ?? null,
+      isScratch: Boolean(snap.isScratch),
+      title: snap.title ?? "",
+      capturedAt: Number(snap.capturedAt) || 0,
+    };
+  }
+  if (Array.isArray(s.trackedPrs)) {
+    next.trackedPrs = s.trackedPrs.map((pr: any) =>
+      pr && typeof pr === "object"
+        ? {
+            ...pr,
+            title: pr.title ?? "",
+            isDraft: Boolean(pr.isDraft),
+            additions: Number(pr.additions) || 0,
+            deletions: Number(pr.deletions) || 0,
+            lastPushedAt: Number(pr.lastPushedAt) || 0,
+          }
+        : pr
+    );
+  }
+  return next as SessionView;
 }
 
 function rehydrateProjectsMap(raw: any): Record<string, ProjectMeta> {
   const out: Record<string, ProjectMeta> = {};
   if (!raw || typeof raw !== "object") return out;
-  for (const [k, proj] of Object.entries(raw)) {
-    if (!proj || typeof proj !== "object") {
-      out[k] = proj as ProjectMeta;
-      continue;
-    }
-    const p = proj as Record<string, any>;
-    out[k] = {
-      ...p,
-      key: p.key ?? k,
-      folder: p.folder ?? "",
-      name: p.name ?? "",
-      machine: p.machine ?? null,
-      customName: Boolean(p.customName),
-      color: p.color ?? null,
-      customColor: Boolean(p.customColor),
-      faviconPath: p.faviconPath ?? "",
-      faviconCheckedAt: Number(p.faviconCheckedAt) || 0,
-      icon: p.icon ?? null,
-      sortOrder: Number(p.sortOrder) || 0,
-      createdAt: Number(p.createdAt) || 0,
-      updatedAt: Number(p.updatedAt) || 0,
-      archivedAt: p.archivedAt ?? null,
-    } as ProjectMeta;
-  }
+  for (const [k, proj] of Object.entries(raw)) out[k] = rehydrateProject(k, proj);
   return out;
+}
+
+function rehydrateProject(k: string, proj: unknown): ProjectMeta {
+  if (!proj || typeof proj !== "object") return proj as ProjectMeta;
+  const p = proj as Record<string, any>;
+  return {
+    ...p,
+    key: p.key ?? k,
+    folder: p.folder ?? "",
+    name: p.name ?? "",
+    machine: p.machine ?? null,
+    customName: Boolean(p.customName),
+    color: p.color ?? null,
+    customColor: Boolean(p.customColor),
+    faviconPath: p.faviconPath ?? "",
+    faviconCheckedAt: Number(p.faviconCheckedAt) || 0,
+    icon: p.icon ?? null,
+    sortOrder: Number(p.sortOrder) || 0,
+    createdAt: Number(p.createdAt) || 0,
+    updatedAt: Number(p.updatedAt) || 0,
+    archivedAt: p.archivedAt ?? null,
+  } as ProjectMeta;
 }
 
 function rehydrateGitCacheMap(raw: any): Record<string, any> {
   const out: Record<string, any> = {};
   if (!raw || typeof raw !== "object") return out;
-  for (const [k, gi] of Object.entries(raw)) {
-    if (!gi || typeof gi !== "object") {
-      out[k] = gi;
-      continue;
-    }
-    const g = gi as Record<string, any>;
-    out[k] = {
-      ...g,
-      cwd: g.cwd ?? "",
-      machine: g.machine ?? null,
-      checkedAt: Number(g.checkedAt) || 0,
-      root: g.root ?? "",
-      isWorktree: Boolean(g.isWorktree),
-      dirty: Boolean(g.dirty),
-      aheadCount: Number(g.aheadCount) || 0,
-      aheadKnown: Boolean(g.aheadKnown),
-    };
-  }
+  for (const [k, gi] of Object.entries(raw)) out[k] = rehydrateGitInfo(gi);
   return out;
+}
+
+function rehydrateGitInfo(gi: unknown): any {
+  if (!gi || typeof gi !== "object") return gi;
+  const g = gi as Record<string, any>;
+  return {
+    ...g,
+    cwd: g.cwd ?? "",
+    machine: g.machine ?? null,
+    checkedAt: Number(g.checkedAt) || 0,
+    root: g.root ?? "",
+    isWorktree: Boolean(g.isWorktree),
+    dirty: Boolean(g.dirty),
+    aheadCount: Number(g.aheadCount) || 0,
+    aheadKnown: Boolean(g.aheadKnown),
+  };
 }
 
 function rehydratePrCacheMap(raw: any): Record<string, any> {
   const out: Record<string, any> = {};
   if (!raw || typeof raw !== "object") return out;
-  for (const [k, pr] of Object.entries(raw)) {
-    if (!pr || typeof pr !== "object") {
-      out[k] = pr;
-      continue;
-    }
-    const p = pr as Record<string, any>;
-    const { key: _k, folder: _f, name: _n, isDraft: _rawIsDraft, ...rest } = p;
-    out[k] = {
-      ...rest,
-      root: rest.root ?? "",
-      branch: rest.branch ?? "",
-      machine: rest.machine ?? null,
-      checkedAt: Number(rest.checkedAt) || 0,
-      none: Boolean(rest.none),
-      ...(typeof p.isDraft === "boolean" ? { isDraft: p.isDraft } : {}),
-    };
-  }
+  for (const [k, pr] of Object.entries(raw)) out[k] = rehydratePr(pr);
   return out;
+}
+
+function rehydratePr(pr: unknown): any {
+  if (!pr || typeof pr !== "object") return pr;
+  const p = pr as Record<string, any>;
+  const { key: _k, folder: _f, name: _n, isDraft: _rawIsDraft, ...rest } = p;
+  return {
+    ...rest,
+    root: rest.root ?? "",
+    branch: rest.branch ?? "",
+    machine: rest.machine ?? null,
+    checkedAt: Number(rest.checkedAt) || 0,
+    none: Boolean(rest.none),
+    ...(typeof p.isDraft === "boolean" ? { isDraft: p.isDraft } : {}),
+  };
 }
 
 function sanitizeCoreStateShape(raw: any): KeepCoreDomainState {
@@ -7634,17 +7696,88 @@ function sanitizeDomainStateShape(raw: any): KeepDomainState {
 }
 
 /**
- * Reads the monotonic revision embedded inside `keep.state._rev` (falling back
- * to legacy `keep.stateRev` if present). Allows views to cache derived models
- * without requiring a second `setShared("keep.stateRev", ...)` write.
+ * Revision at which each part of `keep.state` last changed, written by the committing runtime:
+ * one per session, one per whole projects/git/PR map. A part whose stamp matches the one a
+ * reader already holds is the same content, so the reader keeps its existing object for it.
+ */
+interface StateStamps {
+  /** The `_rev` these stamps were written with; stamps from another revision are ignored. */
+  rev: number;
+  sessions: Record<string, number>;
+  projects: number;
+  gitCache: number;
+  prCache: number;
+}
+
+function readStateStamps(raw: any): StateStamps | null {
+  const sv = raw && typeof raw === "object" ? raw._sv : null;
+  return sv && typeof sv === "object" && sv.sessions && typeof sv.sessions === "object" && sv.rev === raw._rev
+    ? (sv as StateStamps)
+    : null;
+}
+
+/**
+ * `sanitizeDomainStateShape` with structural sharing: parts whose stamps match `prevStamps` reuse
+ * the objects of `prev`, so unchanged sessions and caches keep their identity across revisions.
+ */
+function sanitizeDomainStateShapeShared(
+  raw: any,
+  prev: KeepDomainState | null,
+  prevStamps: StateStamps | null
+): KeepDomainState {
+  const stamps = readStateStamps(raw);
+  if (!prev || !prevStamps || !stamps || !raw || typeof raw !== "object") return sanitizeDomainStateShape(raw);
+  const sameSection = (key: "projects" | "gitCache" | "prCache") =>
+    typeof stamps[key] === "number" && stamps[key] === prevStamps[key];
+  return {
+    sessions: shareSessions(raw.sessions, prev.sessions, prevStamps.sessions, stamps.sessions),
+    projects: sameSection("projects") ? prev.projects : rehydrateProjectsMap(raw.projects),
+    cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
+    cleanupByMachine: cloneShallowMap(raw.cleanupByMachine),
+    machines: Array.isArray(raw.machines) ? raw.machines : [],
+    activeHandoffs: cloneShallowMap(raw.activeHandoffs),
+    prCache: sameSection("prCache") ? prev.prCache : rehydratePrCacheMap(raw.prCache),
+    gitCache: sameSection("gitCache") ? prev.gitCache : rehydrateGitCacheMap(raw.gitCache),
+  };
+}
+
+function shareSessions(
+  raw: any,
+  prev: Record<string, SessionView>,
+  prevStamps: Record<string, number>,
+  stamps: Record<string, number>
+): Record<string, SessionView> {
+  const out: Record<string, SessionView> = {};
+  if (!raw || typeof raw !== "object") return out;
+  const prevKeys = Object.keys(prev);
+  let unchanged = true;
+  let i = 0;
+  for (const [id, sess] of Object.entries(raw)) {
+    const stamp = stamps[id];
+    if (typeof stamp === "number" && stamp === prevStamps[id] && Object.hasOwn(prev, id)) {
+      out[id] = prev[id];
+    } else {
+      out[id] = rehydrateSession(id, sess);
+      unchanged = false;
+    }
+    if (prevKeys[i] !== id) unchanged = false;
+    i++;
+  }
+  return unchanged && i === prevKeys.length ? prev : out;
+}
+
+/**
+ * The monotonic `keep.state` revision: the small `keep.stateRev` key every commit writes, else the
+ * `_rev` embedded in `keep.state`. Views key derived models on it.
  */
 export function readStateRev(): number {
+  const hint = Number(shared(STATE_REV_KEY)) || 0;
+  return hint > 0 ? hint : readEmbeddedStateRev();
+}
+
+function readEmbeddedStateRev(): number {
   const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
-  if (raw && typeof raw === "object") {
-    const embedded = Number(raw._rev) || 0;
-    if (embedded > 0) return embedded;
-  }
-  return Number(shared("keep.stateRev")) || 0;
+  return raw && typeof raw === "object" ? Number(raw._rev) || 0 : 0;
 }
 
 /**
@@ -7833,36 +7966,80 @@ function rawDomainState(): KeepDomainState {
   if (_stateBatchDepth > 0 && _stateBatchDraft) {
     return _stateBatchDraft;
   }
-  const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
-  const rev =
-    raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : Number(shared("keep.stateRev")) || 0;
-  if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
+  // `keep.state` is large; a reader converts it only when the small revision key moved.
+  const hint = Number(shared(STATE_REV_KEY)) || 0;
+  if (hint > 0 && hint === _cachedStateRevHint && _cachedDomainState !== null) {
     return _cachedDomainState;
   }
-  const parsed = sanitizeDomainStateShape(raw);
+  const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
+  const rev = raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : hint;
+  if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
+    _cachedStateRevHint = hint;
+    return _cachedDomainState;
+  }
+  const parsed = sanitizeDomainStateShapeShared(raw, _cachedDomainState, _cachedStateStamps);
   if (rev > 0) {
     _cachedStateRev = rev;
+    _cachedStateRevHint = hint;
     _cachedDomainState = parsed;
+    _cachedStateStamps = readStateStamps(raw);
   }
   return parsed;
 }
 
 function commitDomainStateToShared(cleanState: KeepDomainState): void {
   const lightState = compactDomainStateForShared(cleanState);
-  const serialized = JSON.stringify(lightState);
-  const curRev = readStateRev();
+  const sessionParts = new Map<string, string>();
+  for (const [id, sess] of Object.entries(lightState.sessions || {})) sessionParts.set(id, JSON.stringify(sess));
+  const parts = {
+    sessions: sessionParts,
+    projects: JSON.stringify(lightState.projects),
+    gitCache: JSON.stringify(lightState.gitCache),
+    prCache: JSON.stringify(lightState.prCache),
+  };
+  let serialized = JSON.stringify([
+    lightState.cleanup,
+    lightState.cleanupByMachine,
+    lightState.machines,
+    lightState.activeHandoffs,
+  ]);
+  serialized += `\u0001${parts.projects}\u0001${parts.gitCache}\u0001${parts.prCache}`;
+  for (const [id, json] of sessionParts) serialized += `\u0001${id}\u0002${json}`;
+  const curRev = Math.max(Number(shared(STATE_REV_KEY)) || 0, readEmbeddedStateRev());
   if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
     return;
   }
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
+  // A part keeps its stamp only when this runtime last wrote the same content under it.
+  const prevParts = _lastWrittenParts;
+  const prevStamps = _lastWrittenStamps;
+  const sectionStamp = (key: "projects" | "gitCache" | "prCache") =>
+    prevParts && prevStamps && prevParts[key] === parts[key] && prevStamps[key] > 0 ? prevStamps[key] : nextRev;
+  const stamps: StateStamps = {
+    rev: nextRev,
+    sessions: {},
+    projects: sectionStamp("projects"),
+    gitCache: sectionStamp("gitCache"),
+    prCache: sectionStamp("prCache"),
+  };
+  for (const [id, json] of sessionParts) {
+    const prevStamp = prevStamps?.sessions[id];
+    stamps.sessions[id] = prevParts?.sessions.get(id) === json && prevStamp ? prevStamp : nextRev;
+  }
+  const stored = { ...lightState, _rev: nextRev, _sv: stamps };
   _nextStateRev = nextRev;
   _cachedStateRev = nextRev;
-  _cachedDomainState = sanitizeDomainStateShape(lightState);
+  _cachedDomainState = sanitizeDomainStateShapeShared(stored, _cachedDomainState, _cachedStateStamps);
+  _cachedStateStamps = stamps;
   _lastWrittenStateJson = serialized;
   _lastWrittenStateRev = nextRev;
-  // Single atomic setShared write with embedded _rev: avoids whole-file write
-  // amplification and multi-wake-up storms across mounted mods.
-  setShared("keep.state", { ...lightState, _rev: nextRev });
+  _lastWrittenParts = parts;
+  _lastWrittenStamps = stamps;
+  // `_rev` stays embedded so the state is self-describing; the small `keep.stateRev` key written
+  // right after it lets every reader skip converting the large value while it is unchanged.
+  setShared("keep.state", stored);
+  setShared(STATE_REV_KEY, nextRev);
+  _cachedStateRevHint = nextRev;
 }
 
 function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null = null): void {
@@ -10412,19 +10589,43 @@ export async function listUnifiedRepoPrs(projects: UnifiedProject[] = []): Promi
   return listMachinePrs(targets);
 }
 
+/**
+ * Memo for pure string functions. Paths and titles repeat across every row and every render, so
+ * each distinct input is normalized once. Bounded: cleared when it reaches `limit` entries.
+ */
+function stringMemo(limit = 4096): (key: string, compute: () => string) => string {
+  const map = new Map<string, string>();
+  return (key, compute) => {
+    let v = map.get(key);
+    if (v === undefined) {
+      v = compute();
+      if (map.size >= limit) map.clear();
+      map.set(key, v);
+    }
+    return v;
+  };
+}
+
 export function normalizeFolderPath(p: string | null | undefined): string {
-  const s = String(p || "")
-    .trim()
-    .replace(/\\/g, "/");
-  if (!s) return "";
-  if (/^[a-zA-Z]:\/?$/.test(s)) return `${s[0]}:/`;
-  return s.length > 1 ? s.replace(/\/+$/, "") : s;
+  const raw = String(p || "");
+  return _normalizedFolderPaths(raw, () => {
+    const s = raw.trim().replace(/\\/g, "/");
+    if (!s) return "";
+    if (/^[a-zA-Z]:\/?$/.test(s)) return `${s[0]}:/`;
+    return s.length > 1 ? s.replace(/\/+$/, "") : s;
+  });
 }
 
 export function canonicalComparePath(p: string | null | undefined, machine: string | null = null): string {
+  const mac = !machine && isMacPlatform();
+  const raw = String(p || "");
+  return _canonicalComparePaths(`${mac ? 1 : 0}${raw}`, () => canonicalComparePathUncached(raw, mac));
+}
+
+function canonicalComparePathUncached(p: string, mac: boolean): string {
   let norm = normalizeFolderPath(p);
   if (!norm) return "";
-  if (!machine && isMacPlatform()) {
+  if (mac) {
     if (norm === "/private/tmp" || norm.startsWith("/private/tmp/")) {
       norm = "/tmp" + norm.slice("/private/tmp".length);
     } else if (norm === "/private/var" || norm.startsWith("/private/var/")) {
@@ -11818,6 +12019,17 @@ export function cleanHarnessTitle(
   raw: string | null | undefined,
   { cwd = "", spaceFolder = "", agentId = null }: { cwd?: string; spaceFolder?: string; agentId?: string | null } = {}
 ): string {
+  return _cleanHarnessTitles(`${agentId || ""}\0${cwd}\0${spaceFolder}\0${raw || ""}`, () =>
+    cleanHarnessTitleUncached(raw, cwd, spaceFolder, agentId)
+  );
+}
+
+function cleanHarnessTitleUncached(
+  raw: string | null | undefined,
+  cwd: string,
+  spaceFolder: string,
+  agentId: string | null
+): string {
   const s = stripTitleNoiseForAgent(raw, agentId);
   if (!s || /^\d+$/.test(s)) return "";
   if (GENERIC_SHELL_OR_AGENT_TITLE_RE.test(s) || USER_HOST_TITLE_RE.test(s) || WORKTREE_SLUG_TITLE_RE.test(s))
@@ -12485,34 +12697,32 @@ function resolveSessionLocation(
 }
 
 interface SessionRowMemoEntry {
-  key: string;
+  /** Field values read from the host records when the row was resolved (see `ROW_*_FIELDS`). */
+  host: unknown[];
+  session: SessionView | null;
+  gitInfo: unknown;
+  pr: unknown;
   item: ResolvedSession;
 }
 
 /**
- * Per-view memo of resolved rows. A row is recomputed only when its own inputs (tab, space,
- * panes with their terminals and agents, session view, git/PR entries) change; `epoch` covers
- * the inputs every row shares (settings, locale, palette, homes).
+ * Per-view memo of resolved rows. A row is recomputed only when one of its own inputs changes:
+ * the tab, its space, its panes with their terminals and agents, its session view and the git/PR
+ * cache entries it reads. `epoch` covers what every row shares (settings, locale, palette, homes).
+ *
+ * Host records are fresh objects every frame, so they are compared field by field over the
+ * fields `resolveSessionView` reads (`ROW_*_FIELDS`). Session views and cache entries keep their
+ * identity while `keep.state` is unchanged and are compared by identity first.
  */
 export interface SessionRowMemo {
   epoch: string;
   rows: Map<string, SessionRowMemoEntry>;
   next: Map<string, SessionRowMemoEntry>;
-  spaceJson: Map<unknown, string>;
-  termJson: Map<string, string>;
-  /** Session views keep their identity while `keep.state` is unchanged. */
-  sessionJson: WeakMap<object, string>;
+  json: WeakMap<object, string>;
 }
 
 export function createSessionRowMemo(): SessionRowMemo {
-  return {
-    epoch: "",
-    rows: new Map(),
-    next: new Map(),
-    spaceJson: new Map(),
-    termJson: new Map(),
-    sessionJson: new WeakMap(),
-  };
+  return { epoch: "", rows: new Map(), next: new Map(), json: new WeakMap() };
 }
 
 export function beginSessionRowPass(memo: SessionRowMemo, epoch: string): void {
@@ -12521,8 +12731,6 @@ export function beginSessionRowPass(memo: SessionRowMemo, epoch: string): void {
     memo.rows.clear();
   }
   memo.next = new Map();
-  memo.spaceJson.clear();
-  memo.termJson.clear();
 }
 
 /** Drops rows for tabs that were not resolved in this pass. */
@@ -12531,54 +12739,180 @@ export function endSessionRowPass(memo: SessionRowMemo): void {
   memo.next = new Map();
 }
 
+/**
+ * Host record fields a resolved row reads (`resolveSessionView`, `resolveSessionLocation`,
+ * `pickHighestStatus`, `extractSessionTitleFromPane`, `buildOfflineSyntheticSessionView`).
+ * A new read of a host field in those functions must be added here, or memoized rows go stale.
+ * Object-valued fields (`program`, `report`, `status`, `labels`) are compared one level deep.
+ */
+export const ROW_TAB_FIELDS = ["id", "name", "settled", "status", "working_since"] as const;
+export const ROW_SPACE_FIELDS = ["id", "name", "folder", "machine"] as const;
+export const ROW_PANE_FIELDS = [
+  "terminal",
+  "status",
+  "program",
+  "app",
+  "active",
+  "mod",
+  "cwd",
+  "title",
+  "branch",
+] as const;
+export const ROW_TERMINAL_FIELDS = [
+  "address",
+  "status",
+  "status_kind",
+  "state",
+  "exit_code",
+  "reason",
+  "turn",
+  "program",
+  "agent",
+  "agent_title",
+  "title",
+  "report",
+  "labels",
+] as const;
+export const ROW_AGENT_FIELDS = ["terminal", "status", "status_kind", "title", "since", "app", "program"] as const;
+
+function shallowEqualValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) || Array.isArray(b)) return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  let n = 0;
+  for (const k in ao) {
+    if (ao[k] !== bo[k]) return false;
+    n++;
+  }
+  for (const _ in bo) n--;
+  return n === 0;
+}
+
+/**
+ * Appends the row-relevant field values of one host record. Object values are copied one level
+ * deep, so a record mutated in place still compares as changed.
+ */
+function pushRowFields(out: unknown[], record: unknown, fields: readonly string[]): void {
+  if (!record || typeof record !== "object") {
+    out.push(record ?? null);
+    return;
+  }
+  out.push(true);
+  const r = record as Record<string, unknown>;
+  for (const f of fields) {
+    const v = r[f];
+    out.push(v && typeof v === "object" && !Array.isArray(v) ? { ...(v as object) } : v);
+  }
+}
+
+/** Compares host records against a `pushRowFields` snapshot, walking it from `at`; -1 on mismatch. */
+function matchRowFields(snap: unknown[], at: number, record: unknown, fields: readonly string[]): number {
+  if (at < 0 || at >= snap.length) return -1;
+  if (!record || typeof record !== "object") return snap[at] === (record ?? null) ? at + 1 : -1;
+  if (snap[at] !== true) return -1;
+  const r = record as Record<string, unknown>;
+  let i = at + 1;
+  for (const f of fields) {
+    const v = r[f];
+    if (snap[i] !== v && !shallowEqualValue(snap[i], v)) return -1;
+    i++;
+  }
+  return i;
+}
+
+function rowHostSnapshot(
+  tab: unknown,
+  space: unknown,
+  panesOfTab: Array<{ terminal?: string | null }>,
+  termMap: Map<string, unknown> | null | undefined,
+  agentMap: Map<string, unknown> | null | undefined
+): unknown[] {
+  const out: unknown[] = [];
+  pushRowFields(out, tab, ROW_TAB_FIELDS);
+  pushRowFields(out, space, ROW_SPACE_FIELDS);
+  for (const p of panesOfTab) {
+    const addr = p?.terminal;
+    pushRowFields(out, p, ROW_PANE_FIELDS);
+    pushRowFields(out, addr ? termMap?.get(addr) : null, ROW_TERMINAL_FIELDS);
+    pushRowFields(out, addr ? agentMap?.get(addr) : null, ROW_AGENT_FIELDS);
+  }
+  return out;
+}
+
+function rowHostMatches(
+  snap: unknown[],
+  tab: unknown,
+  space: unknown,
+  panesOfTab: Array<{ terminal?: string | null }>,
+  termMap: Map<string, unknown> | null | undefined,
+  agentMap: Map<string, unknown> | null | undefined
+): boolean {
+  let at = matchRowFields(snap, 0, tab, ROW_TAB_FIELDS);
+  at = matchRowFields(snap, at, space, ROW_SPACE_FIELDS);
+  for (const p of panesOfTab) {
+    const addr = p?.terminal;
+    at = matchRowFields(snap, at, p, ROW_PANE_FIELDS);
+    at = matchRowFields(snap, at, addr ? termMap?.get(addr) : null, ROW_TERMINAL_FIELDS);
+    at = matchRowFields(snap, at, addr ? agentMap?.get(addr) : null, ROW_AGENT_FIELDS);
+  }
+  return at === snap.length;
+}
+
+/** Snapshot of the given fields of one record, for `recordFieldsMatch`. */
+export function snapshotRecordFields(record: unknown, fields: readonly string[]): unknown[] {
+  const out: unknown[] = [];
+  pushRowFields(out, record, fields);
+  return out;
+}
+
+export function recordFieldsMatch(snap: unknown[], record: unknown, fields: readonly string[]): boolean {
+  return matchRowFields(snap, 0, record, fields) === snap.length;
+}
+
+/**
+ * Whether two domain values (from `keep.state`) are equal: by identity, which holds while the
+ * state is unchanged, else by content.
+ */
+export function sameMemoInput(memo: SessionRowMemo, prev: unknown, next: unknown): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || typeof prev !== "object" || typeof next !== "object") return false;
+  const jsonOf = (o: object): string => {
+    let j = memo.json.get(o);
+    if (j === undefined) {
+      j = JSON.stringify(o);
+      memo.json.set(o, j);
+    }
+    return j;
+  };
+  return jsonOf(prev) === jsonOf(next);
+}
+
+const NO_SESSION_LOCATION = { machine: null, snapshot: null } as unknown as SessionView;
+
 export function resolveSessionViewMemo(
   memo: SessionRowMemo,
   ...args: Parameters<typeof resolveSessionView>
 ): ResolvedSession {
   const [tab, space, sessionArg, settings, st, panesOfTab, termMap, agentMap, cArg] = args;
-  const session =
-    sessionArg ||
-    lookupSessionView(st.sessions, tab?.id) ||
-    buildOfflineSyntheticSessionView(tab, space, panesOfTab, termMap, agentMap ?? null);
-  const { gitInfo, pr } = resolveSessionLocation(space, session, panesOfTab, st);
-  let spaceJson = memo.spaceJson.get(space);
-  if (spaceJson === undefined) {
-    spaceJson = JSON.stringify(space ?? null, (k, v) => (k === "tabs" ? undefined : v));
-    memo.spaceJson.set(space, spaceJson);
-  }
-  let panesJson = "";
-  for (const p of panesOfTab) {
-    panesJson += JSON.stringify(p);
-    const addr = p?.terminal;
-    if (!addr) continue;
-    let tj = memo.termJson.get(addr);
-    if (tj === undefined) {
-      tj = JSON.stringify([termMap?.get(addr) ?? null, agentMap?.get(addr) ?? null]);
-      memo.termJson.set(addr, tj);
-    }
-    panesJson += tj;
-  }
-  let sessionJson = memo.sessionJson.get(session);
-  if (sessionJson === undefined) {
-    sessionJson = JSON.stringify(session);
-    memo.sessionJson.set(session, sessionJson);
-  }
-  const key = [
-    JSON.stringify(tab ?? null),
-    spaceJson,
-    panesJson,
-    sessionJson,
-    JSON.stringify(gitInfo),
-    JSON.stringify(pr),
-  ].join("\u0001");
-  const id = String(tab?.id || session.id || "");
+  // Without a session view the row is synthesized from the tab and its panes, which the memo covers.
+  const session = sessionArg || lookupSessionView(st.sessions, tab?.id) || null;
+  const { gitInfo, pr } = resolveSessionLocation(space, session || NO_SESSION_LOCATION, panesOfTab, st);
+  const id = String(tab?.id || session?.id || "");
   const hit = memo.rows.get(id);
-  if (hit && hit.key === key) {
+  if (
+    hit &&
+    rowHostMatches(hit.host, tab, space, panesOfTab, termMap, agentMap) &&
+    sameMemoInput(memo, hit.session, session) &&
+    sameMemoInput(memo, hit.gitInfo, gitInfo) &&
+    sameMemoInput(memo, hit.pr, pr)
+  ) {
     memo.next.set(id, hit);
     return hit.item;
   }
   const item = resolveSessionView(tab, space, session, settings, st, panesOfTab, termMap, agentMap, cArg);
-  memo.next.set(id, { key, item });
+  const host = rowHostSnapshot(tab, space, panesOfTab, termMap, agentMap);
+  memo.next.set(id, { host, session, gitInfo, pr, item });
   return item;
 }
 

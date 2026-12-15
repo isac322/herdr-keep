@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, run, openOverlay, closeOverlay, nextCommand, setShared, home } from "herdr";
+import { checking, run, openOverlay, closeOverlay, nextCommand, setShared } from "herdr";
 import {
   C,
   I,
@@ -29,6 +29,11 @@ import {
   createSessionRowMemo,
   beginSessionRowPass,
   endSessionRowPass,
+  sameMemoInput,
+  folderClassificationSig,
+  snapshotRecordFields,
+  recordFieldsMatch,
+  ROW_SPACE_FIELDS,
   resolveEffectiveProject,
   getAllProjects,
   getUnifiedProjects,
@@ -113,6 +118,7 @@ import {
   frameLayout as layout,
   SIDEBAR_MOTION,
   planSidebarMotion,
+  sidebarPlacementUnchanged,
   sidebarMoveMarks,
   placeSidebarFlip,
   sortTrackedPrs,
@@ -273,8 +279,17 @@ export default class KeepSidebar extends View {
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _modelCache!: SidebarModelCache | null;
   _rowMemo = createSessionRowMemo();
-  _spaceProjectMemo = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
-  _unifiedMemo: { key: string; list: UnifiedProject[] } | null = null;
+  _spaceProjectMemo = new Map<
+    string,
+    { space: unknown[]; gitInfo: unknown; mode: string; proj: ReturnType<typeof resolveEffectiveProject> }
+  >();
+  _projectEpoch = "";
+  _unifiedMemo: {
+    key: string;
+    projects: unknown;
+    gitCache: unknown;
+    list: UnifiedProject[];
+  } | null = null;
   _syncedOrderedAddrs!: string[] | null;
   viewH!: number;
   viewW!: number;
@@ -526,6 +541,12 @@ export default class KeepSidebar extends View {
           }
         }
       });
+    }
+    // Build the model once here, where the host allows far more time than a render, so the first
+    // frame (and the rows it validates) starts from warm memos even with many threads.
+    if (!checking()) {
+      const now = Date.now();
+      withFrameSnapshot(() => this.modelFor(this.frameInputs(), now));
     }
   }
 
@@ -2234,6 +2255,524 @@ export default class KeepSidebar extends View {
       );
   }
 
+  /** Everything a frame reads from the host and shared state, before any side effect. */
+  frameInputs() {
+    const s = getSettings();
+    const st = getState();
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const allTerms = terminals();
+    const allAgents = agents();
+    const allMachines = machines();
+    const curFocused = focused();
+
+    const panesByTab = new Map<string, ReturnType<typeof panes>>();
+    for (const p of allPanes) {
+      if (!p?.tab) continue;
+      let arr = panesByTab.get(p.tab);
+      if (!arr) {
+        arr = [];
+        panesByTab.set(p.tab, arr);
+      }
+      arr.push(p);
+    }
+
+    const dStatus = getDaemonStatus();
+    const dPeers = getDaemonPeers();
+    const activePopup = shared("keep.activePopup") as ActivePopupState | null;
+    const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
+    const stateRev = readStateRev();
+    const outboxArr = shared("keep.rpcOutbox") as any[] | null;
+    const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
+    const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
+    const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
+    const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
+    const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
+    const machinesSig = [
+      allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
+      useDetailedDomainSig
+        ? (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|")
+        : "",
+    ].join("||");
+    const sigProg = (raw: any) =>
+      !raw
+        ? ""
+        : typeof raw === "string"
+          ? raw
+          : `${raw.key || ""}:${raw.name || ""}:${raw.shell ? 1 : 0}:${raw.agent ? 1 : 0}`;
+    const liveSig = [
+      curFocused?.tab || "",
+      daemonSig,
+      allSpaces
+        .map(
+          (sp) =>
+            `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`
+        )
+        .join(";"),
+      allPanes
+        .map((p: Record<string, any>) => {
+          const pAgent = (typeof p.program === "object" ? p.program?.key : null) || p.app || null;
+          return `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${normalizeTitleForCacheSig(p.title, pAgent)}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`;
+        })
+        .join(";"),
+      allTerms
+        .map((t: Record<string, any>) => {
+          const tAgent =
+            t.labels?.["keep.agent"] || t.agent || (typeof t.program === "object" ? t.program?.key : null) || null;
+          return `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${normalizeTitleForCacheSig(t.agent_title, tAgent)}:${normalizeTitleForCacheSig(t.report?.title, tAgent)}:${normalizeTitleForCacheSig(t.title, tAgent)}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`;
+        })
+        .join(";"),
+      allAgents
+        .map((a: Record<string, any>) => {
+          const aAgent = a.program?.key || a.app || null;
+          return `${a.address}:${a.status}:${a.status_kind || ""}:${normalizeTitleForCacheSig(a.title, aAgent)}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`;
+        })
+        .join(";"),
+      useDetailedDomainSig
+        ? Object.entries(st.sessions || {})
+            .map(
+              ([id, sv]) =>
+                `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+            )
+            .join(";")
+        : `rev:${stateRev}`,
+      useDetailedDomainSig
+        ? Object.entries(st.projects || {})
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}:${v?.icon || ""}`)
+            .join(",")
+        : "",
+      st.ui?.toast?.id || "",
+      st.ui?.checkingResult ? "checking-result" : "",
+    ].join("||");
+
+    const activeLocale = getActiveLocale();
+
+    const c = C();
+    const quiet = Boolean(s.uxQuietChrome);
+    const activeTabId = st.ui?.projectHomeKey
+      ? null
+      : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+    const rawQuery = this.searchQuery || st.ui.searchQuery || "";
+    const q = rawQuery.trim().toLowerCase();
+    const projFilter = st.ui.projectFilter || null;
+    const settledLimit = st.ui.settledVisibleCount || 10;
+    const expandedSettled = Boolean(st.ui.expandedOlderSettled);
+    const localHostLabel = getLocalHostLabel();
+
+    const cacheSig = [
+      liveSig,
+      machinesSig,
+      flatMapSig(shared("keep.machineHomes")),
+      flatMapSig(shared("keep.remoteMachineEffective")),
+      localHostLabel,
+      activeLocale,
+      q,
+      projFilter || "",
+      c.isDark ? 1 : 0,
+      s.sidebarWorkingShelfEnabled ? 1 : 0,
+      s.uxGroupAttention ? 1 : 0,
+      s.sidebarProjectGroupingMode || "",
+      s.sidebarThreadSortOrder || "",
+      s.sidebarProjectSortOrder || "",
+      s.boringSidebarEnabled ? 1 : 0,
+      s.showRepoFavicons !== false ? 1 : 0,
+      s.boringSidebarMultilineRows ? 1 : 0,
+      s.workingHysteresisMs || 0,
+      (s.collapsedProjectKeys || []).join(","),
+      flatMapSig(s.collapsedShelves),
+      st.ui?.projectHomeKey || "",
+      settledLimit,
+      expandedSettled ? 1 : 0,
+      useDetailedDomainSig
+        ? Object.entries(st.gitCache || {})
+            .map(
+              ([k, g]) =>
+                `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}:${g?.repoIdentity || ""}`
+            )
+            .join(";")
+        : "",
+      useDetailedDomainSig
+        ? Object.entries(st.prCache || {})
+            .map(
+              ([k, p]) =>
+                `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`
+            )
+            .join(";")
+        : "",
+    ].join("#");
+    return {
+      s,
+      st,
+      allSpaces,
+      allPanes,
+      allTerms,
+      allAgents,
+      allMachines,
+      curFocused,
+      panesByTab,
+      dStatus,
+      dPeers,
+      activePopup,
+      activePopupTrigger,
+      stateRev,
+      outboxArr,
+      outboxLen,
+      flightObj,
+      hasFlight,
+      useDetailedDomainSig,
+      daemonSig,
+      machinesSig,
+      sigProg,
+      liveSig,
+      activeLocale,
+      c,
+      quiet,
+      activeTabId,
+      rawQuery,
+      q,
+      projFilter,
+      settledLimit,
+      expandedSettled,
+      localHostLabel,
+      cacheSig,
+    };
+  }
+
+  /** The cached sidebar model for this frame's inputs, rebuilt only when its signature moved. */
+  modelFor(f: ReturnType<KeepSidebar["frameInputs"]>, now: number) {
+    const {
+      s,
+      st,
+      allSpaces,
+      allTerms,
+      allAgents,
+      panesByTab,
+      daemonSig,
+      machinesSig,
+      activeLocale,
+      c,
+      q,
+      projFilter,
+      settledLimit,
+      expandedSettled,
+      localHostLabel,
+      cacheSig,
+    } = f;
+    let model =
+      this._modelCache?.sig === cacheSig &&
+      (this._modelCache.nextTimeTransitionAt == null || now < this._modelCache.nextTimeTransitionAt)
+        ? this._modelCache
+        : null;
+    if (!model) {
+      // Only what resolved rows and project grouping read: a setting outside these leaves them valid.
+      const rowMachines: Array<string | null | undefined> = [null];
+      for (const sp of allSpaces) rowMachines.push(sp.machine);
+      for (const sv of Object.values(st.sessions || {})) rowMachines.push(sv?.machine, sv?.snapshot?.machine);
+      const folderSig = folderClassificationSig(rowMachines);
+      const rowEpoch = [
+        s.boringSidebarEnabled ? 1 : 0,
+        s.sidebarWorkingShelfEnabled ? 1 : 0,
+        folderSig,
+        activeLocale,
+        JSON.stringify(c),
+        localHostLabel,
+      ].join("\u0001");
+      const projectEpoch = `${s.sidebarProjectGroupingMode || ""}\u0001${folderSig}`;
+      if (this._projectEpoch !== projectEpoch) {
+        this._spaceProjectMemo.clear();
+        this._projectEpoch = projectEpoch;
+      }
+      beginSessionRowPass(this._rowMemo, rowEpoch);
+      const nextSpaceProjects: typeof this._spaceProjectMemo = new Map();
+      let nextTimeTransitionAt = Infinity;
+      const termMap = new Map(allTerms.map((t) => [t.address, t]));
+      const agentMap = new Map(allAgents.map((a) => [a.address, a]));
+      const items: ResolvedSession[] = [];
+      const projectsMap = new Map<string, SidebarProjectEntry>();
+      const memberToUnified = new Map<string, string>();
+      const spaceToUnified = new Map<string, string>();
+      const unifiedKey = [
+        projectEpoch,
+        daemonSig,
+        machinesSig,
+        allSpaces
+          .map((sp) => `${sp.id}\u0002${sp.name}\u0002${sp.folder || ""}\u0002${sp.machine || ""}`)
+          .join("\u0003"),
+      ].join("\u0001");
+      let um = this._unifiedMemo;
+      if (
+        !um ||
+        um.key !== unifiedKey ||
+        !sameMemoInput(this._rowMemo, um.projects, st.projects) ||
+        !sameMemoInput(this._rowMemo, um.gitCache, st.gitCache)
+      ) {
+        um = {
+          key: unifiedKey,
+          projects: st.projects,
+          gitCache: st.gitCache,
+          list: getUnifiedProjects(st, allSpaces),
+        };
+        this._unifiedMemo = um;
+      } else {
+        um.projects = st.projects;
+        um.gitCache = st.gitCache;
+      }
+      const unifiedList = um.list;
+      for (const up of unifiedList) {
+        const primaryB = up.bindings[0] || null;
+        for (const mk of up.memberKeys || [up.projectId]) {
+          memberToUnified.set(mk, up.projectId);
+        }
+        for (const sid of up.spaceIds || []) {
+          spaceToUnified.set(sid, up.projectId);
+        }
+        projectsMap.set(up.projectId, {
+          key: up.projectId,
+          persistedKey: primaryB?.persistedKey || null,
+          persisted: up.bindings.some((b) => b.persisted),
+          machine: up.bindings.length === 1 ? (primaryB?.machine ?? null) : null,
+          name: up.name,
+          folder: primaryB?.folder || "",
+          root: primaryB?.root || "",
+          commonDir: primaryB?.commonDir || null,
+          color: up.color,
+          customColor: up.customColor,
+          faviconPath: up.faviconPath,
+          faviconMachine: up.faviconMachine ?? null,
+          icon: up.icon || null,
+          repoIdentity: up.repoIdentity || null,
+          isScratch: up.isScratch,
+          spaceIds: [...(up.spaceIds || [])],
+          memberKeys: [...(up.memberKeys || [up.projectId])],
+          hostCount: up.hostCount || 1,
+          bindingCount: up.bindingCount || up.bindings.length,
+          bindings: up.bindings,
+          isMultiMachine: up.bindings.length > 1,
+          isMultiHost: Boolean(up.isMultiHost),
+          isMultiBinding: Boolean(up.isMultiBinding),
+          remote: up.remote || null,
+          updatedAt: up.updatedAt,
+          createdAt: up.createdAt,
+          rows: [],
+          totalThreads: 0,
+        });
+      }
+      for (const sp of allSpaces) {
+        const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
+        const projHit = this._spaceProjectMemo.get(sp.id);
+        const mode = s.sidebarProjectGroupingMode;
+        const projReuse =
+          projHit &&
+          projHit.mode === mode &&
+          recordFieldsMatch(projHit.space, sp, ROW_SPACE_FIELDS) &&
+          sameMemoInput(this._rowMemo, projHit.gitInfo, gi);
+        const proj = projReuse ? projHit.proj : resolveEffectiveProject(sp, gi, mode);
+        nextSpaceProjects.set(sp.id, {
+          space: projReuse ? projHit.space : snapshotRecordFields(sp, ROW_SPACE_FIELDS),
+          gitInfo: gi,
+          mode,
+          proj,
+        });
+        const mappedKey =
+          memberToUnified.get(proj.key) ||
+          spaceToUnified.get(sp.id) ||
+          findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
+          proj.key;
+        if (proj.isScratch && !projectsMap.has(mappedKey)) {
+          projectsMap.set(mappedKey, {
+            ...proj,
+            key: mappedKey,
+            persisted: false,
+            persistedKey: null,
+            spaceIds: [sp.id],
+            updatedAt: 0,
+            createdAt: Infinity,
+            rows: [],
+            totalThreads: 0,
+          });
+        }
+        const pEntry = projectsMap.get(mappedKey);
+        for (const tab of sp.tabs || []) {
+          if (isTabPendingDeletion(tab.id)) continue;
+          const tabPanes = panesByTab.get(tab.id) || [];
+          const item = resolveSessionViewMemo(
+            this._rowMemo,
+            tab,
+            sp,
+            lookupSessionView(st.sessions, tab.id),
+            s,
+            st,
+            tabPanes,
+            termMap,
+            agentMap,
+            c
+          );
+          item.projectKey = mappedKey;
+          item.projectName = pEntry?.name || proj.name;
+          item.projectColor = pEntry?.color || null;
+          item.projectFavicon = pEntry?.faviconPath || "";
+          item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
+          item.projectIcon = pEntry?.icon || null;
+          item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
+          const m = item.session;
+          if (
+            m?.snoozedUntil != null &&
+            m.shelf === "snoozed" &&
+            m.snoozedUntil > now &&
+            m.snoozedUntil < nextTimeTransitionAt
+          ) {
+            nextTimeTransitionAt = m.snoozedUntil;
+          }
+          if (item.isWorkingNow && m?.workingLeftAt != null && (s.workingHysteresisMs || 0) > 0) {
+            const hystEnd = m.workingLeftAt + (s.workingHysteresisMs || 0);
+            if (hystEnd > now && hystEnd < nextTimeTransitionAt) {
+              nextTimeTransitionAt = hystEnd;
+            }
+          }
+          items.push(item);
+          if (!item.archived && pEntry) {
+            pEntry.totalThreads += 1;
+            pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.lastActivityAt || item.updatedAt);
+            pEntry.createdAt = Math.min(pEntry.createdAt || Infinity, item.createdAt);
+          }
+        }
+      }
+
+      endSessionRowPass(this._rowMemo);
+      this._spaceProjectMemo = nextSpaceProjects;
+
+      const archivedIds = new Set<string>(
+        items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
+      );
+      for (const m of Object.values(st.sessions || {})) {
+        if ((m?.shelf === "archived" || m?.archivedAt != null) && m.id && !isTabPendingDeletion(m.id)) {
+          archivedIds.add(m.id);
+        }
+      }
+      const archivedCount = archivedIds.size;
+      const openPrUrls = new Set<string>();
+      for (const p of Object.values(st.prCache || {}) as any[]) {
+        if (!p || p.none || p.state !== "OPEN") continue;
+        const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
+          .trim()
+          .replace(/\/+$/, "")
+          .toLowerCase();
+        if (k) openPrUrls.add(k);
+      }
+      const openPrCount = openPrUrls.size;
+
+      const resolvedFilterKey =
+        projFilter && projFilter !== SCRATCH_PROJECT_KEY
+          ? memberToUnified.get(projFilter) ||
+            findUnifiedProjectByKey(projFilter, st, allSpaces)?.projectId ||
+            projFilter
+          : projFilter;
+
+      const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
+      const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
+
+      const attnSet = new Set<string>();
+      const attnRows = s.uxGroupAttention
+        ? visible.filter((i) => isSessionInAttentionGroup(i)).sort((a, b) => b[sortBy] - a[sortBy])
+        : [];
+      for (const a of attnRows) attnSet.add(a.tabId);
+
+      const activeUrgency = (item: ResolvedSession): number =>
+        item.primaryAttention?.elevatesInActive ? item.primaryAttention.urgencyRank : 0;
+      const workingRows = visible
+        .filter((i) => i.sidebarShelf === "working" && !attnSet.has(i.tabId))
+        .sort((a, b) => b[sortBy] - a[sortBy]);
+      const pinnedRows = visible
+        .filter((i) => i.sidebarShelf === "pinned" && !attnSet.has(i.tabId))
+        .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
+      const activeRows = visible
+        .filter((i) => i.sidebarShelf === "active" && !attnSet.has(i.tabId))
+        .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
+      const snoozedRows = visible
+        .filter((i) => i.sidebarShelf === "snoozed" && !attnSet.has(i.tabId))
+        .sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
+      const settledRows = visible
+        .filter((i) => i.sidebarShelf === "settled" && !attnSet.has(i.tabId))
+        .sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
+
+      const searchMatches = q
+        ? visible
+            .filter((i) => {
+              const hostStr = formatHostLabel(i.machine ?? null).toLowerCase();
+              return (
+                i.title.toLowerCase().includes(q) ||
+                (i.projectName || "").toLowerCase().includes(q) ||
+                (i.branch || "").toLowerCase().includes(q) ||
+                (i.agent.name || "").toLowerCase().includes(q) ||
+                hostStr.includes(q)
+              );
+            })
+            .sort((a, b) => b[sortBy] - a[sortBy])
+        : [];
+
+      const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
+      const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
+
+      const projectGroups: SidebarProjectGroup[] = s.boringSidebarEnabled
+        ? Array.from(projectsMap.values())
+            .filter((p) => !resolvedFilterKey || p.key === resolvedFilterKey)
+            .map(
+              (p): SidebarProjectGroup => ({
+                ...p,
+                rows: [...pinnedRows, ...activeRows, ...workingRows]
+                  .filter((r) => r.projectKey === p.key)
+                  .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
+                attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
+              })
+            )
+            .sort((a, b) =>
+              s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
+            )
+        : [];
+
+      const orderedAddrs: string[] = [];
+      for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
+        const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
+        if (mainAddr) orderedAddrs.push(mainAddr);
+        for (const ch of item.children?.items || []) {
+          if (ch?.address) orderedAddrs.push(ch.address);
+        }
+      }
+
+      const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
+      const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
+      const filterName =
+        resolvedFilterKey === SCRATCH_PROJECT_KEY ? t("common.noProject") : filterProject?.name || t("common.project");
+
+      model = {
+        sig: cacheSig,
+        nextTimeTransitionAt: Number.isFinite(nextTimeTransitionAt) ? nextTimeTransitionAt : null,
+        projectsMap,
+        projectList: Array.from(projectsMap.values()),
+        attnRows,
+        workingRows,
+        pinnedRows,
+        activeRows,
+        snoozedRows,
+        settledRows,
+        searchMatches,
+        shownSettled,
+        hasMoreSettled,
+        projectGroups,
+        orderedAddrs,
+        archivedCount,
+        openPrCount,
+        hasBottomShelves,
+        filterProject,
+        filterName,
+        resolvedFilterKey,
+      };
+      this._modelCache = model;
+    }
+    return model;
+  }
+
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
       const now = Date.now();
@@ -2254,96 +2793,24 @@ export default class KeepSidebar extends View {
       setQaScopeMeta(this._scope, { visible: true });
 
       this._waitingRows = [];
-      const s = getSettings();
-      const st = getState();
-      const allSpaces = spaces();
-      const allPanes = panes();
-      const allTerms = terminals();
-      const allAgents = agents();
-      const allMachines = machines();
-      const curFocused = focused();
-
-      const panesByTab = new Map<string, ReturnType<typeof panes>>();
-      for (const p of allPanes) {
-        if (!p?.tab) continue;
-        let arr = panesByTab.get(p.tab);
-        if (!arr) {
-          arr = [];
-          panesByTab.set(p.tab, arr);
-        }
-        arr.push(p);
-      }
-
-      const dStatus = getDaemonStatus();
-      const dPeers = getDaemonPeers();
-      const activePopup = shared("keep.activePopup") as ActivePopupState | null;
-      const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
-      const stateRev = readStateRev();
-      const outboxArr = shared("keep.rpcOutbox") as any[] | null;
-      const outboxLen = Array.isArray(outboxArr) ? outboxArr.length : 0;
-      const flightObj = shared("keep.rpcActionFlight") as Record<string, any> | null;
-      const hasFlight = Boolean(flightObj && Object.keys(flightObj).length > 0);
-      const useDetailedDomainSig = stateRev <= 0 || outboxLen > 0 || hasFlight;
-      const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
-      const machinesSig = [
-        allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
-        useDetailedDomainSig
-          ? (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|")
-          : "",
-      ].join("||");
-      const sigProg = (raw: any) =>
-        !raw
-          ? ""
-          : typeof raw === "string"
-            ? raw
-            : `${raw.key || ""}:${raw.name || ""}:${raw.shell ? 1 : 0}:${raw.agent ? 1 : 0}`;
-      const liveSig = [
-        curFocused?.tab || "",
-        daemonSig,
-        allSpaces
-          .map(
-            (sp) =>
-              `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`
-          )
-          .join(";"),
-        allPanes
-          .map((p: Record<string, any>) => {
-            const pAgent = (typeof p.program === "object" ? p.program?.key : null) || p.app || null;
-            return `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${normalizeTitleForCacheSig(p.title, pAgent)}:${p.branch || ""}:${p.app || ""}:${p.active ? 1 : 0}:${sigProg(p.program)}`;
-          })
-          .join(";"),
-        allTerms
-          .map((t: Record<string, any>) => {
-            const tAgent =
-              t.labels?.["keep.agent"] || t.agent || (typeof t.program === "object" ? t.program?.key : null) || null;
-            return `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.status_kind || t.status?.kind || ""}:${t.turn || 0}:${t.state}:${t.exit_code ?? ""}:${t.reason || ""}:${sigProg(t.program)}:${normalizeTitleForCacheSig(t.agent_title, tAgent)}:${normalizeTitleForCacheSig(t.report?.title, tAgent)}:${normalizeTitleForCacheSig(t.title, tAgent)}:${t.agent || ""}:${t.labels?.["keep.agent"] || ""}`;
-          })
-          .join(";"),
-        allAgents
-          .map((a: Record<string, any>) => {
-            const aAgent = a.program?.key || a.app || null;
-            return `${a.address}:${a.status}:${a.status_kind || ""}:${normalizeTitleForCacheSig(a.title, aAgent)}:${a.since || 0}:${a.terminal || ""}:${a.app || ""}:${a.program?.key || ""}`;
-          })
-          .join(";"),
-        useDetailedDomainSig
-          ? Object.entries(st.sessions || {})
-              .map(
-                ([id, sv]) =>
-                  `${id}:${sv.revision || 0}:${sv.shelf || ""}:${sv.residency || ""}:${sv.effectiveActivity || ""}:${sv.isWorkingEffective ? 1 : 0}:${sv.awaitingChildrenSince ? 1 : 0}:${sv.primaryAttention?.kind || ""}:${sv.wake?.seq || 0}:${sv.statusKind || ""}:${sv.titleSource || ""}:${sv.title || ""}:${sv.jsonlTitle || ""}:${sv.snapshot?.title || ""}:${sv.snoozedUntil || 0}:${sv.workingLeftAt || 0}:${sv.resuming ? 1 : 0}:${sv.pinnedAt || 0}:${sv.archivedAt || 0}:${sv.unread ? 1 : 0}:${sv.seenTurn || 0}:${sv.lastTurn || 0}:${sv.workingSince || 0}:${sv.lastActivityAt || 0}:${sv.children?.total || 0}:${sv.children?.working || 0}:${sv.children?.attention || 0}:${sv.children?.failed || 0}:${(sv.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
-              )
-              .join(";")
-          : `rev:${stateRev}`,
-        useDetailedDomainSig
-          ? Object.entries(st.projects || {})
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}:${v?.icon || ""}`)
-              .join(",")
-          : "",
-        st.ui?.toast?.id || "",
-        st.ui?.checkingResult ? "checking-result" : "",
-      ].join("||");
-
-      const activeLocale = getActiveLocale();
+      const frame = this.frameInputs();
+      const {
+        s,
+        st,
+        allSpaces,
+        allPanes,
+        curFocused,
+        activePopupTrigger,
+        activeLocale,
+        c,
+        quiet,
+        activeTabId,
+        rawQuery,
+        q,
+        projFilter,
+        settledLimit,
+        expandedSettled,
+      } = frame;
       if (!checking() && activeLocale !== this._searchLocale && !this._localeSyncPending) {
         this._localeSyncPending = true;
         this._scope?.spawn(async (c2, isClosed) => {
@@ -2354,344 +2821,7 @@ export default class KeepSidebar extends View {
           c2.notify();
         });
       }
-
-      const c = C();
-      const quiet = Boolean(s.uxQuietChrome);
-      const activeTabId = st.ui?.projectHomeKey
-        ? null
-        : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
-      const rawQuery = this.searchQuery || st.ui.searchQuery || "";
-      const q = rawQuery.trim().toLowerCase();
-      const projFilter = st.ui.projectFilter || null;
-      const settledLimit = st.ui.settledVisibleCount || 10;
-      const expandedSettled = Boolean(st.ui.expandedOlderSettled);
-      const localHostLabel = getLocalHostLabel();
-
-      const cacheSig = [
-        liveSig,
-        machinesSig,
-        flatMapSig(shared("keep.machineHomes")),
-        flatMapSig(shared("keep.remoteMachineEffective")),
-        localHostLabel,
-        activeLocale,
-        q,
-        projFilter || "",
-        c.isDark ? 1 : 0,
-        s.sidebarWorkingShelfEnabled ? 1 : 0,
-        s.uxGroupAttention ? 1 : 0,
-        s.sidebarProjectGroupingMode || "",
-        s.sidebarThreadSortOrder || "",
-        s.sidebarProjectSortOrder || "",
-        s.boringSidebarEnabled ? 1 : 0,
-        s.showRepoFavicons !== false ? 1 : 0,
-        s.boringSidebarMultilineRows ? 1 : 0,
-        s.workingHysteresisMs || 0,
-        (s.collapsedProjectKeys || []).join(","),
-        flatMapSig(s.collapsedShelves),
-        st.ui?.projectHomeKey || "",
-        settledLimit,
-        expandedSettled ? 1 : 0,
-        useDetailedDomainSig
-          ? Object.entries(st.gitCache || {})
-              .map(
-                ([k, g]) =>
-                  `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}:${g?.repoIdentity || ""}`
-              )
-              .join(";")
-          : "",
-        useDetailedDomainSig
-          ? Object.entries(st.prCache || {})
-              .map(
-                ([k, p]) =>
-                  `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`
-              )
-              .join(";")
-          : "",
-      ].join("#");
-
-      let model =
-        this._modelCache?.sig === cacheSig &&
-        (this._modelCache.nextTimeTransitionAt == null || now < this._modelCache.nextTimeTransitionAt)
-          ? this._modelCache
-          : null;
-      if (!model) {
-        const rowEpoch = [
-          JSON.stringify(s),
-          activeLocale,
-          JSON.stringify(c),
-          localHostLabel,
-          flatMapSig(shared("keep.machineHomes")),
-          home(),
-        ].join("\u0001");
-        beginSessionRowPass(this._rowMemo, rowEpoch);
-        const nextSpaceProjects = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
-        let nextTimeTransitionAt = Infinity;
-        const termMap = new Map(allTerms.map((t) => [t.address, t]));
-        const agentMap = new Map(allAgents.map((a) => [a.address, a]));
-        const items: ResolvedSession[] = [];
-        const projectsMap = new Map<string, SidebarProjectEntry>();
-        const memberToUnified = new Map<string, string>();
-        const spaceToUnified = new Map<string, string>();
-        const unifiedKey = [
-          rowEpoch,
-          daemonSig,
-          machinesSig,
-          JSON.stringify(st.projects),
-          JSON.stringify(st.gitCache),
-          allSpaces
-            .map((sp) => `${sp.id}\u0002${sp.name}\u0002${sp.folder || ""}\u0002${sp.machine || ""}`)
-            .join("\u0003"),
-        ].join("\u0001");
-        if (this._unifiedMemo?.key !== unifiedKey) {
-          this._unifiedMemo = { key: unifiedKey, list: getUnifiedProjects(st, allSpaces) };
-        }
-        const unifiedList = this._unifiedMemo.list;
-        for (const up of unifiedList) {
-          const primaryB = up.bindings[0] || null;
-          for (const mk of up.memberKeys || [up.projectId]) {
-            memberToUnified.set(mk, up.projectId);
-          }
-          for (const sid of up.spaceIds || []) {
-            spaceToUnified.set(sid, up.projectId);
-          }
-          projectsMap.set(up.projectId, {
-            key: up.projectId,
-            persistedKey: primaryB?.persistedKey || null,
-            persisted: up.bindings.some((b) => b.persisted),
-            machine: up.bindings.length === 1 ? (primaryB?.machine ?? null) : null,
-            name: up.name,
-            folder: primaryB?.folder || "",
-            root: primaryB?.root || "",
-            commonDir: primaryB?.commonDir || null,
-            color: up.color,
-            customColor: up.customColor,
-            faviconPath: up.faviconPath,
-            faviconMachine: up.faviconMachine ?? null,
-            icon: up.icon || null,
-            repoIdentity: up.repoIdentity || null,
-            isScratch: up.isScratch,
-            spaceIds: [...(up.spaceIds || [])],
-            memberKeys: [...(up.memberKeys || [up.projectId])],
-            hostCount: up.hostCount || 1,
-            bindingCount: up.bindingCount || up.bindings.length,
-            bindings: up.bindings,
-            isMultiMachine: up.bindings.length > 1,
-            isMultiHost: Boolean(up.isMultiHost),
-            isMultiBinding: Boolean(up.isMultiBinding),
-            remote: up.remote || null,
-            updatedAt: up.updatedAt,
-            createdAt: up.createdAt,
-            rows: [],
-            totalThreads: 0,
-          });
-        }
-        for (const sp of allSpaces) {
-          const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
-          const projKey = `${rowEpoch}\u0001${JSON.stringify(sp, (k, v) => (k === "tabs" ? undefined : v))}\u0001${JSON.stringify(gi)}`;
-          const projHit = this._spaceProjectMemo.get(sp.id);
-          const proj =
-            projHit && projHit.key === projKey
-              ? projHit.proj
-              : resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
-          nextSpaceProjects.set(sp.id, { key: projKey, proj });
-          const mappedKey =
-            memberToUnified.get(proj.key) ||
-            spaceToUnified.get(sp.id) ||
-            findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
-            proj.key;
-          if (proj.isScratch && !projectsMap.has(mappedKey)) {
-            projectsMap.set(mappedKey, {
-              ...proj,
-              key: mappedKey,
-              persisted: false,
-              persistedKey: null,
-              spaceIds: [sp.id],
-              updatedAt: 0,
-              createdAt: Infinity,
-              rows: [],
-              totalThreads: 0,
-            });
-          }
-          const pEntry = projectsMap.get(mappedKey);
-          for (const tab of sp.tabs || []) {
-            if (isTabPendingDeletion(tab.id)) continue;
-            const tabPanes = panesByTab.get(tab.id) || [];
-            const item = resolveSessionViewMemo(
-              this._rowMemo,
-              tab,
-              sp,
-              lookupSessionView(st.sessions, tab.id),
-              s,
-              st,
-              tabPanes,
-              termMap,
-              agentMap,
-              c
-            );
-            item.projectKey = mappedKey;
-            item.projectName = pEntry?.name || proj.name;
-            item.projectColor = pEntry?.color || null;
-            item.projectFavicon = pEntry?.faviconPath || "";
-            item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
-            item.projectIcon = pEntry?.icon || null;
-            item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
-            const m = item.session;
-            if (
-              m?.snoozedUntil != null &&
-              m.shelf === "snoozed" &&
-              m.snoozedUntil > now &&
-              m.snoozedUntil < nextTimeTransitionAt
-            ) {
-              nextTimeTransitionAt = m.snoozedUntil;
-            }
-            if (item.isWorkingNow && m?.workingLeftAt != null && (s.workingHysteresisMs || 0) > 0) {
-              const hystEnd = m.workingLeftAt + (s.workingHysteresisMs || 0);
-              if (hystEnd > now && hystEnd < nextTimeTransitionAt) {
-                nextTimeTransitionAt = hystEnd;
-              }
-            }
-            items.push(item);
-            if (!item.archived && pEntry) {
-              pEntry.totalThreads += 1;
-              pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.lastActivityAt || item.updatedAt);
-              pEntry.createdAt = Math.min(pEntry.createdAt || Infinity, item.createdAt);
-            }
-          }
-        }
-
-        endSessionRowPass(this._rowMemo);
-        this._spaceProjectMemo = nextSpaceProjects;
-
-        const archivedIds = new Set<string>(
-          items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
-        );
-        for (const m of Object.values(st.sessions || {})) {
-          if ((m?.shelf === "archived" || m?.archivedAt != null) && m.id && !isTabPendingDeletion(m.id)) {
-            archivedIds.add(m.id);
-          }
-        }
-        const archivedCount = archivedIds.size;
-        const openPrUrls = new Set<string>();
-        for (const p of Object.values(st.prCache || {}) as any[]) {
-          if (!p || p.none || p.state !== "OPEN") continue;
-          const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
-            .trim()
-            .replace(/\/+$/, "")
-            .toLowerCase();
-          if (k) openPrUrls.add(k);
-        }
-        const openPrCount = openPrUrls.size;
-
-        const resolvedFilterKey =
-          projFilter && projFilter !== SCRATCH_PROJECT_KEY
-            ? memberToUnified.get(projFilter) ||
-              findUnifiedProjectByKey(projFilter, st, allSpaces)?.projectId ||
-              projFilter
-            : projFilter;
-
-        const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
-        const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
-
-        const attnSet = new Set<string>();
-        const attnRows = s.uxGroupAttention
-          ? visible.filter((i) => isSessionInAttentionGroup(i)).sort((a, b) => b[sortBy] - a[sortBy])
-          : [];
-        for (const a of attnRows) attnSet.add(a.tabId);
-
-        const activeUrgency = (item: ResolvedSession): number =>
-          item.primaryAttention?.elevatesInActive ? item.primaryAttention.urgencyRank : 0;
-        const workingRows = visible
-          .filter((i) => i.sidebarShelf === "working" && !attnSet.has(i.tabId))
-          .sort((a, b) => b[sortBy] - a[sortBy]);
-        const pinnedRows = visible
-          .filter((i) => i.sidebarShelf === "pinned" && !attnSet.has(i.tabId))
-          .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
-        const activeRows = visible
-          .filter((i) => i.sidebarShelf === "active" && !attnSet.has(i.tabId))
-          .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
-        const snoozedRows = visible
-          .filter((i) => i.sidebarShelf === "snoozed" && !attnSet.has(i.tabId))
-          .sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
-        const settledRows = visible
-          .filter((i) => i.sidebarShelf === "settled" && !attnSet.has(i.tabId))
-          .sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
-
-        const searchMatches = q
-          ? visible
-              .filter((i) => {
-                const hostStr = formatHostLabel(i.machine ?? null).toLowerCase();
-                return (
-                  i.title.toLowerCase().includes(q) ||
-                  (i.projectName || "").toLowerCase().includes(q) ||
-                  (i.branch || "").toLowerCase().includes(q) ||
-                  (i.agent.name || "").toLowerCase().includes(q) ||
-                  hostStr.includes(q)
-                );
-              })
-              .sort((a, b) => b[sortBy] - a[sortBy])
-          : [];
-
-        const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
-        const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
-
-        const projectGroups: SidebarProjectGroup[] = s.boringSidebarEnabled
-          ? Array.from(projectsMap.values())
-              .filter((p) => !resolvedFilterKey || p.key === resolvedFilterKey)
-              .map(
-                (p): SidebarProjectGroup => ({
-                  ...p,
-                  rows: [...pinnedRows, ...activeRows, ...workingRows]
-                    .filter((r) => r.projectKey === p.key)
-                    .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
-                  attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
-                })
-              )
-              .sort((a, b) =>
-                s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt
-              )
-          : [];
-
-        const orderedAddrs: string[] = [];
-        for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
-          const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
-          if (mainAddr) orderedAddrs.push(mainAddr);
-          for (const ch of item.children?.items || []) {
-            if (ch?.address) orderedAddrs.push(ch.address);
-          }
-        }
-
-        const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
-        const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
-        const filterName =
-          resolvedFilterKey === SCRATCH_PROJECT_KEY
-            ? t("common.noProject")
-            : filterProject?.name || t("common.project");
-
-        model = {
-          sig: cacheSig,
-          nextTimeTransitionAt: Number.isFinite(nextTimeTransitionAt) ? nextTimeTransitionAt : null,
-          projectsMap,
-          projectList: Array.from(projectsMap.values()),
-          attnRows,
-          workingRows,
-          pinnedRows,
-          activeRows,
-          snoozedRows,
-          settledRows,
-          searchMatches,
-          shownSettled,
-          hasMoreSettled,
-          projectGroups,
-          orderedAddrs,
-          archivedCount,
-          openPrCount,
-          hasBottomShelves,
-          filterProject,
-          filterName,
-          resolvedFilterKey,
-        };
-        this._modelCache = model;
-      }
+      const model = this.modelFor(frame, now);
 
       const {
         projectsMap,
@@ -3581,11 +3711,14 @@ export default class KeepSidebar extends View {
 
         const ctxSame = motionCtx === this._motionCtx;
         if (!ctxSame) this.clearMoves();
+        // With no row entering, leaving or changing section and nothing in flight, there is nothing
+        // to plan, so last frame's rows need not be placed again.
+        const placementSame = ctxSame && this._moves.size === 0 && sidebarPlacementUnchanged(this._motionPrev, slots);
         // Last frame's rows, placed where they were on screen just before this layout: in last
         // frame's viewport, moved by any native scrolling since (scrolling repaints without a
         // render). An empty last frame is a baseline only after rows were seen once (not at startup).
         let prevSlots: Map<string, SidebarRowSlot> | null = null;
-        if (ctxSame && this._motionPrev && (this._motionPrev.size > 0 || this._motionSeeded)) {
+        if (!placementSame && ctxSame && this._motionPrev && (this._motionPrev.size > 0 || this._motionSeeded)) {
           prevSlots = new Map();
           for (const [tabId, slot] of this._motionPrev) {
             const old = this._motionGeom.get(slot.container) ?? geom.get(slot.container);
@@ -3608,8 +3741,10 @@ export default class KeepSidebar extends View {
           userMoves[tabId] = mark;
           this._userMovesSeen.set(tabId, at);
         }
-        for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
-          this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
+        if (!placementSame) {
+          for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+            this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
+          }
         }
         for (const [tabId, at] of this._userMovesSeen) {
           if (now - at > SIDEBAR_MOTION.userMoveWindowMs) this._userMovesSeen.delete(tabId);
