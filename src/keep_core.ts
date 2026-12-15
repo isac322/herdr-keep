@@ -9074,12 +9074,11 @@ export function formatTimeLeft(ms: number): string {
   return remH > 0 ? t("time.dayHour", { d: days, h: remH }) : t("time.day", { n: days });
 }
 
+/** A live working duration at minute resolution ("<1m", "12m", "1h 5m"), so the view redraws once a minute. */
 export function formatDurationCompact(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return t("time.sec", { n: s });
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return m < 60 ? t("time.minSec", { m, s: rem }) : t("time.hourMin", { h: Math.floor(m / 60), m: m % 60 });
+  const m = Math.floor(Math.max(0, ms) / 60000);
+  if (m < 1) return t("time.underMin");
+  return m < 60 ? t("time.min", { n: m }) : t("time.hourMin", { h: Math.floor(m / 60), m: m % 60 });
 }
 
 // =========================================================================

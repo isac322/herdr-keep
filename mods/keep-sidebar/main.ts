@@ -662,22 +662,17 @@ export default class KeepSidebar extends View {
     this._moves?.clear();
   }
 
-  /** One tick for live row durations: every second while a working time still shows seconds, else at the
-   *  next whole minute of any shown wait age (or 15s for long runs). */
+  /** One tick for live row durations: at the next whole minute of any shown working time or wait age,
+   *  since both show minutes. */
   syncWorkingTimer(workingItems: ResolvedSession[], waitingItems: ResolvedSession[], now: number, cx: Context) {
     if (checking() || this._closed || (workingItems.length === 0 && waitingItems.length === 0)) {
       this.cancelWorkTick();
       return;
     }
+    const nextMinute = (since: number) => Math.max(120, 60000 - (Math.max(0, now - since) % 60000) + 25);
     let delay = 60000;
-    if (workingItems.length > 0) {
-      const anyShowsSeconds = workingItems.some((item) => Math.max(0, now - item.workingSince) < 3600000);
-      const rem = Math.max(0, now - workingItems[0].workingSince) % 1000;
-      delay = anyShowsSeconds ? Math.max(120, Math.min(1020, 1000 - rem + 25)) : 15000;
-    }
-    for (const item of waitingItems) {
-      delay = Math.min(delay, Math.max(120, 60000 - (Math.max(0, now - item.statusSince) % 60000) + 25));
-    }
+    for (const item of workingItems) delay = Math.min(delay, nextMinute(item.workingSince));
+    for (const item of waitingItems) delay = Math.min(delay, nextMinute(item.statusSince));
     const at = now + delay;
     // A pending tick that fires in time stays; a later one (armed for a wait age before a row started
     // working) is replaced so the working seconds keep counting.

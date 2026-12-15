@@ -583,7 +583,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view.cancelClosingShelves();
       }
 
-      // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
+      // Live working timer: one tick at the next whole minute, ONLY when working threads exist & sidebar visible;
+      // cancels when hidden
       let workNotifyCount = 0;
       const origCxNotify = cx.notify;
       cx.notify = () => {
@@ -608,11 +609,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view._cancelWorkTick = null;
         view.workTickScheduled = false;
         view.render(timerCx);
-        assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+        assert.equal(view.workTickScheduled, true, "keep-sidebar arms a tick when a working thread exists");
         assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
         assert.ok(
-          scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
-          `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+          scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 60_025,
+          `Expected a working delay up to the next whole minute, got ${scheduledWorkTimers[0].ms}`
         );
         const cleanupsBeforeTick = view._scope?.cleanupCount;
         scheduledWorkTimers[0].fn(timerCx);
