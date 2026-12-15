@@ -7767,12 +7767,18 @@ function shareSessions(
 }
 
 /**
- * The monotonic `keep.state` revision: the small `keep.stateRev` key every commit writes, else the
- * `_rev` embedded in `keep.state`. Views key derived models on it.
+ * The monotonic `keep.state` revision views key derived models on: the small `keep.stateRev` key
+ * once it is known to name the revision `keep.state` holds, else the `_rev` embedded in `keep.state`.
  */
 export function readStateRev(): number {
   const hint = Number(shared(STATE_REV_KEY)) || 0;
-  return hint > 0 ? hint : readEmbeddedStateRev();
+  if (hint > 0 && hint === _cachedStateRevHint && _cachedDomainState !== null) return hint;
+  if (_stateBatchDepth === 0) {
+    rawDomainState();
+    if (hint > 0 && hint === _cachedStateRevHint) return hint;
+  }
+  const embedded = readEmbeddedStateRev();
+  return embedded > 0 ? embedded : hint;
 }
 
 function readEmbeddedStateRev(): number {
@@ -7972,15 +7978,20 @@ function rawDomainState(): KeepDomainState {
     return _cachedDomainState;
   }
   const raw = shared("keep.state") as Record<string, unknown> | null | undefined;
-  const rev = raw && typeof raw === "object" && Number(raw._rev) > 0 ? Number(raw._rev) : hint;
+  const rev = raw && typeof raw === "object" ? Number(raw._rev) || 0 : 0;
+  // Writers publish the key before `keep.state`, so the key is trusted only once `keep.state`
+  // carries the same revision. Until then (a commit in flight, or one interrupted between the two
+  // writes) every read converts `keep.state` again instead of keeping a stale cache.
+  const trustedHint = hint > 0 && hint === rev ? hint : 0;
   if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
-    _cachedStateRevHint = hint;
+    _cachedStateRevHint = trustedHint;
     return _cachedDomainState;
   }
   const parsed = sanitizeDomainStateShapeShared(raw, _cachedDomainState, _cachedStateStamps);
+  _cachedStateRevHint = 0;
   if (rev > 0) {
     _cachedStateRev = rev;
-    _cachedStateRevHint = hint;
+    _cachedStateRevHint = trustedHint;
     _cachedDomainState = parsed;
     _cachedStateStamps = readStateStamps(raw);
   }
@@ -8005,11 +8016,21 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   ]);
   serialized += `\u0001${parts.projects}\u0001${parts.gitCache}\u0001${parts.prCache}`;
   for (const [id, json] of sessionParts) serialized += `\u0001${id}\u0002${json}`;
-  const curRev = Math.max(Number(shared(STATE_REV_KEY)) || 0, readEmbeddedStateRev());
-  if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
+  const hint = Number(shared(STATE_REV_KEY)) || 0;
+  const embeddedRev = readEmbeddedStateRev();
+  // A no-op needs this runtime's last commit to be fully published: `keep.state` still holds it and
+  // the key names it. Anything else (another writer, or a publication cut short) is written again.
+  if (
+    serialized === _lastWrittenStateJson &&
+    embeddedRev > 0 &&
+    embeddedRev === _lastWrittenStateRev &&
+    hint === embeddedRev
+  ) {
     return;
   }
-  const nextRev = Math.max(curRev, _nextStateRev) + 1;
+  const nextRev = Math.max(hint, embeddedRev, _nextStateRev) + 1;
+  // Reserved before writing, so a retry after an interrupted publication never reuses it.
+  _nextStateRev = nextRev;
   // A part keeps its stamp only when this runtime last wrote the same content under it.
   const prevParts = _lastWrittenParts;
   const prevStamps = _lastWrittenStamps;
@@ -8027,19 +8048,21 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
     stamps.sessions[id] = prevParts?.sessions.get(id) === json && prevStamp ? prevStamp : nextRev;
   }
   const stored = { ...lightState, _rev: nextRev, _sv: stamps };
-  _nextStateRev = nextRev;
+  const nextCached = sanitizeDomainStateShapeShared(stored, _cachedDomainState, _cachedStateStamps);
+  // The key goes first: readers trust it only once `keep.state` carries the same revision, so a
+  // commit interrupted between the two writes makes readers convert `keep.state` (correct, slower)
+  // rather than keep a stale cache, and the next commit republishes both.
+  setShared(STATE_REV_KEY, nextRev);
+  setShared("keep.state", stored);
+  // Recorded only after both writes, so an interrupted commit is retried instead of taken as a no-op.
   _cachedStateRev = nextRev;
-  _cachedDomainState = sanitizeDomainStateShapeShared(stored, _cachedDomainState, _cachedStateStamps);
+  _cachedStateRevHint = nextRev;
+  _cachedDomainState = nextCached;
   _cachedStateStamps = stamps;
   _lastWrittenStateJson = serialized;
   _lastWrittenStateRev = nextRev;
   _lastWrittenParts = parts;
   _lastWrittenStamps = stamps;
-  // `_rev` stays embedded so the state is self-describing; the small `keep.stateRev` key written
-  // right after it lets every reader skip converting the large value while it is unchanged.
-  setShared("keep.state", stored);
-  setShared(STATE_REV_KEY, nextRev);
-  _cachedStateRevHint = nextRev;
 }
 
 function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null = null): void {

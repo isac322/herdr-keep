@@ -886,8 +886,8 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         });
         assert.deepEqual(
           writtenKeys,
-          ["keep.state", "keep.stateRev"],
-          "26: a 100-session commit writes keep.state once (no shards), then its small revision key"
+          ["keep.stateRev", "keep.state"],
+          "26: a 100-session commit writes its small revision key, then keep.state once (no shards)"
         );
         assert.equal(sharedWriteCount, 2, "26: 100-session state commit performs exactly 2 setShared calls");
         assert.equal(

@@ -8796,8 +8796,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.shared.set = origSetCompact;
   assert.deepEqual(
     compactWriteKeys,
-    ["keep.state", "keep.stateRev"],
-    "compacted commit writes keep.state once, then its revision key"
+    ["keep.stateRev", "keep.state"],
+    "compacted commit writes its revision key, then keep.state once"
   );
   const wireCompact = host.shared.get("keep.state");
   assert.ok(
@@ -9023,9 +9023,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
     stB.sessions["tb-rev"].title = "State B";
     stB._rev = extRev;
-    // Another mod commits through the same writer: keep.state, then its revision key.
-    host.shared.set("keep.state", stB);
+    // Another mod commits through the same writer: its revision key, then keep.state.
     host.shared.set("keep.stateRev", extRev);
+    host.shared.set("keep.state", stB);
     assert.equal(core.getState().sessions["tb-rev"].title, "State B", "reads external mod write State B");
     core.mutateState((d) => {
       d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State A" });
@@ -9035,6 +9035,66 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "State A",
       "reverting back to earlier State A writes through when another mod bumped stateRev"
     );
+  }
+
+  // Verify a commit interrupted between its revision key and keep.state neither leaves readers on a
+  // stale cache nor turns the retry into a no-op
+  {
+    resetHost();
+    core.mutateState((d) => {
+      d.sessions["tb-cut"] = mkSessionView({ id: "tb-cut", title: "Before" });
+    });
+    const revBefore = core.readStateRev();
+    const origSet = host.shared.set;
+    let cut = false;
+    host.shared.set = function (key, value) {
+      if (key === "keep.state" && !cut) {
+        cut = true;
+        throw new Error("interrupted");
+      }
+      return origSet.call(this, key, value);
+    };
+    assert.throws(() =>
+      core.mutateState((d) => {
+        d.sessions["tb-cut"] = mkSessionView({ id: "tb-cut", title: "After" });
+      })
+    );
+    host.shared.set = origSet;
+    assert.ok(cut, "the keep.state write was interrupted");
+    assert.ok(Number(host.shared.get("keep.stateRev")) > revBefore, "the revision key was published first");
+    assert.equal(host.shared.get("keep.state")._rev, revBefore, "keep.state still holds the previous commit");
+    assert.equal(core.readStateRev(), revBefore, "readers key on the revision keep.state actually holds");
+    assert.equal(core.getState().sessions["tb-cut"].title, "Before", "readers see the published state");
+    const dangling = Number(host.shared.get("keep.stateRev"));
+
+    // Retrying the same content writes through instead of matching the half-written commit.
+    core.mutateState((d) => {
+      d.sessions["tb-cut"] = mkSessionView({ id: "tb-cut", title: "After" });
+    });
+    const stored = host.shared.get("keep.state");
+    assert.equal(stored.sessions["tb-cut"].title, "After", "retry publishes the interrupted content");
+    assert.ok(stored._rev > dangling, "retry takes a revision past the dangling key");
+    assert.equal(host.shared.get("keep.stateRev"), stored._rev, "revision key and keep.state agree again");
+    assert.equal(core.readStateRev(), stored._rev);
+    assert.equal(core.getState().sessions["tb-cut"].title, "After");
+
+    // A publication cut after its key by another mod: readers stay on what keep.state holds and pick
+    // up the next complete publication, never caching under the dangling key.
+    const cutRev = stored._rev + 1;
+    host.shared.set("keep.stateRev", cutRev);
+    assert.equal(core.getState().sessions["tb-cut"].title, "After");
+    assert.equal(core.readStateRev(), stored._rev);
+    const ext = JSON.parse(JSON.stringify(stored));
+    ext.sessions["tb-cut"].title = "External";
+    ext._rev = cutRev + 1;
+    if (ext._sv) {
+      ext._sv.rev = cutRev + 1;
+      ext._sv.sessions["tb-cut"] = cutRev + 1;
+    }
+    host.shared.set("keep.stateRev", cutRev + 1);
+    host.shared.set("keep.state", ext);
+    assert.equal(core.getState().sessions["tb-cut"].title, "External", "reader picks up the next publication");
+    assert.equal(core.readStateRev(), cutRev + 1);
   }
 
   // Verify pre-welcome TCP EOF falls back cleanly to WebSocket and scopes unsupported cache to (url, token)
