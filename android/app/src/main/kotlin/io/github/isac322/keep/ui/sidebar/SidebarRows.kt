@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui.sidebar
 
 import android.content.Context
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -86,6 +87,8 @@ import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.Pill
 import io.github.isac322.keep.ui.StatusDot
+import io.github.isac322.keep.ui.LocalKeepMotion
+import io.github.isac322.keep.ui.MenuIcon
 import io.github.isac322.keep.ui.ThreadAction
 import io.github.isac322.keep.ui.threadMenu
 import kotlin.coroutines.cancellation.CancellationException
@@ -275,6 +278,7 @@ internal fun ThreadRow(
     onAction: (Session, ThreadAction) -> Unit,
 ) {
     val session = row.session
+    val labelColor = animatedStatusColor(statusLabelColor(row))
     val attention = elevatedAttention(session)
     val emphatic = if (settings.uxHighlightNeedsYou) attentionColor(attention)
         ?: K.done.takeIf { session.unread && (session.shelf == Shelf.Active || session.shelf == Shelf.Pinned) } else null
@@ -306,25 +310,26 @@ internal fun ThreadRow(
                 drawRect(K.working, topLeft = Offset(0f, size.height - bar), size = Size(size.width * progress.coerceIn(8, 100) / 100, bar))
             }
         }) {
-        Row(Modifier.fillMaxWidth().fillMaxHeight()) {
-            Box(Modifier.weight(1f).fillMaxHeight()
-                .combinedClickable(role = Role.Button, onClick = open, onLongClickLabel = menuLabel, onLongClick = { menu = true })
-                .semantics { selected = selectedRow; customActions = accessibleActions }
-                .padding(start = if (row.mode == RowMode.Folder) 16.dp else 12.dp, end = if (resizeStrip) 2.dp else 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (row.mode == RowMode.Card) CardBody(row, selectedRow, settings, clock, hub, assets)
-                else SlimBody(row, selectedRow, settings, clock, hub, assets)
-            }
-            if (resizeStrip) {
-                // Plain taps still open the row. A hold in this strip belongs only to the ancestor resize gesture.
-                Spacer(Modifier.width(20.dp).fillMaxHeight().clearAndSetSemantics {}.clickable(onClick = open))
-            }
+        Box(Modifier.fillMaxWidth().fillMaxHeight()
+            .combinedClickable(role = Role.Button, onClick = open, onLongClickLabel = menuLabel, onLongClick = { menu = true })
+            .semantics { selected = selectedRow; customActions = accessibleActions }
+            .padding(horizontal = if (row.mode == RowMode.Folder) 16.dp else 12.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (row.mode == RowMode.Card) CardBody(row, selectedRow, settings, clock, hub, assets, labelColor)
+            else SlimBody(row, selectedRow, settings, clock, hub, assets, labelColor)
+        }
+        if (resizeStrip) {
+            // A tap still opens the row, but the strip's hold belongs to the resize gesture.
+            Spacer(Modifier.align(Alignment.CenterEnd).width(SidebarWidth.RESIZE_HALF_DP.dp).fillMaxHeight()
+                .clearAndSetSemantics {}.clickable(onClick = open))
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RectangleShape, containerColor = K.popover) {
             actions.forEach { action ->
+                val destructive = action == ThreadAction.Delete
                 DropdownMenuItem(text = { SidebarText(stringResource(action.label),
-                    color = if (action == ThreadAction.Delete) K.error else K.fg, size = 14.sp, maxLines = 2) },
+                    color = if (destructive) K.error else K.fg, size = 14.sp, maxLines = 2) },
+                    leadingIcon = { MenuIcon(action.icon, if (destructive) K.error else K.muted) },
                     onClick = { menu = false; onAction(session, action) })
             }
         }
@@ -332,7 +337,10 @@ internal fun ThreadRow(
 }
 
 @Composable
-private fun CardBody(row: SidebarRow, selected: Boolean, settings: Settings, clock: State<Long>, hub: Hub, assets: SidebarAssets) {
+private fun CardBody(
+    row: SidebarRow, selected: Boolean, settings: Settings, clock: State<Long>, hub: Hub, assets: SidebarAssets,
+    labelColor: State<Color>,
+) {
     val s = row.session
     val muted = s.unloaded && !selected
     val chrome = sidebarIconColor(settings.uxQuietChrome)
@@ -342,7 +350,7 @@ private fun CardBody(row: SidebarRow, selected: Boolean, settings: Settings, clo
             if (s.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, stringResource(R.string.sb_pinned),
                 tint = chrome, modifier = Modifier.size(12.dp))
             SidebarText(row.projectName, K.muted, 12.sp, Modifier.weight(1f))
-            CardStatus(row, clock, settings.timestampFormat)
+            CardStatus(row, clock, settings.timestampFormat, labelColor)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             SidebarText(row.title, if (muted || row.untitled && !row.promotedBranch) K.muted else K.fg,
@@ -367,13 +375,13 @@ private fun CardBody(row: SidebarRow, selected: Boolean, settings: Settings, clo
                     Icon(Icons.Default.FolderSpecial, stringResource(R.string.sb_worktree), tint = chrome, modifier = Modifier.size(12.dp))
                 }
                 if (s.childrenTotal > 0) {
-                    val childColor = when {
+                    val childColor = animatedStatusColor(when {
                         s.childrenAttention > 0 -> K.blocked
                         s.childrenWorking > 0 -> K.working
                         s.childrenFailed > 0 -> K.error
                         else -> K.dim
-                    }
-                    StatusDot(childColor, size = 5.dp)
+                    })
+                    StatusDot(childColor.value, size = 5.dp)
                 }
                 SidebarText(sub.joinToString(" · "), K.dim, 11.sp)
             }
@@ -389,7 +397,10 @@ private fun CardBody(row: SidebarRow, selected: Boolean, settings: Settings, clo
 }
 
 @Composable
-private fun SlimBody(row: SidebarRow, selected: Boolean, settings: Settings, clock: State<Long>, hub: Hub, assets: SidebarAssets) {
+private fun SlimBody(
+    row: SidebarRow, selected: Boolean, settings: Settings, clock: State<Long>, hub: Hub, assets: SidebarAssets,
+    labelColor: State<Color>,
+) {
     val s = row.session
     val recessive = !selected && (row.mode == RowMode.Settled || row.mode == RowMode.Snoozed || row.mode == RowMode.Archived)
     val projectLeading = row.mode == RowMode.Settled || row.mode == RowMode.Snoozed || row.mode == RowMode.Archived
@@ -400,15 +411,16 @@ private fun SlimBody(row: SidebarRow, selected: Boolean, settings: Settings, clo
             else Box(Modifier.size(20.dp), contentAlignment = Alignment.TopStart) {
                 AgentMark(row, assets)
                 val status = if (s.working) K.working else attentionColor(elevatedAttention(s))
-                if (status != null) Box(Modifier.align(Alignment.BottomEnd)) { StatusDot(status, pulse = true, size = 6.dp) }
+                val statusColor by animatedStatusColor(status ?: if (s.unloaded) K.dim else Color.Transparent)
+                if (status != null) Box(Modifier.align(Alignment.BottomEnd)) { StatusDot(statusColor, pulse = true, size = 6.dp) }
                 else if (s.unloaded) Box(Modifier.align(Alignment.BottomEnd).size(6.dp)
-                    .background(K.canvas, CircleShape).border(1.dp, K.dim, CircleShape))
+                    .background(K.canvas, CircleShape).border(1.dp, statusColor, CircleShape))
             }
             SidebarText(row.title, if (recessive || row.untitled && !row.promotedBranch) K.muted else K.fg,
                 14.sp, Modifier.weight(1f), mono = row.promotedBranch)
             if (row.showHost) HostBadge(s.machineName, settings.uxQuietChrome)
             if (row.mode == RowMode.Settled) PrBadge(row, assets)
-            SlimStatus(row, clock, settings.timestampFormat)
+            SlimStatus(row, clock, settings.timestampFormat, labelColor)
         }
         if (row.subline) {
             val context = LocalContext.current
@@ -468,6 +480,10 @@ private fun PrBadge(row: SidebarRow, assets: SidebarAssets) {
 }
 
 @Composable
+private fun animatedStatusColor(target: Color): State<Color> =
+    animateColorAsState(target, LocalKeepMotion.current.standardColor, label = "Thread status color")
+
+@Composable
 private fun StatusLabel(icon: ImageVector, text: String, color: Color, since: String = "") {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Icon(icon, null, modifier = Modifier.size(12.dp), tint = color)
@@ -477,7 +493,7 @@ private fun StatusLabel(icon: ImageVector, text: String, color: Color, since: St
 }
 
 @Composable
-private fun WorkStatus(row: SidebarRow, clock: State<Long>, card: Boolean) {
+private fun WorkStatus(row: SidebarRow, clock: State<Long>, card: Boolean, color: Color) {
     val context = LocalContext.current
     val s = row.session
     val working = if (row.status == RowStatus.Working) {
@@ -485,48 +501,66 @@ private fun WorkStatus(row: SidebarRow, clock: State<Long>, card: Boolean) {
             ?: if (card) stringResource(R.string.sb_short_work) else ""
     } else stringResource(R.string.sb_child_working_badge, s.childrenWorking)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        StatusDot(K.working, pulse = true, size = 8.dp)
-        if (working.isNotBlank()) SidebarText(working, K.working, 11.sp)
+        StatusDot(color, pulse = true, size = 8.dp)
+        if (working.isNotBlank()) SidebarText(working, color, 11.sp)
+    }
+}
+
+private fun SidebarRow.snoozeDeadline() = session.snoozedUntil?.takeIf { mode == RowMode.Snoozed && it > 0 }
+
+private fun statusLabelColor(row: SidebarRow): Color = when (row.status) {
+    RowStatus.ChildInput -> K.blocked
+    RowStatus.ChildFailed -> K.error
+    RowStatus.Working, RowStatus.ChildWorking -> K.working
+    else -> if (row.mode != RowMode.Card) {
+        if (row.snoozeDeadline() != null) K.blocked else K.dim
+    } else when (row.status) {
+        RowStatus.Approval, RowStatus.Woke -> K.blocked
+        RowStatus.Input -> K.accentText
+        RowStatus.Failed -> K.error
+        RowStatus.Plan -> K.violet
+        RowStatus.Settle, RowStatus.Done -> K.done
+        else -> K.dim
     }
 }
 
 @Composable
-private fun CardStatus(row: SidebarRow, clock: State<Long>, timeFormat: String) {
+private fun CardStatus(row: SidebarRow, clock: State<Long>, timeFormat: String, colorState: State<Color>) {
     val s = row.session
+    val color by colorState
     val ctx = LocalContext.current
     fun age() = formatTimestamp(ctx, s.lastActivityAt, timeFormat, if (usesWallClock(timeFormat)) 0 else clock.value)
     fun waiting() = s.primaryAttention?.takeIf { it.source == "self" && it.kind == s.ownActivity }
         ?.sinceMs?.let { since -> clock.value.let { now -> if (now - since >= 60_000) formatRelative(ctx, since, now) else "" } }.orEmpty()
     when (row.status) {
-        RowStatus.Approval -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_short_approve), K.blocked, waiting())
-        RowStatus.Input -> StatusLabel(Icons.Default.Edit, stringResource(R.string.sb_short_input), K.accentText, waiting())
-        RowStatus.Failed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_short_fail), K.error, waiting())
-        RowStatus.Plan -> StatusLabel(Icons.Default.AutoAwesome, stringResource(R.string.sb_short_plan), K.violet, waiting())
-        RowStatus.ChildInput -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_child_input_badge), K.blocked)
-        RowStatus.ChildFailed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_child_fail_badge), K.error)
-        RowStatus.Working, RowStatus.ChildWorking -> WorkStatus(row, clock, card = true)
-        RowStatus.Woke -> StatusLabel(Icons.Default.Notifications, stringResource(R.string.sb_short_woke), K.blocked)
-        RowStatus.Settle -> Pill(stringResource(R.string.sb_settle), K.done, K.done.copy(alpha = 0.14f))
-        RowStatus.Done -> StatusLabel(Icons.Default.Check, age().ifBlank { stringResource(R.string.sb_short_done) }, K.done)
-        RowStatus.Sleeping -> StatusLabel(Icons.Default.Bedtime, stringResource(R.string.sb_sleeping), K.dim)
-        RowStatus.Time -> SidebarText(age(), K.dim, 11.sp)
+        RowStatus.Approval -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_short_approve), color, waiting())
+        RowStatus.Input -> StatusLabel(Icons.Default.Edit, stringResource(R.string.sb_short_input), color, waiting())
+        RowStatus.Failed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_short_fail), color, waiting())
+        RowStatus.Plan -> StatusLabel(Icons.Default.AutoAwesome, stringResource(R.string.sb_short_plan), color, waiting())
+        RowStatus.ChildInput -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_child_input_badge), color)
+        RowStatus.ChildFailed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_child_fail_badge), color)
+        RowStatus.Working, RowStatus.ChildWorking -> WorkStatus(row, clock, card = true, color = color)
+        RowStatus.Woke -> StatusLabel(Icons.Default.Notifications, stringResource(R.string.sb_short_woke), color)
+        RowStatus.Settle -> Pill(stringResource(R.string.sb_settle), color, K.done.copy(alpha = 0.14f))
+        RowStatus.Done -> StatusLabel(Icons.Default.Check, age().ifBlank { stringResource(R.string.sb_short_done) }, color)
+        RowStatus.Sleeping -> StatusLabel(Icons.Default.Bedtime, stringResource(R.string.sb_sleeping), color)
+        RowStatus.Time -> SidebarText(age(), color, 11.sp)
     }
 }
 
 @Composable
-private fun SlimStatus(row: SidebarRow, clock: State<Long>, timeFormat: String) {
+private fun SlimStatus(row: SidebarRow, clock: State<Long>, timeFormat: String, colorState: State<Color>) {
     val s = row.session
+    val color by colorState
     val context = LocalContext.current
     when (row.status) {
-        RowStatus.ChildInput -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_child_input_badge), K.blocked)
-        RowStatus.ChildFailed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_child_fail_badge), K.error)
-        RowStatus.Working, RowStatus.ChildWorking -> WorkStatus(row, clock, card = false)
+        RowStatus.ChildInput -> StatusLabel(Icons.Default.ErrorOutline, stringResource(R.string.sb_child_input_badge), color)
+        RowStatus.ChildFailed -> StatusLabel(Icons.Default.Close, stringResource(R.string.sb_child_fail_badge), color)
+        RowStatus.Working, RowStatus.ChildWorking -> WorkStatus(row, clock, card = false, color = color)
         else -> {
-            val wake = s.snoozedUntil?.takeIf { row.mode == RowMode.Snoozed && it > 0 }
             val timestamp = if (row.mode == RowMode.Archived) s.archivedAt else s.lastActivityAt
-            val text = wake?.let { timeLeft(it - clock.value).format(context) }
+            val text = row.snoozeDeadline()?.let { timeLeft(it - clock.value).format(context) }
                 ?: formatTimestamp(context, timestamp, timeFormat, if (usesWallClock(timeFormat)) 0 else clock.value)
-            val color = if (wake != null) K.blocked else K.dim
             if (s.unloaded && row.mode != RowMode.Archived) StatusLabel(Icons.Default.Bedtime, text, color)
             else SidebarText(text, color, 11.sp)
         }

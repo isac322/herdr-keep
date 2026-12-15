@@ -7,14 +7,17 @@ import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineConfig
 import io.github.isac322.keep.core.MachineListener
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -26,12 +29,15 @@ sealed interface ConnStatus {
     data class Online(val info: ConnectInfo) : ConnStatus
     data class NeedsHostKey(val fingerprint: String) : ConnStatus
     data class HostKeyChanged(val expected: String, val actual: String) : ConnStatus
+    data object KeyLocked : ConnStatus
+    data object KeyUnavailable : ConnStatus
     data class Failed(val message: String, val retryAtMs: Long?) : ConnStatus
 }
 
 /** Everything one SSH connection knows. */
 data class ConnSnapshot(
     val status: ConnStatus = ConnStatus.Idle,
+    val usesLegacyKey: Boolean = false,
     val localCoreId: String? = null,
     /** core id → keepd machine snapshot. */
     val keep: Map<String, JsonObject> = emptyMap(),
@@ -51,12 +57,13 @@ data class ConnSnapshot(
 
 class MachineConn(
     val entry: MachineEntry,
-    private val privateKey: () -> String,
+    private val store: Store,
     private val scope: CoroutineScope,
+    private val unlock: suspend () -> Boolean,
     private val onPinned: (String) -> Unit,
 ) {
     val id get() = entry.id
-    private val _state = MutableStateFlow(ConnSnapshot())
+    private val _state = MutableStateFlow(ConnSnapshot(usesLegacyKey = store.needsKeySwitch(entry.id)))
     val state: StateFlow<ConnSnapshot> = _state.asStateFlow()
 
     @Volatile var machine: Machine? = null
@@ -67,6 +74,7 @@ class MachineConn(
     private var keepSeq = HashMap<String, Long>()
     @Volatile private var wanted = false
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val keyRetry = MutableStateFlow(0L)
 
     init {
         scope.launch { for (f in inbox) runCatching(f).onFailure { Log.w(TAG, "event", it) } }
@@ -104,10 +112,29 @@ class MachineConn(
     fun verify() {
         val m = machine
         if (m == null) {
-            kick()
+            if (_state.value.status != ConnStatus.KeyLocked && _state.value.status != ConnStatus.KeyUnavailable) kick()
             return
         }
         scope.launch { m.ping(4_000u) }
+    }
+
+    /** Retry after an activity resumes or a user unlocks the device key. */
+    internal fun retryKey() {
+        if (_state.value.status == ConnStatus.KeyLocked || _state.value.status == ConnStatus.KeyUnavailable) {
+            keyRetry.update { it + 1 }
+        }
+    }
+
+    /** Keep the live SSH session while the core verifies and installs the new identity. */
+    internal suspend fun switchKey(): Boolean {
+        if (!_state.value.usesLegacyKey) return true
+        val live = machine ?: return false
+        store.deviceKey.probe()
+        val oldPublicKey = store.beginKeySwitch(entry) ?: return true
+        live.switchKey(store.deviceKey, oldPublicKey)
+        store.finishKeySwitch(entry)
+        _state.update { it.copy(usesLegacyKey = false) }
+        return true
     }
 
     fun acceptHostKey(fp: String) {
@@ -124,17 +151,27 @@ class MachineConn(
                     host = entry.host,
                     port = entry.port.toUShort(),
                     user = entry.user,
-                    privateKeyOpenssh = privateKey(),
                     pinnedHostKey = entry.pinnedHostKey,
                     clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
                 ),
                 Listener(disconnected),
             )
             try {
-                val info = m.connect()
+                val legacy = withContext(Dispatchers.IO) {
+                    store.deviceKey.probe()
+                    store.legacyPrivateKey()
+                }
+                val info = m.connect(store.deviceKey, legacy)
+                val usesLegacy = withContext(Dispatchers.IO) {
+                    runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
+                        .onFailure { Log.w(TAG, "Cannot save SSH key migration progress", it) }
+                        .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
+                }
                 machine = m
                 backoff = 1_000L
-                _state.update { it.copy(status = ConnStatus.Online(info), localCoreId = info.coreId) }
+                _state.update {
+                    it.copy(status = ConnStatus.Online(info), usesLegacyKey = usesLegacy, localCoreId = info.coreId)
+                }
                 if (info.keepdAvailable) refreshKeep()
                 refreshDoc(info.coreId, null)
                 val reason = disconnected.receive()
@@ -151,6 +188,14 @@ class MachineConn(
                 _state.update { it.copy(status = ConnStatus.HostKeyChanged(e.expected, e.actual)) }
                 wanted = false
                 return
+            } catch (_: CoreException.KeyLocked) {
+                val retry = keyRetry.value
+                _state.update { it.copy(status = ConnStatus.KeyLocked) }
+                if (!unlock()) keyRetry.first { it != retry }
+            } catch (_: CoreException.KeyUnavailable) {
+                val retry = keyRetry.value
+                _state.update { it.copy(status = ConnStatus.KeyUnavailable) }
+                keyRetry.first { it != retry }
             } catch (e: CoreException) {
                 machine = null
                 m.disconnect()

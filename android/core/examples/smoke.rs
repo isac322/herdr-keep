@@ -1,5 +1,5 @@
 //! End-to-end smoke test against a real machine:
-//! `KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=2222 KEEP_SMOKE_KEY=path cargo run --example smoke`
+//! `KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=2222 KEEP_SMOKE_KEY=path-to-p256-key cargo run --example smoke`
 //!
 //! Pins the host key on first contact, starts a shell terminal, attaches,
 //! types Korean text, checks the screen, then kills the terminal.
@@ -9,6 +9,38 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use keep_mobile_core::*;
+use russh::keys::signature::Signer;
+use russh::keys::ssh_encoding::{Decode, Decoder};
+use russh::keys::ssh_key::Signature;
+use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, decode_secret_key};
+
+struct FileSigner(PrivateKey);
+
+fn other(error: impl std::fmt::Display) -> CoreError {
+    CoreError::Other {
+        detail: error.to_string(),
+    }
+}
+
+impl KeySigner for FileSigner {
+    fn public_key_openssh(&self) -> Result<String, CoreError> {
+        self.0.public_key().to_openssh().map_err(other)
+    }
+
+    fn sign(&self, data: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+        // The smoke uses a P-256 file key to mimic Android's DER output.
+        let sig: Signature = self.0.try_sign(&data).map_err(other)?;
+        let mut reader = Decoder::new(sig.as_bytes()).map_err(other)?;
+        let r = Vec::<u8>::decode(&mut reader).map_err(other)?;
+        let s = Vec::<u8>::decode(&mut reader).map_err(other)?;
+        reader.finish(()).map_err(other)?;
+        let mut der = vec![0x30, (4 + r.len() + s.len()) as u8, 0x02, r.len() as u8];
+        der.extend(r);
+        der.extend([0x02, s.len() as u8]);
+        der.extend(s);
+        Ok(der)
+    }
+}
 
 struct L;
 impl MachineListener for L {
@@ -43,19 +75,30 @@ impl TerminalListener for T {
 fn main() {
     init_core();
     let env = |k: &str| std::env::var(k).expect(k);
-    let key = std::fs::read_to_string(env("KEEP_SMOKE_KEY")).unwrap();
+    let key = decode_secret_key(
+        &std::fs::read_to_string(env("KEEP_SMOKE_KEY")).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        key.algorithm(),
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256
+        },
+        "KEEP_SMOKE_KEY must be an ECDSA P-256 key"
+    );
+    let signer = Arc::new(FileSigner(key));
     let mut cfg = MachineConfig {
         host: env("KEEP_SMOKE_HOST"),
         port: env("KEEP_SMOKE_PORT").parse().unwrap(),
         user: std::env::var("USER").unwrap(),
-        private_key_openssh: key,
         pinned_host_key: None,
         client_version: "smoke".into(),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {
         let m = Machine::new(cfg.clone(), Arc::new(L));
-        let fp = match m.clone().connect().await {
+        let fp = match m.clone().connect(signer.clone(), None).await {
             Err(CoreError::HostKeyUnknown { fingerprint }) => fingerprint,
             other => panic!(
                 "expected HostKeyUnknown, got {:?}",
@@ -65,7 +108,7 @@ fn main() {
         println!("pinning {fp}");
         cfg.pinned_host_key = Some(fp);
         let m = Machine::new(cfg, Arc::new(L));
-        let info = m.clone().connect().await.unwrap();
+        let info = m.clone().connect(signer, None).await.unwrap();
         println!(
             "core {} {} keepd={} {:?} {:?}",
             info.core_name,

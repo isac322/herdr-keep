@@ -995,7 +995,6 @@ dependencies = [
  "alacritty_terminal",
  "android_logger",
  "anyhow",
- "getrandom 0.4.4",
  "log",
  "russh",
  "serde_json",

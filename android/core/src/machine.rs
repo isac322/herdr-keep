@@ -11,14 +11,13 @@ use crate::hc::{Hc, StreamMsg};
 use crate::keepd::Keepd;
 use crate::ssh::{self, SshHandle, Target};
 use crate::term::{AttachStream, TermTheme, TerminalListener, TerminalSession};
-use crate::{CoreError, runtime};
+use crate::{CoreError, KeySigner, runtime};
 
 #[derive(uniffi::Record, Clone)]
 pub struct MachineConfig {
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub private_key_openssh: String,
     /// `SHA256:…` fingerprint accepted earlier; None on first contact.
     pub pinned_host_key: Option<String>,
     pub client_version: String,
@@ -27,6 +26,7 @@ pub struct MachineConfig {
 #[derive(uniffi::Record)]
 pub struct ConnectInfo {
     pub host_key_fingerprint: String,
+    pub used_legacy_key: bool,
     pub core_id: String,
     pub core_name: String,
     pub core_version: String,
@@ -102,6 +102,15 @@ fn command_variants(cmd: &str) -> Vec<String> {
 const RPC_TIMEOUT: Duration = Duration::from_secs(45);
 
 impl Machine {
+    fn target(&self) -> Target<'_> {
+        Target {
+            host: &self.cfg.host,
+            port: self.cfg.port,
+            user: &self.cfg.user,
+            pinned_host_key: self.cfg.pinned_host_key.as_deref(),
+        }
+    }
+
     async fn open_hc(&self, ssh: &SshHandle, down: Arc<AtomicBool>) -> Result<Arc<Hc>, CoreError> {
         let mut last = CoreError::Unavailable {
             detail: "herdr-core (hc) not found on this machine".into(),
@@ -251,16 +260,15 @@ impl Machine {
 
     /// Dial, authenticate, open herdr-core (required) and herdr-keepd (optional),
     /// and start the herdr-core event subscription.
-    pub async fn connect(self: Arc<Self>) -> Result<ConnectInfo, CoreError> {
+    pub async fn connect(
+        self: Arc<Self>,
+        signer: Arc<dyn KeySigner>,
+        legacy_private_key: Option<String>,
+    ) -> Result<ConnectInfo, CoreError> {
         on_rt(async move {
-            let (ssh, fp) = ssh::connect(Target {
-                host: &self.cfg.host,
-                port: self.cfg.port,
-                user: &self.cfg.user,
-                private_key: &self.cfg.private_key_openssh,
-                pinned_host_key: self.cfg.pinned_host_key.as_deref(),
-            })
-            .await?;
+            let (ssh, fp, used_legacy_key) =
+                ssh::connect(self.target(), signer, legacy_private_key.as_deref()).await?;
+            drop(legacy_private_key);
             let ssh = Arc::new(ssh);
             self.down.store(false, Ordering::SeqCst);
             let hc = self.open_hc(&ssh, self.down.clone()).await?;
@@ -272,6 +280,7 @@ impl Machine {
             let core = hc.hello.get("core").cloned().unwrap_or(Value::Null);
             let info = ConnectInfo {
                 host_key_fingerprint: fp,
+                used_legacy_key,
                 core_id: core
                     .get("id")
                     .and_then(Value::as_str)
@@ -309,6 +318,19 @@ impl Machine {
             });
             self.subscribe_events(&hc).await?;
             Ok(info)
+        })
+        .await
+    }
+
+    /// Replace the pre-upgrade key without interrupting the live session.
+    pub async fn switch_key(
+        self: Arc<Self>,
+        signer: Arc<dyn KeySigner>,
+        legacy_public_key: String,
+    ) -> Result<(), CoreError> {
+        on_rt(async move {
+            let (_, _, live) = self.current().await?;
+            ssh::switch_key(&live, self.target(), signer, &legacy_public_key).await
         })
         .await
     }

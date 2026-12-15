@@ -1,0 +1,30 @@
+<resources>
+    <string name="bio_unlock_title">잠금을 해제하고 Keep 연결</string>
+    <string name="bio_unlock_subtitle">지문이나 화면 잠금으로 SSH 키의 잠금을 해제하세요.</string>
+    <string name="bio_key_protection">지문이나 화면 잠금으로 이 키를 보호합니다. 잠금 해제는 5분간 유지됩니다.</string>
+    <string name="bio_key_locked">잠김</string>
+    <string name="bio_key_locked_help">머신에 연결하려면 SSH 키의 잠금을 해제하세요.</string>
+    <string name="bio_unlock_action">잠금 해제</string>
+    <string name="bio_key_unavailable">SSH 키를 사용할 수 없음</string>
+    <string name="bio_key_unavailable_help">기기에 화면 잠금이 설정되어 있는지 확인한 뒤 다시 시도하세요.</string>
+    <string name="bio_key_loading">SSH 키를 불러오는 중…</string>
+    <string name="bio_key_retry">다시 시도</string>
+    <string name="bio_uses_old_key">이전 SSH 키 사용 중</string>
+    <string name="bio_switch_key">지문 키로 전환</string>
+    <string name="bio_switch_all">모두 지문 키로 전환</string>
+    <string name="bio_switch_help">새 키로 연결을 확인한 다음 각 머신에서 이전 키를 삭제합니다.</string>
+    <string name="bio_switch_in_progress">키를 전환하는 중…</string>
+    <string name="bio_switch_locked">전환을 완료하려면 SSH 키의 잠금을 해제하세요.</string>
+    <string name="bio_switch_offline">먼저 이 머신에 연결하세요.</string>
+    <string name="bio_switch_failed">키를 전환하지 못했습니다. ~/.ssh/authorized_keys를 확인한 뒤 다시 시도하세요.</string>
+    <string name="bio_unlock_notification">다시 연결하려면 Keep 잠금 해제</string>
+    <string name="bio_key_storage_strongbox">StrongBox에 저장됨</string>
+    <string name="bio_key_storage_hardware">보안 하드웨어에 저장됨</string>
+    <string name="bio_key_storage_software">Android Keystore에 저장됨 (소프트웨어)</string>
+    <string name="bio_key_storage_software_note">이 키에 사용할 수 있는 보안 하드웨어가 없습니다.</string>
+    <string name="bio_key_storage_unknown">Android Keystore 보안 수준을 알 수 없음</string>
+    <string name="bio_unlock_credential_subtitle">SSH 키의 잠금을 해제하려면 화면 잠금을 확인하세요.</string>
+    <string name="bio_key_protection_credential">화면 잠금으로 이 키를 보호합니다. 잠금 해제는 5분간 유지됩니다.</string>
+    <string name="bio_key_reset_pending">화면 잠금이 변경되었습니다. 새 키를 만들려면 화면 잠금 설정을 확인한 뒤 다시 시도하세요.</string>
+    <string name="bio_key_reset_complete">화면 잠금이 변경되어 Keep이 새 키를 만들었습니다. 각 머신에 새 키를 다시 추가하세요.</string>
+</resources>

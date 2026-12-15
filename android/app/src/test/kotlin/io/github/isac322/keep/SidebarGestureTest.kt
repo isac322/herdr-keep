@@ -7,6 +7,7 @@ import io.github.isac322.keep.ui.sidebar.SidebarRegion
 import io.github.isac322.keep.ui.sidebar.SidebarStart
 import io.github.isac322.keep.ui.sidebar.SidebarSwipe
 import io.github.isac322.keep.ui.sidebar.SwipePhase
+import io.github.isac322.keep.ui.sidebar.canResizeAt
 import io.github.isac322.keep.ui.sidebar.classifyStart
 import kotlin.math.sqrt
 import org.junit.Assert.assertEquals
@@ -19,26 +20,54 @@ class SidebarGestureTest {
         put("head", SidebarRegion.InboxHeader, SidebarRect(10f, 20f, 350f, 72f))
         put("input", SidebarRegion.InboxInput, SidebarRect(10f, 20f, 260f, 72f))
         put("inbox", SidebarRegion.InboxBody, SidebarRect(10f, 72f, 350f, 500f))
-        put("resize", SidebarRegion.ResizeStrip, SidebarRect(330f, 20f, 350f, 560f))
+        put("resize", SidebarRegion.ResizeStrip, SidebarRect(338f, 20f, 362f, 560f))
         put("leading", SidebarRegion.SessionHeaderLeading, SidebarRect(28f, 20f, 76f, 68f))
+        put("terminal", SidebarRegion.Terminal, SidebarRect(351f, 72f, 850f, 500f))
+        put("tabs", SidebarRegion.SessionControls, SidebarRect(351f, 72f, 600f, 120f))
+        put("inputBar", SidebarRegion.SessionControls, SidebarRect(351f, 500f, 850f, 560f))
     }
 
-    @Test fun firstDownResolvesNonOverlappingOwnersAtPixelBoundaries() {
+    @Test fun firstDownResolvesSwipeAtRegionBoundaries() {
         val hits = regions()
         fun start(x: Int, y: Int) = classifyStart(SidebarMode.WideOpen, hits, x.toFloat(), y.toFloat())
         assertEquals(SidebarStart.Ignore, start(259, 71))
         assertEquals(SidebarStart.Collapse, start(260, 71))
         assertEquals(SidebarStart.Collapse, start(259, 72))
-        assertEquals(SidebarStart.Collapse, start(329, 499))
-        assertEquals(SidebarStart.Resize, start(330, 499))
-        assertEquals(SidebarStart.Resize, start(349, 500))
-        assertEquals(SidebarStart.Ignore, start(350, 500))
-        assertEquals(SidebarStart.Ignore, start(351, 499))
+        assertEquals(SidebarStart.Collapse, start(349, 499))
+        assertEquals(SidebarStart.Ignore, start(350, 499))
+        assertEquals(SidebarStart.Collapse, start(351, 499))
+        assertEquals(SidebarStart.Ignore, start(351, 500))
         assertEquals(SidebarStart.Ignore, start(329, 500))
         assertEquals(SidebarStart.Ignore, start(9, 72))
     }
 
-    @Test fun onlyTheRegisteredLeadingAreaCanExpandOrGoBack() {
+    @Test fun resizeStripLeavesShortSwipesToThePaneOnEitherSide() {
+        val hits = regions()
+        fun resizeAt(x: Float) = canResizeAt(SidebarMode.WideOpen, hits, x, 250f)
+        assertFalse(resizeAt(337f))
+        assertTrue(resizeAt(338f))
+        assertTrue(resizeAt(350f))
+        assertTrue(resizeAt(361f))
+        assertFalse(resizeAt(362f))
+        assertFalse(canResizeAt(SidebarMode.WideCollapsed, hits, 351f, 250f))
+        for (x in listOf(349f, 351f)) {
+            val origin = classifyStart(SidebarMode.WideOpen, hits, x, 250f)
+            assertEquals(SidebarStart.Collapse, origin)
+            assertEquals(SwipePhase.Locked, swipe(origin).advance(-24f, 0f))
+        }
+    }
+
+    @Test fun terminalOverlayTabsAndInputDoNotStartASwipeOrResize() {
+        val hits = regions()
+        for (mode in SidebarMode.entries) {
+            assertEquals(SidebarStart.Ignore, classifyStart(mode, hits, 355f, 100f))
+            assertEquals(SidebarStart.Ignore, classifyStart(mode, hits, 355f, 510f))
+        }
+        assertFalse(canResizeAt(SidebarMode.WideOpen, hits, 355f, 100f))
+        assertFalse(canResizeAt(SidebarMode.WideOpen, hits, 355f, 510f))
+    }
+
+    @Test fun registeredLeadingAreaStillExpandsOrGoesBack() {
         val hits = regions()
         for ((mode, action) in listOf(SidebarMode.WideCollapsed to SidebarStart.Expand, SidebarMode.FoldedSession to SidebarStart.Back)) {
             assertEquals(SidebarStart.Ignore, classifyStart(mode, hits, 27f, 20f))
@@ -109,12 +138,61 @@ class SidebarGestureTest {
         assertTrue(back.settles(55f, 0f, 0f, 0L))
     }
 
-    @Test fun terminalOriginCannotBecomeASwipeAfterCrossingTheHeaderOrStrip() {
-        val firstDown = classifyStart(SidebarMode.WideOpen, regions(), 420f, 250f)
+    @Test fun wideOpenTerminalTracksLeftwardCollapse() {
+        val origin = classifyStart(SidebarMode.WideOpen, regions(), 420f, 250f)
+        assertEquals(SidebarStart.Collapse, origin)
+        val gesture = swipe(origin)
+        assertEquals(SwipePhase.Locked, gesture.advance(-24f, 0f))
+        assertEquals(24f, gesture.visualDistance(-24f), 0f)
+        assertEquals(340f, gesture.visualDistance(-360f), 0f)
+        assertTrue(gesture.settles(-88f, 0f, 0f, 0L))
+    }
+
+    @Test fun wideCollapsedTerminalTracksRightwardExpansion() {
+        val origin = classifyStart(SidebarMode.WideCollapsed, regions(), 420f, 250f)
+        assertEquals(SidebarStart.Expand, origin)
+        val gesture = swipe(origin)
+        assertEquals(SwipePhase.Locked, gesture.advance(24f, 0f))
+        assertEquals(24f, gesture.visualDistance(24f), 0f)
+        assertEquals(340f, gesture.visualDistance(360f), 0f)
+        assertTrue(gesture.settles(88f, 0f, 0f, 0L))
+    }
+
+    @Test fun foldedSessionTerminalTracksRightwardBack() {
+        val origin = classifyStart(SidebarMode.FoldedSession, regions(), 420f, 250f)
+        assertEquals(SidebarStart.Back, origin)
+        val gesture = swipe(origin, panelWidth = 500f)
+        assertEquals(SwipePhase.Locked, gesture.advance(24f, 0f))
+        assertEquals(24f, gesture.visualDistance(24f), 0f)
+        assertEquals(500f, gesture.visualDistance(520f), 0f)
+        assertTrue(gesture.settles(88f, 0f, 0f, 0L))
+    }
+
+    @Test fun oppositeDirectionAbandonsTerminalSwipe() {
+        for (mode in listOf(SidebarMode.WideOpen, SidebarMode.WideCollapsed, SidebarMode.FoldedSession)) {
+            val origin = classifyStart(mode, regions(), 420f, 250f)
+            val gesture = swipe(origin)
+            assertEquals(SwipePhase.Abandoned, gesture.advance(-origin.direction * 24f, 0f))
+            assertEquals(SwipePhase.Abandoned, gesture.advance(origin.direction * 100f, 0f))
+        }
+    }
+
+    @Test fun verticalDragAbandonsTerminalSwipe() {
+        for (mode in listOf(SidebarMode.WideOpen, SidebarMode.WideCollapsed, SidebarMode.FoldedSession)) {
+            val origin = classifyStart(mode, regions(), 420f, 250f)
+            val gesture = swipe(origin)
+            assertEquals(SwipePhase.Pending, gesture.advance(origin.direction * 5f, 8f))
+            assertEquals(SwipePhase.Abandoned, gesture.advance(origin.direction * 5f, 24f))
+            assertEquals(SwipePhase.Abandoned, gesture.advance(origin.direction * 100f, 24f))
+        }
+    }
+
+    @Test fun crossingTheTerminalDoesNotChangeAnUnregisteredOrigin() {
+        val firstDown = classifyStart(SidebarMode.WideOpen, regions(), 420f, 42f)
         val gesture = swipe(firstDown)
-        assertEquals(SwipePhase.Abandoned, gesture.advance(-160f, 0f))
-        assertEquals(SwipePhase.Abandoned, gesture.advance(-340f, -220f, secondPointer = true))
+        assertEquals(SwipePhase.Abandoned, gesture.advance(-160f, 208f))
         assertFalse(gesture.settles(-340f, -10_000f, 0f, 0L))
+        assertEquals(SidebarStart.Ignore, classifyStart(SidebarMode.FoldedInbox, regions(), 420f, 250f))
     }
 
     private fun swipe(

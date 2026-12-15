@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,12 +39,13 @@ import io.github.isac322.keep.ui.sidebar.sidebarMetrics
 import io.github.isac322.keep.ui.sidebar.sidebarRow
 
 @Composable
-fun ArchivedScreen(app: KeepApp, onBack: () -> Unit) {
+fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) {
     val state by app.hub.state.collectAsState()
     val settings by app.store.settings.collectAsState()
     val assets = rememberSidebarAssets()
     val wording = rememberSidebarWording()
     val metrics = sidebarMetrics()
+    val motion = LocalKeepMotion.current
     val context = LocalContext.current
     val clock = rememberSidebarClock(seconds = false)
     var result by remember { mutableStateOf<SidebarResult?>(null) }
@@ -60,26 +62,34 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit) {
         }
     }
     Column(Modifier.fillMaxSize().background(K.chrome)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = metrics.control), verticalAlignment = Alignment.CenterVertically) {
-            KIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.sb_back), onBack, target = 48.dp)
-            SidebarText(stringResource(R.string.sb_archived_threads), size = 18.sp, weight = FontWeight.SemiBold,
-                modifier = Modifier.padding(end = 8.dp))
+        if (!embedded) {
+            Row(Modifier.fillMaxWidth().heightIn(min = metrics.control), verticalAlignment = Alignment.CenterVertically) {
+                KIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.sb_back), onBack, target = 48.dp)
+                SidebarText(stringResource(R.string.sb_archived_threads), size = 18.sp, weight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(end = 8.dp))
+            }
+            Divider()
         }
-        Divider()
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-            if (rows.isEmpty()) item { SidebarNote(stringResource(R.string.sb_archived_empty), 72.dp) }
-            items(rows, key = { it.session.key }) { row ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        ThreadRow(row, false, settings, metrics, clock, app.hub, assets, resizeStrip = false,
-                            onOpen = null, onAction = dispatch)
-                    }
-                    KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),
-                        { dispatch(row.session, ThreadAction.Restore) }, target = 48.dp)
-                    KIcon(Icons.Default.DeleteOutline, stringResource(R.string.sb_delete_named, row.title),
-                        { dispatch(row.session, ThreadAction.Delete) }, tint = K.error, target = 48.dp)
+            if (rows.isEmpty()) item(key = "archive-empty") {
+                Box(motion.item(this)) {
+                    SidebarNote(stringResource(R.string.sb_archived_empty), 72.dp)
                 }
-                Divider()
+            }
+            items(rows, key = { it.session.key }) { row ->
+                Column(motion.item(this).fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            ThreadRow(row, false, settings, metrics, clock, app.hub, assets, resizeStrip = false,
+                                onOpen = null, onAction = dispatch)
+                        }
+                        KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),
+                            { dispatch(row.session, ThreadAction.Restore) }, target = 48.dp)
+                        KIcon(Icons.Default.DeleteOutline, stringResource(R.string.sb_delete_named, row.title),
+                            { dispatch(row.session, ThreadAction.Delete) }, tint = K.error, target = 48.dp)
+                    }
+                    Divider()
+                }
             }
         }
         result?.let { feedback -> SidebarResultStrip(feedback, onDismiss = { result = null }, onUndo = {

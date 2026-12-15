@@ -36,7 +36,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,33 +53,63 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
+import io.github.isac322.keep.data.ConnSnapshot
 import io.github.isac322.keep.data.ConnStatus
+import io.github.isac322.keep.data.DeviceKeyInfo
+import io.github.isac322.keep.data.DeviceKeySecurity
+import io.github.isac322.keep.data.KeySwitchIssue
 import io.github.isac322.keep.data.MachineEntry
 import io.github.isac322.keep.notify.WatchService
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
-fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?) {
+fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = false) {
     val entries by app.store.machines.collectAsState()
     val hub by app.hub.state.collectAsState()
+    val switches by app.hub.keySwitch.collectAsState()
     var editing by remember { mutableStateOf<MachineEntry?>(null) }
     var adding by remember { mutableStateOf(entries.isEmpty()) }
+    val views = remember(hub.machines) { hub.machines.associateBy { it.entry.id } }
+    val oldKeys = remember(hub.machines) { hub.machines.filter { it.snap.usesLegacyKey } }
 
     Column(Modifier.fillMaxSize().background(K.canvas)) {
-        KeepPageHeader(stringResource(R.string.mc_title), onBack) {
-            IconButton(onClick = { adding = true; editing = null }) {
-                Icon(Icons.Default.Add, stringResource(R.string.mc_add), tint = K.fg)
+        if (!embedded) {
+            KeepPageHeader(stringResource(R.string.mc_title), onBack) {
+                IconButton(onClick = { adding = true; editing = null }) {
+                    Icon(Icons.Default.Add, stringResource(R.string.mc_add), tint = K.fg)
+                }
             }
         }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).wrapContentWidth()
                 .widthIn(max = 640.dp).padding(16.dp),
         ) {
+            if (embedded && !adding && editing == null) {
+                KButton(stringResource(R.string.mc_add), { adding = true }, Modifier.align(Alignment.End), icon = Icons.Default.Add)
+                Spacer(Modifier.height(12.dp))
+            }
             PhoneKeyCard(app)
             Spacer(Modifier.height(20.dp))
+            if (oldKeys.isNotEmpty()) {
+                Text(stringResource(R.string.bio_switch_help), color = K.muted, fontSize = 13.sp)
+                KButton(
+                    stringResource(R.string.bio_switch_all),
+                    { app.hub.switchMachineKeys(oldKeys.map { it.entry.id }) },
+                    Modifier.padding(top = 4.dp),
+                    tone = Tone.Quiet,
+                    enabled = switches.pending.isEmpty() && oldKeys.any { it.snap.status is ConnStatus.Online },
+                )
+                Spacer(Modifier.height(12.dp))
+            }
             for (e in entries) {
-                val st = hub.machines.firstOrNull { it.entry.id == e.id }?.snap?.status ?: ConnStatus.Idle
-                MachineCard(app, e, st, onEdit = { editing = e; adding = false })
+                MachineCard(
+                    app, e, views[e.id]?.snap, switches.issues[e.id], e.id in switches.pending,
+                    canSwitch = switches.pending.isEmpty(),
+                    onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
+                    onEdit = { editing = e; adding = false },
+                )
                 Spacer(Modifier.height(12.dp))
             }
             if (adding || editing != null) {
@@ -101,43 +133,96 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?) {
 @Composable
 private fun PhoneKeyCard(app: KeepApp) {
     val ctx = LocalContext.current
-    val result = remember { runCatching { app.store.publicKey() } }
-    val key = result.getOrElse { stringResource(R.string.mc_key_error, it.message.orEmpty()) }
+    val deviceKey = app.store.deviceKey
+    val generation by deviceKey.generation.collectAsState()
+    var retry by remember { mutableIntStateOf(0) }
+    val result by produceState<Result<DeviceKeyInfo>?>(null, deviceKey, retry, generation) {
+        value = null
+        value = withContext(Dispatchers.IO) { runCatching { deviceKey.publicKeyInfo() } }
+    }
+    val keyInfo = result?.getOrNull()?.takeIf { it.generation == generation }
     val publicKeyLabel = stringResource(R.string.mc_public_key)
     val shareLabel = stringResource(R.string.mc_share_key)
     Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp)) {
         Text(stringResource(R.string.mc_ssh_key), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
-        Text(stringResource(R.string.mc_ssh_key_help), color = K.muted, fontSize = 13.sp)
-        Spacer(Modifier.height(10.dp))
-        Text(
-            key,
-            color = K.fg,
-            fontFamily = Mono,
-            fontSize = 11.sp,
-            modifier = Modifier.fillMaxWidth().background(K.input).padding(10.dp).semantics { contentDescription = publicKeyLabel },
-        )
-        Spacer(Modifier.height(10.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            KButton(stringResource(R.string.mc_copy), {
-                ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(publicKeyLabel, key))
-            }, modifier = Modifier.heightIn(min = 48.dp), icon = Icons.Default.ContentCopy)
-            KButton(stringResource(R.string.mc_copy_install_command), {
-                val cmd = "mkdir -p ~/.ssh && echo '$key' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-                ctx.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.mc_install_command), cmd))
-            }, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
-            IconButton(onClick = {
-                ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, key), shareLabel))
-            }) {
-                Icon(Icons.Default.Share, shareLabel, tint = K.muted)
+        val protection = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            R.string.bio_key_protection_credential
+        } else {
+            R.string.bio_key_protection
+        }
+        Text(stringResource(protection), color = K.muted, fontSize = 13.sp)
+        if (keyInfo == null) {
+            Spacer(Modifier.height(10.dp))
+            if (result?.isFailure != true) {
+                Text(stringResource(R.string.bio_key_loading), color = K.muted, fontSize = 13.sp)
+            } else {
+                val help = if (generation != 0L) R.string.bio_key_reset_pending else R.string.bio_key_unavailable_help
+                Text(stringResource(help), color = K.error, fontSize = 13.sp)
+                KButton(stringResource(R.string.bio_key_retry), { retry++; app.hub.retryKeys() }, tone = Tone.Quiet)
+            }
+        } else {
+            val key = keyInfo.openssh
+            val software = keyInfo.security == DeviceKeySecurity.Software
+            val storageLabel = when (keyInfo.security) {
+                DeviceKeySecurity.StrongBox -> R.string.bio_key_storage_strongbox
+                DeviceKeySecurity.TrustedEnvironment, DeviceKeySecurity.Hardware -> R.string.bio_key_storage_hardware
+                DeviceKeySecurity.Software -> R.string.bio_key_storage_software
+                DeviceKeySecurity.Unknown -> R.string.bio_key_storage_unknown
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(stringResource(storageLabel), color = if (software) K.blocked else K.muted, fontSize = 13.sp)
+            if (software) {
+                Text(stringResource(R.string.bio_key_storage_software_note), color = K.muted, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            if (keyInfo.generation != 0L) {
+                Text(stringResource(R.string.bio_key_reset_complete), color = K.blocked, fontSize = 13.sp)
+            } else {
+                Text(stringResource(R.string.mc_ssh_key_help), color = K.muted, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                key,
+                color = K.fg,
+                fontFamily = Mono,
+                fontSize = 11.sp,
+                modifier = Modifier.fillMaxWidth().background(K.input).padding(10.dp).semantics { contentDescription = publicKeyLabel },
+            )
+            Spacer(Modifier.height(10.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                KButton(stringResource(R.string.mc_copy), {
+                    ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(publicKeyLabel, key))
+                }, modifier = Modifier.heightIn(min = 48.dp), icon = Icons.Default.ContentCopy)
+                KButton(stringResource(R.string.mc_copy_install_command), {
+                    val file = "~/.ssh/authorized_keys"
+                    val cmd = "umask 077; mkdir -p ~/.ssh && " +
+                        "(grep -Fqx '$key' $file 2>/dev/null || printf '\\n%s\\n' '$key' >> $file) && chmod 600 $file"
+                    ctx.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.mc_install_command), cmd))
+                }, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet)
+                IconButton(onClick = {
+                    ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, key), shareLabel))
+                }) {
+                    Icon(Icons.Default.Share, shareLabel, tint = K.muted)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun MachineCard(app: KeepApp, e: MachineEntry, st: ConnStatus, onEdit: () -> Unit) {
+private fun MachineCard(
+    app: KeepApp,
+    e: MachineEntry,
+    snap: ConnSnapshot?,
+    issue: KeySwitchIssue?,
+    switching: Boolean,
+    canSwitch: Boolean,
+    onSwitch: () -> Unit,
+    onEdit: () -> Unit,
+) {
+    val st = snap?.status ?: ConnStatus.Idle
     Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).clickable(onClick = onEdit).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val (c, label) = when (st) {
@@ -145,6 +230,8 @@ private fun MachineCard(app: KeepApp, e: MachineEntry, st: ConnStatus, onEdit: (
                 is ConnStatus.Connecting -> K.working to R.string.mc_connecting
                 is ConnStatus.NeedsHostKey -> K.blocked to R.string.mc_confirm_host_key
                 is ConnStatus.HostKeyChanged -> K.error to R.string.mc_host_key_changed
+                ConnStatus.KeyLocked -> K.blocked to R.string.bio_key_locked
+                ConnStatus.KeyUnavailable -> K.error to R.string.bio_key_unavailable
                 is ConnStatus.Failed -> K.error to R.string.mc_offline
                 ConnStatus.Idle -> K.idle to R.string.mc_idle
             }
@@ -164,6 +251,16 @@ private fun MachineCard(app: KeepApp, e: MachineEntry, st: ConnStatus, onEdit: (
                     color = K.dim,
                     fontSize = 12.sp,
                 )
+            }
+            ConnStatus.KeyLocked -> {
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.bio_key_locked_help), color = K.muted, fontSize = 13.sp)
+                KButton(stringResource(R.string.bio_unlock_action), app.hub::unlockKey, tone = Tone.Primary)
+            }
+            ConnStatus.KeyUnavailable -> {
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.bio_key_unavailable_help), color = K.muted, fontSize = 13.sp)
+                KButton(stringResource(R.string.bio_key_retry), app.hub::retryKeys, tone = Tone.Quiet)
             }
             is ConnStatus.Failed -> {
                 Text(st.message, color = K.error, fontSize = 12.sp)
@@ -196,6 +293,24 @@ private fun MachineCard(app: KeepApp, e: MachineEntry, st: ConnStatus, onEdit: (
                 KButton(stringResource(R.string.mc_trust_new), { app.hub.conn(e.id)?.acceptHostKey(st.actual) }, tone = Tone.Danger)
             }
             else -> {}
+        }
+        if (snap?.usesLegacyKey == true) {
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.bio_uses_old_key), color = K.blocked, fontSize = 13.sp)
+            if (issue != null) {
+                val message = when (issue) {
+                    KeySwitchIssue.Locked -> R.string.bio_switch_locked
+                    KeySwitchIssue.Offline -> R.string.bio_switch_offline
+                    KeySwitchIssue.Failed -> R.string.bio_switch_failed
+                }
+                Text(stringResource(message), color = K.muted, fontSize = 13.sp)
+            }
+            KButton(
+                stringResource(if (switching) R.string.bio_switch_in_progress else R.string.bio_switch_key),
+                onSwitch,
+                tone = Tone.Quiet,
+                enabled = canSwitch && st is ConnStatus.Online,
+            )
         }
     }
 }

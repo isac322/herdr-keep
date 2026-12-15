@@ -2,7 +2,7 @@
 //!
 //! Everything that is protocol- or terminal-shaped lives here so a future iOS
 //! client can reuse it through the same UniFFI surface:
-//! - one SSH connection per machine (`russh`, Ed25519 keys, pinned host key),
+//! - one SSH connection per machine (`russh`, platform signer, pinned host key),
 //! - herdr-core over `hc connect` in framed mode (JSON-RPC, events, attach streams),
 //! - herdr-keepd v3 NDJSON over the daemon's Unix socket (direct-streamlocal),
 //! - a terminal engine (`alacritty_terminal`) that turns attach bytes into frames.
@@ -35,6 +35,10 @@ pub enum CoreError {
     HostKeyMismatch { expected: String, actual: String },
     #[error("authentication failed: {detail}")]
     Auth { detail: String },
+    #[error("unlock the device SSH key to connect")]
+    KeyLocked,
+    #[error("the device SSH key is unavailable")]
+    KeyUnavailable,
     #[error("connection failed: {detail}")]
     Connect { detail: String },
     /// A JSON-RPC or keepd error with its stable kind/code.
@@ -53,6 +57,12 @@ impl CoreError {
         CoreError::Other {
             detail: e.to_string(),
         }
+    }
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for CoreError {
+    fn from(_error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::KeyUnavailable
     }
 }
 
@@ -83,4 +93,4 @@ pub fn init_core() {
     let _ = runtime();
 }
 
-pub use keys::{KeyPair, generate_ed25519_key, public_key_of};
+pub use keys::{KeySigner, encode_device_public_key, legacy_public_key_of};

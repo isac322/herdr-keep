@@ -1,21 +1,19 @@
 package io.github.isac322.keep.data
 
+import android.app.Application
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
-import io.github.isac322.keep.core.generateEd25519Key
-import io.github.isac322.keep.core.publicKeyOf
+import android.util.Log
+import io.github.isac322.keep.core.CoreException
+import io.github.isac322.keep.core.legacyPublicKeyOf
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -84,15 +82,21 @@ data class Settings(
 )
 
 @Serializable
+private enum class KeyUse { Legacy, Switching, Device }
+
+@Serializable
 private data class Persisted(
     val machines: List<MachineEntry> = emptyList(),
     val settings: Settings = Settings(),
+    val machineKeys: Map<String, KeyUse> = emptyMap(),
 )
 
-/** Machines and settings in a JSON file; the SSH key encrypted with an Android Keystore key. */
+/** Machines, settings, and migration progress; the device SSH identity lives in Keystore. */
 class Store(context: Context) {
+    internal val application = context.applicationContext as Application
+    internal val deviceKey = DeviceKey(application)
     private val file = File(context.filesDir, "keep.json")
-    private val keyFile = File(context.filesDir, "id_ed25519.enc")
+    private val legacyKeyFile = File(context.filesDir, "id_ed25519.enc")
     private val state = MutableStateFlow(load())
 
     val machines: StateFlow<List<MachineEntry>> get() = _machines.asStateFlow()
@@ -104,67 +108,117 @@ class Store(context: Context) {
         json.decodeFromString(Persisted.serializer(), file.readText())
     }.getOrDefault(Persisted())
 
-    @Synchronized
     private fun save(p: Persisted) {
+        val tmp = File(file.path + ".tmp")
+        tmp.writeText(json.encodeToString(Persisted.serializer(), p))
+        if (!tmp.renameTo(file)) throw IOException("Could not save Keep settings")
         state.value = p
         _machines.value = p.machines
         _settings.value = p.settings
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(json.encodeToString(Persisted.serializer(), p))
-        tmp.renameTo(file)
     }
 
+    @Synchronized
     fun upsertMachine(m: MachineEntry) {
-        val list = state.value.machines.filterNot { it.id == m.id } + m
-        save(state.value.copy(machines = list.sortedBy { it.label.lowercase() }))
+        val current = state.value
+        val list = current.machines.filterNot { it.id == m.id } + m
+        val keys = if (current.machines.any { sameSshAccount(it, m) }) current.machineKeys else current.machineKeys - m.id
+        save(current.copy(machines = list.sortedBy { it.label.lowercase() }, machineKeys = keys))
     }
 
-    fun removeMachine(id: String) = save(state.value.copy(machines = state.value.machines.filterNot { it.id == id }))
+    @Synchronized
+    fun removeMachine(id: String) {
+        val current = state.value
+        if (current.machines.none { it.id == id }) return
+        save(current.copy(machines = current.machines.filterNot { it.id == id }, machineKeys = current.machineKeys - id))
+        retireUnusedLegacyKey(allowEmpty = true)
+    }
 
+    @Synchronized
     fun updateSettings(f: (Settings) -> Settings) = save(state.value.copy(settings = f(state.value.settings)))
 
-    // --- SSH identity ---------------------------------------------------------
-
-    private val alias = "keep-ssh-key-wrap"
-
-    private fun wrapKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        return gen.generateKey()
+    internal fun needsKeySwitch(id: String): Boolean = when (state.value.machineKeys[id]) {
+        KeyUse.Legacy, KeyUse.Switching -> true
+        else -> false
     }
 
-    private var cachedKey: String? = null
-
-    /** The phone's private key (OpenSSH PEM), generated on first use. */
+    /** A restored or damaged legacy file must not stop an otherwise valid device-key login. */
     @Synchronized
-    fun privateKey(): String {
-        cachedKey?.let { return it }
-        val key = if (keyFile.exists()) {
-            val blob = Base64.decode(keyFile.readText(), Base64.NO_WRAP)
-            val iv = blob.copyOfRange(0, 12)
-            val c = Cipher.getInstance("AES/GCM/NoPadding")
-            c.init(Cipher.DECRYPT_MODE, wrapKey(), GCMParameterSpec(128, iv))
-            String(c.doFinal(blob, 12, blob.size - 12))
-        } else {
-            val model = android.os.Build.MODEL.replace(' ', '-')
-            val kp = generateEd25519Key("keep-android@$model")
-            val c = Cipher.getInstance("AES/GCM/NoPadding")
-            c.init(Cipher.ENCRYPT_MODE, wrapKey())
-            val enc = c.iv + c.doFinal(kp.privateOpenssh.toByteArray())
-            keyFile.writeText(Base64.encodeToString(enc, Base64.NO_WRAP))
-            kp.privateOpenssh
-        }
-        cachedKey = key
-        return key
+    internal fun legacyPrivateKey(): String? {
+        if (!legacyKeyFile.isFile) return null
+        return runCatching { readLegacyPrivateKey() }.onFailure {
+            Log.w("KeepStore", "Cannot read the pre-upgrade SSH key", it)
+        }.getOrNull()
     }
 
-    fun publicKey(): String = publicKeyOf(privateKey())
+    @Synchronized
+    internal fun noteConnectionKey(entry: MachineEntry, usedLegacy: Boolean): Boolean {
+        val current = state.value
+        if (current.machines.none { sameSshAccount(it, entry) }) return usedLegacy
+        return when (current.machineKeys[entry.id]) {
+            KeyUse.Switching -> true // A verified login alone doesn't prove the old line was removed.
+            else -> {
+                rememberKeyUse(entry.id, if (usedLegacy) KeyUse.Legacy else KeyUse.Device)
+                if (!usedLegacy) retireUnusedLegacyKey()
+                usedLegacy
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun beginKeySwitch(entry: MachineEntry): String? {
+        if (!needsKeySwitch(entry.id) || state.value.machines.none { sameSshAccount(it, entry) }) return null
+        val legacy = legacyPrivateKey() ?: throw CoreException.KeyUnavailable()
+        val publicLine = legacyPublicKeyOf(legacy)
+        rememberKeyUse(entry.id, KeyUse.Switching)
+        return publicLine
+    }
+
+    @Synchronized
+    internal fun finishKeySwitch(entry: MachineEntry) {
+        if (state.value.machines.none { sameSshAccount(it, entry) }) return
+        rememberKeyUse(entry.id, KeyUse.Device)
+        retireUnusedLegacyKey()
+    }
+
+    private fun rememberKeyUse(id: String, key: KeyUse) {
+        val current = state.value
+        if (current.machineKeys[id] != key) save(current.copy(machineKeys = current.machineKeys + (id to key)))
+    }
+
+    @Synchronized
+    internal fun retireUnusedLegacyKey(allowEmpty: Boolean = false) {
+        val current = state.value
+        if (!allowEmpty && current.machines.isEmpty()) return
+        if (!legacyKeyFile.exists() || current.machines.any { current.machineKeys[it.id] != KeyUse.Device }) return
+        if (!legacyKeyFile.delete()) {
+            Log.w("KeepStore", "Cannot remove the unused pre-upgrade SSH key")
+            return
+        }
+        runCatching { legacyKeyStore().deleteEntry(LEGACY_WRAP_ALIAS) }.onFailure {
+            Log.w("KeepStore", "Cannot remove the unused pre-upgrade key wrapper", it)
+        }
+    }
+
+    private fun sameSshAccount(a: MachineEntry, b: MachineEntry): Boolean =
+        a.id == b.id && a.host == b.host && a.port == b.port && a.user == b.user && a.pinnedHostKey == b.pinnedHostKey
+
+    private fun readLegacyPrivateKey(): String {
+        val wrap = legacyKeyStore().getEntry(LEGACY_WRAP_ALIAS, null) as? KeyStore.SecretKeyEntry
+            ?: throw IOException("The pre-upgrade SSH key wrapper is missing")
+        val blob = Base64.decode(legacyKeyFile.readText(), Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, wrap.secretKey, GCMParameterSpec(128, blob, 0, 12))
+        val plain = cipher.doFinal(blob, 12, blob.size - 12)
+        return try {
+            plain.decodeToString()
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    private fun legacyKeyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    private companion object {
+        const val LEGACY_WRAP_ALIAS = "keep-ssh-key-wrap"
+    }
 }

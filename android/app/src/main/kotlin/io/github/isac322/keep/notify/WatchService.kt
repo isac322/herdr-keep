@@ -54,6 +54,8 @@ class WatchService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
         )
         val alerts = Alerts(this)
+        val notifications = getSystemService(NotificationManager::class.java)
+        var unlockNotice: String? = null
         scope.launch {
             combine(app.hub.state, app.store.settings, app.visibleSession, app.inForeground, configurationChanges) { s, set, vis, fg, _ ->
                 val locales = resources.configuration.locales
@@ -64,6 +66,19 @@ class WatchService : Service() {
                     channels(strings)
                 }
                 alerts.update(s.sessions, set.alertOnDone, if (fg) vis else null, strings)
+                val needsUnlock = !fg && s.machines.any { it.snap.status == ConnStatus.KeyLocked } &&
+                    (android.os.Build.VERSION.SDK_INT < 33 ||
+                        ContextCompat.checkSelfPermission(this@WatchService, Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED)
+                val notice = if (needsUnlock) strings.getString(R.string.bio_unlock_notification) else null
+                if (notice != unlockNotice) {
+                    if (notice == null) {
+                        notifications.cancel(UNLOCK_TAG, UNLOCK_ID)
+                    } else {
+                        notifications.notify(UNLOCK_TAG, UNLOCK_ID, unlockNotification(notice))
+                    }
+                    unlockNotice = notice
+                }
                 val online = s.machines.count { it.snap.status is ConnStatus.Online }
                 val need = s.sessions.count { it.needsYou }
                 val working = s.sessions.count { it.working && it.shelf.ordinal <= 1 }
@@ -73,7 +88,7 @@ class WatchService : Service() {
                     if (working > 0) append(" · ").append(strings.getString(R.string.nf_working_count, working))
                 }
             }.collect { text ->
-                getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing(strings, text))
+                notifications.notify(ONGOING_ID, ongoing(strings, text))
             }
         }
     }
@@ -87,8 +102,19 @@ class WatchService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        getSystemService(NotificationManager::class.java).cancel(UNLOCK_TAG, UNLOCK_ID)
         super.onDestroy()
     }
+
+    private fun unlockNotification(title: String): Notification =
+        NotificationCompat.Builder(this, CH_ALERT)
+            .setSmallIcon(R.drawable.ic_stat_keep)
+            .setContentTitle(title)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent(this, null))
+            .build()
 
     private fun ongoing(strings: Context, text: String): Notification =
         NotificationCompat.Builder(this, CH_ONGOING)
@@ -105,6 +131,8 @@ class WatchService : Service() {
         const val CH_ALERT = "keep.attention"
         const val CH_DONE = "keep.done"
         private const val ONGOING_ID = 1
+        private const val UNLOCK_TAG = "keep.ssh-key"
+        private const val UNLOCK_ID = 1
 
         fun channels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)

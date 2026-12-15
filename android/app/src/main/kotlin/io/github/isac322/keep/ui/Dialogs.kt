@@ -10,9 +10,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.HourglassDisabled
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.MarkEmailRead
+import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Snooze
+import androidx.compose.material.icons.filled.Unarchive
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.foundation.border
@@ -38,6 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
@@ -279,23 +300,28 @@ fun ConfirmDialog(
     )
 }
 
-enum class ThreadAction(@StringRes val label: Int, @StringRes internal val result: Int) {
-    Pin(R.string.sb_pin_thread, R.string.sb_pinned),
-    Unpin(R.string.sb_unpin_thread, R.string.sb_unpinned),
-    Snooze(R.string.sb_snooze_thread, R.string.sb_snoozed),
-    Wake(R.string.sb_wake_thread, R.string.sb_woken),
-    Settle(R.string.sb_settle_thread, R.string.sb_settled),
-    Unsettle(R.string.sb_unsettle_thread, R.string.sb_unsettled),
-    Archive(R.string.sb_archive, R.string.sb_archived),
-    Restore(R.string.sb_restore, R.string.sb_restored),
-    Delete(R.string.sb_delete, R.string.sb_deleted),
-    Rename(R.string.sb_rename_thread, R.string.sb_renamed),
-    DismissWoke(R.string.sb_dismiss_woke, R.string.sb_woke_dismissed),
-    AwaitChildren(R.string.sb_await_children, R.string.sb_awaiting_children),
-    StopAwaiting(R.string.sb_stop_awaiting, R.string.sb_stopped_awaiting),
-    MarkRead(R.string.sb_mark_read, R.string.sb_marked_read),
-    MarkUnread(R.string.sb_mark_unread, R.string.sb_marked_unread),
-    Unload(R.string.sb_unload, R.string.sb_unloaded),
+enum class ThreadAction(@StringRes val label: Int, @StringRes internal val result: Int, val icon: ImageVector) {
+    Pin(R.string.sb_pin_thread, R.string.sb_pinned, Icons.Filled.PushPin),
+    Unpin(R.string.sb_unpin_thread, R.string.sb_unpinned, Icons.Outlined.PushPin),
+    Snooze(R.string.sb_snooze_thread, R.string.sb_snoozed, Icons.Filled.Snooze),
+    Wake(R.string.sb_wake_thread, R.string.sb_woken, Icons.Filled.Alarm),
+    Settle(R.string.sb_settle_thread, R.string.sb_settled, Icons.Filled.DoneAll),
+    Unsettle(R.string.sb_unsettle_thread, R.string.sb_unsettled, Icons.AutoMirrored.Filled.Undo),
+    Archive(R.string.sb_archive, R.string.sb_archived, Icons.Filled.Archive),
+    Restore(R.string.sb_restore, R.string.sb_restored, Icons.Filled.Unarchive),
+    Delete(R.string.sb_delete, R.string.sb_deleted, Icons.Filled.Delete),
+    Rename(R.string.sb_rename_thread, R.string.sb_renamed, Icons.Filled.Edit),
+    DismissWoke(R.string.sb_dismiss_woke, R.string.sb_woke_dismissed, Icons.Filled.NotificationsOff),
+    AwaitChildren(R.string.sb_await_children, R.string.sb_awaiting_children, Icons.Filled.HourglassTop),
+    StopAwaiting(R.string.sb_stop_awaiting, R.string.sb_stopped_awaiting, Icons.Filled.HourglassDisabled),
+    MarkRead(R.string.sb_mark_read, R.string.sb_marked_read, Icons.Filled.MarkEmailRead),
+    MarkUnread(R.string.sb_mark_unread, R.string.sb_marked_unread, Icons.Filled.MarkEmailUnread),
+    Unload(R.string.sb_unload, R.string.sb_unloaded, Icons.Filled.PowerSettingsNew),
+}
+
+@Composable
+internal fun MenuIcon(icon: ImageVector, tint: Color = K.muted) {
+    Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = tint)
 }
 
 private val blockedOwnActivities = setOf("working", "pending_approval", "awaiting_input", "failed", "plan_ready")

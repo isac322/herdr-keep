@@ -1,6 +1,13 @@
 package io.github.isac322.keep.ui
 
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,13 +39,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
@@ -52,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -218,10 +229,19 @@ fun InboxScreen(
         InboxToolbar(query, model, ui, onAdd = { addingProject = true })
         Divider()
         SidebarBody(model, ui, allowDock, Modifier.weight(1f).fillMaxWidth().sidebarRegion(SidebarRegion.InboxBody))
-        result?.let { feedback ->
-            SidebarResultStrip(feedback, onDismiss = { result = null }, onUndo = {
-                result = null
-                feedback.undo?.let { (s, action) -> threadAction(s, action) }
+        val motion = LocalKeepMotion.current
+        val feedback = retainWhileExiting(result)
+        AnimatedVisibility(
+            visible = result != null,
+            enter = expandVertically(motion.timing(EnterMillis, EmphasizedDecelerate)) +
+                fadeIn(motion.timing(EnterMillis, EmphasizedDecelerate)),
+            exit = shrinkVertically(motion.timing(ExitMillis, EmphasizedAccelerate)) + fadeOut(motion.exitAlpha),
+        ) {
+            if (feedback != null) SidebarResultStrip(feedback, onDismiss = { result = null }, onUndo = {
+                if (result != null) {
+                    result = null
+                    feedback.undo?.let { (s, action) -> threadAction(s, action) }
+                }
             })
         }
         Divider()
@@ -368,13 +388,14 @@ private fun FilterPopup(model: SidebarModel, ui: SidebarUi) {
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }, shape = RectangleShape, containerColor = K.popover) {
             DropdownMenuItem(text = { SidebarText(stringResource(R.string.sb_all_projects), size = 14.sp) },
+                leadingIcon = { MenuIcon(Icons.Default.Apps) },
                 onClick = { expanded = false; ui.onFilter(null) }, trailingIcon = {
                     if (model.filter == null) Icon(Icons.Default.Check, null, tint = K.accentText)
                 })
             for (project in entries) {
                 val name = ui.wording.projectName(project)
                 DropdownMenuItem(text = { SidebarText(name, size = 14.sp) },
-                    leadingIcon = { ProjectMark(project, name, ui.settings, ui.hub, ui.assets) },
+                    leadingIcon = { MenuIcon(Icons.Default.Folder) },
                     trailingIcon = { if (model.filter == project.key) Icon(Icons.Default.Check, null, tint = K.accentText) },
                     onClick = { expanded = false; ui.onFilter(project.key) })
             }
@@ -386,10 +407,13 @@ private fun FilterPopup(model: SidebarModel, ui: SidebarUi) {
 private fun SidebarBody(model: SidebarModel, ui: SidebarUi, allowDock: Boolean, modifier: Modifier) {
     val list = rememberLazyListState()
     val density = LocalDensity.current
+    val motion = LocalKeepMotion.current
     BoxWithConstraints(modifier) {
         val height = maxHeight
         val allocations = remember(model, ui.metrics, density, height, allowDock) {
-            if (!allowDock || model.searchMode || model.dock.isEmpty()) null else with(density) {
+            if (!allowDock || model.searchMode) null
+            else if (model.dock.isEmpty()) emptyList()
+            else with(density) {
                 val firstTopRow = model.top.firstOrNull { it is SidebarItem.Thread }?.let { ui.metrics.item(it).roundToPx() } ?: 0
                 val headerSize = ui.metrics.control.roundToPx()
                 dockAllocation(
@@ -405,25 +429,29 @@ private fun SidebarBody(model: SidebarModel, ui: SidebarUi, allowDock: Boolean, 
         }
         if (allocations == null) {
             LazyColumn(Modifier.fillMaxSize(), state = list) {
-                items(model.top, key = { it.key }) { SidebarCell(it, ui) }
+                items(model.top, key = { it.key }) { SidebarCell(it, ui, motion.item(this)) }
                 for (shelf in model.dock) {
-                    item(key = shelf.header.key) { SidebarCell(shelf.header, ui) }
-                    items(shelf.body, key = { it.key }) { SidebarCell(it, ui) }
+                    item(key = shelf.header.key) { SidebarCell(shelf.header, ui, motion.item(this)) }
+                    items(shelf.body, key = { it.key }) { SidebarCell(it, ui, motion.item(this)) }
                 }
             }
         } else Column(Modifier.fillMaxSize()) {
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list) {
-                items(model.top, key = { it.key }) { SidebarCell(it, ui) }
+                items(model.top, key = { it.key }) { SidebarCell(it, ui, motion.item(this)) }
             }
-            Spacer(Modifier.fillMaxWidth().height(2.dp).background(K.border))
-            for ((i, shelf) in model.dock.withIndex()) {
-                androidx.compose.runtime.key(shelf.header.key) {
-                    SidebarCell(shelf.header, ui)
-                    if (allocations[i] > 0) {
-                        LazyColumn(Modifier.fillMaxWidth().height(with(density) { allocations[i].toDp() })) {
-                            items(shelf.body, key = { it.key }) { SidebarCell(it, ui) }
-                        }
-                    }
+            if (model.dock.isNotEmpty()) Spacer(Modifier.fillMaxWidth().height(2.dp).background(K.border))
+            for (shelf in SidebarShelf.entries) {
+                if (shelf == SidebarShelf.Attention) continue
+                key(shelf) {
+                    val index = model.dock.indexOfFirst { it.header.shelf == shelf }
+                    val dock = model.dock.getOrNull(index)
+                    DockViewport(
+                        header = dock?.header,
+                        body = dock?.body.orEmpty(),
+                        height = allocations.getOrNull(index) ?: 0,
+                        ui = ui,
+                        motion = motion,
+                    )
                 }
             }
         }
@@ -431,7 +459,36 @@ private fun SidebarBody(model: SidebarModel, ui: SidebarUi, allowDock: Boolean, 
 }
 
 @Composable
-private fun SidebarCell(item: SidebarItem, ui: SidebarUi) {
+private fun DockViewport(
+    header: SidebarItem.ShelfHeader?,
+    body: List<SidebarItem>,
+    height: Int,
+    ui: SidebarUi,
+    motion: KeepMotion,
+) {
+    val transition = updateTransition(height > 0, label = "Dock viewport")
+    // Let animateItem draw disappearing rows at their old size before dropping the viewport.
+    transition.animateFloat(transitionSpec = {
+        motion.timing(if (targetState) 0 else ExitMillis, EmphasizedAccelerate)
+    }, label = "Dock retention") { if (it) 1f else 0f }
+    val exiting = height == 0 && !motion.reduced && transition.currentState
+    val previousHeight = retainWhileExiting(height.takeIf { it > 0 }) ?: 0
+    val previousHeader = retainWhileExiting(header)
+    val shownHeader = header ?: previousHeader.takeIf { exiting }
+    if (shownHeader != null) SidebarCell(shownHeader, ui)
+    val viewport = with(LocalDensity.current) { (if (exiting) previousHeight else height).toDp() }
+    LazyColumn(Modifier.fillMaxWidth().height(viewport)) {
+        items(body, key = { it.key }) { SidebarCell(it, ui, motion.item(this)) }
+    }
+}
+
+@Composable
+private fun SidebarCell(item: SidebarItem, ui: SidebarUi, modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth()) { SidebarCellContent(item, ui) }
+}
+
+@Composable
+private fun SidebarCellContent(item: SidebarItem, ui: SidebarUi) {
     val height = ui.metrics.item(item)
     when (item) {
         is SidebarItem.Thread -> ThreadRow(item.row, item.row.session.key == ui.selected, ui.settings,
@@ -552,11 +609,14 @@ private fun ProjectHeading(item: SidebarItem.ProjectHeader, ui: SidebarUi) {
             KIcon(Icons.Default.MoreVert, stringResource(R.string.sb_project_actions), { menu = true }, tint = chrome, target = 48.dp)
             DropdownMenu(menu, onDismissRequest = { menu = false }, shape = RectangleShape, containerColor = K.popover) {
                 DropdownMenuItem(text = { SidebarText(stringResource(R.string.sb_open_project_home)) },
+                    leadingIcon = { MenuIcon(Icons.Default.FolderOpen) },
                     onClick = { menu = false; ui.openProject(project) })
                 DropdownMenuItem(text = { SidebarText(stringResource(R.string.sb_filter_active, name)) },
+                    leadingIcon = { MenuIcon(Icons.Default.FilterList) },
                     onClick = { menu = false; ui.onFilter(project.key) })
                 val registered = project.bindings.firstOrNull { it.registered && it.coreId in ui.activeCores }
                 if (registered != null) DropdownMenuItem(text = { SidebarText(stringResource(R.string.sb_rename_project)) },
+                    leadingIcon = { MenuIcon(Icons.Default.Edit) },
                     onClick = { menu = false; ui.onRenameProject(registered) })
             }
         }
@@ -714,6 +774,7 @@ private fun ProjectHomeSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddProjectSheet(hub: Hub, cores: List<CoreRoute>, onDismiss: () -> Unit, onAdded: () -> Unit) {
+    val motion = LocalKeepMotion.current
     var selection by rememberSaveable { mutableStateOf(cores.firstOrNull()?.coreId) }
     val target = cores.firstOrNull { it.coreId == selection } ?: cores.firstOrNull()
     var path by rememberSaveable(target?.coreId) { mutableStateOf("~") }
@@ -756,11 +817,15 @@ private fun AddProjectSheet(hub: Hub, cores: List<CoreRoute>, onDismiss: () -> U
                     KButton(target.machineName, { machineMenu = true }, modifier = Modifier.heightIn(min = 48.dp),
                         enabled = !saving && cores.size > 1, icon = Icons.Default.Computer)
                     DropdownMenu(machineMenu, onDismissRequest = { machineMenu = false }, shape = RectangleShape, containerColor = K.popover) {
-                        for (core in cores) DropdownMenuItem(text = { SidebarText(core.machineName) }, onClick = {
-                            selection = core.coreId
-                            machineMenu = false
-                            query.clearText()
-                        })
+                        for (core in cores) DropdownMenuItem(
+                            text = { SidebarText(core.machineName) },
+                            leadingIcon = { MenuIcon(Icons.Default.Computer) },
+                            onClick = {
+                                selection = core.coreId
+                                machineMenu = false
+                                query.clearText()
+                            },
+                        )
                     }
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -773,10 +838,12 @@ private fun AddProjectSheet(hub: Hub, cores: List<CoreRoute>, onDismiss: () -> U
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp).border(1.dp, K.border)) {
                     if (folders.isEmpty()) item(key = "empty") {
-                        SidebarNote(stringResource(if (loading) R.string.sb_loading_folders else R.string.sb_no_folders), 48.dp)
+                        Box(motion.item(this)) {
+                            SidebarNote(stringResource(if (loading) R.string.sb_loading_folders else R.string.sb_no_folders), 48.dp)
+                        }
                     }
                     items(folders, key = { it.path }) { folder ->
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !saving, role = Role.Button) {
+                        Row(motion.item(this).fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !saving, role = Role.Button) {
                             path = folder.path
                             query.clearText()
                         }.padding(horizontal = 10.dp),
@@ -788,7 +855,8 @@ private fun AddProjectSheet(hub: Hub, cores: List<CoreRoute>, onDismiss: () -> U
                     }
                     if (page?.hasMore == true && folders.isNotEmpty()) item(key = "more") {
                         KButton(stringResource(R.string.sb_show_more_folders), { offset = folders.size },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !loading && !saving, tone = Tone.Quiet)
+                            modifier = motion.item(this).fillMaxWidth().heightIn(min = 48.dp),
+                            enabled = !loading && !saving, tone = Tone.Quiet)
                     }
                 }
                 notice?.let { feedback ->

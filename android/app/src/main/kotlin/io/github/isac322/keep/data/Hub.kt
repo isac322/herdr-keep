@@ -1,12 +1,18 @@
 package io.github.isac322.keep.data
 
+import android.util.Log
+import io.github.isac322.keep.core.CoreException
+import io.github.isac322.keep.ui.BiometricGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -62,6 +68,12 @@ data class ProjectFavicon(val coreId: String, val path: String)
 
 internal class HubMachineUnavailable : IllegalStateException()
 
+internal enum class KeySwitchIssue { Locked, Offline, Failed }
+
+internal data class KeySwitchState(
+    val pending: Set<String> = emptySet(),
+    val issues: Map<String, KeySwitchIssue> = emptyMap(),
+)
 
 /** All machine connections, merged into one session list. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -71,9 +83,26 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     private val favicons = LinkedHashMap<ProjectFavicon, ByteArray>(16, 0.75f, true)
     private val faviconReads = mutableMapOf<ProjectFavicon, Deferred<ByteArray?>>()
     private var faviconBytes = 0
+    private val _keySwitch = MutableStateFlow(KeySwitchState())
+    internal val keySwitch = _keySwitch.asStateFlow()
+    private val biometricGate = BiometricGate(
+        store.application,
+        scope,
+        store.deviceKey::probe,
+        onResumed = ::retryKeys,
+        onUnlocked = ::retryKeys,
+    )
 
     init {
         scope.launch { store.machines.collect { entries -> sync(entries) } }
+        scope.launch(Dispatchers.IO) {
+            store.retireUnusedLegacyKey()
+            try {
+                store.deviceKey.publicKeyOpenssh()
+            } catch (_: CoreException.KeyUnavailable) {
+                // Machines shows recovery instructions if Android can't create or open the key.
+            }
+        }
     }
 
     @Synchronized
@@ -83,7 +112,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
             val existing = cur[e.id]
             if (existing == null || existing.entry != e) {
                 existing?.stop()
-                val c = MachineConn(e, store::privateKey, scope) { fp ->
+                val c = MachineConn(e, store, scope, unlock = { biometricGate.unlock() }) { fp ->
                     store.upsertMachine(e.copy(pinnedHostKey = fp))
                 }
                 cur[e.id] = c
@@ -97,6 +126,49 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     fun conn(id: String): MachineConn? = conns.value[id]
 
     fun verifyAll() = conns.value.values.forEach { it.verify() }
+
+    internal fun retryKeys() = conns.value.values.forEach { it.retryKey() }
+
+    internal fun unlockKey() {
+        scope.launch { biometricGate.unlock(explicit = true) }
+    }
+
+    internal fun switchMachineKeys(ids: List<String>) {
+        val current = _keySwitch.value
+        if (current.pending.isNotEmpty() || ids.isEmpty()) return
+        val pending = ids.toSet()
+        val previousIssues = current.issues - pending
+        if (!_keySwitch.compareAndSet(current, KeySwitchState(pending, previousIssues))) return
+        scope.launch(Dispatchers.IO) {
+            val issues = mutableMapOf<String, KeySwitchIssue>()
+            var unlockTried = false
+            try {
+                for (id in pending) {
+                    val conn = conns.value[id] ?: continue
+                    while (true) {
+                        try {
+                            if (!conn.switchKey()) issues[id] = KeySwitchIssue.Offline
+                            break
+                        } catch (_: CoreException.KeyLocked) {
+                            if (!unlockTried) {
+                                unlockTried = true
+                                if (biometricGate.unlock(explicit = true)) continue
+                            }
+                            issues[id] = KeySwitchIssue.Locked
+                            break
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Log.w("KeepHub", "Cannot switch SSH key for ${conn.entry.label}", e)
+                            issues[id] = KeySwitchIssue.Failed
+                            break
+                        }
+                    }
+                }
+            } finally {
+                _keySwitch.value = KeySwitchState(issues = previousIssues + issues)
+            }
+        }
+    }
 
     val state: StateFlow<HubState> = conns.flatMapLatest { map ->
         if (map.isEmpty()) {

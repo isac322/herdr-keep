@@ -4,6 +4,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandIn
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,8 +77,11 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.term.TerminalController
+import io.github.isac322.keep.ui.EmphasizedAccelerate
+import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.KButton
+import io.github.isac322.keep.ui.LocalKeepMotion
 import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.Tone
 
@@ -175,18 +184,17 @@ internal fun KeyBarStrip(
                 }
             }
         }
-        if (expanded) {
-            KeyBarOverflow(
-                layout.overflow, minOf(maxWidth, 420.dp), ctrl, alt, onKeyPress,
-                onEdit = onEdit?.let { edit -> { expanded = false; edit() } },
-                onClose = { expanded = false },
-            )
-        }
+        KeyBarOverflow(
+            expanded, layout.overflow, minOf(maxWidth, 420.dp), ctrl, alt, onKeyPress,
+            onEdit = onEdit?.let { edit -> { expanded = false; edit() } },
+            onClose = { expanded = false },
+        )
     }
 }
 
 @Composable
 private fun KeyBarOverflow(
+    expanded: Boolean,
     keys: List<KeyBarKey>,
     width: Dp,
     ctrl: Boolean,
@@ -195,47 +203,62 @@ private fun KeyBarOverflow(
     onEdit: (() -> Unit)?,
     onClose: () -> Unit,
 ) {
+    val visibility = remember { MutableTransitionState(false) }
+    visibility.targetState = expanded
+    if (!visibility.currentState && !visibility.targetState && visibility.isIdle) return
+
+    val motion = LocalKeepMotion.current
     // Non-modal so opening shortcuts won't steal an active terminal/composer IME.
     Popup(KeyBarPopupPosition, properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
-        Column(Modifier.width(width).heightIn(max = 320.dp).background(K.popover).border(1.dp, K.border)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(R.string.kb_more_keys),
-                    color = K.fg,
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f).padding(start = 12.dp),
-                )
-                val close = stringResource(R.string.kb_close_more)
-                Box(
-                    Modifier.size(48.dp).clickable(role = Role.Button, onClick = onClose)
-                        .semantics { contentDescription = close },
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Default.Close, null, tint = K.muted, modifier = Modifier.size(20.dp)) }
-            }
-            if (keys.isEmpty()) {
-                Text(
-                    stringResource(R.string.kb_no_overflow),
-                    color = K.muted,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                )
-            } else {
-                val columns = (width.value / 80f).toInt().coerceIn(1, 5)
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
-                    for (start in keys.indices step columns) {
-                        Row(Modifier.fillMaxWidth().height(48.dp)) {
-                            for (column in 0 until columns) {
-                                val i = start + column
-                                if (i < keys.size) key(keys[i].id) {
-                                    ShortcutTile(keys[i], Modifier.weight(1f), ctrl, alt, onKey)
-                                } else Spacer(Modifier.weight(1f))
+        AnimatedVisibility(
+            visibleState = visibility,
+            enter = fadeIn(motion.timing(200, EmphasizedDecelerate)) +
+                expandIn(motion.timing(200, EmphasizedDecelerate), expandFrom = Alignment.BottomEnd),
+            exit = fadeOut(motion.timing(150, EmphasizedAccelerate)) +
+                shrinkOut(motion.timing(150, EmphasizedAccelerate), shrinkTowards = Alignment.BottomEnd),
+        ) {
+            Column(Modifier.width(width).heightIn(max = 320.dp).background(K.popover).border(1.dp, K.border)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stringResource(R.string.kb_more_keys),
+                        color = K.fg,
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f).padding(start = 12.dp),
+                    )
+                    val close = stringResource(R.string.kb_close_more)
+                    Box(
+                        Modifier.size(48.dp).clickable(enabled = expanded, role = Role.Button, onClick = onClose)
+                            .semantics { contentDescription = close },
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(Icons.Default.Close, null, tint = K.muted, modifier = Modifier.size(20.dp)) }
+                }
+                if (keys.isEmpty()) {
+                    Text(
+                        stringResource(R.string.kb_no_overflow),
+                        color = K.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    )
+                } else {
+                    val columns = (width.value / 80f).toInt().coerceIn(1, 5)
+                    val send = onKey.takeIf { expanded }
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
+                        for (start in keys.indices step columns) {
+                            Row(Modifier.fillMaxWidth().height(48.dp)) {
+                                for (column in 0 until columns) {
+                                    val i = start + column
+                                    if (i < keys.size) key(keys[i].id) {
+                                        ShortcutTile(keys[i], Modifier.weight(1f), ctrl, alt, send)
+                                    } else Spacer(Modifier.weight(1f))
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (onEdit != null) {
-                KButton(stringResource(R.string.kb_edit), onEdit, Modifier.fillMaxWidth().heightIn(min = 48.dp), Tone.Quiet)
+                if (onEdit != null) {
+                    KButton(stringResource(R.string.kb_edit), onEdit, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        Tone.Quiet, enabled = expanded)
+                }
             }
         }
     }

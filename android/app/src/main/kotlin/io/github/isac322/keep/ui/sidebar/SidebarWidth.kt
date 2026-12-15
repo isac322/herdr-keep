@@ -5,6 +5,7 @@ import kotlin.math.floor
 object SidebarWidth {
     const val MIN_DP = 240
     const val MAX_DP = 480
+    internal const val RESIZE_HALF_DP = 12
 
     fun bounds(windowDp: Float): IntRange {
         // The divider and a 360dp session pane must fit beside the sidebar.

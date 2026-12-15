@@ -318,6 +318,26 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
     private val scroller = OverScroller(context)
     private var scrollAcc = 0f
     private var lastFlingY = 0
+    private var deferredScroll = 0f
+
+    internal enum class SidebarTouch { Idle, PendingSwipe, PendingResize, Claimed }
+
+    internal var longPressStarted = false
+        private set
+
+    internal var sidebarTouch = SidebarTouch.Idle
+        set(value) {
+            if (field == SidebarTouch.Idle) longPressStarted = false
+            field = value
+            when (value) {
+                SidebarTouch.Idle -> {
+                    if (deferredScroll != 0f) scrollBy(deferredScroll)
+                    deferredScroll = 0f
+                }
+                SidebarTouch.Claimed -> deferredScroll = 0f
+                else -> Unit
+            }
+        }
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
@@ -331,12 +351,19 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         }
 
         override fun onLongPress(e: MotionEvent) {
-            if (!scaling) sink.longPress()
+            if (scaling || sidebarTouch == SidebarTouch.PendingResize || sidebarTouch == SidebarTouch.Claimed) return
+            longPressStarted = true
+            sink.longPress()
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (scaling) return true
-            scrollBy(-dy)
+            // Until the sidebar decides, keep the detector's deltas without scrolling the PTY.
+            when (sidebarTouch) {
+                SidebarTouch.PendingSwipe, SidebarTouch.PendingResize -> deferredScroll -= dy
+                SidebarTouch.Idle -> scrollBy(-dy)
+                SidebarTouch.Claimed -> Unit
+            }
             return true
         }
 
@@ -388,7 +415,10 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scale.onTouchEvent(event)
         gestures.onTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) scrollAcc = 0f
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            scrollAcc = 0f
+            deferredScroll = 0f
+        }
         return true
     }
 

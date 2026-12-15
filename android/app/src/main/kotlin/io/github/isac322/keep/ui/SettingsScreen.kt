@@ -2,6 +2,8 @@ package io.github.isac322.keep.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -48,18 +52,21 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -69,6 +76,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
@@ -78,70 +87,63 @@ import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.notify.WatchService
 import io.github.isac322.keep.ui.keybar.KeyBarConfig
+import io.github.isac322.keep.ui.keybar.KeyBarEditorScreen
 import io.github.isac322.keep.ui.sidebar.SidebarWidth
 import kotlin.math.roundToInt
 
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     app: KeepApp,
+    selected: SettingsCategory?,
+    onSelect: (SettingsCategory?) -> Unit,
     onBack: () -> Unit,
-    onMachines: () -> Unit,
-    onKeyBar: () -> Unit,
-    onArchived: () -> Unit,
+    keyBarPreviewWidth: Dp?,
+    routeActive: Boolean,
 ) {
     val settings by app.store.settings.collectAsState()
     val context = LocalContext.current
     val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
-    var selectedName by rememberSaveable { mutableStateOf<String?>(null) }
-    val selected = selectedName?.let { SettingsCategory.valueOf(it) }
-    val showCategories: () -> Unit = { selectedName = null }
     val listScroll = rememberScrollState()
+    val motion = LocalKeepMotion.current
 
     BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
         val expanded = maxWidth >= 700.dp
-        val compactDetail = if (expanded) null else selected
-        val expandedDetail = if (expanded) selected ?: SettingsCategory.Sidebar else null
-        BackHandler(enabled = compactDetail != null, onBack = showCategories)
+        val backToList: () -> Unit = { onSelect(null) }
+        BackHandler(enabled = routeActive, onBack = if (!expanded && selected != null) backToList else onBack)
 
-        Column(Modifier.fillMaxSize()) {
-            KeepPageHeader(
-                stringResource(compactDetail?.title ?: R.string.st_title),
-                if (compactDetail != null) showCategories else onBack,
-            )
-            if (compactDetail != null) {
-                SettingsDetail(compactDetail, app, settings, version)
-            } else {
+        if (expanded) {
+            Column(Modifier.fillMaxSize()) {
+                KeepPageHeader(stringResource(R.string.st_title), onBack)
                 Row(Modifier.fillMaxSize()) {
-                    Column(
-                        (if (expanded) Modifier.width(320.dp) else Modifier.fillMaxWidth())
-                            .fillMaxHeight().verticalScroll(listScroll).wrapContentWidth()
-                            .widthIn(max = 640.dp).fillMaxWidth().padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        for (section in SettingsSection.entries) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    stringResource(section.title), color = K.muted, fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
-                                        .semantics { heading() },
-                                )
-                                for (category in section.categories) {
-                                    Destination(category, category.summary(app, settings, version), category == expandedDetail) {
-                                        when (category) {
-                                            SettingsCategory.KeyBar -> onKeyBar()
-                                            SettingsCategory.Machines -> onMachines()
-                                            SettingsCategory.Archived -> onArchived()
-                                            else -> selectedName = category.name
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    val detail = selected ?: SettingsCategory.Sidebar
+                    SettingsDestinations(app, settings, version, detail, listScroll, Modifier.width(320.dp), onSelect)
+                    Box(Modifier.fillMaxHeight().width(1.dp).background(K.border))
+                    AnimatedContent(
+                        targetState = detail,
+                        modifier = Modifier.weight(1f).fillMaxHeight().clipToBounds(),
+                        transitionSpec = { motion.fadeThrough() },
+                        label = "Settings detail",
+                    ) { category ->
+                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, expanded = true, onBack = onBack)
                     }
-                    if (expandedDetail != null) {
-                        Box(Modifier.fillMaxHeight().width(1.dp).background(K.border))
-                        SettingsDetail(expandedDetail, app, settings, version, Modifier.weight(1f), showTitle = true)
+                }
+            }
+        } else {
+            val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
+                if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+            AnimatedContent(
+                targetState = selected,
+                modifier = Modifier.fillMaxSize().clipToBounds(),
+                transitionSpec = { motion.sharedAxis(if (targetState == null) -distance else distance) },
+                label = "Settings page",
+            ) { category ->
+                Column(Modifier.fillMaxSize().background(K.canvas)) {
+                    if (category == null) {
+                        KeepPageHeader(stringResource(R.string.st_title), onBack)
+                        SettingsDestinations(app, settings, version, null, listScroll, Modifier.fillMaxWidth(), onSelect)
+                    } else {
+                        if (!category.hasOwnScreen) KeepPageHeader(stringResource(category.title), backToList)
+                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, expanded = false, onBack = backToList)
                     }
                 }
             }
@@ -149,16 +151,75 @@ fun SettingsScreen(
     }
 }
 
-private enum class SettingsCategory(@StringRes val title: Int, val icon: ImageVector) {
+@Composable
+private fun SettingsDestinations(
+    app: KeepApp,
+    settings: Settings,
+    version: String,
+    detail: SettingsCategory?,
+    scroll: ScrollState,
+    modifier: Modifier,
+    onSelect: (SettingsCategory) -> Unit,
+) {
+    Column(
+        modifier.fillMaxHeight().verticalScroll(scroll).wrapContentWidth()
+            .widthIn(max = 640.dp).fillMaxWidth().padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        for (section in SettingsSection.entries) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    stringResource(section.title), color = K.muted, fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
+                        .semantics { heading() },
+                )
+                for (category in section.categories) {
+                    Destination(category, category.summary(app, settings, version), category == detail) { onSelect(category) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPane(
+    category: SettingsCategory,
+    app: KeepApp,
+    settings: Settings,
+    version: String,
+    keyBarPreviewWidth: Dp?,
+    expanded: Boolean,
+    onBack: () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().background(K.canvas)) {
+        when (category) {
+            SettingsCategory.Machines -> {
+                if (expanded) KeepPageHeader(stringResource(category.title), onBack = null)
+                MachinesScreen(app, onBack = if (expanded) null else onBack, embedded = expanded)
+            }
+            SettingsCategory.Archived -> {
+                if (expanded) KeepPageHeader(stringResource(category.title), onBack = null)
+                ArchivedScreen(app, onBack = onBack, embedded = expanded)
+            }
+            SettingsCategory.KeyBar -> KeyBarEditorScreen(
+                app, onBack = onBack, sessionWidth = keyBarPreviewWidth, embedded = expanded,
+            )
+            else -> SettingsDetail(category, app, settings, version, showTitle = expanded)
+        }
+    }
+}
+
+internal enum class SettingsCategory(@StringRes val title: Int, val icon: ImageVector, val hasOwnScreen: Boolean = false) {
     Sidebar(R.string.st_sidebar, Icons.Outlined.ViewSidebar),
     Emphasis(R.string.st_emphasis, Icons.Filled.Tune),
     Appearance(R.string.st_appearance_language, Icons.Filled.Palette),
     Terminal(R.string.st_terminal, Icons.Filled.Terminal),
-    KeyBar(R.string.st_key_bar, Icons.Filled.Keyboard),
+    KeyBar(R.string.st_key_bar, Icons.Filled.Keyboard, hasOwnScreen = true),
     Alerts(R.string.st_alerts, Icons.Filled.Notifications),
     Confirmations(R.string.st_confirmations, Icons.Filled.VerifiedUser),
-    Machines(R.string.mc_title, Icons.Filled.Computer),
-    Archived(R.string.st_archived, Icons.Filled.Archive),
+    Machines(R.string.mc_title, Icons.Filled.Computer, hasOwnScreen = true),
+    Archived(R.string.st_archived, Icons.Filled.Archive, hasOwnScreen = true),
     About(R.string.st_about, Icons.Filled.Info),
 }
 
@@ -240,13 +301,12 @@ private fun SettingsDetail(
     app: KeepApp,
     settings: Settings,
     version: String,
-    modifier: Modifier = Modifier,
-    showTitle: Boolean = false,
+    showTitle: Boolean,
 ) {
     val update = app.store::updateSettings
-    val scroll = key(category) { rememberScrollState() }
+    val scroll = rememberScrollState()
     Column(
-        modifier.fillMaxSize().verticalScroll(scroll).wrapContentWidth()
+        Modifier.fillMaxSize().verticalScroll(scroll).wrapContentWidth()
             .widthIn(max = 640.dp).fillMaxWidth().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -508,7 +568,14 @@ private fun <T> Choice(@StringRes title: Int, @StringRes description: Int, value
 
 @Composable
 private fun Destination(category: SettingsCategory, summary: String, active: Boolean, onClick: () -> Unit) {
-    val surface = if (active) Modifier.background(K.selected).border(1.dp, K.ring) else Modifier.background(K.chrome)
+    val surface = if (active) {
+        val requester = remember { BringIntoViewRequester() }
+        LaunchedEffect(requester) {
+            withFrameNanos { }
+            requester.bringIntoView()
+        }
+        Modifier.background(K.selected).border(1.dp, K.ring).bringIntoViewRequester(requester)
+    } else Modifier.background(K.chrome)
     Row(
         Modifier.fillMaxWidth().then(surface).clickable(role = Role.Button, onClick = onClick)
             .semantics { if (active) selected = true }

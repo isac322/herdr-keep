@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -69,6 +70,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -93,10 +95,12 @@ private val draftSaver = Saver<KeyBarConfig, String>(
 )
 
 @Composable
-fun KeyBarEditorScreen(app: KeepApp, onBack: () -> Unit) = KeyBarEditorScreen(app, onBack, sessionWidth = null)
-
-@Composable
-fun KeyBarEditorScreen(app: KeepApp, onBack: () -> Unit, sessionWidth: Dp?) {
+fun KeyBarEditorScreen(
+    app: KeepApp,
+    onBack: () -> Unit,
+    sessionWidth: Dp? = null,
+    embedded: Boolean = false,
+) {
     var draft by rememberSaveable(stateSaver = draftSaver) {
         mutableStateOf(KeyBarConfig.decode(app.store.settings.value.keyBar))
     }
@@ -134,21 +138,26 @@ fun KeyBarEditorScreen(app: KeepApp, onBack: () -> Unit, sessionWidth: Dp?) {
     }
 
     Column(Modifier.fillMaxSize().background(K.canvas)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).background(K.chrome), verticalAlignment = Alignment.CenterVertically) {
-            EditorIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.kb_back), onClick = onBack)
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).background(K.chrome)
+                .padding(start = if (embedded) 16.dp else 0.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!embedded) EditorIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.kb_back), onClick = onBack)
             Text(
-                stringResource(R.string.kb_editor_title), color = K.fg, style = MaterialTheme.typography.titleLarge,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                stringResource(R.string.kb_editor_title), color = K.fg,
+                style = if (embedded) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).semantics { heading() },
             )
             KButton(stringResource(R.string.kb_save), {
                 val encoded = draft.encode()
                 app.store.updateSettings { it.copy(keyBar = encoded) }
-                onBack()
+                if (!embedded) onBack()
             }, Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp), Tone.Quiet)
         }
         Divider()
         BoxWithConstraints(Modifier.fillMaxWidth().background(K.chrome)) {
-            val width = sessionWidth?.takeIf { it > 0.dp }?.coerceAtMost(maxWidth) ?: maxWidth
+            val width = sessionWidth?.takeIf { it > 0.dp } ?: maxWidth
             val widthPx = with(density) { width.roundToPx() }
             SideEffect {
                 previewDp = width.value.toInt()
@@ -160,7 +169,9 @@ fun KeyBarEditorScreen(app: KeepApp, onBack: () -> Unit, sessionWidth: Dp?) {
                     style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 10.dp, bottom = 4.dp),
                 )
-                KeyBarStrip(draft, Modifier.width(width))
+                Box(Modifier.width(width).horizontalScroll(rememberScrollState())) {
+                    KeyBarStrip(draft, Modifier.width(width))
+                }
             }
         }
         Divider()

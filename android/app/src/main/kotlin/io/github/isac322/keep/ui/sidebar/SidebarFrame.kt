@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui.sidebar
 
+import android.os.SystemClock
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.LaunchedEffect
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -77,6 +76,7 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.term.TerminalCanvasView
+import io.github.isac322.keep.term.TerminalCanvasView.SidebarTouch
 import io.github.isac322.keep.ui.Divider
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.Mono
@@ -225,41 +225,45 @@ internal fun SidebarFrame(
                         if (currentEvent.hasAnotherPointer(down.id)) return@awaitEachGesture
                         val root = registry.root?.takeIf { it.isAttached } ?: return@awaitEachGesture
                         val point = root.localToRoot(down.position)
-                        val origin = classifyStart(frame.mode, registry.hits, point.x, point.y)
-                        if (origin == SidebarStart.Ignore) return@awaitEachGesture
-                        val stillCurrent = { latestLayout === frame }
+                        val hits = registry.hits
+                        val origin = classifyStart(frame.mode, hits, point.x, point.y)
+                        val canResize = canResizeAt(frame.mode, hits, point.x, point.y)
+                        if (origin == SidebarStart.Ignore && !canResize) return@awaitEachGesture
+                        val terminal = registry.terminalView?.takeIf { hits.terminalAt(point.x, point.y) }
+                        val stillCurrent = { latestLayout === frame && (terminal == null || registry.terminalView === terminal) }
+                        val config = viewConfig
+                        val panel = panelPx(frame, origin)
+                        val swipe = SidebarSwipe(origin, panel, density, config.touchSlop, config.minimumFlingVelocity)
+                        val hold = if (canResize) SidebarResize(
+                            frame.windowDp, frame.sidebarDp, down.position.x * (frame.xSign / density),
+                            down.position.y / density, config.touchSlop / density, down.uptimeMillis + config.longPressTimeoutMillis,
+                        ) else null
                         var handedOff = false
+                        terminal?.sidebarTouch = if (hold == null) SidebarTouch.PendingSwipe else SidebarTouch.PendingResize
                         try {
-                            when (origin) {
-                                SidebarStart.Resize -> {
-                                    val width = routeResize(
-                                        down, frame, viewConfig.touchSlop, viewConfig.longPressTimeoutMillis, stillCurrent,
-                                        onHeld = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-                                        onPreview = { live.value = LiveFrame.Resize(frame, it) },
-                                    )
-                                    if (width != null) {
-                                        handedOff = true
-                                        resize(width)
-                                        holdUntilCommitted(frame)
-                                    }
+                            val end = routeGesture(
+                                down, swipe, hold, frame.xSign, terminal,
+                                earlySwipe = terminal != null || origin == SidebarStart.Expand || origin == SidebarStart.Back,
+                                stillCurrent = stillCurrent,
+                                onSwipePreview = { live.value = LiveFrame.Slide(frame, origin, it) },
+                                onResizeHeld = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                onResizePreview = { live.value = LiveFrame.Resize(frame, it) },
+                            )
+                            if (!stillCurrent()) return@awaitEachGesture
+                            if (end is GestureEnd.Resize) {
+                                handedOff = true
+                                resize(end.widthDp)
+                                holdUntilCommitted(frame)
+                            } else {
+                                val from = (live.value as? LiveFrame.Slide)?.distancePx
+                                if (from != null) {
+                                    val release = end as? GestureEnd.Swipe
+                                    handedOff = true
+                                    settle(frame, origin, from, panel, release?.commit == true, release?.velocity ?: 0f)
                                 }
-                                SidebarStart.Collapse, SidebarStart.Expand, SidebarStart.Back -> {
-                                    val panel = panelPx(frame, origin)
-                                    val swipe = SidebarSwipe(origin, panel, density, viewConfig.touchSlop, viewConfig.minimumFlingVelocity)
-                                    val end = routeSwipe(down, swipe, frame.xSign, stillCurrent) {
-                                        live.value = LiveFrame.Slide(frame, origin, it)
-                                    }
-                                    val from = (live.value as? LiveFrame.Slide)?.takeIf { it.layout === frame && stillCurrent() }?.distancePx
-                                    if (from != null) {
-                                        handedOff = true
-                                        settle(frame, origin, from, panel, end.commit, end.velocity)
-                                    } else if (end.commit) {
-                                        commitSlide(origin)
-                                    }
-                                }
-                                SidebarStart.Ignore -> Unit
                             }
                         } finally {
+                            terminal?.sidebarTouch = SidebarTouch.Idle
                             if (!handedOff) live.value = null
                         }
                     }
@@ -271,14 +275,6 @@ internal fun SidebarFrame(
                                 if (wide) SideHead({ animateTo(SidebarStart.Collapse) }, onPrevious, onNext)
                                 inbox(wide)
                             }
-                            if (wide) {
-                                Box(Modifier.align(Alignment.CenterEnd).width(20.dp).fillMaxHeight().sidebarRegion(SidebarRegion.ResizeStrip)) {
-                                    Box(
-                                        Modifier.align(Alignment.CenterEnd).size(4.dp, 32.dp)
-                                            .background(if (sizing != null) K.accentText else K.muted),
-                                    )
-                                }
-                            }
                         }
                         Box(Modifier.layoutId(SLOT_DIVIDER).background(K.border))
                     }
@@ -286,12 +282,16 @@ internal fun SidebarFrame(
                     if (showMain) {
                         Box(Modifier.layoutId(SLOT_MAIN).background(K.canvas)) { session(leading, onLeading) }
                     }
+                    if (mode == SidebarMode.WideOpen) {
+                        Box(Modifier.layoutId(SLOT_RESIZE).sidebarRegion(SidebarRegion.ResizeStrip))
+                    }
                 },
             ) { measurables, constraints ->
                 val total = constraints.maxWidth
                 val height = constraints.maxHeight
                 val openPx = sidebarDp.dp.roundToPx()
                 val dividerPx = 1.dp.roundToPx().coerceAtLeast(1)
+                val resizeHalfPx = SidebarWidth.RESIZE_HALF_DP.dp.roundToPx()
                 val distance = slide?.distancePx?.roundToInt() ?: 0
                 val sideWidth: Int
                 val sideX: Int
@@ -322,6 +322,7 @@ internal fun SidebarFrame(
                     val w = when (m.layoutId) {
                         SLOT_SIDE -> sideWidth
                         SLOT_DIVIDER -> dividerPx
+                        SLOT_RESIZE -> 2 * resizeHalfPx
                         else -> mainWidth
                     }
                     m.layoutId to m.measure(Constraints.fixed(w.coerceAtLeast(0), height))
@@ -331,6 +332,7 @@ internal fun SidebarFrame(
                         val x = when (id) {
                             SLOT_SIDE -> sideX
                             SLOT_DIVIDER -> dividerX
+                            SLOT_RESIZE -> dividerX - resizeHalfPx
                             else -> mainX
                         }
                         if (id == SLOT_DIVIDER && !wide && slide == null) continue
@@ -346,6 +348,7 @@ internal fun SidebarFrame(
 private const val SLOT_SIDE = "side"
 private const val SLOT_DIVIDER = "divider"
 private const val SLOT_MAIN = "main"
+private const val SLOT_RESIZE = "resize"
 private const val SETTLE_STIFFNESS = 700f
 private const val COMMIT_GRACE_MS = 1_000L
 
@@ -413,119 +416,124 @@ private fun BoxScope.ResizeChip(sizing: LiveFrame.Resize, registry: SidebarRegis
     )
 }
 
-internal class SwipeEnd(val commit: Boolean, val velocity: Float)
+private sealed interface GestureEnd {
+    data object Cancelled : GestureEnd
+    data class Swipe(val commit: Boolean, val velocity: Float) : GestureEnd
+    data class Resize(val widthDp: Int) : GestureEnd
+}
 
-private suspend fun AwaitPointerEventScope.routeSwipe(
+private suspend fun AwaitPointerEventScope.routeGesture(
     down: PointerInputChange,
     swipe: SidebarSwipe,
+    resize: SidebarResize?,
     xSign: Float,
+    terminal: TerminalCanvasView?,
+    earlySwipe: Boolean,
     stillCurrent: () -> Boolean,
-    onPreview: (Float) -> Unit,
-): SwipeEnd {
-    val cancelled = SwipeEnd(false, 0f)
-    val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
+    onSwipePreview: (Float) -> Unit,
+    onResizeHeld: () -> Unit,
+    onResizePreview: (Int) -> Unit,
+): GestureEnd {
+    var tracker: VelocityTracker? = null
     var lastX = down.position.x
     var lastHorizontalMove = down.uptimeMillis
-    fun track(change: PointerInputChange) {
+    fun track(change: PointerInputChange): VelocityTracker {
+        val velocity = tracker ?: VelocityTracker().also {
+            it.addPosition(down.uptimeMillis, down.position)
+            tracker = it
+        }
         for (sample in change.historical) {
             if (sample.position.x != lastX) lastHorizontalMove = sample.uptimeMillis
             lastX = sample.position.x
-            tracker.addPosition(sample.uptimeMillis, sample.position)
+            velocity.addPosition(sample.uptimeMillis, sample.position)
         }
         if (change.position.x != lastX) lastHorizontalMove = change.uptimeMillis
         lastX = change.position.x
-        tracker.addPosition(change.uptimeMillis, change.position)
+        velocity.addPosition(change.uptimeMillis, change.position)
+        return velocity
     }
-    while (true) {
-        val locked = swipe.phase == SwipePhase.Locked
-        val event = awaitPointerEvent(if (locked) PointerEventPass.Initial else PointerEventPass.Main)
-        val owner = event.changes.firstOrNull { it.id == down.id } ?: return cancelled
-        if (!stillCurrent()) return cancelled
-        val dx = (owner.position.x - down.position.x) * xSign
-        if (locked) {
-            // Compose's synthetic CANCEL is an already-consumed UP at Initial.
-            if (owner.isConsumed) return cancelled
-            owner.consume()
-        }
-        val anotherPointer = event.hasAnotherPointer(down.id)
-        if (!owner.pressed) {
-            if (!locked || anotherPointer) return cancelled // UP cannot establish ownership.
-            track(owner) // A one-frame flick arrives as samples on the UP itself.
-            onPreview(swipe.visualDistance(dx))
-            val velocity = tracker.calculateVelocity()
-            val along = swipe.direction * velocity.x * xSign
-            return SwipeEnd(swipe.settles(dx, velocity.x * xSign, velocity.y, owner.uptimeMillis - lastHorizontalMove), along)
-        }
-        if (!owner.previousPressed) continue // Main for the same DOWN seen at Initial.
-        val phase = swipe.advance(
-            dx, owner.position.y - down.position.y, childConsumed = !locked && owner.isConsumed, secondPointer = anotherPointer,
-        )
-        if (phase == SwipePhase.Abandoned) return cancelled
-        track(owner)
-        if (phase == SwipePhase.Locked) {
-            if (!locked) owner.consume() // Claim the locking move after children had Main.
-            onPreview(swipe.visualDistance(dx))
-        }
-    }
-}
 
-private suspend fun AwaitPointerEventScope.routeResize(
-    down: PointerInputChange,
-    layout: FrameLayout,
-    touchSlopPx: Float,
-    timeoutMs: Long,
-    stillCurrent: () -> Boolean,
-    onHeld: () -> Unit,
-    onPreview: (Int) -> Unit,
-): Int? {
-    val xScale = layout.xSign / density
-    val resize = SidebarResize(
-        layout.windowDp, layout.sidebarDp, down.position.x * xScale, down.position.y / density,
-        touchSlopPx / density, down.uptimeMillis + timeoutMs,
-    )
-    var heldAt = withTimeoutOrNull(timeoutMs) {
-        var firstAfterDeadline: PointerInputChange? = null
-        while (resize.phase == ResizePhase.Holding && firstAfterDeadline == null) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            val owner = event.changes.firstOrNull { it.id == down.id }
-            if (!stillCurrent() || owner == null || !owner.pressed || owner.isConsumed || event.hasAnotherPointer(down.id)) {
-                resize.cancel()
-                break
-            }
-            for (sample in owner.historical) {
-                if (sample.uptimeMillis >= resize.deadlineMs) break
-                resize.move(sample.position.x * xScale, sample.position.y / density)
-            }
-            if (owner.uptimeMillis >= resize.deadlineMs) firstAfterDeadline = owner
-            else resize.move(owner.position.x * xScale, owner.position.y / density)
-        }
-        firstAfterDeadline
+    fun beginResize(hold: SidebarResize) {
+        if (!hold.holdElapsed(hold.deadlineMs)) return
+        terminal?.sidebarTouch = SidebarTouch.Claimed
+        onResizeHeld()
+        onResizePreview(hold.widthDp)
     }
-    if (!stillCurrent() || !resize.holdElapsed(resize.deadlineMs)) return null
-    onHeld()
-    onPreview(resize.widthDp)
+
+    val xScale = xSign / density
     while (true) {
-        val held = heldAt
-        val owner: PointerInputChange
-        if (held != null) {
-            owner = held
-        } else {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            if (!stillCurrent()) return null
-            val change = event.changes.firstOrNull { it.id == down.id } ?: return null
-            if (event.hasAnotherPointer(down.id)) {
-                change.consume()
-                return null
+        val hold = resize?.takeIf { it.phase == ResizePhase.Holding }
+        val resizing = resize?.phase == ResizePhase.Preview
+        val locked = swipe.phase == SwipePhase.Locked
+        // AndroidView can dispatch before Main. Let inbox children arbitrate scroll on Main as before.
+        val pass = if (earlySwipe || locked || hold != null || resizing) PointerEventPass.Initial else PointerEventPass.Main
+        val event = if (hold != null) {
+            val remaining = hold.deadlineMs - SystemClock.uptimeMillis()
+            val next = if (remaining > 0L) withTimeoutOrNull(remaining) { awaitPointerEvent(pass) } else null
+            if (next == null) {
+                if (!stillCurrent()) return GestureEnd.Cancelled
+                beginResize(hold)
+                continue
             }
-            owner = change
+            next
+        } else awaitPointerEvent(pass)
+        val owner = event.changes.firstOrNull { it.id == down.id } ?: return GestureEnd.Cancelled
+        if (owner.pressed && !owner.previousPressed) continue // Main for the DOWN already seen at Initial.
+        if (!stillCurrent() || owner.isConsumed) {
+            // A system CANCEL arrives as an already-consumed UP.
+            terminal?.sidebarTouch = SidebarTouch.Claimed
+            return GestureEnd.Cancelled
         }
-        heldAt = null
-        if (owner.isConsumed) return null
-        owner.consume()
-        val x = owner.position.x * xScale
-        if (!owner.pressed) return resize.release(x)
-        resize.move(x, owner.position.y / density)
-        onPreview(resize.widthDp)
+        if (event.hasAnotherPointer(down.id)) {
+            if (locked || resizing) owner.consume()
+            return GestureEnd.Cancelled
+        }
+
+        if (hold != null) {
+            for (sample in owner.historical) {
+                if (sample.uptimeMillis >= hold.deadlineMs) break
+                hold.move(sample.position.x * xScale, sample.position.y / density)
+                if (hold.phase != ResizePhase.Holding) break
+            }
+            if (owner.uptimeMillis >= hold.deadlineMs) beginResize(hold)
+            else if (owner.pressed) hold.move(owner.position.x * xScale, owner.position.y / density)
+            if (hold.phase == ResizePhase.Finished) terminal?.sidebarTouch = SidebarTouch.PendingSwipe
+        }
+        if (resize?.phase == ResizePhase.Preview) {
+            owner.consume()
+            val x = owner.position.x * xScale
+            if (!owner.pressed) return resize.release(x)?.let { GestureEnd.Resize(it) } ?: GestureEnd.Cancelled
+            resize.move(x, owner.position.y / density)
+            onResizePreview(resize.widthDp)
+            continue
+        }
+
+        val dx = (owner.position.x - down.position.x) * xSign
+        if (!owner.pressed) {
+            if (!locked) return GestureEnd.Cancelled // A release cannot start a swipe.
+            owner.consume()
+            val velocity = track(owner).calculateVelocity()
+            val vx = velocity.x * xSign
+            onSwipePreview(swipe.visualDistance(dx))
+            val commit = swipe.settles(dx, vx, velocity.y, owner.uptimeMillis - lastHorizontalMove)
+            return GestureEnd.Swipe(commit, swipe.direction * vx)
+        }
+        if (pass == PointerEventPass.Initial && !earlySwipe && !locked) {
+            awaitPointerEvent(PointerEventPass.Main)
+            if (owner.isConsumed) return GestureEnd.Cancelled
+        }
+        if (terminal?.longPressStarted == true) return GestureEnd.Cancelled
+        val phase = swipe.advance(dx, owner.position.y - down.position.y)
+        if (phase == SwipePhase.Abandoned && resize?.phase != ResizePhase.Holding) return GestureEnd.Cancelled
+        if (phase != SwipePhase.Abandoned) track(owner)
+        if (phase == SwipePhase.Locked) {
+            if (!locked) {
+                resize?.cancel()
+                terminal?.sidebarTouch = SidebarTouch.Claimed
+            }
+            owner.consume() // The interop filter cancels the AndroidView stream on this move.
+            onSwipePreview(swipe.visualDistance(dx))
+        }
     }
 }
 

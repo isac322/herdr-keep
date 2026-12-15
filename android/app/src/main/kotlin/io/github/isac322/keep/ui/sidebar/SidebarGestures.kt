@@ -5,9 +5,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sqrt
 
-internal enum class SidebarRegion { InboxBody, InboxHeader, InboxInput, SessionHeaderLeading, ResizeStrip }
+internal enum class SidebarRegion { InboxBody, InboxHeader, InboxInput, SessionHeaderLeading, SessionControls, Terminal, ResizeStrip }
 internal enum class SidebarMode { WideOpen, WideCollapsed, FoldedInbox, FoldedSession }
-internal enum class SidebarStart(val direction: Int = 0) { Ignore, Collapse(-1), Expand(1), Back(1), Resize }
+internal enum class SidebarStart(val direction: Int = 0) { Ignore, Collapse(-1), Expand(1), Back(1) }
 
 internal data class SidebarRect(val left: Float, val top: Float, val right: Float, val bottom: Float) {
     fun contains(x: Float, y: Float): Boolean = x >= left && x < right && y >= top && y < bottom
@@ -27,20 +27,27 @@ internal class SidebarHitRegions {
 
     fun contains(region: SidebarRegion, x: Float, y: Float): Boolean =
         regions.values.any { it.region == region && it.rect.contains(x, y) }
+
+    fun terminalAt(x: Float, y: Float): Boolean =
+        contains(SidebarRegion.Terminal, x, y) && !contains(SidebarRegion.SessionControls, x, y)
 }
 
 internal fun classifyStart(mode: SidebarMode, hits: SidebarHitRegions, x: Float, y: Float): SidebarStart = when (mode) {
     SidebarMode.WideOpen -> when {
-        hits.contains(SidebarRegion.ResizeStrip, x, y) -> SidebarStart.Resize
         hits.contains(SidebarRegion.InboxInput, x, y) -> SidebarStart.Ignore
-        hits.contains(SidebarRegion.InboxBody, x, y) || hits.contains(SidebarRegion.InboxHeader, x, y) -> SidebarStart.Collapse
+        hits.contains(SidebarRegion.InboxBody, x, y) || hits.contains(SidebarRegion.InboxHeader, x, y) ||
+            hits.terminalAt(x, y) -> SidebarStart.Collapse
         else -> SidebarStart.Ignore
     }
     SidebarMode.WideCollapsed, SidebarMode.FoldedSession ->
-        if (!hits.contains(SidebarRegion.SessionHeaderLeading, x, y)) SidebarStart.Ignore
+        if (!hits.contains(SidebarRegion.SessionHeaderLeading, x, y) && !hits.terminalAt(x, y)) SidebarStart.Ignore
         else if (mode == SidebarMode.WideCollapsed) SidebarStart.Expand else SidebarStart.Back
     SidebarMode.FoldedInbox -> SidebarStart.Ignore
 }
+
+internal fun canResizeAt(mode: SidebarMode, hits: SidebarHitRegions, x: Float, y: Float): Boolean =
+    mode == SidebarMode.WideOpen && hits.contains(SidebarRegion.ResizeStrip, x, y) &&
+        !hits.contains(SidebarRegion.InboxInput, x, y) && !hits.contains(SidebarRegion.SessionControls, x, y)
 
 internal enum class SwipePhase { Pending, Locked, Abandoned }
 private val SQRT_3 = sqrt(3f)
@@ -95,7 +102,7 @@ internal class SidebarSwipe(
 
 internal enum class ResizePhase { Holding, Preview, Finished }
 
-/** Resize starts in the strip and never falls back to a swipe. All positions here are in dp. */
+/** Tracks a resize candidate independently of the underlying swipe. Positions are in dp. */
 internal class SidebarResize(
     windowDp: Float,
     private val initialWidthDp: Int,

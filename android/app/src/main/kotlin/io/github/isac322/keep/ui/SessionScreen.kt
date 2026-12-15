@@ -22,6 +22,14 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -60,10 +68,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Snooze
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.ViewSidebar
@@ -90,9 +102,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -144,6 +158,7 @@ internal fun SessionScreen(
     onLeading: () -> Unit,
     toast: (String) -> Unit,
     onEditKeyBar: (Dp) -> Unit,
+    visible: Boolean,
 ) {
     val hub = app.hub
     val scope = rememberCoroutineScope()
@@ -178,7 +193,8 @@ internal fun SessionScreen(
     val tabScroll = rememberScrollState()
 
     // Opening a thread marks it seen and clears a woke banner, as on desktop.
-    LaunchedEffect(session.key, session.lastTurn, session.attention) {
+    LaunchedEffect(visible, session.key, session.lastTurn, session.attention) {
+        if (!visible) return@LaunchedEffect
         try {
             if (session.unread || session.lastTurn > session.seenTurn) hub.markSeen(session)
             if (session.attention == Attention.Woke) hub.dismissWoke(session)
@@ -186,9 +202,11 @@ internal fun SessionScreen(
             android.util.Log.w("KeepUi", "mark seen ${session.key}", e)
         }
     }
-    DisposableEffect(session.key) {
-        app.visibleSession.value = session.key
-        onDispose { if (app.visibleSession.value == session.key) app.visibleSession.value = null }
+    if (visible) {
+        DisposableEffect(session.key) {
+            app.visibleSession.value = session.key
+            onDispose { if (app.visibleSession.value == session.key) app.visibleSession.value = null }
+        }
     }
 
     var menu by remember { mutableStateOf(false) }
@@ -267,8 +285,15 @@ internal fun SessionScreen(
                         SidebarIconButton(Icons.Default.MoreVert, stringResource(R.string.ss_thread_actions), { menu = true }, tint = K.muted)
                         DropdownMenu(menu, { menu = false }, containerColor = K.popover) {
                             @Composable
-                            fun item(text: String, enabled: Boolean = true, onClick: () -> Unit) = DropdownMenuItem(
+                            fun item(
+                                text: String,
+                                icon: ImageVector,
+                                enabled: Boolean = true,
+                                destructive: Boolean = false,
+                                onClick: () -> Unit,
+                            ) = DropdownMenuItem(
                                 text = { Text(text, color = if (enabled) K.fg else K.dim, fontSize = 14.sp) },
+                                leadingIcon = { MenuIcon(icon, if (destructive) K.error else K.muted) },
                                 enabled = enabled,
                                 onClick = {
                                     menu = false
@@ -277,13 +302,15 @@ internal fun SessionScreen(
                             )
                             @Composable
                             fun action(action: ThreadAction, enabled: Boolean = true) =
-                                item(stringResource(action.label), enabled) { threadAction(session, action) }
+                                item(stringResource(action.label), action.icon, enabled, action == ThreadAction.Delete) {
+                                    threadAction(session, action)
+                                }
 
                             action(if (session.shelf == Shelf.Settled) ThreadAction.Unsettle else ThreadAction.Settle)
                             if (session.shelf == Shelf.Snoozed) action(ThreadAction.Wake)
                             action(ThreadAction.Rename)
                             current?.child?.let { child ->
-                                item(stringResource(R.string.ss_end_helper)) {
+                                item(stringResource(R.string.ss_end_helper), Icons.Default.StopCircle, destructive = true) {
                                     tabIndex = 0
                                     scope.launch {
                                         runCatching { hub.killChild(session, child.address) }.onFailure {
@@ -294,10 +321,14 @@ internal fun SessionScreen(
                                 }
                             }
                             if (!session.unloaded) action(ThreadAction.Unload)
-                            item(stringResource(R.string.ss_copy_screen), enabled = controller != null) {
+                            item(stringResource(R.string.ss_copy_screen), Icons.Default.ContentCopy, enabled = controller != null) {
                                 copyText = controller?.copyText()
                             }
-                            item(stringResource(if (settings.fitMode == FitMode.Phone) R.string.ss_fit_desktop else R.string.ss_fit_phone)) {
+                            val fitsPhone = settings.fitMode == FitMode.Phone
+                            item(
+                                stringResource(if (fitsPhone) R.string.ss_fit_desktop else R.string.ss_fit_phone),
+                                if (fitsPhone) Icons.Default.Fullscreen else Icons.Default.FitScreen,
+                            ) {
                                 app.store.updateSettings { it.copy(fitMode = if (it.fitMode == FitMode.Phone) FitMode.Desktop else FitMode.Phone) }
                             }
                             action(ThreadAction.Archive, enabled = session.canArchive)
@@ -311,15 +342,25 @@ internal fun SessionScreen(
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                when {
-                    session.unloaded -> DormantCard(app, session, toast)
-                    controller == null -> CenterNote(stringResource(R.string.ss_waiting_terminal))
+                if (controller != null) {
                     // One view per attached terminal: its input sink is bound at creation.
-                    else -> key(controller) {
+                    key(controller) {
                         TerminalHost(controller, settings.fontSizeSp, settings.fitMode, onLongPress = { copyText = controller.copyText() }) { factor ->
                             app.store.updateSettings { it.copy(fontSizeSp = (it.fontSizeSp * factor).coerceIn(7f, 22f)) }
                         }
                     }
+                } else if (!session.unloaded) {
+                    CenterNote(stringResource(R.string.ss_waiting_terminal))
+                }
+                // Fade the dormant panel over the live surface, without animating the terminal view.
+                val motion = LocalKeepMotion.current
+                Crossfade(
+                    targetState = session.unloaded,
+                    modifier = Modifier.matchParentSize(),
+                    animationSpec = motion.timing(StandardMillis),
+                    label = "Dormant session",
+                ) { dormant ->
+                    if (dormant) DormantCard(app, session, toast, active = session.unloaded)
                 }
                 if (tabs.size > 1 && !tabsInHeader) {
                     SessionTabs(tabs, activeIndex, tabScroll, Modifier.align(Alignment.TopStart).background(K.popover)) { tabIndex = it }
@@ -327,7 +368,9 @@ internal fun SessionScreen(
             }
             if (controller != null) {
                 key(controller.address) {
-                    SessionInput(controller, conn, settings, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast)
+                    Column(Modifier.fillMaxWidth().sidebarRegion(SidebarRegion.SessionControls)) {
+                        SessionInput(controller, conn, settings, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast)
+                    }
                 }
             }
         }
@@ -392,7 +435,7 @@ private fun SessionLeadingButton(leading: SidebarLeadingAction?, onClick: () -> 
 @Composable
 private fun SessionTabs(tabs: List<TermTab>, selected: Int, scroll: ScrollState, modifier: Modifier, onSelect: (Int) -> Unit) {
     Row(
-        modifier.selectableGroup().horizontalScroll(scroll).padding(horizontal = 8.dp),
+        modifier.sidebarRegion(SidebarRegion.SessionControls).selectableGroup().horizontalScroll(scroll).padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         tabs.forEachIndexed { i, tab ->
@@ -443,7 +486,7 @@ private fun TerminalHost(
     val sidebar = LocalSidebarRegistry.current
     val terminalLabel = stringResource(R.string.ss_terminal_address, c.address)
     val terminalBg = K.termBg
-    Box(Modifier.fillMaxSize().background(K.canvas).padding(start = 4.dp, end = 2.dp)) {
+    Box(Modifier.fillMaxSize().sidebarRegion(SidebarRegion.Terminal).background(K.canvas).padding(start = 4.dp, end = 2.dp)) {
         AndroidView(
             modifier = Modifier.fillMaxSize().clipToBounds().semantics { contentDescription = terminalLabel },
             factory = { ctx ->
@@ -469,36 +512,60 @@ private fun TerminalHost(
                 v.frame = frame
             },
         )
-        val f = frame
-        if (f != null && f.displayOffset > 0u) {
+        val motion = LocalKeepMotion.current
+        val jump = frame?.displayOffset?.let { it > 0u } == true
+        AnimatedVisibility(
+            visible = jump,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+            enter = fadeIn(motion.timing(EnterMillis, EmphasizedDecelerate)) +
+                scaleIn(motion.timing(EnterMillis, EmphasizedDecelerate), initialScale = 0.8f),
+            exit = fadeOut(motion.exitAlpha) +
+                scaleOut(motion.timing(ExitMillis, EmphasizedAccelerate), targetScale = 0.8f),
+        ) {
             SidebarIconButton(
-                Icons.Default.KeyboardArrowDown, stringResource(R.string.ss_jump_to_latest), { c.scrollToBottom() },
-                Modifier.align(Alignment.BottomEnd).padding(12.dp).background(K.raised).border(1.dp, K.border),
+                Icons.Default.KeyboardArrowDown, stringResource(R.string.ss_jump_to_latest),
+                onClick = if (jump) ({ c.scrollToBottom() }) else null,
+                Modifier.sidebarRegion(SidebarRegion.SessionControls).background(K.raised).border(1.dp, K.border),
             )
         }
-        when (val s = state) {
-            AttachState.Connecting -> {
-                if (frame == null) CenterNote(stringResource(R.string.ss_attaching))
-                else Banner(stringResource(R.string.ss_reconnecting), K.blocked)
-            }
-            is AttachState.Error -> Banner(stringResource(R.string.ss_attach_error, s.message), K.error)
-            is AttachState.Ended -> {
-                val reason = stringResource(when (s.reason) {
-                    "exited" -> R.string.ss_exited
-                    "killed" -> R.string.ss_killed
-                    else -> R.string.ss_finished
-                })
-                Banner(s.exitCode?.let { stringResource(R.string.ss_exit_code, reason, it) } ?: reason, K.muted)
-            }
-            AttachState.Live -> Unit
-        }
+        val attachState = state
+        if (attachState == AttachState.Connecting && frame == null) CenterNote(stringResource(R.string.ss_attaching))
+        TerminalBanner(
+            if (attachState == AttachState.Connecting && frame != null) stringResource(R.string.ss_reconnecting) else null,
+            K.blocked,
+        )
+        TerminalBanner(
+            (attachState as? AttachState.Error)?.let { stringResource(R.string.ss_attach_error, it.message) },
+            K.error,
+        )
+        TerminalBanner((attachState as? AttachState.Ended)?.let { ended ->
+            val reason = stringResource(when (ended.reason) {
+                "exited" -> R.string.ss_exited
+                "killed" -> R.string.ss_killed
+                else -> R.string.ss_finished
+            })
+            ended.exitCode?.let { stringResource(R.string.ss_exit_code, reason, it) } ?: reason
+        }, K.muted)
     }
 }
 
 @Composable
-private fun Banner(text: String, color: Color) {
-    Box(Modifier.fillMaxWidth().background(K.popover).padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(text, color = color, fontSize = 13.sp)
+private fun TerminalBanner(text: String?, color: Color) {
+    val motion = LocalKeepMotion.current
+    val message = retainWhileExiting(text)
+    val distance = with(LocalDensity.current) { 8.dp.roundToPx() }
+    AnimatedVisibility(
+        visible = text != null,
+        enter = fadeIn(motion.timing(EnterMillis, EmphasizedDecelerate)) +
+            slideInVertically(motion.timing(EnterMillis, EmphasizedDecelerate)) { -distance },
+        exit = fadeOut(motion.exitAlpha) +
+            slideOutVertically(motion.timing(ExitMillis, EmphasizedAccelerate)) { -distance },
+    ) {
+        if (message != null) {
+            Box(Modifier.fillMaxWidth().background(K.popover).padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Text(message, color = color, fontSize = 13.sp)
+            }
+        }
     }
 }
 
@@ -645,13 +712,13 @@ private suspend fun uploadImage(
 }.getOrNull()
 
 @Composable
-private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit) {
+private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, active: Boolean) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     var lines by remember(s.key) { mutableStateOf<List<String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(s.key) { lines = runCatching { app.hub.preview(s) }.getOrDefault(emptyList()) }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().background(K.canvas).padding(16.dp)) {
         Text(stringResource(R.string.ss_dormant), color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
         Text(stringResource(R.string.ss_dormant_body, s.agent ?: stringResource(R.string.ss_default_agent)), color = K.muted, fontSize = 13.sp)
@@ -674,7 +741,7 @@ private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit) {
                 }
                 busy = false
             }
-        }, tone = Tone.Primary, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp))
+        }, tone = Tone.Primary, enabled = active && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp))
     }
 }
 
