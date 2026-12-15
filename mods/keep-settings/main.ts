@@ -791,6 +791,8 @@ const LC_KEEP_SHORT: Record<string, string> = {
 const LC_DETAIL_MIN = 260;
 /** Tallest the settings dialog gets; below that it is 92% of the window, on every tab. */
 const SETTINGS_DIALOG_MAX_H = 1000;
+const SETTINGS_TAB_H = 28;
+const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H + 1;
 
 export default class KeepSettings extends View {
   _closed!: boolean;
@@ -1411,8 +1413,8 @@ export default class KeepSettings extends View {
       .child(
         h_flex()
           .w_full()
-          .px(14)
-          .py(11)
+          .px(8)
+          .py(6)
           .bg(c.chrome)
           .border_b(1)
           .border_color(c.borderSubtle)
@@ -1576,8 +1578,8 @@ export default class KeepSettings extends View {
       ? v_flex()
           .flex_1()
           .min_w(0)
-          .px(12)
-          .py(10)
+          .px(8)
+          .py(6)
           .gap(8)
           .child(
             h_flex()
@@ -1599,8 +1601,8 @@ export default class KeepSettings extends View {
       : h_flex()
           .flex_1()
           .min_w(0)
-          .px(12)
-          .py(10)
+          .px(8)
+          .py(6)
           .gap(12)
           .items_center()
           .justify_between()
@@ -2735,8 +2737,8 @@ export default class KeepSettings extends View {
         )
         .child(
           div()
-            .px(14)
-            .py(7)
+            .px(8)
+            .py(6)
             .bg(c.chrome)
             .border_b(1)
             .border_color(c.borderSubtle)
@@ -3546,7 +3548,7 @@ export default class KeepSettings extends View {
   lcFlowMode(): boolean {
     const top = measuredHeight(this._lcH, "top", -1);
     if (top < 0) return false;
-    const body = this.settingsDialogH() - measuredHeight(this._chromeH, "chrome", 85);
+    const body = this.settingsDialogH() - measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
     return body - 10 - top - 1 < LC_DETAIL_MIN;
   }
 
@@ -3633,8 +3635,8 @@ export default class KeepSettings extends View {
   lcSubhead(c: ThemePalette, text: string): Element {
     return div()
       .w_full()
-      .px(14)
-      .py(7)
+      .px(8)
+      .py(6)
       .bg(c.chrome)
       .border_b(1)
       .border_color(c.borderSubtle)
@@ -3647,8 +3649,8 @@ export default class KeepSettings extends View {
   lcInfoRow(c: ThemePalette, text: string): Element {
     return h_flex()
       .w_full()
-      .px(14)
-      .py(10)
+      .px(8)
+      .py(6)
       .gap(8)
       .items_start()
       .border_b(1)
@@ -3667,8 +3669,8 @@ export default class KeepSettings extends View {
     return zedInteractive(
       h_flex()
         .w_full()
-        .px(14)
-        .py(10)
+        .px(8)
+        .py(6)
         .gap(8)
         .items_center()
         .border_b(1)
@@ -3691,8 +3693,8 @@ export default class KeepSettings extends View {
       return zedInteractive(
         h_flex()
           .w_full()
-          .px(10)
-          .py(8)
+          .px(8)
+          .py(6)
           .gap(10)
           .items_start()
           .bg(on ? (danger ? c.blockedSurface : c.selected) : c.raised)
@@ -4025,8 +4027,7 @@ export default class KeepSettings extends View {
             "set-wc-stld",
             days(v.wcSettledDays, true),
             () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, -1) }),
-            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) }),
-            96
+            () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, v.wcSettledDays, 1) })
           ),
           opts("worktreeCleanup.worktreeSettledAfterDays", v.wcSettledDays, { dimOff: wcOff })
         )
@@ -4174,8 +4175,8 @@ export default class KeepSettings extends View {
           const desc = p.kind === "after" ? `${p.minutes}m` : `${p.day} ${p.time}`;
           return h_flex()
             .w_full()
-            .h(36)
-            .px(14)
+            .px(8)
+            .py(6)
             .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
             .border_b(1)
             .border_color(c.borderSubtle)
@@ -4217,8 +4218,8 @@ export default class KeepSettings extends View {
         el.child(
           h_flex()
             .w_full()
-            .px(14)
-            .py(9)
+            .px(8)
+            .py(6)
             .flex_wrap()
             .gap(6)
             .bg(c.chrome)
@@ -4327,8 +4328,8 @@ export default class KeepSettings extends View {
           .gap(0)
           .child(
             div()
-              .px(14)
-              .py(7)
+              .px(8)
+              .py(6)
               .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderSubtle)
@@ -4453,7 +4454,8 @@ export default class KeepSettings extends View {
       .child(
         h_flex()
           .w_full()
-          .pb(8)
+          .px(8)
+          .py(6)
           .gap(10)
           .items_center()
           .justify_between()
@@ -4531,16 +4533,17 @@ export default class KeepSettings extends View {
           .opacity(this._enter.toast ? 0 : 1)
           .transition("opacity", { duration: 240, easing: "ease-out" })
           .transition("top", { duration: 240, easing: "ease-out" })
-          .h(36)
-          .pl(12)
-          .pr(6)
+          .h(28)
+          .pl(10)
           .gap(10)
           .items_center()
-          .bg(c.solid)
-          .text_color(c.solidFg)
-          .text_size(UI.fsControl)
+          .bg(c.popover)
+          .border_1()
+          .border_color(c.border)
+          .text_color(c.fg)
+          .text_size(UI.fsSub)
           .shadow_lg()
-          .child(svg(I("check")).w(13).h(13).flex_none().text_color(c.solidFg))
+          .child(svg(I("check")).w(13).h(13).flex_none().text_color(c.muted))
           .child(
             div()
               .whitespace_nowrap()
@@ -4554,31 +4557,18 @@ export default class KeepSettings extends View {
               )
           )
           .child(
-            zedInteractive(
-              div()
-                .h(26)
-                .px(10)
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(c.solidFg)
-                .opacity(0.85)
-                .hover((sh) => sh.opacity(1))
-                .font_semibold()
-                .text_color(c.solidFg)
-                .child(t("common.undo")),
-              {
-                id: "set-lc-toast-undo",
-                role: "button",
-                label: t("common.undo"),
-                onClick: (_e, c2) => {
-                  const cur = this._lcToast;
-                  this._lcToast = null;
-                  if (cur) this.undoLcPreset(cur);
-                  c2?.notify?.();
-                },
-              }
-            )
+            zedBtn(c, {
+              id: "set-lc-toast-undo",
+              label: t("common.undo"),
+              variant: "default",
+              flush: true,
+              onClick: (_e, c2) => {
+                const cur = this._lcToast;
+                this._lcToast = null;
+                if (cur) this.undoLcPreset(cur);
+                c2?.notify?.();
+              },
+            })
           )
       );
   }
@@ -4944,8 +4934,8 @@ export default class KeepSettings extends View {
                     .child(
                       h_flex()
                         .w_full()
-                        .px(14)
-                        .py(10)
+                        .px(8)
+                        .py(6)
                         .gap(10)
                         .items_center()
                         .justify_between()
@@ -4998,54 +4988,33 @@ export default class KeepSettings extends View {
                             .items_center()
                             .flex_wrap()
                             .child(
-                              zedSeg(
-                                c,
-                                `pcmode-${idx}`,
-                                cleanupModeOpts,
-                                cMode,
-                                (v) => {
-                                  if (v === "inherit") setPcRule(null);
-                                  else if (v === "off") setPcRule({ mode: "off" });
-                                  else {
-                                    const safeKeep =
-                                      pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
-                                    setPcRule({
-                                      ...OFF_WORKTREE_CLEANUP_DEFAULTS,
-                                      ...pWc,
-                                      mode: "custom",
-                                      worktreeKeepWhen: safeKeep,
-                                    });
-                                  }
-                                },
-                                { h: 28 }
-                              )
+                              zedSeg(c, `pcmode-${idx}`, cleanupModeOpts, cMode, (v) => {
+                                if (v === "inherit") setPcRule(null);
+                                else if (v === "off") setPcRule({ mode: "off" });
+                                else {
+                                  const safeKeep =
+                                    pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
+                                  setPcRule({
+                                    ...OFF_WORKTREE_CLEANUP_DEFAULTS,
+                                    ...pWc,
+                                    mode: "custom",
+                                    worktreeKeepWhen: safeKeep,
+                                  });
+                                }
+                              })
                             )
                             .child(
-                              zedSeg(
-                                c,
-                                `pc-fetch-mode-${idx}`,
-                                fetchModeOpts,
-                                fMode,
-                                (v) => {
-                                  if (v === "inherit") setPfRule(null);
-                                  else if (v === "off") setPfRule({ mode: "off" });
-                                  else setPfRule({ mode: "custom", minutes: fMin });
-                                },
-                                { h: 28 }
-                              )
+                              zedSeg(c, `pc-fetch-mode-${idx}`, fetchModeOpts, fMode, (v) => {
+                                if (v === "inherit") setPfRule(null);
+                                else if (v === "off") setPfRule({ mode: "off" });
+                                else setPfRule({ mode: "custom", minutes: fMin });
+                              })
                             )
                             .child(
-                              zedSeg(
-                                c,
-                                `pc-handoff-mode-${idx}`,
-                                hoProjModeOpts,
-                                hoProjMode,
-                                (v) => {
-                                  if (v === "inherit") setPhoRule(null);
-                                  else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
-                                },
-                                { h: 28 }
-                              )
+                              zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
+                                if (v === "inherit") setPhoRule(null);
+                                else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
+                              })
                             )
                             .when(cMode !== "inherit" || fMode !== "inherit" || hoProjMode !== "inherit", (el) =>
                               el.child(
@@ -5379,8 +5348,8 @@ export default class KeepSettings extends View {
       .child(
         h_flex()
           .w_full()
-          .px(14)
-          .py(10)
+          .px(8)
+          .py(6)
           .border_b(1)
           .border_color(c.borderSubtle)
           .items_center()
@@ -5520,8 +5489,8 @@ export default class KeepSettings extends View {
 
           return v_flex()
             .w_full()
-            .px(14)
-            .py(10)
+            .px(8)
+            .py(6)
             .bg(idx % 2 === 0 ? c.rowAlt : "#00000000")
             .border_b(1)
             .border_color(c.borderSubtle)
@@ -6010,8 +5979,7 @@ export default class KeepSettings extends View {
               "set-ag-host",
               machinesUi.map((m) => ({ value: m.scope, label: m.label })),
               activeInspect,
-              selectAgentHost,
-              { h: 24 }
+              selectAgentHost
             )
           : h_flex()
               .id("set-ag-host-wrap")
@@ -6065,8 +6033,8 @@ export default class KeepSettings extends View {
       subtitle: t("settings.cardHostSub"),
       bodyEl: h_flex()
         .w_full()
-        .px(14)
-        .py(12)
+        .px(8)
+        .py(6)
         .gap(8)
         .items_center()
         .flex_wrap()
@@ -6140,8 +6108,7 @@ export default class KeepSettings extends View {
             ...machines.map((m) => ({ value: m.scope, label: m.label })),
           ],
           hoScope ?? "__all__",
-          (v, c2) => pick(v === "__all__" ? null : v, c2),
-          { h: 26 }
+          (v, c2) => pick(v === "__all__" ? null : v, c2)
         )
       : null;
     // In Fleet Common, machines that keep their own settings are listed with a jump and a revert.
@@ -6151,8 +6118,8 @@ export default class KeepSettings extends View {
           h_flex()
             .id(`set-ho-ov-${ov.scope}`)
             .w_full()
-            .px(14)
-            .py(8)
+            .px(8)
+            .py(6)
             .gap(10)
             .items_center()
             .justify_between()
@@ -6443,7 +6410,7 @@ export default class KeepSettings extends View {
             });
           }
 
-          const chromeH = measuredHeight(this._chromeH, "chrome", 85);
+          const chromeH = measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
           const isClosed = () => Boolean(this._closed);
           let bodyEl: Element | null = null;
           let bodyRegion: Element;
@@ -6642,11 +6609,9 @@ export default class KeepSettings extends View {
                     h_flex()
                       .w_full()
                       .px(16)
-                      .py(8)
-                      .bg(c.chrome)
                       .border_b(1)
-                      .border_color(c.borderSubtle)
-                      .items_center()
+                      .border_color(c.border)
+                      .items_end()
                       .justify_between()
                       .gap(10)
                       .child(
@@ -6658,30 +6623,24 @@ export default class KeepSettings extends View {
                               const on = this._tab === item.id;
                               return zedTab(
                                 h_flex()
-                                  .px(11)
-                                  .py(6)
+                                  .h(SETTINGS_TAB_H)
+                                  .px(10)
                                   .gap(6)
-                                  .bg(on ? c.selected : "#00000000")
                                   .border_b(2)
                                   .border_color(on ? c.accent : "#00000000")
                                   .items_center()
-                                  .hover((sh) => {
-                                    if (!on) sh.bg(c.hover);
-                                  })
+                                  .text_size(UI.fsControl)
+                                  .font_weight(on ? 600 : 500)
+                                  .text_color(on ? c.fg : c.muted)
+                                  .hover((sh) => sh.text_color(c.fg))
                                   .child(
                                     svg(I(item.icon))
-                                      .w(14)
-                                      .h(14)
+                                      .w(13)
+                                      .h(13)
                                       .flex_none()
                                       .text_color(on ? c.accentText : c.muted)
                                   )
-                                  .child(
-                                    div()
-                                      .text_size(UI.fsControl)
-                                      .font_weight(on ? 600 : 500)
-                                      .text_color(on ? c.fg : c.muted)
-                                      .child(t(item.labelKey))
-                                  ),
+                                  .child(t(item.labelKey)),
                                 {
                                   id: `set-nav-${item.id}`,
                                   label: t(item.labelKey),

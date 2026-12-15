@@ -110,8 +110,7 @@ export default class KeepProjectFilter extends View {
       const projIdOf = (u: UnifiedProject) => u.projectId || (u as any).key;
       const entries: Array<string | null> = [null, ...projects.map(projIdOf)];
       if (this.at < 0 || this.at >= entries.length) {
-        const idx = entries.indexOf(active);
-        this.at = idx >= 0 ? idx : 0;
+        this.at = Math.max(entries.indexOf(active), 0);
       }
 
       const selectFilter = (keyVal: string | null) => {
@@ -119,9 +118,9 @@ export default class KeepProjectFilter extends View {
         closePopupAction(props());
       };
 
-      const pfContentH = entries.length * 28 + 6;
+      const rowH = 24;
       const pfMaxH = 340;
-      const pfNeedsScroll = pfContentH > pfMaxH;
+      const pfNeedsScroll = entries.length > Math.floor(pfMaxH / rowH);
 
       return zedPopupFrame(c, {
         id: "keep-project-filter-popup",
@@ -150,12 +149,11 @@ export default class KeepProjectFilter extends View {
             h_flex()
               .flex_none()
               .w_full()
-              .h(26)
-              .px(9)
-              .bg(c.chrome)
+              .h(rowH)
+              .px(8)
               .items_center()
               .justify_between()
-              .gap(6)
+              .gap(8)
               .child(
                 flexTruncateText(String(t("filter.title") || "").toUpperCase(), {
                   size: UI.fsMeta,
@@ -170,16 +168,13 @@ export default class KeepProjectFilter extends View {
               v_flex()
                 .w_full()
                 .when(pfNeedsScroll, (el) => el.h(pfMaxH).overflow_hidden().overflow_y_scrollbar())
-                .py(3)
-                .gap(0)
                 .child(
                   zedRailRow(c, {
                     id: "pf-all",
-                    h: 28,
-                    px: 9,
-                    railColor: !active ? c.selRail : "#00000000",
-                    bg: !active ? c.selected : this.at === 0 ? c.hover : "#00000000",
-                    hoverBg: !active ? c.selected : c.hover,
+                    h: rowH,
+                    px: 8,
+                    bg: !active || this.at === 0 ? c.selected : "#00000000",
+                    hoverBg: !active || this.at === 0 ? c.selected : c.hover,
                     onClick: () => selectFilter(null),
                     child: h_flex()
                       .w_full()
@@ -240,22 +235,21 @@ export default class KeepProjectFilter extends View {
                     };
                     return zedRailRow(c, {
                       id: `pf-${pid}`,
-                      h: 28,
-                      px: 9,
-                      railColor: isSel ? c.selRail : "#00000000",
-                      bg: isSel ? c.selected : isKey ? c.hover : i % 2 === 1 ? c.rowAlt : "#00000000",
-                      hoverBg: isSel ? c.selected : c.hover,
+                      h: rowH,
+                      px: 8,
+                      bg: isSel || isKey ? c.selected : "#00000000",
+                      hoverBg: isSel || isKey ? c.selected : c.hover,
                       onClick: () => selectFilter(pid),
                       onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                       child: h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(6)
+                        .gap(8)
                         .child(
                           h_flex()
                             .flex_1()
-                            .gap(6)
+                            .gap(8)
                             .items_center()
                             .min_w(0)
                             .child(

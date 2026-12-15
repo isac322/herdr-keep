@@ -130,7 +130,6 @@ export default class KeepConfirm extends View {
       return zedDialogFrame(c, {
         id: "keep-confirm-card",
         width: hasSecondary ? 480 : 420,
-        height: hasSecondary ? 204 : 184,
         modal: true,
         onClose: () => {
           if (!this._submitting) closeOverlay(p.overlay);
@@ -142,7 +141,7 @@ export default class KeepConfirm extends View {
           else if (nk.key === "enter" && nk.unmodified) triggerConfirm(c2);
         },
         child: v_flex()
-          .size_full()
+          .w_full()
           .bg(c.popover)
           .overflow_hidden()
           .child(
@@ -157,18 +156,13 @@ export default class KeepConfirm extends View {
             })
           )
           .child(
-            v_flex()
-              .flex_1()
-              .px(14)
-              .py(12)
-              .bg(c.popover)
-              .justify_center()
-              .child(
-                div()
-                  .text_size(UI.fsBody)
-                  .text_color(c.muted)
-                  .child(p.message || t("confirm.defaultMsg"))
-              )
+            div()
+              .px(12)
+              .pt(8)
+              .pb(16)
+              .text_size(UI.fsBody)
+              .text_color(c.muted)
+              .child(p.message || t("confirm.defaultMsg"))
           )
           .child(
             zedDlgFoot(c, {
@@ -181,8 +175,9 @@ export default class KeepConfirm extends View {
                   zedBtn(c, {
                     id: "confirm-cancel",
                     label: p.cancelLabel || t("common.cancel"),
+                    variant: "ghost",
                     flush: true,
-                    minW: 72,
+                    minW: 64,
                     disabled: this._submitting,
                     onClick: () => closeOverlay(p.overlay),
                   })
@@ -194,7 +189,7 @@ export default class KeepConfirm extends View {
                       label: p.secondaryLabel,
                       variant: p.secondaryVariant || "default",
                       flush: true,
-                      minW: 108,
+                      minW: 64,
                       disabled: this._submitting,
                       onClick: (_e, c2) => triggerSecondary(c2),
                     })
@@ -204,9 +199,10 @@ export default class KeepConfirm extends View {
                   zedBtn(c, {
                     id: "confirm-ok",
                     label: p.confirmLabel || t("common.confirm"),
+                    kbd: this._submitting ? null : "↵",
                     variant: p.destructive ? "danger" : "primary",
                     flush: true,
-                    minW: 86,
+                    minW: 64,
                     disabled: this._submitting,
                     confirmRequired: Boolean(p.destructive),
                     onClick: (_e, c2) => triggerConfirm(c2),

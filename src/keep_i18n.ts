@@ -365,8 +365,6 @@ const EN = {
   "ctx.restoreArchive": "Restore from archive",
   "ctx.archiveThread": "Archive thread",
   "ctx.deleteThread": "Delete thread",
-  "ctx.pinnedTag": "PINNED",
-  "ctx.menuTag": "MENU",
 
   // Project filter
   "filter.title": "PROJECT FILTER",
@@ -1484,8 +1482,6 @@ const KO = {
   "ctx.restoreArchive": "보관에서 복원",
   "ctx.archiveThread": "스레드 보관",
   "ctx.deleteThread": "스레드 삭제",
-  "ctx.pinnedTag": "고정됨",
-  "ctx.menuTag": "메뉴",
 
   // Project filter
   "filter.title": "프로젝트 필터",

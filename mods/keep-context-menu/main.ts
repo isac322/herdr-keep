@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { props, closeOverlay, run, panes, terminals, spaces } from "herdr";
+import { props, closeOverlay, panes, terminals, spaces } from "herdr";
 import {
   C,
   I,
@@ -95,6 +95,10 @@ type MenuActionItem = {
 };
 
 type MenuItem = { sep: true } | MenuActionItem;
+
+function menuSeparator(c: ThemePalette): Element {
+  return div().w_full().flex_none().my(2).border_t(1).border_color(c.border);
+}
 
 export default class KeepContextMenu extends View {
   _scope!: ViewScope | null;
@@ -253,11 +257,7 @@ export default class KeepContextMenu extends View {
     this.handle?.release();
   }
 
-  buildItems(shortcut: (action: string, fallback?: string) => string): {
-    title: string;
-    isPinned: boolean;
-    items: MenuItem[];
-  } {
+  buildItems(shortcut: (action: string, fallback?: string) => string): MenuItem[] {
     const p = props() || {};
     const tabId = p.tabId;
     const s = getSettings();
@@ -286,188 +286,204 @@ export default class KeepContextMenu extends View {
           : null;
     const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
-    return {
-      title: sess?.title || t("common.thread"),
-      isPinned,
-      items: [
-        {
-          id: "pin",
-          label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-          shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
-          icon: isPinned ? "pin-off" : "pin",
-          shortcut: shortcut("keep-header.toggle_pin"),
-          directAsync: !isPinned && autoResumes,
-          run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
+    return [
+      {
+        id: "pin",
+        label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+        shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
+        icon: isPinned ? "pin-off" : "pin",
+        shortcut: shortcut("keep-header.toggle_pin"),
+        directAsync: !isPinned && autoResumes,
+        run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
+      },
+      {
+        id: "snooze",
+        label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}...`,
+        shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
+        icon: isSnoozed ? "bell" : "alarm-clock",
+        shortcut: shortcut("keep-header.open_snooze"),
+        opensPopup: !isSnoozed,
+        directAsync: isSnoozed && autoResumes,
+        run: () => {
+          if (isSnoozed) return wakeThread(tabId);
+          toggleAnchoredPopup({
+            triggerId: "cm-snooze",
+            mod: "keep-snooze",
+            width: UI.popupSnoozeW,
+            props: { tabId, title: sess?.title || "" },
+          });
         },
-        {
-          id: "snooze",
-          label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}...`,
-          shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
-          icon: isSnoozed ? "bell" : "alarm-clock",
-          shortcut: shortcut("keep-header.open_snooze"),
-          opensPopup: !isSnoozed,
-          directAsync: isSnoozed && autoResumes,
-          run: () => {
-            if (isSnoozed) return wakeThread(tabId);
-            toggleAnchoredPopup({
-              triggerId: "cm-snooze",
-              mod: "keep-snooze",
-              width: UI.popupSnoozeW,
-              props: { tabId, title: sess?.title || "" },
-            });
-          },
+      },
+      {
+        id: "settle",
+        label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+        shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
+        icon: isSettled ? "rotate-ccw" : "moon",
+        shortcut: shortcut("keep-header.toggle_settle"),
+        directAsync: isSettled && autoResumes,
+        run: () => requestSettleThread(tabId, !isSettled, "manual"),
+      },
+      {
+        id: "mem",
+        label: memBusyLabel ?? (isUnloaded ? t("ctx.memResume") : t("ctx.memUnload")),
+        shortLabel: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
+        icon: isUnloaded ? "play" : "cpu",
+        disabled: memBusyLabel != null,
+        directAsync: true,
+        run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
+      },
+      { sep: true },
+      ...(isWoke
+        ? [
+            {
+              id: "dismiss-woke",
+              label: t("ctx.dismissWoke"),
+              icon: "bell",
+              run: () => dismissWoke(tabId),
+            },
+          ]
+        : []),
+      ...(canAwaitChildren || isAwaitingChildren
+        ? [
+            {
+              id: "await-children",
+              label: isAwaitingChildren ? t("ctx.stopAwaitChildren") : t("ctx.awaitChildren"),
+              icon: isAwaitingChildren ? "rotate-ccw" : "hourglass",
+              run: () => awaitChildrenThread(tabId, !isAwaitingChildren),
+            },
+          ]
+        : []),
+      {
+        id: "unread",
+        label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
+        icon: "circle-check",
+        run: () => markUnread(tabId, !isUnread),
+      },
+      {
+        id: "rename",
+        label: t("ctx.renameThread"),
+        icon: "edit",
+        shortcut: shortcut("keep-header.rename_thread", "F2"),
+        keepOpen: true,
+        run: (c2) => this.startThreadRename(c2),
+      },
+      ...(sess?.titleSource === "manual"
+        ? [
+            {
+              id: "reset-title",
+              label: t("ctx.resetAutoTitle"),
+              icon: "rotate-ccw",
+              run: () => resetAutoTitle(tabId),
+            },
+          ]
+        : []),
+      {
+        id: "changes",
+        label: t("ctx.viewChanges"),
+        icon: "file-diff",
+        shortcut: shortcut("keep-header.toggle_panel"),
+        run: () => openRightPanel("diff"),
+      },
+      {
+        id: "details",
+        label: t("ctx.threadDetails"),
+        icon: "info",
+        run: () => openRightPanel("details"),
+      },
+      { sep: true },
+      {
+        id: "copy-id",
+        label: t("ctx.copyThreadId"),
+        icon: "copy",
+        run: (c2) => {
+          copyToClipboard(String(tabId || ""), c2);
+          showToast(t("toast.copiedThreadId"));
         },
-        {
-          id: "settle",
-          label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-          shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
-          icon: isSettled ? "rotate-ccw" : "moon",
-          shortcut: shortcut("keep-header.toggle_settle"),
-          directAsync: isSettled && autoResumes,
-          run: () => requestSettleThread(tabId, !isSettled, "manual"),
-        },
-        {
-          id: "mem",
-          label: memBusyLabel ?? (isUnloaded ? t("ctx.memResume") : t("ctx.memUnload")),
-          shortLabel: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
-          icon: isUnloaded ? "play" : "cpu",
-          disabled: memBusyLabel != null,
-          directAsync: true,
-          run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
-        },
-        { sep: true },
-        ...(isWoke
-          ? [
-              {
-                id: "dismiss-woke",
-                label: t("ctx.dismissWoke"),
-                icon: "bell",
-                run: () => dismissWoke(tabId),
-              },
-            ]
-          : []),
-        ...(canAwaitChildren || isAwaitingChildren
-          ? [
-              {
-                id: "await-children",
-                label: isAwaitingChildren ? t("ctx.stopAwaitChildren") : t("ctx.awaitChildren"),
-                icon: isAwaitingChildren ? "rotate-ccw" : "hourglass",
-                run: () => awaitChildrenThread(tabId, !isAwaitingChildren),
-              },
-            ]
-          : []),
-        {
-          id: "unread",
-          label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
-          icon: "circle-check",
-          run: () => markUnread(tabId, !isUnread),
-        },
-        {
-          id: "rename",
-          label: t("ctx.renameThread"),
-          icon: "edit",
-          shortcut: shortcut("keep-header.rename_thread", "F2"),
-          keepOpen: true,
-          run: (c2) => this.startThreadRename(c2),
-        },
-        ...(sess?.titleSource === "manual"
-          ? [
-              {
-                id: "reset-title",
-                label: t("ctx.resetAutoTitle"),
-                icon: "rotate-ccw",
-                run: () => resetAutoTitle(tabId),
-              },
-            ]
-          : []),
-        {
-          id: "changes",
-          label: t("ctx.viewChanges"),
-          icon: "file-diff",
-          shortcut: shortcut("keep-header.toggle_panel"),
-          run: () => openRightPanel("diff"),
-        },
-        {
-          id: "details",
-          label: t("ctx.threadDetails"),
-          icon: "info",
-          run: () => openRightPanel("details"),
-        },
-        { sep: true },
-        {
-          id: "copy-id",
-          label: t("ctx.copyThreadId"),
-          icon: "copy",
-          run: (c2) => {
-            copyToClipboard(String(tabId || ""), c2);
-            showToast(t("toast.copiedThreadId"));
-          },
-        },
-        {
-          id: "archive",
-          label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
-          icon: isArchived ? "archive-restore" : "archive",
-          directAsync: isArchived && autoResumes,
-          run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
-        },
-        {
-          id: "delete",
-          label: t("ctx.deleteThread"),
-          icon: "trash",
-          danger: true,
-          directAsync: !s.confirmThreadDelete,
-          run: () => deleteThread(tabId),
-        },
-      ],
-    };
+      },
+      {
+        id: "archive",
+        label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
+        icon: isArchived ? "archive-restore" : "archive",
+        directAsync: isArchived && autoResumes,
+        run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
+      },
+      {
+        id: "delete",
+        label: t("ctx.deleteThread"),
+        icon: "trash",
+        danger: true,
+        directAsync: !s.confirmThreadDelete,
+        run: () => deleteThread(tabId),
+      },
+    ];
   }
 
-  renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number): Element {
+  renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number, triage = false): Element {
     const sel = !item.disabled && actIdx === this.at;
     const fg = item.disabled ? c.dim : item.danger ? c.error : sel ? c.fg : c.muted;
-    const rowId = `cm-${item.id}-${idx}`;
-    const el = zedRailRow(c, {
-      id: rowId,
-      h: 28,
-      px: 9,
-      confirmRequired: Boolean(item.danger),
-      railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
-      bg: sel ? (item.danger ? c.errorSurface : c.selected) : idx % 2 === 1 ? c.rowAlt : "#00000000",
-      hoverBg: item.disabled ? undefined : item.danger ? c.errorSurface : c.hover,
-      onHover: (hov, cx) => {
-        if (item.disabled) return;
-        if (hov && this.at !== actIdx) {
-          this.at = actIdx;
-          cx.notify();
+    const bg = sel ? c.selected : "#00000000";
+    const hoverBg = item.disabled ? undefined : sel ? c.selected : c.hover;
+    const label = (triage && item.shortLabel) || item.label;
+    const onHover = (hovered: boolean, cx: Context) => {
+      if (!item.disabled && hovered && this.at !== actIdx) {
+        this.at = actIdx;
+        cx.notify();
+      }
+    };
+    const onClick = (_e: unknown, cx: Context) => {
+      if (!item.disabled) this.invokeItem(item, cx);
+    };
+    const child = h_flex()
+      .w_full()
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .child(
+        h_flex()
+          .flex_1()
+          .gap(8)
+          .items_center()
+          .min_w(0)
+          .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(fg))
+          .child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }))
+      )
+      .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!)));
+
+    if (triage) {
+      return zedInteractive(
+        h_flex()
+          .w_full()
+          .h(24)
+          .px(8)
+          .bg(bg)
+          .items_center()
+          .when(Boolean(hoverBg), (el) => el.hover((style) => style.bg(hoverBg!)))
+          .child(child),
+        {
+          id: `cm-grid-${item.id}`,
+          role: "button",
+          label,
+          enabled: !item.disabled,
+          selected: sel,
+          confirmRequired: Boolean(item.danger),
+          cursorPointer: !item.disabled,
+          onHover,
+          onClick,
         }
-      },
-      onClick: (_e, c2) => {
-        if (item.disabled) return;
-        this.invokeItem(item, c2);
-      },
-      child: h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(6)
-        .child(
-          h_flex()
-            .flex_1()
-            .gap(6)
-            .items_center()
-            .min_w(0)
-            .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(fg))
-            .child(
-              flexTruncateText(item.label, {
-                size: UI.fsControl,
-                weight: "medium",
-                color: fg,
-              })
-            )
-        )
-        .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!))),
+      );
+    }
+
+    return zedRailRow(c, {
+      id: `cm-${item.id}-${idx}`,
+      h: 24,
+      px: 8,
+      confirmRequired: Boolean(item.danger),
+      bg,
+      hoverBg,
+      onHover,
+      onClick,
+      child,
     });
-    return el;
   }
 
   renderProjectMenu(c: ThemePalette, p: Record<string, any>, cx: Context): Element {
@@ -640,17 +656,16 @@ export default class KeepContextMenu extends View {
         .bg(c.popover)
         .child(
           h_flex()
-            .h(30)
-            .px(9)
-            .bg(c.chrome)
+            .h(24)
+            .px(8)
             .items_center()
             .justify_between()
-            .gap(6)
+            .gap(8)
             .child(
               h_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(6)
+                .gap(8)
                 .items_center()
                 .child(
                   renderProjectIcon(curName, {
@@ -919,16 +934,10 @@ export default class KeepContextMenu extends View {
               )
           )
         )
-        .child(
-          v_flex()
-            .py(3)
-            .gap(0)
-            .children(
-              actions.map((item, idx) => {
-                if (item.sep) return div().my(2).border_t(1).border_color(c.raised);
-                return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
-              })
-            )
+        .children(
+          actions.map((item, idx) =>
+            item.sep ? menuSeparator(c) : this.renderMenuRow(c, item, idx, actionable.indexOf(item))
+          )
         ),
     });
   }
@@ -940,13 +949,9 @@ export default class KeepContextMenu extends View {
       if (p.mode === "project") {
         return this.renderProjectMenu(c, p, cx);
       }
-      const s = getSettings();
-      const shortcut = buildShortcutMap();
-      const { title, isPinned, items } = this.buildItems(shortcut);
+      const items = this.buildItems(buildShortcutMap());
       const actionable = items.filter((x): x is MenuActionItem => !x.sep);
-      const triageItems = items.filter((x): x is MenuActionItem => !x.sep && TRIAGE_IDS.has(x.id));
-      const utilityItems = items.filter((x) => x.sep || !TRIAGE_IDS.has(x.id));
-      const showTriageGrid = Boolean(s.uxGroupAttention);
+      const compactTriageLabels = getSettings().uxGroupAttention;
 
       return zedPopupFrame(c, {
         id: "keep-context-menu-popup",
@@ -1019,119 +1024,17 @@ export default class KeepContextMenu extends View {
                 )
             )
           )
-          .when(showTriageGrid, (el) =>
-            el
-              .child(
-                v_flex()
-                  .w_full()
-                  .p(0)
-                  .gap(0)
-                  .bg(c.raised)
-                  .children(
-                    [0, 2].map((start) =>
-                      h_flex()
-                        .w_full()
-                        .p(0)
-                        .gap(0)
-                        .children(
-                          triageItems.slice(start, start + 2).map((it, colIdx) => {
-                            const actIdx = actionable.indexOf(it);
-                            const sel = !it.disabled && actIdx === this.at;
-                            const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
-                            return zedInteractive(
-                              h_flex()
-                                .flex_1()
-                                .h(30)
-                                .px(9)
-                                .gap(5)
-                                .items_center()
-                                .justify_between()
-                                .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
-                                .when(!it.disabled, (el) => el.hover((sh) => sh.bg(c.hover)))
-                                .child(
-                                  h_flex()
-                                    .flex_1()
-                                    .gap(5)
-                                    .items_center()
-                                    .min_w(0)
-                                    .child(
-                                      svg(I(it.icon))
-                                        .w(14)
-                                        .h(14)
-                                        .flex_none()
-                                        .text_color(sel ? c.fg : c.muted)
-                                    )
-                                    .child(
-                                      flexTruncateText(it.shortLabel, {
-                                        size: UI.fsControl,
-                                        weight: "medium",
-                                        color: sel ? c.fg : c.muted,
-                                      })
-                                    )
-                                )
-                                .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!))),
-                              {
-                                id: `cm-grid-${it.id}`,
-                                role: "button",
-                                label: it.shortLabel || it.label,
-                                enabled: !it.disabled,
-                                selected: sel,
-                                confirmRequired: Boolean(it.danger),
-                                cursorPointer: !it.disabled,
-                                onHover: (hov, cx2) => {
-                                  if (it.disabled) return;
-                                  if (hov && this.at !== actIdx) {
-                                    this.at = actIdx;
-                                    cx2.notify();
-                                  }
-                                },
-                                onClick: (_e, c2) => {
-                                  if (it.disabled) return;
-                                  this.invokeItem(it, c2);
-                                },
-                              }
-                            );
-                          })
-                        )
-                    )
-                  )
-              )
-              .child(
-                v_flex()
-                  .py(3)
-                  .gap(0)
-                  .children(
-                    utilityItems.map((item, idx) => {
-                      if (item.sep) return idx === 0 ? div() : div().my(2).border_t(1).border_color(c.raised);
-                      return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
-                    })
-                  )
-              )
-          )
-          .when(!showTriageGrid, (el) =>
-            el.child(
-              v_flex()
-                .py(3)
-                .gap(0)
-                .children(
-                  items.map((item, idx) => {
-                    if (item.sep) return div().my(2).border_t(1).border_color(c.raised);
-                    return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
-                  })
-                )
-            )
-          )
-          // Stepped footer strip
-          .child(
-            h_flex()
-              .h(26)
-              .px(9)
-              .bg(c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(6)
-              .child(flexTruncateText(title, { size: UI.fsMeta, color: c.dim }))
-              .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
+          .children(
+            items.map((item, idx) => {
+              if (item.sep) return menuSeparator(c);
+              return this.renderMenuRow(
+                c,
+                item,
+                compactTriageLabels ? idx - TRIAGE_IDS.size : idx,
+                actionable.indexOf(item),
+                Boolean(compactTriageLabels && TRIAGE_IDS.has(item.id))
+              );
+            })
           ),
       });
     }, this._scope);

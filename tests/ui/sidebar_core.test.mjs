@@ -305,6 +305,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
       assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
       core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+      const stripTree = getTree();
+      assert.equal(nodeProps(findById(stripTree, "sb-toast-strip")?.node)?.h, 28, "undo strip is a 28px bar");
+      assert.ok(
+        "h_full" in (nodeProps(findById(stripTree, "sb-toast-undo")?.node) || {}),
+        "undo button is flush: it fills the strip height"
+      );
       clickElement(getTree(), "sb-toast-undo");
       core.showToast("Simple toast");
       for (const id of [

@@ -17,6 +17,7 @@ import {
   closeProjectHome,
   zedBtn,
   zedInteractive,
+  zedParentScope,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -150,7 +151,9 @@ export default class KeepToast extends View {
     return desc;
   }
 
-  frame(c: ThemePalette, p: Record<string, any>): Element {
+  /** The toast fills the host's toast box; its click action also sits as a flush "Open ↵" button on
+   *  the right edge, the full height of the box, like every other bar action. */
+  frame(c: ThemePalette, p: Record<string, any>, content: Element[]): Element {
     const onToastClick = () => {
       const terminal = actionTerminal(p);
       if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
@@ -169,13 +172,20 @@ export default class KeepToast extends View {
       }
       if (p?.overlay) closeOverlay(p.overlay);
     };
+    const body = h_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(10)
+      .items_center()
+      .when(p.fitHeight, (el) => el.py(10))
+      .children(content);
     return zedInteractive(
       h_flex()
-        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
+        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none())
         .when(!p.fitHeight, (el) => el.size_full())
-        .px(18)
-        .gap(12)
-        .items_center()
+        .pl(12)
+        .gap(10)
+        .items_stretch()
         .bg(c.popover)
         .hover((s) => s.bg(c.hover)),
       {
@@ -184,7 +194,23 @@ export default class KeepToast extends View {
         label: String(p.title || p.keep?.status || "toast"),
         onClick: () => onToastClick(),
       }
-    );
+    )
+      .when(!p.action?.name, (el) => el.pr(12))
+      .child(body)
+      .when(Boolean(p.action?.name), (el) =>
+        el.child(
+          zedParentScope("keep-toast", () =>
+            zedBtn(c, {
+              id: "toast-open",
+              label: t("common.open"),
+              kbd: "↵",
+              flush: true,
+              minW: 64,
+              onClick: () => onToastClick(),
+            })
+          )
+        )
+      );
   }
 
   renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {
@@ -279,18 +305,15 @@ export default class KeepToast extends View {
               ? "error"
               : p.level;
       const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
-      return this.frame(c, p)
-        .child(
-          p.icon
-            ? image(p.icon).w(18).h(18).flex_none()
-            : div()
-                .size(6)
-                .rounded_full()
-                .flex_none()
-                .bg(c[dotKey] ?? c.accent)
-        )
-        .child(
-          v_flex()
+      return this.frame(c, p, [
+        p.icon
+          ? image(p.icon).w(18).h(18).flex_none()
+          : div()
+              .size(6)
+              .rounded_full()
+              .flex_none()
+              .bg(c[dotKey] ?? c.accent),
+        v_flex()
             .flex_1()
             .overflow_hidden()
             .child(

@@ -60,6 +60,7 @@ import {
   t,
   zedInteractive,
   zedTab,
+  zedSeg,
   zedListRow,
   zedScrollRegion,
   setQaScopeMeta,
@@ -100,7 +101,7 @@ export default class KeepNewThread extends View {
   agentsProbed!: boolean;
   showMoreAgents!: boolean;
   agent!: string;
-  worktreeMode!: string;
+  worktreeMode!: "local" | "worktree";
   baseRef!: string | null;
   defaultBranch!: string | null;
   isScratch!: boolean;
@@ -676,7 +677,7 @@ export default class KeepNewThread extends View {
         isScratch: isScr,
         shouldDispatch: () => !this._closed && isKeepLayoutActive(),
       });
-      if (res && res.aborted) {
+      if (res?.aborted) {
         if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
         return;
       }
@@ -808,30 +809,38 @@ export default class KeepNewThread extends View {
           .child(
             v_flex()
               .size_full()
-              // 1. Flush Command Search Header (Monotone Step Bleed)
               .child(
-                zedInputBar(c, {
-                  id: "nt-search-bar",
-                  input: this.searchInput,
-                  cx,
-                  h: 36,
-                  flush: true,
-                  textSize: UI.fsBody,
-                  leading: h_flex()
-                    .flex_none()
-                    .w(36)
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted)),
-                  trailing: [
-                    this.query.length > 0 &&
+                h_flex()
+                  .w_full()
+                  .h(UI.dlgHeadH)
+                  .flex_none()
+                  .items_stretch()
+                  .child(
+                    zedInputBar(c, {
+                      id: "nt-search-bar",
+                      input: this.searchInput,
+                      cx,
+                      h: UI.dlgHeadH,
+                      flex: true,
+                      flush: true,
+                      textSize: UI.fsBody,
+                      leading: h_flex()
+                        .flex_none()
+                        .w(UI.dlgHeadH)
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted)),
+                    })
+                  )
+                  .when(this.query.length > 0, (el) =>
+                    el.child(
                       zedIconBtn(c, {
                         id: "nt-search-clear",
                         icon: "x",
                         tip: t("browser.clearFilterTip"),
                         flush: true,
-                        size: 32,
+                        size: UI.dlgHeadH,
                         iconSize: 12,
                         onClick: (_e, c2) => {
                           this.query = "";
@@ -840,29 +849,28 @@ export default class KeepNewThread extends View {
                           this.searchInput.focus();
                           c2.notify();
                         },
-                      }),
+                      })
+                    )
+                  )
+                  .child(
                     zedIconBtn(c, {
                       id: "nt-close",
                       icon: "x",
                       tip: t("common.close"),
                       flush: true,
-                      bg: c.raised,
-                      size: 36,
+                      size: UI.dlgHeadH,
                       iconSize: 14,
                       onClick: () => closeOverlay(props()?.overlay),
-                    }),
-                  ],
-                })
+                    })
+                  )
               )
-              // 2. Borderless Project List + Flush Add Project Row
+              .child(div().w_full().flex_none().border_b(1).border_color(c.border))
               .child(
                 zedScrollRegion(
                   v_flex()
                     .flex_1()
                     .min_h(0)
                     .overflow_y_scrollbar()
-                    .p(0)
-                    .gap(0)
                     .bg(c.popover)
                     .when(filtered.length === 0, (el) =>
                       el.child(
@@ -875,7 +883,7 @@ export default class KeepNewThread extends View {
                       )
                     )
                     .children(
-                      filtered.map((item, idx) => {
+                      filtered.map((item) => {
                         const on = this.selectedProjKey === item.key;
                         const rowId = item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`;
                         const activeItemBinding =
@@ -902,23 +910,20 @@ export default class KeepNewThread extends View {
                         const bindingHostsCount = isMultiBindingRow
                           ? new Set((item.bindings || []).map((b) => b.machine || "__local__")).size
                           : 1;
-                        const hostPillLabel = isMultiBindingRow
+                        const hostLabel = isMultiBindingRow
                           ? formatBindingCountLabel(bindingHostsCount, item.bindings!.length)
                           : multiHostEnv && !item.isScratch
                             ? formatHostLabel(rowMachine, { namedLocal: false })
                             : null;
                         const label = item.isScratch ? t("common.noProject") : item.name;
-                        const rowBg = on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000";
 
                         return zedListRow(
                           h_flex()
                             .w_full()
                             .flex_none()
-                            .h(34)
-                            .px(11)
-                            .border_l(on ? 3 : 0)
-                            .border_color(c.accent)
-                            .bg(rowBg)
+                            .h(UI.btnSmH)
+                            .px(8)
+                            .bg(on ? c.selected : "#00000000")
                             .items_center()
                             .justify_between()
                             .gap(8)
@@ -934,7 +939,7 @@ export default class KeepNewThread extends View {
                                 .child(
                                   renderProjectIcon(item.name, {
                                     isScratch: item.isScratch,
-                                    size: 16,
+                                    size: 14,
                                     c,
                                     showFavicons,
                                     color: item.color,
@@ -946,9 +951,9 @@ export default class KeepNewThread extends View {
                                 )
                                 .child(
                                   flexTruncateText(label, {
-                                    size: UI.fsBody,
+                                    size: UI.fsControl,
                                     weight: "medium",
-                                    color: on ? c.fg : c.muted,
+                                    color: c.fg,
                                   })
                                 )
                             )
@@ -958,14 +963,22 @@ export default class KeepNewThread extends View {
                                 .gap(6)
                                 .items_center()
                                 .when(Boolean(branchTxt), (e2) =>
-                                  e2.child(zedPill(c, { label: branchTxt!, size: "xs" }))
-                                )
-                                .when(Boolean(hostPillLabel), (e2) =>
                                   e2.child(
-                                    zedPill(c, {
-                                      label: hostPillLabel!,
-                                      size: "xs",
-                                      tone: rowMachine && !isMultiBindingRow ? "accent" : "neutral",
+                                    flexTruncateText(branchTxt, {
+                                      size: UI.fsMeta,
+                                      color: c.dim,
+                                      flex: false,
+                                      maxW: 120,
+                                    })
+                                  )
+                                )
+                                .when(Boolean(hostLabel), (e2) =>
+                                  e2.child(
+                                    flexTruncateText(hostLabel, {
+                                      size: UI.fsMeta,
+                                      color: c.dim,
+                                      flex: false,
+                                      maxW: 96,
                                     })
                                   )
                                 )
@@ -1000,9 +1013,8 @@ export default class KeepNewThread extends View {
                         h_flex()
                           .w_full()
                           .flex_none()
-                          .h(32)
-                          .px(11)
-                          .bg(filtered.length % 2 === 1 ? c.rowAlt : "#00000000")
+                          .h(UI.btnSmH)
+                          .px(8)
                           .items_center()
                           .gap(8)
                           .hover((sh) => sh.bg(c.hover))
@@ -1030,13 +1042,10 @@ export default class KeepNewThread extends View {
                   { trackScroll: true }
                 )
               )
-              // 3. Zero-Shift Locked 2-Band Bottom Dock (Fixed 32px Band 1 + Fixed 36px Band 2)
               .child(
                 v_flex()
                   .flex_none()
                   .w_full()
-                  .p(0)
-                  .gap(0)
                   .when(branchPicks.length > 0, (el) =>
                     el.child(
                       h_flex()
@@ -1488,17 +1497,15 @@ export default class KeepNewThread extends View {
                         .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error!))
                     )
                   )
-                  // Band 2: Fixed 36px flush action bar with locked horizontal slot widths
                   .child(
                     h_flex()
                       .flex_none()
                       .w_full()
-                      .h(36)
-                      .p(0)
-                      .gap(0)
-                      .bg(c.chrome)
+                      .h(UI.dlgFootH)
+                      .border_t(1)
+                      .border_color(c.border)
+                      .gap(8)
                       .items_center()
-                      // Slot 1: Fixed 140px Agent Dropdown Trigger
                       .child(
                         zedInteractive(
                           h_flex()
@@ -1544,75 +1551,41 @@ export default class KeepNewThread extends View {
                           }
                         )
                       )
-                      // Slot 2: Fixed 136px Local | Worktree Toggle (always mounted, disabled in place when !worktreeAllowed)
                       .child(
                         h_flex()
                           .id("nt-mode-slot")
                           .flex_none()
-                          .w(136)
-                          .h_full()
-                          .p(0)
-                          .gap(0)
-                          .items_center()
-                          .opacity(worktreeAllowed ? 1 : 0.35)
                           .when(!worktreeAllowed, (el) => el.tooltip(worktreeDisabledReason))
-                          .children(
-                            [
-                              { value: "local", label: t("newThread.modeLocalShort") },
-                              { value: "worktree", label: t("newThread.modeWorktreeShort") },
-                            ].map((opt) => {
-                              const on = activeWorktreeMode === opt.value;
-                              return zedTab(
-                                h_flex()
-                                  .w(68)
-                                  .h_full()
-                                  .items_center()
-                                  .justify_center()
-                                  .bg(on ? c.selected : c.popover)
-                                  .when(worktreeAllowed, (el) =>
-                                    el.hover((sh) => {
-                                      if (!on) sh.bg(c.hover);
-                                    })
-                                  )
-                                  .child(
-                                    div()
-                                      .text_size(UI.fsSub)
-                                      .font_medium()
-                                      .text_color(on && worktreeAllowed ? c.fg : c.muted)
-                                      .child(opt.label)
-                                  ),
-                                {
-                                  id: `nt-mode-${opt.value}`,
-                                  label: opt.label,
-                                  selected: on && worktreeAllowed,
-                                  enabled: Boolean(worktreeAllowed),
-                                  onClick: (_e, c2) => {
-                                    this.worktreeMode = opt.value;
-                                    if (
-                                      !isScratch &&
-                                      this.folder &&
-                                      (opt.value === "local" || opt.value === "worktree")
-                                    ) {
-                                      setRememberedWorktreeMode(this.machine, this.folder, opt.value);
-                                    }
-                                    if (opt.value === "worktree") {
-                                      setInputFocusTracked(this.branchInput, true);
-                                      setInputFocusTracked(this.searchInput, false);
-                                      this.branchInput.focus();
-                                    } else {
-                                      setInputFocusTracked(this.searchInput, true);
-                                      setInputFocusTracked(this.branchInput, false);
-                                      this.searchInput.focus();
-                                    }
-                                    c2.notify();
-                                  },
+                          .child(
+                            zedSeg(
+                              c,
+                              "nt-mode",
+                              [
+                                { value: "local", label: t("newThread.modeLocalShort") },
+                                { value: "worktree", label: t("newThread.modeWorktreeShort") },
+                              ],
+                              activeWorktreeMode,
+                              (mode, c2) => {
+                                this.worktreeMode = mode;
+                                if (!isScratch && this.folder) {
+                                  setRememberedWorktreeMode(this.machine, this.folder, mode);
                                 }
-                              );
-                            })
+                                if (mode === "worktree") {
+                                  setInputFocusTracked(this.branchInput, true);
+                                  setInputFocusTracked(this.searchInput, false);
+                                  this.branchInput.focus();
+                                } else {
+                                  setInputFocusTracked(this.searchInput, true);
+                                  setInputFocusTracked(this.branchInput, false);
+                                  this.searchInput.focus();
+                                }
+                                c2.notify();
+                              },
+                              { enabled: worktreeAllowed }
+                            )
                           )
                       )
-                      .child(div().flex_1().h_full().bg(c.chrome))
-                      // Slot 3: Fixed 100px Full-Bleed Primary Start CTA
+                      .child(div().flex_1())
                       .child(
                         zedBtn(c, {
                           id: "nt-start",
@@ -1621,7 +1594,7 @@ export default class KeepNewThread extends View {
                           kbd: "↵",
                           variant: "primary",
                           flush: true,
-                          minW: 100,
+                          minW: 88,
                           disabled: noMatches || this._submitting || !getMachineHealth(this.machine).online,
                           onClick: (_e, c2) => this.triggerSubmit(c2),
                         })
@@ -1764,7 +1737,7 @@ export default class KeepNewThread extends View {
                 div()
                   .absolute()
                   .left(10)
-                  .bottom(42)
+                  .bottom(UI.dlgFootH + 6)
                   .child(
                     zedFloatCard(c, {
                       id: "nt-agent-popover",

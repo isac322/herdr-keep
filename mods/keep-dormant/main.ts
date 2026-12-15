@@ -181,7 +181,7 @@ export default class KeepDormant extends View {
       const sess = tabId ? getSessionView(tabId, st) : null;
       const normId = tabId ? normalizeTabId(tabId) : "";
       const allSpaces = spaces();
-      const isQualifiedTabId = Boolean(tabId && tabId.includes("/"));
+      const isQualifiedTabId = Boolean(tabId?.includes("/"));
       const sp =
         allSpaces.find((x) => x.tabs?.some((tb) => tb.id === tabId)) ||
         (!isQualifiedTabId ? allSpaces.find((x) => x.tabs?.some((tb) => normalizeTabId(tb.id) === normId)) : null) ||
@@ -370,39 +370,33 @@ export default class KeepDormant extends View {
                 h_flex()
                   .id("dormant-status-strip")
                   .w_full()
-                  .min_h(40)
-                  .px(12)
-                  .py(4)
+                  .h(UI.btnH)
+                  .pl(8)
                   .items_center()
-                  .justify_between()
-                  .gap(10)
+                  .gap(8)
                   .child(
                     h_flex()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .items_center()
                       .gap(8)
                       .child(
                         svg(I(isFailed ? "alert-circle" : "spinner"))
-                          .w(14)
-                          .h(14)
+                          .size(13)
                           .flex_none()
                           .text_color(isFailed ? c.error : c.accentText)
                           .when(!isFailed, (x) => x.spin(900))
                       )
                       .child(
-                        div()
-                          .flex_none()
-                          .text_size(UI.fsControl)
-                          .font_semibold()
-                          .text_color(isFailed ? c.error : c.fg)
-                          .child(
-                            activeHandoff.status === "queued_busy"
-                              ? t("handoff.frozenQueuedBusy")
-                              : isFailed
-                                ? t("toast.handoffFailed", { target: activeHandoff.targetMachine })
-                                : t("handoff.frozenBannerTitle", { target: activeHandoff.targetMachine })
-                          )
+                        flexTruncateText(
+                          activeHandoff.status === "queued_busy"
+                            ? t("handoff.frozenQueuedBusy")
+                            : isFailed
+                              ? t("toast.handoffFailed", { target: activeHandoff.targetMachine })
+                              : t("handoff.frozenBannerTitle", { target: activeHandoff.targetMachine }),
+                          { size: UI.fsSub, weight: "semibold", color: isFailed ? c.error : c.fg, flex: false }
+                        )
                       )
                       .child(
                         h_flex()
@@ -439,8 +433,8 @@ export default class KeepDormant extends View {
                   .child(
                     h_flex()
                       .flex_none()
+                      .h_full()
                       .items_center()
-                      .gap(6)
                       .when(logs.length > 0, (x) =>
                         x.child(
                           zedBtn(c, {
@@ -448,7 +442,7 @@ export default class KeepDormant extends View {
                             label: this.showLogDrawer
                               ? t("handoff.logToggleHide")
                               : t("handoff.logToggleShow", { n: logs.length }),
-                            size: "xs",
+                            flush: true,
                             onClick: (_e, cx) => {
                               this.showLogDrawer = !this.showLogDrawer;
                               if (this.showLogDrawer) this._lastLogCount = 0;
@@ -464,7 +458,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.retryBtn"),
                             icon: "rotate-ccw",
                             variant: "primary",
-                            size: "sm",
+                            flush: true,
                             onClick: () => {
                               void handoffRetry(activeHandoff.id);
                             },
@@ -487,7 +481,7 @@ export default class KeepDormant extends View {
                             id: "dormant-handoff-cancel",
                             label: t("handoff.cancelBtn"),
                             variant: "dangerGhost",
-                            size: "sm",
+                            flush: true,
                             onClick: () => {
                               void handoffCancel(activeHandoff.id);
                             },
@@ -626,20 +620,17 @@ export default class KeepDormant extends View {
           cursorPointer: false,
           onKeyDown: (ev) => onPaneKey(ev),
         })
-          // 1) Top full-width 40px status strip
+          // 1) Top status strip
           .child(
             h_flex()
               .id("dormant-status-strip")
               .flex_none()
               .w_full()
               .min_w(0)
-              .min_h(40)
-              .px(12)
-              .py(4)
+              .h(UI.btnH)
+              .pl(8)
               .bg(c.chrome)
               .items_center()
-              .justify_between()
-              .flex_wrap()
               .gap(8)
               .child(
                 h_flex()
@@ -650,27 +641,24 @@ export default class KeepDormant extends View {
                   .gap(8)
                   .child(
                     svg(I(snoozed ? "alarm-clock" : woke ? "bell" : "moon"))
-                      .w(14)
-                      .h(14)
+                      .size(13)
                       .flex_none()
                       .text_color(snoozed || woke ? c.blocked : c.dim)
                   )
-                  .child(div().flex_none().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(statusLabel))
+                  .child(div().flex_none().text_size(UI.fsSub).font_semibold().text_color(c.fg).child(statusLabel))
                   .child(flexTruncateText(`· ${stripDetail} · ${unloadedAge}`, { size: UI.fsSub, color: c.dim }))
               )
               .child(
                 h_flex()
                   .flex_none()
-                  .flex_wrap()
-                  .items_center()
-                  .gap(6)
+                  .h_full()
                   .child(
                     zedBtn(c, {
                       id: "dormant-delete",
                       label: t("common.delete"),
                       icon: "trash",
                       variant: "dangerGhost",
-                      size: "sm",
+                      flush: true,
                       disabled: isResuming,
                       onClick: () => {
                         if (tabId) deleteThread(tabId);
@@ -685,7 +673,7 @@ export default class KeepDormant extends View {
                           label: t("handoff.resumeLocalCopyBtn"),
                           icon: "play",
                           variant: "default",
-                          size: "sm",
+                          flush: true,
                           disabled: isResuming,
                           onClick: () => triggerResume(false),
                         })
@@ -697,7 +685,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.openOnTargetBtn", { target: backup!.toMachine! }),
                             icon: "arrow-up-right",
                             variant: "primary",
-                            size: "sm",
+                            flush: true,
                             onClick: () => {
                               if (backup?.toTabId) {
                                 selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
@@ -713,7 +701,7 @@ export default class KeepDormant extends View {
                         id: "dormant-resume-keep",
                         label: t("dormant.resumeHere"),
                         variant: "default",
-                        size: "sm",
+                        flush: true,
                         disabled: isResuming,
                         onClick: () => triggerResume(true),
                       })
@@ -732,7 +720,7 @@ export default class KeepDormant extends View {
                               : t("dormant.resumeSession"),
                         icon: "play",
                         variant: snoozed ? "warn" : "primary",
-                        size: "sm",
+                        flush: true,
                         disabled: isResuming,
                         onClick: () => triggerResume(false),
                       })

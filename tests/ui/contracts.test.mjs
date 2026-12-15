@@ -106,12 +106,12 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-archive", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
-      ["keep-snooze", { kind: "popup", frame: "none", width: 264 }],
+      ["keep-snooze", { kind: "popup", frame: "none", width: 220 }],
       ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
-      ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
-      ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
+      ["keep-project-filter", { kind: "popup", frame: "none", width: 220 }],
+      ["keep-context-menu", { kind: "popup", frame: "none", width: 220 }],
       ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],
-      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 36 }],
+      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 28 }],
     ]) {
       assert.deepEqual(
         manifest.mods.find((m) => m.name === modName)?.manifest?.overlay,
