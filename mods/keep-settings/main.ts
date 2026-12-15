@@ -100,6 +100,7 @@ import {
   zedListRow,
   zedDisclosureBody,
   zedScrollRegion,
+  withAlpha,
   setQaScopeMeta,
   withFrameSnapshot,
   createViewScope,
@@ -499,7 +500,10 @@ function lcChipLabel(id: LcEdgeId, v: LcVals): [string, string] {
         v.wcOnMerge ? t("settings.lcValMerged") : "",
         v.wcUnchanged ? t("settings.lcValUnchanged") : "",
       ].filter(Boolean);
-      return [lcCleanupName(v.action), parts.join(" · ")];
+      // The chip sits in the gap between Settled and the results and must never be cut off: the first
+      // condition and a count of the rest always fit; the pane lists them all.
+      const value = parts.length > 1 ? `${parts[0]} ${t("settings.lcValMore", { n: parts.length - 1 })}` : parts[0];
+      return [lcCleanupName(v.action), value];
     }
     case "worktree": {
       if (!lcEdgeOn("worktree", v)) return [t("settings.lcChipWorktree"), t("settings.lcValKept")];
@@ -516,10 +520,12 @@ function lcWidestChip(id: "sleep" | "cleanup" | "settle"): Array<[string, string
   if (id === "sleep") return [[t("settings.lcChipSleep"), t("settings.lcValAfterSecs", { n: 300 })]];
   if (id === "settle")
     return [[t("settings.lcChipSettle"), `${t("settings.lcValDays", { n: 30 })} · ${t("settings.lcValPrEnded")}`]];
-  const value = [t("settings.lcValDays", { n: 30 }), t("settings.lcValMerged"), t("settings.lcValUnchanged")].join(
-    " · "
+  const values = [t("settings.lcValMerged"), t("settings.lcValUnchanged"), t("settings.lcValDays", { n: 30 })].map(
+    (first) => `${first} ${t("settings.lcValMore", { n: 2 })}`
   );
-  return ["archive_thread", "delete_thread", "worktree_only"].map((a) => [lcCleanupName(a), value]);
+  return ["archive_thread", "delete_thread", "worktree_only"].flatMap((a) =>
+    values.map((value): [string, string] => [lcCleanupName(a), value])
+  );
 }
 
 /** The three value pills a preset card shows: settle · sleep · removal. */
@@ -565,6 +571,8 @@ const LC_Y_MID = 142;
 const LC_Y_BOTTOM = 224;
 /** Icon inset on the left (12 + 24 icon + 8 gap); the same inset is kept on the right so text centres. */
 const LC_NODE_INSET = 44;
+/** Room a between-node chip keeps from the nodes on its sides, both sides together. */
+const LC_CHIP_MARGIN = 12;
 const LC_COLUMN_OF: Record<LcNodeId, 0 | 1 | 2> = { act: 0, snz: 0, set: 1, slp: 1, arc: 2, del: 2, wt: 2 };
 const LC_NODE_META: Record<LcNodeId, { key: string; sub: string | null; icon: string; tone: ToneKind }> = {
   act: { key: "settings.lcNodeActive", sub: null, icon: "play", tone: "blue" },
@@ -584,6 +592,7 @@ interface LcMeasure {
   /** Widest chip (padding and icon included) for these edges. */
   sleep: number;
   cleanup: number;
+  settle: number;
 }
 
 interface LcLine {
@@ -607,20 +616,22 @@ function lcGeom(m: LcMeasure): LcGeom {
   const cw = [Math.max(216, nw[0] + 76), Math.max(170, nw[1] + 30), Math.max(162, nw[2] + 22)];
   // Inset of a node inside its column frame, on each side.
   const ins = cw.map((w, i) => (w - nw[i]) / 2);
-  let gap0 = 164;
-  let gap1 = Math.ceil(Math.max(80, m.sleep / 2 + m.cleanup / 2 + 36 - cw[1] / 2));
+  // The settle and cleanup chips sit between two nodes, so each gap is at least its chip's widest value
+  // plus a small margin: no value is ever cut off, whatever the locale or setting.
+  const fit0 = Math.ceil(m.settle + LC_CHIP_MARGIN - ins[0] - ins[1]);
+  const fit1 = Math.ceil(m.cleanup + LC_CHIP_MARGIN - ins[1] - ins[2]);
+  let gap0 = Math.max(164, fit0);
+  let gap1 = Math.max(Math.ceil(m.sleep / 2 + m.cleanup / 2 + 36 - cw[1] / 2), fit1, 80);
   let W = Math.max(LC_W, cw[0] + gap0 + cw[1] + gap1 + cw[2]);
-  // Too wide for the stage (long locale strings): give back room between the columns, first above the
-  // cleanup chip's own width, then from the first gap while the settle chip still fits, then the rest
-  // of the second gap. Whatever is left scrolls sideways.
+  // Too wide for the stage (long locale strings): give back room between the columns down to each
+  // chip's fit. Whatever is left scrolls sideways behind an edge fade.
   const shrink = (gap: number, floor: number): number => {
     const d = Math.max(0, Math.min(gap - floor, W - LC_W));
     W -= d;
     return gap - d;
   };
-  gap1 = shrink(gap1, m.cleanup + 24 - ins[1] - ins[2]);
-  gap0 = shrink(gap0, Math.max(96, 168 - ins[0] - ins[1]));
-  gap1 = shrink(gap1, 136 - ins[1] - ins[2]);
+  gap1 = shrink(gap1, Math.max(80, fit1));
+  gap0 = shrink(gap0, Math.max(96, fit0));
   const xs = [0, cw[0] + gap0, W - cw[2]];
   const cx = xs.map((x, i) => x + cw[i] / 2);
   const node = (k: LcNodeId, y: number) => ({ x: cx[LC_COLUMN_OF[k]], y, w: nw[LC_COLUMN_OF[k]] });
@@ -649,8 +660,8 @@ function lcGeom(m: LcMeasure): LcGeom {
       { id: "snzsleep", x: mid0 + 6, y: LC_Y_BOTTOM - 17, maxW: null },
       { id: "resume", x: mid0, y: LC_Y_MID, maxW: null },
       { id: "sleep", x: cx[1], y: 110, maxW: null },
-      { id: "settle", x: (right(nodes.act) + left(nodes.set)) / 2, y: LC_Y_TOP - 25, maxW: gapNodes0 - 16 },
-      { id: "cleanup", x: bx, y: LC_Y_TOP - 17, maxW: gapNodes1 - 16 },
+      { id: "settle", x: (right(nodes.act) + left(nodes.set)) / 2, y: LC_Y_TOP - 25, maxW: gapNodes0 - 8 },
+      { id: "cleanup", x: bx, y: LC_Y_TOP - 17, maxW: gapNodes1 - 8 },
       { id: "worktree", x: cx[2], y: (LC_Y_MID + LC_Y_BOTTOM) / 2, maxW: null },
     ],
     junction: [bx, LC_Y_TOP],
@@ -2931,7 +2942,10 @@ export default class KeepSettings extends View {
             : div()
                 .w_full()
                 .h(40)
-                .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.dim }))
+                .overflow_hidden()
+                .text_size(UI.fsMeta)
+                .text_color(c.dim)
+                .child(t("settings.lcCustomHint"))
         ),
       {
         id: "set-preset-policy-custom",
@@ -3086,13 +3100,14 @@ export default class KeepSettings extends View {
             return [est(t(m.key), UI.fsControl), m.sub ? est(t(m.sub), UI.fsMeta) : 0];
           })
       );
-    const chipEst = (id: "sleep" | "cleanup") =>
+    const chipEst = (id: "sleep" | "cleanup" | "settle") =>
       Math.max(...lcWidestChip(id).map(([n, v]) => est(`${n} ${v}`, UI.fsSub) + 33));
     const tw = this._lcTW;
     return {
       col: [tw.col0 ?? colEst(0), tw.col1 ?? colEst(1), tw.col2 ?? colEst(2)],
       sleep: tw.sleep ?? chipEst("sleep"),
       cleanup: tw.cleanup ?? chipEst("cleanup"),
+      settle: tw.settle ?? chipEst("settle"),
     };
   }
 
@@ -3168,7 +3183,7 @@ export default class KeepSettings extends View {
           )
       );
     const look = { bg: c.raised, fg: c.muted, sel: false };
-    const chips = (id: "sleep" | "cleanup") =>
+    const chips = (id: "sleep" | "cleanup" | "settle") =>
       probe(
         id,
         v_flex()
@@ -3185,7 +3200,7 @@ export default class KeepSettings extends View {
       .flex()
       .flex_col()
       .items_start()
-      .children([col(0), col(1), col(2), chips("sleep"), chips("cleanup")]);
+      .children([col(0), col(1), col(2), chips("sleep"), chips("cleanup"), chips("settle")]);
   }
 
   /** The graph: column frames, lines, nodes, notes and value chips. */
@@ -3424,20 +3439,56 @@ export default class KeepSettings extends View {
       peekHint = n > 0 ? t("settings.lcPeekChanges", { name, n }) : t("settings.lcPeekSame", { name });
     }
     // A graph wider than the stage (long locale strings, narrow window) keeps its size and layout and
-    // scrolls sideways inside its own frame.
+    // scrolls sideways inside its own frame. An edge that still hides part of the graph fades out, so
+    // the clipped side reads as "more this way" instead of a cut-off graph.
+    const sh = this.lcGraphScroll;
+    const view = sh?.viewport_size?.()?.width ?? 0;
+    const content = sh?.content_size?.()?.width ?? 0;
+    const off = sh?.offset?.()?.x ?? 0;
+    const over = view > 0 && content - view > 1;
+    const fadeL = over && off > 1;
+    const fadeR = over && off < content - view - 1;
+    // Element backgrounds take colours only, so the fade is eight strips stepping from the stage colour
+    // to clear.
+    const FADE_STEPS = 8;
+    const fade = (side: "left" | "right") =>
+      h_flex()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(FADE_STEPS * 4)
+        .when(side === "left", (el) => el.left_0())
+        .when(side === "right", (el) => el.right_0())
+        .children(
+          Array.from({ length: FADE_STEPS }, (_, i) => {
+            const k = side === "left" ? i : FADE_STEPS - 1 - i;
+            return div()
+              .w(4)
+              .h_full()
+              .bg(withAlpha(c.chrome, 1 - (k + 0.5) / FADE_STEPS));
+          })
+        );
     const stage = div()
-      .id("set-lc-graph-scroll")
+      .relative()
       .w_full()
-      .flex()
-      .justify_center()
-      .overflow_x_scrollbar()
-      .track_scroll(this.lcGraphScroll!)
       .child(
-        v_flex()
-          .flex_none()
-          .child(this.renderLcGraph(c, v, peekVals, g))
-          .child(this.renderLcLegend(c, peekHint, g.W))
-      );
+        zedScrollRegion(
+          div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .overflow_x_scrollbar()
+            .child(
+              v_flex()
+                .flex_none()
+                .child(this.renderLcGraph(c, v, peekVals, g))
+                .child(this.renderLcLegend(c, peekHint, g.W))
+            ),
+          "set-lc-graph-scroll",
+          this.lcGraphScroll,
+          // Re-read the scroll position after a wheel so the edge fades follow it.
+          { trackScroll: true, onScrollWheel: (_e, c2) => c2?.notify?.() }
+        )
     return v_flex()
       .w_full()
       .flex_none()
