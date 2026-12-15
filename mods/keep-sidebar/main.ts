@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, run, openOverlay, closeOverlay, nextCommand, setShared } from "herdr";
+import { checking, run, openOverlay, closeOverlay, nextCommand, setShared, home } from "herdr";
 import {
   C,
   I,
@@ -25,7 +25,10 @@ import {
   readStateRev,
   mutateUi,
   setUi,
-  resolveSessionView,
+  resolveSessionViewMemo,
+  createSessionRowMemo,
+  beginSessionRowPass,
+  endSessionRowPass,
   resolveEffectiveProject,
   getAllProjects,
   getUnifiedProjects,
@@ -135,6 +138,7 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 import type { SidebarFlip, SidebarMovePlan, SidebarRowSlot, SidebarUserMove } from "../../src/keep_ui.ts";
+import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
@@ -268,6 +272,9 @@ export default class KeepSidebar extends View {
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _modelCache!: SidebarModelCache | null;
+  _rowMemo = createSessionRowMemo();
+  _spaceProjectMemo = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
+  _unifiedMemo: { key: string; list: UnifiedProject[] } | null = null;
   _syncedOrderedAddrs!: string[] | null;
   viewH!: number;
   viewW!: number;
@@ -2408,6 +2415,16 @@ export default class KeepSidebar extends View {
           ? this._modelCache
           : null;
       if (!model) {
+        const rowEpoch = [
+          JSON.stringify(s),
+          activeLocale,
+          JSON.stringify(c),
+          localHostLabel,
+          flatMapSig(shared("keep.machineHomes")),
+          home(),
+        ].join("\u0001");
+        beginSessionRowPass(this._rowMemo, rowEpoch);
+        const nextSpaceProjects = new Map<string, { key: string; proj: ReturnType<typeof resolveEffectiveProject> }>();
         let nextTimeTransitionAt = Infinity;
         const termMap = new Map(allTerms.map((t) => [t.address, t]));
         const agentMap = new Map(allAgents.map((a) => [a.address, a]));
@@ -2415,7 +2432,20 @@ export default class KeepSidebar extends View {
         const projectsMap = new Map<string, SidebarProjectEntry>();
         const memberToUnified = new Map<string, string>();
         const spaceToUnified = new Map<string, string>();
-        const unifiedList = getUnifiedProjects(st, allSpaces);
+        const unifiedKey = [
+          rowEpoch,
+          daemonSig,
+          machinesSig,
+          JSON.stringify(st.projects),
+          JSON.stringify(st.gitCache),
+          allSpaces
+            .map((sp) => `${sp.id}\u0002${sp.name}\u0002${sp.folder || ""}\u0002${sp.machine || ""}`)
+            .join("\u0003"),
+        ].join("\u0001");
+        if (this._unifiedMemo?.key !== unifiedKey) {
+          this._unifiedMemo = { key: unifiedKey, list: getUnifiedProjects(st, allSpaces) };
+        }
+        const unifiedList = this._unifiedMemo.list;
         for (const up of unifiedList) {
           const primaryB = up.bindings[0] || null;
           for (const mk of up.memberKeys || [up.projectId]) {
@@ -2457,7 +2487,13 @@ export default class KeepSidebar extends View {
         }
         for (const sp of allSpaces) {
           const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
-          const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
+          const projKey = `${rowEpoch}\u0001${JSON.stringify(sp, (k, v) => (k === "tabs" ? undefined : v))}\u0001${JSON.stringify(gi)}`;
+          const projHit = this._spaceProjectMemo.get(sp.id);
+          const proj =
+            projHit && projHit.key === projKey
+              ? projHit.proj
+              : resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
+          nextSpaceProjects.set(sp.id, { key: projKey, proj });
           const mappedKey =
             memberToUnified.get(proj.key) ||
             spaceToUnified.get(sp.id) ||
@@ -2480,7 +2516,8 @@ export default class KeepSidebar extends View {
           for (const tab of sp.tabs || []) {
             if (isTabPendingDeletion(tab.id)) continue;
             const tabPanes = panesByTab.get(tab.id) || [];
-            const item = resolveSessionView(
+            const item = resolveSessionViewMemo(
+              this._rowMemo,
               tab,
               sp,
               lookupSessionView(st.sessions, tab.id),
@@ -2521,6 +2558,9 @@ export default class KeepSidebar extends View {
             }
           }
         }
+
+        endSessionRowPass(this._rowMemo);
+        this._spaceProjectMemo = nextSpaceProjects;
 
         const archivedIds = new Set<string>(
           items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId)
