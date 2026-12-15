@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import type { AsyncContext, Context, Element } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, focused, spaces } from "herdr";
 import type { HandoffPreflightReport, KeepCx, KeepState, ViewScope } from "../../src/keep_types.ts";
@@ -22,8 +22,11 @@ import {
   zedPill,
   zedSwitch,
   zedInteractive,
+  zedDlgHead,
+  zedDlgFoot,
   zedPopupFrame,
   bindPopupEscapeKey,
+  normalizeKey,
   createViewScope,
   formatHostLabel,
   flexTruncateText,
@@ -40,6 +43,7 @@ function formatSize(bytes: number): string {
 export default class KeepHandoff extends View {
   _scope!: ViewScope | null;
   peerScroll!: ScrollHandle | null;
+  handle!: FocusHandle;
   _preflightSeq!: number;
   _lastTabId!: string | null;
   _lastPreflightKey!: string | null;
@@ -60,6 +64,8 @@ export default class KeepHandoff extends View {
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
+    this.handle = cx.focus_handle();
+    this.handle.focus();
     this.peerScroll = ScrollHandle.new();
     this._preflightSeq = 0;
     this._lastTabId = this.tabId();
@@ -93,6 +99,7 @@ export default class KeepHandoff extends View {
     this._scope = null;
     this.peerScroll?.release?.();
     this.peerScroll = null;
+    this.handle?.release();
     const p = props();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
   }
@@ -300,50 +307,34 @@ export default class KeepHandoff extends View {
         Boolean(id && selectedCand?.online && !this.starting && !this.preflightLoading && !this.preflightErr) &&
         (!pf || pf.canMove);
 
-      const headerSubtitle = sess?.title || props()?.title || "";
+      const pickerTitle = t("handoff.pickerTitle");
+      const threadTitle = sess?.title || props()?.title || "";
       const srcHostDisplay = formatHostLabel(src === "local" ? null : src, { atPrefix: true });
 
       return zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: 288,
+        focusHandle: this.handle,
         onEscape: () => closePopupAction(props(), "escape"),
+        onKeyDown: (ev, c2) => {
+          const nk = normalizeKey(ev);
+          if (nk.key === "enter" && nk.unmodified && canStart) {
+            c2.stop_propagation();
+            this.triggerStart(c2);
+          }
+        },
         child: v_flex()
           .w_full()
           .bg(c.popover)
-          // Header
           .child(
-            v_flex()
-              .px(12)
-              .py(10)
-              .gap(2)
-              .border_b_1()
-              .border_color(c.borderSubtle)
-              .child(
-                h_flex()
-                  .w_full()
-                  .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .items_center()
-                      .flex_1()
-                      .min_w(0)
-                      .child(svg(I("arrow-up-right")).w(14).h(14).flex_none().text_color(c.accentText))
-                      .child(
-                        flexTruncateText(t("handoff.pickerTitle"), {
-                          size: UI.fsControl,
-                          weight: "semibold",
-                          color: c.fg,
-                        })
-                      )
-                  )
-                  .child(zedPill(c, { label: srcHostDisplay, tone: "neutral", size: "xs" }))
-              )
-              .when(Boolean(headerSubtitle && headerSubtitle !== t("handoff.pickerTitle")), (el) =>
-                el.child(flexTruncateText(headerSubtitle, { size: UI.fsMeta, color: c.dim }))
-              )
+            zedDlgHead(c, {
+              icon: "arrow-up-right",
+              iconColor: c.accentText,
+              title: threadTitle && threadTitle !== pickerTitle ? `${pickerTitle} · ${threadTitle}` : pickerTitle,
+              rightEl: zedPill(c, { label: srcHostDisplay, tone: "neutral", size: "xs", maxW: 72 }),
+              onClose: () => closePopupAction(props(), "cancel"),
+              closeId: "ho-close",
+            })
           )
           // Peer list / empty state
           .when(candidates.length === 0, (el) =>
@@ -383,8 +374,8 @@ export default class KeepHandoff extends View {
                       return zedInteractive(
                         h_flex()
                           .w_full()
-                          .h(34)
-                          .px(12)
+                          .h(24)
+                          .px(8)
                           .gap(8)
                           .items_center()
                           .justify_between()
@@ -543,8 +534,8 @@ export default class KeepHandoff extends View {
                     zedInteractive(
                       h_flex()
                         .w_full()
-                        .h(30)
-                        .px(12)
+                        .h(24)
+                        .px(8)
                         .items_center()
                         .justify_between()
                         .hover((sh) => sh.bg(c.hover))
@@ -668,7 +659,7 @@ export default class KeepHandoff extends View {
                                   return zedInteractive(
                                     h_flex()
                                       .w_full()
-                                      .py(3)
+                                      .h(24)
                                       .gap(6)
                                       .items_center()
                                       .justify_between()
@@ -680,15 +671,15 @@ export default class KeepHandoff extends View {
                                           .items_center()
                                           .child(
                                             div()
-                                              .size(13)
+                                              .size(14)
                                               .flex_none()
                                               .border_1()
                                               .border_color(checked ? c.accent : c.border)
-                                              .bg(checked ? c.accentSurface : "#00000000")
+                                              .bg(checked ? c.accent : "#00000000")
                                               .items_center()
                                               .justify_center()
                                               .when(checked, (chk) =>
-                                                chk.child(svg(I("check")).w(10).h(10).text_color(c.accentText))
+                                                chk.child(svg(I("check")).w(12).h(12).text_color(c.accentFg))
                                               )
                                           )
                                           .child(flexTruncateText(g.path, { size: UI.fsMeta, color: c.fg }))
@@ -738,37 +729,35 @@ export default class KeepHandoff extends View {
                     )
                 )
               )
-              // Action footer
-              .child(
-                h_flex()
-                  .px(12)
-                  .py(10)
-                  .border_t_1()
-                  .border_color(c.borderSubtle)
-                  .justify_between()
-                  .items_center()
-                  .gap(8)
-                  .child(
-                    zedBtn(c, {
-                      id: "ho-cancel",
-                      label: t("common.cancel"),
-                      variant: "ghost",
-                      size: "sm",
-                      onClick: () => closePopupAction(props(), "cancel"),
-                    })
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "ho-start",
-                      label: this.preflightLoading ? t("common.loading") : t("handoff.startBtn"),
-                      icon: this.preflightLoading || this.starting ? "spinner" : "arrow-up-right",
-                      variant: "primary",
-                      size: "sm",
-                      disabled: !canStart,
-                      onClick: (_e, c2) => this.triggerStart(c2),
-                    })
-                  )
-              )
+          )
+          .child(
+            zedDlgFoot(c, {
+              rightEl: h_flex()
+                .h_full()
+                .child(
+                  zedBtn(c, {
+                    id: "ho-cancel",
+                    label: t("common.cancel"),
+                    variant: "ghost",
+                    flush: true,
+                    minW: 64,
+                    onClick: () => closePopupAction(props(), "cancel"),
+                  })
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "ho-start",
+                    label: this.preflightLoading ? t("common.loading") : t("handoff.startBtn"),
+                    icon: this.preflightLoading || this.starting ? "spinner" : "arrow-up-right",
+                    kbd: canStart ? "↵" : null,
+                    variant: "primary",
+                    flush: true,
+                    minW: 64,
+                    disabled: !canStart,
+                    onClick: (_e, c2) => this.triggerStart(c2),
+                  })
+                ),
+            })
           ),
       });
     }, this._scope);

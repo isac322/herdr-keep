@@ -14021,7 +14021,7 @@ export function syncHostChrome(
         kind: "popup",
         frame: "none",
         width: Math.max(320, Math.round(hb?.width ?? 960)),
-        height: 36,
+        height: 28,
         at: {
           x: Math.round((hb?.x ?? 312) * z),
           y: Math.round((hb?.y ?? 46) * z),
@@ -14435,7 +14435,6 @@ export function renderKeepLayoutRequiredDialog(
   return zedDialogFrame(c, {
     id,
     width: showSecondaryLook ? 480 : 420,
-    height: 184,
     onClose,
     focusHandle,
     onKeyDown: (ev) => {
@@ -14444,7 +14443,7 @@ export function renderKeepLayoutRequiredDialog(
       else if (nk.key === "enter" && nk.unmodified) recoverLayout();
     },
     child: v_flex()
-      .size_full()
+      .w_full()
       .bg(c.popover)
       .overflow_hidden()
       .child(
@@ -14456,16 +14455,7 @@ export function renderKeepLayoutRequiredDialog(
           closeId: `${id}-close`,
         })
       )
-      .child(
-        v_flex()
-          .flex_1()
-          .px(14)
-          .py(12)
-          .gap(6)
-          .bg(c.popover)
-          .justify_center()
-          .child(div().text_size(UI.fsBody).text_color(c.muted).child(bodyText))
-      )
+      .child(div().px(12).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(bodyText))
       .child(
         zedDlgFoot(c, {
           rightEl: h_flex()
@@ -14477,8 +14467,9 @@ export function renderKeepLayoutRequiredDialog(
               zedBtn(c, {
                 id: `${id}-cancel`,
                 label: t("common.cancel"),
+                variant: "ghost",
                 flush: true,
-                minW: 72,
+                minW: 64,
                 onClick: onClose,
               })
             )
@@ -14488,7 +14479,7 @@ export function renderKeepLayoutRequiredDialog(
                   id: `${id}-look`,
                   label: t("keepLayoutRequired.openLookSettingsBtn"),
                   flush: true,
-                  minW: 132,
+                  minW: 64,
                   onClick: openLookSettings,
                 })
               )
@@ -14497,9 +14488,10 @@ export function renderKeepLayoutRequiredDialog(
               zedBtn(c, {
                 id: `${id}-switch`,
                 label: primaryLabel,
+                kbd: "↵",
                 variant: "primary",
                 flush: true,
-                minW: 136,
+                minW: 64,
                 onClick: recoverLayout,
               })
             ),

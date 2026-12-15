@@ -606,21 +606,21 @@ export const UI = {
   },
   barH: 46,
   panelHeadH: 42,
-  dlgHeadH: 36,
-  dlgFootH: 36,
+  dlgHeadH: 28,
+  dlgFootH: 28,
   colHeadH: 26,
   rowH: 30,
   btnH: 28,
-  btnSmH: 24,
+  btnSmH: 22,
   iconBtn: 28,
   icon: 14,
   iconSm: 13,
   popupPad: 0,
   popupPadTop: 0,
   popupPadBottom: 0,
-  popupMenuW: 244,
-  popupSnoozeW: 264,
-  popupFilterW: 244,
+  popupMenuW: 220,
+  popupSnoozeW: 220,
+  popupFilterW: 220,
 };
 
 export function getHerdrHostLanguage(): Locale | null {
@@ -2300,7 +2300,7 @@ export function zedBtn(
   }
 ): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
-  const px = flush ? 12 : size === "xs" ? 9 : 11;
+  const px = flush ? 12 : size === "xs" ? 6 : 10;
   let bg: Color = c.raised;
   let fg: Color = c.fg;
   let hovBg: Color = c.hover;
@@ -2372,8 +2372,8 @@ export function zedBtn(
   if (icon)
     el = el.child(
       svg(I(icon))
-        .w(size === "xs" ? UI.iconSm : 14)
-        .h(size === "xs" ? UI.iconSm : 14)
+        .w(size === "xs" ? 12 : 14)
+        .h(size === "xs" ? 12 : 14)
         .text_color(fg)
     );
   if (label != null && label !== "") {
@@ -2533,10 +2533,14 @@ export function zedInputField(
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  // A standing field has a 1px border that takes the focus or error color; a quiet field sits in
+  // its surface and only marks focus with a bottom line.
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
-    .when(!noFocusBorder && (invalid || isFocused), (x) =>
+    .when(!noFocusBorder && !quiet, (x) => x.border_1().border_color(edge))
+    .when(!noFocusBorder && quiet && (invalid || isFocused), (x) =>
       x.border_b(2).border_color(invalid ? c.error : c.focusBorder)
     )
     .text_size(textSize)
@@ -2560,7 +2564,7 @@ export function zedInputBar(
     placeholder = null,
     input,
     cx = null,
-    h = 34,
+    h = 28,
     flush = false,
     px = null,
     gap = null,
@@ -2603,9 +2607,13 @@ export function zedInputBar(
   }
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const padX = px ?? (flush ? 0 : 10);
+  const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  // A standing bar has a 1px border in the focus or error color; a flush bar (it fills a header)
+  // and a quiet one keep the bottom focus line.
+  const boxed = !flush && !quiet;
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -2614,7 +2622,8 @@ export function zedInputBar(
     .px(padX)
     .gap(itemGap)
     .bg(bg)
-    .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .when(boxed, (x) => x.border_1().border_color(edge))
+    .when(!boxed && (invalid || isFocused), (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
     .when(Boolean(hoverBg && !isFocused && !invalid), (x) => x.hover((sh) => sh.bg(hoverBg!)))
     .items_center();
   if (id) wrap = wrap.id(id);
@@ -2897,7 +2906,6 @@ export function zedDlgHead(
     .h(UI.dlgHeadH)
     .pl(12)
     .pr(0)
-    .bg(c.chrome)
     .items_stretch()
     .justify_between()
     .gap(6)
@@ -2919,7 +2927,7 @@ export function zedDlgHead(
         )
         .child(
           flexTruncateText(title || "", {
-            size: UI.fsTitle,
+            size: UI.fsBody,
             color: c.fg,
             fontWeight: "semibold",
             flex: titleAccessory == null,
@@ -2943,7 +2951,6 @@ export function zedDlgHead(
               size: UI.dlgHeadH,
               iconSize: 14,
               flush: true,
-              bg: c.raised,
               onClick: onClose!,
             })
           )
@@ -2962,7 +2969,8 @@ export function zedDlgFoot(
     .h(UI.dlgFootH)
     .pl(12)
     .pr(0)
-    .bg(c.chrome)
+    .border_t(1)
+    .border_color(c.border)
     .items_stretch()
     .justify_between()
     .gap(8)
@@ -3200,9 +3208,9 @@ export function zedSwitch(
   let el = h_flex()
     .id(id)
     .flex_none()
-    .w(40)
-    .h(22)
-    .p(3)
+    .w(28)
+    .h(16)
+    .p(2)
     .rounded_full()
     .role("switch")
     .aria_selected(checked)
@@ -3220,8 +3228,8 @@ export function zedSwitch(
       .id(`${id}-knob`)
       .relative()
       .flex_none()
-      .left(checked ? 18 : 0)
-      .w(16)
+      .left(checked ? 12 : 0)
+      .w(12)
       .h_full()
       .rounded_full()
       .bg(checked ? c.accentFg : c.switchKnobOff)
@@ -3237,7 +3245,7 @@ export function zedSeg<T extends string = string>(
   onSelect: (value: T, cx: Context) => void,
   {
     flush = false,
-    h = 32,
+    h = 24,
     enabled = true,
     allow,
   }: { flush?: boolean; h?: number; enabled?: boolean; allow?: UiAllowFn<any> } = {}
@@ -3272,7 +3280,7 @@ export function zedSeg<T extends string = string>(
         let cell = div()
           .id(cellId)
           .h_full()
-          .px(12)
+          .px(8)
           .role("button")
           .aria_selected(on)
           .bg(on ? c.selected : "#00000000")
@@ -3304,7 +3312,7 @@ export function zedStepper(
   label: string,
   onMinus: (ev: ClickEvent, cx: Context) => void,
   onPlus: (ev: ClickEvent, cx: Context) => void,
-  valueW = 84,
+  valueW = 56,
   stepperOpts?: {
     value: number;
     min: number;
@@ -3367,7 +3375,7 @@ export function zedStepper(
   }));
   let minusBtn = div()
     .id(`${idPrefix}-minus`)
-    .w(32)
+    .w(24)
     .h_full()
     .flex()
     .items_center()
@@ -3383,7 +3391,7 @@ export function zedStepper(
 
   let plusBtn = div()
     .id(`${idPrefix}-plus`)
-    .w(32)
+    .w(24)
     .h_full()
     .flex()
     .items_center()
@@ -3399,7 +3407,7 @@ export function zedStepper(
 
   return h_flex()
     .flex_none()
-    .h(32)
+    .h(24)
     .rounded(0)
     .bg(c.raised)
     .overflow_hidden()

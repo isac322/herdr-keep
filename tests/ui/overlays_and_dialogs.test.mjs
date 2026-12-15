@@ -346,9 +346,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: mode buttons remain mounted in Scratch mode"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-slot")?.node)?.opacity,
-          0.35,
-          "Scratch mode dims Worktree slot in place"
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
+          0.45,
+          "Scratch mode dims the disabled Worktree segment in place"
         );
         assert.equal(
           nodeHandler(findById(ntTree, "nt-mode-worktree")?.node, "click"),
@@ -375,9 +375,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: empty search keeps mode controls mounted"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-slot")?.node)?.opacity,
-          0.35,
-          "Empty search dims mode slot in place"
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
+          0.45,
+          "Empty search dims the disabled Worktree segment in place"
         );
         assert.equal(
           nodeHandler(findById(ntTree, "nt-mode-worktree")?.node, "click"),
@@ -891,15 +891,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Close",
         "zedDlgHead uses localized t('common.close') tooltip"
       );
-      for (const id of [
-        "prs-flt-OPEN",
-        "prs-flt-MERGED",
-        "prs-flt-CLOSED",
-        "prs-flt-ALL",
-        "pr-open-7",
-        "prs-done",
-        "prs-close",
-      ]) {
+      for (const id of ["prs-flt-OPEN", "prs-flt-MERGED", "prs-flt-CLOSED", "prs-flt-ALL", "pr-open-7", "prs-close"]) {
         clickElement(prTree, id);
       }
 

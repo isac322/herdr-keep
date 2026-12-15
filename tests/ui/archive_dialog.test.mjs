@@ -156,7 +156,7 @@ describe("Archived threads", () => {
     const { drv, m } = await mountArchive();
     await click(m, "archive-select-arch-api");
     assert.match(m.render().text(), /1 selected/);
-    await click(m, "archive-clear-selection");
+    await click(m, "archive-deselect-all");
     assert.equal(m.render().has("archive-bulk-restore"), false);
 
     await click(m, "archive-select-arch-api");
@@ -179,6 +179,28 @@ describe("Archived threads", () => {
     assert.equal(m.render().has("archive-undo"), true);
     await drv.clock.advance(1);
     assert.equal(m.render().has("archive-undo"), false);
+  });
+
+  test("select all picks the rows the search shows, deselect all drops every pick", async () => {
+    const { m } = await mountArchive();
+    const enabled = async (id) => (await m.snapshot()).nodes.find((n) => n.id === id)?.enabled;
+    m.render();
+    assert.equal(await enabled("archive-deselect-all"), false, "nothing to deselect yet");
+    await click(m, "archive-select-all");
+    assert.match(m.render().text(), /3 selected.*Restore 3.*Delete 3/);
+    assert.equal(await enabled("archive-select-all"), false, "everything shown is already picked");
+
+    await click(m, "archive-deselect-all");
+    assert.equal(m.render().has("archive-bulk-restore"), false);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "beta" })).ok, true);
+    m.render();
+    await click(m, "archive-select-all");
+    assert.match(m.render().text(), /2 selected/, "only the rows the search shows");
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: " ", replace: true })).ok, true);
+    m.render();
+    assert.equal(await enabled("archive-select-all"), true, "the hidden row can still be added");
+    await click(m, "archive-deselect-all");
+    assert.equal(m.render().has("archive-bulk-restore"), false, "clearing drops picks the search hid");
   });
 
   test("requires a second action before single or bulk deletion, and cancel does not delete", async () => {

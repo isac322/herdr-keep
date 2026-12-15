@@ -448,9 +448,30 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           collectText(ktNormTree).join(" ").includes("Updated to 0.1.18"),
           "keep-toast renders non-suppressed toast title"
         );
+        assert.ok(!collectIds(ktNormTree).includes("toast-open"), "a toast without an action has no Open button");
         clickElement(ktNormTree, "keep-toast");
         assert.ok(host.closedOverlays.includes("ov-toast-norm"), "clicking keep-toast closes overlay");
         ktNormView.close?.();
+
+        // A toast with an action shows it as a flush "Open ↵" at the right edge that runs the action.
+        const { view: ktActView, cx: ktActCx } = mountView("keep-toast", {
+          overlay: "ov-toast-act",
+          title: "Build finished",
+          action: { name: "tab.select", args: { id: "tb1" } },
+        });
+        const ktActTree = ktActView.render(ktActCx);
+        assert.ok(
+          "h_full" in (nodeProps(findById(ktActTree, "toast-open")?.node) || {}),
+          "toast Open is flush: it fills the toast height"
+        );
+        host.runs.length = 0;
+        clickElement(ktActTree, "toast-open");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"),
+          "toast Open runs the toast action"
+        );
+        assert.ok(host.closedOverlays.includes("ov-toast-act"), "toast Open closes the toast");
+        ktActView.close?.();
 
         const { view: ktLoginView, cx: ktLoginCx } = mountView("keep-toast", {
           overlay: "ov-toast-login",

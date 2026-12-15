@@ -17,6 +17,7 @@ import {
   closeProjectHome,
   zedBtn,
   zedInteractive,
+  zedParentScope,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -150,7 +151,9 @@ export default class KeepToast extends View {
     return desc;
   }
 
-  frame(c: ThemePalette, p: Record<string, any>): Element {
+  /** The toast fills the host's toast box; its click action also sits as a flush "Open ↵" button on
+   *  the right edge, the full height of the box, like every other bar action. */
+  frame(c: ThemePalette, p: Record<string, any>, content: Element[]): Element {
     const onToastClick = () => {
       const terminal = actionTerminal(p);
       if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
@@ -169,13 +172,20 @@ export default class KeepToast extends View {
       }
       if (p?.overlay) closeOverlay(p.overlay);
     };
+    const body = h_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(10)
+      .items_center()
+      .when(p.fitHeight, (el) => el.py(10))
+      .children(content);
     return zedInteractive(
       h_flex()
-        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
+        .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none())
         .when(!p.fitHeight, (el) => el.size_full())
-        .px(18)
-        .gap(12)
-        .items_center()
+        .pl(12)
+        .gap(10)
+        .items_stretch()
         .bg(c.popover)
         .hover((s) => s.bg(c.hover)),
       {
@@ -184,66 +194,79 @@ export default class KeepToast extends View {
         label: String(p.title || p.keep?.status || "toast"),
         onClick: () => onToastClick(),
       }
-    );
+    )
+      .when(!p.action?.name, (el) => el.pr(12))
+      .child(body)
+      .when(Boolean(p.action?.name), (el) =>
+        el.child(
+          zedParentScope("keep-toast", () =>
+            zedBtn(c, {
+              id: "toast-open",
+              label: t("common.open"),
+              kbd: "↵",
+              flush: true,
+              minW: 64,
+              onClick: () => onToastClick(),
+            })
+          )
+        )
+      );
   }
 
   renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {
     const tone = c[s.colorKey];
-    return this.frame(c, p)
-      .child(
-        div()
-          .id("toast-agent-icon")
-          .relative()
-          .flex_none()
-          .size(20)
-          .child(renderAgentIcon(s.agent, 20, { c }))
-          .child(
-            div().absolute().right(-3).bottom(-3).size(10).rounded_full().border_2().border_color(c.popover).bg(tone)
-          )
-      )
-      .child(
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .overflow_hidden()
-          .child(
-            s.parentTitle
-              ? h_flex()
-                  .id("toast-session-title")
-                  .min_w(0)
-                  .overflow_hidden()
-                  .text_size(UI.fsBody)
-                  .child(
-                    div()
-                      .id("toast-subagent-name")
-                      .flex_initial()
-                      .min_w(0)
-                      .max_w(180)
-                      .truncate()
-                      .font_semibold()
-                      .text_color(c.fg)
-                      .child(s.title)
-                  )
-                  .child(
-                    div()
-                      .id("toast-parent-title")
-                      .flex_1()
-                      .min_w(0)
-                      .truncate()
-                      .text_color(c.muted)
-                      .child(` · ${s.parentTitle}`)
-                  )
-              : div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title)
-          )
-          .child(
-            h_flex()
-              .min_w(0)
-              .overflow_hidden()
-              .text_size(UI.fsSub)
-              .child(div().id("toast-session-status").flex_none().font_semibold().text_color(tone).child(s.phrase))
-              .child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(` · ${s.place}`))
-          )
-      );
+    return this.frame(c, p, [
+      div()
+        .id("toast-agent-icon")
+        .relative()
+        .flex_none()
+        .size(20)
+        .child(renderAgentIcon(s.agent, 20, { c }))
+        .child(
+          div().absolute().right(-3).bottom(-3).size(10).rounded_full().border_2().border_color(c.popover).bg(tone)
+        ),
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .overflow_hidden()
+        .child(
+          s.parentTitle
+            ? h_flex()
+                .id("toast-session-title")
+                .min_w(0)
+                .overflow_hidden()
+                .text_size(UI.fsBody)
+                .child(
+                  div()
+                    .id("toast-subagent-name")
+                    .flex_initial()
+                    .min_w(0)
+                    .max_w(180)
+                    .truncate()
+                    .font_semibold()
+                    .text_color(c.fg)
+                    .child(s.title)
+                )
+                .child(
+                  div()
+                    .id("toast-parent-title")
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_color(c.muted)
+                    .child(` · ${s.parentTitle}`)
+                )
+            : div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title)
+        )
+        .child(
+          h_flex()
+            .min_w(0)
+            .overflow_hidden()
+            .text_size(UI.fsSub)
+            .child(div().id("toast-session-status").flex_none().font_semibold().text_color(tone).child(s.phrase))
+            .child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(` · ${s.place}`))
+        ),
+    ]);
   }
 
   render(_cx: Context): Element {
@@ -279,71 +302,68 @@ export default class KeepToast extends View {
               ? "error"
               : p.level;
       const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
-      return this.frame(c, p)
-        .child(
-          p.icon
-            ? image(p.icon).w(18).h(18).flex_none()
-            : div()
-                .size(6)
-                .rounded_full()
-                .flex_none()
-                .bg(c[dotKey] ?? c.accent)
-        )
-        .child(
-          v_flex()
-            .flex_1()
-            .overflow_hidden()
-            .child(
-              (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
-                .font_semibold()
-                .text_size(UI.fsBody)
-                .text_color(c.fg)
+      return this.frame(c, p, [
+        p.icon
+          ? image(p.icon).w(18).h(18).flex_none()
+          : div()
+              .size(6)
+              .rounded_full()
+              .flex_none()
+              .bg(c[dotKey] ?? c.accent),
+        v_flex()
+          .flex_1()
+          .overflow_hidden()
+          .child(
+            (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
+              .font_semibold()
+              .text_size(UI.fsBody)
+              .text_color(c.fg)
+          )
+          .when(!login && Boolean(body), (el) =>
+            el.child(
+              (p.fitHeight
+                ? div().child(body)
+                : div()
+                    .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
+                    .overflow_hidden()
+                    .child(String(body).replace(/\s*\n\s*/g, " "))
+              )
+                .text_size(UI.fsSub)
+                .text_color(c.muted)
             )
-            .when(!login && Boolean(body), (el) =>
-              el.child(
-                (p.fitHeight
-                  ? div().child(body)
-                  : div()
-                      .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
-                      .overflow_hidden()
-                      .child(String(body).replace(/\s*\n\s*/g, " "))
+          )
+          .when(Boolean(login), (el) =>
+            el.child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .tooltip(command!)
+                    .text_size(UI.fsSub)
+                    .text_color(c.muted)
+                    .child(command!)
                 )
-                  .text_size(UI.fsSub)
-                  .text_color(c.muted)
-              )
+                .child(
+                  zedBtn(c, {
+                    id: "toast-login-copy",
+                    label: this.copied ? "Copied" : "Copy",
+                    size: "xs",
+                    variant: "default",
+                    onClick: (_e, cx) => {
+                      cx.stop_propagation();
+                      cx.write_to_clipboard(command!);
+                      this.copied = true;
+                      cx.notify();
+                    },
+                  })
+                )
             )
-            .when(Boolean(login), (el) =>
-              el.child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .truncate()
-                      .tooltip(command!)
-                      .text_size(UI.fsSub)
-                      .text_color(c.muted)
-                      .child(command!)
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "toast-login-copy",
-                      label: this.copied ? "Copied" : "Copy",
-                      size: "xs",
-                      variant: "default",
-                      onClick: (_e, cx) => {
-                        cx.stop_propagation();
-                        cx.write_to_clipboard(command!);
-                        this.copied = true;
-                        cx.notify();
-                      },
-                    })
-                  )
-              )
-            )
-        );
+          ),
+      ]);
     }, this._scope);
   }
 }

@@ -172,7 +172,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         "keep-context-menu renders Korean"
       );
       assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
-      assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("닫기"), "keep-prs renders Korean");
+      assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("개"), "keep-prs renders Korean");
       host.props = prM.props;
       assert.equal(
         collectTooltips(prM.view.render(prM.cx)).get("prs-close"),

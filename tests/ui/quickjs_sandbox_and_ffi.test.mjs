@@ -143,7 +143,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         assert.equal(ntPopoverCard?.rounded, 0, "nt-agent-popover uses square corners (rounded 0)");
         ntCompactView.close?.();
 
-        // 3. keep-confirm compact card (420x184)
+        // 3. keep-confirm compact card: 420 wide, as tall as its content
         const { view: cfCompactView, cx: cfCompactCx } = mountView("keep-confirm", {
           title: "Confirm",
           message: "Proceed?",
@@ -151,7 +151,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         });
         const cfCard = findCardProps(cfCompactView.render(cfCompactCx), "keep-confirm-card");
         assert.equal(cfCard?.w, 420, "keep-confirm compact width === 420");
-        assert.equal(cfCard?.h, 184, "keep-confirm compact height === 184");
+        assert.equal(cfCard?.h ?? null, null, "keep-confirm has no fixed height (body is top-aligned, no filler)");
         assert.equal(cfCard?.rounded, 0, "keep-confirm card uses square corners (rounded 0)");
         cfCompactView.close?.();
 

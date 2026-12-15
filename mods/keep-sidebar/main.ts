@@ -3328,7 +3328,7 @@ export default class KeepSidebar extends View {
       const effViewH = this.viewH > 0 ? this.viewH : 720;
       const viewHChanged = this._prevViewH > 0 && this._prevViewH !== effViewH;
       this._prevViewH = effViewH;
-      const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
+      const chromeH = 46 + (resultMessage ? UI.dlgFootH : 0) + 38;
       const availH = Math.max(0, effViewH - chromeH);
       const botPadTop = bottomShelves.length > 0 ? 2 : 0;
       const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
@@ -4210,30 +4210,37 @@ export default class KeepSidebar extends View {
               .id("sb-toast-strip")
               .flex_none()
               .w_full()
-              .h(resultMessage ? 38 : 0)
+              .h(resultMessage ? UI.dlgFootH : 0)
               .opacity(resultMessage ? 1 : 0)
               .overflow_hidden()
-              .px(12)
-              .bg(c.selected)
-              .items_center()
+              .pl(10)
+              .bg(c.popover)
+              .when(Boolean(resultMessage), (el) => el.border_t(1).border_color(c.border))
+              .items_stretch()
               .justify_between()
-              .gap(6)
+              .gap(8)
               .transition("height", { duration: 160, easing: "ease-out" })
               .transition("opacity", { duration: 130, easing: "ease-out" })
-              .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .items_center()
+                  .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              )
               .when(Boolean(toast), (el) =>
                 el.child(
                   h_flex()
                     .flex_none()
-                    .gap(6)
-                    .items_center()
+                    .h_full()
+                    .gap(0)
+                    .items_stretch()
                     .when(Boolean(toast?.undoAction), (e2) =>
                       e2.child(
                         zedBtn(c, {
                           id: "sb-toast-undo",
                           label: t("common.undo"),
-                          size: "xs",
-                          variant: "primary",
+                          flush: true,
                           onClick: () => handleUndoToast(),
                         })
                       )
@@ -4243,8 +4250,9 @@ export default class KeepSidebar extends View {
                         id: "sb-toast-x",
                         icon: "x",
                         tip: t("common.dismiss"),
-                        size: 26,
+                        size: UI.dlgFootH,
                         iconSize: 13,
+                        flush: true,
                         onClick: () => clearToast(),
                       })
                     )

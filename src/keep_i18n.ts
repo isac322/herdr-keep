@@ -365,8 +365,6 @@ const EN = {
   "ctx.restoreArchive": "Restore from archive",
   "ctx.archiveThread": "Archive thread",
   "ctx.deleteThread": "Delete thread",
-  "ctx.pinnedTag": "PINNED",
-  "ctx.menuTag": "MENU",
 
   // Project filter
   "filter.title": "PROJECT FILTER",
@@ -399,7 +397,8 @@ const EN = {
   "archive.restoreThread": "Restore “{title}”",
   "archive.deleteThread": "Delete “{title}”",
   "archive.selected": "{n} selected",
-  "archive.clearSelection": "Clear selection",
+  "archive.selectAll": "Select all",
+  "archive.deselectAll": "Deselect all",
   "archive.restoreSelected": "Restore {n}",
   "archive.deleteSelected": "Delete {n}",
   "archive.hint": "Archived threads are hidden from the sidebar. Restore a thread to bring it back.",
@@ -1483,8 +1482,6 @@ const KO = {
   "ctx.restoreArchive": "보관에서 복원",
   "ctx.archiveThread": "스레드 보관",
   "ctx.deleteThread": "스레드 삭제",
-  "ctx.pinnedTag": "고정됨",
-  "ctx.menuTag": "메뉴",
 
   // Project filter
   "filter.title": "프로젝트 필터",
@@ -1517,7 +1514,8 @@ const KO = {
   "archive.restoreThread": "‘{title}’ 복원",
   "archive.deleteThread": "‘{title}’ 삭제",
   "archive.selected": "{n}개 선택됨",
-  "archive.clearSelection": "선택 해제",
+  "archive.selectAll": "전체 선택",
+  "archive.deselectAll": "전체 선택 해제",
   "archive.restoreSelected": "{n}개 복원",
   "archive.deleteSelected": "{n}개 삭제",
   "archive.hint": "보관한 스레드는 사이드바에 보이지 않습니다. 복원하면 목록으로 돌아옵니다.",

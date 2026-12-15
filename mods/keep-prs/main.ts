@@ -20,7 +20,6 @@ import {
   openExternalUrl,
   locKey,
   type MachinePrListResult,
-  zedBtn,
   zedIconBtn,
   zedDlgHead,
   zedDlgFoot,
@@ -29,7 +28,7 @@ import {
   renderKeepLayoutRequiredDialog,
   getSettings,
   t,
-  zedTab,
+  zedSeg,
   zedScrollRegion,
   setQaScopeMeta,
   withFrameSnapshot,
@@ -215,52 +214,28 @@ export default class KeepPullRequests extends View {
               closeId: "prs-close",
             })
           )
-          // Flush Sub-Tabbar (Monotone Step Bleed)
           .child(
             h_flex()
               .flex_none()
               .w_full()
-              .h(32)
-              .p(0)
-              .gap(0)
+              .py(6)
+              .px(8)
               .bg(c.chrome)
-              .items_stretch()
-              .children(
-                FILTERS.map((f) => {
-                  const on = this.filter === f;
-                  const fltLabel = t(FILTER_LABEL_KEYS[f] || "prs.filterAll");
-                  return zedTab(
-                    div()
-                      .flex_1()
-                      .h_full()
-                      .bg(on ? c.popover : c.chrome)
-                      .border_b(on ? 2 : 0)
-                      .border_color(c.accent)
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .text_size(UI.fsControl)
-                      .font_medium()
-                      .text_color(on ? c.fg : c.muted)
-                      .hover((sh) => {
-                        if (!on) sh.bg(c.hover).text_color(c.fg);
-                      })
-                      .child(fltLabel),
-                    {
-                      id: `prs-flt-${f}`,
-                      label: fltLabel,
-                      selected: on,
-                      checked: on,
-                      onClick: (_e, c2) => {
-                        this.filter = f;
-                        c2?.notify?.();
-                      },
-                    }
-                  );
-                })
+              .border_b(1)
+              .border_color(c.borderSubtle)
+              .child(
+                zedSeg(
+                  c,
+                  "prs-flt",
+                  FILTERS.map((f) => ({ value: f, label: t(FILTER_LABEL_KEYS[f]) })),
+                  this.filter,
+                  (filter, c2) => {
+                    this.filter = filter;
+                    c2?.notify?.();
+                  }
+                )
               )
           )
-          // Borderless zebra list body
           .child(
             zedScrollRegion(
               v_flex()
@@ -347,40 +322,33 @@ export default class KeepPullRequests extends View {
                         .join(" · ");
                       const dimRow = pr.state !== "OPEN";
                       return div()
+                        .flex_none()
                         .opacity(dimRow ? 0.72 : 1)
                         .child(
                           h_flex()
                             .w_full()
-                            .px(12)
-                            .py(9)
-                            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                            .h(22)
+                            .px(8)
                             .items_center()
-                            .justify_between()
-                            .gap(10)
+                            .gap(8)
                             .hover((sh) => sh.bg(c.hover))
                             .child(
-                              v_flex()
-                                .flex_1()
-                                .min_w(0)
-                                .gap(4)
-                                .child(
-                                  h_flex()
-                                    .gap(8)
-                                    .items_center()
-                                    .child(
-                                      div()
-                                        .text_size(UI.fsSub)
-                                        .font_semibold()
-                                        .text_color(col)
-                                        .flex_none()
-                                        .child(`#${pr.number}`)
-                                    )
-                                    .child(
-                                      flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg })
-                                    )
-                                )
-                                .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
+                              div()
+                                .text_size(UI.fsSub)
+                                .font_semibold()
+                                .text_color(col)
+                                .flex_none()
+                                .child(`#${pr.number}`)
                             )
+                            .child(
+                              flexTruncateText(pr.title, {
+                                size: UI.fsControl,
+                                weight: "medium",
+                                color: c.fg,
+                                flex: false,
+                              })
+                            )
+                            .child(flexTruncateText(subMeta, { size: UI.fsMeta, color: c.dim }))
                             .child(
                               h_flex()
                                 .flex_none()
@@ -388,12 +356,13 @@ export default class KeepPullRequests extends View {
                                 .items_center()
                                 .when(Boolean(matchTabId), (el) =>
                                   el.child(
-                                    zedBtn(c, {
+                                    zedIconBtn(c, {
                                       id: `pr-stl-${idSuffix}`,
-                                      label: t("common.settle"),
-                                      variant: "primary",
-                                      size: "sm",
-                                      minW: 64,
+                                      icon: "circle-check",
+                                      tip: t("common.settle"),
+                                      color: c.accentText,
+                                      size: UI.btnSmH,
+                                      iconSize: 12,
                                       onClick: (_e, c2) => {
                                         if (!isKeepLayoutActive()) {
                                           this._keepLayoutRequired = true;
@@ -406,11 +375,12 @@ export default class KeepPullRequests extends View {
                                   )
                                 )
                                 .child(
-                                  zedBtn(c, {
+                                  zedIconBtn(c, {
                                     id: `pr-open-${idSuffix}`,
-                                    label: t("common.open"),
-                                    size: "sm",
-                                    minW: 60,
+                                    icon: "external-link",
+                                    tip: t("common.open"),
+                                    size: UI.btnSmH,
+                                    iconSize: 12,
                                     onClick: (_e, c2) => openExternalUrl(pr.url, c2),
                                   })
                                 )
@@ -430,13 +400,6 @@ export default class KeepPullRequests extends View {
                 .text_size(UI.fsSub)
                 .text_color(c.dim)
                 .child(t("prs.totalCount", { n: shown.length })),
-              rightEl: zedBtn(c, {
-                id: "prs-done",
-                label: t("common.close"),
-                flush: true,
-                minW: 72,
-                onClick: () => closeOverlay(props()?.overlay),
-              }),
             })
           ),
       });
