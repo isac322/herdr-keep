@@ -126,7 +126,7 @@ class MachineConn(
                     user = entry.user,
                     privateKeyOpenssh = privateKey(),
                     pinnedHostKey = entry.pinnedHostKey,
-                    clientVersion = "0.1.0",
+                    clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
                 ),
                 Listener(disconnected),
             )
