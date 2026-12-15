@@ -3476,7 +3476,7 @@ export default class KeepSettings extends View {
   }
 
   /**
-   * Banners (machine scope, offline, external alerts) open inside the body over 240 ms and push the
+   * Banners (machine scope, offline) open inside the body over 240 ms and push the
    * content down; they close over 150 ms. The dialog itself never changes size for them.
    */
   bannerReveal(id: string, banners: Element[]): Element {
