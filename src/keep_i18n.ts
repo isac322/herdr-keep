@@ -554,8 +554,6 @@ const EN = {
   "settings.subheadProtection": "PROTECTION & ACTION",
   "settings.cleanupActive": "Active",
   "settings.cleanupBtnOnlineHosts": "Run cleanup (online hosts)",
-  "settings.externalNeverAlert": "External 'never' rule active on {host} — uncommitted worktrees may be deleted.",
-  "settings.externalNeverProjAlert": "Project '{name}' has external 'never' rule disabling cleanup protection.",
   "settings.restoreSafeProtection": "Restore safe",
   "settings.projWarnNever": "Warn: Never",
   "settings.projReset": "Reset project",
@@ -971,7 +969,6 @@ const EN = {
   "settings.handoffCodeScopeDesc": "Whether to bring uncommitted changes too.",
   "settings.handoffGitignoredDesc": "Choose each time, or always leave them out.",
   "settings.thisComputerVersions": "hc {hc} · herdr-keepd v{version} (schema v{schema})",
-  "settings.lcPresets": "Presets",
   "settings.lcRevertToPreset": "Revert to the ‘{name}’ value ({value})",
   "settings.lcInPreset": "‘{name}’: {value}",
   "settings.lcChildManualDesc":
@@ -1674,8 +1671,6 @@ const KO = {
   "settings.subheadProtection": "보호 및 처리 방식",
   "settings.cleanupActive": "자동 정리 켜짐",
   "settings.cleanupBtnOnlineHosts": "지금 정리 실행 (온라인 머신)",
-  "settings.externalNeverAlert": "{host}에 외부 'never' 규칙이 적용되어 커밋되지 않은 워크트리도 삭제될 수 있습니다.",
-  "settings.externalNeverProjAlert": "프로젝트 '{name}'에 외부 'never' 보호 해제 규칙이 설정되어 있습니다.",
   "settings.restoreSafeProtection": "안전 보호 복구",
   "settings.projWarnNever": "주의: 보호 꺼짐",
   "settings.projReset": "이 프로젝트 초기화",
@@ -2088,7 +2083,6 @@ const KO = {
   "settings.handoffCodeScopeDesc": "커밋하지 않은 변경까지 옮길지 정합니다.",
   "settings.handoffGitignoredDesc": "옮길 때마다 고르거나 항상 빼둡니다.",
   "settings.thisComputerVersions": "hc {hc} · herdr-keepd v{version} (스키마 v{schema})",
-  "settings.lcPresets": "프리셋",
   "settings.lcRevertToPreset": "‘{name}’ 값({value})으로 되돌리기",
   "settings.lcInPreset": "‘{name}’에서는 {value}",
   "settings.lcChildManualDesc":

@@ -1968,110 +1968,6 @@ export default class KeepSettings extends View {
       .child(zedPill(c, { label: t("projectHome.offline"), tone: "blocked", size: "xs" }));
   }
 
-  renderExternalNeverAlerts(c: ThemePalette): Element[] {
-    const alerts: Array<
-      | { type: "fleet"; scope: null; label: string }
-      | { type: "machine"; scope: string; label: string }
-      | { type: "project"; scope: string; ovKey: string; name: string }
-    > = [];
-    const fleetWc = (this._rc?.fleet || getFleetSettings()).worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-    const fleetNever = fleetWc.worktreeKeepWhen === "never";
-    let fleetAlertAdded = false;
-    if (!this._targetScope && fleetNever) {
-      alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
-      fleetAlertAdded = true;
-    }
-    const scopesToCheck = this._targetScope ? [this._targetScope] : this.getMachinesForScopeUi().map((m) => m.scope);
-    for (const sc of scopesToCheck) {
-      const ms = this.getScopeSettingsCached(sc);
-      const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-      if (wc.worktreeKeepWhen === "never") {
-        const explicitKeep = getScopeOverrides(sc)?.worktreeCleanup?.worktreeKeepWhen === "never";
-        if (this._targetScope) {
-          if (fleetNever && !fleetAlertAdded) {
-            alerts.push({ type: "fleet", scope: null, label: t("settings.scopeAllFull") });
-            fleetAlertAdded = true;
-          }
-          if (explicitKeep || !fleetNever) {
-            alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
-          }
-        } else if (!fleetNever || explicitKeep) {
-          alerts.push({ type: "machine", scope: sc, label: this.scopeLabel(sc) });
-        }
-      }
-    }
-    const st = this._rc?.state || getState();
-    if (this._rc) this._rc.state = st;
-    const allProjs = this.getAllProjectsCached(this._rc?.state || getState());
-    for (const pr of allProjs) {
-      if (pr.isScratch || !pr.folder) continue;
-      const prScope = pr.machine ? pr.machine : LOCAL_SCOPE_ID;
-      if (this._targetScope && prScope !== this._targetScope) continue;
-      const ovKey = projectOverrideKeyForProject(pr);
-      if (!ovKey) continue;
-      const ms = this.getScopeSettingsCached(prScope);
-      const rawRule = ms.projectCleanupOverrides?.[ovKey];
-      if (rawRule && rawRule.mode === "custom" && rawRule.worktreeKeepWhen === "never") {
-        alerts.push({ type: "project", scope: prScope, ovKey, name: pr.name || ovKey });
-      }
-    }
-    return alerts.map((al, idx) =>
-      h_flex()
-        .id(`set-ext-never-alert-${idx}`)
-        .w_full()
-        .px(12)
-        .py(8)
-        .bg(c.errorSurface)
-        .border_1()
-        .border_color(c.errorBorder)
-        .items_center()
-        .justify_between()
-        .gap(10)
-        .child(
-          h_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(8)
-            .items_center()
-            .child(svg(I("alert-triangle")).w(14).h(14).flex_none().text_color(c.error))
-            .child(
-              flexTruncateText(
-                al.type === "project"
-                  ? t("settings.externalNeverProjAlert", { name: al.name })
-                  : t("settings.externalNeverAlert", { host: al.label }),
-                { size: UI.fsMeta, color: c.error, flex: false }
-              )
-            )
-        )
-        .child(
-          zedBtn(c, {
-            id: `set-ext-never-restore-${idx}`,
-            label: t("settings.restoreSafeProtection"),
-            size: "xs",
-            onClick: (_e, c2) => {
-              if (al.type === "fleet") {
-                updateScopeSettings(null, {
-                  worktreeCleanup: { ...fleetWc, worktreeKeepWhen: "uncommitted-changes" },
-                });
-              } else if (al.type === "machine") {
-                const ms = getScopeSettings(al.scope);
-                updateScopeSettings(al.scope, {
-                  worktreeCleanup: { ...ms.worktreeCleanup, worktreeKeepWhen: "uncommitted-changes" },
-                });
-              } else {
-                updateScopeSettings(al.scope, {
-                  projectCleanupOverrides: {
-                    [al.ovKey]: projectCleanupFieldPatch({ worktreeKeepWhen: "uncommitted-changes" }),
-                  },
-                });
-              }
-              c2.notify();
-            },
-          })
-        )
-    );
-  }
-
   getActiveSidebarPreset(s: KeepSettingsData): string | null {
     for (const p of SIDEBAR_PRESETS) {
       const ok = Object.entries(p.patch).every(([k, v]) => s[k] === v);
@@ -3052,7 +2948,6 @@ export default class KeepSettings extends View {
       .pb(10)
       .gap(12)
       .items_center()
-      .child(div().flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.lcPresets")))
       .child(
         h_flex()
           .flex_1()
@@ -4664,7 +4559,6 @@ export default class KeepSettings extends View {
 
     const scopeBanner = this.renderScopeBanner(c, STORAGE_OVERRIDE_KEYS);
     const offlineBanner = this.renderOfflineBanner(c);
-    const extAlerts = this.renderExternalNeverAlerts(c);
 
     const machinesCount = this.getMachinesForScopeUi().length;
 
@@ -5311,7 +5205,7 @@ export default class KeepSettings extends View {
     });
 
     const out = v_flex().w_full().gap(12);
-    const storageBanners = [scopeBanner, offlineBanner, ...extAlerts].filter(Boolean) as Element[];
+    const storageBanners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
 
     if (!pathsCard && this._targetScope && this.scopeOnlyOverrides) {
       out.child(
@@ -6504,7 +6398,7 @@ export default class KeepSettings extends View {
             const flow = this.lcFlowMode();
             if (empty) {
               bodyRegion = zedScrollRegion(
-                v_flex().flex_1().min_h(0).w_full().mt(chromeH).px(16).pt(10).pb(16).overflow_y_scrollbar().child(top),
+                v_flex().flex_1().min_h(0).w_full().px(16).pt(10).pb(16).overflow_y_scrollbar().child(top),
                 "set-body-scroll-automation",
                 this.tabScrolls.automation,
                 { trackScroll: true }
@@ -6515,7 +6409,6 @@ export default class KeepSettings extends View {
                   .flex_1()
                   .min_h(0)
                   .w_full()
-                  .mt(chromeH)
                   .px(16)
                   .pt(10)
                   .pb(16)
@@ -6534,7 +6427,6 @@ export default class KeepSettings extends View {
                 .flex_1()
                 .min_h(0)
                 .w_full()
-                .mt(chromeH)
                 .px(16)
                 .pt(10)
                 .overflow_hidden()
@@ -6563,7 +6455,6 @@ export default class KeepSettings extends View {
                 .flex_1()
                 .min_h(0)
                 .w_full()
-                .mt(chromeH)
                 .bg(c.chrome)
                 .overflow_y_scrollbar()
                 .child(
@@ -6623,10 +6514,13 @@ export default class KeepSettings extends View {
             // The chrome paints over the body so the scope menu can hang from its own control
             // (`top: 100%`) and still cover the body; a constant `top` from the dialog edge drifts
             // a device pixel from the control at fractional zooms. The body starts below the
-            // measured chrome, which rounds to exactly the chrome's edge.
+            // measured chrome, which rounds to exactly the chrome's edge. The offset is this box's
+            // padding, not the body's margin: a `flex_1` body with a top margin keeps the full box
+            // height and overflows it by the chrome height, so its last rows can never scroll in.
             child: v_flex()
               .relative()
               .size_full()
+              .pt(chromeH)
               .bg(c.chrome)
               .overflow_hidden()
               .child(bodyRegion)
