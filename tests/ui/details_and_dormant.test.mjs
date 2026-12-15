@@ -181,7 +181,7 @@ describe("Banner, details & AgentInfo.since timing", () => {
       resetLayout({ panelHidden: false });
     }
   });
-  test("3-(6b): AgentInfo.since minute/1s ticks & legacy fallback", async () => {
+  test("3-(6b): AgentInfo.since minute ticks & legacy fallback", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
     const { host, clock, resetLayout, patchSessionView, mountView, core, findById, collectTooltips, collectText } = drv;
@@ -236,10 +236,15 @@ describe("Banner, details & AgentInfo.since timing", () => {
         assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
         assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
         assert.ok(sb.view._workTickAt - Date.now() > 30_000, "a wait age alone ticks at the minute, not every second");
-        // A row that starts working must not wait behind that minute tick.
+        // A row that starts working must not wait behind a later tick: the next one lands by its next whole minute.
         block(blockedSince);
         sb.view.render(sb.cx);
-        assert.ok(sb.view._workTickAt - Date.now() <= 1_100, "a working row re-arms the tick for its seconds");
+        const workingSince = core.getState().sessions.tb2.workingSince;
+        const nextMinute = (since) => since + (Math.floor((Date.now() - since) / 60_000) + 1) * 60_000 + 25;
+        assert.ok(
+          sb.view._workTickAt <= Math.min(nextMinute(workingSince), nextMinute(blockedSince)) + 50,
+          "a working row ticks by its next whole minute"
+        );
 
         assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
         assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");

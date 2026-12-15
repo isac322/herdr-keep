@@ -2794,8 +2794,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // Korean formatters & badges + preserved "No project" sentinel
     const now = Date.now();
-    assert.equal(core.formatDurationCompact(45000), "45초");
-    assert.equal(core.formatDurationCompact(125000), "2분 5초");
+    assert.equal(core.formatDurationCompact(45000), "<1분");
+    assert.equal(core.formatDurationCompact(125000), "2분");
+    assert.equal(core.formatDurationCompact(3725000), "1시간 2분");
     assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");
     assert.equal(core.formatTimeLeft(120000), "2분");
     assert.equal(core.getLocalHostLabel(), "이 컴퓨터");
