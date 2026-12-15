@@ -3132,23 +3132,31 @@ export default class KeepSettings extends View {
       .text_size(UI.fsSub)
       .whitespace_nowrap();
     if (maxW != null) el = el.max_w(maxW).overflow_hidden();
-    return el
-      .child(
-        div()
-          .flex_none()
-          .font_weight(400)
-          .opacity(look.sel ? 0.85 : 0.78)
-          .child(name)
-      )
-      .child(div().min_w(0).overflow_hidden().text_ellipsis().font_weight(600).child(value))
-      .child(
-        svg(I(id === "cleanup" ? "chevron-down" : "edit"))
-          .w(11)
-          .h(11)
-          .flex_none()
-          .opacity(look.sel ? 1 : 0.6)
-          .text_color(look.fg)
-      );
+    return (
+      el
+        .child(
+          div()
+            .flex_none()
+            .font_weight(400)
+            .opacity(look.sel ? 0.85 : 0.78)
+            .child(name)
+        )
+        // Only a capped chip may shrink its value; the probe (no cap) must report the full text width, or
+        // the layout reserves too little room and the real chip is cut off.
+        .child(
+          maxW != null
+            ? div().min_w(0).overflow_hidden().text_ellipsis().font_weight(600).child(value)
+            : div().flex_none().font_weight(600).child(value)
+        )
+        .child(
+          svg(I(id === "cleanup" ? "chevron-down" : "edit"))
+            .w(11)
+            .h(11)
+            .flex_none()
+            .opacity(look.sel ? 1 : 0.6)
+            .text_color(look.fg)
+        )
+    );
   }
 
   /**
@@ -3489,22 +3497,29 @@ export default class KeepSettings extends View {
           // Re-read the scroll position after a wheel so the edge fades follow it.
           { trackScroll: true, onScrollWheel: (_e, c2) => c2?.notify?.() }
         )
-    return v_flex()
-      .w_full()
-      .flex_none()
-      .child(this.renderLcPresets(c, ms))
-      .child(
-        h_flex()
-          .w_full()
-          .pt(8)
-          .gap(12)
-          .items_baseline()
-          .border_t(1)
-          .border_color(c.borderSubtle)
-          .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.lcGraphTitle")))
-          .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.lcGraphHint")))
       )
-      .child(v_flex().w_full().px(12).pt(4).pb(4).mt(4).mb(8).child(stage));
+      .when(fadeL, (el) => el.child(fade("left")))
+      .when(fadeR, (el) => el.child(fade("right")));
+    return (
+      v_flex()
+        .w_full()
+        .flex_none()
+        .child(this.renderLcPresets(c, ms))
+        .child(
+          h_flex()
+            .w_full()
+            .pt(8)
+            .gap(12)
+            .items_baseline()
+            .border_t(1)
+            .border_color(c.borderSubtle)
+            .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(t("settings.lcGraphTitle")))
+            .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.lcGraphHint")))
+        )
+        // Narrow side padding: the graph is centred, and the extra room lets a locale whose chips need a
+        // few px more than LC_W still fit without scrolling.
+        .child(v_flex().w_full().px(2).pt(4).pb(4).mt(4).mb(8).child(stage))
+    );
   }
 
   /** Height the dialog has on every tab: 92% of the window, at most SETTINGS_DIALOG_MAX_H. */
