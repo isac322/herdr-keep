@@ -332,7 +332,7 @@ export default class KeepArchive extends View {
       h_flex()
         .flex_none()
         .w_full()
-        .h(22)
+        .h(UI.listRowH)
         .px(8)
         .gap(8)
         .items_center()

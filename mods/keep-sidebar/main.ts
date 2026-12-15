@@ -3328,7 +3328,7 @@ export default class KeepSidebar extends View {
       const effViewH = this.viewH > 0 ? this.viewH : 720;
       const viewHChanged = this._prevViewH > 0 && this._prevViewH !== effViewH;
       this._prevViewH = effViewH;
-      const chromeH = 46 + (resultMessage ? UI.dlgFootH : 0) + 38;
+      const chromeH = UI.barH + (resultMessage ? UI.dlgFootH : 0) + UI.statusH;
       const availH = Math.max(0, effViewH - chromeH);
       const botPadTop = bottomShelves.length > 0 ? 2 : 0;
       const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
@@ -3487,7 +3487,7 @@ export default class KeepSidebar extends View {
           const handle = container === "top" ? this.topScroll : this.shelfScrolls[container.slice("shelf:".length)];
           return Number(handle?.offset().y) || 0;
         };
-        const topAreaTop = 46;
+        const topAreaTop = UI.barH;
         const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
         const geom = new Map<string, MotionGeom>();
         const topScrolls = topCursorY > topAreaBottom - topAreaTop;
@@ -3813,7 +3813,7 @@ export default class KeepSidebar extends View {
           .child(
             h_flex()
               .flex_none()
-              .h(46)
+              .h(UI.barH)
               .bg(c.chrome)
               .px(10)
               .gap(4)
@@ -3824,7 +3824,7 @@ export default class KeepSidebar extends View {
                   input: this.search,
                   cx,
                   flex: true,
-                  h: 34,
+                  h: UI.inputH,
                   px: 10,
                   gap: 7,
                   textSize: UI.fsBody,
@@ -4266,7 +4266,7 @@ export default class KeepSidebar extends View {
               return h_flex()
                 .flex_none()
                 .w_full()
-                .h(38)
+                .h(UI.statusH)
                 .px(narrowFooter ? 6 : 10)
                 .gap(narrowFooter ? 2 : 4)
                 .bg(c.chrome)
@@ -4416,11 +4416,11 @@ export default class KeepSidebar extends View {
                 .absolute()
                 .left(0)
                 .right(0)
-                .top(46)
+                .top(UI.barH)
                 .h(availH)
                 .overflow_hidden()
-                .children(zedInertRegion(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 })))
-                .children(zedInertRegion(true, () => this.motionFlights(c, s, activeTabId, now, 46)))
+                .children(zedInertRegion(true, () => this.motionGhosts(c, s, activeTabId, now, { layerTop: UI.barH })))
+                .children(zedInertRegion(true, () => this.motionFlights(c, s, activeTabId, now, UI.barH)))
             )
           )
       );

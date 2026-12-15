@@ -14006,7 +14006,7 @@ export function syncHostChrome(
   const hb = shared(HEADER_BOUNDS_KEY) as { x?: number; y?: number; width?: number; height?: number } | null;
   const bannerZoom = hostZoom();
   const wantBannerSig = blockingBannerNeeded
-    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || 46)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
+    ? `${bannerModel.kind}:${bannerModel.problemPeer?.name || ""}:${bannerModel.problemPeer?.state || ""}:${Math.round(hb?.x || 312)}:${Math.round(hb?.y || UI.barH)}:${Math.round(hb?.width || 960)}:${bannerZoom}`
     : "";
   if (!checking() && wantBannerSig !== (gChrome.__keepLastBannerOverlaySig || "")) {
     gChrome.__keepLastBannerOverlaySig = wantBannerSig;
@@ -14021,10 +14021,10 @@ export function syncHostChrome(
         kind: "popup",
         frame: "none",
         width: Math.max(320, Math.round(hb?.width ?? 960)),
-        height: 28,
+        height: UI.dlgFootH,
         at: {
           x: Math.round((hb?.x ?? 312) * z),
-          y: Math.round((hb?.y ?? 46) * z),
+          y: Math.round((hb?.y ?? UI.barH) * z),
         },
       });
     }

@@ -69,7 +69,11 @@ describe("UI structural contracts & SDK architectural lint", () => {
     assert.equal(lNodes["banner"], undefined, "banner moved to frameless window overlay (0 SIGWINCH)");
     assert.equal(lNodes.statusbar?.content?.mod, "keep-statusbar", "statusbar block mounts keep-statusbar");
     assert.equal(Boolean(lNodes.statusbar?.hidden), false, "statusbar stays permanently visible (0 SIGWINCH)");
-    assert.equal(Number(lNodes.statusbar?.size?.px), 26, "statusbar has fixed 26px height");
+    assert.equal(
+      Number(lNodes.statusbar?.size?.px),
+      32,
+      "statusbar has a fixed 32px height, level with the sidebar footer"
+    );
     assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps work-stage and project-home");
     assert.equal(lNodes["work-content"]?.active, "work-stage", "work-content defaults to work-stage");
     assert.equal(lNodes["work-stage"]?.type, "column", "work-stage wraps work-stage-row and file-stage-bottom");
@@ -106,12 +110,12 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-archive", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
-      ["keep-snooze", { kind: "popup", frame: "none", width: 220 }],
+      ["keep-snooze", { kind: "popup", frame: "none", width: 240 }],
       ["keep-handoff", { kind: "popup", frame: "none", width: 288 }],
-      ["keep-project-filter", { kind: "popup", frame: "none", width: 220 }],
-      ["keep-context-menu", { kind: "popup", frame: "none", width: 220 }],
+      ["keep-project-filter", { kind: "popup", frame: "none", width: 240 }],
+      ["keep-context-menu", { kind: "popup", frame: "none", width: 240 }],
       ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],
-      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 28 }],
+      ["keep-banner", { kind: "popup", frame: "none", width: 1, height: 32 }],
     ]) {
       assert.deepEqual(
         manifest.mods.find((m) => m.name === modName)?.manifest?.overlay,

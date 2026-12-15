@@ -223,21 +223,26 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(nodeProps(fieldIdle).border_color, c.border, "unfocused standing zedInputField uses c.border");
         const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
         assert.equal(nodeProps(fieldQuietFocused).border_b, 2, "focused quiet zedInputField keeps the 2px bottom line");
-        // Z: dialog bars are 28 high with no fill; the foot is separated by a 1px top border and its
-        // actions are flush (full bar height, touching the right edge).
+        // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated
+        // by a 1px top border and its actions are flush (full bar height, touching the right edge).
         const head = core.zedDlgHead(c, { title: "Z", onClose: () => {} });
-        assert.equal(nodeProps(head).h, 28, "zedDlgHead is 28 high");
+        assert.equal(nodeProps(head).h, core.UI.dlgHeadH, "zedDlgHead uses the overlay bar height");
         assert.equal("bg" in nodeProps(head), false, "zedDlgHead has no fill");
         const footBtn = core.zedBtn(c, { id: "z-foot-ok", label: "OK", flush: true });
         const foot = core.zedDlgFoot(c, { rightEl: footBtn });
-        assert.equal(nodeProps(foot).h, 28, "zedDlgFoot is 28 high");
+        assert.equal(nodeProps(foot).h, core.UI.dlgFootH, "zedDlgFoot uses the overlay bar height");
         assert.equal("bg" in nodeProps(foot), false, "zedDlgFoot has no fill");
         assert.equal(nodeProps(foot).border_t, 1, "zedDlgFoot draws a 1px top border");
         assert.ok("h_full" in nodeProps(footBtn), "flush foot button fills the bar height");
-        assert.equal(nodeProps(core.zedBtn(c, { id: "z-xs", label: "x", size: "xs" })).h, 22, "xs button is 22");
+        assert.equal(
+          nodeProps(core.zedBtn(c, { id: "z-xs", label: "x", size: "xs" })).h,
+          core.UI.btnSmH,
+          "xs button uses the small rung"
+        );
         const zSwitch = core.zedSwitch(c, "z-switch", true, () => {}, { label: "Z" });
-        assert.equal(nodeProps(zSwitch).w, 28, "switch track is 28 wide");
-        assert.equal(nodeProps(zSwitch).h, 16, "switch track is 16 high");
+        assert.equal(nodeProps(zSwitch).w, core.UI.switchW, "switch track width comes from the ladder");
+        assert.equal(nodeProps(zSwitch).h, core.UI.switchH, "switch track height comes from the ladder");
+        assert.ok(core.UI.dlgHeadH > core.UI.ctlH, "overlay bars stay taller than the controls inside them");
         const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
         assert.equal(nodeProps(fieldQuiet).bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
         assert.equal("border_b" in nodeProps(fieldQuiet), false, "quiet unfocused zedInputField omits border_b");

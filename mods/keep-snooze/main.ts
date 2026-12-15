@@ -196,7 +196,7 @@ export default class KeepSnooze extends View {
             el.child(
               zedRailRow(c, {
                 id: "snz-wake-now",
-                h: 24,
+                h: UI.listRowH,
                 px: 8,
                 hoverBg: c.hover,
                 onClick: () => {
@@ -231,7 +231,7 @@ export default class KeepSnooze extends View {
             options.map((opt, idx) =>
               zedRailRow(c, {
                 id: `snz-opt-${idx}`,
-                h: 24,
+                h: UI.listRowH,
                 px: 8,
                 hoverBg: c.hover,
                 onClick: () => {
@@ -262,7 +262,7 @@ export default class KeepSnooze extends View {
           .child(
             zedRailRow(c, {
               id: "snz-edit-options",
-              h: 24,
+              h: UI.listRowH,
               px: 8,
               hoverBg: c.hover,
               onClick: () => {

@@ -374,7 +374,7 @@ export default class KeepHandoff extends View {
                       return zedInteractive(
                         h_flex()
                           .w_full()
-                          .h(24)
+                          .h(UI.listRowH)
                           .px(8)
                           .gap(8)
                           .items_center()
@@ -534,7 +534,7 @@ export default class KeepHandoff extends View {
                     zedInteractive(
                       h_flex()
                         .w_full()
-                        .h(24)
+                        .h(UI.listRowH)
                         .px(8)
                         .items_center()
                         .justify_between()
@@ -659,7 +659,7 @@ export default class KeepHandoff extends View {
                                   return zedInteractive(
                                     h_flex()
                                       .w_full()
-                                      .h(24)
+                                      .h(UI.listRowH)
                                       .gap(6)
                                       .items_center()
                                       .justify_between()

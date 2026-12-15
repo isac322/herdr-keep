@@ -453,7 +453,7 @@ export default class KeepContextMenu extends View {
       return zedInteractive(
         h_flex()
           .w_full()
-          .h(24)
+          .h(UI.listRowH)
           .px(8)
           .bg(bg)
           .items_center()
@@ -475,7 +475,7 @@ export default class KeepContextMenu extends View {
 
     return zedRailRow(c, {
       id: `cm-${item.id}-${idx}`,
-      h: 24,
+      h: UI.listRowH,
       px: 8,
       confirmRequired: Boolean(item.danger),
       bg,
@@ -656,7 +656,7 @@ export default class KeepContextMenu extends View {
         .bg(c.popover)
         .child(
           h_flex()
-            .h(24)
+            .h(UI.listRowH)
             .px(8)
             .items_center()
             .justify_between()
@@ -819,7 +819,7 @@ export default class KeepContextMenu extends View {
                       return zedInteractive(
                         div()
                           .flex_1()
-                          .h(24)
+                          .h(UI.ctlH)
                           .rounded(0)
                           .bg(sel ? c.selected : c.chrome)
                           .border_1()
@@ -876,7 +876,7 @@ export default class KeepContextMenu extends View {
                       return zedTab(
                         div()
                           .flex_1()
-                          .h(24)
+                          .h(UI.ctlH)
                           .px(6)
                           .flex()
                           .items_center()
@@ -918,7 +918,7 @@ export default class KeepContextMenu extends View {
                   id: "cm-proj-rename-bar",
                   input: this.renameInput!,
                   cx,
-                  h: 28,
+                  h: UI.dlgHeadH,
                   flush: true,
                   trailing: zedIconBtn(c, {
                     id: "cm-proj-rename-ok",
@@ -1008,7 +1008,7 @@ export default class KeepContextMenu extends View {
                     id: "cm-thread-rename-bar",
                     input: this.renameInput!,
                     cx,
-                    h: 28,
+                    h: UI.dlgHeadH,
                     flush: true,
                     trailing: zedIconBtn(c, {
                       id: "cm-thread-rename-ok",

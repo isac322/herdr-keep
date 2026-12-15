@@ -327,7 +327,7 @@ export default class KeepPullRequests extends View {
                         .child(
                           h_flex()
                             .w_full()
-                            .h(22)
+                            .h(UI.listRowH)
                             .px(8)
                             .items_center()
                             .gap(8)

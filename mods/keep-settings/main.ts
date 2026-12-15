@@ -5853,22 +5853,14 @@ export default class KeepSettings extends View {
       c2?.notify?.();
     };
 
-    // Grid lines are borders, which GPUI keeps at least one device pixel wide at any zoom; a
-    // `gap(1)` over a colored backdrop rounds to nothing at zoom 0.5 on a 1x display.
-    const gridCell = (cell: Element, colIdx: number) =>
-      h_flex()
-        .flex_1()
-        .min_w(0)
-        .when(colIdx > 0, (el) => el.border_l(1).border_color(c.border))
-        .child(cell);
+    // Tiles touch: no grid lines or gaps between them, so the grid reads as one block.
+    const gridCell = (cell: Element) => h_flex().flex_1().min_w(0).child(cell);
     const gridInner = v_flex()
       .w_full()
-      .bg(c.border)
       .children(
         gridRows.map((rowItems, rowIdx) =>
           h_flex()
             .w_full()
-            .when(rowIdx > 0, (el) => el.border_t(1).border_color(c.border))
             .children(
               [
                 ...rowItems.map((entry) => {

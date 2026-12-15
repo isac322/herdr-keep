@@ -1764,11 +1764,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.UI.fsMeta, 11);
   assert.equal(core.UI.barH, 46);
   assert.equal(core.UI.popupPad, 0);
-  assert.equal(core.UI.popupMenuW, 220);
-  assert.equal(core.UI.popupSnoozeW, 220);
-  assert.equal(core.UI.popupFilterW, 220);
-  assert.equal(core.UI.dlgHeadH, 28);
-  assert.equal(core.UI.dlgFootH, 28);
+  assert.equal(core.UI.popupMenuW, 240);
+  assert.equal(core.UI.popupSnoozeW, 240);
+  assert.equal(core.UI.popupFilterW, 240);
+  assert.equal(core.UI.dlgHeadH, 32);
+  assert.equal(core.UI.dlgFootH, 32);
   const prevHostSettings = { ...host.settings };
   try {
     host.settings = { ...prevHostSettings, ui_font_size: 15, font_size: 16, font_family: "JetBrains Mono" };
@@ -5098,7 +5098,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.UI.popupPadBottom, 0);
     assert.deepEqual(
       { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right") },
-      { x: 104, y: 35 },
+      { x: 300 + 24 - core.UI.popupMenuW, y: 35 },
       "popupAnchor clears top bar using 0px outer gutter on compact native popups"
     );
 
