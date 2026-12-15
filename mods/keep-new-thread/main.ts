@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
+import { props, spaces, focused, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
   C,
@@ -50,6 +50,7 @@ import {
   zedDialogFrame,
   createViewScope,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   setInputFocusTracked,
   isInputFocused,
@@ -64,6 +65,7 @@ import {
   zedListRow,
   zedScrollRegion,
   setQaScopeMeta,
+  safeCloseOverlay,
   withFrameSnapshot,
   type UnifiedBinding,
   type UnifiedProject,
@@ -86,6 +88,7 @@ export default class KeepNewThread extends View {
   _closed!: boolean;
   _keepLayoutRequired!: boolean;
   _scope!: ViewScope | null;
+  _props!: Record<string, any>;
   _submitting!: boolean;
   _seedGen!: number;
   _branchGen!: number;
@@ -117,11 +120,28 @@ export default class KeepNewThread extends View {
   agentPopScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-new-thread",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     if (!isKeepLayoutActive()) {
@@ -157,7 +177,6 @@ export default class KeepNewThread extends View {
     this.agentsProbed = false;
     this.showMoreAgents = false;
 
-    const p = props() || {};
     const savedAgent = String(p.agent || getRememberedLastAgent() || "claude").trim();
     this.agent = savedAgent || "claude";
     this.worktreeMode = "local";
@@ -184,7 +203,7 @@ export default class KeepNewThread extends View {
     this.syncAgentStateForMachine(this.machine);
 
     this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
-    this.searchInput.on("change", (_e, c2) => {
+    onInputChange(this.searchInput, (_e, c2) => {
       this.query = this.searchInput.value();
       this.error = null;
       this.ensureValidSelection(c2);
@@ -193,7 +212,7 @@ export default class KeepNewThread extends View {
     this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
     this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
-    this.branchInput.on("change", (_e, c2) => {
+    onInputChange(this.branchInput, (_e, c2) => {
       this.error = null;
       c2?.notify?.();
     });
@@ -652,7 +671,7 @@ export default class KeepNewThread extends View {
       cx?.notify?.();
       return;
     }
-    const ov = props()?.overlay;
+    const ov = this.liveProps().overlay;
     try {
       const buckets = this.getLauncherAgentBuckets();
       const selectedEntry = buckets.installed.find((e) => e.id === this.agent) || null;
@@ -685,7 +704,7 @@ export default class KeepNewThread extends View {
         this.error = res.error || t("daemon.offline");
         return;
       }
-      closeOverlay(ov);
+      safeCloseOverlay(ov ?? this.liveProps().overlay);
     } catch (err: any) {
       this.error = err?.message || t("daemon.offline");
     } finally {
@@ -696,6 +715,7 @@ export default class KeepNewThread extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       const showFavicons = getSettings().showRepoFavicons !== false;
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
@@ -704,7 +724,7 @@ export default class KeepNewThread extends View {
           id: "nt-keep-required",
           title: t("palette.newThread"),
           focusHandle: this.handle,
-          onClose: () => closeOverlay(props()?.overlay),
+          onClose: () => safeCloseOverlay(this.liveProps().overlay),
         });
       }
       setQaScopeMeta(this._scope, { busy: Boolean(this._submitting || this.branchesLoading) });
@@ -753,7 +773,7 @@ export default class KeepNewThread extends View {
         id: "keep-new-thread-card",
         width: 520,
         height: 412,
-        onClose: () => closeOverlay(props()?.overlay),
+        onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
@@ -772,7 +792,7 @@ export default class KeepNewThread extends View {
               this.searchInput.focus();
               c2.notify();
             } else {
-              closeOverlay(props()?.overlay);
+              safeCloseOverlay(this.liveProps().overlay);
             }
           } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && filtered.length > 0) {
             if (activeWorktreeMode === "worktree" && anyInputFocused([this.branchInput], c2)) return;
@@ -860,7 +880,7 @@ export default class KeepNewThread extends View {
                       flush: true,
                       size: UI.dlgHeadH,
                       iconSize: 14,
-                      onClick: () => closeOverlay(props()?.overlay),
+                      onClick: () => safeCloseOverlay(this.liveProps().overlay),
                     })
                   )
               )
@@ -1031,7 +1051,7 @@ export default class KeepNewThread extends View {
                           role: "button",
                           label: t("newThread.addProjectRow"),
                           onClick: () => {
-                            closeOverlay(props()?.overlay);
+                            safeCloseOverlay(this.liveProps().overlay);
                             openNewProjectDialog({});
                           },
                         }

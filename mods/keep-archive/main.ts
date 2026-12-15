@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { h_flex, InputState, ScrollHandle, v_flex } from "gpui-base";
-import { closeOverlay, props, spaces } from "herdr";
+import { props, spaces } from "herdr";
 import {
   archiveThread,
   C,
@@ -19,8 +19,10 @@ import {
   isTabPendingDeletion,
   locKey,
   normalizeKey,
+  onInputChange,
   renderKeepLayoutRequiredDialog,
   resolveEffectiveProject,
+  safeCloseOverlay,
   setQaScopeMeta,
   statMachinePath,
   t,
@@ -103,6 +105,7 @@ function archiveRows(): ArchiveRow[] {
 
 export default class KeepArchive extends View {
   _scope!: ViewScope | null;
+  _props!: Record<string, any>;
   private overlay?: string;
   private focus!: FocusHandle;
   private search!: InputState;
@@ -119,8 +122,25 @@ export default class KeepArchive extends View {
   private worktrees = new Map<string, boolean | null>();
   private checkingWorktrees = false;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(input: { overlay?: string } | undefined, cx: AsyncContext): void {
-    this.overlay = input?.overlay ?? props()?.overlay;
+    const p = this.liveProps(input);
+    this.overlay = p.overlay;
     this._scope = createViewScope(this, cx, { modName: "keep-archive", overlay: this.overlay, autoReconnect: false });
     this.focus = cx.focus_handle();
     this.focus.focus();
@@ -130,7 +150,7 @@ export default class KeepArchive extends View {
       },
     });
     this.scroll = ScrollHandle.new();
-    this.search.on("change", (_ev, c2) => this.resetScroll(c2));
+    onInputChange(this.search, (_ev, c2) => this.resetScroll(c2));
   }
 
   close(): void {
@@ -267,8 +287,8 @@ export default class KeepArchive extends View {
         this.confirming = null;
         cx?.notify?.();
       }
-    } else if (this.overlay) {
-      closeOverlay(this.overlay);
+    } else {
+      safeCloseOverlay(this.liveProps().overlay ?? this.overlay);
     }
   }
 
@@ -789,6 +809,8 @@ export default class KeepArchive extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      const p = this.liveProps();
+      if (typeof p.overlay === "string" && p.overlay) this.overlay = p.overlay;
       const c = C();
       const title = t("archive.title");
       if (!isKeepLayoutActive())

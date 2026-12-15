@@ -33,14 +33,32 @@ import type { ViewScope } from "../../src/keep_types.ts";
 
 export default class KeepFilePicker extends View {
   _scope!: ViewScope | null;
+  _props!: Record<string, any>;
   handle!: FocusHandle | null;
   scroll!: ScrollHandle | null;
   at!: number;
 
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-file-picker",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -48,14 +66,13 @@ export default class KeepFilePicker extends View {
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.handle.focus();
-    const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
   close(): void {
     this._scope?.close();
     this._scope = null;
-    const p = props();
+    const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.scroll?.release();
     this.scroll = null;
@@ -66,7 +83,7 @@ export default class KeepFilePicker extends View {
   render(_cx: Context): Element {
     return withFrameSnapshot(() => {
       const c = C();
-      const p = props() || {};
+      const p = this.liveProps();
       const tabId = typeof p.tabId === "string" ? p.tabId : "";
       const mode = p.mode === "secondary" ? "secondary" : "stage";
       const stage = getThreadFileStage(tabId);
@@ -87,7 +104,7 @@ export default class KeepFilePicker extends View {
         } else {
           activateFileTab(tabId, ft.path, ft.machine, { ensureVisible: true, focusFiles: true });
         }
-        closePopupAction(p, "action");
+        closePopupAction(this.liveProps(), "action");
       };
 
       const listH = Math.min(260, Math.max(60, files.length * 30 + 6));
@@ -97,11 +114,11 @@ export default class KeepFilePicker extends View {
         id: "keep-file-picker-popup",
         width: 280,
         focusHandle: this.handle,
-        onEscape: () => closePopupAction(p, "escape"),
+        onEscape: () => closePopupAction(this.liveProps(), "escape"),
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified) {
-            closePopupAction(p, "escape");
+            closePopupAction(this.liveProps(), "escape");
             return;
           }
           if (files.length === 0) return;
@@ -213,7 +230,7 @@ export default class KeepFilePicker extends View {
                                   const remaining = closeFileTab(tabId, ft.path, ft.machine).files.length;
                                   if (remaining === 0) {
                                     focusActiveTerminalPane(tabId);
-                                    closePopupAction(p, "action");
+                                    closePopupAction(this.liveProps(), "action");
                                   } else c2.notify();
                                 },
                               })
@@ -251,7 +268,7 @@ export default class KeepFilePicker extends View {
                         closeAllFileTabs(tabId);
                         focusActiveTerminalPane(tabId);
                       }
-                      closePopupAction(p, "action");
+                      closePopupAction(this.liveProps(), "action");
                     },
                   })
                 )

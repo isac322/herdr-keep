@@ -264,6 +264,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
   private _committedById = new Map<string, CommittedQaNode>();
   private _hoveredIds = new Set<string>();
   private _disposed = false;
+  private _pendingActRejectors = new Set<() => void>();
 
   // Frame-local collection scratch state
   private _building: CommittedQaNode[] = [];
@@ -512,6 +513,12 @@ export class UiBridgeSession implements QaBridgeSessionLike {
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+    for (const rejectPending of [...this._pendingActRejectors]) {
+      try {
+        rejectPending();
+      } catch {}
+    }
+    this._pendingActRejectors.clear();
     this._committed = [];
     this._committedById.clear();
     this._building = [];
@@ -535,7 +542,55 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       return this.query(params as QaQueryParams);
     }
     if (req.method === "ui.instance.act") {
-      return this.act(params as unknown as QaActParams);
+      if (this._disposed) {
+        const err = new Error(`UI bridge session '${this._meta.instanceId}' is closed`) as Error & { code?: string };
+        err.code = "VIEW_CLOSED";
+        throw err;
+      }
+      if (!this._spawn) {
+        return this.act(params as unknown as QaActParams);
+      }
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          this._pendingActRejectors.delete(rejectClosed);
+          fn();
+        };
+        const rejectClosed = () => {
+          finish(() => {
+            const err = new Error(`UI bridge session '${this._meta.instanceId}' is closed`) as Error & {
+              code?: string;
+            };
+            err.code = "VIEW_CLOSED";
+            reject(err);
+          });
+        };
+        this._pendingActRejectors.add(rejectClosed);
+        let spawnRes: any;
+        try {
+          spawnRes = this._spawn!((hostCx) => {
+            this._pendingActRejectors.delete(rejectClosed);
+            if (this._disposed) {
+              rejectClosed();
+              return;
+            }
+            try {
+              const res = this.act(params as unknown as QaActParams, hostCx);
+              finish(() => resolve(res));
+            } catch (err) {
+              finish(() => reject(err));
+            }
+          });
+        } catch (err) {
+          finish(() => reject(err));
+          return;
+        }
+        if (spawnRes === null) {
+          rejectClosed();
+        }
+      });
     }
     throw new Error(`Unknown UI bridge instance method: ${req.method}`);
   }
@@ -587,7 +642,7 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     return { matches };
   }
 
-  act(params: QaActParams): QaActResult {
+  act(params: QaActParams, hostCx?: Record<string, any> | null): QaActResult {
     let targetId = params.id ? String(params.id) : "";
     if (params.ref) {
       const parsed = parseRef(String(params.ref));
@@ -632,12 +687,20 @@ export class UiBridgeSession implements QaBridgeSessionLike {
     const synthCx: Record<string, any> = {
       stop_propagation: () => {},
       notify: () => {
+        if (typeof hostCx?.notify === "function") {
+          try {
+            hostCx.notify();
+          } catch {}
+        }
         try {
           this._notify?.();
         } catch {}
       },
+      ...(hostCx?.timer ? { timer: hostCx.timer } : {}),
+      ...(typeof hostCx?.sleep === "function" ? { sleep: (ms?: number) => hostCx.sleep(ms) } : {}),
       spawn: (fn: (cAsync: Record<string, any>) => Promise<void> | void) => {
         if (typeof fn !== "function") return null;
+        if (typeof hostCx?.spawn === "function") return hostCx.spawn(fn);
         if (this._spawn) return this._spawn(fn);
         let canceled = false;
         Promise.resolve()
@@ -704,6 +767,9 @@ export class UiBridgeSession implements QaBridgeSessionLike {
       if (!inv.ok) {
         return { ok: false, error: inv.error || { code: "UI_BRIDGE_ERROR", message: "Primitive action failed" } };
       }
+      try {
+        if (typeof hostCx?.notify === "function") hostCx.notify();
+      } catch {}
       try {
         this._notify?.();
       } catch {}
@@ -830,6 +896,9 @@ export class UiBridgeSession implements QaBridgeSessionLike {
         return errResult("UNSUPPORTED_ACTION", `Unknown action '${String(params.action)}'`);
     }
 
+    try {
+      if (typeof hostCx?.notify === "function") hostCx.notify();
+    } catch {}
     try {
       this._notify?.();
     } catch {}

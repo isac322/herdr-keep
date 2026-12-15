@@ -178,55 +178,19 @@ function spawnQaSlot(slot: QaScopeSlot, fn: (cAsync: Record<string, any>) => Pro
   const taskOpts = qaTaskOptions(slot);
   if (cAny && typeof cAny.spawn === "function") {
     try {
-      return spawnWithQaOwner(
+      let ran = false;
+      const task = spawnWithQaOwner(
         (cb, opts) => cAny.spawn(cb, opts),
         async (cAsync: Record<string, any>) => {
+          ran = true;
           if (slot.closed) return;
           await fn(cAsync);
         },
         taskOpts
       );
+      if (task !== null || ran) return task;
     } catch {
-      if (typeof cAny.timer?.after === "function") {
-        let canceled = false;
-        let innerTask: { cancel?: () => void } | null = null;
-        try {
-          const timerTask = scheduleQaTimerAfter(
-            (ms, cb, opts) => cAny.timer.after(ms, cb, opts),
-            (cTimer: Record<string, any>) => {
-              if (canceled || slot.closed) return;
-              if (typeof cTimer?.spawn === "function") {
-                try {
-                  innerTask = spawnWithQaOwner(
-                    (cb, opts) => cTimer.spawn(cb, opts),
-                    async (cAsync: Record<string, any>) => {
-                      if (canceled || slot.closed) return;
-                      await fn(cAsync);
-                    },
-                    taskOpts
-                  );
-                  return;
-                } catch {}
-              }
-              void Promise.resolve()
-                .then(() => (canceled || slot.closed ? undefined : fn(cTimer || cAny)))
-                .catch(() => {});
-            },
-            taskOpts
-          );
-          return {
-            cancel: () => {
-              canceled = true;
-              try {
-                timerTask?.cancel?.();
-              } catch {}
-              try {
-                innerTask?.cancel?.();
-              } catch {}
-            },
-          };
-        } catch {}
-      }
+      // Fall through to microtask fallback below so manual timer mocks in tests do not deadlock.
     }
   }
   let canceled = false;
@@ -1222,6 +1186,29 @@ export function normalizeKey(ev: any): NormalizedKey {
 }
 
 const _inputFocusState = new WeakMap<object, boolean>();
+const _inputChangeState = new WeakMap<object, { seq: number; listeners: Array<(ev: any, cx: any) => void> }>();
+
+export function onInputChange<T extends InputState | null | undefined>(
+  input: T,
+  handler: (ev: any, cx: Context) => void
+): boolean {
+  if (!input || typeof input !== "object" || typeof handler !== "function") return false;
+  const inpAny = input as Record<string, any>;
+  if (typeof inpAny.on !== "function") return false;
+  let state = _inputChangeState.get(input);
+  if (!state) {
+    state = { seq: 0, listeners: [] };
+    _inputChangeState.set(input, state);
+  }
+  const st = state;
+  const ok = inpAny.on("change", (ev: any, cx: Context) => {
+    st.seq += 1;
+    handler(ev, cx);
+  });
+  if (ok === false) return false;
+  st.listeners.push(handler);
+  return true;
+}
 
 /**
  * Tracks live InputState focus via gpui-base focus/blur events since
@@ -1654,6 +1641,21 @@ function registerTextFieldPrimitive(
     } catch {}
     focused = opts.focused ?? isInputFocused(input, opts.cx ?? null);
   }
+  const applyTextValue = (next: string, m: UiActionMeta): void => {
+    const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
+    if (next === cur) return;
+    const st = typeof input === "object" ? _inputChangeState.get(input) : undefined;
+    const beforeSeq = st?.seq ?? 0;
+    input.set_value?.(next);
+    if (st && st.seq === beforeSeq) {
+      const cxArg = (m.cx ?? {}) as Context;
+      for (const listener of [...st.listeners]) {
+        listener({}, cxArg);
+      }
+    }
+    opts.onChange?.(next);
+    m.cx?.notify?.();
+  };
   return mountPrimitive(id, createTextField, {
     label: opts.label ?? null,
     placeholder: opts.placeholder ?? null,
@@ -1665,14 +1667,10 @@ function registerTextFieldPrimitive(
     onSetValue: (text: string, typeOpts: { replace: boolean }, m: UiActionMeta) => {
       const cur = typeof input.value === "function" ? String(input.value() ?? "") : "";
       const next = typeOpts.replace ? text : cur + text;
-      input.set_value?.(next);
-      opts.onChange?.(next);
-      m.cx?.notify?.();
+      applyTextValue(next, m);
     },
     onClear: (m: UiActionMeta) => {
-      input.set_value?.("");
-      opts.onChange?.("");
-      m.cx?.notify?.();
+      applyTextValue("", m);
     },
     onFocus: (m: UiActionMeta) => {
       try {

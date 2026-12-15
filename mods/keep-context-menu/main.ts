@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { props, closeOverlay, panes, terminals, spaces } from "herdr";
+import { props, panes, terminals, spaces } from "herdr";
 import {
   C,
   I,
@@ -56,6 +56,7 @@ import {
   markPopupOpened,
   markPopupClosed,
   closePopupAction,
+  safeCloseOverlay,
   toggleAnchoredPopup,
   zedRailRow,
   zedIconBtn,
@@ -109,13 +110,31 @@ export default class KeepContextMenu extends View {
   _renameCancelled!: boolean;
   _threadRenameActive!: boolean;
   selectedBindingKey!: string | null;
+  _props!: Record<string, any>;
   handle!: FocusHandle | null;
   renameInput!: InputState | null;
 
+  private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-context-menu",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -126,8 +145,7 @@ export default class KeepContextMenu extends View {
     this._renameCancelled = false;
     this._threadRenameActive = false;
     this.handle = cx.focus_handle();
-    const p = props();
-    this.selectedBindingKey = p?.bindingKey || null;
+    this.selectedBindingKey = p.bindingKey || null;
     if (p?.mode === "project") {
       this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
       this._settingRename = true;
@@ -142,7 +160,7 @@ export default class KeepContextMenu extends View {
   }
 
   commitProjectRename(cx: KeepCx | null = null, closeAfter = false): boolean {
-    const p = props();
+    const p = this.liveProps();
     if (p?.mode !== "project" || !this.renameInput || this._renameCancelled) return false;
     const nextVal = String(this.renameInput.value() || "").trim();
     const curVal = String(p.projectName || "").trim();
@@ -159,7 +177,7 @@ export default class KeepContextMenu extends View {
   }
 
   startThreadRename(cx: KeepCx | null = null) {
-    const p = props() || {};
+    const p = this.liveProps();
     const tabId = p.tabId;
     if (!tabId) return;
     const sess = lookupSessionView(getState().sessions, tabId);
@@ -189,7 +207,7 @@ export default class KeepContextMenu extends View {
   }
 
   commitThreadRename(cx: KeepCx | null = null): boolean {
-    const p = props() || {};
+    const p = this.liveProps();
     const tabId = p.tabId;
     if (!this._threadRenameActive || !this.renameInput || !tabId) return false;
     const nextVal = String(this.renameInput.value() || "").trim();
@@ -204,7 +222,7 @@ export default class KeepContextMenu extends View {
 
   invokeItem(item: MenuActionItem | undefined, cx: KeepCx | null | undefined) {
     if (!item || this._busy || item.disabled) return;
-    const popupProps = props();
+    const popupProps = this.liveProps();
     if (item.keepOpen) {
       item.run(cx);
       return;
@@ -212,7 +230,7 @@ export default class KeepContextMenu extends View {
     if (item.opensPopup) {
       const prevOverlay = popupProps?.overlay;
       item.run(cx);
-      if (prevOverlay) closeOverlay(prevOverlay);
+      safeCloseOverlay(prevOverlay);
       return;
     }
     if (item.directAsync) {
@@ -246,7 +264,7 @@ export default class KeepContextMenu extends View {
     this._closed = true;
     this._scope?.close();
     this._scope = null;
-    const p = props();
+    const p = this.liveProps();
     if (p?.mode === "project" && !this._renameCancelled) {
       this.commitProjectRename(null, false);
     }
@@ -258,7 +276,7 @@ export default class KeepContextMenu extends View {
   }
 
   buildItems(shortcut: (action: string, fallback?: string) => string): MenuItem[] {
-    const p = props() || {};
+    const p = this.liveProps();
     const tabId = p.tabId;
     const s = getSettings();
     const st = getState();
@@ -944,7 +962,7 @@ export default class KeepContextMenu extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
-      const p = props() || {};
+      const p = this.liveProps();
       const c = C();
       if (p.mode === "project") {
         return this.renderProjectMenu(c, p, cx);
@@ -962,7 +980,7 @@ export default class KeepContextMenu extends View {
             this.cancelThreadRename(c2);
             return;
           }
-          closePopupAction(props(), "escape");
+          closePopupAction(this.liveProps(), "escape");
         },
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
@@ -974,7 +992,7 @@ export default class KeepContextMenu extends View {
             }
             if (anyInputFocused([this.renameInput], c2)) return;
           }
-          if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
+          if (nk.key === "escape" && nk.unmodified) return closePopupAction(this.liveProps(), "escape");
           const down = nk.key === "down" || nk.key === "arrowdown";
           const up = nk.key === "up" || nk.key === "arrowup";
           if ((down || up) && nk.unmodified) {

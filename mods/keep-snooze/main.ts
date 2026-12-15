@@ -29,6 +29,7 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  onInputChange,
   flexTruncateText,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -36,15 +37,33 @@ import {
 export default class KeepSnooze extends View {
   _scope!: ViewScope | null;
   _closed!: boolean;
+  _props!: Record<string, any>;
   customText!: string;
   invalid!: boolean;
   input!: InputState;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-snooze",
-      overlay: (_props?.overlay ?? props()?.overlay) as string | undefined,
+      overlay: p.overlay as string | undefined,
       autoReconnect: false,
     });
     bindPopupEscapeKey(cx);
@@ -53,7 +72,7 @@ export default class KeepSnooze extends View {
     this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: this.customText }), {
       initialFocused: true,
     });
-    this.input.on("change", (_e, c2) => {
+    onInputChange(this.input, (_e, c2) => {
       this.customText = this.input.value();
       this.invalid = false;
       c2.notify();
@@ -61,21 +80,20 @@ export default class KeepSnooze extends View {
     this.input.on("submit", (_e, c2) => this.applyCustom(c2));
     this.handle = cx.focus_handle();
     this.input.focus();
-    const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
   close(): void {
     this._scope?.close();
     this._scope = null;
-    const p = props();
+    const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.input?.release();
     this.handle?.release();
   }
 
   tabId(): string | null {
-    return props()?.tabId || focused()?.tab || null;
+    return this.liveProps().tabId || focused()?.tab || null;
   }
 
   parseCustomMs(raw: string): number | null {
@@ -111,7 +129,7 @@ export default class KeepSnooze extends View {
     if (id && until) {
       setRememberedCustomSnooze(this.customText);
       snoozeThread(id, until);
-      closePopupAction(props());
+      closePopupAction(this.liveProps());
     } else if (cx) {
       this.invalid = true;
       cx.notify();
@@ -120,6 +138,7 @@ export default class KeepSnooze extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       const s = getSettings();
       const st = getState();
@@ -133,10 +152,10 @@ export default class KeepSnooze extends View {
         id: "keep-snooze-popup",
         width: UI.popupSnoozeW,
         focusHandle: this.handle,
-        onEscape: () => closePopupAction(props(), "escape"),
+        onEscape: () => closePopupAction(this.liveProps(), "escape"),
         onKeyDown: (ev) => {
           const nk = normalizeKey(ev);
-          if (nk.key === "escape" && nk.unmodified) closePopupAction(props(), "escape");
+          if (nk.key === "escape" && nk.unmodified) closePopupAction(this.liveProps(), "escape");
         },
         child: v_flex()
           .w_full()
@@ -201,7 +220,7 @@ export default class KeepSnooze extends View {
                 hoverBg: c.hover,
                 onClick: () => {
                   if (id) wakeThread(id);
-                  closePopupAction(props());
+                  closePopupAction(this.liveProps());
                 },
                 child: h_flex()
                   .w_full()
@@ -236,7 +255,7 @@ export default class KeepSnooze extends View {
                 hoverBg: c.hover,
                 onClick: () => {
                   if (id) snoozeThread(id, opt.until);
-                  closePopupAction(props());
+                  closePopupAction(this.liveProps());
                 },
                 child: h_flex()
                   .w_full()
@@ -266,7 +285,7 @@ export default class KeepSnooze extends View {
               px: 8,
               hoverBg: c.hover,
               onClick: () => {
-                closePopupAction(props());
+                closePopupAction(this.liveProps());
                 openSettingsDialog({ tab: "threads" });
               },
               child: h_flex()

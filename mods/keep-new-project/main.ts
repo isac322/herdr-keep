@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, pickFolder, run, notify, home, checking } from "herdr";
+import { props, pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -46,6 +46,7 @@ import {
   createViewScope,
   AsyncLoader,
   normalizeKey,
+  onInputChange,
   trackInputFocus,
   flexTruncateText,
   isKeepLayoutActive,
@@ -56,6 +57,7 @@ import {
   zedListRow,
   zedScrollRegion,
   setQaScopeMeta,
+  safeCloseOverlay,
   withFrameSnapshot,
   type UnifiedProject,
 } from "../../src/keep_core.ts";
@@ -100,6 +102,7 @@ export default class KeepNewProject extends View {
   _scope!: ViewScope | null;
   _loader!: AsyncLoader;
   _submitting!: boolean;
+  _props!: Record<string, any>;
   machine!: string | null;
   openTabNow!: boolean;
   browsing!: boolean;
@@ -116,12 +119,28 @@ export default class KeepNewProject extends View {
   listScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
+  private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
+    const live = props();
+    if (live && typeof live === "object") {
+      this._props =
+        fallback && typeof fallback === "object" && fallback.overlay && !live.overlay
+          ? { ...live, overlay: fallback.overlay }
+          : live;
+      return this._props;
+    }
+    if (fallback && typeof fallback === "object") {
+      this._props = { ...fallback };
+      return this._props;
+    }
+    return this._props || {};
+  }
+
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
-    const p = props() || {};
+    const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
       modName: "keep-new-project",
-      overlay: (_props?.overlay ?? p?.overlay) as string | undefined,
+      overlay: p?.overlay as string | undefined,
       autoReconnect: false,
     });
     if (!isKeepLayoutActive()) {
@@ -178,7 +197,7 @@ export default class KeepNewProject extends View {
     );
     if (initialQ) this.query = initialQ;
     this.listScroll = ScrollHandle.new();
-    this.queryInput.on("change", (_e, c2) => {
+    onInputChange(this.queryInput, (_e, c2) => {
       this.query = this.queryInput.value();
       this.selectedIdx = 0;
       this.error = null;
@@ -323,7 +342,7 @@ export default class KeepNewProject extends View {
         });
       }
     }
-    closeOverlay(props()?.overlay);
+    safeCloseOverlay(this.liveProps().overlay);
   }
 
   getBrowserStartDir(explicitFolder: string | null = null): string {
@@ -588,7 +607,7 @@ export default class KeepNewProject extends View {
     if (matchInfo.boundProj) {
       const bKey = bindingPrefKey(targetMachine ?? null, matchInfo.canonPath || matchInfo.rawPath);
       openProjectHome(matchInfo.boundProj.projectId, { bindingKey: bKey });
-      closeOverlay(props()?.overlay);
+      safeCloseOverlay(this.liveProps().overlay);
       return;
     }
     this._submitting = true;
@@ -659,6 +678,7 @@ export default class KeepNewProject extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this.liveProps();
       const c = C();
       if (this._keepLayoutRequired || !isKeepLayoutActive()) {
         setQaScopeMeta(this._scope, { busy: false });
@@ -666,7 +686,7 @@ export default class KeepNewProject extends View {
           id: "np-keep-required",
           title: t("palette.newProject"),
           focusHandle: this.handle,
-          onClose: () => closeOverlay(props()?.overlay),
+          onClose: () => safeCloseOverlay(this.liveProps().overlay),
         });
       }
 
@@ -746,7 +766,7 @@ export default class KeepNewProject extends View {
         id: "keep-new-project-card",
         width: 520,
         height: 400,
-        onClose: () => closeOverlay(props()?.overlay),
+        onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
@@ -760,7 +780,7 @@ export default class KeepNewProject extends View {
               this.queryInput.focus();
               c2.notify();
             } else {
-              closeOverlay(props()?.overlay);
+              safeCloseOverlay(this.liveProps().overlay);
             }
           } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && items.length > 0) {
             c2?.stop_propagation?.();
@@ -855,7 +875,7 @@ export default class KeepNewProject extends View {
                         role: "button",
                         label: t("newProject.hostShort"),
                         onClick: () => {
-                          closeOverlay(props()?.overlay);
+                          safeCloseOverlay(this.liveProps().overlay);
                           run("mod.open", { name: "machine-add" });
                         },
                       }
@@ -870,7 +890,7 @@ export default class KeepNewProject extends View {
                   flush: true,
                   size: UI.dlgHeadH,
                   iconSize: 14,
-                  onClick: () => closeOverlay(props()?.overlay),
+                  onClick: () => safeCloseOverlay(this.liveProps().overlay),
                 })
               )
           )
