@@ -59,7 +59,7 @@ internal interface SidebarPresentation {
     val moving: Boolean
 }
 
-private class SidebarMotionState(opened: Boolean, terminalInset: Float) : SidebarPresentation {
+private class SidebarMotionState(opened: Boolean) : SidebarPresentation {
     var position by mutableFloatStateOf(if (opened) 1f else 0f)
     override val fraction get() = position.coerceIn(0f, 1f)
     override var pointerDown by mutableStateOf(false)
@@ -70,10 +70,8 @@ private class SidebarMotionState(opened: Boolean, terminalInset: Float) : Sideba
     var resizeHint by mutableFloatStateOf(0f)
     var resizing by mutableStateOf(false)
     private var settling by mutableStateOf(false)
-    var gridInset by mutableFloatStateOf(terminalInset)
-        private set
     private var job: Job? = null
-    private var destination: Triple<Boolean, Float, Boolean>? = null
+    private var destination: Pair<Boolean, Boolean>? = null
 
     fun interrupt() {
         job?.cancel()
@@ -82,21 +80,19 @@ private class SidebarMotionState(opened: Boolean, terminalInset: Float) : Sideba
         settling = false
     }
 
-    fun settle(scope: CoroutineScope, open: Boolean, inset: Float, motion: KeepMotion) {
-        val next = Triple(open, inset, motion.reduced)
+    fun settle(scope: CoroutineScope, open: Boolean, motion: KeepMotion) {
+        val next = open to motion.reduced
         if (next == destination) return
         interrupt()
         destination = next
         val anchor = if (open) 1f else 0f
         if (motion.reduced || position == anchor) {
             position = anchor
-            gridInset = inset
         } else {
             settling = true
             job = scope.launch {
                 animate(position, anchor, animationSpec = motion.spatial()) { value, _ -> position = value }
                 position = anchor
-                gridInset = inset
                 settling = false
             }
         }
@@ -107,7 +103,6 @@ private class SidebarMotionState(opened: Boolean, terminalInset: Float) : Sideba
 internal fun ThreadListFrame(
     wide: Boolean,
     opened: Boolean,
-    docked: Boolean,
     widthDp: Float,
     gesturesEnabled: Boolean,
     onOpened: (Boolean) -> Unit,
@@ -132,27 +127,25 @@ internal fun ThreadListFrame(
     val motionNow by rememberUpdatedState(motion)
     val enabled by rememberUpdatedState(gesturesEnabled)
     val openNow by rememberUpdatedState(opened)
-    val dockNow by rememberUpdatedState(docked)
     val closed = if (wide) RailWidthDp.toFloat() else 0f
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val top = if (wide) 0.dp else CompactBarDp.dp
         val limit = if (wide) 360f else maxWidth.value * 0.88f
         val savedWidth = clampSidebarWidth(widthDp, limit)
-        fun inset(open: Boolean, pinned: Boolean, width: Float) = if (open && pinned && wide) width else closed
-        val panel = remember(wide) { SidebarMotionState(opened, inset(opened, docked, savedWidth)) }
+        val panel = remember(wide) { SidebarMotionState(opened) }
         val savedWidthNow by rememberUpdatedState(savedWidth)
         val updateOpen: (Boolean) -> Unit = { open ->
-            panel.settle(scope, open, inset(open, dockNow, savedWidthNow), motionNow)
+            panel.settle(scope, open, motionNow)
             setOpened(open)
         }
         val updateOpenNow by rememberUpdatedState(updateOpen)
-        LaunchedEffect(panel, opened, docked, savedWidth, motion) {
+        LaunchedEffect(panel, opened, savedWidth, motion) {
             if (!panel.dragging && !panel.resizing) {
                 panel.resizeWidth = null
-                panel.settle(scope, opened, inset(opened, docked, savedWidth), motion)
+                panel.settle(scope, opened, motion)
             }
         }
-        PredictiveBackHandler(enabled = opened && !docked && gesturesEnabled) { events ->
+        PredictiveBackHandler(enabled = opened && gesturesEnabled) { events ->
             panel.interrupt()
             panel.dragging = true
             try {
@@ -161,12 +154,11 @@ internal fun ThreadListFrame(
                 updateOpen(false)
             } catch (_: CancellationException) {
                 panel.dragging = false
-                panel.settle(scope, openNow, inset(openNow, dockNow, savedWidthNow), motionNow)
+                panel.settle(scope, openNow, motionNow)
             }
         }
 
         var frameBounds: Rect? by remember { mutableStateOf(null) }
-        val overlay by rememberUpdatedState(!docked)
         val railColor = K.chrome
         val edgeColor = K.accent
         val divider = K.border
@@ -198,11 +190,12 @@ internal fun ThreadListFrame(
                                 ) return@awaitEachGesture
                                 val frame = frameBounds ?: return@awaitEachGesture
                                 val onTerminal = target.bounds?.contains(down.position + frame.topLeft) == true
-                                val inScrim = overlay && panel.fraction > 0f && !inColumn
+                                val inScrim = panel.fraction > 0f && !inColumn
                                 val inSearch = openNow && panel.fraction > 0f && inColumn &&
                                     down.position.y < top.toPx() + 44.dp.toPx() && down.position.x >= RailWidthDp.dp.toPx() &&
                                     down.position.x < edge - 44.dp.toPx()
-                                if (inSearch && !inStrip || !inColumn && !onTerminal && !inScrim && !inStrip) return@awaitEachGesture
+                                // Anything right of the column can swipe, including the "Pick a thread" placeholder.
+                                if (inSearch && !inStrip) return@awaitEachGesture
                                 val fromRest = !panel.moving
                                 val swipe = SidebarSwipe(opens = !inStrip && (!openNow || !fromRest), closes = openNow || !fromRest,
                                     density = density, touchSlop = viewConfiguration.touchSlop)
@@ -318,10 +311,8 @@ internal fun ThreadListFrame(
                                 if (didResize) {
                                     panel.resizing = false
                                     val next = panel.resizeWidth
-                                    if (released && next != null && next != width) {
-                                        panel.settle(scope, true, inset(true, dockNow, next), motionNow)
-                                        setWidth(next)
-                                    } else panel.resizeWidth = null
+                                    if (released && next != null && next != width) setWidth(next)
+                                    else panel.resizeWidth = null
                                 }
                                 if (isDrag) {
                                     panel.dragging = false
@@ -339,7 +330,7 @@ internal fun ThreadListFrame(
                     },
                 content = {
                     Box(Modifier.clipToBounds()) { session() }
-                    if (!docked) Box(Modifier.drawBehind { drawRect(Color.Black, alpha = 0.10f * panel.fraction) }
+                    Box(Modifier.drawBehind { drawRect(Color.Black, alpha = 0.10f * panel.fraction) }
                         .clickable(interactionSource = null, indication = null) { updateOpen(false) })
                     Box(Modifier.clipToBounds().background(railColor)
                         .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
@@ -358,37 +349,23 @@ internal fun ThreadListFrame(
                         if (length > 0f) drawRect(edgeColor, topLeft = androidx.compose.ui.geometry.Offset(0f, (size.height - length) / 2),
                             size = androidx.compose.ui.geometry.Size(size.width, length))
                     })
-                    if (panel.resizing && docked) {
-                        val width = panel.resizeWidth ?: savedWidth
-                        val terminal = target.view
-                        val cols = with(localDensity) {
-                            if (terminal == null) null else if (terminal.fitColumns > 0) terminal.fitColumns
-                            else floor((maxWidth.toPx() - (width.dp + 6.dp).toPx()) / terminal.cellW).toInt().coerceAtLeast(10)
-                        }
-                        Box(Modifier.background(K.popover).padding(horizontal = 8.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
-                            SidebarText(if (cols == null) stringResource(R.string.sb_sidebar_width, width.roundToInt())
-                            else stringResource(R.string.sb_sidebar_width_columns, width.roundToInt(), cols))
-                        }
-                    }
                 },
             ) { nodes, constraints ->
                 val (w, h) = constraints.maxWidth to constraints.maxHeight
                 val y = top.roundToPx().coerceAtMost(h)
-                val terminalX = panel.gridInset.dp.roundToPx().coerceIn(0, w)
+                // The expanded sidebar always overlays: the terminal keeps the collapsed-rail width.
+                val terminalX = closed.dp.roundToPx().coerceIn(0, w)
                 val detail = nodes[0].measure(Constraints.fixed(w - terminalX, h))
-                val scrim = if (!docked) nodes[1].measure(Constraints.fixed((w - closed.dp.roundToPx()).coerceAtLeast(0), h - y)) else null
-                val index = if (docked) 1 else 2
-                val column = nodes[index].measure(Constraints(maxWidth = w, minHeight = h - y, maxHeight = h - y))
-                val edge = nodes[index + 1].measure(Constraints(maxWidth = w, maxHeight = h - y))
-                val chip = nodes.getOrNull(index + 2)?.measure(Constraints(maxWidth = w, maxHeight = h - y))
+                val scrim = nodes[1].measure(Constraints.fixed((w - terminalX).coerceAtLeast(0), h - y))
+                val column = nodes[2].measure(Constraints(maxWidth = w, minHeight = h - y, maxHeight = h - y))
+                val edge = nodes[3].measure(Constraints(maxWidth = w, maxHeight = h - y))
                 layout(w, h) {
                     detail.place(terminalX, 0)
-                    if (column.width > closed.dp.roundToPx()) scrim?.place(closed.dp.roundToPx(), y)
+                    if (column.width > terminalX) scrim.place(terminalX, y)
                     if (column.width > 0) {
                         column.place(0, y)
                         edge.place((column.width - edge.width).coerceAtLeast(0), y)
                     }
-                    chip?.place((column.width - chip.width - 8.dp.roundToPx()).coerceAtLeast(0), y + 48.dp.roundToPx())
                 }
             }
         }

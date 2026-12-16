@@ -54,8 +54,8 @@ import kotlin.math.roundToInt
 @Composable
 internal fun InboxScreen(
     app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets<SidebarRow>, assets: SidebarAssets,
-    settings: Settings, presentation: SidebarPresentation, selected: String?, wide: Boolean, docked: Boolean,
-    requestSearch: Int, onExpanded: (Boolean) -> Unit, onDock: (Boolean) -> Unit,
+    settings: Settings, presentation: SidebarPresentation, selected: String?, wide: Boolean,
+    requestSearch: Int, onExpanded: (Boolean) -> Unit,
     onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (Project?) -> Unit,
     onMachines: () -> Unit, onSettings: () -> Unit, onArchived: () -> Unit,
 ) {
@@ -179,8 +179,6 @@ internal fun InboxScreen(
                 ChromeButton(if (atRest) Icons.Default.FirstPage else Icons.AutoMirrored.Filled.LastPage,
                     stringResource(if (atRest) R.string.sb_sidebar_collapse else R.string.sb_sidebar_expand),
                     { onExpanded(!atRest) }, width = RailWidthDp.dp,
-                    longAction = if (wide && docked && !atRest) ({ actions = true }) else null,
-                    longLabel = stringResource(R.string.j_actions),
                 )
                 val searchLabel = stringResource(R.string.j_search_threads)
                 Row(Modifier.weight(1f).then(expandedControls).height(32.dp).background(K.input),
@@ -320,11 +318,6 @@ internal fun InboxScreen(
         }
     }
     if (actions) ThreadSheet({ actions = false }, stringResource(R.string.j_actions)) {
-        if (wide) ThreadSheetRow(stringResource(if (docked) R.string.j_unpin_list else R.string.j_pin_list_to_side), Icons.Default.PushPin) {
-            actions = false
-            haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-            onDock(!docked)
-        }
         ThreadSheetRow(stringResource(if (settings.boringSidebarEnabled) R.string.j_by_status else R.string.j_by_project),
             Icons.AutoMirrored.Filled.List) {
             actions = false

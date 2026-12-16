@@ -36,7 +36,6 @@ data class Settings(
     val backgroundAlerts: Boolean = true,
     val alertOnDone: Boolean = true,
 
-    val threadListDocked: Boolean = false,
     val sidebarExpanded: Boolean = false,
     val sidebarWidthDp: Float = 300f,
     val collapsedShelves: Set<String> = setOf("working", "snoozed", "settled"),

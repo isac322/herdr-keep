@@ -256,7 +256,6 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         keyboard?.hide()
                         actionKey = s.key
                     }
-                    val docked = wide && settings.threadListDocked
                     val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
                         SessionChrome(wide, row, assets, machine, session?.coreId in available,
                             buckets.needsFocus, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
@@ -268,14 +267,13 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                             tabs = tabs, showTabs = showTabs)
                     }
                     ThreadListFrame(
-                        wide, listOpen, docked, settings.sidebarWidthDp,
+                        wide, listOpen, settings.sidebarWidthDp,
                         gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
                         onOpened = ::expandList,
                         onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
                         sidebar = { presentation ->
-                            InboxScreen(app, state, data, buckets, assets, settings, presentation, selected, wide, docked, listSearch,
+                            InboxScreen(app, state, data, buckets, assets, settings, presentation, selected, wide, listSearch,
                                 onExpanded = ::expandList,
-                                onDock = { pinned -> app.store.updateSettings { it.copy(threadListDocked = pinned) } },
                                 onOpen = { select(it.key); if (!wide) expandList(false) },
                                 onActions = ::openActions, onNewThread = ::newThread,
                                 onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
