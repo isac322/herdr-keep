@@ -1,7 +1,7 @@
 //! Terminal engine: attach bytes → `alacritty_terminal` grid → styled runs for the UI.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -234,6 +234,19 @@ impl Engine {
         let rows = grid.screen_lines();
         let offset = grid.display_offset();
         let mode = *self.term.mode();
+        let first = -(offset as i32);
+        let end = first + rows as i32;
+        let oldest = -(grid.history_size() as i32);
+        let wraps = |r| {
+            grid[Line(r)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        // A visible row can be in the middle of a link's wrapped logical line.
+        let mut logical_start = first;
+        while logical_start > oldest && wraps(logical_start - 1) {
+            logical_start -= 1;
+        }
         let mut lines = Vec::with_capacity(rows);
         let mut text = String::new();
         while logical_start < end {
@@ -250,92 +263,29 @@ impl Engine {
                     } else if !is_spacer(cell) {
                         text.push(' ');
                     }
-            let mut runs: Vec<TermRun> = Vec::new();
-            let mut col = 0;
-            while col < cols {
-                let cell = &row[Column(col)];
-                    col += 1;
-                    continue;
-                }
-                let bold = cell.flags.contains(Flags::BOLD);
-                let mut fg = self.resolve(cell.fg, bold, true);
-                let mut bg = self.resolve(cell.bg, false, false);
-                if cell.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.flags.contains(Flags::DIM) {
-                    fg = dim(fg);
-                }
-                if cell.flags.contains(Flags::HIDDEN) {
-                    fg = bg;
-                }
-                let wide = cell.flags.contains(Flags::WIDE_CHAR);
-                let mut flags = 0u8;
-                if bold {
-                    flags |= 1;
-                }
-                if cell.flags.contains(Flags::ITALIC) {
-                    flags |= 2;
-                }
-                if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-                    flags |= 4;
-                }
-                if cell.flags.contains(Flags::STRIKEOUT) {
-                    flags |= 8;
                 }
                 logical_end += 1;
                 if logical_end == rows as i32 || !wraps(logical_end - 1) {
                     break;
-                if wide {
-                    flags |= 16;
                 }
-                let c = if cell.c == '\0' { ' ' } else { cell.c };
-                let simple = c.is_ascii() && !wide && cell.zerowidth().is_none();
-                if simple
-                    && let Some(last) = runs.last_mut()
-                    && last.fg == fg
-                    && last.bg == bg
-                    && last.flags == flags
-                    && last.text.is_ascii()
-                    && last.col as usize + last.width as usize == col
-                {
-                    last.text.push(c);
-                    last.width += 1;
-                    col += 1;
+            }
+            let mut links = plain_links(&text).peekable();
+            let mut byte = 0;
+            for r in logical_start..first.max(logical_end.min(end)) {
+                let row = &grid[Line(r)];
+                if r < first {
+                    if links.peek().is_some() {
+                        byte += (0..cols)
+                            .map(|col| link_text_len(&row[Column(col)]))
+                            .sum::<usize>();
+                    }
                     continue;
                 }
-                let mut text = String::new();
-                text.push(c);
-                if let Some(zw) = cell.zerowidth() {
-                    text.extend(zw.iter());
-                }
-                let width = if wide { 2 } else { 1 };
-                runs.push(TermRun {
-                    col: col as u16,
-                    width,
-                    text,
-                    fg,
-                    bg,
-                    flags,
-                });
-                col += width as usize;
+                lines.push(self.render_row(row, cols, &mut byte, &mut links));
             }
-            // Blank runs on the default background draw nothing.
-            let default_bg = self.resolve(Color::Named(NamedColor::Background), false, false);
-            for r in runs.iter_mut() {
-                if r.bg == default_bg && r.flags & (4 | 8) == 0 && r.text.is_ascii() {
-                    let trimmed = r.text.trim_end_matches(' ').len();
-                    r.width -= (r.text.len() - trimmed) as u16;
-                    r.text.truncate(trimmed);
-                }
-            }
-            runs.retain(|r| {
-                !r.text.is_empty()
-                    && !(r.bg == default_bg && r.flags & (4 | 8) == 0 && r.text.trim().is_empty())
-            });
-            lines.push(TermLine { runs });
+            logical_start = logical_end;
         }
-        let cursor = self.term.grid().cursor.point;
+        let cursor = grid.cursor.point;
         let show = mode.contains(TermMode::SHOW_CURSOR) && offset == 0;
         TermFrame {
             cols: cols as u16,
@@ -348,6 +298,124 @@ impl Engine {
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             mouse_mode: mode.intersects(TermMode::MOUSE_MODE),
+            selection: self.selection(),
+        }
+    }
+
+    fn render_row<'a>(
+        &self,
+        row: &alacritty_terminal::grid::Row<Cell>,
+        cols: usize,
+        byte: &mut usize,
+        links: &mut std::iter::Peekable<impl Iterator<Item = (Range<usize>, &'a str)>>,
+    ) -> TermLine {
+        let mut runs: Vec<TermRun> = Vec::new();
+        let mut col = 0;
+        while col < cols {
+            let cell = &row[Column(col)];
+            if is_spacer(cell) {
+                col += 1;
+                continue;
+            }
+            let osc = cell.hyperlink();
+            while links.peek().is_some_and(|(span, _)| span.end <= *byte) {
+                links.next();
+            }
+            let uri = osc.as_ref().map(|link| link.uri()).or_else(|| {
+                links
+                    .peek()
+                    .and_then(|(span, uri)| span.contains(byte).then_some(*uri))
+            });
+            if links.peek().is_some() {
+                *byte += link_text_len(cell);
+            }
+            let bold = cell.flags.contains(Flags::BOLD);
+            let mut fg = self.resolve(cell.fg, bold, true);
+            let mut bg = self.resolve(cell.bg, false, false);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.flags.contains(Flags::DIM) {
+                fg = dim(fg);
+            }
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            if hidden {
+                fg = bg;
+            }
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let mut flags = 0u8;
+            if bold {
+                flags |= 1;
+            }
+            if cell.flags.contains(Flags::ITALIC) {
+                flags |= 2;
+            }
+            if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                flags |= 4;
+            }
+            if cell.flags.contains(Flags::STRIKEOUT) {
+                flags |= 8;
+            }
+            if wide {
+                flags |= 16;
+            }
+            if hidden {
+                flags |= 32;
+            }
+            let c = if cell.c == '\0' { ' ' } else { cell.c };
+            // OSC 8 and underline metadata also use CellExtra without adding a glyph.
+            let simple = c.is_ascii() && !wide && cell.zerowidth().is_none_or(<[_]>::is_empty);
+            if simple
+                && let Some(last) = runs.last_mut()
+                && last.fg == fg
+                && last.bg == bg
+                && last.flags == flags
+                && last.uri.as_deref() == uri
+                && last.text.is_ascii()
+                && last.col as usize + last.width as usize == col
+            {
+                last.text.push(c);
+                last.width += 1;
+                col += 1;
+                continue;
+            }
+            let mut text = String::new();
+            text.push(c);
+            if let Some(zw) = cell.zerowidth() {
+                text.extend(zw.iter());
+            }
+            let width = if wide { 2 } else { 1 };
+            runs.push(TermRun {
+                col: col as u16,
+                width,
+                text,
+                fg,
+                bg,
+                flags,
+                uri: uri.map(str::to_owned),
+            });
+            col += width as usize;
+        }
+        // Blank runs on the default background draw nothing.
+        let default_bg = self.resolve(Color::Named(NamedColor::Background), false, false);
+        for r in runs.iter_mut() {
+            if r.uri.is_none() && r.bg == default_bg && r.flags & (4 | 8) == 0 && r.text.is_ascii()
+            {
+                let trimmed = r.text.trim_end_matches(' ').len();
+                r.width -= (r.text.len() - trimmed) as u16;
+                r.text.truncate(trimmed);
+            }
+        }
+        runs.retain(|r| {
+            !r.text.is_empty()
+                && !(r.uri.is_none()
+                    && r.bg == default_bg
+                    && r.flags & (4 | 8) == 0
+                    && r.text.trim().is_empty())
+        });
+        TermLine {
+            runs,
+            wrapped: row[Column(cols - 1)].flags.contains(Flags::WRAPLINE),
         }
     }
 
@@ -363,36 +431,97 @@ impl Engine {
 
     fn point(&self, row: i32, col: u16) -> Point {
         let grid = self.term.grid();
-        let rows = grid.screen_lines() as i32;
-        let start = -(grid.history_size() as i32).max(-(lines as i32 - rows));
-        let start = start.min(0).max(-(grid.history_size() as i32));
-        let mut out = String::new();
-        for l in start..rows {
-            let row = &grid[Line(l)];
-            let mut s = String::new();
-            for c in 0..grid.columns() {
-                let cell = &row[Column(c)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                s.push(if cell.c == '\0' { ' ' } else { cell.c });
-                if let Some(zw) = cell.zerowidth() {
-                    s.extend(zw.iter());
-                }
-            }
-            out.push_str(s.trim_end());
-            if !row[Column(grid.columns() - 1)]
-                .flags
-                .contains(Flags::WRAPLINE)
-            {
-                out.push('\n');
+        Point::new(
+            Line(row.clamp(
+                -(grid.history_size() as i32),
+                grid.screen_lines() as i32 - 1,
+            )),
+            Column(usize::from(col).min(grid.columns() - 1)),
+        )
+    }
+
+    fn select(&mut self, start_row: i32, start_col: u16, end_row: i32, end_col: u16) {
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            self.point(start_row, start_col),
+            Side::Left,
+        );
+        selection.update(self.point(end_row, end_col), Side::Right);
+        self.term.selection = Some(selection);
+    }
+}
+
+fn is_spacer(cell: &Cell) -> bool {
+    cell.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+fn plain_link_char(cell: &Cell) -> Option<char> {
+    (!is_spacer(cell)
+        && !cell.flags.contains(Flags::HIDDEN)
+        && cell.hyperlink().is_none()
+        && cell.c != '\0')
+        .then_some(cell.c)
+}
+
+fn link_text_len(cell: &Cell) -> usize {
+    plain_link_char(cell).map_or(usize::from(!is_spacer(cell)), |c| {
+        c.len_utf8()
+            + cell
+                .zerowidth()
+                .into_iter()
+                .flatten()
+                .map(|c| c.len_utf8())
+                .sum::<usize>()
+    })
+}
+
+fn plain_links(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)https?://[^\s<>"'`“”‘’]+"#).expect("valid HTTP URL pattern")
+    });
+    URL.find_iter(text).filter_map(|m| {
+        // Do not make an embedded protocol or a local path clickable.
+        if text[..m.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '_' | '@'))
+        {
+            return None;
+        }
+        let mut uri = m.as_str();
+        let mut balance = [0i32; 3];
+        for c in uri.bytes() {
+            match c {
+                b'(' => balance[0] += 1,
+                b')' => balance[0] -= 1,
+                b'[' => balance[1] += 1,
+                b']' => balance[1] -= 1,
+                b'{' => balance[2] += 1,
+                b'}' => balance[2] -= 1,
+                _ => {}
             }
         }
-        out.trim_end().to_owned()
-    }
+        while let Some(&last) = uri.as_bytes().last() {
+            let bracket = match last {
+                b')' => Some(0),
+                b']' => Some(1),
+                b'}' => Some(2),
+                _ => None,
+            };
+            if let Some(i) = bracket.filter(|&i| balance[i] < 0) {
+                balance[i] += 1;
+            } else if !matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?') {
+                break;
+            }
+            uri = &uri[..uri.len() - 1];
+        }
+        let (_, authority) = uri.split_once("://")?;
+        if authority.is_empty() || authority.starts_with(['/', '?', '#']) {
+            return None;
+        }
+        Some((m.start()..m.start() + uri.len(), uri))
+    })
 }
 
 fn dim(c: u32) -> u32 {
@@ -787,9 +916,28 @@ impl TerminalSession {
         self.snap_to_bottom();
     }
 
-    /// Text of the last `lines` lines including history, for copying.
-    pub fn text(&self, lines: u32) -> String {
-        self.engine.lock().unwrap().text(lines)
+    pub fn select(&self, start_row: i32, start_col: u16, end_row: i32, end_col: u16) {
+        self.engine
+            .lock()
+            .unwrap()
+            .select(start_row, start_col, end_row, end_col);
+        self.mark_dirty();
+    }
+
+    pub fn clear_selection(&self) {
+        let changed = self.engine.lock().unwrap().term.selection.take().is_some();
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    pub fn selection_text(&self) -> String {
+        self.engine
+            .lock()
+            .unwrap()
+            .term
+            .selection_to_string()
+            .unwrap_or_default()
     }
 
     /// Detach (the program keeps running).
@@ -886,11 +1034,58 @@ mod tests {
     }
 
     #[test]
-    fn text_dump_joins_history() {
+    fn osc8_splits_otherwise_identically_styled_runs() {
+        let mut e = Engine::new(40, 2, theme());
+        let Engine { term, parser, .. } = &mut e;
+        parser.advance(
+            term,
+            b"x\x1b]8;;https://one.test\x1b\\ab\x1b]8;;https://two.test\x1b\\cd\x1b]8;;\x1b\\y",
+        );
+        let frame = e.frame();
+        let runs = &frame.lines[0].runs;
+        let spans: Vec<_> = runs
+            .iter()
+            .map(|run| (run.text.as_str(), run.uri.as_deref()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("x", None),
+                ("ab", Some("https://one.test")),
+                ("cd", Some("https://two.test")),
+                ("y", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_links_trim_prose_punctuation_but_keep_balanced_delimiters() {
+        let text =
+            "(https://host/a_(b)). http://example.org?! /tmp/http://not-a-url file:///tmp/foo";
+        let links: Vec<_> = plain_links(text).map(|(_, uri)| uri).collect();
+        assert_eq!(links, ["https://host/a_(b)", "http://example.org"]);
+    }
+
+    #[test]
+    fn soft_wrap_keeps_the_same_url_on_all_rows_including_scrollback() {
         let mut e = Engine::new(10, 2, theme());
         let Engine { term, parser, .. } = &mut e;
-        parser.advance(term, b"one\r\ntwo\r\nthree");
-        assert_eq!(e.text(10), "one\ntwo\nthree");
+        parser.advance(term, b"(https://example.org/one).\r\nend");
+        let frame = e.frame();
+        assert_eq!(
+            frame.lines[0].runs[0].uri.as_deref(),
+            Some("https://example.org/one")
+        );
+        e.term.scroll_display(Scroll::Top);
+        let frame = e.frame();
+        assert_eq!(
+            frame.lines[0].runs[1].uri.as_deref(),
+            Some("https://example.org/one")
+        );
+        assert_eq!(
+            frame.lines[1].runs[0].uri.as_deref(),
+            Some("https://example.org/one")
+        );
     }
 
     #[test]
