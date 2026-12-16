@@ -29,43 +29,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.buildProjectCatalog
-import io.github.isac322.keep.ui.sidebar.RowMode
-import io.github.isac322.keep.ui.sidebar.SidebarText
-import io.github.isac322.keep.ui.sidebar.ThreadRow
+import io.github.isac322.keep.ui.sidebar.rememberThreadListData
 import io.github.isac322.keep.ui.sidebar.rememberSidebarAssets
-import io.github.isac322.keep.ui.sidebar.rememberSidebarWording
-import io.github.isac322.keep.ui.sidebar.sidebarMetrics
-import io.github.isac322.keep.ui.sidebar.sidebarRow
 
 @Composable
 fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) {
     val state by app.hub.state.collectAsState()
     val settings by app.store.settings.collectAsState()
     val assets = rememberSidebarAssets()
-    val wording = rememberSidebarWording()
-    val metrics = sidebarMetrics()
     val motion = LocalKeepMotion.current
     val context = LocalContext.current
-    val clock = rememberSidebarClock(seconds = false)
     var result by remember { mutableStateOf<SidebarResult?>(null) }
+    var actionKey by remember { mutableStateOf<String?>(null) }
     val dispatch = rememberThreadActions(app, settings) { session, action, error ->
         result = threadResult(context, session, action, error)
     }
-    val catalog = remember(state.sessions, state.projects, state.gitByCore, state.archived, settings.sidebarProjectGroupingMode) {
-        buildProjectCatalog(state, settings.sidebarProjectGroupingMode)
-    }
-    val rows = remember(catalog, state.archived, settings, assets, wording) {
-        val projects = catalog.projects.associateBy { it.key }
-        state.archived.map { s ->
-            sidebarRow(s, catalog.projectKeyBySession[s.key]?.let(projects::get), RowMode.Archived, settings, assets.agents, wording)
-        }
-    }
+    val rows = rememberThreadListData(state, settings, assets).archived
     Column(Modifier.fillMaxSize().background(K.chrome)) {
         if (!embedded) {
-            Row(Modifier.fillMaxWidth().heightIn(min = metrics.control), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                 KIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.sb_back), onBack, target = 48.dp)
-                SidebarText(stringResource(R.string.sb_archived_threads), size = 18.sp, weight = FontWeight.SemiBold,
+                androidx.compose.material3.Text(stringResource(R.string.sb_archived_threads), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(end = 8.dp))
             }
             Divider()
@@ -80,8 +64,8 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
                 Column(motion.item(this).fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            ThreadRow(row, false, settings, metrics, clock, app.hub, assets, resizeStrip = false,
-                                onOpen = null, onAction = dispatch)
+                            JThreadRow(row, false, assets, projectLetter = true,
+                                onOpen = { actionKey = row.session.key }, onActions = { actionKey = row.session.key })
                         }
                         KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),
                             { dispatch(row.session, ThreadAction.Restore) }, target = 48.dp)
@@ -89,6 +73,15 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
                             { dispatch(row.session, ThreadAction.Delete) }, tint = K.error, target = 48.dp)
                     }
                     Divider()
+                }
+            }
+        }
+        rows.firstOrNull { it.session.key == actionKey }?.let { row ->
+            ThreadSheet({ actionKey = null }, row.title) {
+                ThreadMetadata(row, settings)
+                for (action in threadMenu(row.session)) ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete) {
+                    actionKey = null
+                    dispatch(row.session, action)
                 }
             }
         }

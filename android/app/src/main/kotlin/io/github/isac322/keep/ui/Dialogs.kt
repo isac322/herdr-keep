@@ -7,13 +7,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Delete
@@ -29,15 +30,10 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.foundation.border
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.focus.FocusRequester
@@ -56,7 +52,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.annotation.StringRes
@@ -166,7 +161,6 @@ internal fun customSnooze(text: String, now: ZonedDateTime): Long? {
     return (if (target.isAfter(now)) target else target.plusDays(1)).toInstant().toEpochMilli()
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SnoozeSheet(
     onDismiss: () -> Unit,
@@ -183,10 +177,8 @@ fun SnoozeSheet(
     val field = rememberTextFieldState()
     var invalidFor by remember { mutableStateOf<String?>(null) }
     val invalid = invalidFor == field.text.toString()
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = K.popover, shape = RectangleShape) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            Text(stringResource(R.string.sb_snooze_until), color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 16.dp))
+    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until)) {
+        Column {
             Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.Bottom) {
                 KField(field, stringResource(R.string.sb_snooze_custom), modifier = Modifier.weight(1f),
@@ -195,7 +187,7 @@ fun SnoozeSheet(
                     val text = field.text.toString()
                     val until = customSnooze(text, ZonedDateTime.now())
                     if (until != null) onPick(until) else invalidFor = text
-                }, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Primary)
+                }, modifier = Modifier.heightIn(min = 44.dp), tone = Tone.Primary, icon = Icons.Default.Alarm)
             }
             if (invalid) Text(stringResource(R.string.sb_snooze_invalid), color = K.error,
                 modifier = Modifier.padding(horizontal = 16.dp))
@@ -225,7 +217,7 @@ fun SnoozeSheet(
                 val sub = if (days == 0L) clock else stringResource(R.string.sb_snooze_day_time,
                     target.dayOfWeek.getDisplayName(JavaTextStyle.SHORT, locale), clock)
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button) {
                         val current = System.currentTimeMillis()
                         if (option.afterMinutes != null) onPick(current + option.afterMinutes * 60_000)
                         else if (option.untilMs > current) onPick(option.untilMs)
@@ -233,6 +225,7 @@ fun SnoozeSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    MenuIcon(Icons.Default.Alarm)
                     Text(label, color = K.fg, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     Text(sub, color = K.muted, fontSize = 13.sp)
                 }
@@ -250,54 +243,39 @@ fun RenameDialog(
 ) {
     val state = remember { TextFieldState(current, TextRange(0, current.length)) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = K.popover,
-        shape = RectangleShape,
-        title = { Text(title, color = K.fg, fontSize = 16.sp) },
-        text = {
-            BasicTextField(
-                state = state,
-                lineLimits = TextFieldLineLimits.SingleLine,
-                textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
-                cursorBrush = SolidColor(K.ring),
-                modifier = Modifier.fillMaxWidth().background(K.input).border(1.dp, K.border)
-                    .heightIn(min = 48.dp).padding(12.dp).focusRequester(focus)
-                    .semantics { contentDescription = title },
-            )
-        },
-        confirmButton = { KButton(stringResource(R.string.sb_save), { onSave(state.text.toString().trim().ifEmpty { null }) },
-            modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Primary) },
-        dismissButton = { KButton(stringResource(R.string.sb_cancel), onDismiss, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet) },
-    )
+    ThreadSheet(onDismiss, title) {
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        BasicTextField(
+            state = state,
+            lineLimits = TextFieldLineLimits.SingleLine,
+            textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
+            cursorBrush = SolidColor(K.ring),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).border(1.dp, K.border)
+                .heightIn(min = 44.dp).padding(12.dp).focusRequester(focus).semantics { contentDescription = title },
+        )
+        ThreadSheetRow(stringResource(R.string.sb_save), Icons.Default.Check) { onSave(state.text.toString().trim().ifEmpty { null }) }
+        ThreadSheetCancel(onDismiss)
+    }
 }
 
 @Composable
-fun ConfirmDialog(
+private fun ConfirmThreadSheet(
     title: String,
     body: String,
     confirm: String,
+    icon: ImageVector,
     onDismiss: () -> Unit,
     alt: String? = null,
     onAlt: () -> Unit = {},
     danger: Boolean = true,
     onConfirm: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = K.popover,
-        shape = RectangleShape,
-        title = { Text(title, color = K.fg, fontSize = 16.sp) },
-        text = { Text(body, color = K.muted, fontSize = 14.sp) },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (alt != null) KButton(alt, onAlt, modifier = Modifier.heightIn(min = 48.dp))
-                KButton(confirm, onConfirm, modifier = Modifier.heightIn(min = 48.dp), tone = if (danger) Tone.Danger else Tone.Primary)
-            }
-        },
-        dismissButton = { KButton(stringResource(R.string.sb_cancel), onDismiss, modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet) },
-    )
+    ThreadSheet(onDismiss, title) {
+        Text(body, color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        ThreadSheetRow(confirm, icon, destructive = danger, action = onConfirm)
+        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop, action = onAlt)
+        ThreadSheetCancel(onDismiss)
+    }
 }
 
 enum class ThreadAction(@StringRes val label: Int, @StringRes internal val result: Int, val icon: ImageVector) {
@@ -400,14 +378,11 @@ fun rememberThreadActions(
         val session = latest(request)
         val dismiss = { pending = null }
         when {
-            action == ThreadAction.Archive && !session.canArchive -> AlertDialog(
-                onDismissRequest = dismiss, shape = RectangleShape, containerColor = K.popover,
-                title = { Text(stringResource(R.string.sb_archive_blocked)) },
-                // Only the agent itself being busy uses the working copy; any attached child (even idle) blocks too.
-                text = { Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
-                    else R.string.sb_archive_blocked_children)) },
-                confirmButton = { KButton(stringResource(R.string.sb_ok), dismiss, modifier = Modifier.heightIn(min = 48.dp)) },
-            )
+            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
+                Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
+                    else R.string.sb_archive_blocked_children), color = K.muted, modifier = Modifier.padding(horizontal = 16.dp))
+                ThreadSheetRow(stringResource(R.string.sb_ok), Icons.Default.Info, action = dismiss)
+            }
             action == ThreadAction.Snooze -> SnoozeSheet(dismiss, hub.snoozePresets(session), settings.timestampFormat) {
                 invoke(latest(session), action, until = it)
             }
@@ -416,10 +391,11 @@ fun rememberThreadActions(
             }
             action == ThreadAction.Settle -> {
                 val count = session.activeChildCount.takeIf { it > 0 } ?: (session.childrenWorking + session.childrenAttention)
-                ConfirmDialog(
+                ConfirmThreadSheet(
                     title = stringResource(R.string.sb_confirm_cascade_title),
                     body = pluralStringResource(R.plurals.sb_confirm_cascade_body, count, count),
                     confirm = stringResource(R.string.sb_stop_and_settle),
+                    icon = action.icon,
                     alt = stringResource(R.string.sb_leave_running),
                     onDismiss = dismiss,
                     onAlt = { invoke(latest(session), action, kill = false) },
@@ -432,7 +408,7 @@ fun rememberThreadActions(
                     ThreadAction.Archive -> R.string.sb_confirm_archive_title to R.string.sb_confirm_archive_body
                     else -> R.string.sb_confirm_delete_title to R.string.sb_confirm_delete_body
                 }
-                ConfirmDialog(stringResource(title), stringResource(body), stringResource(action.label), dismiss,
+                ConfirmThreadSheet(stringResource(title), stringResource(body), stringResource(action.label), action.icon, dismiss,
                     danger = action == ThreadAction.Delete, onConfirm = { invoke(latest(session), action) })
             }
         }

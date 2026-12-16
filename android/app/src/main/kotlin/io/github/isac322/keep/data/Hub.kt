@@ -272,7 +272,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
                     terminalCount = layout?.panes?.size ?: 0,
                     terminalTitle = terminalTitle,
                     handoffTarget = handoff["targetMachine"].str() ?: session.handoffTarget,
-                    handoffProgress = handoff["stagePct"].long()?.toInt(),
+                    handoffProgress = handoff?.let { it["stagePct"].long()?.toInt() ?: 0 },
                 )
             }
             for (p in machine["projects"].obj()?.values.orEmpty()) {

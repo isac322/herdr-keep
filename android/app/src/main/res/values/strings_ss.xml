@@ -1,12 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ss_back">Back</string>
     <string name="ss_toggle_sidebar">Toggle main sidebar</string>
-    <string name="ss_show_sidebar">Show sidebar</string>
-    <string name="ss_previous_thread">Previous thread</string>
-    <string name="ss_next_thread">Next thread</string>
-    <string name="ss_resize_width">%1$d dp</string>
-    <string name="ss_resize_columns">%1$d dp · ~%2$d cols</string>
     <string name="ss_pick_thread">Pick a thread</string>
     <string name="ss_waiting_thread">Waiting for the thread…</string>
     <string name="ss_starting_thread">Starting thread…</string>

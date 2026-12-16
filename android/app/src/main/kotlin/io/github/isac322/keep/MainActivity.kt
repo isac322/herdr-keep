@@ -20,6 +20,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.ui.platform.LocalContext
+import io.github.isac322.keep.ui.*
+import io.github.isac322.keep.ui.sidebar.*
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.SnackbarHost
@@ -55,7 +61,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.data.Project
 import io.github.isac322.keep.data.Settings
-import io.github.isac322.keep.data.Shelf
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.FadeThroughInMillis
@@ -66,13 +71,10 @@ import io.github.isac322.keep.ui.KeepTheme
 import io.github.isac322.keep.ui.LocalKeepMotion
 import io.github.isac322.keep.ui.MachinesScreen
 import io.github.isac322.keep.ui.NewThreadSheet
-import io.github.isac322.keep.ui.SessionPlaceholder
 import io.github.isac322.keep.ui.SessionScreen
 import io.github.isac322.keep.ui.SettingsCategory
 import io.github.isac322.keep.ui.SettingsScreen
 import io.github.isac322.keep.ui.rememberKeepMotion
-import io.github.isac322.keep.ui.sidebar.SidebarFrame
-import io.github.isac322.keep.ui.sidebar.sidebarOrder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -143,7 +145,11 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     var keyBarPreviewWidth by rememberSaveable { mutableStateOf<Float?>(null) }
     var newThread by remember { mutableStateOf(false) }
     var newThreadProject by remember { mutableStateOf<Project?>(null) }
-    var visibleOrder by remember { mutableStateOf<List<String>?>(null) }
+    var listOpenInWide by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var listSearch by rememberSaveable { mutableStateOf(false) }
+    var actionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var childAddress by rememberSaveable { mutableStateOf<String?>(null) }
+    val controls = remember { SessionActions() }
     var pendingOpen by rememberSaveable { mutableStateOf<String?>(null) }
     val screenState = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
@@ -153,6 +159,45 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val motion = rememberKeepMotion()
+    val context = LocalContext.current
+    val assets = rememberSidebarAssets()
+    val data = rememberThreadListData(state, settings, assets)
+    val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
+    val attentionCount = remember(data.active) { data.active.any { threadMark(it.session).needsYou } }
+    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.data.Session, ThreadAction>?>(null) }
+    val dispatch = rememberThreadActions(app, settings) { s, action, error ->
+        val result = threadResult(context, s, action, error)
+        if (action == ThreadAction.Archive && error == null && selected == s.key) selected = null
+        scope.launch {
+            if (snackbar.showSnackbar(result.message, actionLabel = result.undo?.let { context.getString(R.string.sb_undo) }, withDismissAction = true) == SnackbarResult.ActionPerformed) {
+                undo = result.undo
+            }
+        }
+    }
+    LaunchedEffect(undo) { undo?.let { (s, action) -> undo = null; dispatch(s, action) } }
+
+    fun openList(wide: Boolean, search: Boolean = false) {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        listSearch = search
+        listOpenInWide = wide
+    }
+    fun closeList() {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        listSearch = false
+        listOpenInWide = null
+    }
+    fun pinList() {
+        closeList()
+        app.store.updateSettings { it.copy(threadListDocked = true) }
+    }
+    fun select(key: String) {
+        selected = key
+        childAddress = null
+        closeList()
+    }
 
     fun openSettings(category: SettingsCategory? = null, sessionWidth: Dp? = null) {
         focus.clearFocus(force = true)
@@ -165,7 +210,8 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val req by openRequest.collectAsState()
     LaunchedEffect(req) {
         req?.let {
-            selected = it
+            select(it)
+            actionKey = null
             settingsOpen = false
             openRequest.value = null
         }
@@ -173,14 +219,18 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     LaunchedEffect(pendingOpen, state.sessions) {
         val p = pendingOpen ?: return@LaunchedEffect
         if (state.sessions.any { it.key == p }) {
-            selected = p
+            select(p)
             pendingOpen = null
         }
     }
 
     CompositionLocalProvider(LocalKeepMotion provides motion) {
         BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
-            val wide = maxWidth >= 700.dp
+            val wide = maxWidth >= WideMinDp.dp
+            val listOpen = listOpenInWide == wide
+            LaunchedEffect(wide) {
+                if (listOpenInWide != null && listOpenInWide != wide) closeList()
+            }
             val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
                 if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
             val route = updateTransition(settingsOpen, label = "Keep route")
@@ -195,58 +245,77 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                 if (machines.isEmpty()) {
                     MachinesScreen(app, onBack = null)
                 } else {
-                    val session = state.sessions.firstOrNull { it.key == selected }
-                    val order = remember(state, settings, app, visibleOrder) {
-                        // The desktop tab cycle wraps and skips settled tabs.
-                        val settled = state.sessions.asSequence().filter { it.shelf == Shelf.Settled }.map { it.key }.toHashSet()
-                        (visibleOrder ?: sidebarOrder(state, settings, app)).filterNot { it in settled }
+                    val row = data.active.firstOrNull { it.session.key == selected }
+                    val session = row?.session
+                    val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
+                    fun newThread(project: Project? = null) { newThreadProject = project; newThread = true }
+                    fun openActions(s: io.github.isac322.keep.data.Session) {
+                        focus.clearFocus(force = true)
+                        keyboard?.hide()
+                        actionKey = s.key
                     }
-                    val index = selected?.let(order::indexOf) ?: -1
-                    val previous = (order.getOrNull(index - 1) ?: order.lastOrNull()).takeUnless { it == selected }
-                    val next = (order.getOrNull(index + 1) ?: order.firstOrNull()).takeUnless { it == selected }
-                    SidebarFrame(
-                        settings = settings,
-                        selected = selected,
-                        gesturesEnabled = !newThread && !settingsOpen,
-                        onCollapsed = { hidden -> app.store.updateSettings { it.copy(sidebarCollapsed = hidden) } },
-                        onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
-                        onBack = { if (!settingsOpen) selected = null },
-                        onPrevious = previous?.let { { selected = it } },
-                        onNext = next?.let { { selected = it } },
-                        inbox = { allowDock ->
-                            screenState.SaveableStateProvider("inbox") {
-                                InboxScreen(
-                                    app = app,
-                                    state = state,
-                                    settings = settings,
-                                    selected = selected,
-                                    onOpen = { selected = it.key },
-                                    onNewThread = { newThreadProject = it; newThread = true },
-                                    onMachines = { openSettings(SettingsCategory.Machines) },
-                                    onSettings = { openSettings() },
-                                    onArchived = { openSettings(SettingsCategory.Archived) },
-                                    allowDock = allowDock,
-                                    onOrderChanged = { visibleOrder = it },
-                                )
-                            }
+                    val docked = wide && settings.threadListDocked
+                    val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
+                        SessionChrome(wide, row, assets, machine, session?.coreId in available,
+                            data.active.size, attentionCount, settings, { openList(wide) }, { openList(wide, search = true) }, { newThread() },
+                            { action -> if (session != null) dispatch(session, action) }, { if (session != null) openActions(session) },
+                            onReconnect = { session?.let {
+                                if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                                else app.hub.conn(it.connId)?.verify()
+                            } }, onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) },
+                            tabs = tabs, showTabs = showTabs)
+                    }
+                    ThreadListFrame(
+                        wide, listOpen && !docked, docked, gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
+                        onOpened = { if (it) openList(wide) else closeList() },
+                        onPin = ::pinList,
+                        rail = {
+                            ThreadRail(data.active, selected, available, assets, ime, { openList(wide) }, { openList(wide, search = true) },
+                                { select(it.key) }, ::openActions, { openSettings() }, { newThread() })
                         },
-                        session = { leading, onLeading ->
+                        list = { pinned ->
+                            InboxScreen(app, state, data, assets, settings, selected, pinned, ime, listSearch,
+                                onClose = {
+                                    if (pinned) app.store.updateSettings { it.copy(threadListDocked = false) }
+                                    closeList()
+                                }, onOpen = { select(it.key) }, onActions = ::openActions, onNewThread = ::newThread,
+                                onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
+                                onArchived = { openSettings(SettingsCategory.Archived) },
+                                onPin = if (wide) ::pinList else null)
+                        },
+                        session = {
                             if (session == null) {
-                                val note = stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread)
-                                SessionPlaceholder(note, leading, onLeading)
-                            } else {
-                                screenState.SaveableStateProvider("session") {
-                                    key(session.key) {
-                                        SessionScreen(
-                                            app, session, settings, leading, onLeading, toast,
-                                            onEditKeyBar = { width -> openSettings(SettingsCategory.KeyBar, width) },
-                                            visible = !settingsOpen,
-                                        )
+                                Column(Modifier.fillMaxSize()) {
+                                    header({}, false)
+                                    // Nothing selected: still say which machines cannot connect and how to fix it.
+                                    state.machines.filter { it.snap.status !is io.github.isac322.keep.data.ConnStatus.Online &&
+                                        it.snap.status != io.github.isac322.keep.data.ConnStatus.Connecting }.forEach { m ->
+                                        ConnectionLine(m.entry.label, m.snap.status,
+                                            onReconnect = {
+                                                if (m.snap.status == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                                                else app.hub.conn(m.entry.id)?.verify()
+                                            },
+                                            onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) })
                                     }
+                                    CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
+                                }
+                            } else screenState.SaveableStateProvider("session:" + session.key) {
+                                key(session.key) {
+                                    SessionScreen(app, session, settings, header, controls, childAddress,
+                                        onChildOpened = { childAddress = null }, ime = ime, toast = toast,
+                                        onEditKeyBar = { width -> openSettings(SettingsCategory.KeyBar, width) },
+                                        visible = !settingsOpen && (wide || !listOpen))
                                 }
                             }
                         },
                     )
+                    if (!settingsOpen && actionKey != null) {
+                        val actionRow = data.active.firstOrNull { it.session.key == actionKey }
+                            ?: data.archived.firstOrNull { it.session.key == actionKey }
+                        if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
+                            onOpenChild = { target, child -> select(target.key); childAddress = child.address },
+                            onAction = dispatch, toast = toast)
+                    }
                     SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
                 }
             }

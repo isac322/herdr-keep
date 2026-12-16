@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -328,8 +329,9 @@ private fun KeyTile(
         contentDescription = description
         if (status != null) stateDescription = status
     }) {
-        var face = Modifier.fillMaxSize().padding(2.dp).background(if (active) K.selected else K.raised)
-        if (active) face = face.border(1.dp, K.ring)
+        val shape = RoundedCornerShape(8.dp)
+        var face = Modifier.fillMaxSize().padding(2.dp).background(if (active) K.selected else K.raised, shape)
+        if (active) face = face.border(1.dp, K.ring, shape)
         Box(face.clipToBounds(), contentAlignment = Alignment.Center) {
             if (icon != null) {
                 Icon(icon, null, tint = K.fg, modifier = Modifier.size(20.dp))

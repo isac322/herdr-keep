@@ -320,7 +320,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
     private var lastFlingY = 0
     private var deferredScroll = 0f
 
-    internal enum class SidebarTouch { Idle, PendingSwipe, PendingResize, Claimed }
+    internal enum class SidebarTouch { Idle, PendingSwipe, Claimed }
 
     internal var longPressStarted = false
         private set
@@ -351,7 +351,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         }
 
         override fun onLongPress(e: MotionEvent) {
-            if (scaling || sidebarTouch == SidebarTouch.PendingResize || sidebarTouch == SidebarTouch.Claimed) return
+            if (scaling || sidebarTouch == SidebarTouch.Claimed) return
             longPressStarted = true
             sink.longPress()
         }
@@ -360,7 +360,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
             if (scaling) return true
             // Until the sidebar decides, keep the detector's deltas without scrolling the PTY.
             when (sidebarTouch) {
-                SidebarTouch.PendingSwipe, SidebarTouch.PendingResize -> deferredScroll -= dy
+                SidebarTouch.PendingSwipe -> deferredScroll -= dy
                 SidebarTouch.Idle -> scrollBy(-dy)
                 SidebarTouch.Claimed -> Unit
             }

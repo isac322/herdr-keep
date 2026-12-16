@@ -11,7 +11,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -20,13 +19,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
-import io.github.isac322.keep.data.Attention
 import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.labelRes
 import io.github.isac322.keep.term.TermFonts
 
-/** Desktop Keep tokens, shared by Compose and the terminal. */
+/** Android chrome tokens, with independent terminal palettes. */
 object K {
     private val light = mutableStateOf(false)
     private val palette get() = if (isLight) LightPalette else DarkPalette
@@ -49,6 +47,7 @@ object K {
     val ring get() = palette.ring
     val working get() = palette.working
     val blocked get() = palette.blocked
+    val attentionWord get() = palette.attentionWord
     val done get() = palette.done
     /** Plan-ready and merged PRs (desktop keep_ui violet). */
     val violet get() = palette.violet
@@ -91,14 +90,15 @@ private class KeepPalette(
     val ring: Color,
     val working: Color,
     val blocked: Color,
+    val attentionWord: Color,
     val done: Color,
     val violet: Color,
     val error: Color,
     val errorSurface: Color,
     val ansi: LongArray,
+    val termBg: Int,
+    val termFg: Int,
 ) {
-    val termBg = canvas.toArgb()
-    val termFg = fg.toArgb()
     val scheme = (if (isLight) lightColorScheme() else darkColorScheme()).copy(
         primary = accent,
         onPrimary = Color.White,
@@ -144,26 +144,29 @@ private class KeepPalette(
 // themes/keep.json and themes/keep-light.json; error follows the desktop palette fallback.
 private val DarkPalette = KeepPalette(
     isLight = false,
-    canvas = Color(0xFF08090B),
-    chrome = Color(0xFF0E1016),
-    popover = Color(0xFF141821),
-    raised = Color(0xFF1A202D),
-    hover = Color(0xFF212838),
-    selected = Color(0xFF24314A),
-    border = Color(0xFF1C212C),
-    input = Color(0xFF1A202D),
-    fg = Color(0xFFF3F4F6),
-    muted = Color(0xFF9CA3AF),
-    dim = Color(0xFF9AA3B2),
-    accent = Color(0xFF2563EB),
-    accentText = Color(0xFF60A5FA),
-    ring = Color(0xFF3B82F6),
-    working = Color(0xFF38BDF8),
-    blocked = Color(0xFFF59E0B),
-    done = Color(0xFF34D399),
+    canvas = Color(0xFF0A0A0A),
+    chrome = Color(0xFF171717),
+    popover = Color(0xFF171717),
+    raised = Color(0xFF222222),
+    hover = Color(0xFF252525),
+    selected = Color(0x0FFFFFFF),
+    border = Color(0x12FFFFFF),
+    input = Color(0xFF171717),
+    fg = Color(0xFFFAFAFA),
+    muted = Color(0xFFACACAC),
+    dim = Color(0xFF8F8F8F),
+    accent = Color(0xFF3276F2),
+    accentText = Color(0xFFACACAC),
+    ring = Color(0xFF3276F2),
+    working = Color(0xFFEAB308),
+    blocked = Color(0xFFF97316),
+    attentionWord = Color(0xFFFDBA74),
+    done = Color(0xFF10B981),
     violet = Color(0xFFC084FC),
-    error = Color(0xFFF87171),
+    error = Color(0xFFFF6568),
     errorSurface = Color(0xFF3A1518),
+    termBg = 0xFF08090B.toInt(),
+    termFg = 0xFFF3F4F6.toInt(),
     ansi = longArrayOf(
         0xFF1C1D24, 0xFFF87171, 0xFF34D399, 0xFFFBBF24, 0xFF60A5FA, 0xFFC084FC, 0xFF22D3EE, 0xFFD4D4D8,
         0xFF71717A, 0xFFFCA5A5, 0xFF6EE7B7, 0xFFFCD34D, 0xFF93C5FD, 0xFFD8B4FE, 0xFF67E8F9, 0xFFF4F4F5,
@@ -173,25 +176,28 @@ private val DarkPalette = KeepPalette(
 private val LightPalette = KeepPalette(
     isLight = true,
     canvas = Color(0xFFFFFFFF),
-    chrome = Color(0xFFF2F4F8),
+    chrome = Color(0xFFFFFFFF),
     popover = Color(0xFFFFFFFF),
-    raised = Color(0xFFE6EAF1),
-    hover = Color(0xFFDDE3ED),
-    selected = Color(0xFFD5E2F7),
-    border = Color(0xFFDDE2EC),
-    input = Color(0xFFE6EAF1),
-    fg = Color(0xFF111827),
-    muted = Color(0xFF4B5563),
-    dim = Color(0xFF525965),
-    accent = Color(0xFF1D4ED8),
-    accentText = Color(0xFF1D4ED8),
-    ring = Color(0xFF1D4ED8),
-    working = Color(0xFF0369A1),
-    blocked = Color(0xFF92400E),
-    done = Color(0xFF065F46),
+    raised = Color(0xFFF5F5F5),
+    hover = Color(0xFFF2F2F2),
+    selected = Color(0x0D000000),
+    border = Color(0x14000000),
+    input = Color(0xFFFFFFFF),
+    fg = Color(0xFF0A0A0A),
+    muted = Color(0xFF525252),
+    dim = Color(0xFF696969),
+    accent = Color(0xFF225BE3),
+    accentText = Color(0xFF525252),
+    ring = Color(0xFF225BE3),
+    working = Color(0xFFA16207),
+    blocked = Color(0xFF9A3412),
+    attentionWord = Color(0xFF9A3412),
+    done = Color(0xFF147638),
     violet = Color(0xFF7E22CE),
     error = Color(0xFFB91C1C),
     errorSurface = Color(0xFFF6E2E2),
+    termBg = 0xFFFFFFFF.toInt(),
+    termFg = 0xFF111827.toInt(),
     ansi = longArrayOf(
         0xFF18181B, 0xFFDC2626, 0xFF15803D, 0xFFB45309, 0xFF2563EB, 0xFF7C3AED, 0xFF0891B2, 0xFF52525B,
         0xFF71717A, 0xFFEF4444, 0xFF16A34A, 0xFFD97706, 0xFF3B82F6, 0xFF8B5CF6, 0xFF06B6D4, 0xFF18181B,
@@ -206,16 +212,6 @@ val Mono = FontFamily(
 
 /** Terminal output shown in Compose (preview, copy sheet): same fallback chain as the canvas. */
 val TermMono: FontFamily by lazy { FontFamily(androidx.compose.ui.text.font.Typeface(TermFonts.regular)) }
-
-/** Status color for a session row, matching the desktop sidebar. */
-fun statusColor(s: Session): Color = when {
-    s.attention == Attention.Failed -> K.error
-    s.attention == Attention.PlanReady -> K.violet
-    s.attention.needsYou -> K.blocked
-    s.working -> K.working
-    s.activity == "completed" -> K.done
-    else -> K.idle
-}
 
 @Composable
 fun statusLabel(s: Session): String = stringResource(

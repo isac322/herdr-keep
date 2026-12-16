@@ -34,7 +34,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Keyboard
@@ -44,10 +43,9 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.outlined.ViewSidebar
+import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -55,7 +53,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -63,13 +60,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -88,8 +83,6 @@ import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.notify.WatchService
 import io.github.isac322.keep.ui.keybar.KeyBarConfig
 import io.github.isac322.keep.ui.keybar.KeyBarEditorScreen
-import io.github.isac322.keep.ui.sidebar.SidebarWidth
-import kotlin.math.roundToInt
 
 @Composable
 internal fun SettingsScreen(
@@ -107,7 +100,7 @@ internal fun SettingsScreen(
     val motion = LocalKeepMotion.current
 
     BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
-        val expanded = maxWidth >= 700.dp
+        val expanded = maxWidth >= 600.dp
         val backToList: () -> Unit = { onSelect(null) }
         BackHandler(enabled = routeActive, onBack = if (!expanded && selected != null) backToList else onBack)
 
@@ -211,7 +204,7 @@ private fun SettingsPane(
 }
 
 internal enum class SettingsCategory(@StringRes val title: Int, val icon: ImageVector, val hasOwnScreen: Boolean = false) {
-    Sidebar(R.string.st_sidebar, Icons.Outlined.ViewSidebar),
+    Sidebar(R.string.st_sidebar, Icons.AutoMirrored.Outlined.ViewSidebar),
     Emphasis(R.string.st_emphasis, Icons.Filled.Tune),
     Appearance(R.string.st_appearance_language, Icons.Filled.Palette),
     Terminal(R.string.st_terminal, Icons.Filled.Terminal),
@@ -232,26 +225,15 @@ private enum class SettingsSection(@StringRes val title: Int, vararg val categor
 
 @Composable
 private fun SettingsCategory.summary(app: KeepApp, settings: Settings, version: String): String = when (this) {
-    SettingsCategory.Sidebar -> {
-        val preset = SidebarPreset.entries.firstOrNull { it.matches(settings) }
-        stringResource(
-            R.string.st_summary_pair,
-            stringResource(preset?.title ?: R.string.st_summary_custom),
-            stringResource(if (settings.sidebarThreadSortOrder == "created_at") R.string.st_created else R.string.st_activity),
-        )
-    }
-    SettingsCategory.Emphasis -> {
-        val selection = when (settings.uxSelectionStyle) {
-            "surface" -> R.string.st_surface
-            "ring" -> R.string.st_ring
-            else -> R.string.st_bar
-        }
-        stringResource(
-            R.string.st_summary_pair,
-            stringResource(if (settings.uxCompactRows) R.string.st_compact else R.string.st_summary_standard_rows),
-            stringResource(R.string.st_summary_selection, stringResource(selection)),
-        )
-    }
+    SettingsCategory.Sidebar -> stringResource(R.string.st_summary_pair,
+        stringResource(if (settings.boringSidebarEnabled) R.string.j_by_project else R.string.j_by_status),
+        stringResource(if (settings.sidebarThreadSortOrder == "created_at") R.string.st_created else R.string.st_activity),
+    )
+    SettingsCategory.Emphasis -> stringResource(when (settings.subtabsPlacement) {
+        "header" -> R.string.st_header
+        "overlay" -> R.string.st_overlay
+        else -> R.string.st_auto
+    })
     SettingsCategory.Appearance -> {
         val theme = when (settings.appearance) {
             "dark" -> R.string.st_dark
@@ -341,27 +323,6 @@ private fun SettingsDetail(
 
 @Composable
 private fun SidebarSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
-    SettingsCard(R.string.st_presets, R.string.st_presets_desc) {
-        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (preset in SidebarPreset.entries) {
-                val selected = preset.matches(settings)
-                Row(
-                    Modifier.fillMaxWidth().background(if (selected) K.selected else K.input)
-                        .border(1.dp, if (selected) K.ring else K.border)
-                        .selectable(selected, role = Role.RadioButton) { update(preset::applyTo) }
-                        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(stringResource(preset.title), color = K.fg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text(stringResource(preset.description), color = K.muted, fontSize = 12.sp)
-                    }
-                    if (selected) Icon(Icons.Default.Check, contentDescription = null, tint = K.accentText)
-                }
-            }
-        }
-    }
-
     SettingsCard(R.string.st_organization, R.string.st_organization_desc) {
         Toggle(R.string.st_group_projects, R.string.st_group_projects_desc, settings.boringSidebarEnabled) { value ->
             update { it.copy(boringSidebarEnabled = value) }
@@ -369,12 +330,6 @@ private fun SidebarSettings(settings: Settings, update: ((Settings) -> Settings)
         Choice(R.string.st_group_by, R.string.st_group_by_desc, settings.sidebarProjectGroupingMode,
             "repository" to R.string.st_repository, "repository_path" to R.string.st_repo_path, "separate" to R.string.st_separate,
         ) { value -> update { it.copy(sidebarProjectGroupingMode = value) } }
-        Toggle(R.string.st_two_line, R.string.st_two_line_desc, settings.boringSidebarMultilineRows) { value ->
-            update { it.copy(boringSidebarMultilineRows = value) }
-        }
-        Toggle(R.string.st_working_shelf, R.string.st_working_shelf_desc, settings.sidebarWorkingShelfEnabled) { value ->
-            update { it.copy(sidebarWorkingShelfEnabled = value) }
-        }
         Choice(R.string.st_sort_by, R.string.st_sort_by_desc, settings.sidebarThreadSortOrder,
             "updated_at" to R.string.st_activity, "created_at" to R.string.st_created,
         ) { value -> update { it.copy(sidebarThreadSortOrder = value) } }
@@ -386,22 +341,10 @@ private fun SidebarSettings(settings: Settings, update: ((Settings) -> Settings)
 
 @Composable
 private fun EmphasisSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
-    SettingsCard(R.string.st_emphasis, R.string.st_emphasis_desc) {
-        Toggle(R.string.st_group_attention, R.string.st_group_attention_desc, settings.uxGroupAttention) { value ->
-            update { it.copy(uxGroupAttention = value) }
-        }
-        Toggle(R.string.st_highlight, R.string.st_highlight_desc, settings.uxHighlightNeedsYou) { value ->
-            update { it.copy(uxHighlightNeedsYou = value) }
-        }
-        Choice(R.string.st_selection, R.string.st_selection_desc, settings.uxSelectionStyle,
-            "rail" to R.string.st_bar, "surface" to R.string.st_surface, "ring" to R.string.st_ring,
-        ) { value -> update { it.copy(uxSelectionStyle = value) } }
-        Toggle(R.string.st_compact, R.string.st_compact_desc, settings.uxCompactRows) { value ->
-            update { it.copy(uxCompactRows = value) }
-        }
-        Toggle(R.string.st_quiet, R.string.st_quiet_desc, settings.uxQuietChrome) { value ->
-            update { it.copy(uxQuietChrome = value) }
-        }
+    SettingsCard {
+        Choice(R.string.st_subtabs, R.string.st_subtabs_desc, settings.subtabsPlacement,
+            "auto" to R.string.st_auto, "header" to R.string.st_header, "overlay" to R.string.st_overlay,
+        ) { value -> update { it.copy(subtabsPlacement = value) } }
     }
 }
 
@@ -421,9 +364,6 @@ private fun AppearanceSettings(settings: Settings, update: ((Settings) -> Settin
         Toggle(R.string.st_project_icons, R.string.st_project_icons_desc, settings.showRepoFavicons) { value ->
             update { it.copy(showRepoFavicons = value) }
         }
-        Choice(R.string.st_subtabs, R.string.st_subtabs_desc, settings.subtabsPlacement,
-            "auto" to R.string.st_auto, "header" to R.string.st_header, "overlay" to R.string.st_overlay,
-        ) { value -> update { it.copy(subtabsPlacement = value) } }
     }
 }
 
@@ -458,35 +398,6 @@ private fun TerminalSettings(settings: Settings, update: ((Settings) -> Settings
                 enabled = settings.fontSizeSp < 22f,
             ) { Icon(Icons.Default.Add, stringResource(R.string.st_larger_text)) }
         }
-        SidebarWidthSetting(settings.sidebarWidthDp) { width -> update { it.copy(sidebarWidthDp = width) } }
-    }
-}
-
-@Composable
-private fun SidebarWidthSetting(saved: Int?, onChange: (Int?) -> Unit) {
-    val title = stringResource(R.string.st_sidebar_width)
-    val windowWidth = LocalConfiguration.current.screenWidthDp.toFloat()
-    val range = SidebarWidth.MIN_DP..SidebarWidth.MAX_DP
-    val width = (saved ?: SidebarWidth.default(windowWidth)).coerceIn(range)
-    var draft by remember(saved) { mutableStateOf<Int?>(null) }
-    Column {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(title, color = K.fg, fontSize = 14.sp, modifier = Modifier.weight(1f))
-            Text(stringResource(R.string.st_dp, draft ?: width), color = K.muted, fontSize = 13.sp)
-        }
-        Slider(
-            value = (draft ?: width).toFloat(),
-            onValueChange = { draft = it.roundToInt() },
-            onValueChangeFinished = {
-                draft?.let { if (it != width) onChange(it) }
-                draft = null
-            },
-            valueRange = range.first.toFloat()..range.last.toFloat(),
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
-        )
-        KButton(stringResource(R.string.st_reset_default), { draft = null; onChange(null) },
-            modifier = Modifier.heightIn(min = 48.dp), tone = Tone.Quiet, enabled = saved != null,
-        )
     }
 }
 
@@ -591,38 +502,4 @@ private fun Destination(category: SettingsCategory, summary: String, active: Boo
         }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = K.dim, modifier = Modifier.size(16.dp))
     }
-}
-
-private enum class SidebarPreset(
-    @StringRes val title: Int,
-    @StringRes val description: Int,
-    private val groupAttention: Boolean,
-    private val highlightNeedsYou: Boolean,
-    private val workingShelf: Boolean,
-    private val groupProjects: Boolean,
-    private val twoLine: Boolean,
-    private val compactRows: Boolean,
-    private val quietIcons: Boolean,
-    private val selectionStyle: String,
-) {
-    FocusedInbox(R.string.st_preset_inbox, R.string.st_preset_inbox_desc, true, true, true, false, false, false, false, "rail"),
-    ByProject(R.string.st_preset_projects, R.string.st_preset_projects_desc, true, true, false, true, true, false, false, "surface"),
-    MinimalCompact(R.string.st_preset_compact, R.string.st_preset_compact_desc, false, false, true, true, false, true, true, "rail");
-
-    fun matches(settings: Settings): Boolean =
-        settings.uxGroupAttention == groupAttention && settings.uxHighlightNeedsYou == highlightNeedsYou &&
-            settings.sidebarWorkingShelfEnabled == workingShelf && settings.boringSidebarEnabled == groupProjects &&
-            settings.boringSidebarMultilineRows == twoLine && settings.uxCompactRows == compactRows &&
-            settings.uxQuietChrome == quietIcons && settings.uxSelectionStyle == selectionStyle
-
-    fun applyTo(settings: Settings): Settings = settings.copy(
-        uxGroupAttention = groupAttention,
-        uxHighlightNeedsYou = highlightNeedsYou,
-        sidebarWorkingShelfEnabled = workingShelf,
-        boringSidebarEnabled = groupProjects,
-        boringSidebarMultilineRows = twoLine,
-        uxCompactRows = compactRows,
-        uxQuietChrome = quietIcons,
-        uxSelectionStyle = selectionStyle,
-    )
 }

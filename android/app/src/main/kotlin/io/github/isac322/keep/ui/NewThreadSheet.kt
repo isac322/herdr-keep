@@ -18,11 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -38,7 +34,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,7 +44,6 @@ import io.github.isac322.keep.data.NewThreadFailure
 import io.github.isac322.keep.data.Project
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewThreadSheet(
     app: KeepApp,
@@ -95,10 +89,8 @@ fun NewThreadSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = K.popover, sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded))) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Text(stringResource(R.string.nt_title), color = K.fg, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(16.dp))
+    ThreadSheet(onDismiss, stringResource(R.string.nt_title), dismissible = !busy) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             if (routes.isEmpty()) {
                 Text(stringResource(R.string.nt_no_machine), color = K.muted)
                 Spacer(Modifier.height(32.dp))

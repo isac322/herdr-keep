@@ -1,12 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ss_back">뒤로</string>
     <string name="ss_toggle_sidebar">사이드바 토글</string>
-    <string name="ss_show_sidebar">사이드바 보이기</string>
-    <string name="ss_previous_thread">이전 스레드</string>
-    <string name="ss_next_thread">다음 스레드</string>
-    <string name="ss_resize_width">%1$d dp</string>
-    <string name="ss_resize_columns">%1$d dp · 약 %2$d열</string>
     <string name="ss_pick_thread">스레드를 선택하세요</string>
     <string name="ss_waiting_thread">스레드를 기다리는 중…</string>
     <string name="ss_starting_thread">스레드 시작 중…</string>
