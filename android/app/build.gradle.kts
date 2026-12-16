@@ -22,8 +22,8 @@ android {
         applicationId = "io.github.isac322.keep"
         minSdk = 29
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.7.0"
+        versionCode = 8
+        versionName = "0.8.0-kbtrial"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }

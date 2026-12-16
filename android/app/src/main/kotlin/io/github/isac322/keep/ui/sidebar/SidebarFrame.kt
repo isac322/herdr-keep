@@ -49,6 +49,8 @@ import kotlin.math.roundToInt
 internal class ListGestureTarget {
     var bounds: Rect? = null
     var view: TerminalCanvasView? = null
+    /** A key bar overlay owns the current pointer (ring slide, d-pad or joystick drag). */
+    var keyBarClaimsPointer = false
 }
 internal val LocalListGestureTarget = staticCompositionLocalOf<ListGestureTarget?> { null }
 
@@ -256,6 +258,10 @@ internal fun ThreadListFrame(
                                     }
                                     if (terminal?.longPressStarted == true) {
                                         if (isDrag) swipeReason = "long_press"
+                                        break
+                                    }
+                                    if (target.keyBarClaimsPointer) {
+                                        if (isDrag) swipeReason = "key_bar"
                                         break
                                     }
                                     val delta = change.position - down.position

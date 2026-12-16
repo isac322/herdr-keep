@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbr_open">Open key ring</string>
+    <string name="kbr_close">Close key ring</string>
+    <string name="kbr_pad">Arrow pad (drag farther to speed up)</string>
+    <string name="kbr_next_page">Next key ring page</string>
+    <string name="kbr_locked">Locked</string>
+    <string name="kbr_once">On for next key</string>
+    <string name="kbr_lock">Lock modifier</string>
+    <string name="kbr_unlock">Unlock modifier</string>
+</resources>

@@ -1,5 +1,9 @@
 package io.github.isac322.keep.ui.keybar
 
+import androidx.compose.material3.RadioButton
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.graphics.Color
+
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -176,6 +180,7 @@ fun KeyBarEditorScreen(
         }
         Divider()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list) {
+            item { KeyBarStylePicker(app) }
             item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(R.string.kb_rows), color = K.muted, style = MaterialTheme.typography.labelMedium)
@@ -524,4 +529,40 @@ private fun EditorIcon(icon: ImageVector, label: String, enabled: Boolean = true
     ) {
         Icon(icon, null, tint = if (enabled) K.muted else K.border, modifier = Modifier.size(20.dp))
     }
+}
+
+@Composable
+private fun KeyBarStylePicker(app: KeepApp) {
+    val settings by app.store.settings.collectAsState()
+    val selected = KeyBarStyle.of(settings.keyBarStyle)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.kb_layout), color = K.muted, style = MaterialTheme.typography.labelMedium)
+        Column(Modifier.fillMaxWidth().selectableGroup()) {
+            for (style in KeyBarStyle.entries) {
+                val (title, desc) = when (style) {
+                    KeyBarStyle.Current -> R.string.kb_layout_current to R.string.kb_layout_current_desc
+                    KeyBarStyle.Grid -> R.string.kb_layout_grid to R.string.kb_layout_grid_desc
+                    KeyBarStyle.Ring -> R.string.kb_layout_ring to R.string.kb_layout_ring_desc
+                    KeyBarStyle.Pills -> R.string.kb_layout_pills to R.string.kb_layout_pills_desc
+                    KeyBarStyle.Rail -> R.string.kb_layout_rail to R.string.kb_layout_rail_desc
+                }
+                val on = style == selected
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                        .selectable(on, role = Role.RadioButton) { app.store.updateSettings { it.copy(keyBarStyle = style.id) } }
+                        .background(if (on) K.selected else Color.Transparent)
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    RadioButton(selected = on, onClick = null)
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(title), color = if (on) K.accentText else K.fg, style = MaterialTheme.typography.bodyLarge)
+                        Text(stringResource(desc), color = K.muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+    Divider()
 }

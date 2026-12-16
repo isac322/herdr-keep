@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbr_open">키 링 열기</string>
+    <string name="kbr_close">키 링 닫기</string>
+    <string name="kbr_pad">방향 패드 (멀리 밀면 빨라짐)</string>
+    <string name="kbr_next_page">키 링 다음 페이지</string>
+    <string name="kbr_locked">잠김</string>
+    <string name="kbr_once">다음 키에만 적용</string>
+    <string name="kbr_lock">보조 키 잠그기</string>
+    <string name="kbr_unlock">보조 키 잠금 해제</string>
+</resources>

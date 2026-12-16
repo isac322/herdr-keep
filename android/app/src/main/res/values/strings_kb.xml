@@ -92,4 +92,15 @@
     <string name="kb_label">Key label (optional)</string>
     <string name="kb_cancel">Cancel</string>
     <string name="kb_add">Add</string>
+    <string name="kb_layout">Key bar layout (trial)</string>
+    <string name="kb_layout_current">Current</string>
+    <string name="kb_layout_current_desc">A key row above the input while the keyboard is up.</string>
+    <string name="kb_layout_grid">A · Swipe grid</string>
+    <string name="kb_layout_grid_desc">Termux style. Swipe a key up for its second key; swipe the row left for a text page.</string>
+    <string name="kb_layout_ring">B · Zen ring</string>
+    <string name="kb_layout_ring_desc">No bar. Double-tap and hold the terminal or the handle, then slide to a key.</string>
+    <string name="kb_layout_pills">C · State pills</string>
+    <string name="kb_layout_pills_desc">Orca style. An always-on row whose keys change while a thread waits for approval.</string>
+    <string name="kb_layout_rail">D · Rail / joystick</string>
+    <string name="kb_layout_rail_desc">Unfolded: a key column right of the terminal. Folded: a floating joystick.</string>
 </resources>

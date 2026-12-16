@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbp_shortcuts">단축키</string>
+    <string name="kbp_close_shortcuts">단축키 닫기</string>
+    <string name="kbp_pad">방향 패드</string>
+    <string name="kbp_show_pad">방향 패드 열기</string>
+    <string name="kbp_hide_pad">방향 패드 닫기</string>
+    <string name="kbp_move_pad">방향 패드 이동</string>
+    <string name="kbp_reset_pad">위치 초기화</string>
+    <string name="kbp_ctrl_off">꺼짐</string>
+    <string name="kbp_ctrl_once">다음 키에 적용</string>
+    <string name="kbp_ctrl_locked">잠김</string>
+</resources>

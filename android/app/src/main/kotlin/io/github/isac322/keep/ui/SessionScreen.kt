@@ -115,7 +115,17 @@ import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalController
 import io.github.isac322.keep.term.TerminalRange
-import io.github.isac322.keep.ui.keybar.KeyBar
+import io.github.isac322.keep.ui.keybar.KeyBarContext
+import io.github.isac322.keep.ui.keybar.KeyBarLayoutSpec
+import io.github.isac322.keep.ui.keybar.KeyBarShared
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import io.github.isac322.keep.ui.keybar.KeyBarStyle
+import io.github.isac322.keep.ui.keybar.spec
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalConfiguration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -191,6 +201,7 @@ internal fun SessionScreen(
     }
 
     var terminalFocused by remember { mutableStateOf(false) }
+    var inputFocused by remember { mutableStateOf(false) }
     LaunchedEffect(childAddress, tabs) {
         if (childAddress != null) {
             val wanted = tabs.indexOfFirst { it.child?.address == childAddress || it.address == hub.address(session, childAddress) }
@@ -240,12 +251,29 @@ internal fun SessionScreen(
         // Keep one input row and at least a cursor row on the cover display.
         val showKeyBar = maxHeight >= (if (tabs.size > 1) 188.dp else 160.dp)
         val compactInput = ime && maxHeight < 232.dp
+        val keySpec = remember(settings.keyBarStyle) { KeyBarStyle.of(settings.keyBarStyle).spec() }
+        val wide = LocalConfiguration.current.screenWidthDp >= 600
+        // The input row registers its image picker here so overlay layouts can reach it too.
+        val attachImage = remember { arrayOf<() -> Unit>({}) }
+        val focusInput = remember { arrayOf<() -> Unit>({}) }
+        val keyShared = remember(controller) { KeyBarShared() }
+        val keyCtx = controller?.let {
+            KeyBarContext(
+                c = it, settings = settings, wide = wide, ime = ime, barFits = showKeyBar,
+                focused = inputFocused || terminalFocused,
+                approval = session.attention == Attention.Approval || session.attention == Attention.Input,
+                onAttachImage = { attachImage[0]() }, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast,
+                shared = keyShared,
+                onRequestInputFocus = { focusInput[0]() },
+            )
+        }
         Column(Modifier.fillMaxSize()) {
             header({ SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) { tabIndex = it } }, tabs.size > 1)
 
             val gestureTarget = LocalListGestureTarget.current
             DisposableEffect(gestureTarget) { onDispose { gestureTarget?.bounds = null } }
-            Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }) {
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.weight(1f).fillMaxHeight().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }) {
                 if (controller != null) {
                     // One view per attached terminal: its input sink is bound at creation.
                     key(controller) {
@@ -266,12 +294,16 @@ internal fun SessionScreen(
                 ) { dormant ->
                     if (dormant) DormantCard(app, session, toast, active = session.unloaded)
                 }
+                if (keyCtx != null && !session.unloaded) with(keySpec) { TerminalOverlay(keyCtx) }
             }
-            if (controller != null) {
+            if (keyCtx != null && !session.unloaded) keySpec.TerminalTrailing(keyCtx)
+            }
+            if (controller != null && keyCtx != null) {
                 key(controller.address) {
-                    Column(Modifier.fillMaxWidth()) {
-                        SessionInput(controller, conn, settings, ime && showKeyBar, terminalFocused, compactInput,
-                            onEdit = { onEditKeyBar(sessionWidth) }, toast = toast)
+                    // Focus anywhere in the key row or the input counts, so a layout's own field keeps its row up.
+                    Column(Modifier.fillMaxWidth().onFocusChanged { inputFocused = it.hasFocus }.focusGroup()) {
+                        SessionInput(controller, conn, keySpec, keyCtx, compactInput,
+                            registerAttach = { attachImage[0] = it }, registerFocus = { focusInput[0] = it })
                     }
                 }
             }
@@ -429,13 +461,14 @@ private fun TerminalBanner(text: String?, color: Color) {
 private fun SessionInput(
     c: TerminalController,
     conn: MachineConn,
-    settings: Settings,
-    showKeys: Boolean,
-    terminalFocused: Boolean,
+    keySpec: KeyBarLayoutSpec,
+    keyCtx: KeyBarContext,
     compact: Boolean,
-    onEdit: () -> Unit,
-    toast: (String) -> Unit,
+    registerAttach: (() -> Unit) -> Unit,
+    registerFocus: (() -> Unit) -> Unit,
 ) {
+    val fieldFocus = remember { FocusRequester() }
+    val toast = keyCtx.toast
     // Not saveable: the terminal line already holds what was typed, so a new view starts a new run.
     val state = remember(c) { TextFieldState() }
     val hasMessage = state.text.isNotEmpty()
@@ -481,12 +514,16 @@ private fun SessionInput(
         }
     }
     val attachImage = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-    var inputFocused by remember { mutableStateOf(false) }
-    if (showKeys && (inputFocused || terminalFocused)) KeyBar(c, settings, onAttachImage = attachImage, onEdit = onEdit, toast = toast)
+    SideEffect {
+        registerAttach(attachImage)
+        registerFocus { runCatching { fieldFocus.requestFocus() } }
+    }
+    keySpec.AboveInput(keyCtx)
     Row(
         Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 2.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
+        keySpec.InputLeading(keyCtx)
         ChromeButton(Icons.Default.AddPhotoAlternate, stringResource(R.string.ss_attach_image), attachImage, tint = K.muted)
         val messageLabel = stringResource(R.string.ss_message)
         BasicTextField(
@@ -506,7 +543,7 @@ private fun SessionInput(
                 .background(K.input)
                 .border(1.dp, K.border)
                 .heightIn(min = 44.dp)
-                .onFocusChanged { inputFocused = it.isFocused }
+                .focusRequester(fieldFocus)
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     when (event.key) {

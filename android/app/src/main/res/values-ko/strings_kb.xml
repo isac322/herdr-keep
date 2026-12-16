@@ -92,4 +92,15 @@
     <string name="kb_label">키 이름 (선택 사항)</string>
     <string name="kb_cancel">취소</string>
     <string name="kb_add">추가</string>
+    <string name="kb_layout">키 바 배치 (테스트)</string>
+    <string name="kb_layout_current">현재</string>
+    <string name="kb_layout_current_desc">키보드가 올라와 있을 때 입력칸 위에 키 한 줄을 표시합니다.</string>
+    <string name="kb_layout_grid">A · 스와이프 그리드</string>
+    <string name="kb_layout_grid_desc">Termux 방식. 키를 위로 밀면 보조 키, 줄을 왼쪽으로 밀면 텍스트 페이지가 나옵니다.</string>
+    <string name="kb_layout_ring">B · 젠 링</string>
+    <string name="kb_layout_ring_desc">바가 없습니다. 터미널이나 손잡이를 두 번 누른 채로 키까지 밀어서 놓습니다.</string>
+    <string name="kb_layout_pills">C · 상태 알약</string>
+    <string name="kb_layout_pills_desc">Orca 방식. 항상 보이는 줄이며, 승인 대기 중에는 키가 바뀝니다.</string>
+    <string name="kb_layout_rail">D · 레일 / 조이스틱</string>
+    <string name="kb_layout_rail_desc">펼침에서는 터미널 오른쪽 키 열, 접힘에서는 떠 있는 조이스틱입니다.</string>
 </resources>

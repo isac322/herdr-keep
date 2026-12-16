@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbd_joystick">조이스틱, Enter</string>
+    <string name="kbd_grip">조이스틱 옮기기</string>
+    <string name="kbd_hold_ctrl">Ctrl 모드 바꾸기</string>
+    <string name="kbd_hold_modifier">보조 키 잠금 전환</string>
+    <string name="kbd_locked">잠김</string>
+    <string name="kbd_top_left">왼쪽 위</string>
+    <string name="kbd_top_right">오른쪽 위</string>
+    <string name="kbd_bottom_left">왼쪽 아래</string>
+    <string name="kbd_bottom_right">오른쪽 아래</string>
+</resources>

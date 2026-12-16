@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kbp_shortcuts">Shortcuts</string>
+    <string name="kbp_close_shortcuts">Close shortcuts</string>
+    <string name="kbp_pad">Direction pad</string>
+    <string name="kbp_show_pad">Show direction pad</string>
+    <string name="kbp_hide_pad">Hide direction pad</string>
+    <string name="kbp_move_pad">Move direction pad</string>
+    <string name="kbp_reset_pad">Reset position</string>
+    <string name="kbp_ctrl_off">Off</string>
+    <string name="kbp_ctrl_once">Next key</string>
+    <string name="kbp_ctrl_locked">Locked</string>
+</resources>

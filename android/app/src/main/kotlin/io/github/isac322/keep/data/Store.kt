@@ -68,6 +68,8 @@ data class Settings(
      * Kept raw so a bad key bar can never fail decoding the whole settings file.
      */
     val keyBar: kotlinx.serialization.json.JsonElement? = null,
+    /** Key bar layout under trial: current | grid | ring | pills | rail. */
+    val keyBarStyle: String = "current",
     /** Palette overrides keyed by herdr-core identity, independent of the SSH connection. */
     val machineColors: Map<String, Int> = emptyMap(),
 )

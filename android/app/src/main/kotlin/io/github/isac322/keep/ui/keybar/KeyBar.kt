@@ -98,7 +98,7 @@ fun KeyBar(c: TerminalController, settings: Settings, onAttachImage: () -> Unit,
     }
 }
 
-private fun TerminalController.dispatchKeyBarAction(
+internal fun TerminalController.dispatchKeyBarAction(
     action: KeyBarAction,
     context: Context,
     onAttachImage: () -> Unit,
