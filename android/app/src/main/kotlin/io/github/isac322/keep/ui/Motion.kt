@@ -44,14 +44,16 @@ internal class KeepMotion(val reduced: Boolean) {
     fun <T> timing(duration: Int, easing: Easing = StandardEasing, delay: Int = 0): FiniteAnimationSpec<T> =
         if (reduced) snap() else tween(durationMillis = duration, delayMillis = delay, easing = easing)
 
-    private val itemEnter = timing<Float>(EnterMillis, EmphasizedDecelerate)
+    private val itemEnter = timing<Float>(150, EmphasizedDecelerate)
+    private val itemExit = timing<Float>(150, EmphasizedAccelerate)
     val exitAlpha = timing<Float>(ExitMillis, EmphasizedAccelerate)
     val standardColor = timing<Color>(StandardMillis)
-    val placement: FiniteAnimationSpec<IntOffset> =
-        if (reduced) snap() else spring(dampingRatio = 0.8f, stiffness = 380f)
+    val placement: FiniteAnimationSpec<IntOffset> = spatial()
+    fun <T> spatial(): FiniteAnimationSpec<T> =
+        if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 700f)
 
     fun item(scope: LazyItemScope): Modifier = with(scope) {
-        Modifier.animateItem(fadeInSpec = itemEnter, placementSpec = placement, fadeOutSpec = exitAlpha)
+        Modifier.animateItem(fadeInSpec = itemEnter, placementSpec = placement, fadeOutSpec = itemExit)
     }
 
     val fadeThroughEnter = fadeIn(timing(FadeThroughInMillis, EmphasizedDecelerate, FadeThroughOutMillis))
@@ -80,14 +82,17 @@ internal val LocalKeepMotion = compositionLocalOf { StandardKeepMotion }
 @Composable
 internal fun rememberKeepMotion(): KeepMotion {
     val resolver = LocalContext.current.contentResolver
-    fun reduced() = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    val scales = remember {
+        listOf(Settings.Global.ANIMATOR_DURATION_SCALE, Settings.Global.TRANSITION_ANIMATION_SCALE,
+            Settings.Global.WINDOW_ANIMATION_SCALE)
+    }
+    fun reduced() = scales.any { Settings.Global.getFloat(resolver, it, 1f) == 0f }
     var reduceMotion by remember(resolver) { mutableStateOf(reduced()) }
     DisposableEffect(resolver) {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) { reduceMotion = reduced() }
         }
-        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
-        resolver.registerContentObserver(uri, false, observer)
+        for (scale in scales) resolver.registerContentObserver(Settings.Global.getUriFor(scale), false, observer)
         reduceMotion = reduced()
         onDispose { resolver.unregisterContentObserver(observer) }
     }

@@ -4,74 +4,101 @@ import io.github.isac322.keep.data.Attention
 import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Shelf
 
-internal enum class ThreadGroup { NeedsYou, Working, EverythingElse }
-
-internal enum class ThreadMark(val group: ThreadGroup = ThreadGroup.EverythingElse) {
-    Approval(ThreadGroup.NeedsYou), Input(ThreadGroup.NeedsYou), Plan(ThreadGroup.NeedsYou),
-    Failed(ThreadGroup.NeedsYou), Helper(ThreadGroup.NeedsYou), Woke(ThreadGroup.NeedsYou),
-    Working(ThreadGroup.Working), ChildWorking(ThreadGroup.Working), Handoff(ThreadGroup.Working),
-    Dormant, Done, Idle;
-
-    val needsYou get() = group == ThreadGroup.NeedsYou
+internal enum class ThreadMark(val needsYou: Boolean = false) {
+    Approval(true), Input(true), Plan(true), Failed(true), Woke(true), Working, Dormant, Done, Idle,
 }
+
+private fun Session.elevatedAttention(): Attention = primaryAttention?.takeIf { it.elevatesInActive }
+    ?.let { Attention.of(it.kind) } ?: Attention.None
 
 internal fun threadMark(s: Session): ThreadMark {
-    if (s.shelf == Shelf.Snoozed || s.shelf == Shelf.Settled || s.shelf == Shelf.Archived || s.unloaded) {
+    if (s.unloaded || s.shelf == Shelf.Snoozed || s.shelf == Shelf.Settled || s.shelf == Shelf.Archived) {
         return ThreadMark.Dormant
     }
-    return when {
-        s.attention == Attention.Approval && s.primaryAttention?.source != "child" -> ThreadMark.Approval
-        s.attention == Attention.Input && s.primaryAttention?.source != "child" -> ThreadMark.Input
-        s.attention == Attention.PlanReady -> ThreadMark.Plan
-        s.attention == Attention.Failed || s.childrenFailed > 0 || s.recentChildFailure -> ThreadMark.Failed
-        s.childrenAttention > 0 || s.attention == Attention.Approval || s.attention == Attention.Input -> ThreadMark.Helper
-        s.attention == Attention.Woke -> ThreadMark.Woke
-        s.handoffProgress != null -> ThreadMark.Handoff
-        s.ownActivity == "working" || (s.working && s.childrenWorking == 0) -> ThreadMark.Working
-        s.childrenWorking > 0 -> ThreadMark.ChildWorking
-        s.unread || s.activity == "completed" -> ThreadMark.Done
-        else -> ThreadMark.Idle
+    return when (s.elevatedAttention()) {
+        Attention.Approval -> ThreadMark.Approval
+        Attention.Input -> ThreadMark.Input
+        Attention.PlanReady -> ThreadMark.Plan
+        Attention.Failed -> ThreadMark.Failed
+        Attention.Woke -> ThreadMark.Woke
+        Attention.None -> when {
+            s.working -> ThreadMark.Working
+            s.unread -> ThreadMark.Done
+            else -> ThreadMark.Idle
+        }
     }
 }
 
-internal fun orderThreads(sessions: List<Session>, byCreated: Boolean): List<Session> = sessions.asSequence()
-    .filter { it.shelf != Shelf.Archived }
-    .sortedWith(compareBy<Session> { threadMark(it).group }
-        .thenByDescending { it.shelf == Shelf.Pinned }
-        .thenByDescending { if (byCreated) it.createdAt else it.lastActivityAt })
-    .toList()
+internal data class SidebarBuckets<T>(
+    val pinned: List<T>, val active: List<T>, val working: List<T>, val snoozed: List<T>, val settled: List<T>,
+) {
+    val needsFocus get() = pinned.size + active.size
+}
 
-internal fun shortName(title: String): String {
-    val name = title.trimStart()
-    if (name.isEmpty()) return name
-    val count = if (Character.UnicodeScript.of(name.codePointAt(0)) == Character.UnicodeScript.HANGUL) 2 else 4
-    return name.substring(0, name.offsetByCodePoints(0, minOf(count, name.codePointCount(0, name.length))))
+internal fun <T> bucketThreads(
+    rows: List<T>, pendingDeletes: Set<String>, sortByCreated: Boolean, sessionOf: (T) -> Session,
+): SidebarBuckets<T> {
+    val pinned = mutableListOf<T>()
+    val active = mutableListOf<T>()
+    val working = mutableListOf<T>()
+    val snoozed = mutableListOf<T>()
+    val settled = mutableListOf<T>()
+    for (row in rows) {
+        val session = sessionOf(row)
+        if (session.key in pendingDeletes) continue
+        when (session.shelf) {
+            Shelf.Pinned -> pinned += row
+            Shelf.Active -> if (session.working && session.elevatedAttention() == Attention.None) working += row else active += row
+            Shelf.Snoozed -> snoozed += row
+            Shelf.Settled -> settled += row
+            Shelf.Archived -> Unit
+        }
+    }
+    val byKey = compareBy<T> { sessionOf(it).key }
+    pinned.sortWith(compareByDescending<T> { sessionOf(it).pinnedAt }.then(byKey))
+    active.sortWith(compareByDescending<T> {
+        sessionOf(it).primaryAttention?.takeIf { attention -> attention.elevatesInActive }?.urgencyRank ?: 0
+    }.thenByDescending {
+        val session = sessionOf(it)
+        // lastActivityAt advances on completed turns, not on individual output lines.
+        if (sortByCreated) session.createdAt else session.primaryAttention?.sinceMs ?: session.lastActivityAt
+    }.then(byKey))
+    working.sortWith(compareBy<T> { sessionOf(it).workingSince ?: Long.MAX_VALUE }.then(byKey))
+    snoozed.sortWith(compareBy<T> { sessionOf(it).snoozedUntil ?: Long.MAX_VALUE }.then(byKey))
+    settled.sortWith(compareByDescending<T> { sessionOf(it).settledAt }.then(byKey))
+    return SidebarBuckets(pinned, active, working, snoozed, settled)
 }
 
 internal const val RailPopoverMs = 80L
 internal const val ListHoldMs = 420L
-internal const val RailWidthDp = 68
-internal const val DockWidthDp = 200
-internal const val OverlayMaxDp = 280
+internal const val RailWidthDp = 56
 internal const val WideMinDp = 600
+internal const val CompactBarDp = 48
 
-internal fun overlayWidth(width: Float): Float = width.coerceIn(240f, OverlayMaxDp.toFloat())
+internal fun clampSidebarWidth(width: Float, compactLimit: Float = 360f): Float {
+    val maxWidth = compactLimit.coerceIn(0f, 360f)
+    return width.coerceIn(minOf(240f, maxWidth), maxWidth)
+}
 
-internal enum class RailPress { Waiting, Popover, Open, Actions, Cancelled }
+internal fun smoothstep(start: Float, end: Float, value: Float): Float {
+    val t = ((value - start) / (end - start)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
 
-internal class RailPressGesture {
-    var state = RailPress.Waiting
-        private set
+internal enum class SidebarShelf(val setting: String) { Working("working"), Snoozed("snoozed"), Settled("settled") }
 
-    fun update(elapsedMs: Long, inside: Boolean, released: Boolean): RailPress {
-        if (state == RailPress.Open || state == RailPress.Actions || state == RailPress.Cancelled) return state
-        state = when {
-            !inside -> RailPress.Cancelled
-            elapsedMs >= ListHoldMs -> RailPress.Actions
-            released -> RailPress.Open
-            elapsedMs >= RailPopoverMs -> RailPress.Popover
-            else -> RailPress.Waiting
-        }
-        return state
+internal fun rankSidebarRows(rows: List<SidebarRow>, query: String): List<SidebarRow> {
+    fun score(text: String?, full: Int, prefix: Int, contains: Int): Int = when {
+        text == null -> 0
+        text.equals(query, ignoreCase = true) -> full
+        text.startsWith(query, ignoreCase = true) -> prefix
+        text.contains(query, ignoreCase = true) -> contains
+        else -> 0
     }
+    return rows.mapNotNull { row ->
+        val (s, _, project, title, agent) = row
+        val rank = maxOf(score(title, 15, 14, 13), score(project, 12, 11, 10), score(s.branch, 9, 8, 7),
+            score(agent, 6, 5, 4), score(s.agent, 6, 5, 4), score(s.machineName, 3, 2, 1))
+        if (rank > 0) rank to row else null
+    }.sortedByDescending { it.first }.map { it.second }
 }

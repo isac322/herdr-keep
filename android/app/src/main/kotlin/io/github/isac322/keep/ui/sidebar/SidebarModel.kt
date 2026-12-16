@@ -6,6 +6,7 @@ import io.github.isac322.keep.data.HubState
 import io.github.isac322.keep.data.ProjectCatalog
 import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
+import io.github.isac322.keep.data.Shelf
 import io.github.isac322.keep.data.UnifiedProject
 import io.github.isac322.keep.data.buildProjectCatalog
 import io.github.isac322.keep.data.str
@@ -129,17 +130,16 @@ internal fun sidebarRow(s: Session, project: UnifiedProject?, agents: SidebarAge
     return SidebarRow(s, project, projectName, title, agentName)
 }
 
-internal class ThreadListData(val catalog: ProjectCatalog, val active: List<SidebarRow>, val archived: List<SidebarRow>)
+internal class ThreadListData(val catalog: ProjectCatalog, val live: List<SidebarRow>, val archived: List<SidebarRow>)
 
 @Composable
 internal fun rememberThreadListData(state: HubState, settings: Settings, assets: SidebarAssets): ThreadListData {
     val wording = rememberSidebarWording()
     val grouping = settings.sidebarProjectGroupingMode
-    val sort = settings.sidebarThreadSortOrder
     val catalog = remember(state.sessions, state.projects, state.gitByCore, grouping) { buildProjectCatalog(state, grouping) }
-    return remember(catalog, state.sessions, state.archived, sort, assets, wording) {
+    return remember(catalog, state.sessions, state.archived, assets, wording) {
         val byKey = catalog.projects.associateBy { it.key }
         fun row(s: Session) = sidebarRow(s, catalog.projectKeyBySession[s.key]?.let(byKey::get), assets.agents, wording)
-        ThreadListData(catalog, orderThreads(state.sessions, sort == "created_at").map(::row), state.archived.map(::row))
+        ThreadListData(catalog, state.sessions.filter { it.shelf != Shelf.Archived }.map(::row), state.archived.map(::row))
     }
 }

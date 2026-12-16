@@ -40,6 +40,23 @@ sealed interface AttachState {
     data class Error(val message: String) : AttachState
 }
 
+/** The remote size claimed by this attachment, independent of the view's lifetime. */
+internal class TerminalGridReport {
+    private var sentCols = 0
+    private var sentRows = 0
+
+    fun reset(cols: Int = 0, rows: Int = 0) {
+        sentCols = cols
+        sentRows = rows
+    }
+
+    fun sendIfChanged(cols: Int, rows: Int, send: (Int, Int) -> Unit) {
+        if (cols == sentCols && rows == sentRows) return
+        send(cols, rows)
+        reset(cols, rows)
+    }
+}
+
 private fun currentTerminalTheme() = TermTheme(
     fg = K.termFg.toUInt(),
     bg = K.termBg.toUInt(),
@@ -68,6 +85,7 @@ class TerminalController(
     private var attachJob: Job? = null
     private var phoneCols = 0
     private var phoneRows = 0
+    private val gridReport = TerminalGridReport()
     private var canvas: WeakReference<TerminalCanvasView>? = null
     var fit: FitMode = initialFit
         private set
@@ -156,14 +174,14 @@ class TerminalController(
                     listener,
                 )
                 session = s
-                // A committed pane resize can arrive while the attach is suspended.
-                if (phone && fit == FitMode.Phone && (phoneCols != cols || phoneRows != rows)) {
-                    s.resize(phoneCols.toUShort(), phoneRows.toUShort())
-                }
+                // A phone attach already claims its requested grid. A resumed desktop attach does not.
+                if (phone && fit == FitMode.Phone) gridReport.reset(cols, rows) else gridReport.reset()
+                // A committed pane resize or fit change can arrive while the attach is suspended.
+                if (fit == FitMode.Phone) sendPhoneGrid(s)
                 if (K.isLight != wasLight) applyTheme()
                 _state.value = AttachState.Live
                 _frame.value = s.snapshot()
-                if (!phone) followDesktopSize()
+                if (fit == FitMode.Desktop) followDesktopSize()
             } catch (e: Exception) {
                 _state.value = AttachState.Error(e.message ?: e.toString())
             }
@@ -206,7 +224,13 @@ class TerminalController(
     fun onGrid(cols: Int, rows: Int) {
         phoneCols = cols
         phoneRows = rows
-        if (fit == FitMode.Phone) session?.resize(cols.toUShort(), rows.toUShort())
+        if (fit == FitMode.Phone) session?.let(::sendPhoneGrid)
+    }
+
+    private fun sendPhoneGrid(s: TerminalSession) {
+        gridReport.sendIfChanged(phoneCols, phoneRows) { cols, rows ->
+            s.resize(cols.toUShort(), rows.toUShort())
+        }
     }
 
     fun setFit(mode: FitMode) {
@@ -215,8 +239,10 @@ class TerminalController(
         val s = session ?: return
         if (mode == FitMode.Phone && phoneCols > 0) {
             followJob?.cancel()
-            s.resize(phoneCols.toUShort(), phoneRows.toUShort())
+            sendPhoneGrid(s)
         } else {
+            // Desktop follows external sizes; the next phone grid must claim control again.
+            gridReport.reset()
             conn.state.value.terminals[address]?.let { s.setLocalSize(it.cols.toUShort(), it.rows.toUShort()) }
             followDesktopSize()
         }

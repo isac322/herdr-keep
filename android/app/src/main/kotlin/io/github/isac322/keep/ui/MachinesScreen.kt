@@ -235,7 +235,7 @@ private fun MachineCard(
                 is ConnStatus.Failed -> K.error to R.string.mc_offline
                 ConnStatus.Idle -> K.idle to R.string.mc_idle
             }
-            StatusDot(c, pulse = st is ConnStatus.Connecting)
+            StatusDot(c)
             Spacer(Modifier.width(10.dp))
             Text(e.label, color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             Text(stringResource(label), color = c, fontSize = 12.sp)

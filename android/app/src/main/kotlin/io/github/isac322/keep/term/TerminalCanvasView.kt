@@ -346,7 +346,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            showKeyboard()
+            if (sidebarTouch != SidebarTouch.Claimed) showKeyboard()
             return true
         }
 
@@ -368,6 +368,7 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (scaling || sidebarTouch != SidebarTouch.Idle) return true
             lastFlingY = 0
             scroller.fling(0, 0, 0, vy.toInt(), 0, 0, -100_000, 100_000)
             postInvalidateOnAnimation()
@@ -417,7 +418,6 @@ class TerminalCanvasView(context: Context, private val sink: Sink) : View(contex
         gestures.onTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             scrollAcc = 0f
-            deferredScroll = 0f
         }
         return true
     }

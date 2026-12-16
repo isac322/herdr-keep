@@ -1,13 +1,14 @@
 package io.github.isac322.keep.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -27,17 +28,24 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -47,13 +55,111 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-fun StatusDot(color: Color, pulse: Boolean = false, size: Dp = 8.dp) {
-    val a = if (pulse) {
-        val t = rememberInfiniteTransition(label = "pulse")
-        val v by t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "a")
-        v
-    } else 1f
-    Box(Modifier.size(size).alpha(a).clip(CircleShape).background(color))
+fun StatusDot(color: Color, size: Dp = 8.dp) {
+    Box(Modifier.size(size).clip(CircleShape).background(color))
+}
+
+private class TouchClickGate(var cancelled: Boolean = false)
+
+@Composable
+internal fun Modifier.keepClickable(
+    enabled: Boolean = true,
+    bounded: Boolean = true,
+    longLabel: String? = null,
+    onLong: (() -> Unit)? = null,
+    holdMillis: Long? = null,
+    previewMillis: Long? = null,
+    onPreview: ((Boolean) -> Unit)? = null,
+    downHaptic: HapticFeedbackType? = null,
+    immediate: Boolean = false,
+    onClick: () -> Unit,
+): Modifier {
+    val effect = ripple(bounded = bounded, radius = if (bounded) Dp.Unspecified else 20.dp, color = K.fg)
+    if (!immediate && holdMillis == null && downHaptic == null) {
+        return combinedClickable(interactionSource = null, indication = effect, enabled = enabled, role = Role.Button,
+            onLongClickLabel = longLabel, onLongClick = onLong, onClick = onClick)
+    }
+
+    val source = remember { MutableInteractionSource() }
+    val touchClick = remember { TouchClickGate() }
+    val haptic = LocalHapticFeedback.current
+    val longAction by rememberUpdatedState(onLong)
+    val preview by rememberUpdatedState(onPreview)
+    val touch = if (!enabled) Modifier else Modifier.pointerInput(source, holdMillis, previewMillis, downHaptic) {
+        awaitEachGesture {
+            val down = awaitFirstDown(pass = PointerEventPass.Initial)
+            val press = PressInteraction.Press(down.position)
+            source.tryEmit(press)
+            if (downHaptic != null) haptic.performHapticFeedback(downHaptic)
+            var peeking = false
+            var held = false
+            var released = false
+            var cancelled = false
+            try {
+                while (true) {
+                    val deadline = when {
+                        cancelled || held -> null
+                        !peeking && previewMillis != null -> previewMillis
+                        else -> holdMillis
+                    }
+                    val event = if (deadline == null) awaitPointerEvent(PointerEventPass.Initial) else
+                        withTimeoutOrNull((down.uptimeMillis + deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L)) {
+                            awaitPointerEvent(PointerEventPass.Initial)
+                        }
+                    if (event == null) {
+                        if (!peeking && previewMillis != null) {
+                            peeking = true
+                            preview?.invoke(true)
+                        } else {
+                            held = true
+                            preview?.invoke(false)
+                            source.tryEmit(PressInteraction.Cancel(press))
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            longAction?.invoke()
+                        }
+                        continue
+                    }
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (held) change.consume()
+                    if (!change.pressed) {
+                        released = !held && !cancelled && !change.isConsumed
+                        if (touchClick.cancelled) awaitPointerEvent(PointerEventPass.Final)
+                        break
+                    }
+                    if (held || cancelled) continue
+                    if (change.isConsumed || (change.position - down.position).getDistance() > viewConfiguration.touchSlop ||
+                        event.changes.any { it.id != down.id && it.pressed }
+                    ) {
+                        cancelled = true
+                    } else {
+                        awaitPointerEvent(PointerEventPass.Final)
+                        // Clickable itself consumes the down; only consider consumed movement.
+                        cancelled = change.position != change.previousPosition && change.isConsumed
+                    }
+                    if (cancelled) {
+                        touchClick.cancelled = true
+                        preview?.invoke(false)
+                        source.tryEmit(PressInteraction.Cancel(press))
+                    }
+                }
+            } finally {
+                touchClick.cancelled = false
+                if (peeking) preview?.invoke(false)
+                if (!held && !cancelled) source.tryEmit(
+                    if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+            }
+        }
+    }
+    val customLong = if (holdMillis != null && enabled) Modifier.semantics {
+        onLongClick(longLabel) { longAction?.invoke(); true }
+    } else Modifier
+    // Compose delays its own indication inside scrolling containers. Draw the same ripple
+    // from Initial-pass touch events, while retaining its click/focus/keyboard semantics.
+    return then(touch).indication(source, effect).then(customLong).combinedClickable(
+        interactionSource = null, indication = null, role = Role.Button, enabled = enabled,
+        onLongClickLabel = longLabel, onLongClick = onLong.takeIf { holdMillis == null },
+        onClick = { if (!touchClick.cancelled) onClick() },
+    )
 }
 
 /** Square icon button, with an optional indicator for attention outside the current view. */
@@ -70,7 +176,7 @@ fun KIcon(
     Box(
         Modifier
             .size(target)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .keepClickable(enabled = enabled, bounded = false, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -102,7 +208,7 @@ fun KButton(
         modifier
             .heightIn(min = 44.dp)
             .background(if (enabled) bg else K.raised)
-            .clickable(enabled = enabled, onClick = onClick)
+            .keepClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,

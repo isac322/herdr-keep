@@ -37,6 +37,9 @@ data class Settings(
     val alertOnDone: Boolean = true,
 
     val threadListDocked: Boolean = false,
+    val sidebarExpanded: Boolean = false,
+    val sidebarWidthDp: Float = 300f,
+    val collapsedShelves: Set<String> = setOf("working", "snoozed", "settled"),
 
     // --- Desktop client settings (src/keep_types.ts KeepSettings, same keys and defaults) ---
     val boringSidebarEnabled: Boolean = false,

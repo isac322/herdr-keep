@@ -5,29 +5,37 @@ import kotlin.math.sqrt
 
 internal enum class SwipePhase { Pending, Locked, Abandoned }
 
-/** Uses physical right to open and physical left to close, in pixels. */
-internal class ThreadListSwipe(private val opening: Boolean, private val density: Float, touchSlop: Float) {
-    private val direction = if (opening) 1 else -1
+internal class SidebarSwipe(
+    private val opens: Boolean,
+    private val closes: Boolean,
+    density: Float,
+    touchSlop: Float,
+) {
     private val slop = maxOf(12f * density, touchSlop)
+    private val cone = sqrt(3f)
     var phase = SwipePhase.Pending
         private set
 
-    fun move(dx: Float, dy: Float, blocked: Boolean): SwipePhase {
-        val travel = distance(dx)
-        val vertical = abs(dy)
+    fun move(dx: Float, dy: Float, blocked: Boolean = false): SwipePhase {
+        if (phase != SwipePhase.Pending) return phase
+        val x = abs(dx)
+        val y = abs(dy)
         phase = when {
             blocked -> SwipePhase.Abandoned
-            phase != SwipePhase.Pending -> phase
-            direction * dx <= -slop || vertical >= slop && vertical >= abs(dx) -> SwipePhase.Abandoned
-            travel >= slop && travel >= sqrt(3f) * vertical -> SwipePhase.Locked
-            maxOf(abs(dx), vertical) >= 2 * slop -> SwipePhase.Abandoned
+            x >= slop && x >= cone * y ->
+                if ((dx > 0f && opens) || (dx < 0f && closes)) SwipePhase.Locked else SwipePhase.Abandoned
+            y >= slop || (x >= 2 * slop && x < cone * y) -> SwipePhase.Abandoned
             else -> SwipePhase.Pending
         }
         return phase
     }
-
-    fun distance(dx: Float): Float = (direction * dx).coerceAtLeast(0f)
-
-    fun commit(dx: Float, dy: Float): Boolean = phase == SwipePhase.Locked &&
-        distance(dx) >= 48f * density && distance(dx) - abs(dy) >= 8f * density
 }
+
+internal fun settleSidebar(fraction: Float, velocityDpPerSecond: Float): Boolean = when {
+    velocityDpPerSecond >= 400f -> true
+    velocityDpPerSecond <= -400f -> false
+    else -> fraction >= 0.5f
+}
+
+internal fun sidebarDragWidth(rawWidth: Float, expandedWidth: Float): Float =
+    if (rawWidth > expandedWidth) expandedWidth + (rawWidth - expandedWidth) * 0.15f else rawWidth

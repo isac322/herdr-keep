@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.ui.sidebar.rememberThreadListData
+import io.github.isac322.keep.ui.sidebar.SidebarThreadRow
 import io.github.isac322.keep.ui.sidebar.rememberSidebarAssets
 
 @Composable
@@ -64,7 +65,7 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
                 Column(motion.item(this).fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            JThreadRow(row, false, assets, projectLetter = true,
+                            SidebarThreadRow(row, false, assets, settings, app.hub,
                                 onOpen = { actionKey = row.session.key }, onActions = { actionKey = row.session.key })
                         }
                         KIcon(Icons.Default.Restore, stringResource(R.string.sb_restore_named, row.title),

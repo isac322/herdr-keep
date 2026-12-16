@@ -6,45 +6,53 @@ import org.junit.Test
 
 class SidebarGestureTest {
     @Test
-    fun openingRequiresRightSwipeAxisLockAndFullTravel() {
-        val swipe = ThreadListSwipe(opening = true, density = 2f, touchSlop = 16f)
-        assertEquals(SwipePhase.Pending, swipe.move(22f, 14f, false))
-        assertEquals(SwipePhase.Locked, swipe.move(26f, 14f, false))
-        assertFalse(swipe.commit(95f, 0f))
-        assertFalse(swipe.commit(96f, 82f))
-        assertTrue(swipe.commit(96f, 78f))
+    fun swipeNeedsAtLeastTwelveDpAndMustStayInThirtyDegreeCone() {
+        val open = SidebarSwipe(opens = true, closes = false, density = 2f, touchSlop = 16f)
+        assertEquals(SwipePhase.Pending, open.move(23f, 0f))
+        assertEquals(SwipePhase.Pending, open.move(24f, 14f))
+        assertEquals(SwipePhase.Locked, open.move(25f, 14f))
+        assertEquals(SwipePhase.Locked, open.move(10f, 72f))
+
+        val diagonal = SidebarSwipe(opens = true, closes = false, density = 2f, touchSlop = 16f)
+        assertEquals(SwipePhase.Abandoned, diagonal.move(50f, 31f))
     }
 
     @Test
-    fun closingAbandonsVerticalAndChildConsumedGestures() {
-        assertEquals(SwipePhase.Abandoned, ThreadListSwipe(false, 1f, 8f).move(-8f, 14f, false))
-        assertEquals(SwipePhase.Abandoned, ThreadListSwipe(false, 1f, 8f).move(-24f, 0f, true))
-        val swipe = ThreadListSwipe(false, 1f, 8f)
-        assertEquals(SwipePhase.Locked, swipe.move(-20f, 0f, false))
-        assertTrue(swipe.commit(-48f, 0f))
+    fun largerPlatformSlopWinsAndVerticalOrBlockedMovesYield() {
+        fun closing() = SidebarSwipe(opens = false, closes = true, density = 1f, touchSlop = 20f)
+        val swipe = closing()
+        assertEquals(SwipePhase.Pending, swipe.move(-19f, 0f))
+        assertEquals(SwipePhase.Locked, swipe.move(-20f, 0f))
+        assertEquals(SwipePhase.Abandoned, closing().move(25f, 0f))
+        assertEquals(SwipePhase.Abandoned, closing().move(-7f, 20f))
+        assertEquals(SwipePhase.Abandoned, closing().move(-25f, 0f, blocked = true))
     }
 
     @Test
-    fun pressShowsPopoverThenActionsWithoutOpeningTwice() {
-        val tap = RailPressGesture()
-        assertEquals(RailPress.Waiting, tap.update(79, inside = true, released = false))
-        assertEquals(RailPress.Open, tap.update(79, inside = true, released = true))
-        val peek = RailPressGesture()
-        assertEquals(RailPress.Popover, peek.update(80, inside = true, released = false))
-        assertEquals(RailPress.Open, peek.update(419, inside = true, released = true))
-        val hold = RailPressGesture()
-        assertEquals(RailPress.Actions, hold.update(420, inside = true, released = false))
-        assertEquals(RailPress.Actions, hold.update(421, inside = true, released = true))
-        val drag = RailPressGesture()
-        assertEquals(RailPress.Popover, drag.update(80, inside = true, released = false))
-        assertEquals(RailPress.Cancelled, drag.update(100, inside = false, released = false))
-        assertEquals(RailPress.Cancelled, drag.update(200, inside = true, released = true))
+    fun settleUsesVelocityBeforeNearestAnchor() {
+        assertFalse(settleSidebar(0.49f, 399f))
+        assertTrue(settleSidebar(0.49f, 400f))
+        assertTrue(settleSidebar(0.50f, -399f))
+        assertFalse(settleSidebar(0.90f, -400f))
     }
 
     @Test
-    fun overlayCanResizeOnlyBetween240And280Dp() {
-        assertEquals(240f, overlayWidth(0f))
-        assertEquals(253.5f, overlayWidth(253.5f))
-        assertEquals(280f, overlayWidth(600f))
+    fun revealClampsAndEasesAtBothEnds() {
+        assertEquals(0f, smoothstep(.22f, .55f, .1f), .0001f)
+        assertEquals(.15625f, smoothstep(.3f, .8f, .425f), .0001f)
+        assertEquals(.5f, smoothstep(.50f, .85f, .675f), .0001f)
+        assertEquals(.84375f, smoothstep(.3f, .8f, .675f), .0001f)
+        assertEquals(1f, smoothstep(.22f, .55f, .7f), .0001f)
+    }
+
+    @Test
+    fun widthClampsForFoldAndSmallCoverAndOnlyResistsBeyondOpen() {
+        assertEquals(240f, clampSidebarWidth(0f), .0001f)
+        assertEquals(301f, clampSidebarWidth(301f), .0001f)
+        assertEquals(360f, clampSidebarWidth(600f), .0001f)
+        assertEquals(280f, clampSidebarWidth(340f, 280f), .0001f)
+        assertEquals(220f, clampSidebarWidth(300f, 220f), .0001f)
+        assertEquals(210f, sidebarDragWidth(210f, 244f), .0001f)
+        assertEquals(247f, sidebarDragWidth(264f, 244f), .0001f)
     }
 }

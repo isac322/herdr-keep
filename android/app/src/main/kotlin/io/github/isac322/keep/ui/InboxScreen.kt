@@ -1,11 +1,8 @@
 package io.github.isac322.keep.ui
 
 import android.content.Context
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -15,6 +12,8 @@ import androidx.compose.foundation.text.input.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.LastPage
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.filled.Settings as SettingsIcon
 import androidx.compose.material3.*
@@ -24,12 +23,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
@@ -45,56 +49,94 @@ import io.github.isac322.keep.ui.sidebar.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 internal fun InboxScreen(
-    app: KeepApp, state: HubState, data: ThreadListData, assets: SidebarAssets, settings: Settings,
-    selected: String?, docked: Boolean, ime: Boolean, requestSearch: Boolean, onClose: () -> Unit,
+    app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets<SidebarRow>, assets: SidebarAssets,
+    settings: Settings, presentation: SidebarPresentation, selected: String?, wide: Boolean, docked: Boolean,
+    requestSearch: Int, onExpanded: (Boolean) -> Unit, onDock: (Boolean) -> Unit,
     onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (Project?) -> Unit,
-    onMachines: () -> Unit, onSettings: () -> Unit, onArchived: () -> Unit, onPin: (() -> Unit)?,
+    onMachines: () -> Unit, onSettings: () -> Unit, onArchived: () -> Unit,
 ) {
     val context = LocalContext.current
     val wording = rememberSidebarWording()
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
     val requester = remember { FocusRequester() }
     val query = rememberTextFieldState()
     val queryText = query.text.toString().trim()
-    var searching by rememberSaveable { mutableStateOf(requestSearch) }
     var actions by remember { mutableStateOf(false) }
-    var showArchived by rememberSaveable { mutableStateOf(false) }
+    var filtering by remember { mutableStateOf(false) }
+    var handledSearch by rememberSaveable { mutableIntStateOf(0) }
     var projectHomeKey by rememberSaveable { mutableStateOf<String?>(null) }
     var projectMenuKey by remember { mutableStateOf<String?>(null) }
     var choosingBinding by rememberSaveable { mutableStateOf(false) }
     var addingProject by rememberSaveable { mutableStateOf(false) }
     var renameProject by remember { mutableStateOf<Project?>(null) }
     var result by remember { mutableStateOf<SidebarResult?>(null) }
+    var settledLimit by rememberSaveable { mutableIntStateOf(10) }
     val usableCores = remember(state.cores) { state.cores.filter { it.available } }
     val activeCores = remember(usableCores) { usableCores.mapTo(hashSetOf()) { it.coreId } }
     val projects = data.catalog.projects
-    val filterKey = settings.projectFilter?.let { data.catalog.aliases[it] ?: it }
+    val atRest = presentation.expandedAtRest
+    var expandedMode by remember { mutableStateOf(atRest) }
+    SideEffect { if (!presentation.moving) expandedMode = atRest }
+
+    // Hold what was already on screen, including if a daemon update arrives in the down frame.
+    var lastIdleBuckets by remember { mutableStateOf(buckets) }
+    val ordered = if (presentation.pointerDown) lastIdleBuckets else buckets
+    SideEffect { if (!presentation.pointerDown) lastIdleBuckets = buckets }
+    val filterKey = settings.projectFilter?.let { data.catalog.aliases[it] ?: it }.takeIf { expandedMode }
     val filter = projects.firstOrNull { it.key == filterKey }
-    val byProject = settings.boringSidebarEnabled
-    fun matches(text: String?) = text?.contains(queryText, ignoreCase = true) == true
-    val rows = remember(data.active, filter, queryText) {
-        data.active.filter { r -> (filter == null || r.project?.key == filter.key) &&
-            (queryText.isEmpty() || matches(r.title) || matches(r.projectName) || matches(r.session.branch) ||
-                matches(r.agentName) || matches(r.session.agent) || matches(r.session.machineName)) }
+    val displayed = remember(ordered, filter) {
+        if (filter == null) ordered else ordered.copy(
+            pinned = ordered.pinned.filter { it.project?.key == filter.key },
+            active = ordered.active.filter { it.project?.key == filter.key },
+            working = ordered.working.filter { it.project?.key == filter.key },
+            snoozed = ordered.snoozed.filter { it.project?.key == filter.key },
+            settled = ordered.settled.filter { it.project?.key == filter.key },
+        )
     }
-    val rowsByProject = remember(rows, byProject) { if (byProject) rows.groupBy { it.project?.key } else emptyMap() }
-    val archived = remember(data.archived, filter, queryText) {
-        data.archived.filter { r -> (filter == null || r.project?.key == filter.key) &&
-            (queryText.isEmpty() || matches(r.title) || matches(r.projectName) || matches(r.session.branch) ||
-                matches(r.agentName) || matches(r.session.agent) || matches(r.session.machineName)) }
+    val pinned = displayed.pinned
+    val active = displayed.active
+    val working = displayed.working
+    val snoozed = displayed.snoozed
+    val settled = displayed.settled
+    val searching = expandedMode && queryText.isNotEmpty()
+    val byProject = expandedMode && settings.boringSidebarEnabled && !searching
+    val locked = usableCores.isEmpty() && state.machines.any { it.snap.status == ConnStatus.KeyLocked }
+    val matches = remember(displayed, queryText, searching) {
+        if (!searching) emptyList() else rankSidebarRows(pinned + active + working + snoozed + settled, queryText)
     }
-    val shownProjects = remember(projects, byProject, filter, queryText, rowsByProject) {
-        if (!byProject && queryText.isEmpty()) emptyList() else projects.filter { p ->
-            (filter == null || p.key == filter.key) && (queryText.isEmpty() || p.key in rowsByProject ||
-                (!p.isScratch && (matches(p.name) || matches(p.remoteSlug) || p.bindings.any { matches(it.machineName) })))
-        }
+    val byProjectRows = remember(displayed, byProject) {
+        if (byProject) (pinned + active + working + snoozed).groupBy { it.project?.key } else emptyMap()
+    }
+    val showMachine = state.machines.size > 1 || state.cores.size > 1
+    val hasWorking = working.isNotEmpty() || pinned.any { it.session.working }
+    val angle = rememberWorkingAngle(hasWorking && (wide || expandedMode || presentation.moving))
+    val now = rememberSidebarClock(seconds = false, running = expandedMode && hasWorking)
+    val motion = LocalKeepMotion.current
+    val rowContent: @Composable (SidebarRow, Modifier, Boolean) -> Unit = { row, modifier, enabled ->
+        val started = row.session.workingSince
+        val elapsed = if (row.session.working && started != null && expandedMode) compactDuration(now.value - started).format(context) else null
+        val status = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) }
+        SidebarThreadRow(row, row.session.key == selected, assets, settings, app.hub,
+            onOpen = { focus.clearFocus(); keyboard?.hide(); onOpen(row.session) },
+            onActions = { onActions(row.session) },
+            modifier = modifier, enabled = enabled, presentation = presentation, angle = angle, showMachine = showMachine, workingLabel = status)
     }
     fun setFilter(project: UnifiedProject?) = app.store.updateSettings { it.copy(projectFilter = project?.key) }
+    fun setGrouping(byProject: Boolean) {
+        app.store.updateSettings { it.copy(boringSidebarEnabled = byProject) }
+        if (!atRest) onExpanded(true)
+    }
+    fun toggleShelf(shelf: SidebarShelf) = app.store.updateSettings { s ->
+        val key = shelf.setting
+        s.copy(collapsedShelves = if (key in s.collapsedShelves) s.collapsedShelves - key else s.collapsedShelves + key)
+    }
     fun showProject(project: UnifiedProject, choosing: Boolean = false) {
         choosingBinding = choosing
         projectHomeKey = project.key
@@ -104,114 +146,194 @@ internal fun InboxScreen(
         if (choices.size == 1 || project.isScratch && choices.isNotEmpty()) onNewThread(choices.first())
         else if (choices.isNotEmpty()) showProject(project, choosing = true)
     }
-    fun select(row: SidebarRow) {
-        focus.clearFocus()
-        keyboard?.hide()
-        onOpen(row.session)
-    }
-    fun search(active: Boolean) {
-        searching = active
-        if (!active) {
-            query.clearText()
-            focus.clearFocus()
-            keyboard?.hide()
-        }
-    }
-    LaunchedEffect(requestSearch) { if (requestSearch) searching = true }
-    LaunchedEffect(searching) {
-        if (searching) {
+    var menuSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(atRest, requestSearch, menuSearch) {
+        if (atRest && (menuSearch || requestSearch != handledSearch)) {
+            handledSearch = requestSearch
+            menuSearch = false
             requester.requestFocus()
             keyboard?.show()
         }
     }
+    LaunchedEffect(atRest, presentation.moving) {
+        if (!presentation.moving && !atRest) {
+            query.clearText()
+            filtering = false
+        }
+    }
 
-    Column(Modifier.fillMaxSize().background(K.chrome)) {
-        Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-            GroupChoice(stringResource(R.string.j_by_status), !byProject, Modifier.weight(1f)) {
-                app.store.updateSettings { it.copy(boringSidebarEnabled = false) }
-            }
-            GroupChoice(stringResource(R.string.j_by_project), byProject, Modifier.weight(1f)) {
-                app.store.updateSettings { it.copy(boringSidebarEnabled = true) }
-            }
-            ChromeButton(Icons.Default.Search, stringResource(R.string.j_search_threads), { search(!searching) }, width = 32.dp, ink = 16.dp)
-            ChromeButton(Icons.Default.Close, stringResource(if (docked) R.string.j_unpin_list else R.string.j_close_list),
-                { search(false); onClose() }, width = 32.dp, ink = 13.dp)
-        }
-        Divider()
-        if (searching) {
-            val searchLabel = stringResource(R.string.j_search_threads)
-            Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
-                BasicTextField(query, modifier = Modifier.weight(1f).focusRequester(requester)
-                    .padding(start = 10.dp).semantics { contentDescription = searchLabel },
-                    textStyle = TextStyle(color = K.fg, fontSize = 13.sp), cursorBrush = SolidColor(K.ring),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
-                    onKeyboardAction = { rows.firstOrNull()?.let(::select) }, lineLimits = TextFieldLineLimits.SingleLine,
-                    decorator = { inner -> Box { if (query.text.isEmpty()) SidebarText(searchLabel, K.dim); inner() } })
-                ChromeButton(Icons.Default.Close, stringResource(R.string.sb_clear_search), { query.clearText() }, width = 36.dp, height = 32.dp, ink = 14.dp)
-            }
-            Divider()
-        }
-        if (filter != null) {
-            Row(Modifier.fillMaxWidth().height(32.dp).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                SidebarText(wording.projectName(filter), K.muted, modifier = Modifier.weight(1f))
-                ChromeButton(Icons.Default.Close, stringResource(R.string.j_clear_project_filter), { setFilter(null) }, height = 32.dp, ink = 14.dp)
-            }
-        }
-        LazyColumn(Modifier.weight(1f)) {
-            if (byProject) {
-                for (p in shownProjects) {
-                    val collapsed = p.key in settings.collapsedProjectKeys && queryText.isEmpty()
-                    item(key = "project:" + p.key) {
-                        ProjectHeading(p, wording.projectName(p), app, settings, assets, collapsed,
-                            canLaunch = p.bindings.any { it.coreId in activeCores && (it.isScratch || it.folder.isNotBlank()) },
-                            onToggle = { app.store.updateSettings { s ->
-                                s.copy(collapsedProjectKeys = if (p.key in s.collapsedProjectKeys) s.collapsedProjectKeys - p.key else s.collapsedProjectKeys + p.key)
-                            } }, onMenu = { projectMenuKey = p.key }, onLaunch = { launchProject(p) })
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val showWorking = working.isNotEmpty() && !byProject
+        val showSnoozed = snoozed.isNotEmpty() && !byProject
+        val showSettled = settled.isNotEmpty()
+        val workingOpen = showWorking && SidebarShelf.Working.setting !in settings.collapsedShelves
+        val snoozedOpen = showSnoozed && SidebarShelf.Snoozed.setting !in settings.collapsedShelves
+        val settledOpen = showSettled && SidebarShelf.Settled.setting !in settings.collapsedShelves
+        val headerHeight = (if (showWorking) 40 else 0) + (if (showSnoozed) 40 else 0) + (if (showSettled) 40 else 0)
+        val openShelves = listOf(workingOpen, snoozedOpen, settledOpen).count { it }.coerceAtLeast(1)
+        val shelfLimit = ((maxHeight - (44 + 88 + headerHeight + 56).dp) / openShelves).coerceAtLeast(0.dp)
+        val expandedControls = Modifier.graphicsLayer { alpha = smoothstep(0.3f, 0.8f, presentation.fraction) }
+
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChromeButton(if (atRest) Icons.Default.FirstPage else Icons.AutoMirrored.Filled.LastPage,
+                    stringResource(if (atRest) R.string.sb_sidebar_collapse else R.string.sb_sidebar_expand),
+                    { onExpanded(!atRest) }, width = RailWidthDp.dp,
+                    longAction = if (wide && docked && !atRest) ({ actions = true }) else null,
+                    longLabel = stringResource(R.string.j_actions),
+                )
+                val searchLabel = stringResource(R.string.j_search_threads)
+                Row(Modifier.weight(1f).then(expandedControls).height(32.dp).background(K.input),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    BasicTextField(query, modifier = Modifier.weight(1f).focusRequester(requester)
+                        .padding(horizontal = 6.dp).semantics { if (atRest) contentDescription = searchLabel else hideFromAccessibility() },
+                        enabled = atRest, textStyle = TextStyle(color = K.fg, fontSize = 13.sp), cursorBrush = SolidColor(K.ring),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+                        onKeyboardAction = {
+                            matches.firstOrNull()?.let { row -> focus.clearFocus(); keyboard?.hide(); onOpen(row.session) }
+                        }, lineLimits = TextFieldLineLimits.SingleLine,
+                        decorator = { inner -> Box { if (query.text.isEmpty()) SidebarText(searchLabel, K.muted); inner() } })
+                    if (queryText.isNotEmpty()) ChromeButton(Icons.Default.Close, stringResource(R.string.sb_clear_search),
+                        { query.clearText() }.takeIf { atRest }, width = 32.dp, height = 32.dp, ink = 14.dp)
+                }
+                Box(expandedControls) {
+                    ChromeButton(Icons.Default.FilterList, stringResource(R.string.sb_filter), { filtering = true }.takeIf { atRest },
+                        tint = if (filter != null) K.accentText else K.muted)
+                    DropdownMenu(filtering, { filtering = false }, shape = RectangleShape, containerColor = K.popover) {
+                        DropdownMenuItem(text = { SidebarText(stringResource(R.string.j_clear_project_filter)) },
+                            onClick = { setFilter(null); filtering = false })
+                        for (project in projects) DropdownMenuItem(
+                            text = { SidebarText(wording.projectName(project), if (filter == project) K.accentText else K.fg) },
+                            onClick = { setFilter(project); filtering = false },
+                        )
                     }
-                    if (!collapsed) listSections(rowsByProject[p.key].orEmpty(), p.key, selected, assets, false, ::select, onActions)
                 }
-                listSections(rowsByProject[null].orEmpty(), "unbound", selected, assets, false, ::select, onActions)
-            } else {
-                if (queryText.isNotEmpty()) items(shownProjects, key = { "match:" + it.key }) { p ->
-                    ThreadSheetRow(wording.projectName(p), Icons.Default.FolderOpen, action = { showProject(p) })
+            }
+
+            fun LazyListScope.rows(rows: List<SidebarRow>) {
+                items(rows, key = { it.session.key }) { row ->
+                    rowContent(row, if (presentation.dragging) Modifier else motion.item(this), true)
                 }
-                listSections(rows, "status", selected, assets, true, ::select, onActions)
             }
-            if (rows.isEmpty() && shownProjects.isEmpty()) item(key = "empty") {
-                SidebarNote(stringResource(if (queryText.isEmpty()) R.string.sb_no_threads else R.string.j_no_matches), 44.dp)
+            LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                if (expandedMode && !searching) {
+                    when {
+                        locked -> item("inbox-locked") {
+                            KButton(stringResource(R.string.j_locked_unlock), app.hub::unlockKey,
+                                Modifier.padding(start = RailWidthDp.dp, top = 12.dp), tone = Tone.Quiet)
+                        }
+                        usableCores.isEmpty() -> item("inbox-no-machine") {
+                            InboxEmpty(R.string.sb_no_machine, R.string.sb_machines, onMachines)
+                        }
+                        pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() && settled.isEmpty() ->
+                            item("inbox-empty") { InboxEmpty(R.string.sb_sidebar_nothing, R.string.sb_new_thread) { onNewThread(null) } }
+                    }
+                }
+                when {
+                    searching -> {
+                        rows(matches)
+                        if (matches.isEmpty()) item("inbox-search-empty") {
+                            InboxEmpty(R.string.j_no_matches, R.string.sb_clear_search) { query.clearText() }
+                        }
+                    }
+                    byProject -> {
+                        for (p in projects) {
+                            if (filter != null && p != filter) continue
+                            val collapsed = p.key in settings.collapsedProjectKeys
+                            item(key = "project:" + p.key) {
+                                ProjectHeading(p, wording.projectName(p), app, settings, collapsed,
+                                    canLaunch = p.bindings.any { it.coreId in activeCores && (it.isScratch || it.folder.isNotBlank()) },
+                                    onToggle = { app.store.updateSettings { s ->
+                                        s.copy(collapsedProjectKeys = if (p.key in s.collapsedProjectKeys) s.collapsedProjectKeys - p.key else s.collapsedProjectKeys + p.key)
+                                    } }, onMenu = { projectMenuKey = p.key }, onLaunch = { launchProject(p) })
+                            }
+                            if (!collapsed) rows(byProjectRows[p.key].orEmpty())
+                        }
+                        rows(byProjectRows[null].orEmpty())
+                    }
+                    else -> {
+                        rows(pinned)
+                        if (pinned.isNotEmpty() && active.isNotEmpty()) item(key = "pinned-divider") {
+                            Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(1.dp).background(K.border))
+                        }
+                        rows(active)
+                    }
+                }
+                if (expandedMode && !searching) {
+                    result?.let { feedback ->
+                        item("inbox-result") {
+                            SidebarResultStrip(feedback, onDismiss = { result = null }, onUndo = { result = null })
+                        }
+                    }
+                }
             }
-            item(key = "archived") {
-                Divider()
-                ThreadSheetRow(stringResource(R.string.j_archived_count, archived.size),
-                    if (showArchived) Icons.Default.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    closes = false, action = { showArchived = !showArchived })
+
+            if (!searching) {
+                if (showWorking) {
+                    val started = working.first().session.workingSince
+                    val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
+                    val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
+                    ShelfHeader(label, working.size, !workingOpen, true, presentation, working = true) { toggleShelf(SidebarShelf.Working) }
+                    if (workingOpen) ShelfRows(working, minOf(168.dp, shelfLimit), presentation, false, rowContent)
+                }
+                if (showSnoozed) {
+                    ScaledShelf(presentation) {
+                        ShelfHeader(stringResource(R.string.sb_snoozed_shelf), snoozed.size, !snoozedOpen, atRest, presentation) {
+                            toggleShelf(SidebarShelf.Snoozed)
+                        }
+                        if (snoozedOpen) ShelfRows(snoozed, minOf(224.dp, shelfLimit), presentation, true, rowContent)
+                    }
+                }
+                if (showSettled) ScaledShelf(presentation) {
+                    ShelfHeader(stringResource(R.string.sb_settled_shelf), settled.size, !settledOpen, atRest, presentation) {
+                        toggleShelf(SidebarShelf.Settled)
+                    }
+                    if (settledOpen) {
+                        val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
+                        ShelfRows(visible, minOf(224.dp, shelfLimit), presentation, true, rowContent) {
+                            if (settled.size > settledLimit) item("settled-more") {
+                                val count = minOf(25, settled.size - settledLimit)
+                                ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), atRest) { settledLimit += 25 }
+                            }
+                            if (settledLimit > 10) item("settled-less") {
+                                ShelfPageButton(stringResource(R.string.sb_sidebar_show_less), atRest) { settledLimit = 10 }
+                            }
+                        }
+                    }
+                }
             }
-            if (showArchived) items(archived, key = { "archive:" + it.session.key }) { row ->
-                JThreadRow(row, false, assets, projectLetter = true, onOpen = { onActions(row.session) }, onActions = { onActions(row.session) })
+
+            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChromeButton(Icons.Default.SettingsIcon, stringResource(R.string.sb_settings), onSettings, width = RailWidthDp.dp)
+                Row(Modifier.weight(1f).then(expandedControls), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    ChromeButton(Icons.Default.Computer, stringResource(R.string.sb_machines), onMachines.takeIf { atRest })
+                    ChromeButton(Icons.Default.Archive, stringResource(R.string.sb_archived_threads), onArchived.takeIf { atRest })
+                    ChromeButton(Icons.Default.MoreVert, stringResource(R.string.j_actions), { actions = true }.takeIf { atRest })
+                }
             }
-        }
-        result?.let { SidebarResultStrip(it, onDismiss = { result = null }, onUndo = { result = null }) }
-        if (!ime) {
-            Divider()
-            Row(Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), { onNewThread(null) })
-                ChromeButton(Icons.Default.MoreVert, stringResource(R.string.j_actions), { actions = true })
+            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), { onNewThread(null) }, width = RailWidthDp.dp)
+                Row(Modifier.weight(1f).then(expandedControls)) {
+                    ChromeButton(Icons.Default.CreateNewFolder, stringResource(R.string.sb_add_project), { addingProject = true }.takeIf { atRest })
+                }
             }
         }
     }
     if (actions) ThreadSheet({ actions = false }, stringResource(R.string.j_actions)) {
-        ThreadSheetRow(stringResource(R.string.sb_new_thread), Icons.Default.Add) { actions = false; onNewThread(null) }
-        ThreadSheetRow(stringResource(R.string.sb_add_project), Icons.Default.CreateNewFolder) { actions = false; addingProject = true }
-        ThreadSheetRow(stringResource(R.string.j_search_threads), Icons.Default.Search) { actions = false; search(true) }
-        ThreadSheetRow(stringResource(R.string.sb_machines), Icons.Default.Computer) { actions = false; onMachines() }
-        ThreadSheetRow(stringResource(R.string.sb_settings), Icons.Default.SettingsIcon) { actions = false; onSettings() }
-        ThreadSheetRow(stringResource(R.string.sb_archived_threads), Icons.Default.Archive) { actions = false; onArchived() }
-        if (docked) ThreadSheetRow(stringResource(R.string.j_unpin_list), Icons.Default.PushPin) {
+        if (wide) ThreadSheetRow(stringResource(if (docked) R.string.j_unpin_list else R.string.j_pin_list_to_side), Icons.Default.PushPin) {
             actions = false
-            onClose()
-        } else if (onPin != null) ThreadSheetRow(stringResource(R.string.j_pin_list_to_side), Icons.Default.PushPin) {
+            haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+            onDock(!docked)
+        }
+        ThreadSheetRow(stringResource(if (settings.boringSidebarEnabled) R.string.j_by_status else R.string.j_by_project),
+            Icons.AutoMirrored.Filled.List) {
             actions = false
-            onPin()
+            setGrouping(!settings.boringSidebarEnabled)
+        }
+        ThreadSheetRow(stringResource(R.string.j_search_threads), Icons.Default.Search) {
+            actions = false
+            menuSearch = true
+            if (!atRest) onExpanded(true)
         }
     }
     projects.firstOrNull { it.key == projectMenuKey }?.let { p ->
@@ -254,75 +376,88 @@ internal fun InboxScreen(
 }
 
 @Composable
-private fun GroupChoice(label: String, selected: Boolean, modifier: Modifier, action: () -> Unit) {
-    Box(modifier.height(44.dp).clickable(role = Role.Tab, onClick = action).semantics { this.selected = selected },
-        contentAlignment = Alignment.Center) {
-        SidebarText(label, if (selected) K.fg else K.muted, 11.sp, weight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-        if (selected) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp).height(2.dp).background(K.accent))
+private fun InboxEmpty(label: Int, actionLabel: Int, action: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(start = RailWidthDp.dp, end = 8.dp, top = 12.dp)) {
+        SidebarText(stringResource(label), K.muted, maxLines = 2)
+        KButton(stringResource(actionLabel), action, tone = Tone.Quiet)
     }
 }
 
-private fun LazyListScope.listSections(
-    rows: List<SidebarRow>, key: String, selected: String?, assets: SidebarAssets, projectLetter: Boolean,
-    onOpen: (SidebarRow) -> Unit, onActions: (Session) -> Unit,
+@Composable
+private fun ShelfHeader(
+    label: String, count: Int, collapsed: Boolean, enabled: Boolean, presentation: SidebarPresentation,
+    working: Boolean = false, toggle: () -> Unit,
 ) {
-    for (group in ThreadGroup.entries) {
-        val list = rows.filter { threadMark(it.session).group == group }
-        if (list.isEmpty()) continue
-        item(key = "section:" + key + ":" + group.name) {
-            val label = when (group) {
-                ThreadGroup.NeedsYou -> R.string.j_needs_you
-                ThreadGroup.Working -> R.string.j_working
-                ThreadGroup.EverythingElse -> R.string.j_everything_else
-            }
-            Box(Modifier.fillMaxWidth().height(28.dp).padding(horizontal = 10.dp).semantics { heading() }, contentAlignment = Alignment.CenterStart) {
-                SidebarText(stringResource(label), K.dim, 12.sp, weight = FontWeight.Medium)
-            }
-        }
-        items(list, key = { "active:" + it.session.key }) { row ->
-            JThreadRow(row, selected == row.session.key, assets, projectLetter, { onOpen(row) }, { onActions(row.session) })
-        }
-    }
-}
-
-@Composable
-internal fun JThreadRow(row: SidebarRow, active: Boolean, assets: SidebarAssets, projectLetter: Boolean, onOpen: () -> Unit, onActions: () -> Unit,
-    modifier: Modifier = Modifier) {
-    val mark = threadMark(row.session)
-    val word = mark.attentionWord()
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val opacity by animateFloatAsState(if (pressed) 0.7f else 1f, LocalKeepMotion.current.timing(100), label = "List row press")
-    Box(modifier.fillMaxWidth().height(if (word == null) 44.dp else 56.dp)
-        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
-            onLongClickLabel = stringResource(R.string.ss_thread_actions), onClick = onOpen, onLongClick = onActions)
-        .semantics { selected = active }, contentAlignment = Alignment.CenterStart) {
-        Row(Modifier.fillMaxWidth().height(if (word == null) 40.dp else 56.dp)
-            .graphicsLayer { alpha = opacity }.padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (projectLetter) SidebarText(row.projectName.take(1).uppercase(), K.dim, 11.sp, modifier = Modifier.width(11.dp))
-            ThreadAgentMark(row, assets)
-            Box(Modifier.width(10.dp), contentAlignment = Alignment.Center) { ThreadStateMark(mark) }
-            Column(Modifier.weight(1f)) {
-                SidebarText(row.title, size = 14.sp, weight = if (row.session.unread) FontWeight.SemiBold else FontWeight.Normal)
-                if (word != null) SidebarText(word, mark.wordColor(), 12.sp)
-            }
-            if (row.session.childrenTotal > 0) SidebarText("·" + row.session.childrenTotal, K.dim, 11.sp)
-            if (row.session.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, stringResource(R.string.sb_pinned), tint = K.muted, modifier = Modifier.size(10.dp))
+    val state = stringResource(if (collapsed) R.string.sb_collapsed else R.string.sb_expanded)
+    val description = stringResource(R.string.sb_sidebar_shelf_count, label, count)
+    Row(Modifier.fillMaxWidth().height(40.dp).background(K.raised)
+        .keepClickable(enabled = enabled, immediate = true, onClick = toggle).semantics {
+            contentDescription = description
+            stateDescription = state
+            if (!enabled) hideFromAccessibility()
+        }, verticalAlignment = Alignment.CenterVertically) {
+        if (working) Row(Modifier.width(RailWidthDp.dp).clearAndSetSemantics {},
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Sync, null, tint = K.working, modifier = Modifier.size(14.dp))
+            SidebarText(if (count > 99) "99+" else count.toString(), K.fg, 12.sp)
+        } else Spacer(Modifier.width(RailWidthDp.dp))
+        Row(Modifier.weight(1f).padding(end = 8.dp).clearAndSetSemantics {}
+            .graphicsLayer { alpha = smoothstep(0.30f, 0.80f, presentation.fraction) },
+            verticalAlignment = Alignment.CenterVertically) {
+            SidebarText(label, K.fg, 13.sp, Modifier.weight(1f), weight = FontWeight.Medium)
+            SidebarText(count.toString(), K.muted, 12.sp)
+            Icon(if (collapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Default.ExpandMore,
+                null, tint = K.muted, modifier = Modifier.size(18.dp))
         }
     }
 }
 
 @Composable
-private fun ProjectHeading(project: UnifiedProject, name: String, app: KeepApp, settings: Settings, assets: SidebarAssets,
+private fun ScaledShelf(presentation: SidebarPresentation, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.clipToBounds().layout { child, constraints ->
+        val shelf = child.measure(constraints.copy(minHeight = 0))
+        val scale = smoothstep(0.3f, 0.8f, presentation.fraction)
+        layout(shelf.width, (shelf.height * scale).roundToInt()) { shelf.place(0, 0) }
+    }, content = content)
+}
+
+@Composable
+private fun ShelfRows(
+    rows: List<SidebarRow>, limit: Dp, presentation: SidebarPresentation, expandedOnly: Boolean,
+    rowContent: @Composable (SidebarRow, Modifier, Boolean) -> Unit,
+    footer: LazyListScope.() -> Unit = {},
+) {
+    val enabled = !expandedOnly || presentation.expandedAtRest
+    val motion = LocalKeepMotion.current
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = limit)
+        .then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
+        userScrollEnabled = enabled) {
+        items(rows, key = { it.session.key }) { row ->
+            rowContent(row, if (presentation.dragging) Modifier else motion.item(this), enabled)
+        }
+        footer()
+    }
+}
+
+@Composable
+private fun ShelfPageButton(label: String, enabled: Boolean, action: () -> Unit) {
+    Box(Modifier.fillMaxWidth().height(44.dp).keepClickable(enabled = enabled, immediate = true, onClick = action)
+        .padding(start = RailWidthDp.dp), contentAlignment = Alignment.CenterStart) {
+        SidebarText(label, K.accentText)
+    }
+}
+
+@Composable
+private fun ProjectHeading(project: UnifiedProject, name: String, app: KeepApp, settings: Settings,
     collapsed: Boolean, canLaunch: Boolean, onToggle: () -> Unit, onMenu: () -> Unit, onLaunch: () -> Unit) {
     val toggle = stringResource(if (collapsed) R.string.sb_expand_project else R.string.sb_collapse_project, name)
     Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
         ChromeButton(if (collapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Default.ExpandMore,
             toggle, onToggle, width = 28.dp, ink = 14.dp)
-        Row(Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Button, onClick = onToggle),
+        Row(Modifier.weight(1f).fillMaxHeight().keepClickable(onClick = onToggle),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            ProjectMark(project, name, settings, app.hub, assets, size = 16.dp)
+            ProjectMark(project, name, settings, app.hub, size = 16.dp)
             SidebarText(name, size = 13.sp, weight = FontWeight.Medium)
         }
         ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread_in, name), onLaunch.takeIf { canLaunch }, width = 34.dp, ink = 16.dp)
@@ -331,8 +466,8 @@ private fun ProjectHeading(project: UnifiedProject, name: String, app: KeepApp, 
 }
 
 @Composable
-internal fun rememberSidebarClock(seconds: Boolean) = produceState(System.currentTimeMillis(), seconds) {
-    while (true) {
+internal fun rememberSidebarClock(seconds: Boolean, running: Boolean = true) = produceState(System.currentTimeMillis(), seconds, running) {
+    while (running) {
         val now = System.currentTimeMillis()
         value = now
         val step = if (seconds) 1_000L else 15_000L
@@ -486,7 +621,7 @@ private fun AddProjectSheet(hub: Hub, cores: List<CoreRoute>, onDismiss: () -> U
                         }
                     }
                     items(folders, key = { it.path }) { folder ->
-                        Row(motion.item(this).fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !saving, role = Role.Button) {
+                        Row(motion.item(this).fillMaxWidth().heightIn(min = 48.dp).keepClickable(enabled = !saving) {
                             path = folder.path
                             query.clearText()
                         }.padding(horizontal = 10.dp),

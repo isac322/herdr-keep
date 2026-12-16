@@ -13,8 +13,6 @@ import androidx.compose.animation.shrinkOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -52,12 +50,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -85,6 +83,7 @@ import io.github.isac322.keep.ui.KButton
 import io.github.isac322.keep.ui.LocalKeepMotion
 import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.Tone
+import io.github.isac322.keep.ui.keepClickable
 
 @Composable
 fun KeyBar(c: TerminalController, settings: Settings, onAttachImage: () -> Unit, onEdit: () -> Unit, toast: (String) -> Unit) {
@@ -228,7 +227,7 @@ private fun KeyBarOverflow(
                     )
                     val close = stringResource(R.string.kb_close_more)
                     Box(
-                        Modifier.size(48.dp).clickable(enabled = expanded, role = Role.Button, onClick = onClose)
+                        Modifier.size(48.dp).keepClickable(enabled = expanded, bounded = false, onClick = onClose)
                             .semantics { contentDescription = close },
                         contentAlignment = Alignment.Center,
                     ) { Icon(Icons.Default.Close, null, tint = K.muted, modifier = Modifier.size(20.dp)) }
@@ -315,16 +314,10 @@ private fun KeyTile(
     onClick: (() -> Unit)?,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val interaction = when {
-        onClick == null -> Modifier
-        onLongClick == null -> Modifier.clickable(role = Role.Button, onClick = onClick)
-        else -> Modifier.combinedClickable(
-            role = Role.Button,
-            onClick = onClick,
-            onLongClick = onLongClick,
-            onLongClickLabel = stringResource(R.string.kb_edit),
-        )
-    }
+    val interaction = if (onClick == null) Modifier else Modifier.keepClickable(
+        onClick = onClick, onLong = onLongClick, downHaptic = HapticFeedbackType.VirtualKey,
+        longLabel = stringResource(R.string.kb_edit),
+    )
     Box(modifier.then(interaction).semantics {
         contentDescription = description
         if (status != null) stateDescription = status

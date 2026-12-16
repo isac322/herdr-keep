@@ -20,35 +20,80 @@ class SidebarModelTest {
         put("lastActivityAt", last)
     }, core, null, core, "Test host"))
 
+    private fun bucketThreads(rows: List<Session>, pendingDeletes: Set<String> = emptySet(), byCreated: Boolean = false) =
+        bucketThreads(rows, pendingDeletes, byCreated) { it }
+
     @Test
-    fun groupsAndPinsWithoutElevatingDoneOrArchivedThreads() {
-        val rows = listOf(
-            thread("unread", last = 999).copy(unread = true),
-            thread("working", last = 9).copy(working = true),
-            thread("pinned-working", Shelf.Pinned).copy(childrenWorking = 1),
-            thread("handoff").copy(handoffProgress = 0),
-            thread("helper", last = 8).copy(childrenAttention = 1),
-            thread("pinned-failed", Shelf.Pinned).copy(attention = Attention.Failed),
-            thread("snoozed", Shelf.Snoozed).copy(attention = Attention.Woke),
-            thread("archive", Shelf.Archived).copy(attention = Attention.Approval),
+    fun railIncludesPinnedAndActiveAndKeepsOtherShelvesSeparate() {
+        val workingPin = thread("working-pin", Shelf.Pinned).copy(pinnedAt = 30, working = true)
+        val firstPin = thread("first-pin", Shelf.Pinned).copy(pinnedAt = 50)
+        val oldSnooze = thread("old-snooze", Shelf.Snoozed).copy(snoozedUntil = 8)
+        val soonSnooze = thread("soon-snooze", Shelf.Snoozed).copy(snoozedUntil = 2)
+        val oldSettled = thread("old-settled", Shelf.Settled).copy(settledAt = 2)
+        val newSettled = thread("new-settled", Shelf.Settled).copy(settledAt = 8)
+        val deleted = thread("deleted")
+        val buckets = bucketThreads(
+            listOf(thread("active"), workingPin, firstPin, thread("archive", Shelf.Archived),
+                oldSnooze, soonSnooze, oldSettled, newSettled, deleted),
+            pendingDeletes = setOf(deleted.key),
         )
-        assertEquals(listOf("pinned-failed", "helper", "pinned-working", "working", "handoff", "unread", "snoozed"),
-            orderThreads(rows, byCreated = false).map { it.tabId })
+        assertEquals(listOf(firstPin, workingPin), buckets.pinned)
+        assertEquals(listOf("active"), buckets.active.map { it.tabId })
+        assertEquals(emptyList<Session>(), buckets.working)
+        assertEquals(listOf(soonSnooze, oldSnooze), buckets.snoozed)
+        assertEquals(listOf(newSettled, oldSettled), buckets.settled)
+        assertEquals(ThreadMark.Working, threadMark(workingPin))
     }
 
     @Test
-    fun requestedSortAppliesWithinEachPinGroup() {
-        val rows = listOf(thread("recent", last = 100).copy(createdAt = 5), thread("newer", last = 5).copy(createdAt = 50))
-        assertEquals("recent", orderThreads(rows, byCreated = false).first().tabId)
-        assertEquals("newer", orderThreads(rows, byCreated = true).first().tabId)
+    fun approvalBeatsWorkingButUnreadDoesNot() {
+        val unread = thread("unread").copy(unread = true, working = true, workingSince = 10, workingLeftAt = 20)
+        val working = thread("working").copy(working = true, workingSince = 2)
+        val approval = thread("approval").copy(
+            working = true, childrenWorking = 1,
+            primaryAttention = PrimaryAttention("pending_approval", 6, true, 3, "child"),
+        )
+        val failed = thread("failed").copy(primaryAttention = PrimaryAttention("failed", 4, true, 99, "own"))
+        val buckets = bucketThreads(listOf(unread, approval, working, failed))
+        assertEquals(listOf(approval, failed), buckets.active)
+        assertEquals(listOf(working, unread), buckets.working)
+        assertEquals(ThreadMark.Approval, threadMark(approval))
+        assertEquals(ThreadMark.Working, threadMark(unread))
     }
 
     @Test
-    fun prefixesCountCodePointsAndUseTwoForHangul() {
-        assertEquals("터미", shortName(" 터미널 복구"))
-        assertEquals("Fix ", shortName("  Fix the rail"))
-        assertEquals("🧪abc", shortName("🧪abcde"))
-        assertEquals("  ".trimStart(), shortName("  "))
+    fun activeOrderIgnoresOutputAndBareUnreadAndHonorsTheSortPreference() {
+        val old = thread("old", last = 10).copy(createdAt = 15, unread = true)
+        val recent = thread("recent", last = 40).copy(createdAt = 25)
+        val newerInput = thread("newer-input").copy(
+            createdAt = 3, primaryAttention = PrimaryAttention("awaiting_input", 5, true, 32, "own"),
+        )
+        val olderInput = thread("older-input").copy(
+            createdAt = 100, primaryAttention = PrimaryAttention("awaiting_input", 5, true, 31, "own"),
+        )
+        val rows = listOf(old, recent, olderInput, newerInput)
+        val expected = listOf("newer-input", "older-input", "recent", "old")
+        assertEquals(expected, bucketThreads(rows).active.map { it.tabId })
+        val newOutput = rows.mapIndexed { i, s -> s.copy(updatedAt = 1_000L + i) }
+        assertEquals(expected, bucketThreads(newOutput).active.map { it.tabId })
+        assertEquals(listOf("older-input", "newer-input", "recent", "old"), bucketThreads(rows, byCreated = true).active.map { it.tabId })
+        val newTurn = rows.map { if (it.key == old.key) it.copy(lastActivityAt = 100) else it }
+        assertEquals(listOf("newer-input", "older-input", "old", "recent"), bucketThreads(newTurn).active.map { it.tabId })
+    }
+
+    @Test
+    fun searchRanksTitleThenMetadataAndMatchesBothAgentAndMachine() {
+        fun row(id: String, title: String, project: String, branch: String? = null, agent: String = "", machine: String = "") =
+            SidebarRow(thread(id).copy(branch = branch, machineName = machine), null, project, title, agent)
+        val matches = rankSidebarRows(listOf(
+            row("agent", "Agent run", "Ops", agent = "Codex"),
+            row("branch", "Rebuild", "Ops", branch = "codex-fix"),
+            row("title", "Codex", "App"),
+            row("machine", "Shell", "Tools", machine = "Codex relay"),
+            row("project", "Deploy", "Codex framework"),
+            row("unrelated", "Release", "Keep"),
+        ), "coDeX")
+        assertEquals(listOf("title", "project", "branch", "agent", "machine"), matches.map { it.session.tabId })
     }
 
     private fun checkout(id: String, core: String, folder: String) = Project(id, id, folder, null, core, machineName = "Test host")

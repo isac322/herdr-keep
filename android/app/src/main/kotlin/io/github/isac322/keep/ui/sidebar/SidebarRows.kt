@@ -1,33 +1,57 @@
 package io.github.isac322.keep.ui.sidebar
 
 import android.content.Context
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GppMaybe
+import androidx.compose.material.icons.automirrored.filled.Help
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.*
 import io.github.isac322.keep.ui.K
+import io.github.isac322.keep.ui.LocalKeepMotion
 import io.github.isac322.keep.ui.Mono
+import io.github.isac322.keep.ui.keepClickable
 import kotlinx.coroutines.CancellationException
 
 internal data class SidebarAssets(val agents: SidebarAgents, private val files: Set<String>) {
@@ -91,9 +115,10 @@ internal fun SidebarText(
     weight: FontWeight = FontWeight.Normal,
     mono: Boolean = false,
     maxLines: Int = 1,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
     Text(value, modifier, color = color, fontSize = size, lineHeight = size * 1.25f, fontWeight = weight,
-        fontFamily = if (mono) Mono else null, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        fontFamily = if (mono) Mono else null, maxLines = maxLines, overflow = overflow)
 }
 
 @Composable
@@ -120,11 +145,11 @@ internal fun ProjectMark(
     name: String,
     settings: Settings,
     hub: Hub,
-    assets: SidebarAssets,
     modifier: Modifier = Modifier,
     size: Dp = 17.dp,
+    scratch: Boolean = project?.isScratch == true,
 ) {
-    val key = project?.favicon?.takeIf { settings.showRepoFavicons }
+    val key = project?.favicon?.takeIf { settings.showRepoFavicons && !scratch }
     val available = key != null && hub.state.value.cores.any { it.coreId == key.coreId && it.available }
     val favicon by produceState<Pair<ProjectFavicon, ByteArray>?>(null, key, available) {
         value = if (key == null) null else try {
@@ -144,14 +169,12 @@ internal fun ProjectMark(
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
         if (!loaded) {
             val color = projectColor(project, name)
-            val icon = assets.icon(project?.icon)
             when {
-                project?.isScratch == true -> Icon(Icons.Default.Terminal, null, tint = K.dim, modifier = Modifier.size(size))
-                icon != null -> AssetIcon(icon, size, null, color)
+                scratch -> Icon(Icons.Default.Terminal, null, tint = K.muted, modifier = Modifier.size(size * 0.8f))
                 name.isBlank() -> Icon(Icons.Default.Folder, null, tint = color, modifier = Modifier.size(size))
                 else -> Box(Modifier.size(size).background(color.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
                     val initial = name.substring(0, name.offsetByCodePoints(0, 1)).uppercase()
-                    SidebarText(initial, K.fg, 10.sp, weight = FontWeight.SemiBold)
+                    SidebarText(initial, K.fg, (size.value * 0.48f).coerceAtLeast(10f).sp, weight = FontWeight.SemiBold)
                 }
             }
         }
@@ -164,4 +187,180 @@ internal fun ThreadAgentMark(row: SidebarRow, assets: SidebarAssets, modifier: M
     val icon = assets.icon(assets.agents.get(row.session.agent)?.icon)
     if (icon == null) Icon(Icons.Default.Terminal, null, tint = K.muted, modifier = modifier.size(size))
     else AssetIcon(icon, size, null, K.muted, modifier)
+}
+
+@Composable
+internal fun rememberWorkingAngle(working: Boolean): State<Float>? {
+    if (!working || LocalKeepMotion.current.reduced) return null
+    val transition = rememberInfiniteTransition(label = "Working arc")
+    return transition.animateFloat(0f, 360f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "Working rotation")
+}
+
+@Composable
+internal fun SidebarThreadRow(
+    row: SidebarRow,
+    active: Boolean,
+    assets: SidebarAssets,
+    settings: Settings,
+    hub: Hub,
+    onOpen: () -> Unit,
+    onActions: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    presentation: SidebarPresentation? = null,
+    angle: State<Float>? = null,
+    showMachine: Boolean = false,
+    workingLabel: String? = null,
+) {
+    val session = row.session
+    val mark = threadMark(session)
+    val working = !session.unloaded && (mark == ThreadMark.Working || session.shelf == Shelf.Pinned && session.working)
+    val status = mark.attentionWord() ?: when {
+        mark == ThreadMark.Working -> workingLabel ?: stringResource(R.string.j_working)
+        mark == ThreadMark.Done -> stringResource(R.string.sb_status_done)
+        else -> null
+    }
+    var preview by remember { mutableStateOf(false) }
+    val motion = LocalKeepMotion.current
+    val collapsed = presentation?.let { !it.moving && it.fraction == 0f } == true
+    val previewAlpha by animateFloatAsState(if (collapsed && preview) 1f else 0f, motion.timing(150), label = "Thread name")
+    val overflow = if (presentation?.moving == true) TextOverflow.Clip else TextOverflow.Ellipsis
+    val surface = if (active) K.selected else K.chrome
+    val meta = remember(row.projectName, session.branch, session.machineName, showMachine) {
+        listOfNotNull(row.projectName, session.branch?.takeUnless(String::isBlank), session.machineName.takeIf { showMachine })
+            .joinToString(" · ")
+    }
+    Row(
+        modifier.fillMaxWidth().height(56.dp)
+            .background(if (active) surface else Color.Transparent)
+            .keepClickable(
+                enabled = enabled, longLabel = stringResource(R.string.ss_thread_actions), onLong = onActions,
+                holdMillis = ListHoldMs, previewMillis = RailPopoverMs.takeIf { collapsed }, onPreview = { preview = it },
+                onClick = onOpen,
+            )
+            .semantics {
+                selected = active
+                contentDescription = listOfNotNull(row.title, status, meta).joinToString(" · ")
+            },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(RailWidthDp.dp).fillMaxHeight(), contentAlignment = Alignment.Center) {
+            if (active) Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(K.accent))
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                val opacity = when {
+                    mark == ThreadMark.Dormant -> 0.42f
+                    working -> 0.60f
+                    mark == ThreadMark.Idle && !active -> 0.80f
+                    else -> 1f
+                }
+                ProjectMark(row.project, row.projectName, settings, hub, Modifier.graphicsLayer { alpha = opacity },
+                    size = 32.dp, scratch = session.isScratch || row.project?.isScratch == true)
+                if (working) Canvas(Modifier.size(38.dp)) {
+                    val stroke = 1.5.dp.toPx()
+                    drawArc(K.working, (angle?.value ?: 0f) - 90f, 105f, false,
+                        topLeft = Offset(stroke / 2f, stroke / 2f),
+                        size = Size(size.width - stroke, size.height - stroke), style = Stroke(stroke))
+                }
+                Box(Modifier.align(Alignment.BottomStart).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
+                    ThreadAgentMark(row, assets, size = 11.dp)
+                }
+                if (mark != ThreadMark.Idle && mark != ThreadMark.Dormant && mark != ThreadMark.Working) {
+                    Box(Modifier.align(Alignment.TopEnd).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
+                        ThreadStateMark(mark)
+                    }
+                }
+            }
+            if (previewAlpha > 0f) Popup(ThreadNamePosition, properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
+                val shape = RoundedCornerShape(6.dp)
+                Column(Modifier.graphicsLayer { alpha = previewAlpha }.widthIn(max = 220.dp)
+                    .background(K.popover, shape).border(1.dp, K.border, shape).padding(horizontal = 8.dp, vertical = 6.dp)) {
+                    SidebarText(row.title, size = 14.sp)
+                    if (status != null) SidebarText(status, mark.wordColor(), 12.sp)
+                }
+            }
+        }
+        Column(Modifier.weight(1f).padding(end = 12.dp).clearAndSetSemantics {}) {
+            Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.50f, 0.85f, presentation?.fraction ?: 1f) },
+                verticalAlignment = Alignment.CenterVertically) {
+                if (status != null) SidebarText(status, mark.wordColor(), 11.sp, Modifier.padding(end = 6.dp), overflow = overflow)
+                SidebarText(meta, K.muted, 11.sp, Modifier.weight(1f), overflow = overflow)
+            }
+            Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.22f, 0.55f, presentation?.fraction ?: 1f) },
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (session.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, null, tint = K.muted, modifier = Modifier.size(12.dp))
+                SidebarText(row.title, size = 14.sp,
+                    weight = if (session.unread) FontWeight.SemiBold else FontWeight.Normal, overflow = overflow)
+            }
+        }
+    }
+}
+
+private object ThreadNamePosition : PopupPositionProvider {
+    override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection,
+        popupContentSize: IntSize): IntOffset = IntOffset(
+        anchorBounds.right.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+        (anchorBounds.top + (anchorBounds.height - popupContentSize.height) / 2)
+            .coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)),
+    )
+}
+
+@Composable
+internal fun ThreadMark.attentionWord(): String? = when (this) {
+    ThreadMark.Approval -> stringResource(R.string.j_approval)
+    ThreadMark.Input -> stringResource(R.string.j_input)
+    ThreadMark.Plan -> stringResource(R.string.j_plan)
+    ThreadMark.Failed -> stringResource(R.string.j_failed)
+    ThreadMark.Woke -> stringResource(R.string.j_woke)
+    else -> null
+}
+
+internal fun ThreadMark.wordColor(): Color = when (this) {
+    ThreadMark.Approval, ThreadMark.Woke -> K.attentionWord
+    ThreadMark.Input -> if (K.isLight) Color(0xff4446a8) else Color(0xffaeb3ff)
+    ThreadMark.Failed -> K.error
+    ThreadMark.Plan -> K.violet
+    ThreadMark.Working -> K.working
+    ThreadMark.Done -> K.done
+    else -> K.muted
+}
+
+@Composable
+internal fun ThreadStateMark(mark: ThreadMark) {
+    val color = mark.wordColor()
+    val icon = when (mark) {
+        ThreadMark.Approval -> Icons.Default.GppMaybe
+        ThreadMark.Input -> Icons.AutoMirrored.Filled.Help
+        ThreadMark.Woke -> Icons.Default.Notifications
+        else -> null
+    }
+    if (icon != null) Icon(icon, null, tint = color, modifier = Modifier.size(12.dp))
+    else when (mark) {
+        ThreadMark.Idle, ThreadMark.Dormant -> Unit
+        ThreadMark.Done -> Box(Modifier.size(6.dp).background(color, CircleShape))
+        ThreadMark.Working -> Canvas(Modifier.size(10.dp)) {
+            drawArc(color, -90f, 240f, false, style = Stroke(1.4.dp.toPx()))
+        }
+        ThreadMark.Failed, ThreadMark.Plan -> Canvas(Modifier.size(12.dp)) {
+            val w = size.width
+            val h = size.height
+            val path = Path().apply {
+                moveTo(w / 2f, 0f)
+                if (mark == ThreadMark.Failed) {
+                    lineTo(w, h)
+                    lineTo(0f, h)
+                } else {
+                    lineTo(w, h / 2f)
+                    lineTo(w / 2f, h)
+                    lineTo(0f, h / 2f)
+                }
+                close()
+            }
+            drawPath(path, color)
+            if (mark == ThreadMark.Failed) {
+                drawLine(K.chrome, Offset(w * .36f, h * .49f), Offset(w * .64f, h * .80f), 1.2.dp.toPx())
+                drawLine(K.chrome, Offset(w * .64f, h * .49f), Offset(w * .36f, h * .80f), 1.2.dp.toPx())
+            }
+        }
+        else -> Unit
+    }
 }

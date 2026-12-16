@@ -31,8 +31,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ScrollState
@@ -376,10 +374,8 @@ private fun TerminalHost(
         AnimatedVisibility(
             visible = jump,
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-            enter = fadeIn(motion.timing(EnterMillis, EmphasizedDecelerate)) +
-                scaleIn(motion.timing(EnterMillis, EmphasizedDecelerate), initialScale = 0.8f),
-            exit = fadeOut(motion.exitAlpha) +
-                scaleOut(motion.timing(ExitMillis, EmphasizedAccelerate), targetScale = 0.8f),
+            enter = fadeIn(motion.timing(150, EmphasizedDecelerate)),
+            exit = fadeOut(motion.timing(150, EmphasizedAccelerate)),
         ) {
             ChromeButton(
                 Icons.Default.KeyboardArrowDown, stringResource(R.string.ss_jump_to_latest),

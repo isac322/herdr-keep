@@ -332,17 +332,20 @@ internal fun threadMenu(s: Session): List<ThreadAction> = buildList {
 fun rememberThreadActions(
     app: KeepApp,
     settings: Settings,
+    onDeleting: (Session) -> Unit = {},
     onResult: (Session, ThreadAction, Throwable?) -> Unit = { _, _, _ -> },
 ): (Session, ThreadAction) -> Unit {
     var pending by remember { mutableStateOf<Pair<Session, ThreadAction>?>(null) }
     val scope = rememberCoroutineScope()
     val result by rememberUpdatedState(onResult)
+    val deleting by rememberUpdatedState(onDeleting)
     val hub = app.hub
     val inFlight = remember { mutableSetOf<String>() }
     fun latest(s: Session): Session = hub.state.value.sessions.firstOrNull { it.key == s.key } ?: s
     fun invoke(s: Session, action: ThreadAction, until: Long? = null, title: String? = null, kill: Boolean? = null) {
         pending = null
         if (!inFlight.add(s.key)) return
+        if (action == ThreadAction.Delete) deleting(s)
         scope.launch {
             try {
                 when (action) {

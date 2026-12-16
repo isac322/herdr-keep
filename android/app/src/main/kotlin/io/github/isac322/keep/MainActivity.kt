@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -145,8 +147,8 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     var keyBarPreviewWidth by rememberSaveable { mutableStateOf<Float?>(null) }
     var newThread by remember { mutableStateOf(false) }
     var newThreadProject by remember { mutableStateOf<Project?>(null) }
-    var listOpenInWide by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    var listSearch by rememberSaveable { mutableStateOf(false) }
+    var listSearch by rememberSaveable { mutableIntStateOf(0) }
+    var pendingDeletes by remember { mutableStateOf(emptySet<String>()) }
     var actionKey by rememberSaveable { mutableStateOf<String?>(null) }
     var childAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val controls = remember { SessionActions() }
@@ -162,13 +164,20 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val context = LocalContext.current
     val assets = rememberSidebarAssets()
     val data = rememberThreadListData(state, settings, assets)
+    val buckets = remember(data.live, pendingDeletes, settings.sidebarThreadSortOrder) {
+        bucketThreads(data.live, pendingDeletes, settings.sidebarThreadSortOrder == "created_at", SidebarRow::session)
+    }
     val available = remember(state.cores) { state.cores.filter { it.available }.mapTo(hashSetOf()) { it.coreId } }
-    val attentionCount = remember(data.active) { data.active.any { threadMark(it.session).needsYou } }
+    val attentionCount = remember(buckets) {
+        buckets.pinned.any { threadMark(it.session).needsYou || it.session.unread && !it.session.working } ||
+            buckets.active.any { threadMark(it.session).needsYou || it.session.unread }
+    }
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.data.Session, ThreadAction>?>(null) }
-    val dispatch = rememberThreadActions(app, settings) { s, action, error ->
+    val dispatch = rememberThreadActions(app, settings, onDeleting = { pendingDeletes = pendingDeletes + it.key }) { s, action, error ->
         val result = threadResult(context, s, action, error)
-        if (action == ThreadAction.Archive && error == null && selected == s.key) selected = null
+        if (action == ThreadAction.Delete && error != null) pendingDeletes = pendingDeletes - s.key
+        if ((action == ThreadAction.Archive || action == ThreadAction.Delete) && error == null && selected == s.key) selected = null
         scope.launch {
             if (snackbar.showSnackbar(result.message, actionLabel = result.undo?.let { context.getString(R.string.sb_undo) }, withDismissAction = true) == SnackbarResult.ActionPerformed) {
                 undo = result.undo
@@ -176,27 +185,22 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         }
     }
     LaunchedEffect(undo) { undo?.let { (s, action) -> undo = null; dispatch(s, action) } }
+    LaunchedEffect(state.sessions) {
+        if (pendingDeletes.isNotEmpty()) {
+            pendingDeletes = pendingDeletes.filterTo(hashSetOf()) { key -> state.sessions.any { it.key == key } }
+        }
+    }
 
-    fun openList(wide: Boolean, search: Boolean = false) {
-        focus.clearFocus(force = true)
-        keyboard?.hide()
-        listSearch = search
-        listOpenInWide = wide
+    fun expandList(expanded: Boolean) {
+        if (app.store.settings.value.sidebarExpanded != expanded) app.store.updateSettings { it.copy(sidebarExpanded = expanded) }
     }
-    fun closeList() {
-        focus.clearFocus(force = true)
-        keyboard?.hide()
-        listSearch = false
-        listOpenInWide = null
-    }
-    fun pinList() {
-        closeList()
-        app.store.updateSettings { it.copy(threadListDocked = true) }
+    fun searchList() {
+        listSearch++
+        expandList(true)
     }
     fun select(key: String) {
         selected = key
         childAddress = null
-        closeList()
     }
 
     fun openSettings(category: SettingsCategory? = null, sessionWidth: Dp? = null) {
@@ -227,10 +231,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     CompositionLocalProvider(LocalKeepMotion provides motion) {
         BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
             val wide = maxWidth >= WideMinDp.dp
-            val listOpen = listOpenInWide == wide
-            LaunchedEffect(wide) {
-                if (listOpenInWide != null && listOpenInWide != wide) closeList()
-            }
+            val listOpen = settings.sidebarExpanded
             val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
                 if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
             val route = updateTransition(settingsOpen, label = "Keep route")
@@ -242,13 +243,14 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     layout(main.width, main.height) { if (!mainObscured) main.place(0, 0) }
                 }.then(if (settingsOpen) Modifier.semantics { hideFromAccessibility() } else Modifier),
             ) {
-                if (machines.isEmpty()) {
-                    MachinesScreen(app, onBack = null)
-                } else {
-                    val row = data.active.firstOrNull { it.session.key == selected }
+                Box(Modifier.fillMaxSize()) {
+                    val row = data.live.firstOrNull { it.session.key == selected }
                     val session = row?.session
                     val machine = state.machines.firstOrNull { it.entry.id == session?.connId }?.snap?.status
-                    fun newThread(project: Project? = null) { newThreadProject = project; newThread = true }
+                    fun newThread(project: Project? = null) {
+                        if (machines.isEmpty()) openSettings(SettingsCategory.Machines)
+                        else { newThreadProject = project; newThread = true }
+                    }
                     fun openActions(s: io.github.isac322.keep.data.Session) {
                         focus.clearFocus(force = true)
                         keyboard?.hide()
@@ -257,7 +259,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                     val docked = wide && settings.threadListDocked
                     val header: @Composable (@Composable () -> Unit, Boolean) -> Unit = { tabs, showTabs ->
                         SessionChrome(wide, row, assets, machine, session?.coreId in available,
-                            data.active.size, attentionCount, settings, { openList(wide) }, { openList(wide, search = true) }, { newThread() },
+                            buckets.needsFocus, attentionCount, settings, listOpen, { expandList(!listOpen) }, ::searchList, { newThread() },
                             { action -> if (session != null) dispatch(session, action) }, { if (session != null) openActions(session) },
                             onReconnect = { session?.let {
                                 if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
@@ -266,38 +268,37 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                             tabs = tabs, showTabs = showTabs)
                     }
                     ThreadListFrame(
-                        wide, listOpen && !docked, docked, gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
-                        onOpened = { if (it) openList(wide) else closeList() },
-                        onPin = ::pinList,
-                        rail = {
-                            ThreadRail(data.active, selected, available, assets, ime, { openList(wide) }, { openList(wide, search = true) },
-                                { select(it.key) }, ::openActions, { openSettings() }, { newThread() })
-                        },
-                        list = { pinned ->
-                            InboxScreen(app, state, data, assets, settings, selected, pinned, ime, listSearch,
-                                onClose = {
-                                    if (pinned) app.store.updateSettings { it.copy(threadListDocked = false) }
-                                    closeList()
-                                }, onOpen = { select(it.key) }, onActions = ::openActions, onNewThread = ::newThread,
+                        wide, listOpen, docked, settings.sidebarWidthDp,
+                        gesturesEnabled = !newThread && !settingsOpen && actionKey == null,
+                        onOpened = ::expandList,
+                        onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
+                        sidebar = { presentation ->
+                            InboxScreen(app, state, data, buckets, assets, settings, presentation, selected, wide, docked, listSearch,
+                                onExpanded = ::expandList,
+                                onDock = { pinned -> app.store.updateSettings { it.copy(threadListDocked = pinned) } },
+                                onOpen = { select(it.key); if (!wide) expandList(false) },
+                                onActions = ::openActions, onNewThread = ::newThread,
                                 onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
-                                onArchived = { openSettings(SettingsCategory.Archived) },
-                                onPin = if (wide) ::pinList else null)
+                                onArchived = { openSettings(SettingsCategory.Archived) })
                         },
                         session = {
                             if (session == null) {
                                 Column(Modifier.fillMaxSize()) {
                                     header({}, false)
-                                    // Nothing selected: still say which machines cannot connect and how to fix it.
-                                    state.machines.filter { it.snap.status !is io.github.isac322.keep.data.ConnStatus.Online &&
-                                        it.snap.status != io.github.isac322.keep.data.ConnStatus.Connecting }.forEach { m ->
-                                        ConnectionLine(m.entry.label, m.snap.status,
-                                            onReconnect = {
-                                                if (m.snap.status == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
-                                                else app.hub.conn(m.entry.id)?.verify()
-                                            },
-                                            onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) })
+                                    if (machines.isEmpty()) {
+                                        Box(Modifier.weight(1f).fillMaxWidth()) { MachinesScreen(app, onBack = null) }
+                                    } else {
+                                        state.machines.filter { it.snap.status !is io.github.isac322.keep.data.ConnStatus.Online &&
+                                            it.snap.status != io.github.isac322.keep.data.ConnStatus.Connecting }.forEach { m ->
+                                            ConnectionLine(m.entry.label, m.snap.status,
+                                                onReconnect = {
+                                                    if (m.snap.status == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                                                    else app.hub.conn(m.entry.id)?.verify()
+                                                },
+                                                onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) })
+                                        }
+                                        CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
                                     }
-                                    CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
                                 }
                             } else screenState.SaveableStateProvider("session:" + session.key) {
                                 key(session.key) {
@@ -310,7 +311,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         },
                     )
                     if (!settingsOpen && actionKey != null) {
-                        val actionRow = data.active.firstOrNull { it.session.key == actionKey }
+                        val actionRow = data.live.firstOrNull { it.session.key == actionKey }
                             ?: data.archived.firstOrNull { it.session.key == actionKey }
                         if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
                             onOpenChild = { target, child -> select(target.key); childAddress = child.address },

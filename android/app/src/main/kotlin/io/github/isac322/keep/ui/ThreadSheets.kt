@@ -3,9 +3,9 @@ package io.github.isac322.keep.ui
 import android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -29,7 +29,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -43,24 +42,24 @@ import io.github.isac322.keep.R
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val sheetEasing = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
 private val LocalExitSheet = compositionLocalOf<((() -> Unit) -> Unit)?> { null }
 
 @Composable
 internal fun ThreadSheet(onDismiss: () -> Unit, title: String? = null, dismissible: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
-    val reduced = LocalKeepMotion.current.reduced
+    val motion = LocalKeepMotion.current
+    val reduced = motion.reduced
     val light = K.isLight
-    val enterMs = if (reduced) 150 else 480
-    val exitMs = if (reduced) 150 else 300
+    val enterMs = 300
+    val exitMs = 200
     val scope = rememberCoroutineScope()
     val dismiss by rememberUpdatedState(onDismiss)
-    var entered by remember { mutableStateOf(false) }
+    var entered by remember { mutableStateOf(reduced) }
     var closing by remember { mutableStateOf(false) }
     val exitThen: (() -> Unit) -> Unit = { after ->
         if (!closing) {
             closing = true
             entered = false
-            scope.launch { delay(exitMs.toLong()); after() }
+            if (reduced) after() else scope.launch { delay(exitMs.toLong()); after() }
         }
     }
     val hide = { if (dismissible) exitThen(dismiss) }
@@ -81,14 +80,15 @@ internal fun ThreadSheet(onDismiss: () -> Unit, title: String? = null, dismissib
             val heightLimit = maxHeight * 0.5f
             val safeBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
             val opacity by animateFloatAsState(if (entered) 0.12f else 0f,
-                tween(if (entered) enterMs else exitMs, easing = sheetEasing), label = "Sheet scrim")
+                if (entered) motion.timing(enterMs, EmphasizedDecelerate) else motion.timing(exitMs, EmphasizedAccelerate),
+                label = "Sheet scrim")
             Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = opacity))
                 .clickable(interactionSource = null, indication = null, onClick = hide))
-            val enter = fadeIn(tween<Float>(enterMs, easing = sheetEasing))
-            val exit = fadeOut(tween<Float>(exitMs, easing = sheetEasing))
             AnimatedVisibility(entered, Modifier.align(Alignment.BottomCenter),
-                enter = if (reduced) enter else enter + slideInVertically(tween(enterMs, easing = sheetEasing)) { it },
-                exit = if (reduced) exit else exit + slideOutVertically(tween(exitMs, easing = sheetEasing)) { it }) {
+                enter = if (reduced) EnterTransition.None else fadeIn(motion.timing(enterMs, EmphasizedDecelerate)) +
+                    slideInVertically(motion.timing(enterMs, EmphasizedDecelerate)) { it },
+                exit = if (reduced) ExitTransition.None else fadeOut(motion.timing(exitMs, EmphasizedAccelerate)) +
+                    slideOutVertically(motion.timing(exitMs, EmphasizedAccelerate)) { it }) {
                 val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
                 Column(Modifier.fillMaxWidth().heightIn(max = heightLimit).clip(shape).background(K.popover)
                     .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
@@ -112,7 +112,7 @@ internal fun ThreadSheetRow(label: String, icon: ImageVector, enabled: Boolean =
         destructive -> K.error
         else -> K.fg
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(enabled = enabled, role = Role.Button) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).keepClickable(enabled = enabled, immediate = true) {
         if (closes && exitThen != null) exitThen(action) else action()
     }
         .padding(horizontal = 16.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
