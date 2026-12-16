@@ -9,12 +9,13 @@
     <string name="ss_helper">Helper</string>
     <string name="ss_thread_actions">Thread actions</string>
     <string name="ss_end_helper">End this helper</string>
+    <string name="ss_helper_open">Open</string>
+    <string name="ss_helper_end">End</string>
+    <string name="ss_open_helper_named">Open helper: %1$s</string>
     <string name="ss_copy_screen">Copy screen text</string>
     <string name="ss_fit_desktop">Keep desktop size</string>
     <string name="ss_fit_phone">Fit to phone</string>
     <string name="ss_waiting_terminal">Waiting for this thread’s terminal…</string>
-    <string name="ss_select_text">Select text</string>
-    <string name="ss_copy_all">Copy all</string>
     <string name="ss_terminal">Terminal</string>
     <string name="ss_terminal_address">Terminal %1$s</string>
     <string name="ss_jump_to_latest">Jump to latest</string>

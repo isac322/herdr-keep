@@ -1,14 +1,17 @@
 //! Terminal engine: attach bytes → `alacritty_terminal` grid → styled runs for the UI.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::ops::Range;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use regex::Regex;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -34,13 +37,24 @@ pub struct TermRun {
     pub text: String,
     pub fg: u32,
     pub bg: u32,
-    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 wide.
+    /// 1 bold, 2 italic, 4 underline, 8 strikethrough, 16 wide, 32 hidden.
     pub flags: u8,
+    pub uri: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct TermSelection {
+    /// Terminal-relative rows: negative rows are in scrollback.
+    pub start_row: i32,
+    pub start_col: u16,
+    pub end_row: i32,
+    pub end_col: u16,
 }
 
 #[derive(uniffi::Record)]
 pub struct TermLine {
     pub runs: Vec<TermRun>,
+    pub wrapped: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -57,6 +71,7 @@ pub struct TermFrame {
     pub alt_screen: bool,
     pub bracketed_paste: bool,
     pub mouse_mode: bool,
+    pub selection: Option<TermSelection>,
 }
 
 #[derive(uniffi::Enum, Clone, Copy, Debug)]
@@ -220,16 +235,25 @@ impl Engine {
         let offset = grid.display_offset();
         let mode = *self.term.mode();
         let mut lines = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let row = &grid[Line(r as i32 - offset as i32)];
+        let mut text = String::new();
+        while logical_start < end {
+            text.clear();
+            let mut logical_end = logical_start;
+            loop {
+                for col in 0..cols {
+                    let cell = &grid[Line(logical_end)][Column(col)];
+                    if let Some(c) = plain_link_char(cell) {
+                        text.push(c);
+                        if let Some(extra) = cell.zerowidth() {
+                            text.extend(extra);
+                        }
+                    } else if !is_spacer(cell) {
+                        text.push(' ');
+                    }
             let mut runs: Vec<TermRun> = Vec::new();
             let mut col = 0;
             while col < cols {
                 let cell = &row[Column(col)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
                     col += 1;
                     continue;
                 }
@@ -259,6 +283,9 @@ impl Engine {
                 if cell.flags.contains(Flags::STRIKEOUT) {
                     flags |= 8;
                 }
+                logical_end += 1;
+                if logical_end == rows as i32 || !wraps(logical_end - 1) {
+                    break;
                 if wide {
                     flags |= 16;
                 }
@@ -324,8 +351,17 @@ impl Engine {
         }
     }
 
-    /// Plain text of the last `lines` lines (history included), for copy.
-    fn text(&self, lines: u32) -> String {
+    fn selection(&self) -> Option<TermSelection> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        Some(TermSelection {
+            start_row: range.start.line.0,
+            start_col: range.start.column.0 as u16,
+            end_row: range.end.line.0,
+            end_col: range.end.column.0 as u16,
+        })
+    }
+
+    fn point(&self, row: i32, col: u16) -> Point {
         let grid = self.term.grid();
         let rows = grid.screen_lines() as i32;
         let start = -(grid.history_size() as i32).max(-(lines as i32 - rows));
@@ -855,5 +891,15 @@ mod tests {
         let Engine { term, parser, .. } = &mut e;
         parser.advance(term, b"one\r\ntwo\r\nthree");
         assert_eq!(e.text(10), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn selected_text_joins_soft_wrapped_scrollback_with_wide_cells() {
+        let mut e = Engine::new(10, 2, theme());
+        let Engine { term, parser, .. } = &mut e;
+        parser.advance(term, "first\r\n0123456789한국\r\nlast".as_bytes());
+        e.select(-1, 8, 0, 3);
+        e.term.scroll_display(Scroll::Top);
+        assert_eq!(e.term.selection_to_string().as_deref(), Some("89한국"));
     }
 }

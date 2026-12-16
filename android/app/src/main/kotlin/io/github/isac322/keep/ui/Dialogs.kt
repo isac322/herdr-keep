@@ -171,27 +171,17 @@ fun SnoozeSheet(
     val nowMs by rememberSidebarClock(seconds = false)
     val zone = ZoneId.systemDefault()
     val now = remember(nowMs, zone) { Instant.ofEpochMilli(nowMs).atZone(zone) }
-    val options = remember(presets, nowMs, zone) { snoozePresets(presets, nowMs, zone) }
+    val (after, at) = remember(presets, nowMs, zone) {
+        snoozePresets(presets, nowMs, zone).partition { it.afterMinutes != null }
+    }
     val context = LocalContext.current
     val locale = context.resources.configuration.locales[0]
     val field = rememberTextFieldState()
     var invalidFor by remember { mutableStateOf<String?>(null) }
     val invalid = invalidFor == field.text.toString()
-    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until)) {
-        Column {
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom) {
-                KField(field, stringResource(R.string.sb_snooze_custom), modifier = Modifier.weight(1f),
-                    placeholder = stringResource(R.string.sb_snooze_placeholder), invalid = invalid)
-                KButton(stringResource(R.string.sb_snooze_set), {
-                    val text = field.text.toString()
-                    val until = customSnooze(text, ZonedDateTime.now())
-                    if (until != null) onPick(until) else invalidFor = text
-                }, modifier = Modifier.heightIn(min = 44.dp), tone = Tone.Primary, icon = Icons.Default.Alarm)
-            }
-            if (invalid) Text(stringResource(R.string.sb_snooze_invalid), color = K.error,
-                modifier = Modifier.padding(horizontal = 16.dp))
-            for (option in options) {
+    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), menu = "snooze") {
+        val presetRows: @Composable (List<SnoozePreset>, Int) -> Unit = { options, firstIndex ->
+            options.forEachIndexed { index, option ->
                 val target = Instant.ofEpochMilli(option.untilMs).atZone(now.zone)
                 val days = ChronoUnit.DAYS.between(now.toLocalDate(), target.toLocalDate())
                 val minutes = option.afterMinutes
@@ -218,6 +208,7 @@ fun SnoozeSheet(
                     target.dayOfWeek.getDisplayName(JavaTextStyle.SHORT, locale), clock)
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button) {
+                        threadSheetPick("snooze", if (minutes == null) "at" else "after", firstIndex + index)
                         val current = System.currentTimeMillis()
                         if (option.afterMinutes != null) onPick(current + option.afterMinutes * 60_000)
                         else if (option.untilMs > current) onPick(option.untilMs)
@@ -231,6 +222,25 @@ fun SnoozeSheet(
                 }
             }
         }
+        ThreadSheetGroups(
+            ThreadSheetGroup(1) { index ->
+                Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Bottom) {
+                    KField(field, stringResource(R.string.sb_snooze_custom), modifier = Modifier.weight(1f),
+                        placeholder = stringResource(R.string.sb_snooze_placeholder), invalid = invalid)
+                    KButton(stringResource(R.string.sb_snooze_set), {
+                        threadSheetPick("snooze", "custom", index)
+                        val text = field.text.toString()
+                        val until = customSnooze(text, ZonedDateTime.now())
+                        if (until != null) onPick(until) else invalidFor = text
+                    }, modifier = Modifier.heightIn(min = 44.dp), tone = Tone.Primary, icon = Icons.Default.Alarm)
+                }
+                if (invalid) Text(stringResource(R.string.sb_snooze_invalid), color = K.error,
+                    modifier = Modifier.padding(horizontal = 16.dp))
+            },
+            ThreadSheetGroup(after.size) { firstIndex -> presetRows(after, firstIndex) },
+            ThreadSheetGroup(at.size) { firstIndex -> presetRows(at, firstIndex) },
+        )
     }
 }
 
@@ -243,7 +253,7 @@ fun RenameDialog(
 ) {
     val state = remember { TextFieldState(current, TextRange(0, current.length)) }
     val focus = remember { FocusRequester() }
-    ThreadSheet(onDismiss, title) {
+    ThreadSheet(onDismiss, title, menu = "rename") {
         LaunchedEffect(Unit) { focus.requestFocus() }
         BasicTextField(
             state = state,
@@ -253,8 +263,14 @@ fun RenameDialog(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).border(1.dp, K.border)
                 .heightIn(min = 44.dp).padding(12.dp).focusRequester(focus).semantics { contentDescription = title },
         )
-        ThreadSheetRow(stringResource(R.string.sb_save), Icons.Default.Check) { onSave(state.text.toString().trim().ifEmpty { null }) }
-        ThreadSheetCancel(onDismiss)
+        ThreadSheetRow(stringResource(R.string.sb_save), Icons.Default.Check) {
+            threadSheetPick("rename", "save", 0)
+            onSave(state.text.toString().trim().ifEmpty { null })
+        }
+        ThreadSheetCancel {
+            threadSheetPick("rename", "cancel", 1)
+            onDismiss()
+        }
     }
 }
 
@@ -270,11 +286,22 @@ private fun ConfirmThreadSheet(
     danger: Boolean = true,
     onConfirm: () -> Unit,
 ) {
-    ThreadSheet(onDismiss, title) {
+    ThreadSheet(onDismiss, title, menu = "confirm") {
         Text(body, color = K.muted, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-        ThreadSheetRow(confirm, icon, destructive = danger, action = onConfirm)
-        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop, action = onAlt)
-        ThreadSheetCancel(onDismiss)
+        ThreadSheetDivider()
+        ThreadSheetRow(confirm, icon, destructive = danger) {
+            threadSheetPick("confirm", "confirm", 0)
+            onConfirm()
+        }
+        if (alt != null) ThreadSheetRow(alt, Icons.Default.HourglassTop) {
+            threadSheetPick("confirm", "alternate", 1)
+            onAlt()
+        }
+        ThreadSheetDivider()
+        ThreadSheetCancel {
+            threadSheetPick("confirm", "cancel", if (alt == null) 1 else 2)
+            onDismiss()
+        }
     }
 }
 
@@ -304,27 +331,22 @@ internal fun MenuIcon(icon: ImageVector, tint: Color = K.muted) {
 
 private val blockedOwnActivities = setOf("working", "pending_approval", "awaiting_input", "failed", "plan_ready")
 
-internal fun threadMenu(s: Session): List<ThreadAction> = buildList {
-    if (s.shelf == Shelf.Archived) {
-        add(ThreadAction.Restore)
-        add(ThreadAction.Delete)
-    } else {
-        add(if (s.shelf == Shelf.Pinned) ThreadAction.Unpin else ThreadAction.Pin)
-        add(if (s.shelf == Shelf.Snoozed) ThreadAction.Wake else ThreadAction.Snooze)
-        add(if (s.shelf == Shelf.Settled) ThreadAction.Unsettle else ThreadAction.Settle)
-        if (s.wake != null) add(ThreadAction.DismissWoke)
-        if (s.shelf == Shelf.Active) {
-            if (s.awaitingChildrenSince != null && s.working) add(ThreadAction.StopAwaiting)
-            else if (!s.unloaded && !s.working && s.ownActivity !in blockedOwnActivities && s.workingLeftAt == null &&
-                s.childrenWorking > 0 && s.childrenAttention == 0 && s.childrenFailed == 0 && !s.recentChildFailure
-            ) add(ThreadAction.AwaitChildren)
-        }
-        add(if (s.unread) ThreadAction.MarkRead else ThreadAction.MarkUnread)
-        add(ThreadAction.Rename)
-        if (!s.unloaded) add(ThreadAction.Unload)
-        add(ThreadAction.Archive)
-        add(ThreadAction.Delete)
-    }
+internal fun threadListActions(s: Session): List<ThreadAction> = buildList {
+    add(if (s.shelf == Shelf.Pinned) ThreadAction.Unpin else ThreadAction.Pin)
+    add(if (s.shelf == Shelf.Snoozed) ThreadAction.Wake else ThreadAction.Snooze)
+    add(if (s.shelf == Shelf.Settled) ThreadAction.Unsettle else ThreadAction.Settle)
+    if (s.wake != null) add(ThreadAction.DismissWoke)
+    add(if (s.unread) ThreadAction.MarkRead else ThreadAction.MarkUnread)
+    add(ThreadAction.Rename)
+}
+
+internal fun threadAwaitAction(s: Session): ThreadAction? = when {
+    s.shelf != Shelf.Active -> null
+    s.awaitingChildrenSince != null && s.working -> ThreadAction.StopAwaiting
+    !s.unloaded && !s.working && s.ownActivity !in blockedOwnActivities && s.workingLeftAt == null &&
+        s.childrenWorking > 0 && s.childrenAttention == 0 && s.childrenFailed == 0 && !s.recentChildFailure ->
+        ThreadAction.AwaitChildren
+    else -> null
 }
 
 /** Shared by sidebar rows, the session header, and Archive. */
@@ -381,10 +403,15 @@ fun rememberThreadActions(
         val session = latest(request)
         val dismiss = { pending = null }
         when {
-            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked)) {
+            action == ThreadAction.Archive && !session.canArchive -> ThreadSheet(dismiss, stringResource(R.string.sb_archive_blocked),
+                menu = "archive_blocked") {
                 Text(stringResource(if (session.archiveBlockedReason == "self_busy") R.string.sb_archive_blocked_working
                     else R.string.sb_archive_blocked_children), color = K.muted, modifier = Modifier.padding(horizontal = 16.dp))
-                ThreadSheetRow(stringResource(R.string.sb_ok), Icons.Default.Info, action = dismiss)
+                ThreadSheetDivider()
+                ThreadSheetRow(stringResource(R.string.sb_ok), Icons.Default.Info) {
+                    threadSheetPick("archive_blocked", "ok", 0)
+                    dismiss()
+                }
             }
             action == ThreadAction.Snooze -> SnoozeSheet(dismiss, hub.snoozePresets(session), settings.timestampFormat) {
                 invoke(latest(session), action, until = it)

@@ -15,25 +15,34 @@ internal class SidebarSwipe(
     private val cone = sqrt(3f)
     var phase = SwipePhase.Pending
         private set
+    var abandonReason: String? = null
+        private set
 
     fun move(dx: Float, dy: Float, blocked: Boolean = false): SwipePhase {
         if (phase != SwipePhase.Pending) return phase
         val x = abs(dx)
         val y = abs(dy)
         phase = when {
-            blocked -> SwipePhase.Abandoned
+            blocked -> abandon("consumed")
             x >= slop && x >= cone * y ->
-                if ((dx > 0f && opens) || (dx < 0f && closes)) SwipePhase.Locked else SwipePhase.Abandoned
-            y >= slop || (x >= 2 * slop && x < cone * y) -> SwipePhase.Abandoned
+                if ((dx > 0f && opens) || (dx < 0f && closes)) SwipePhase.Locked else abandon("direction")
+            y >= slop || (x >= 2 * slop && x < cone * y) -> abandon("vertical")
             else -> SwipePhase.Pending
         }
         return phase
     }
+
+    private fun abandon(reason: String): SwipePhase {
+        abandonReason = reason
+        return SwipePhase.Abandoned
+    }
 }
 
+internal const val SidebarFlingDpPerSecond = 400f
+
 internal fun settleSidebar(fraction: Float, velocityDpPerSecond: Float): Boolean = when {
-    velocityDpPerSecond >= 400f -> true
-    velocityDpPerSecond <= -400f -> false
+    velocityDpPerSecond >= SidebarFlingDpPerSecond -> true
+    velocityDpPerSecond <= -SidebarFlingDpPerSecond -> false
     else -> fraction >= 0.5f
 }
 

@@ -40,6 +40,7 @@ internal fun SessionChrome(
     listOpen: Boolean, onList: () -> Unit, onSearch: () -> Unit, onNew: () -> Unit,
     onAction: (ThreadAction) -> Unit, onMenu: () -> Unit, onReconnect: () -> Unit, onUnlock: () -> Unit, onMachines: () -> Unit,
     tabs: @Composable () -> Unit = {}, showTabs: Boolean = false,
+    machineTag: MachineTag? = null,
 ) {
     Column(Modifier.fillMaxWidth().background(K.chrome)) {
         if (row == null) {
@@ -62,15 +63,26 @@ internal fun SessionChrome(
             })
             else -> if (s.handoffProgress != null) stringResource(R.string.j_handoff) else statusLabel(s)
         }
-        val meta = if (wide) listOfNotNull(status, row.projectName, s.branch?.takeUnless(String::isBlank), s.machineName)
-            else listOf(row.projectName, s.machineName)
+        val meta = if (wide) listOfNotNull(status, row.projectName, s.branch?.takeUnless(String::isBlank)).joinToString(" · ")
+            else row.projectName
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth
             val inlineTabs = wide && showTabs && settings.subtabsPlacement != "overlay" &&
                 width >= if (settings.subtabsPlacement == "header") 400.dp else 460.dp
             Column {
-                Row(Modifier.fillMaxWidth().height(if (wide) 32.dp else CompactBarDp.dp).padding(start = 10.dp),
+                Row(Modifier.fillMaxWidth().height(if (wide) 32.dp else CompactBarDp.dp)
+                    .padding(start = if (machineTag == null) 10.dp else 0.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (machineTag != null) {
+                        Box(Modifier.width(4.dp).fillMaxHeight().background(machineTag.color))
+                        SidebarText(
+                            machineTag.label, K.fg, 11.sp,
+                            Modifier.widthIn(max = minOf(if (wide) 144.dp else 84.dp, width * 0.28f))
+                                .background(machineTag.color.copy(alpha = 0.15f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                            weight = FontWeight.Medium,
+                        )
+                    }
                     if (!wide) ThreadAgentMark(row, assets)
                     Box(Modifier.width(12.dp), contentAlignment = Alignment.Center) { ThreadStateMark(mark) }
                     if (wide) {
@@ -78,12 +90,12 @@ internal fun SessionChrome(
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             SidebarText(row.title, size = 14.sp, modifier = Modifier.weight(1f, fill = false),
                                 weight = if (s.unread) FontWeight.SemiBold else FontWeight.Normal)
-                            SidebarText(meta.joinToString(" · "), K.dim, 12.sp, Modifier.weight(1f))
+                            SidebarText(meta, K.dim, 12.sp, Modifier.weight(1f))
                         }
                     } else {
                         Column(Modifier.weight(1f).keepClickable { onAction(ThreadAction.Rename) }) {
                             SidebarText(row.title, size = 15.sp, weight = FontWeight.SemiBold)
-                            SidebarText(meta.joinToString(" · "), K.dim, 12.sp)
+                            SidebarText(meta, K.dim, 12.sp)
                         }
                     }
                     if (inlineTabs) Box(Modifier.widthIn(max = minOf(220.dp, width * 0.35f))) { tabs() }

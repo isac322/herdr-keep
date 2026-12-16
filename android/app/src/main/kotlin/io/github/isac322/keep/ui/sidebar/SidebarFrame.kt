@@ -32,6 +32,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import io.github.isac322.keep.R
+import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalCanvasView.SidebarTouch
 import io.github.isac322.keep.ui.K
@@ -184,6 +185,9 @@ internal fun ThreadListFrame(
                             var released = false
                             var edgeOwned = false
                             var velocity = 0f
+                            var swipeOrigin: String? = null
+                            var swipeReason: String? = null
+                            var dragFromRest = false
                             try {
                                 if (!enabled || down.position.x < leftInset || down.position.x >= size.width - rightInset ||
                                     !belowTop
@@ -196,6 +200,12 @@ internal fun ThreadListFrame(
                                     down.position.x < edge - 44.dp.toPx()
                                 // Anything right of the column can swipe, including the "Pick a thread" placeholder.
                                 if (inSearch && !inStrip) return@awaitEachGesture
+                                swipeOrigin = when {
+                                    inStrip || inColumn && panel.fraction > 0f -> "list"
+                                    inColumn -> "rail"
+                                    onTerminal -> "terminal"
+                                    else -> "placeholder"
+                                }
                                 val fromRest = !panel.moving
                                 val swipe = SidebarSwipe(opens = !inStrip && (!openNow || !fromRest), closes = openNow || !fromRest,
                                     density = density, touchSlop = viewConfiguration.touchSlop)
@@ -240,7 +250,14 @@ internal fun ThreadListFrame(
                                     }
                                     last = event
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (event.changes.any { it.id != down.id && it.pressed } || terminal?.longPressStarted == true) break
+                                    if (event.changes.any { it.id != down.id && it.pressed }) {
+                                        if (isDrag) swipeReason = "multitouch"
+                                        break
+                                    }
+                                    if (terminal?.longPressStarted == true) {
+                                        if (isDrag) swipeReason = "long_press"
+                                        break
+                                    }
                                     val delta = change.position - down.position
                                     if (change.position != change.previousPosition) {
                                         tracker.addPosition(change.uptimeMillis, change.position)
@@ -271,17 +288,24 @@ internal fun ThreadListFrame(
                                         continue
                                     }
                                     when (swipe.move(delta.x, delta.y, blocked = !edgeOwned && change.isConsumed)) {
-                                        SwipePhase.Abandoned -> break
+                                        SwipePhase.Abandoned -> {
+                                            if (delta.getDistance() >= viewConfiguration.touchSlop) swipeReason = swipe.abandonReason
+                                            break
+                                        }
                                         SwipePhase.Pending -> {
                                             if (edgeOwned) change.consume()
                                             if (!edgeOwned && terminal == null) {
                                                 last = awaitPointerEvent(PointerEventPass.Final)
-                                                if (change.isConsumed && delta.getDistance() >= viewConfiguration.touchSlop) break
+                                                if (change.isConsumed && delta.getDistance() >= viewConfiguration.touchSlop) {
+                                                    swipeReason = "consumed"
+                                                    break
+                                                }
                                             }
                                         }
                                         SwipePhase.Locked -> {
                                             if (!isDrag) {
                                                 isDrag = true
+                                                dragFromRest = !panel.moving
                                                 dragStart = panel.position
                                                 aboveThreshold = dragStart >= 0.5f
                                                 panel.interrupt()
@@ -311,13 +335,33 @@ internal fun ThreadListFrame(
                                 if (didResize) {
                                     panel.resizing = false
                                     val next = panel.resizeWidth
-                                    if (released && next != null && next != width) setWidth(next)
-                                    else panel.resizeWidth = null
+                                    if (released && next != null && next != width) {
+                                        setWidth(next)
+                                        Diag.event("sidebar.resize", "widthDp" to next)
+                                    } else panel.resizeWidth = null
                                 }
                                 if (isDrag) {
                                     panel.dragging = false
                                     val next = if (released) settleSidebar(panel.fraction, velocity) else openNow
+                                    val origin = swipeOrigin
+                                    if (origin != null) {
+                                        val flung = abs(velocity) >= SidebarFlingDpPerSecond
+                                        val returned = dragFromRest && next == openNow
+                                        val result = when {
+                                            !released || returned -> "abandon"
+                                            next -> "open"
+                                            else -> "close"
+                                        }
+                                        val reason = when {
+                                            !released -> swipeReason ?: "cancel"
+                                            flung -> "velocity"
+                                            else -> "threshold"
+                                        }
+                                        Diag.event("sidebar.swipe", "origin" to origin, "result" to result, "reason" to reason)
+                                    }
                                     updateOpenNow(next)
+                                } else if (!didResize && swipeOrigin != null && swipeReason != null) {
+                                    Diag.event("sidebar.swipe", "origin" to swipeOrigin, "result" to "abandon", "reason" to swipeReason)
                                 }
                                 // Keep bucket order fixed through the rest of vertical scrolls and multi-touch.
                                 try {

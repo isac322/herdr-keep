@@ -9,12 +9,13 @@
     <string name="ss_helper">보조 에이전트</string>
     <string name="ss_thread_actions">스레드 작업</string>
     <string name="ss_end_helper">이 보조 에이전트 종료</string>
+    <string name="ss_helper_open">열기</string>
+    <string name="ss_helper_end">종료</string>
+    <string name="ss_open_helper_named">헬퍼 열기: %1$s</string>
     <string name="ss_copy_screen">화면 텍스트 복사</string>
     <string name="ss_fit_desktop">데스크톱 크기 유지</string>
     <string name="ss_fit_phone">휴대전화에 맞추기</string>
     <string name="ss_waiting_terminal">스레드의 터미널을 기다리는 중…</string>
-    <string name="ss_select_text">텍스트 선택</string>
-    <string name="ss_copy_all">모두 복사</string>
     <string name="ss_terminal">터미널</string>
     <string name="ss_terminal_address">터미널 %1$s</string>
     <string name="ss_jump_to_latest">최신 출력으로 이동</string>

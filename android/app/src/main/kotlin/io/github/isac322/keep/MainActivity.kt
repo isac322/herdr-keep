@@ -77,6 +77,7 @@ import io.github.isac322.keep.ui.SessionScreen
 import io.github.isac322.keep.ui.SettingsCategory
 import io.github.isac322.keep.ui.SettingsScreen
 import io.github.isac322.keep.ui.rememberKeepMotion
+import io.github.isac322.keep.ui.rememberMachineTags
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -164,6 +165,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val context = LocalContext.current
     val assets = rememberSidebarAssets()
     val data = rememberThreadListData(state, settings, assets)
+    val machineTags = rememberMachineTags(state, settings)
     val buckets = remember(data.live, pendingDeletes, settings.sidebarThreadSortOrder) {
         bucketThreads(data.live, pendingDeletes, settings.sidebarThreadSortOrder == "created_at", SidebarRow::session)
     }
@@ -264,7 +266,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                                 if (machine == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
                                 else app.hub.conn(it.connId)?.verify()
                             } }, onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) },
-                            tabs = tabs, showTabs = showTabs)
+                            tabs = tabs, showTabs = showTabs, machineTag = session?.let(machineTags::of))
                     }
                     ThreadListFrame(
                         wide, listOpen, settings.sidebarWidthDp,
@@ -272,7 +274,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         onOpened = ::expandList,
                         onResize = { width -> app.store.updateSettings { it.copy(sidebarWidthDp = width) } },
                         sidebar = { presentation ->
-                            InboxScreen(app, state, data, buckets, assets, settings, presentation, selected, wide, listSearch,
+                            InboxScreen(app, state, data, buckets, assets, settings, machineTags, presentation, selected, wide, listSearch,
                                 onExpanded = ::expandList,
                                 onOpen = { select(it.key); if (!wide) expandList(false) },
                                 onActions = ::openActions, onNewThread = ::newThread,

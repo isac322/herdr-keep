@@ -1,11 +1,21 @@
 package io.github.isac322.keep.ui
 
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.*
@@ -13,7 +23,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.LastPage
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.filled.Settings as SettingsIcon
 import androidx.compose.material3.*
@@ -30,8 +39,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -40,11 +48,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.*
+import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.ui.sidebar.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -54,7 +64,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun InboxScreen(
     app: KeepApp, state: HubState, data: ThreadListData, buckets: SidebarBuckets<SidebarRow>, assets: SidebarAssets,
-    settings: Settings, presentation: SidebarPresentation, selected: String?, wide: Boolean,
+    settings: Settings, machineTags: MachineTags, presentation: SidebarPresentation, selected: String?, wide: Boolean,
     requestSearch: Int, onExpanded: (Boolean) -> Unit,
     onOpen: (Session) -> Unit, onActions: (Session) -> Unit, onNewThread: (Project?) -> Unit,
     onMachines: () -> Unit, onSettings: () -> Unit, onArchived: () -> Unit,
@@ -64,11 +74,9 @@ internal fun InboxScreen(
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val haptic = LocalHapticFeedback.current
     val requester = remember { FocusRequester() }
     val query = rememberTextFieldState()
     val queryText = query.text.toString().trim()
-    var actions by remember { mutableStateOf(false) }
     var filtering by remember { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableIntStateOf(0) }
     var projectHomeKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -114,11 +122,14 @@ internal fun InboxScreen(
     val byProjectRows = remember(displayed, byProject) {
         if (byProject) (pinned + active + working + snoozed).groupBy { it.project?.key } else emptyMap()
     }
-    val showMachine = state.machines.size > 1 || state.cores.size > 1
     val hasWorking = working.isNotEmpty() || pinned.any { it.session.working }
     val angle = rememberWorkingAngle(hasWorking && (wide || expandedMode || presentation.moving))
     val now = rememberSidebarClock(seconds = false, running = expandedMode && hasWorking)
     val motion = LocalKeepMotion.current
+    val animateShelves = !motion.reduced && !presentation.moving
+    val projectTransition = if (byProject && animateShelves) {
+        updateTransition(settings.collapsedProjectKeys, label = "Project groups")
+    } else null
     val rowContent: @Composable (SidebarRow, Modifier, Boolean) -> Unit = { row, modifier, enabled ->
         val started = row.session.workingSince
         val elapsed = if (row.session.working && started != null && expandedMode) compactDuration(now.value - started).format(context) else null
@@ -126,16 +137,16 @@ internal fun InboxScreen(
         SidebarThreadRow(row, row.session.key == selected, assets, settings, app.hub,
             onOpen = { focus.clearFocus(); keyboard?.hide(); onOpen(row.session) },
             onActions = { onActions(row.session) },
-            modifier = modifier, enabled = enabled, presentation = presentation, angle = angle, showMachine = showMachine, workingLabel = status)
+            modifier = modifier, enabled = enabled, presentation = presentation, angle = angle,
+            machineTag = machineTags.of(row.session), workingLabel = status)
     }
     fun setFilter(project: UnifiedProject?) = app.store.updateSettings { it.copy(projectFilter = project?.key) }
-    fun setGrouping(byProject: Boolean) {
-        app.store.updateSettings { it.copy(boringSidebarEnabled = byProject) }
-        if (!atRest) onExpanded(true)
-    }
-    fun toggleShelf(shelf: SidebarShelf) = app.store.updateSettings { s ->
+    fun toggleShelf(shelf: SidebarShelf, open: Boolean) {
         val key = shelf.setting
-        s.copy(collapsedShelves = if (key in s.collapsedShelves) s.collapsedShelves - key else s.collapsedShelves + key)
+        app.store.updateSettings { s ->
+            s.copy(collapsedShelves = if (open) s.collapsedShelves - key else s.collapsedShelves + key)
+        }
+        Diag.event("sidebar.shelf", "shelf" to key, "open" to open)
     }
     fun showProject(project: UnifiedProject, choosing: Boolean = false) {
         choosingBinding = choosing
@@ -146,11 +157,9 @@ internal fun InboxScreen(
         if (choices.size == 1 || project.isScratch && choices.isNotEmpty()) onNewThread(choices.first())
         else if (choices.isNotEmpty()) showProject(project, choosing = true)
     }
-    var menuSearch by remember { mutableStateOf(false) }
-    LaunchedEffect(atRest, requestSearch, menuSearch) {
-        if (atRest && (menuSearch || requestSearch != handledSearch)) {
+    LaunchedEffect(atRest, requestSearch) {
+        if (atRest && requestSearch != handledSearch) {
             handledSearch = requestSearch
-            menuSearch = false
             requester.requestFocus()
             keyboard?.show()
         }
@@ -170,8 +179,12 @@ internal fun InboxScreen(
         val snoozedOpen = showSnoozed && SidebarShelf.Snoozed.setting !in settings.collapsedShelves
         val settledOpen = showSettled && SidebarShelf.Settled.setting !in settings.collapsedShelves
         val headerHeight = (if (showWorking) 40 else 0) + (if (showSnoozed) 40 else 0) + (if (showSettled) 40 else 0)
-        val openShelves = listOf(workingOpen, snoozedOpen, settledOpen).count { it }.coerceAtLeast(1)
-        val shelfLimit = ((maxHeight - (44 + 88 + headerHeight + 56).dp) / openShelves).coerceAtLeast(0.dp)
+        val openShelves = ((if (workingOpen) 1 else 0) + (if (snoozedOpen) 1 else 0) +
+            (if (settledOpen) 1 else 0)).coerceAtLeast(1)
+        val shelfTargetLimit = ((maxHeight - (44 + FooterHeightDp + headerHeight + 56).dp) / openShelves).coerceAtLeast(0.dp)
+        val shelfLimit = if (animateShelves) {
+            animateDpAsState(shelfTargetLimit, motion.spatial(), label = "Dock shelf limit")
+        } else rememberUpdatedState(shelfTargetLimit)
         val expandedControls = Modifier.graphicsLayer { alpha = smoothstep(0.3f, 0.8f, presentation.fraction) }
 
         Column(Modifier.fillMaxSize()) {
@@ -200,6 +213,7 @@ internal fun InboxScreen(
                     DropdownMenu(filtering, { filtering = false }, shape = RectangleShape, containerColor = K.popover) {
                         DropdownMenuItem(text = { SidebarText(stringResource(R.string.j_clear_project_filter)) },
                             onClick = { setFilter(null); filtering = false })
+                        HorizontalDivider(color = K.border)
                         for (project in projects) DropdownMenuItem(
                             text = { SidebarText(wording.projectName(project), if (filter == project) K.accentText else K.fg) },
                             onClick = { setFilter(project); filtering = false },
@@ -237,15 +251,33 @@ internal fun InboxScreen(
                     byProject -> {
                         for (p in projects) {
                             if (filter != null && p != filter) continue
-                            val collapsed = p.key in settings.collapsedProjectKeys
+                            val open = p.key !in settings.collapsedProjectKeys
                             item(key = "project:" + p.key) {
-                                ProjectHeading(p, wording.projectName(p), app, settings, collapsed,
+                                ProjectHeading(p, wording.projectName(p), app, settings, open, animateShelves, atRest,
                                     canLaunch = p.bindings.any { it.coreId in activeCores && (it.isScratch || it.folder.isNotBlank()) },
-                                    onToggle = { app.store.updateSettings { s ->
-                                        s.copy(collapsedProjectKeys = if (p.key in s.collapsedProjectKeys) s.collapsedProjectKeys - p.key else s.collapsedProjectKeys + p.key)
-                                    } }, onMenu = { projectMenuKey = p.key }, onLaunch = { launchProject(p) })
+                                    onToggle = {
+                                        app.store.updateSettings { s ->
+                                            s.copy(collapsedProjectKeys = if (open) s.collapsedProjectKeys + p.key else s.collapsedProjectKeys - p.key)
+                                        }
+                                        Diag.event("sidebar.shelf", "shelf" to "project", "open" to !open)
+                                    }, onMenu = { projectMenuKey = p.key }, onLaunch = { launchProject(p) })
                             }
-                            if (!collapsed) rows(byProjectRows[p.key].orEmpty())
+                            val groupRows = byProjectRows[p.key].orEmpty()
+                            if (projectTransition == null) {
+                                if (open) rows(groupRows)
+                            } else if (open || p.key !in projectTransition.currentState) {
+                                // Keep exiting rows in the lazy list only while their group is transitioning.
+                                items(groupRows, key = { it.session.key }) { row ->
+                                    projectTransition.AnimatedVisibility(
+                                        visible = { p.key !in it },
+                                        modifier = motion.item(this),
+                                        enter = shelfEnter(motion),
+                                        exit = shelfExit(motion),
+                                    ) {
+                                        rowContent(row, Modifier, open)
+                                    }
+                                }
+                            }
                         }
                         rows(byProjectRows[null].orEmpty())
                     }
@@ -268,65 +300,65 @@ internal fun InboxScreen(
 
             if (!searching) {
                 if (showWorking) {
+                    val listState = rememberLazyListState()
                     val started = working.first().session.workingSince
                     val elapsed = started?.takeIf { expandedMode }?.let { compactDuration(now.value - it).format(context) }
                     val label = elapsed?.let { stringResource(R.string.sb_sidebar_working_elapsed, it) } ?: stringResource(R.string.j_working)
-                    ShelfHeader(label, working.size, !workingOpen, true, presentation, working = true) { toggleShelf(SidebarShelf.Working) }
-                    if (workingOpen) ShelfRows(working, minOf(168.dp, shelfLimit), presentation, false, rowContent)
+                    ShelfHeader(label, working.size, workingOpen, !presentation.moving, presentation, animateShelves,
+                        working = true, angle = angle) { toggleShelf(SidebarShelf.Working, !workingOpen) }
+                    ShelfBody(workingOpen, animateShelves) {
+                        ShelfRows(working, minOf(168.dp, shelfLimit.value), listState, presentation, workingOpen, rowContent)
+                    }
                 }
                 if (showSnoozed) {
+                    val listState = rememberLazyListState()
                     ScaledShelf(presentation) {
-                        ShelfHeader(stringResource(R.string.sb_snoozed_shelf), snoozed.size, !snoozedOpen, atRest, presentation) {
-                            toggleShelf(SidebarShelf.Snoozed)
+                        ShelfHeader(stringResource(R.string.sb_snoozed_shelf), snoozed.size, snoozedOpen, atRest, presentation, animateShelves) {
+                            toggleShelf(SidebarShelf.Snoozed, !snoozedOpen)
                         }
-                        if (snoozedOpen) ShelfRows(snoozed, minOf(224.dp, shelfLimit), presentation, true, rowContent)
+                        ShelfBody(snoozedOpen, animateShelves) {
+                            ShelfRows(snoozed, minOf(224.dp, shelfLimit.value), listState, presentation, snoozedOpen && atRest, rowContent)
+                        }
                     }
                 }
-                if (showSettled) ScaledShelf(presentation) {
-                    ShelfHeader(stringResource(R.string.sb_settled_shelf), settled.size, !settledOpen, atRest, presentation) {
-                        toggleShelf(SidebarShelf.Settled)
-                    }
-                    if (settledOpen) {
-                        val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
-                        ShelfRows(visible, minOf(224.dp, shelfLimit), presentation, true, rowContent) {
-                            if (settled.size > settledLimit) item("settled-more") {
-                                val count = minOf(25, settled.size - settledLimit)
-                                ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), atRest) { settledLimit += 25 }
-                            }
-                            if (settledLimit > 10) item("settled-less") {
-                                ShelfPageButton(stringResource(R.string.sb_sidebar_show_less), atRest) { settledLimit = 10 }
+                if (showSettled) {
+                    val listState = rememberLazyListState()
+                    ScaledShelf(presentation) {
+                        ShelfHeader(stringResource(R.string.sb_settled_shelf), settled.size, settledOpen, atRest, presentation, animateShelves) {
+                            toggleShelf(SidebarShelf.Settled, !settledOpen)
+                        }
+                        ShelfBody(settledOpen, animateShelves) {
+                            val visible = remember(settled, settledLimit) { settled.take(settledLimit) }
+                            val enabled = settledOpen && atRest
+                            ShelfRows(visible, minOf(224.dp, shelfLimit.value), listState, presentation, enabled, rowContent) {
+                                if (settled.size > settledLimit) item("settled-more") {
+                                    val count = minOf(25, settled.size - settledLimit)
+                                    ShelfPageButton(pluralStringResource(R.plurals.sb_sidebar_show_more, count, count), enabled) { settledLimit += 25 }
+                                }
+                                if (settledLimit > 10) item("settled-less") {
+                                    ShelfPageButton(stringResource(R.string.sb_sidebar_show_less), enabled) { settledLimit = 10 }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                ChromeButton(Icons.Default.SettingsIcon, stringResource(R.string.sb_settings), onSettings, width = RailWidthDp.dp)
-                Row(Modifier.weight(1f).then(expandedControls), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    ChromeButton(Icons.Default.Computer, stringResource(R.string.sb_machines), onMachines.takeIf { atRest })
-                    ChromeButton(Icons.Default.Archive, stringResource(R.string.sb_archived_threads), onArchived.takeIf { atRest })
-                    ChromeButton(Icons.Default.MoreVert, stringResource(R.string.j_actions), { actions = true }.takeIf { atRest })
+            val footerHeight = FooterHeightDp.dp
+            Row(Modifier.fillMaxWidth().height(footerHeight), verticalAlignment = Alignment.CenterVertically) {
+                ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), { onNewThread(null) },
+                    width = RailWidthDp.dp, height = footerHeight)
+                Row(Modifier.weight(1f).then(expandedControls)
+                    .then(if (atRest) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
+                    horizontalArrangement = Arrangement.SpaceEvenly) {
+                    ChromeButton(Icons.Default.CreateNewFolder, stringResource(R.string.sb_add_project),
+                        { addingProject = true }.takeIf { atRest }, width = 48.dp, height = footerHeight)
+                    ChromeButton(Icons.Default.Archive, stringResource(R.string.sb_archived_threads),
+                        onArchived.takeIf { atRest }, width = 48.dp, height = footerHeight)
+                    ChromeButton(Icons.Default.SettingsIcon, stringResource(R.string.sb_settings),
+                        onSettings.takeIf { atRest }, width = 48.dp, height = footerHeight)
                 }
             }
-            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                ChromeButton(Icons.Default.Add, stringResource(R.string.sb_new_thread), { onNewThread(null) }, width = RailWidthDp.dp)
-                Row(Modifier.weight(1f).then(expandedControls)) {
-                    ChromeButton(Icons.Default.CreateNewFolder, stringResource(R.string.sb_add_project), { addingProject = true }.takeIf { atRest })
-                }
-            }
-        }
-    }
-    if (actions) ThreadSheet({ actions = false }, stringResource(R.string.j_actions)) {
-        ThreadSheetRow(stringResource(if (settings.boringSidebarEnabled) R.string.j_by_status else R.string.j_by_project),
-            Icons.AutoMirrored.Filled.List) {
-            actions = false
-            setGrouping(!settings.boringSidebarEnabled)
-        }
-        ThreadSheetRow(stringResource(R.string.j_search_threads), Icons.Default.Search) {
-            actions = false
-            menuSearch = true
-            if (!atRest) onExpanded(true)
         }
     }
     projects.firstOrNull { it.key == projectMenuKey }?.let { p ->
@@ -376,12 +408,39 @@ private fun InboxEmpty(label: Int, actionLabel: Int, action: () -> Unit) {
     }
 }
 
+private const val FooterHeightDp = 48
+
+private fun shelfEnter(motion: KeepMotion) =
+    expandVertically(motion.spatial(), expandFrom = Alignment.Top) + fadeIn(motion.timing(220))
+
+private fun shelfExit(motion: KeepMotion) =
+    shrinkVertically(motion.spatial(), shrinkTowards = Alignment.Top) + fadeOut(motion.timing(200))
+
+@Composable
+private fun ShelfBody(open: Boolean, animate: Boolean, content: @Composable () -> Unit) {
+    if (animate) {
+        val motion = LocalKeepMotion.current
+        AnimatedVisibility(open, enter = shelfEnter(motion), exit = shelfExit(motion)) { content() }
+    } else if (open) content()
+}
+
+@Composable
+private fun SidebarChevron(open: Boolean, animate: Boolean, modifier: Modifier, label: String? = null) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val target = if (!open) 0f else if (rtl) -90f else 90f
+    val rotation = if (animate) {
+        animateFloatAsState(target, LocalKeepMotion.current.spatial(), label = "Sidebar chevron")
+    } else null
+    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, label, tint = K.muted,
+        modifier = modifier.graphicsLayer { rotationZ = rotation?.value ?: target })
+}
+
 @Composable
 private fun ShelfHeader(
-    label: String, count: Int, collapsed: Boolean, enabled: Boolean, presentation: SidebarPresentation,
-    working: Boolean = false, toggle: () -> Unit,
+    label: String, count: Int, open: Boolean, enabled: Boolean, presentation: SidebarPresentation, animate: Boolean,
+    working: Boolean = false, angle: State<Float>? = null, toggle: () -> Unit,
 ) {
-    val state = stringResource(if (collapsed) R.string.sb_collapsed else R.string.sb_expanded)
+    val state = stringResource(if (open) R.string.sb_expanded else R.string.sb_collapsed)
     val description = stringResource(R.string.sb_sidebar_shelf_count, label, count)
     Row(Modifier.fillMaxWidth().height(40.dp).background(K.raised)
         .keepClickable(enabled = enabled, immediate = true, onClick = toggle).semantics {
@@ -392,7 +451,7 @@ private fun ShelfHeader(
         if (working) Row(Modifier.width(RailWidthDp.dp).clearAndSetSemantics {},
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Sync, null, tint = K.working, modifier = Modifier.size(14.dp))
+            WorkingArc(angle, Modifier.size(14.dp), sweep = 270f)
             SidebarText(if (count > 99) "99+" else count.toString(), K.fg, 12.sp)
         } else Spacer(Modifier.width(RailWidthDp.dp))
         Row(Modifier.weight(1f).padding(end = 8.dp).clearAndSetSemantics {}
@@ -400,8 +459,7 @@ private fun ShelfHeader(
             verticalAlignment = Alignment.CenterVertically) {
             SidebarText(label, K.fg, 13.sp, Modifier.weight(1f), weight = FontWeight.Medium)
             SidebarText(count.toString(), K.muted, 12.sp)
-            Icon(if (collapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Default.ExpandMore,
-                null, tint = K.muted, modifier = Modifier.size(18.dp))
+            SidebarChevron(open, animate, Modifier.size(18.dp))
         }
     }
 }
@@ -417,15 +475,14 @@ private fun ScaledShelf(presentation: SidebarPresentation, content: @Composable 
 
 @Composable
 private fun ShelfRows(
-    rows: List<SidebarRow>, limit: Dp, presentation: SidebarPresentation, expandedOnly: Boolean,
+    rows: List<SidebarRow>, limit: Dp, state: LazyListState, presentation: SidebarPresentation, enabled: Boolean,
     rowContent: @Composable (SidebarRow, Modifier, Boolean) -> Unit,
     footer: LazyListScope.() -> Unit = {},
 ) {
-    val enabled = !expandedOnly || presentation.expandedAtRest
     val motion = LocalKeepMotion.current
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = limit)
         .then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
-        userScrollEnabled = enabled) {
+        state = state, userScrollEnabled = enabled) {
         items(rows, key = { it.session.key }) { row ->
             rowContent(row, if (presentation.dragging) Modifier else motion.item(this), enabled)
         }
@@ -443,12 +500,15 @@ private fun ShelfPageButton(label: String, enabled: Boolean, action: () -> Unit)
 
 @Composable
 private fun ProjectHeading(project: UnifiedProject, name: String, app: KeepApp, settings: Settings,
-    collapsed: Boolean, canLaunch: Boolean, onToggle: () -> Unit, onMenu: () -> Unit, onLaunch: () -> Unit) {
-    val toggle = stringResource(if (collapsed) R.string.sb_expand_project else R.string.sb_collapse_project, name)
+    open: Boolean, animate: Boolean, enabled: Boolean, canLaunch: Boolean, onToggle: () -> Unit,
+    onMenu: () -> Unit, onLaunch: () -> Unit) {
+    val toggle = stringResource(if (open) R.string.sb_collapse_project else R.string.sb_expand_project, name)
     Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-        ChromeButton(if (collapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Default.ExpandMore,
-            toggle, onToggle, width = 28.dp, ink = 14.dp)
-        Row(Modifier.weight(1f).fillMaxHeight().keepClickable(onClick = onToggle),
+        Box(Modifier.size(28.dp, 44.dp).keepClickable(enabled = enabled, bounded = false, onClick = onToggle),
+            contentAlignment = Alignment.Center) {
+            SidebarChevron(open, animate, Modifier.size(14.dp), toggle)
+        }
+        Row(Modifier.weight(1f).fillMaxHeight().keepClickable(enabled = enabled, onClick = onToggle),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             ProjectMark(project, name, settings, app.hub, size = 16.dp)
             SidebarText(name, size = 13.sp, weight = FontWeight.Medium)

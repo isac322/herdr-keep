@@ -2,6 +2,7 @@ package io.github.isac322.keep.data
 
 import android.util.Log
 import io.github.isac322.keep.core.CoreException
+import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.ui.BiometricGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -124,6 +125,13 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
     }
 
     fun conn(id: String): MachineConn? = conns.value[id]
+
+    internal fun diagnosticMachine(): Machine? {
+        for (conn in conns.value.values) {
+            if (conn.state.value.status is ConnStatus.Online) conn.machine?.let { return it }
+        }
+        return null
+    }
 
     fun verifyAll() = conns.value.values.forEach { it.verify() }
 

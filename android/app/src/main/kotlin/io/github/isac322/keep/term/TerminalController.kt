@@ -11,6 +11,7 @@ import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.core.TermTheme
 import io.github.isac322.keep.core.TerminalListener
 import io.github.isac322.keep.core.TerminalSession
+import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.ConnStatus
@@ -50,10 +51,11 @@ internal class TerminalGridReport {
         sentRows = rows
     }
 
-    fun sendIfChanged(cols: Int, rows: Int, send: (Int, Int) -> Unit) {
-        if (cols == sentCols && rows == sentRows) return
+    fun sendIfChanged(cols: Int, rows: Int, send: (Int, Int) -> Unit): Boolean {
+        if (cols == sentCols && rows == sentRows) return false
         send(cols, rows)
         reset(cols, rows)
+        return true
     }
 }
 
@@ -85,6 +87,7 @@ class TerminalController(
     private var attachJob: Job? = null
     private var phoneCols = 0
     private var phoneRows = 0
+    private var gridReason = GridReason.Size
     private val gridReport = TerminalGridReport()
     private var canvas: WeakReference<TerminalCanvasView>? = null
     var fit: FitMode = initialFit
@@ -102,7 +105,7 @@ class TerminalController(
 
     val cellWidthPx: Float? get() = canvas?.get()?.takeIf { it.isAttachedToWindow }?.cellW
 
-    fun bindCanvas(view: TerminalCanvasView) {
+    internal fun bindCanvas(view: TerminalCanvasView) {
         canvas = WeakReference(view)
     }
 
@@ -176,8 +179,9 @@ class TerminalController(
                 session = s
                 // A phone attach already claims its requested grid. A resumed desktop attach does not.
                 if (phone && fit == FitMode.Phone) gridReport.reset(cols, rows) else gridReport.reset()
+                if (phone) logGrid(cols, rows, GridReason.Size, remote = true)
                 // A committed pane resize or fit change can arrive while the attach is suspended.
-                if (fit == FitMode.Phone) sendPhoneGrid(s)
+                if (fit == FitMode.Phone && sendPhoneGrid(s)) logGrid(phoneCols, phoneRows, gridReason, remote = true)
                 if (K.isLight != wasLight) applyTheme()
                 _state.value = AttachState.Live
                 _frame.value = s.snapshot()
@@ -220,33 +224,34 @@ class TerminalController(
         }
     }
 
-    /** The view measured a new grid for the phone. */
-    fun onGrid(cols: Int, rows: Int) {
-        phoneCols = cols
-        phoneRows = rows
-        if (fit == FitMode.Phone) session?.let(::sendPhoneGrid)
-    }
-
-    private fun sendPhoneGrid(s: TerminalSession) {
-        gridReport.sendIfChanged(phoneCols, phoneRows) { cols, rows ->
-            s.resize(cols.toUShort(), rows.toUShort())
-        }
-    }
-
-    fun setFit(mode: FitMode) {
-        if (mode == fit) return
+    /** Apply fit and geometry together once the view has stopped changing. */
+    internal fun onGrid(size: GridSize, mode: FitMode, reason: GridReason) {
+        phoneCols = size.cols
+        phoneRows = size.rows
+        gridReason = reason
+        val fitChanged = mode != fit
         fit = mode
-        val s = session ?: return
-        if (mode == FitMode.Phone && phoneCols > 0) {
-            followJob?.cancel()
-            sendPhoneGrid(s)
-        } else {
-            // Desktop follows external sizes; the next phone grid must claim control again.
-            gridReport.reset()
-            conn.state.value.terminals[address]?.let { s.setLocalSize(it.cols.toUShort(), it.rows.toUShort()) }
-            followDesktopSize()
+        val s = session
+        if (s != null && fitChanged) {
+            if (mode == FitMode.Phone) {
+                followJob?.cancel()
+            } else {
+                // Desktop follows external sizes; the next phone grid must claim control again.
+                gridReport.reset()
+                conn.state.value.terminals[address]?.let { s.setLocalSize(it.cols.toUShort(), it.rows.toUShort()) }
+                followDesktopSize()
+            }
         }
+        val remote = s != null && mode == FitMode.Phone && sendPhoneGrid(s)
+        logGrid(size.cols, size.rows, reason, remote)
     }
+
+    private fun logGrid(cols: Int, rows: Int, reason: GridReason, remote: Boolean) {
+        Diag.event("term.grid", "cols" to cols, "rows" to rows, "reason" to reason.wire, "remote" to remote)
+    }
+
+    private fun sendPhoneGrid(s: TerminalSession): Boolean =
+        gridReport.sendIfChanged(phoneCols, phoneRows) { cols, rows -> s.resize(cols.toUShort(), rows.toUShort()) }
 
     /** Repaint the live terminal without changing its grid or claiming the PTY size. */
     fun applyTheme() {
@@ -318,7 +323,15 @@ class TerminalController(
 
     fun scroll(lines: Int) = session?.scroll(lines)
     fun scrollToBottom() = session?.scrollToBottom()
-    fun copyText(lines: Int = 500): String = session?.text(lines.toUInt()) ?: ""
+    internal fun copyScreen(): String? = canvas?.get()?.screenText()
+    internal fun dismissSelection() { canvas?.get()?.clearSelection() }
+
+    internal fun select(range: TerminalRange) {
+        session?.select(range.start.row, range.start.col.toUShort(), range.end.row, range.end.col.toUShort())
+    }
+
+    internal fun clearSelection() { session?.clearSelection() }
+    internal fun selectionText(): String = session?.selectionText().orEmpty()
 
     internal fun barPaste(message: String, enter: Boolean = false): Boolean {
         val s = session ?: return false

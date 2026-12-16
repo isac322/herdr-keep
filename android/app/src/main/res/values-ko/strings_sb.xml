@@ -174,7 +174,6 @@
     <string name="j_by_project">프로젝트별</string>
     <string name="j_clear_project_filter">프로젝트 필터 해제</string>
     <string name="j_no_matches">검색 결과가 없습니다</string>
-    <string name="j_actions">작업</string>
     <string name="j_working">작업 중</string>
     <string name="j_helpers">헬퍼</string>
     <string name="j_end_helper_named">헬퍼 종료: %1$s</string>

@@ -24,6 +24,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,12 +59,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.SubdirectoryArrowRight
 import androidx.compose.material3.Icon
@@ -111,8 +110,11 @@ import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.data.get
 import io.github.isac322.keep.data.str
 import io.github.isac322.keep.term.AttachState
+import io.github.isac322.keep.term.GridReason
+import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalController
+import io.github.isac322.keep.term.TerminalRange
 import io.github.isac322.keep.ui.keybar.KeyBar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -188,7 +190,6 @@ internal fun SessionScreen(
         }
     }
 
-    var copyText by remember { mutableStateOf<String?>(null) }
     var terminalFocused by remember { mutableStateOf(false) }
     LaunchedEffect(childAddress, tabs) {
         if (childAddress != null) {
@@ -206,15 +207,24 @@ internal fun SessionScreen(
             c.start()
             onDispose { c.close() }
         }
-        LaunchedEffect(c, settings.fitMode) { c.setFit(settings.fitMode) }
         LaunchedEffect(c, K.isLight) { c.applyTheme() }
         c
     }
 
     val activeAddress by rememberUpdatedState(current?.address)
+    val showToast by rememberUpdatedState(toast)
     DisposableEffect(session.key, controller) {
         controls.key = session.key
-        controls.copy = controller?.let { terminal -> { copyText = terminal.copyText() } }
+        controls.copy = controller?.let { terminal ->
+            {
+                terminal.copyScreen()?.let { text ->
+                    ctx.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.ss_terminal), text))
+                    showToast(ctx.getString(R.string.term_screen_copied))
+                }
+                Unit
+            }
+        }
         controls.endChildTab = { child -> if (activeAddress == hub.address(session, child.address)) tabIndex = 0 }
         onDispose {
             if (controls.key == session.key) {
@@ -227,6 +237,9 @@ internal fun SessionScreen(
 
     BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
         val sessionWidth = maxWidth
+        // Keep one input row and at least a cursor row on the cover display.
+        val showKeyBar = maxHeight >= (if (tabs.size > 1) 188.dp else 160.dp)
+        val compactInput = ime && maxHeight < 232.dp
         Column(Modifier.fillMaxSize()) {
             header({ SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) { tabIndex = it } }, tabs.size > 1)
 
@@ -236,8 +249,7 @@ internal fun SessionScreen(
                 if (controller != null) {
                     // One view per attached terminal: its input sink is bound at creation.
                     key(controller) {
-                        TerminalHost(controller, settings.fontSizeSp, settings.fitMode, onFocus = { terminalFocused = it },
-                            onLongPress = { copyText = controller.copyText() }) { factor ->
+                        TerminalHost(controller, settings.fontSizeSp, settings.fitMode, visible, onFocus = { terminalFocused = it }) { factor ->
                             app.store.updateSettings { it.copy(fontSizeSp = (it.fontSizeSp * factor).coerceIn(7f, 22f)) }
                         }
                     }
@@ -258,27 +270,10 @@ internal fun SessionScreen(
             if (controller != null) {
                 key(controller.address) {
                     Column(Modifier.fillMaxWidth()) {
-                        SessionInput(controller, conn, settings, ime, terminalFocused, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast)
+                        SessionInput(controller, conn, settings, ime && showKeyBar, terminalFocused, compactInput,
+                            onEdit = { onEditKeyBar(sessionWidth) }, toast = toast)
                     }
                 }
-            }
-        }
-    }
-
-    copyText?.let { text ->
-        ThreadSheet({ copyText = null }, stringResource(R.string.ss_select_text)) {
-            ThreadSheetRow(stringResource(R.string.ss_copy_all), Icons.Default.ContentCopy) {
-                ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.ss_terminal), text))
-                copyText = null
-            }
-            SelectionContainer {
-                Text(
-                    text,
-                    color = K.fg,
-                    fontFamily = TermMono,
-                    fontSize = 12.sp,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                )
             }
         }
     }
@@ -329,8 +324,8 @@ private fun TerminalHost(
     c: TerminalController,
     fontSp: Float,
     fit: FitMode,
+    visible: Boolean,
     onFocus: (Boolean) -> Unit,
-    onLongPress: () -> Unit,
     onZoom: (Float) -> Unit,
 ) {
     val frame by c.frame.collectAsState()
@@ -338,6 +333,10 @@ private fun TerminalHost(
     val fitCols = if (fit == FitMode.Desktop) frame?.cols?.toInt() ?: 0 else 0
     val target = LocalListGestureTarget.current
     val currentFocus by rememberUpdatedState(onFocus)
+    val currentZoom by rememberUpdatedState(onZoom)
+    var selectionActive by remember { mutableStateOf(false) }
+    BackHandler(enabled = visible && selectionActive) { c.dismissSelection() }
+    LaunchedEffect(c, visible) { if (!visible) c.dismissSelection() }
     val terminalLabel = stringResource(R.string.ss_terminal_address, c.address)
     val terminalBg = K.termBg
     Box(Modifier.fillMaxSize().background(K.canvas).padding(start = 4.dp, end = 2.dp)) {
@@ -345,12 +344,15 @@ private fun TerminalHost(
             modifier = Modifier.fillMaxSize().clipToBounds().semantics { contentDescription = terminalLabel },
             factory = { ctx ->
                 TerminalCanvasView(ctx, object : TerminalCanvasView.Sink {
-                    override fun onGrid(cols: Int, rows: Int) = c.onGrid(cols, rows)
+                    override fun onGrid(size: GridSize, fit: FitMode, reason: GridReason) = c.onGrid(size, fit, reason)
                     override fun text(text: String, ctrl: Boolean, alt: Boolean) { c.text(text, ctrl, alt) }
                     override fun key(key: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) { c.key(key, ctrl, alt, shift) }
                     override fun scroll(lines: Int) { c.scroll(lines) }
-                    override fun longPress() = onLongPress()
-                    override fun zoom(factor: Float) = onZoom(factor)
+                    override fun select(range: TerminalRange) = c.select(range)
+                    override fun selectionText() = c.selectionText()
+                    override fun selectionChanged(active: Boolean) { selectionActive = active }
+                    override fun clearSelection() = c.clearSelection()
+                    override fun zoom(factor: Float) = currentZoom(factor)
                     override fun takeModifiers() = c.takeModifiers()
                 }).also { view ->
                     c.bindCanvas(view)
@@ -364,8 +366,7 @@ private fun TerminalHost(
             },
             update = { v ->
                 if (v.defaultBg != terminalBg) v.defaultBg = terminalBg
-                v.fontSizeSp = fontSp
-                v.fitColumns = fitCols
+                v.configure(fontSp, fit, fitCols)
                 v.frame = frame
             },
         )
@@ -429,8 +430,9 @@ private fun SessionInput(
     c: TerminalController,
     conn: MachineConn,
     settings: Settings,
-    ime: Boolean,
+    showKeys: Boolean,
     terminalFocused: Boolean,
+    compact: Boolean,
     onEdit: () -> Unit,
     toast: (String) -> Unit,
 ) {
@@ -480,7 +482,7 @@ private fun SessionInput(
     }
     val attachImage = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     var inputFocused by remember { mutableStateOf(false) }
-    if (ime && (inputFocused || terminalFocused)) KeyBar(c, settings, onAttachImage = attachImage, onEdit = onEdit, toast = toast)
+    if (showKeys && (inputFocused || terminalFocused)) KeyBar(c, settings, onAttachImage = attachImage, onEdit = onEdit, toast = toast)
     Row(
         Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 2.dp),
         verticalAlignment = Alignment.Bottom,
@@ -491,7 +493,7 @@ private fun SessionInput(
             state = state,
             textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
             cursorBrush = SolidColor(K.ring),
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = if (compact) 1 else 6),
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.None,
                 autoCorrectEnabled = false,

@@ -38,7 +38,10 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
@@ -50,6 +53,7 @@ import io.github.isac322.keep.R
 import io.github.isac322.keep.data.*
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.LocalKeepMotion
+import io.github.isac322.keep.ui.MachineTag
 import io.github.isac322.keep.ui.Mono
 import io.github.isac322.keep.ui.keepClickable
 import kotlinx.coroutines.CancellationException
@@ -197,6 +201,16 @@ internal fun rememberWorkingAngle(working: Boolean): State<Float>? {
 }
 
 @Composable
+internal fun WorkingArc(angle: State<Float>?, modifier: Modifier, sweep: Float) {
+    Canvas(modifier) {
+        val stroke = 1.5.dp.toPx()
+        drawArc(K.working, (angle?.value ?: 0f) - 90f, sweep, false,
+            topLeft = Offset(stroke / 2f, stroke / 2f),
+            size = Size(size.width - stroke, size.height - stroke), style = Stroke(stroke))
+    }
+}
+
+@Composable
 internal fun SidebarThreadRow(
     row: SidebarRow,
     active: Boolean,
@@ -209,7 +223,7 @@ internal fun SidebarThreadRow(
     enabled: Boolean = true,
     presentation: SidebarPresentation? = null,
     angle: State<Float>? = null,
-    showMachine: Boolean = false,
+    machineTag: MachineTag? = null,
     workingLabel: String? = null,
 ) {
     val session = row.session
@@ -226,9 +240,15 @@ internal fun SidebarThreadRow(
     val previewAlpha by animateFloatAsState(if (collapsed && preview) 1f else 0f, motion.timing(150), label = "Thread name")
     val overflow = if (presentation?.moving == true) TextOverflow.Clip else TextOverflow.Ellipsis
     val surface = if (active) K.selected else K.chrome
-    val meta = remember(row.projectName, session.branch, session.machineName, showMachine) {
-        listOfNotNull(row.projectName, session.branch?.takeUnless(String::isBlank), session.machineName.takeIf { showMachine })
-            .joinToString(" · ")
+    val meta = remember(row.projectName, session.branch, machineTag) {
+        buildAnnotatedString {
+            if (machineTag != null) {
+                withStyle(SpanStyle(color = machineTag.color)) { append(machineTag.label) }
+                append(" · ")
+            }
+            append(row.projectName)
+            session.branch?.takeIf { it.isNotBlank() }?.let { append(" · "); append(it) }
+        }
     }
     Row(
         modifier.fillMaxWidth().height(56.dp)
@@ -240,7 +260,7 @@ internal fun SidebarThreadRow(
             )
             .semantics {
                 selected = active
-                contentDescription = listOfNotNull(row.title, status, meta).joinToString(" · ")
+                contentDescription = listOfNotNull(row.title, status, meta.text).joinToString(" · ")
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -255,12 +275,7 @@ internal fun SidebarThreadRow(
                 }
                 ProjectMark(row.project, row.projectName, settings, hub, Modifier.graphicsLayer { alpha = opacity },
                     size = 32.dp, scratch = session.isScratch || row.project?.isScratch == true)
-                if (working) Canvas(Modifier.size(38.dp)) {
-                    val stroke = 1.5.dp.toPx()
-                    drawArc(K.working, (angle?.value ?: 0f) - 90f, 105f, false,
-                        topLeft = Offset(stroke / 2f, stroke / 2f),
-                        size = Size(size.width - stroke, size.height - stroke), style = Stroke(stroke))
-                }
+                if (working) WorkingArc(angle, Modifier.size(38.dp), sweep = 105f)
                 Box(Modifier.align(Alignment.BottomStart).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
                     ThreadAgentMark(row, assets, size = 11.dp)
                 }
@@ -268,6 +283,11 @@ internal fun SidebarThreadRow(
                     Box(Modifier.align(Alignment.TopEnd).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
                         ThreadStateMark(mark)
                     }
+                }
+                if (machineTag != null && presentation != null) {
+                    Box(Modifier.align(Alignment.BottomEnd).size(7.dp)
+                        .graphicsLayer { alpha = 1f - smoothstep(0.30f, 0.80f, presentation.fraction) }
+                        .background(surface, CircleShape).padding(1.dp).background(machineTag.color, CircleShape))
                 }
             }
             if (previewAlpha > 0f) Popup(ThreadNamePosition, properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
@@ -283,7 +303,8 @@ internal fun SidebarThreadRow(
             Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.50f, 0.85f, presentation?.fraction ?: 1f) },
                 verticalAlignment = Alignment.CenterVertically) {
                 if (status != null) SidebarText(status, mark.wordColor(), 11.sp, Modifier.padding(end = 6.dp), overflow = overflow)
-                SidebarText(meta, K.muted, 11.sp, Modifier.weight(1f), overflow = overflow)
+                Text(meta, Modifier.weight(1f), color = K.muted, fontSize = 11.sp, lineHeight = 13.75.sp,
+                    maxLines = 1, softWrap = false, overflow = overflow)
             }
             Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.22f, 0.55f, presentation?.fraction ?: 1f) },
                 horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {

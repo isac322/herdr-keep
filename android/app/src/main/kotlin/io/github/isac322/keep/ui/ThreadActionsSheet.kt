@@ -10,6 +10,9 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ChildAgent
@@ -40,16 +43,28 @@ internal fun ThreadActionsSheet(
     val context = LocalContext.current
     val session = row.session
     var helpers by remember(session.key) { mutableStateOf(false) }
-    val copy = controls.copy.takeIf { controls.key == session.key }
-    if (helpers) {
-        ThreadSheet({ helpers = false }, stringResource(R.string.j_helpers)) {
-            for (child in session.children) {
+    val hasHelpers = session.children.isNotEmpty() && session.shelf != Shelf.Archived
+    LaunchedEffect(hasHelpers) { if (!hasHelpers) helpers = false }
+    val dispatch: (ThreadAction) -> Unit = {
+        onDismiss()
+        onAction(session, it)
+    }
+    if (helpers && hasHelpers) {
+        ThreadSheet({ helpers = false }, stringResource(R.string.j_helpers), menu = "helper") {
+            session.children.forEachIndexed { index, child ->
+                if (index > 0) ThreadSheetDivider()
                 val name = child.name ?: child.agent ?: child.address
-                ThreadSheetRow(name, Icons.Default.SubdirectoryArrowRight) {
+                Text(name, color = K.fg, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp).semantics { heading() })
+                ThreadSheetRow(stringResource(R.string.ss_helper_open), Icons.Default.SubdirectoryArrowRight,
+                    spokenLabel = stringResource(R.string.ss_open_helper_named, name)) {
+                    threadSheetPick("helper", "open", index * 2)
                     onDismiss()
                     onOpenChild(session, child)
                 }
-                ThreadSheetRow(stringResource(R.string.j_end_helper_named, name), Icons.Default.StopCircle, destructive = true) {
+                ThreadSheetRow(stringResource(R.string.ss_helper_end), Icons.Default.StopCircle, destructive = true,
+                    spokenLabel = stringResource(R.string.j_end_helper_named, name)) {
+                    threadSheetPick("helper", "end", index * 2 + 1)
                     val resetTab = controls.endChildTab.takeIf { controls.key == session.key }
                     onDismiss()
                     resetTab?.invoke(child)
@@ -61,42 +76,89 @@ internal fun ThreadActionsSheet(
                 }
             }
         }
-    } else ThreadSheet(onDismiss, row.title) {
-        ThreadMetadata(row, settings)
-        if (session.shelf != Shelf.Archived && session.unloaded) {
-            ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow) {
-                onDismiss()
-                scope.launch {
-                    try { app.hub.resume(session) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { toast(context.getString(R.string.ss_resume_error, error.message ?: error.toString())) }
+    } else ThreadSheet(onDismiss, row.title, menu = "thread") {
+        ThreadMetadata(row, settings, dividerAfter = true)
+        if (session.shelf == Shelf.Archived) {
+            ArchivedThreadActions("thread", dispatch)
+        } else {
+            val listActions = remember(session) { threadListActions(session) }
+            val awaitAction = threadAwaitAction(session)
+            val unloadCount = if (session.unloaded) 0 else 1
+            val sessionCount = unloadCount + (if (awaitAction != null) 1 else 0) + (if (hasHelpers) 1 else 0)
+            val screenCount = 2
+            val splitScreen = splitThreadScreenActions(sessionCount, screenCount)
+            val copy = controls.copy.takeIf { controls.key == session.key }
+            val screenActions: @Composable (Int) -> Unit = { firstIndex ->
+                ThreadSheetRow(stringResource(R.string.ss_copy_screen), Icons.Default.ContentCopy, enabled = copy != null) {
+                    threadSheetPick("thread", "copy_screen", firstIndex)
+                    onDismiss()
+                    copy?.invoke()
+                }
+                val fitsPhone = settings.fitMode == FitMode.Phone
+                ThreadSheetRow(stringResource(if (fitsPhone) R.string.ss_fit_desktop else R.string.ss_fit_phone),
+                    if (fitsPhone) Icons.Default.Fullscreen else Icons.Default.FitScreen) {
+                    threadSheetPick("thread", if (fitsPhone) "fit_desktop" else "fit_phone", firstIndex + 1)
+                    onDismiss()
+                    app.store.updateSettings { it.copy(fitMode = if (it.fitMode == FitMode.Phone) FitMode.Desktop else FitMode.Phone) }
                 }
             }
+            ThreadSheetGroups(
+                ThreadSheetGroup(if (session.unloaded) 1 else 0) { index ->
+                    ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow) {
+                        threadSheetPick("thread", "resume", index)
+                        onDismiss()
+                        scope.launch {
+                            try { app.hub.resume(session) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (error: Exception) { toast(context.getString(R.string.ss_resume_error, error.message ?: error.toString())) }
+                        }
+                    }
+                },
+                ThreadSheetGroup(listActions.size) { firstIndex ->
+                    listActions.forEachIndexed { index, action -> ThreadActionRow("thread", action, firstIndex + index, dispatch) }
+                },
+                ThreadSheetGroup(sessionCount + if (splitScreen) 0 else screenCount) { firstIndex ->
+                    if (!session.unloaded) ThreadActionRow("thread", ThreadAction.Unload, firstIndex, dispatch)
+                    if (awaitAction != null) ThreadActionRow("thread", awaitAction, firstIndex + unloadCount, dispatch)
+                    if (hasHelpers) {
+                        val index = firstIndex + sessionCount - 1
+                        ThreadSheetRow(stringResource(R.string.j_helpers), Icons.Default.AccountTree, closes = false) {
+                            threadSheetPick("thread", "helpers", index)
+                            helpers = true
+                        }
+                    }
+                    if (!splitScreen) screenActions(firstIndex + sessionCount)
+                },
+                ThreadSheetGroup(if (splitScreen) screenCount else 0, screenActions),
+                ThreadSheetGroup(2) { firstIndex ->
+                    ThreadActionRow("thread", ThreadAction.Archive, firstIndex, dispatch)
+                    ThreadActionRow("thread", ThreadAction.Delete, firstIndex + 1, dispatch)
+                },
+            )
         }
-        for (action in threadMenu(session)) {
-            if (action == ThreadAction.Archive || action == ThreadAction.Delete) continue
-            ThreadSheetRow(stringResource(action.label), action.icon) { onDismiss(); onAction(session, action) }
-        }
-        if (session.shelf != Shelf.Archived) {
-            if (session.children.isNotEmpty()) ThreadSheetRow(stringResource(R.string.j_helpers), Icons.Default.AccountTree) { helpers = true }
-            ThreadSheetRow(stringResource(R.string.ss_copy_screen), Icons.Default.ContentCopy, enabled = copy != null) {
-                onDismiss()
-                copy?.invoke()
-            }
-            val fitsPhone = settings.fitMode == FitMode.Phone
-            ThreadSheetRow(stringResource(if (fitsPhone) R.string.ss_fit_desktop else R.string.ss_fit_phone),
-                if (fitsPhone) Icons.Default.Fullscreen else Icons.Default.FitScreen) {
-                onDismiss()
-                app.store.updateSettings { it.copy(fitMode = if (it.fitMode == FitMode.Phone) FitMode.Desktop else FitMode.Phone) }
-            }
-            ThreadSheetRow(stringResource(ThreadAction.Archive.label), ThreadAction.Archive.icon) { onDismiss(); onAction(session, ThreadAction.Archive) }
-        }
-        ThreadSheetRow(stringResource(ThreadAction.Delete.label), ThreadAction.Delete.icon, destructive = true) { onDismiss(); onAction(session, ThreadAction.Delete) }
+    }
+}
+
+internal fun splitThreadScreenActions(sessionCount: Int, screenCount: Int): Boolean =
+    sessionCount > 0 && screenCount > 0 && sessionCount + screenCount >= 4
+
+@Composable
+internal fun ThreadActionRow(menu: String, action: ThreadAction, index: Int, dispatch: (ThreadAction) -> Unit) {
+    ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete) {
+        threadSheetPick(menu, action.name, index)
+        dispatch(action)
     }
 }
 
 @Composable
-internal fun ThreadMetadata(row: SidebarRow, settings: Settings) {
+internal fun ArchivedThreadActions(menu: String, dispatch: (ThreadAction) -> Unit) {
+    ThreadActionRow(menu, ThreadAction.Restore, 0, dispatch)
+    ThreadSheetDivider()
+    ThreadActionRow(menu, ThreadAction.Delete, 1, dispatch)
+}
+
+@Composable
+internal fun ThreadMetadata(row: SidebarRow, settings: Settings, dividerAfter: Boolean = false) {
     val context = LocalContext.current
     val session = row.session
     val now by rememberSidebarClock(seconds = session.workingSince != null && session.working)
@@ -128,4 +190,5 @@ internal fun ThreadMetadata(row: SidebarRow, settings: Settings) {
         .filter(String::isNotBlank).joinToString(" · ")
     if (text.isNotEmpty()) Text(text, color = K.dim, fontSize = 12.sp,
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
+    if (dividerAfter && (subtitle.isNotEmpty() || text.isNotEmpty())) ThreadSheetDivider()
 }

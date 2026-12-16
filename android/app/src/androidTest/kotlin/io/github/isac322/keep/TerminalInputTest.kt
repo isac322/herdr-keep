@@ -5,7 +5,11 @@ import android.view.inputmethod.EditorInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.isac322.keep.core.TermKey
+import io.github.isac322.keep.data.FitMode
+import io.github.isac322.keep.term.GridReason
+import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
+import io.github.isac322.keep.term.TerminalRange
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,7 +21,7 @@ class TerminalInputTest {
         val out = mutableListOf<String>()
         var ctrlLatched = false
         var altLatched = false
-        override fun onGrid(cols: Int, rows: Int) {}
+        override fun onGrid(size: GridSize, fit: FitMode, reason: GridReason) {}
         override fun text(text: String, ctrl: Boolean, alt: Boolean) {
             out += buildString {
                 if (ctrl) append("C-")
@@ -29,7 +33,10 @@ class TerminalInputTest {
             out += "<$key${if (ctrl) "+ctrl" else ""}${if (alt) "+alt" else ""}${if (shift) "+shift" else ""}>"
         }
         override fun scroll(lines: Int) {}
-        override fun longPress() {}
+        override fun select(range: TerminalRange) {}
+        override fun selectionText() = ""
+        override fun selectionChanged(active: Boolean) {}
+        override fun clearSelection() {}
         override fun zoom(factor: Float) {}
         override fun takeModifiers(): Pair<Boolean, Boolean> {
             val c = ctrlLatched

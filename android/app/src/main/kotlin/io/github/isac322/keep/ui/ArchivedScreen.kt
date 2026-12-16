@@ -78,9 +78,9 @@ fun ArchivedScreen(app: KeepApp, onBack: () -> Unit, embedded: Boolean = false) 
             }
         }
         rows.firstOrNull { it.session.key == actionKey }?.let { row ->
-            ThreadSheet({ actionKey = null }, row.title) {
+            ThreadSheet({ actionKey = null }, row.title, menu = "archive") {
                 ThreadMetadata(row, settings)
-                for (action in threadMenu(row.session)) ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete) {
+                ArchivedThreadActions("archive") { action ->
                     actionKey = null
                     dispatch(row.session, action)
                 }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -28,14 +29,19 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -43,10 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -55,11 +64,14 @@ import io.github.isac322.keep.KeepApp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnSnapshot
 import io.github.isac322.keep.data.ConnStatus
+import io.github.isac322.keep.data.CoreRoute
 import io.github.isac322.keep.data.DeviceKeyInfo
 import io.github.isac322.keep.data.DeviceKeySecurity
 import io.github.isac322.keep.data.KeySwitchIssue
 import io.github.isac322.keep.data.MachineEntry
+import io.github.isac322.keep.diag.Diag
 import io.github.isac322.keep.notify.WatchService
+import io.github.isac322.keep.ui.sidebar.SidebarText
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -69,10 +81,22 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
     val entries by app.store.machines.collectAsState()
     val hub by app.hub.state.collectAsState()
     val switches by app.hub.keySwitch.collectAsState()
+    val settings by app.store.settings.collectAsState()
+    val colors = rememberMachineColorIndices(hub, settings)
     var editing by remember { mutableStateOf<MachineEntry?>(null) }
     var adding by remember { mutableStateOf(entries.isEmpty()) }
     val views = remember(hub.machines) { hub.machines.associateBy { it.entry.id } }
     val oldKeys = remember(hub.machines) { hub.machines.filter { it.snap.usesLegacyKey } }
+    val peersByConnection = remember(hub.cores, hub.machines) {
+        val direct = hub.machines.mapNotNullTo(hashSetOf()) { it.snap.localCoreId }
+        hub.cores.filter { it.peerAlias != null && it.coreId !in direct }.groupBy { it.connId }
+    }
+
+    fun setColor(coreId: String, index: Int) {
+        if (settings.machineColors[coreId] == index) return
+        app.store.updateSettings { it.copy(machineColors = it.machineColors + (coreId to index)) }
+        Diag.event("machine.color", "index" to index)
+    }
 
     Column(Modifier.fillMaxSize().background(K.canvas)) {
         if (!embedded) {
@@ -104,12 +128,15 @@ fun MachinesScreen(app: KeepApp, onBack: (() -> Unit)?, embedded: Boolean = fals
                 Spacer(Modifier.height(12.dp))
             }
             for (e in entries) {
-                MachineCard(
-                    app, e, views[e.id]?.snap, switches.issues[e.id], e.id in switches.pending,
-                    canSwitch = switches.pending.isEmpty(),
-                    onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
-                    onEdit = { editing = e; adding = false },
-                )
+                key(e.id) {
+                    MachineCard(
+                        app, e, views[e.id]?.snap, switches.issues[e.id], e.id in switches.pending,
+                        colors, peersByConnection[e.id].orEmpty(), ::setColor,
+                        canSwitch = switches.pending.isEmpty(),
+                        onSwitch = { app.hub.switchMachineKeys(listOf(e.id)) },
+                        onEdit = { editing = e; adding = false },
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
             }
             if (adding || editing != null) {
@@ -218,6 +245,9 @@ private fun MachineCard(
     snap: ConnSnapshot?,
     issue: KeySwitchIssue?,
     switching: Boolean,
+    colors: Map<String, Int>,
+    peers: List<CoreRoute>,
+    onColor: (String, Int) -> Unit,
     canSwitch: Boolean,
     onSwitch: () -> Unit,
     onEdit: () -> Unit,
@@ -294,6 +324,13 @@ private fun MachineCard(
             }
             else -> {}
         }
+        val coreId = snap?.localCoreId
+        MachineColorPicker(e.label, coreId?.let(colors::get)) { index -> if (coreId != null) onColor(coreId, index) }
+        for (peer in peers) {
+            key(peer.coreId) {
+                MachineColorPicker(peer.machineName, colors[peer.coreId], showName = true) { onColor(peer.coreId, it) }
+            }
+        }
         if (snap?.usesLegacyKey == true) {
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.bio_uses_old_key), color = K.blocked, fontSize = 13.sp)
@@ -311,6 +348,52 @@ private fun MachineCard(
                 tone = Tone.Quiet,
                 enabled = canSwitch && st is ConnStatus.Online,
             )
+        }
+    }
+}
+
+@Composable
+private fun MachineColorPicker(name: String, index: Int?, showName: Boolean = false, onColor: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val swatch = index?.let(machinePalette::get)
+    val isLight = K.isLight
+    val changeLabel = stringResource(R.string.machine_color_change_for, name)
+    val current = stringResource(swatch?.label ?: R.string.machine_color_unknown)
+    Box {
+        Row(
+            Modifier.heightIn(min = 48.dp).keepClickable(enabled = swatch != null, onClick = { open = true })
+                .semantics { contentDescription = changeLabel; stateDescription = current }
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusDot(swatch?.color(isLight) ?: K.dim, size = 10.dp)
+            SidebarText(
+                when {
+                    swatch == null -> current
+                    showName -> name
+                    else -> stringResource(R.string.machine_color_change)
+                },
+                K.muted,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (swatch != null) Icon(Icons.Default.ExpandMore, contentDescription = null, tint = K.muted, modifier = Modifier.width(18.dp))
+        }
+        DropdownMenu(expanded = open && swatch != null, onDismissRequest = { open = false },
+            shape = RectangleShape, containerColor = K.popover) {
+            for ((position, option) in machinePalette.withIndex()) {
+                val chosen = index == position
+                DropdownMenuItem(
+                    text = { Text(stringResource(option.label), color = K.fg) },
+                    onClick = {
+                        open = false
+                        onColor(position)
+                    },
+                    leadingIcon = { StatusDot(option.color(isLight), size = 12.dp) },
+                    trailingIcon = if (chosen) ({ Icon(Icons.Default.Check, contentDescription = null, tint = K.fg) }) else null,
+                    modifier = Modifier.semantics { selected = chosen },
+                )
+            }
         }
     }
 }

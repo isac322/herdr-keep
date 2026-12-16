@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="term_copy">복사</string>
+    <string name="term_select_all">전체 선택</string>
+    <string name="term_open_link">링크 열기</string>
+    <string name="term_no_link_handler">이 링크를 열 수 있는 앱이 없습니다.</string>
+    <string name="term_screen_copied">터미널 화면을 복사했습니다</string>
+</resources>

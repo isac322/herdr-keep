@@ -29,6 +29,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -39,13 +41,20 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.github.isac322.keep.R
+import io.github.isac322.keep.diag.Diag
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val LocalExitSheet = compositionLocalOf<((() -> Unit) -> Unit)?> { null }
 
 @Composable
-internal fun ThreadSheet(onDismiss: () -> Unit, title: String? = null, dismissible: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+internal fun ThreadSheet(
+    onDismiss: () -> Unit,
+    title: String? = null,
+    dismissible: Boolean = true,
+    menu: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val motion = LocalKeepMotion.current
     val reduced = motion.reduced
     val light = K.isLight
@@ -99,13 +108,47 @@ internal fun ThreadSheet(onDismiss: () -> Unit, title: String? = null, dismissib
                 }
             }
         }
-        LaunchedEffect(Unit) { entered = true }
+        LaunchedEffect(Unit) {
+            entered = true
+            if (menu != null) Diag.event("menu.open", "menu" to menu)
+        }
     }
 }
 
 @Composable
+internal fun ThreadSheetDivider() {
+    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(K.border))
+}
+
+internal class ThreadSheetGroup(val size: Int, val content: @Composable (firstIndex: Int) -> Unit)
+
+internal inline fun forEachThreadSheetGroup(groupCount: Int, sizeAt: (Int) -> Int, show: (group: Int, firstIndex: Int) -> Unit) {
+    var firstIndex = 0
+    for (group in 0 until groupCount) {
+        val size = sizeAt(group)
+        if (size == 0) continue
+        show(group, firstIndex)
+        firstIndex += size
+    }
+}
+
+@Composable
+internal fun ThreadSheetGroups(vararg groups: ThreadSheetGroup) {
+    forEachThreadSheetGroup(groups.size, { groups[it].size }) { group, firstIndex ->
+        key(group) {
+            if (firstIndex > 0) ThreadSheetDivider()
+            groups[group].content(firstIndex)
+        }
+    }
+}
+
+internal fun threadSheetPick(menu: String, action: String, index: Int) {
+    Diag.event("menu.pick", "menu" to menu, "action" to action, "index" to index)
+}
+
+@Composable
 internal fun ThreadSheetRow(label: String, icon: ImageVector, enabled: Boolean = true, destructive: Boolean = false,
-    closes: Boolean = true, action: () -> Unit) {
+    closes: Boolean = true, spokenLabel: String? = null, action: () -> Unit) {
     val exitThen = LocalExitSheet.current
     val color = when {
         !enabled -> K.dim
@@ -118,7 +161,8 @@ internal fun ThreadSheetRow(label: String, icon: ImageVector, enabled: Boolean =
         .padding(horizontal = 16.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Icon(icon, contentDescription = null, tint = if (color == K.fg) K.muted else color, modifier = Modifier.size(18.dp))
-        Text(label, color = color, fontSize = 14.sp)
+        Text(label, color = color, fontSize = 14.sp, modifier = if (spokenLabel == null) Modifier
+            else Modifier.clearAndSetSemantics { contentDescription = spokenLabel })
     }
 }
 

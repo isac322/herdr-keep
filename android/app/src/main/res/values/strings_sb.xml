@@ -176,7 +176,6 @@
     <string name="j_by_project">By project</string>
     <string name="j_clear_project_filter">Clear project filter</string>
     <string name="j_no_matches">No matches</string>
-    <string name="j_actions">Actions</string>
     <string name="j_working">Working</string>
     <string name="j_helpers">Helpers</string>
     <string name="j_end_helper_named">End helper: %1$s</string>
