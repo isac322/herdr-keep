@@ -1248,14 +1248,40 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.equal(linkStage.activePath, "/w/src/a.ts");
         assert.equal(linkStage.files[0].line, 3);
         assert.equal(linkStage.files[0].column, 2);
-        assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "file-stage"));
+        const stageChanges = () =>
+          host.runs
+            .filter((r) => ["terminal-col", "file-stage", "file-stage-bottom"].includes(r.args?.id))
+            .map((r) => [r.cmd, r.args.id]);
+        assert.deepEqual(stageChanges(), [], "the link must not split the terminal before the header renders");
+        core.syncHostChrome();
+        assert.deepEqual(stageChanges(), [
+          ["layout.hide", "terminal-col"],
+          ["layout.show", "file-stage"],
+        ]);
         // Setting fileOpenMode='split' opens terminal links in split mode
-        host.shared.delete("keep.fileStage");
         host.shared.set("keep.settings", { fileOpenMode: "split" });
-        assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled", "fileOpenMode='split' handles link");
-        assert.equal(core.getThreadFileStage("tb1").mode, "split");
-        assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1);
+        for (const [axis, slot] of [
+          ["row", "file-stage"],
+          ["col", "file-stage-bottom"],
+        ]) {
+          host.runs.length = 0;
+          host.shared.delete("keep.fileStage");
+          core.setFileSplitAxis("tb1", axis);
+          assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+          assert.equal(core.getThreadFileStage("tb1").mode, "split");
+          assert.equal(core.getThreadFileStage("tb1").splitFiles.length, 1);
+          core.syncHostChrome();
+          assert.deepEqual(stageChanges(), [["layout.show", slot]]);
+        }
         host.shared.delete("keep.settings");
+
+        // A standalone viewer has no header to reconcile its visibility.
+        host.layout = { id: "root", children: [{ id: "file-stage", hidden: true }] };
+        host.shared.delete("keep.fileStage");
+        host.runs.length = 0;
+        assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+        assert.deepEqual(stageChanges(), [["layout.show", "file-stage"]]);
+        host.layout = JSON.parse(JSON.stringify(layoutJson));
         // Setting off disables link handling even on file-stage layout
         host.shared.set("keep.settings", { openFileLinksInPanel: false });
         assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "pass", "openFileLinksInPanel=false passes");
