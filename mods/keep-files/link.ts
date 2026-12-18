@@ -68,8 +68,16 @@ export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> 
       switchMode: openSwitchMode,
       focusFiles: true,
     });
-    const showNodeId = stage.mode === "split" && stage.splitAxis === "col" ? "file-stage-bottom" : "file-stage";
-    run("layout.show", { id: showNodeId });
+    // The header hides the terminal and reveals the viewer in one frame. Showing
+    // the viewer here first would briefly split the row and resize the PTY.
+    const workStage = findVisibleNode(rootNode, "work-stage");
+    const managed =
+      findVisibleNode(rootNode, "header")?.content?.mod === "keep-header" &&
+      findVisibleNode(workStage, "file-stage", true) === fileStageNode;
+    if (!managed) {
+      const id = stage.mode === "split" && stage.splitAxis === "col" ? "file-stage-bottom" : "file-stage";
+      run("layout.show", { id });
+    }
     return "handled";
   }
 
