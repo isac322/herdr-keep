@@ -148,6 +148,7 @@ const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
 interface SidebarMove extends SidebarMovePlan {
   seq: number;
+  flightId: number;
   step: number;
   /** The row as it looked where it left from, drawn as the departing ghost. */
   fromItem: ResolvedSession | null;
@@ -981,7 +982,22 @@ export default class KeepSidebar extends View {
     const seq = ++this._moveSeq;
     const marks = sidebarMoveMarks(plan);
     const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null, track: null });
+    // Retarget the native transition from its painted position when a move reverses mid-flight.
+    // Timers still get a fresh sequence so an old landing cannot finish the new move.
+    const prev = this._moves.get(plan.tabId);
+    const continuing = plan.kind === "glide" && prev?.kind === "glide" && prev.step < 3;
+    const flightId = continuing ? prev.flightId : seq;
+    this._moves.set(plan.tabId, {
+      ...plan,
+      seq,
+      flightId,
+      step: continuing ? 1 : 0,
+      fromItem,
+      toItem,
+      landAt,
+      fade: null,
+      track: null,
+    });
     const cancels: Array<() => void> = [];
     marks.forEach((at, idx) => {
       const cancel = this._scope?.after(
@@ -1063,7 +1079,7 @@ export default class KeepSidebar extends View {
     key: string,
     y: number,
     h: number,
-    view: { now: number; spring: boolean },
+    view: { c: ThemePalette; now: number; spring: boolean },
     content: Element,
     opts: { shift?: number; opacity?: number | null; fadeMs?: number | null; overlay?: Element | null } = {}
   ): Element {
@@ -1077,7 +1093,10 @@ export default class KeepSidebar extends View {
       .top((flip && flip.armedAt === null ? flip.from : 0) + (opts.shift ?? 0))
       .h(h)
       .overflow_hidden();
-    if (view.spring) layer = layer.spring("top", { response: M.springResponse, damping: M.springDamping });
+    if (view.spring) {
+      // A newly inserted header can sit behind a row while it slides out of the way.
+      layer = layer.bg(view.c.chrome).spring("top", { response: M.springResponse, damping: M.springDamping });
+    }
     layer = layer.child(content);
     if (opts.overlay) layer = layer.child(opts.overlay);
     let slot = div().id(id).relative().w_full().flex_none().h(h);
@@ -1235,7 +1254,7 @@ export default class KeepSidebar extends View {
     return out;
   }
 
-  /** Rows the user moved, drawn in the motion layer while they travel. */
+  /** Draw one moving row above the lists, with both ends of a size change sharing its bounds. */
   motionFlights(
     c: ThemePalette,
     s: KeepSettings,
@@ -1268,26 +1287,40 @@ export default class KeepSidebar extends View {
       }
       const travelMs = move.track?.ms ?? M.flightMs;
       const el = div()
-        .id(`sb-fly-${move.tabId}-${move.seq}`)
+        .id(`sb-fly-${move.tabId}-${move.flightId}`)
         .absolute()
         .left(0)
         .right(0)
         .top(y)
         .h(h)
-        .transition("top", { duration: travelMs, easing: "ease-out" })
+        .transition("top", { duration: travelMs, easing: "ease-in-out" })
         .transition("height", { duration: Math.min(M.flightResizeMs, travelMs), easing: "ease-out" })
-        .shadow_lg()
+        .shadow_md()
         .opacity(visible ? 1 : 0)
         .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });
-      out.push(
-        el.child(
-          div()
-            .size_full()
-            .overflow_hidden()
-            .bg(c.chrome)
-            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, `th-fly-${toItem.tabId}`))
-        )
-      );
+      const content = div().relative().size_full().overflow_hidden().bg(c.chrome);
+      if (move.fromItem && from.h !== to.h) {
+        // Always blend the shorter row over the tall one. On reversal the same native
+        // transition can then run backwards, including when one end is a collapsed shelf.
+        const shrinking = to.h < from.h;
+        const tall = shrinking ? move.fromItem : toItem;
+        const short = shrinking ? toItem : move.fromItem;
+        content
+          .child(this.rowNodeFor(c, tall, shrinking ? from.sec : to.sec, s, activeTabId, now, true, "th-tall-"))
+          .child(
+            div()
+              .id(`sb-face-${move.tabId}-${move.flightId}`)
+              .absolute()
+              .inset_0()
+              .bg(c.chrome)
+              .opacity(flying === shrinking ? 1 : 0)
+              .transition("opacity", { duration: M.flightResizeMs, easing: "ease-out" })
+              .child(this.rowNodeFor(c, short, shrinking ? to.sec : from.sec, s, activeTabId, now, true, "th-short-"))
+          );
+      } else {
+        content.child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, "th-fly-"));
+      }
+      out.push(el.child(content));
     }
     return out;
   }
@@ -2055,7 +2088,24 @@ export default class KeepSidebar extends View {
     }
 
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-    const dimOpacity = (mode === "settled" || mode === "snoozed") && !isSel && !isHov ? 0.72 : 1;
+    const dormant = mode === "settled" || mode === "snoozed";
+    const dimOpacity = dormant && !isSel && !isHov ? 0.72 : 1;
+    const iconOpacity = mode === "settled" && !isSel && !isHov ? 0.55 : 1;
+    const leadingIcon =
+      s.uxCompactRows || dormant
+        ? renderProjectIcon(projectLabel, {
+            isScratch: item.isScratch,
+            size: 16,
+            c,
+            showFavicons: s.showRepoFavicons !== false,
+            opacity: iconOpacity,
+            color: item.projectColor,
+            faviconPath: item.projectFavicon,
+            faviconMachine: item.projectFaviconMachine,
+            icon: item.projectIcon,
+            seed: item.projectSeed || item.projectKey,
+          })
+        : renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 });
 
     return div()
       .opacity(dimOpacity)
@@ -2117,19 +2167,8 @@ export default class KeepSidebar extends View {
                   .gap(8)
                   .items_center()
                   .child(
-                    mode === "snoozed" || mode === "settled"
-                      ? renderProjectIcon(projectLabel, {
-                          isScratch: item.isScratch,
-                          size: 16,
-                          c,
-                          showFavicons: s.showRepoFavicons !== false,
-                          opacity: mode === "settled" && !isSel && !isHov ? 0.55 : 1,
-                          color: item.projectColor,
-                          faviconPath: item.projectFavicon,
-                          faviconMachine: item.projectFaviconMachine,
-                          icon: item.projectIcon,
-                          seed: item.projectSeed || item.projectKey,
-                        })
+                    dormant && !s.uxCompactRows
+                      ? leadingIcon
                       : div()
                           .w(16)
                           .h(16)
@@ -2138,13 +2177,7 @@ export default class KeepSidebar extends View {
                           .flex()
                           .items_center()
                           .justify_center()
-                          .child(
-                            renderAgentIcon(item.agent, 16, {
-                              c,
-                              colorOverride: mode === "settled" && !item.agent.tile ? c.dim : null,
-                              opacity: mode === "settled" ? 0.55 : isRecessive ? 0.72 : 1,
-                            })
-                          )
+                          .child(leadingIcon)
                           .when(item.isWorkingNow, (el) =>
                             el.child(
                               div()
@@ -2201,6 +2234,9 @@ export default class KeepSidebar extends View {
                                   .border_color(c.dim)
                               )
                           )
+                  )
+                  .when(s.uxCompactRows, (el) =>
+                    el.child(renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name))
                   )
                   .child(
                     flexTruncateText(item.title, {
@@ -3636,6 +3672,10 @@ export default class KeepSidebar extends View {
           this._userMovesSeen.set(tabId, at);
         }
         for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+          // A completion can enter Needs attention and be marked seen before landing.
+          // The flight already follows the latest slot below. A tint would reveal it early.
+          const current = this._moves.get(plan.tabId);
+          if (plan.kind === "tint" && current?.kind === "glide" && current.step < 3) continue;
           this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
         }
         for (const [tabId, at] of this._userMovesSeen) {

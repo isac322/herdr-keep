@@ -7983,37 +7983,53 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const plan = (...args) => [...core.planSidebarMotion(...args)];
   assert.deepEqual(plan(null, prev, null, now), [], "First frame or context change plans nothing");
 
-  // Working shelf -> Needs attention: background lands, a fresh user move glides, a stale one lands.
-  const done = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
-  const bgPlans = plan(prev, done, null, now);
+  const working = new Map([...prev, ["a1", slot("shelf:working", "working", 62, 662)]]);
+  assert.equal(plan(prev, working, null, now)[0].kind, "glide", "A visible thread moves down to Working");
+  assert.equal(plan(working, prev, null, now)[0].kind, "glide", "It moves back up when idle");
+  const clipped = new Map([...prev, ["a1", slot("top", "active", 62, -80, { offscreen: true })]]);
+  assert.equal(plan(working, clipped, null, now)[0].kind, "land", "An offscreen return does not fly through the list");
+  const bulk = new Map([...working, ["w1", slot("top", "active", 0, 46)]]);
+  assert.deepEqual(
+    plan(prev, bulk, null, now).map((p) => p.kind),
+    ["land", "land"],
+    "Concurrent updates stay local"
+  );
+
+  const attention = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
+  assert.equal(plan(prev, attention, null, now)[0].kind, "glide", "Working can return via Needs attention");
+
+  // Snoozed -> Needs attention: background lands, a fresh user move glides, a stale one lands.
+  const snoozed = new Map([...prev, ["w1", slot("shelf:snoozed", "snoozed", 0, 600)]]);
+  const done = attention;
+  const bgPlans = plan(snoozed, done, null, now);
   assert.deepEqual(
     bgPlans.map((p) => [p.tabId, p.kind, p.dir]),
     [["w1", "land", -1]],
     "Background move up the sidebar lands with dir -1"
   );
   const mark = (at, secs = ["attn"]) => ({ at, secs });
-  assert.equal(plan(prev, done, { w1: mark(now - 500) }, now)[0].kind, "glide", "Recent user move glides");
+  assert.equal(plan(snoozed, done, { w1: mark(now - 500) }, now)[0].kind, "glide", "Recent user move glides");
   assert.equal(
-    plan(prev, done, { w1: mark(now - core.SIDEBAR_MOTION.userMoveWindowMs - 1) }, now)[0].kind,
+    plan(snoozed, done, { w1: mark(now - core.SIDEBAR_MOTION.userMoveWindowMs - 1) }, now)[0].kind,
     "land",
     "Expired user mark falls back to land"
   );
   assert.equal(
-    plan(prev, done, { w1: mark(now - 500, ["pinned"]) }, now)[0].kind,
+    plan(snoozed, done, { w1: mark(now - 500, ["pinned"]) }, now)[0].kind,
     "land",
     "A move into a section the action does not lead to is a background move"
   );
   assert.equal(
-    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["active"] } }, now)[0].kind,
+    plan(snoozed, done, { w1: { at: now - 500, secs: ["attn"], from: ["active"] } }, now)[0].kind,
     "land",
     "A mark for moves out of another section does not claim this move"
   );
   assert.equal(
-    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["working"] } }, now)[0].kind,
+    plan(snoozed, done, { w1: { at: now - 500, secs: ["attn"], from: ["snoozed"] } }, now)[0].kind,
     "glide",
     "A mark for moves out of this section glides"
   );
-  const statusPrev = new Map([...prev, ["w1", slot("shelf:working", "working", 0, 600, { status: "idle" })]]);
+  const statusPrev = new Map([...prev, ["w1", slot("shelf:snoozed", "snoozed", 0, 600, { status: "idle" })]]);
   const statusNext = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
   assert.equal(
     plan(statusPrev, statusNext, { w1: mark(now - 500) }, now)[0].kind,

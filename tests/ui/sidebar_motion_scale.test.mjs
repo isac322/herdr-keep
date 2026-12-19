@@ -55,6 +55,42 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         getTree();
         assert.equal(view._moves.size, 0, "Steady renders plan no row motion");
 
+        // The active terminal can acknowledge completion while the row is returning from Working.
+        core.updateSettings({ uxGroupAttention: true });
+        getTree();
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+          });
+        });
+        getTree();
+        fireUpTo(2000);
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            isWorkingEffective: false,
+            unread: true,
+          });
+        });
+        const [returning] = idsWith(getTree(), "sb-fly-tb1-");
+        assert.ok(returning);
+        assert.equal(view._moves.get("tb1").to.sec, "attn");
+        fireUpTo(core.SIDEBAR_MOTION.armMs);
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, { unread: false, primaryAttention: null });
+        });
+        const acknowledged = getTree();
+        assert.equal(view._moves.get("tb1").to.sec, "active");
+        assert.deepEqual(idsWith(acknowledged, "sb-fly-tb1-"), [returning]);
+        assert.equal(nodeProps(findById(acknowledged, "sb-pos-tb1").node).opacity, 0);
+        fireUpTo(2000);
+        core.updateSettings({ uxGroupAttention: false });
+        getTree();
+        pending.length = 0;
+
         // Background: the snooze ends on its own -> the row arrives in Needs attention without flying.
         core.mutateState((d) => {
           d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
@@ -123,9 +159,13 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const flyIds = idsWith(tree, "sb-fly-tb1-");
         assert.equal(flyIds.length, 1, "User settle flies the row");
         const flyStartTop = nodeProps(findById(tree, flyIds[0]).node)?.top;
+        const [face] = idsWith(tree, "sb-face-tb1-");
+        assert.ok(findById(tree, "th-tall-tb1").node, "The full card is still drawn at lift-off");
+        assert.equal(nodeProps(findById(tree, face).node).opacity, 0, "Slim row starts hidden");
         fireUpTo(M.armMs);
         tree = getTree();
         const flying = findById(tree, flyIds[0]).node;
+        assert.equal(nodeProps(findById(flying, face).node).opacity, 1, "Slim row fades in as the card shrinks");
         assert.ok(nodeProps(flying)?.top > flyStartTop, "Row flies down toward the Settled shelf header");
         assert.equal(nodeProps(flying)?.opacity, 1, "Flight stays visible while it travels");
         fireUpTo(M.armMs + M.flightMs - M.flightFadeMs);
@@ -135,6 +175,21 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         assert.ok(flightFade && !flightFade.delay, "Flight fade has no native delay");
         fireUpTo(2000);
         assert.deepEqual(idsWith(getTree(), "sb-fly-"), [], "Flight ends after landing");
+
+        core.unsettleThread("tb1");
+        getTree();
+        fireUpTo(M.armMs);
+        tree = getTree();
+        const [returnId] = idsWith(tree, "sb-fly-tb1-");
+        const [returnFace] = idsWith(tree, "sb-face-tb1-");
+        const returnTop = nodeProps(findById(tree, returnId).node).top;
+        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 0, "Restoring fades out the slim row");
+        core.settleThread("tb1", "manual");
+        tree = getTree();
+        assert.deepEqual(idsWith(tree, "sb-fly-tb1-"), [returnId], "Reversal retargets the same moving layer");
+        assert.ok(nodeProps(findById(tree, returnId).node).top > returnTop, "Reversal immediately targets the shelf");
+        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 1, "The same slim row fades back in");
+        fireUpTo(2000);
 
         // Removal (archived from elsewhere): an inert copy fades out where the row was.
         core.mutateState((d) => {
