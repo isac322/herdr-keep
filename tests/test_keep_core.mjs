@@ -7983,6 +7983,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const plan = (...args) => [...core.planSidebarMotion(...args)];
   assert.deepEqual(plan(null, prev, null, now), [], "First frame or context change plans nothing");
 
+  const working = new Map([...prev, ["a1", slot("shelf:working", "working", 62, 662)]]);
+  assert.equal(plan(prev, working, null, now)[0].kind, "glide", "A visible thread moves down to Working");
+  assert.equal(plan(working, prev, null, now)[0].kind, "glide", "It moves back up when idle");
+  const clipped = new Map([...prev, ["a1", slot("top", "active", 62, -80, { offscreen: true })]]);
+  assert.equal(plan(working, clipped, null, now)[0].kind, "land", "An offscreen return does not fly through the list");
+  const bulk = new Map([...working, ["w1", slot("top", "active", 0, 46)]]);
+  assert.deepEqual(
+    plan(prev, bulk, null, now).map((p) => p.kind),
+    ["land", "land"],
+    "Concurrent updates stay local"
+  );
+
   // Working shelf -> Needs attention: background lands, a fresh user move glides, a stale one lands.
   const done = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
   const bgPlans = plan(prev, done, null, now);

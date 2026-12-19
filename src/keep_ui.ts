@@ -3451,8 +3451,8 @@ export const SIDEBAR_MOTION = {
   armMs: 34,
   springResponse: 220,
   springDamping: 0.92,
-  flightMs: 460,
-  flightResizeMs: 240,
+  flightMs: 320,
+  flightResizeMs: 160,
   flightFadeMs: 140,
   landShiftPx: 10,
   landFadeMs: 240,
@@ -3572,7 +3572,8 @@ export interface SidebarUserMove {
  *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
  *   status did not change across the move (a status change means the agent moved it, even
  *   when it reached the same render as the action), and both ends have measured positions;
- *   otherwise `land`.
+ *   A single visible Active ↔ Working change also glides so the same thread stays in sight.
+ *   Other background changes land in place.
  * - Changing section inside one container: `tint` (the existing spring moves the row).
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
@@ -3610,6 +3611,24 @@ export function planSidebarMotion(
   }
   for (const [tabId, from] of prev) {
     if (!next.has(tabId) && !from.hidden) plans.push({ tabId, kind: "exit", from, to: null, dir: 1 });
+  }
+  if (plans.length === 1) {
+    const move = plans[0];
+    const { from, to } = move;
+    if (
+      move.kind === "land" &&
+      from &&
+      to &&
+      ((from.sec === "active" && to.sec === "working") || (from.sec === "working" && to.sec === "active")) &&
+      !from.hidden &&
+      !to.hidden &&
+      !from.offscreen &&
+      !to.offscreen &&
+      !from.unmeasured &&
+      !to.unmeasured
+    ) {
+      move.kind = "glide";
+    }
   }
   return plans.length > SIDEBAR_MOTION.maxMovesPerFrame ? [] : plans;
 }

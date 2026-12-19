@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeHandler, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -11,6 +11,31 @@ afterEach(() => {
 });
 
 describe("Sidebar core interactions & sort/regression guards", () => {
+  test("Compact leads with the project and keeps a smaller harness beside the title", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const settings = drv.mountView("keep-settings");
+    const sidebar = drv.mountView("keep-sidebar");
+    try {
+      drv.clickElement(settings.view.render(settings.cx), "set-preset-sidebar-compact");
+      const tree = sidebar.view.render(sidebar.cx);
+      const row = drv.findById(tree, "th-item-tb1").node;
+      const icons = [];
+      walkTree(row, (node) => {
+        const props = nodeProps(node);
+        if (props?.src) icons.push(props);
+      });
+      assert.ok(icons[0]?.src && !icons[0].src.includes("harness-"), "project glyph leads");
+      assert.match(icons[1].src, /harness-claude\.svg$/);
+      assert.equal(icons[1].w, 12);
+      assert.equal(nodeProps(row).h, 38);
+    } finally {
+      settings.view.close();
+      sidebar.view.close();
+    }
+  });
+
   test("3-(4): keep-sidebar search, filter popup, hover rail, collapsible shelves & dock layout", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
