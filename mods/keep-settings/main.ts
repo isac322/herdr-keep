@@ -538,7 +538,7 @@ function lcWidestChip(id: "sleep" | "cleanup" | "settle"): Array<[string, string
 }
 
 /** The three value pills a preset card shows: settle · sleep · removal. */
-function lcPresetPills(v: LcVals): Array<{ label: string; on: boolean }> {
+function lcPresetPills(v: LcVals) {
   const settle =
     v.settleDays != null
       ? t("settings.lcPillSettleDays", { n: v.settleDays })
@@ -547,21 +547,46 @@ function lcPresetPills(v: LcVals): Array<{ label: string; on: boolean }> {
         : t("settings.lcPillSettleOff");
   const sleep = v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff");
   const rules = lcCleanupOn(v);
-  const act =
+  const [act, icon] =
     v.action === "archive_thread"
-      ? t("settings.lcActArchive")
+      ? [t("settings.lcActArchive"), LC_NODE_META.arc.icon]
       : v.action === "worktree_only"
-        ? t("settings.lcActWorktree")
-        : t("settings.lcActDelete");
+        ? [t("settings.lcActWorktree"), LC_NODE_META.wt.icon]
+        : [t("settings.lcActDelete"), LC_NODE_META.del.icon];
   const gone = rules
     ? v.wcSettledDays != null
       ? t("settings.lcPillGoneDays", { n: v.wcSettledDays, act })
       : t("settings.lcPillGoneRules", { act })
     : t("settings.lcPillGoneOff");
   return [
-    { label: settle, on: v.settleDays != null || v.settleOnMerge },
-    { label: sleep, on: v.unloadSettled },
-    { label: gone, on: rules },
+    {
+      icon: LC_NODE_META.set.icon,
+      label:
+        v.settleDays != null
+          ? t("settings.lcValDays", { n: v.settleDays })
+          : v.settleOnMerge
+            ? "PR"
+            : t("settings.lcOff"),
+      tooltip: settle,
+      on: v.settleDays != null || v.settleOnMerge,
+    },
+    {
+      icon: LC_NODE_META.slp.icon,
+      label: v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : t("settings.lcOff"),
+      tooltip: sleep,
+      on: v.unloadSettled,
+    },
+    {
+      icon: rules ? icon : "hard-drive",
+      label:
+        rules && v.wcSettledDays != null
+          ? t("settings.lcValDays", { n: v.wcSettledDays })
+          : rules
+            ? t("settings.lcOn")
+            : t("settings.lcValKept"),
+      tooltip: gone,
+      on: rules,
+    },
   ];
 }
 
@@ -795,8 +820,13 @@ const LC_KEEP_SHORT: Record<string, string> = {
 const LC_DETAIL_MIN = 260;
 /** Tallest the settings dialog gets; below that it is 92% of the window, on every tab. */
 const SETTINGS_DIALOG_MAX_H = 1000;
-const SETTINGS_TAB_H = 28;
+const SETTINGS_TAB_H = 30;
 const SETTINGS_CHROME_FALLBACK_H = UI.dlgHeadH + SETTINGS_TAB_H + 1;
+
+function settingsViewport() {
+  const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
+  return host.window?.viewport_size?.();
+}
 
 export default class KeepSettings extends View {
   _closed!: boolean;
@@ -1665,7 +1695,7 @@ export default class KeepSettings extends View {
       return h_flex()
         .id("set-scope-bar")
         .flex_none()
-        .h(30)
+        .h(SETTINGS_TAB_H)
         .bg(c.raised)
         .p(2)
         .gap(2)
@@ -1746,7 +1776,7 @@ export default class KeepSettings extends View {
       .child(
         zedInteractive(
           h_flex()
-            .h(30)
+            .h(SETTINGS_TAB_H)
             .px(10)
             .gap(7)
             .bg(c.raised)
@@ -2880,18 +2910,25 @@ export default class KeepSettings extends View {
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
-    // Every card keeps the same height whatever the values: the pills always get two lines of room,
-    // so a longer custom value wraps into space that is already there instead of growing the row.
-    const pillRow = (pills: Array<{ label: string; on: boolean }>) =>
+    // One value line per card. Match the graph's icons and keep full descriptions on hover.
+    const pillRow = (id: string, values: LcVals) =>
       h_flex()
         .w_full()
-        .h(40)
-        .flex_wrap()
-        .content_start()
-        .items_start()
+        .h(18)
+        .items_center()
         .gap(4)
-        .overflow_hidden()
-        .children(pills.map((p) => zedPill(c, { label: p.label, tone: p.on ? "accent" : "neutral", size: "xs" })));
+        .children(
+          lcPresetPills(values).map((p, index) =>
+            zedPill(c, {
+              id: `set-preset-${id}-${index}`,
+              label: p.label,
+              icon: p.icon,
+              tooltip: p.tooltip,
+              tone: p.on ? "accent" : "neutral",
+              size: "xs",
+            })
+          )
+        );
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
       const pv = lcVals(lcWithPatch(ms, p.patch), cur.snoozeCount);
@@ -2917,7 +2954,7 @@ export default class KeepSettings extends View {
               .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
               .when(on, (el) => el.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
           )
-          .child(pillRow(lcPresetPills(pv))),
+          .child(pillRow(p.id, pv)),
         {
           id: `set-preset-policy-${p.id}`,
           role: "toggle",
@@ -2969,14 +3006,13 @@ export default class KeepSettings extends View {
         )
         .child(
           custom
-            ? pillRow(lcPresetPills(cur))
+            ? pillRow("custom", cur)
             : div()
+                .h(18)
                 .w_full()
-                .h(40)
-                .overflow_hidden()
-                .text_size(UI.fsMeta)
-                .text_color(c.dim)
-                .child(t("settings.lcCustomHint"))
+                .flex()
+                .items_center()
+                .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.dim }))
         ),
       {
         id: "set-preset-policy-custom",
@@ -2988,19 +3024,20 @@ export default class KeepSettings extends View {
         cursorPointer: false,
       }
     );
-    return h_flex()
+    // Keep every button two lines tall. Below four 190px cards plus gaps and dialog
+    // insets, wrap the pairs together so a value never paints over the next button.
+    const viewport = settingsViewport();
+    const narrow = viewport && viewport.width / hostZoom() < 920;
+    const pair = (first: Element, second: Element) => {
+      const row = h_flex().gap(10).child(first).child(second);
+      return narrow ? row.w_full() : row.flex_1().min_w(0);
+    };
+    return (narrow ? v_flex() : h_flex())
       .w_full()
       .pb(10)
-      .gap(12)
-      .items_center()
-      .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(10)
-          .items_stretch()
-          .children([...cards, customCard])
-      );
+      .gap(10)
+      .child(pair(cards[0], cards[1]))
+      .child(pair(cards[2], customCard));
   }
 
   /** The preset whose values are closest to `ms` (what ‘되돌리기’ goes back to). */
@@ -3557,7 +3594,7 @@ export default class KeepSettings extends View {
 
   /** Height the dialog has on every tab: 92% of the window, at most SETTINGS_DIALOG_MAX_H. */
   settingsDialogH(): number {
-    const vp = (globalThis as any).window?.viewport_size?.();
+    const vp = settingsViewport();
     const vh = Number(vp?.height) / hostZoom();
     return vh > 0 ? Math.min(SETTINGS_DIALOG_MAX_H, Math.floor(vh * 0.92)) : SETTINGS_DIALOG_MAX_H;
   }
@@ -3616,24 +3653,6 @@ export default class KeepSettings extends View {
       this._enter[key] = false;
       c3.notify();
     });
-  }
-
-  /** Wrap `el` so it fades in (and rises `rise` px) after `kickEnter(key)`; `fill` keeps a flex_1 body flexing. */
-  enterAnim(
-    key: string,
-    el: Element,
-    { duration = 150, rise = 0, fill = false }: { duration?: number; rise?: number; fill?: boolean } = {}
-  ): Element {
-    const start = Boolean(this._enter[key]);
-    return v_flex()
-      .w_full()
-      .when(fill, (w) => w.flex_1().min_h(0))
-      .relative()
-      .top(start ? rise : 0)
-      .opacity(start ? 0 : 1)
-      .transition("opacity", { duration, easing: "ease-out" })
-      .transition("top", { duration, easing: "ease-out" })
-      .child(el);
   }
 
   /** A preset or setting value as the panes write it: ‘7일’, ‘끔’, ‘보관’. */
@@ -6453,7 +6472,15 @@ export default class KeepSettings extends View {
                   )
               );
             const sep = div().w_full().flex_none().border_t(1).border_color(c.borderStrong);
-            const pane = () => this.enterAnim("lcPane", this.renderLcDetail(c, ms), { duration: 150, rise: 6 });
+            const pane = () =>
+              v_flex()
+                .w_full()
+                .relative()
+                .top(this._enter.lcPane ? 6 : 0)
+                .opacity(this._enter.lcPane ? 0 : 1)
+                .transition("opacity", { duration: 150, easing: "ease-out" })
+                .transition("top", { duration: 150, easing: "ease-out" })
+                .child(this.renderLcDetail(c, ms));
             const flow = this.lcFlowMode();
             if (empty) {
               bodyRegion = zedScrollRegion(
@@ -6540,7 +6567,6 @@ export default class KeepSettings extends View {
           // Same height on every tab, set by the window alone: switching tab, machine or language never
           // moves the dialog or its close button. Content that does not fit scrolls inside the body.
           const dialogH = this.settingsDialogH();
-          bodyRegion = this.enterAnim("tab", bodyRegion, { duration: 110, fill: true });
           const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
           const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
@@ -6670,7 +6696,6 @@ export default class KeepSettings extends View {
                                     }
                                     this.machineMenuOpen = false;
                                     this._tab = item.id;
-                                    this.kickEnter("tab");
                                     if (item.id === "system") {
                                       this._scope?.spawn(async (c3, isClosed) => {
                                         await refreshMachinesList();

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { collectIds, collectText, createUiDriver, findById, nodeProps } from "./driver.mjs";
+import {
+  collectIds,
+  collectText,
+  collectTooltips,
+  createUiDriver,
+  findById,
+  nodeChildren,
+  nodeProps,
+} from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -139,6 +147,30 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
+  test("preset buttons reserve one value line across presets and custom values", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      for (const choice of ["safe", "balanced", "lean", "custom"]) {
+        if (choice === "custom") core.updateFleetSettings({ unloadGraceSeconds: 3600 });
+        else drv.clickElement(view.render(cx), `set-preset-policy-${choice}`);
+        const tree = view.render(cx);
+        for (const id of ["safe", "balanced", "lean", "custom"]) {
+          const card = findById(tree, `set-preset-policy-${id}`).node;
+          const [title, values] = nodeChildren(card);
+          assert.equal(nodeProps(values).h, nodeProps(title).h, `${id} uses one line below the title`);
+        }
+        if (choice === "custom") {
+          assert.equal(
+            collectTooltips(tree).get("set-preset-custom-1"),
+            core.t("settings.lcPillSleepSecs", { n: 3600 })
+          );
+        }
+      }
+    } finally {
+      view.close();
+    }
+  });
+
   test("dialog height follows the window only, the same on every tab", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
@@ -146,9 +178,15 @@ describe("Settings thread lifecycle (round 2)", () => {
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 820 }) };
       const h820 = height();
       assert.equal(h820, Math.floor(820 * 0.92));
+      drv.host.shared.set("keep.localSettingsOverrides", { unloadGraceSeconds: 77 });
+      const tabHeight = nodeProps(findById(view.render(cx), "set-nav-display").node).h;
       for (const tab of ["display", "storage", "system", "automation"]) {
-        view.tab = tab;
-        assert.equal(height(), h820, `${tab} keeps the height`);
+        drv.clickElement(view.render(cx), `set-nav-${tab}`);
+        const tree = view.render(cx);
+        assert.equal(nodeProps(findById(tree, "keep-settings-card").node).h, h820, `${tab} keeps the height`);
+        if (tab === "storage" || tab === "automation") {
+          assert.equal(nodeProps(findById(tree, "set-scope-bar").node).h, tabHeight, "scope bar fits the tab strip");
+        }
       }
       view._targetScope = "__local__";
       assert.equal(height(), h820, "a machine banner does not resize the dialog");
