@@ -2915,6 +2915,7 @@ export default class KeepSettings extends View {
       h_flex()
         .w_full()
         .h(18)
+        .overflow_hidden()
         .items_center()
         .gap(4)
         .children(
@@ -3024,10 +3025,11 @@ export default class KeepSettings extends View {
         cursorPointer: false,
       }
     );
-    // Keep every button two lines tall. Below four 190px cards plus gaps and dialog
-    // insets, wrap the pairs together so a value never paints over the next button.
+    // Allow for three icons, padding and up to ten em of values per card.
+    // Only the column count changes with the window or font, never the button height.
     const viewport = settingsViewport();
-    const narrow = viewport && viewport.width / hostZoom() < 920;
+    const dialogWidth = Math.min(940, viewport ? (viewport.width / hostZoom() - 48) * 0.96 : 940);
+    const narrow = (dialogWidth - 34 - 30) / 4 < 98 + 10 * UI.fsMeta;
     const pair = (first: Element, second: Element) => {
       const row = h_flex().gap(10).child(first).child(second);
       return narrow ? row.w_full() : row.flex_1().min_w(0);

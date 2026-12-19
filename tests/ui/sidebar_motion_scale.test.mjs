@@ -124,7 +124,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         assert.equal(flyIds.length, 1, "User settle flies the row");
         const flyStartTop = nodeProps(findById(tree, flyIds[0]).node)?.top;
         const [face] = idsWith(tree, "sb-face-tb1-");
-        assert.ok(findById(tree, "th-lift-tb1").node, "The full card is still drawn at lift-off");
+        assert.ok(findById(tree, "th-tall-tb1").node, "The full card is still drawn at lift-off");
         assert.equal(nodeProps(findById(tree, face).node).opacity, 0, "Slim row starts hidden");
         fireUpTo(M.armMs);
         tree = getTree();
@@ -143,11 +143,16 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         core.unsettleThread("tb1");
         getTree();
         fireUpTo(M.armMs);
-        const [returnId] = idsWith(getTree(), "sb-fly-tb1-");
-        assert.ok(returnId, "Restoring starts an upward flight");
+        tree = getTree();
+        const [returnId] = idsWith(tree, "sb-fly-tb1-");
+        const [returnFace] = idsWith(tree, "sb-face-tb1-");
+        const returnTop = nodeProps(findById(tree, returnId).node).top;
+        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 0, "Restoring fades out the slim row");
         core.settleThread("tb1", "manual");
         tree = getTree();
         assert.deepEqual(idsWith(tree, "sb-fly-tb1-"), [returnId], "Reversal retargets the same moving layer");
+        assert.ok(nodeProps(findById(tree, returnId).node).top > returnTop, "Reversal immediately targets the shelf");
+        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 1, "The same slim row fades back in");
         fireUpTo(2000);
 
         // Removal (archived from elsewhere): an inert copy fades out where the row was.

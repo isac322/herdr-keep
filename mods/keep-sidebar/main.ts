@@ -1296,21 +1296,26 @@ export default class KeepSidebar extends View {
         .opacity(visible ? 1 : 0)
         .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });
       const content = div().relative().size_full().overflow_hidden().bg(c.chrome);
-      const target = this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, "th-fly-");
-      if (move.fromItem && from.h !== to.h && !from.hidden && !from.offscreen) {
-        // Keep the original card visible at lift-off. The new face covers it as the bounds resize.
-        content.child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true, "th-lift-")).child(
-          div()
-            .id(`sb-face-${move.tabId}-${move.seq}`)
-            .absolute()
-            .inset_0()
-            .bg(c.chrome)
-            .opacity(flying ? 1 : 0)
-            .transition("opacity", { duration: M.flightResizeMs, easing: "ease-out" })
-            .child(target)
-        );
+      if (move.fromItem && from.h !== to.h) {
+        // Always blend the shorter row over the tall one. On reversal the same native
+        // transition can then run backwards, including when one end is a collapsed shelf.
+        const shrinking = to.h < from.h;
+        const tall = shrinking ? move.fromItem : toItem;
+        const short = shrinking ? toItem : move.fromItem;
+        content
+          .child(this.rowNodeFor(c, tall, shrinking ? from.sec : to.sec, s, activeTabId, now, true, "th-tall-"))
+          .child(
+            div()
+              .id(`sb-face-${move.tabId}-${move.flightId}`)
+              .absolute()
+              .inset_0()
+              .bg(c.chrome)
+              .opacity(flying === shrinking ? 1 : 0)
+              .transition("opacity", { duration: M.flightResizeMs, easing: "ease-out" })
+              .child(this.rowNodeFor(c, short, shrinking ? to.sec : from.sec, s, activeTabId, now, true, "th-short-"))
+          );
       } else {
-        content.child(target);
+        content.child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now, true, "th-fly-"));
       }
       out.push(el.child(content));
     }
@@ -2082,6 +2087,7 @@ export default class KeepSidebar extends View {
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
     const dormant = mode === "settled" || mode === "snoozed";
     const dimOpacity = dormant && !isSel && !isHov ? 0.72 : 1;
+    const iconOpacity = mode === "settled" && !isSel && !isHov ? 0.55 : 1;
     const leadingIcon =
       s.uxCompactRows || dormant
         ? renderProjectIcon(projectLabel, {
@@ -2089,7 +2095,7 @@ export default class KeepSidebar extends View {
             size: 16,
             c,
             showFavicons: s.showRepoFavicons !== false,
-            opacity: mode === "settled" && !isSel && !isHov ? 0.55 : 1,
+            opacity: iconOpacity,
             color: item.projectColor,
             faviconPath: item.projectFavicon,
             faviconMachine: item.projectFaviconMachine,
@@ -2227,7 +2233,7 @@ export default class KeepSidebar extends View {
                           )
                   )
                   .when(s.uxCompactRows, (el) =>
-                    el.child(renderAgentIcon(item.agent, 12, { c }).tooltip(item.agent.name))
+                    el.child(renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name))
                   )
                   .child(
                     flexTruncateText(item.title, {

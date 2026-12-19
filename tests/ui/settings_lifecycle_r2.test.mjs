@@ -171,6 +171,27 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
+  test("preset pairs share a row only when four cards fit at the current font size", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      core.updateFleetSettings({ unloadGraceSeconds: 86400, unloadSettledWhenIdle: true });
+      for (const [width, font, stacked] of [
+        [1440, 13, false],
+        [640, 13, true],
+        [1440, 24, true],
+      ]) {
+        drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 820 }) };
+        drv.host.settings.ui_font_size = font;
+        const tree = view.render(cx);
+        const path = findById(tree, "set-preset-policy-custom").path;
+        assert.equal(Object.hasOwn(nodeProps(path.at(-2)), "w_full"), stacked, `width ${width}, font ${font}`);
+        assert.ok(collectText(path.at(-1)).some((text) => text.includes("86400")));
+      }
+    } finally {
+      view.close();
+    }
+  });
+
   test("dialog height follows the window only, the same on every tab", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
