@@ -3572,7 +3572,7 @@ export interface SidebarUserMove {
  *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
  *   status did not change across the move (a status change means the agent moved it, even
  *   when it reached the same render as the action), and both ends have measured positions;
- *   A single visible Active ↔ Working change also glides so the same thread stays in sight.
+ *   A single visible top list ↔ Working change also glides so the same thread stays in sight.
  *   Other background changes land in place.
  * - Changing section inside one container: `tint` (the existing spring moves the row).
  * - New and removed rows: `enter` and `exit`.
@@ -3619,7 +3619,7 @@ export function planSidebarMotion(
       move.kind === "land" &&
       from &&
       to &&
-      ((from.sec === "active" && to.sec === "working") || (from.sec === "working" && to.sec === "active")) &&
+      ((from.container === "top" && to.sec === "working") || (from.sec === "working" && to.container === "top")) &&
       !from.hidden &&
       !to.hidden &&
       !from.offscreen &&

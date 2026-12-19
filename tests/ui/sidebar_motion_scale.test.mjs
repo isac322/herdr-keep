@@ -55,6 +55,42 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         getTree();
         assert.equal(view._moves.size, 0, "Steady renders plan no row motion");
 
+        // The active terminal can acknowledge completion while the row is returning from Working.
+        core.updateSettings({ uxGroupAttention: true });
+        getTree();
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+            ownActivity: "working",
+            effectiveActivity: "working",
+            isWorkingEffective: true,
+          });
+        });
+        getTree();
+        fireUpTo(2000);
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            isWorkingEffective: false,
+            unread: true,
+          });
+        });
+        const [returning] = idsWith(getTree(), "sb-fly-tb1-");
+        assert.ok(returning);
+        assert.equal(view._moves.get("tb1").to.sec, "attn");
+        fireUpTo(core.SIDEBAR_MOTION.armMs);
+        core.mutateState((d) => {
+          d.sessions.tb1 = patchSessionView(d.sessions.tb1, { unread: false, primaryAttention: null });
+        });
+        const acknowledged = getTree();
+        assert.equal(view._moves.get("tb1").to.sec, "active");
+        assert.deepEqual(idsWith(acknowledged, "sb-fly-tb1-"), [returning]);
+        assert.equal(nodeProps(findById(acknowledged, "sb-pos-tb1").node).opacity, 0);
+        fireUpTo(2000);
+        core.updateSettings({ uxGroupAttention: false });
+        getTree();
+        pending.length = 0;
+
         // Background: the snooze ends on its own -> the row arrives in Needs attention without flying.
         core.mutateState((d) => {
           d.sessions.tb4 = patchSessionView(d.sessions.tb4, {

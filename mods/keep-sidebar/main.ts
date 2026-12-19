@@ -1079,7 +1079,7 @@ export default class KeepSidebar extends View {
     key: string,
     y: number,
     h: number,
-    view: { now: number; spring: boolean },
+    view: { c: ThemePalette; now: number; spring: boolean },
     content: Element,
     opts: { shift?: number; opacity?: number | null; fadeMs?: number | null; overlay?: Element | null } = {}
   ): Element {
@@ -1093,7 +1093,10 @@ export default class KeepSidebar extends View {
       .top((flip && flip.armedAt === null ? flip.from : 0) + (opts.shift ?? 0))
       .h(h)
       .overflow_hidden();
-    if (view.spring) layer = layer.spring("top", { response: M.springResponse, damping: M.springDamping });
+    if (view.spring) {
+      // A newly inserted header can sit behind a row while it slides out of the way.
+      layer = layer.bg(view.c.chrome).spring("top", { response: M.springResponse, damping: M.springDamping });
+    }
     layer = layer.child(content);
     if (opts.overlay) layer = layer.child(opts.overlay);
     let slot = div().id(id).relative().w_full().flex_none().h(h);
@@ -3669,6 +3672,10 @@ export default class KeepSidebar extends View {
           this._userMovesSeen.set(tabId, at);
         }
         for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+          // A completion can enter Needs attention and be marked seen before landing.
+          // The flight already follows the latest slot below. A tint would reveal it early.
+          const current = this._moves.get(plan.tabId);
+          if (plan.kind === "tint" && current?.kind === "glide" && current.step < 3) continue;
           this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
         }
         for (const [tabId, at] of this._userMovesSeen) {
