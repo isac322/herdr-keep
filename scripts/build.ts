@@ -141,6 +141,10 @@ function syncAgentArtifacts(): void {
     tint: a.tint,
     color: a.color,
     settingsOrder: a.settingsOrder,
+    handoffNative: Boolean(a.handoffNative),
+    supportsHandoffPrompt: Boolean(
+      a.handoffNative || (Array.isArray(a.handoffPromptArgs) && a.handoffPromptArgs.length > 0)
+    ),
     detect: a.detect,
     title: a.title,
     launchArgs: a.launchArgs,
@@ -179,6 +183,8 @@ function syncAgentArtifacts(): void {
     "  tint: boolean;",
     "  color: string | null;",
     "  settingsOrder: number;",
+    "  handoffNative: boolean;",
+    "  supportsHandoffPrompt: boolean;",
     "  detect: AgentCatalogDetect;",
     "  title: AgentCatalogTitle;",
     "  launchArgs: readonly string[];",

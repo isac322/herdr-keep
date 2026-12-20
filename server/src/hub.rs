@@ -3547,6 +3547,7 @@ impl Hub {
                 mode,
                 code_scope,
                 cross_agent_fallback,
+                target_agent,
                 include_gitignored,
                 ..
             } => {
@@ -3560,6 +3561,7 @@ impl Hub {
                             "mode": mode,
                             "codeScope": code_scope,
                             "crossAgentFallback": cross_agent_fallback,
+                            "targetAgent": target_agent,
                             "includeGitignored": include_gitignored,
                         }),
                     )

@@ -362,6 +362,11 @@ impl HandoffManager {
                         .get("crossAgentFallback")
                         .or_else(|| params.get("cross_agent_fallback"))
                         .and_then(|v| v.as_bool()),
+                    target_agent: params
+                        .get("targetAgent")
+                        .or_else(|| params.get("target_agent"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     include_gitignored: params
                         .get("includeGitignored")
                         .or_else(|| params.get("include_gitignored"))

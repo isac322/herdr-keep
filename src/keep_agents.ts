@@ -26,6 +26,8 @@ export interface AgentCatalogEntry {
   tint: boolean;
   color: string | null;
   settingsOrder: number;
+  handoffNative: boolean;
+  supportsHandoffPrompt: boolean;
   detect: AgentCatalogDetect;
   title: AgentCatalogTitle;
   launchArgs: readonly string[];
@@ -41,6 +43,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: "#d97757",
     settingsOrder: 10,
+    handoffNative: true,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["claude"],
       commands: [],
@@ -64,6 +68,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 20,
+    handoffNative: true,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["codex"],
       commands: [],
@@ -87,6 +93,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 30,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["pi-coding-agent"],
       commands: ["pi"],
@@ -110,6 +118,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 40,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: [],
       commands: ["opencode", "opencode2"],
@@ -133,6 +143,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 50,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["cursor-agent"],
       commands: ["cursor-agent"],
@@ -156,6 +168,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 60,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["github-copilot", "@github/copilot"],
       commands: ["copilot"],
@@ -179,6 +193,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#f34e3f",
     settingsOrder: 70,
+    handoffNative: false,
+    supportsHandoffPrompt: false,
     detect: {
       substrings: ["@sourcegraph/amp", "@ampcode/cli"],
       commands: ["amp"],
@@ -202,6 +218,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 80,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["@google/gemini-cli", "gemini-cli"],
       commands: ["gemini"],
@@ -225,6 +243,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 90,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["grok-build", ".grok/bin/", "\\.grok\\bin\\"],
       commands: ["grok", "gork"],
@@ -248,6 +268,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#60a5fa",
     settingsOrder: 100,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["antigravity"],
       commands: ["agy"],
@@ -271,6 +293,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#9b4dff",
     settingsOrder: 110,
+    handoffNative: true,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["oh-my-pi"],
       commands: ["omp"],
@@ -294,6 +318,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 120,
+    handoffNative: true,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["oh-my-openagent", "oh-my-opencode", "omo-native"],
       commands: ["omo"],
@@ -317,6 +343,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#ff6daa",
     settingsOrder: 130,
+    handoffNative: false,
+    supportsHandoffPrompt: false,
     detect: {
       substrings: ["@charmland/crush"],
       commands: ["crush"],
@@ -340,6 +368,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 140,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["@deepseek-harness-tui/dsh-tui"],
       commands: ["dsh-tui", "dst"],
@@ -363,6 +393,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 150,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: [],
       commands: ["goose"],
@@ -386,6 +418,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 160,
+    handoffNative: false,
+    supportsHandoffPrompt: false,
     detect: {
       substrings: ["hermes-agent"],
       commands: ["hermes"],
@@ -409,6 +443,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: "#1783ff",
     settingsOrder: 170,
+    handoffNative: false,
+    supportsHandoffPrompt: false,
     detect: {
       substrings: ["kimi-code", "kimicodecli", ".kimi-code/bin/", "\\.kimi-code\\bin\\"],
       commands: ["kimi"],
@@ -432,6 +468,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#9046ff",
     settingsOrder: 180,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["kiro-cli"],
       commands: ["kiro-cli"],
@@ -455,6 +493,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: false,
     color: "#48a381",
     settingsOrder: 190,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["@pi-in-go/pig"],
       commands: ["pig"],
@@ -478,6 +518,8 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     tint: true,
     color: null,
     settingsOrder: 200,
+    handoffNative: false,
+    supportsHandoffPrompt: true,
     detect: {
       substrings: ["@qoder-ai/qodercli", "qodercli"],
       commands: ["qodercli", "qoder"],
