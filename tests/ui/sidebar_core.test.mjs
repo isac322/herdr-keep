@@ -31,6 +31,19 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const list = drv.findById(next, "sb-top-scroll").node;
       const index = view.topScroll.scrollToCalls.at(-1);
       assert.equal(nodeId(nodeChildren(list)[index]), rows[1]);
+      assert.ok(
+        nodeChildren(list).every((child) => "flex_none" in nodeProps(child)),
+        "Scroll targets keep their row heights"
+      );
+      drv.pressKey(next, "sb-search-wrap", "up");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "up");
+      assert.equal(
+        nodeId(nodeChildren(list)[view.topScroll.scrollToCalls.at(-1)]),
+        rows.at(-1),
+        "Up from the first result reveals the last result"
+      );
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
       view.search.emit("submit", {}, cx);
       assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === rows[1].slice("th-item-".length)));
     } finally {

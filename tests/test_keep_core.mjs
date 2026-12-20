@@ -2560,6 +2560,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
   assert.equal(core.isTwoLineCard({ branch: "feature/long-branch-context", panes: [] }), false);
   assert.equal(
+    core.isTwoLineCard({ machine: "build", branch: null, panes: [] }),
+    true,
+    "The machine badge fits beside a non-Git project"
+  );
+  assert.equal(
+    core.isTwoLineCard({ machine: "build", branch: "main", panes: [] }),
+    false,
+    "A remote branch gets its own line"
+  );
+  assert.equal(
     core.isTwoLineCard({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }),
     false
   );

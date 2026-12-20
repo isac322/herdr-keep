@@ -1376,6 +1376,7 @@ export default class KeepSettings extends View {
   mkSearchInput(value = ""): InputState {
     const inp = trackInputFocus(InputState.new({ value, placeholder: t("settings.searchPlaceholder") }));
     onInputChange(inp, (_e, c2) => {
+      this.machineMenuOpen = false;
       this._searchSel = 0;
       this.searchScroll?.scroll_to_item?.(0);
       c2?.notify?.();
@@ -7333,7 +7334,7 @@ export default class KeepSettings extends View {
             id: "keep-settings-card",
             width: 940,
             height: dialogH,
-            captureEscape: Boolean(ddMenu || query),
+            captureEscape: Boolean(ddMenu || this.searchInput.value()),
             onClose: () => safeCloseOverlay(this.liveProps().overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
@@ -7346,6 +7347,7 @@ export default class KeepSettings extends View {
                 (isMacPlatform() ? nk.platform && !nk.control : nk.control && !nk.platform)
               ) {
                 c2?.stop_propagation?.();
+                this.machineMenuOpen = false;
                 this.searchInput.focus();
                 (c2 || cx).notify();
                 return;

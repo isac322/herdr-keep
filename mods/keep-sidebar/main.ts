@@ -1806,7 +1806,9 @@ export default class KeepSidebar extends View {
               .child(flexTruncateText(item.branch, { size: UI.fsMeta, color: c.dim, flex: false }))
           )
           .child(div().flex_1())
-          .child(isHov ? buildHoverSlot() : hostBadge),
+          .when(isHov || !item.isScratch || !item.machineLabel || Boolean(item.branch), (el) =>
+            el.child(isHov ? buildHoverSlot() : hostBadge)
+          ),
         // Line 3 (when branch / scratch machineLabel / PR / diff exists):
         ...(!twoLine
           ? [
@@ -3000,6 +3002,9 @@ export default class KeepSidebar extends View {
           );
           topCursorY += 48;
         }
+        // Direct children let scroll_to_item reveal the active result. Do not let
+        // flexbox squeeze an overflowing result list into the visible viewport.
+        for (const node of topFlowNodes) node.flex_none();
       } else if (s.boringSidebarEnabled) {
         if (s.uxGroupAttention && attnRows.length > 0) {
           const colAttn = secCollapsed("attn");
