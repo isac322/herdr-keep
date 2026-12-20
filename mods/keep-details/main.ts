@@ -1,7 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout, checking } from "herdr";
+import { focused, spaces, panes, terminals, agents, layout, checking, setShared } from "herdr";
+import { FILE_LINK_REQUEST_KEY, panelRequest } from "../../src/keep_links.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -21,6 +22,8 @@ import {
   openProjectHome,
   getMachineHealth,
   formatHostLabel,
+  renderHostPill,
+  openRightPanel,
   unloadThread,
   resumeThread,
   formatRelativeAge,
@@ -117,7 +120,7 @@ export default class KeepDetails extends View {
         .flex_none()
         .w_full()
         .h(32)
-        .px(14)
+        .px(12)
         .bg(c.raised)
         .items_center()
         .justify_between()
@@ -155,11 +158,11 @@ export default class KeepDetails extends View {
     return h_flex()
       .w_full()
       .h(UI.rowH)
-      .px(14)
+      .px(12)
       .bg(alt ? c.rowAlt : "#00000000")
       .items_center()
       .justify_between()
-      .gap(10)
+      .gap(12)
       .child(div().text_size(UI.fsSub).text_color(c.dim).flex_none().child(k))
       .child(
         h_flex()
@@ -173,6 +176,12 @@ export default class KeepDetails extends View {
             actions ? el.child(h_flex().flex_none().items_center().gap(4).child(actions)) : el
           )
       );
+  }
+
+  /** Opens Files at `dir`, the same request a terminal folder link makes. */
+  browseFiles(tabId: string, dir: string, machine: string | null, cx: Context): void {
+    setShared(FILE_LINK_REQUEST_KEY, panelRequest(tabId, dir, machine, true));
+    openRightPanel("files", cx);
   }
 
   render(cx: Context): Element {
@@ -204,7 +213,14 @@ export default class KeepDetails extends View {
     const panelOut = getPanelAnim() !== "open";
 
     if (!sp || !tab) {
-      return div().size_full().bg(c.chrome).p(16).text_size(UI.fsControl).text_color(c.dim).child(t("details.empty"));
+      return v_flex()
+        .id("dt-empty")
+        .size_full()
+        .bg(c.chrome)
+        .p(16)
+        .gap(8)
+        .child(svg(I("info")).w(16).h(16).flex_none().text_color(c.dim))
+        .child(div().text_size(UI.fsControl).text_color(c.dim).child(t("details.empty")));
     }
     const tabPanes = panes().filter((p) => p.tab === tab.id);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
@@ -350,6 +366,17 @@ export default class KeepDetails extends View {
       const wsActions = h_flex()
         .items_center()
         .gap(2)
+        .child(
+          zedIconBtn(c, {
+            id: "dt-browse-files",
+            icon: "files",
+            tip: t("details.browseFiles"),
+            size: 26,
+            iconSize: 14,
+            disabled: knownOffline,
+            onClick: (_e, cx) => this.browseFiles(tab.id, effCwd, effMachine ?? null, cx),
+          })
+        )
         .when(!effMachine, (el) =>
           el.child(
             zedIconBtn(c, {
@@ -400,17 +427,32 @@ export default class KeepDetails extends View {
       wsRows.push((alt) =>
         this.kv(c, t("details.branch"), middleTruncate(effBranch, 22), {
           alt,
-          actions: zedIconBtn(c, {
-            id: "dt-copy-br",
-            icon: "copy",
-            tip: t("details.copyBranch"),
-            size: 26,
-            iconSize: 14,
-            onClick: (_e, cx) => {
-              copyToClipboard(effBranch, cx);
-              showToast(t("common.copied"));
-            },
-          }),
+          actions: h_flex()
+            .items_center()
+            .gap(2)
+            .child(
+              zedIconBtn(c, {
+                id: "dt-view-changes",
+                icon: "file-diff",
+                tip: t("details.viewChanges"),
+                size: 26,
+                iconSize: 14,
+                onClick: (_e, cx) => openRightPanel("diff", cx),
+              })
+            )
+            .child(
+              zedIconBtn(c, {
+                id: "dt-copy-br",
+                icon: "copy",
+                tip: t("details.copyBranch"),
+                size: 26,
+                iconSize: 14,
+                onClick: (_e, cx) => {
+                  copyToClipboard(effBranch, cx);
+                  showToast(t("common.copied"));
+                },
+              })
+            ),
         })
       );
     }
@@ -490,6 +532,33 @@ export default class KeepDetails extends View {
           .spring("left", { response: 200, damping: 0.92 })
           .transition("opacity", { duration: 140, easing: "ease-out" })
           .bg(c.chrome)
+          .child(
+            // Same 40px location bar as Changes and Files, so switching tabs keeps the eye in one place.
+            h_flex()
+              .id("dt-head")
+              .flex_none()
+              .min_w(0)
+              .h(40)
+              .px(12)
+              .gap(8)
+              .bg(c.chrome)
+              .items_center()
+              .child(
+                renderHostPill(c, {
+                  id: "dt-host-pill",
+                  machine: effMachine,
+                  online: effHealth.online,
+                  showLocalIcon: true,
+                })
+              )
+              .child(
+                flexTruncateText(info.title || tab.name, {
+                  size: UI.fsControl,
+                  weight: "medium",
+                  color: c.fg,
+                })
+              )
+          )
           .child(
             zedScrollRegion(
               v_flex()

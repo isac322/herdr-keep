@@ -1,7 +1,19 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
+import {
+  focused,
+  spaces,
+  panes,
+  terminals,
+  agents,
+  layout,
+  watchFolder,
+  home,
+  checking,
+  shared,
+  setShared,
+} from "herdr";
 import type { FolderWatch, PaneInfo } from "herdr";
 import {
   C,
@@ -16,6 +28,13 @@ import {
   isPanelOpen,
   findLayoutNode,
   resolveShownTerminalContext,
+  resolveFocusedTab,
+  openFileInStage,
+  openRightPanel,
+  closeRightPanel,
+  logicalWindowWidth,
+  isSidebarHidden,
+  basenameOfPath,
   fetchGitDiff,
   getMachineHealth,
   formatHostLabel,
@@ -30,16 +49,92 @@ import {
   zedDisclosureBody,
   zedScrollRegion,
   zedVirtualList,
+  zedListRow,
+  zedParentScope,
   setQaScopeMeta,
   withFrameSnapshot,
   measureHeight,
   measuredHeight,
 } from "../../src/keep_core.ts";
+import {
+  DIFF_FOCUS_REQUEST_KEY,
+  FILE_LINK_REQUEST_KEY,
+  panelRequest,
+  readFileLinkRequest,
+} from "../../src/keep_links.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
 interface DiffLineItem {
   kind: string;
   text: string;
+}
+
+/** One `git status --short` row, resolved to an absolute path. */
+interface ChangedFile {
+  code: string;
+  /** As git printed it: relative to the panel's folder. */
+  rel: string;
+  path: string;
+  dir: boolean;
+  deleted: boolean;
+}
+
+/** Joins a `/`-separated base and relative path, folding `.` and `..` (git status prints `../x` outside the folder). */
+function joinPath(base: string, rel: string): string {
+  const out: string[] = [];
+  for (const part of `${base.replace(/\/+$/, "")}/${rel}`.split("/")) {
+    if (part === "." || (part === "" && out.length > 0)) continue;
+    if (part === "..") {
+      if (out.length > 1) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join("/") || "/";
+}
+
+/** Git quotes paths with special characters; undo the escapes that matter for a path. */
+function unquoteGitPath(p: string): string {
+  if (p.length < 2 || !p.startsWith('"') || !p.endsWith('"')) return p;
+  return p.slice(1, -1).replace(/\\(["\\])/g, "$1");
+}
+
+function parseStatusLine(line: string, cwd: string): ChangedFile | null {
+  if (line.length < 4) return null;
+  const code = line.slice(0, 2);
+  let rest = line.slice(3);
+  const arrow = rest.indexOf(" -> ");
+  if (arrow >= 0 && /[RC]/.test(code)) rest = rest.slice(arrow + 4);
+  const rel = unquoteGitPath(rest);
+  if (!rel) return null;
+  const dir = rel.endsWith("/");
+  return { code, rel, path: joinPath(cwd, dir ? rel.slice(0, -1) : rel), dir, deleted: code.includes("D") };
+}
+
+/** The post-image path of a `diff --git a/x b/x` header, relative to the repo root. */
+function diffHeaderPath(text: string): string | null {
+  if (!text.startsWith("diff --git ")) return null;
+  const rest = text.slice("diff --git ".length);
+  if (rest.endsWith('"')) {
+    const q = rest.lastIndexOf(' "b/');
+    return q >= 0 ? unquoteGitPath(rest.slice(q + 1)).slice(2) : null;
+  }
+  // Same path on both sides (no rename): split in the middle, which survives spaces in the name.
+  if (rest.length % 2 === 1) {
+    const half = (rest.length - 1) / 2;
+    const a = rest.slice(0, half);
+    const b = rest.slice(half + 1);
+    if (a.startsWith("a/") && b.startsWith("b/") && a.slice(2) === b.slice(2)) return b.slice(2);
+  }
+  const idx = rest.lastIndexOf(" b/");
+  return idx >= 0 ? rest.slice(idx + 3) : null;
+}
+
+function statusColor(c: ThemePalette, code: string): Color {
+  if (code.includes("D")) return c.error;
+  if (code.includes("A") || code === "??") return c.done;
+  if (code.includes("U")) return c.blocked;
+  return c.working;
 }
 
 export default class KeepDiff extends View {
@@ -65,6 +160,13 @@ export default class KeepDiff extends View {
   filesScroll!: ScrollHandle | null;
   /** Laid-out height of the changed-files rows (`measureHeight`), so the open section closes around them. */
   _filesBodyH!: Record<string, number>;
+  repoRoot!: string | null;
+  /** Absolute path whose diff the panel is narrowed to; cleared with the location. */
+  focusPath!: string | null;
+  _lastFocusReqId!: string | null;
+  /** Per-file slices of `lines`, rebuilt when a load replaces them. */
+  _fileLines!: Map<string, DiffLineItem[]> | null;
+  _fileLinesOf!: DiffLineItem[] | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-diff" });
@@ -87,6 +189,11 @@ export default class KeepDiff extends View {
     this.pendingReload = false;
     this.reloadTimer = null;
     this.collapsed = { files: false, diff: false };
+    this.repoRoot = null;
+    this.focusPath = null;
+    this._lastFocusReqId = null;
+    this._fileLines = null;
+    this._fileLinesOf = null;
   }
 
   close(): void {
@@ -194,6 +301,58 @@ export default class KeepDiff extends View {
     this.truncated = false;
     this.error = null;
     this.loadedLocKey = null;
+    this.repoRoot = null;
+  }
+
+  /** The focused file's diff lines; empty when git printed none for it (untracked, binary, or no change). */
+  fileLines(path: string): DiffLineItem[] {
+    if (this._fileLinesOf !== this.lines || !this._fileLines) {
+      const map = new Map<string, DiffLineItem[]>();
+      let cur: DiffLineItem[] | null = null;
+      for (const l of this.lines) {
+        if (l.kind === "d") {
+          const rel = this.repoRoot ? diffHeaderPath(l.text) : null;
+          const abs = rel && this.repoRoot ? joinPath(this.repoRoot, rel) : null;
+          cur = abs ? map.get(abs) || [] : null;
+          if (abs && cur) map.set(abs, cur);
+        }
+        cur?.push(l);
+      }
+      this._fileLines = map;
+      this._fileLinesOf = this.lines;
+    }
+    return this._fileLines.get(path) || [];
+  }
+
+  openChangedFile(f: ChangedFile, cx: KeepCx): void {
+    const { tabId } = resolveFocusedTab(focused(), spaces());
+    if (!tabId || f.dir || f.deleted) return;
+    openFileInStage(tabId, {
+      path: f.path,
+      name: basenameOfPath(f.path),
+      machine: this.machine ?? null,
+      preview: true,
+      switchMode: getState().settings?.fileOpenMode === "split" ? "split_if_terminal" : "file_full",
+      focusFiles: true,
+    });
+    // Same narrow-window rule as opening from Files: give the main view the room.
+    const winW = logicalWindowWidth();
+    if (winW > 0 && winW < 1080 && !isSidebarHidden() && isPanelOpen("panel")) closeRightPanel(cx);
+    cx.notify();
+  }
+
+  /** Switches to Files on the folder holding `f`, landing on its row without opening it. */
+  showInFiles(f: ChangedFile, cx: KeepCx): void {
+    const { tabId } = resolveFocusedTab(focused(), spaces());
+    if (!tabId) return;
+    setShared(FILE_LINK_REQUEST_KEY, panelRequest(tabId, f.path, this.machine, f.dir));
+    openRightPanel("files", cx);
+  }
+
+  setFocus(path: string | null, cx: KeepCx | Context | null | undefined): void {
+    this.focusPath = path;
+    if (path) this.collapsed.diff = false;
+    cx?.notify?.();
   }
 
   syncTargetLocation(dir: string | null, on: string | null): boolean {
@@ -203,6 +362,8 @@ export default class KeepDiff extends View {
     this._loader.cancel();
     this.cwd = dir || null;
     this.machine = on ?? null;
+    // A file from another workspace or machine must not stay focused here.
+    this.focusPath = null;
     this.clearDiffData();
     this.stopWatch();
     this.leaveLocation();
@@ -235,6 +396,7 @@ export default class KeepDiff extends View {
         this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
         this.truncated = Boolean(diffRes?.truncated);
         repoRoot = diffRes?.repoRoot || null;
+        this.repoRoot = repoRoot;
         if (diffRes?.error) {
           this.loadedLocKey = null;
           return { error: diffRes.error };
@@ -279,7 +441,7 @@ export default class KeepDiff extends View {
         .flex_none()
         .w_full()
         .h(32)
-        .px(14)
+        .px(12)
         .bg(c.raised)
         .items_center()
         .justify_between()
@@ -331,9 +493,24 @@ export default class KeepDiff extends View {
       }
       setQaScopeMeta(this._scope, { visible: true, busy: Boolean(this._loader.loading) });
 
-      const { cwd, on, tabPanes } = this.activeLoc();
+      const { cwd, on, tabPanes, tabId } = this.activeLoc();
       this.syncTargetLocation(cwd, on);
       const targetLocKey = this.diffLocKey(cwd, on);
+      const rawFocus = checking() ? null : shared(DIFF_FOCUS_REQUEST_KEY);
+      const focusReq = rawFocus ? readFileLinkRequest(rawFocus, Date.now()) : null;
+      if (focusReq && focusReq.id !== this._lastFocusReqId) {
+        this._lastFocusReqId = focusReq.id;
+        if (targetLocKey && focusReq.tabId === tabId && focusReq.machine === this.machine) {
+          this.focusPath = focusReq.path;
+          this.collapsed.diff = false;
+        }
+        this._scope?.spawn(async () => {
+          const cur = shared(DIFF_FOCUS_REQUEST_KEY);
+          if (cur && typeof cur === "object" && "id" in cur && cur.id === focusReq.id) {
+            setShared(DIFF_FOCUS_REQUEST_KEY, null);
+          }
+        });
+      }
       const termMap = new Map(terminals().map((t) => [t.address, t]));
       const agentMap = new Map(agents().map((a) => [a.address, a]));
       const tabState = tabPanes
@@ -362,8 +539,21 @@ export default class KeepDiff extends View {
       const mHealth = getMachineHealth(this.machine);
       const panelOut = getPanelAnim() !== "open";
       const filesOpen = !this.collapsed.files;
-      const filesBodyH = Math.min(200, measuredHeight(this._filesBodyH, "files", this.statusLines.length * 26 + 8));
+      const filesBodyH = Math.min(200, measuredHeight(this._filesBodyH, "files", this.statusLines.length * 28 + 8));
       const diffOpen = !this.collapsed.diff;
+      const listCwd = this.cwd;
+      const changed = listCwd
+        ? this.statusLines.map((l) => parseStatusLine(String(l), listCwd)).filter((f): f is ChangedFile => f !== null)
+        : [];
+      const focusPath = this.focusPath;
+      const focusFile = focusPath ? changed.find((f) => f.path === focusPath) || null : null;
+      const focusRel =
+        focusFile?.rel ||
+        (focusPath && this.repoRoot && focusPath.startsWith(`${this.repoRoot.replace(/\/+$/, "")}/`)
+          ? focusPath.slice(this.repoRoot.replace(/\/+$/, "").length + 1)
+          : focusPath || "");
+      const shownLines = focusPath ? this.fileLines(focusPath) : this.lines;
+      const busy = Boolean(this._loader.loading);
       const hasTarget = Boolean(targetLocKey);
       const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
       const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
@@ -395,20 +585,24 @@ export default class KeepDiff extends View {
             .bg(c.chrome)
             .child(
               h_flex()
+                .id("diff-head")
+                .relative()
                 .flex_none()
                 .min_w(0)
                 .h(40)
-                .px(14)
+                .px(12)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
                 .gap(8)
                 .child(
                   h_flex()
+                    .id("diff-loc")
                     .flex_1()
                     .min_w(0)
-                    .gap(6)
+                    .gap(8)
                     .items_center()
+                    .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
                     .when(Boolean(this.cwd || this.machine), (el) =>
                       el.child(
                         renderHostPill(c, {
@@ -419,7 +613,13 @@ export default class KeepDiff extends View {
                         })
                       )
                     )
-                    .child(flexTruncateText(this.cwd || t("diff.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+                    .child(
+                      flexTruncateText(this.cwd ? basenameOfPath(this.cwd) || this.cwd : t("diff.noWorkspace"), {
+                        size: UI.fsControl,
+                        weight: this.cwd ? "medium" : null,
+                        color: this.cwd ? c.fg : c.dim,
+                      })
+                    )
                 )
                 .child(
                   zedIconBtn(c, {
@@ -428,12 +628,27 @@ export default class KeepDiff extends View {
                     tip: this.machine
                       ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
                       : t("diff.refreshTip"),
-                    size: 30,
-                    iconSize: 15,
+                    size: 28,
+                    iconSize: 14,
                     onClick: () => {
                       this._scope?.spawn((c3) => this.refresh(c3));
                     },
                   })
+                )
+                .child(
+                  div()
+                    .id("diff-busy")
+                    .absolute()
+                    .left(0)
+                    .right(0)
+                    .bottom(0)
+                    .h(2)
+                    .bg(c.accent)
+                    .opacity(busy ? 1 : 0)
+                    .transition(
+                      "opacity",
+                      busy ? { duration: 160, delay: 220, easing: "ease-out" } : { duration: 120, easing: "ease-out" }
+                    )
                 )
             )
             .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
@@ -523,18 +738,92 @@ export default class KeepDiff extends View {
                           measureHeight(v_flex().w_full().flex_none().py(4).gap(0), this._filesBodyH, "files", () =>
                             Boolean(this._closed)
                           ).children(
-                            this.statusLines.map((l, idx) =>
-                              h_flex()
-                                .w_full()
-                                .h(26)
-                                .px(14)
-                                .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                                .flex_none()
-                                .items_center()
-                                .min_w(0)
-                                .overflow_hidden()
-                                .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
-                            )
+                            changed.map((f, idx) => {
+                              const rowId = `diff-file-${f.path}`;
+                              const on = f.path === focusPath;
+                              const canOpen = !f.dir && !f.deleted;
+                              const row = zedListRow(
+                                h_flex()
+                                  .id(rowId)
+                                  .w_full()
+                                  .h(28)
+                                  .pr(8)
+                                  .gap(8)
+                                  .bg(on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                                  .hover((sh) => sh.bg(on ? c.selected : c.hover))
+                                  .flex_none()
+                                  .items_center()
+                                  .min_w(0)
+                                  .overflow_hidden()
+                                  .tooltip(f.dir ? t("diff.showInFiles") : t("diff.focusFile"))
+                                  .child(
+                                    div()
+                                      .id(`${rowId}-rail`)
+                                      .w(3)
+                                      .h_full()
+                                      .flex_none()
+                                      .bg(c.selRail)
+                                      .opacity(on ? 1 : 0)
+                                      .transition("opacity", { duration: 150, easing: "ease-out" })
+                                  )
+                                  .child(
+                                    div()
+                                      .w(20)
+                                      .flex_none()
+                                      .text_size(UI.fsMeta)
+                                      .font_medium()
+                                      .text_color(statusColor(c, f.code))
+                                      .child(f.code.trim() || f.code)
+                                  )
+                                  .child(
+                                    flexTruncateText(f.rel, {
+                                      size: UI.fsSub,
+                                      color: on ? c.fg : f.deleted ? c.dim : c.muted,
+                                    })
+                                  ),
+                                {
+                                  id: rowId,
+                                  label: f.rel,
+                                  selected: on,
+                                  onClick: (_e, c2) => {
+                                    if (f.dir) this.showInFiles(f, c2);
+                                    else this.setFocus(on ? null : f.path, c2);
+                                  },
+                                  onDoubleClick: canOpen ? (_e, c2) => this.openChangedFile(f, c2) : null,
+                                }
+                              );
+                              return zedParentScope(rowId, () =>
+                                row.child(
+                                  h_flex()
+                                    .flex_none()
+                                    .gap(2)
+                                    .when(canOpen, (el2) =>
+                                      el2.child(
+                                        zedIconBtn(c, {
+                                          id: `${rowId}-open`,
+                                          icon: "arrow-up-right",
+                                          tip: t("files.openInStage"),
+                                          size: 22,
+                                          iconSize: 13,
+                                          quiet: true,
+                                          onClick: (_e, c2) => this.openChangedFile(f, c2),
+                                        })
+                                      )
+                                    )
+                                    .child(
+                                      zedIconBtn(c, {
+                                        id: `${rowId}-reveal`,
+                                        icon: "folder-open",
+                                        tip: t("diff.showInFiles"),
+                                        size: 22,
+                                        iconSize: 13,
+                                        quiet: true,
+                                        onClick: (_e, c2) => this.showInFiles(f, c2),
+                                      })
+                                    )
+                                )
+                              );
+                            })
                           )
                         )
                       )
@@ -545,12 +834,53 @@ export default class KeepDiff extends View {
                 )
               )
             )
-            .when(hasDataForLoc && this.lines.length > 0, (el) =>
+            .when(hasDataForLoc && (this.lines.length > 0 || Boolean(focusPath)), (el) =>
               el
                 .child(
-                  this.sectionHead(c, "diff", t("diff.unifiedDiff"), t("diff.linesCount", { n: this.lines.length }))
+                  this.sectionHead(
+                    c,
+                    "diff",
+                    focusPath ? basenameOfPath(focusPath) || focusRel : t("diff.unifiedDiff"),
+                    t("diff.linesCount", { n: shownLines.length })
+                  )
                 )
-                .when(diffOpen, (e2) =>
+                .when(diffOpen && Boolean(focusPath), (e2) =>
+                  e2.child(
+                    h_flex()
+                      .id("diff-focus-bar")
+                      .flex_none()
+                      .w_full()
+                      .min_w(0)
+                      .h(32)
+                      .px(12)
+                      .gap(8)
+                      .bg(c.chrome)
+                      .items_center()
+                      .child(
+                        zedBtn(c, {
+                          id: "diff-all-changes",
+                          label: t("diff.allChanges"),
+                          icon: "chevron-left",
+                          size: "xs",
+                          onClick: (_e, c2) => this.setFocus(null, c2),
+                        })
+                      )
+                      .child(flexTruncateText(focusRel, { size: UI.fsMeta, color: c.dim }))
+                  )
+                )
+                .when(diffOpen && Boolean(focusPath) && shownLines.length === 0, (e2) =>
+                  e2.child(
+                    div()
+                      .id("diff-focus-empty")
+                      .min_w(0)
+                      .px(16)
+                      .py(16)
+                      .text_size(UI.fsControl)
+                      .text_color(c.dim)
+                      .child(t("diff.noFileDiff"))
+                  )
+                )
+                .when(diffOpen && shownLines.length > 0, (e2) =>
                   e2.child(
                     div()
                       .relative()
@@ -560,14 +890,15 @@ export default class KeepDiff extends View {
                       .bg(c.codeBg)
                       .child(
                         zedVirtualList({
-                          id: "keep-diff-patch",
-                          itemCount: this.lines.length,
+                          // Each file keeps its own scroll spot, and All changes returns to where it was.
+                          id: focusPath ? `keep-diff-patch:${focusPath}` : "keep-diff-patch",
+                          itemCount: shownLines.length,
                           rowHeight: lineH,
                           keyFn: (i) => String(i),
-                          items: this.lines.map((l, i) => ({ key: String(i), label: l.text })),
+                          items: shownLines.map((l, i) => ({ key: String(i), label: l.text })),
                           scrollbar: true,
                           renderRange: (range) =>
-                            this.lines.slice(range.start, range.end).map((item) => {
+                            shownLines.slice(range.start, range.end).map((item) => {
                               let fg = c.muted;
                               if (item.kind === "+") fg = c.done;
                               else if (item.kind === "-") fg = c.error;

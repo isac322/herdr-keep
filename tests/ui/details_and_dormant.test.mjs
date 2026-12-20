@@ -176,6 +176,44 @@ describe("Banner, details & AgentInfo.since timing", () => {
       for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
         clickElement(getTree(), id);
       }
+
+      // Shared location bar: the thread this panel describes, above the sections.
+      const headTree = getTree();
+      assert.ok(collectIds(headTree).includes("dt-head"), "Details renders the shared 40px location bar");
+      assert.ok(collectText(headTree).includes("Active Thread"), "Details location bar names the focused thread");
+
+      // Missing thread: an explicit empty state instead of blank sections.
+      const savedSpaces = host.spaces;
+      host.spaces = [];
+      try {
+        const emptyTree = getTree();
+        assert.ok(collectIds(emptyTree).includes("dt-empty"), "Details shows its empty state without a thread");
+        assert.ok(collectText(emptyTree).includes(core.t("details.empty")));
+        assert.ok(!collectIds(emptyTree).includes("dt-hdr-state"), "empty state renders no section headers");
+      } finally {
+        host.spaces = savedSpaces;
+      }
+
+      // Routes: the branch row opens Changes; the workspace row opens Files at the workspace folder.
+      host.runs.length = 0;
+      clickElement(getTree(), "dt-view-changes");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "diff"),
+        "Branch row View changes selects the Changes tab"
+      );
+      resetLayout({ panelTab: "details" });
+      host.runs.length = 0;
+      clickElement(getTree(), "dt-browse-files");
+      const browseReq = host.shared.get("keep.fileLinkRequest");
+      assert.equal(browseReq?.path, "/tmp/alpha", "Browse in Files targets the workspace folder");
+      assert.equal(browseReq?.dir, true, "Browse in Files asks for a folder, never opens a file");
+      assert.equal(browseReq?.machine, null, "Browse in Files keeps the workspace machine");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "files"),
+        "Browse in Files selects the Files tab"
+      );
+      host.shared.delete("keep.fileLinkRequest");
+
       resetLayout({ panelTab: "diff", panelHidden: true });
       assert.deepEqual(collectIds(view.render(cx)), [], "keep-details hidden fast-path");
       resetLayout({ panelHidden: false });

@@ -773,6 +773,7 @@ export function createUiDriver(opts = {}) {
     Editor: { new: (s) => new MockElement("Editor", { state: s }) },
     TextView: { markdown: (id, markdown) => new MockElement("TextView", { id, markdown }) },
     ScrollHandle: MockScrollHandle,
+    VirtualListScrollHandle: MockScrollHandle,
     Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
     Popup: {
       new: (id, trigger) => {
