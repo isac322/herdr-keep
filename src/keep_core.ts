@@ -803,7 +803,7 @@ export function openHandoffPopup(
     pressState,
     fromShortcut,
     mod: "keep-handoff",
-    width: 288,
+    width: 268,
     align: "right",
     props,
   });
@@ -15311,6 +15311,7 @@ export async function handoffPreflight(params: {
   mode?: string | null;
   codeScope?: string | null;
   crossAgentFallback?: boolean | null;
+  targetAgent?: string | null;
   includeGitignored?: string[];
 }): Promise<HandoffPreflightReport> {
   return (await sendDaemonRpc((c) =>
@@ -15321,6 +15322,7 @@ export async function handoffPreflight(params: {
       ...(params.mode ? { mode: params.mode } : {}),
       ...(params.codeScope ? { code_scope: params.codeScope } : {}),
       ...(typeof params.crossAgentFallback === "boolean" ? { cross_agent_fallback: params.crossAgentFallback } : {}),
+      ...(params.targetAgent ? { target_agent: params.targetAgent } : {}),
       ...(Array.isArray(params.includeGitignored) ? { include_gitignored: params.includeGitignored } : {}),
     })
   )) as HandoffPreflightReport;
