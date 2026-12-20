@@ -307,7 +307,19 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const firstText = drv.collectText(firstCard);
       assert.ok(firstText[0].includes("Active"), "The task title leads, ahead of the project name");
       const activeH = nodeProps(firstCard).h;
-      assert.ok(activeH < 84, "The new inbox fits more tasks in the same viewport");
+      const title = findById(firstCard, "ra-title-tb1").node;
+      assert.ok(nodeProps(title).text_size > core.UI.fsBody, "The session title is larger than the metadata");
+      assert.equal(nodeProps(title).line_height, "22px", "GPUI treats numeric line heights as font multipliers");
+      nodeHandler(title, "size_change")({ width: 240, height: 44 }, cx);
+      const wrapped = findById(getTree(), "th-item-tb1").node;
+      assert.equal(nodeProps(wrapped).h, activeH + 22);
+      nodeHandler(findById(wrapped, "ra-title-tb1").node, "size_change")({ width: 240, height: 88 }, cx);
+      assert.equal(
+        nodeProps(findById(getTree(), "th-item-tb1").node).h,
+        activeH + 22,
+        "A long name reserves at most two lines"
+      );
+      nodeHandler(title, "size_change")({ width: 240, height: 22 }, cx);
       const prevSpaces = [...host.spaces];
       const prevPanes = [...host.panes];
       const prevTerms = [...host.terminals];
@@ -330,7 +342,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
       assert.equal(
         nodeProps(findById(getTree(), "th-item-tb-2l").node).h,
-        58,
+        66,
         "Bare non-git thread uses the two-line layout"
       );
       host.spaces = prevSpaces;
@@ -1165,7 +1177,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
           core.getSettings()
         ),
-        78,
+        86,
         "Local scratch card keeps a separate line for its host"
       );
 

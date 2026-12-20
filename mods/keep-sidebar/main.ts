@@ -145,7 +145,8 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
-const CARD_H = 58;
+// Vertical padding, metadata row and inter-line spacing stay fixed when the title wraps.
+const CARD_CHROME_H = 44;
 const DETAIL_H = 20;
 
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
@@ -332,6 +333,7 @@ export default class KeepSidebar extends View {
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
   /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
   _shelfBodyH!: Record<string, number>;
+  private readonly wrappedTitles = new Set<string>();
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
@@ -894,7 +896,15 @@ export default class KeepSidebar extends View {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return (item.children?.total || 0) > 0 ? 58 : 38;
     }
-    return (item.twoLine ?? isTwoLineCard(item)) ? CARD_H : CARD_H + DETAIL_H;
+    return CARD_CHROME_H + this.titleHeight(item) + ((item.twoLine ?? isTwoLineCard(item)) ? 0 : DETAIL_H);
+  }
+
+  private get titleLineHeight(): number {
+    return Math.max(22, Math.ceil(UI.fsTitle * 1.4));
+  }
+
+  private titleHeight(item: ResolvedSession): number {
+    return this.titleLineHeight * (this.wrappedTitles.has(item.tabId) ? 2 : 1);
   }
 
   slimRowHeight(item: ResolvedSession, s: KeepSettings, mode = "slim"): number {
@@ -1455,7 +1465,9 @@ export default class KeepSidebar extends View {
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
     const twoLine = item.twoLine ?? isTwoLineCard(item);
-    const rowH = twoLine ? CARD_H : CARD_H + DETAIL_H;
+    const rowH = this.cardRowHeight(item, s);
+    const titleH = this.titleHeight(item);
+    const compactActions = isHov && this.viewW > 0 && this.viewW < 300;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
     // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
@@ -1472,9 +1484,7 @@ export default class KeepSidebar extends View {
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
 
-    const hostBadge = item.machine
-      ? zedPill(c, { label: item.machine, size: "xs" })
-      : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
+    const hostBadge = item.machine ? zedPill(c, { label: item.machine, size: "xs" }) : null;
 
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
@@ -1501,7 +1511,7 @@ export default class KeepSidebar extends View {
         .items_center()
         .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
         .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
-        .when(Boolean(waitAge), (el) =>
+        .when(Boolean(waitAge) && !compactActions, (el) =>
           el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
         );
     };
@@ -1715,14 +1725,37 @@ export default class KeepSidebar extends View {
       ? lookupSessionView(getState().sessions, item.tabId)?.handoffLineage?.toMachine || null
       : null;
 
+    const title = div()
+      .id(innerId(`ra-title-${item.tabId}`))
+      .flex_none()
+      .w_full()
+      .whitespace_normal()
+      .line_height(`${this.titleLineHeight}px`)
+      .text_size(UI.fsTitle)
+      .font_semibold()
+      .text_color((item.isUntitled && !item.promotedBranchTitle) || item.isUnloaded || isRecessive ? c.muted : c.fg)
+      .child(item.title);
+    const font = item.promotedBranchTitle && hostCodeFont().family;
+    if (font) title.font_family(font);
+    // Only the actual row owns its measurement. Clipped motion copies must never resize the list.
+    if (!inert) {
+      title.on_size_change((size, cx) => {
+        if (this._closed || !size.height) return;
+        const wraps = size.height / hostZoom() > this.titleLineHeight * 1.5;
+        if (this.wrappedTitles.has(item.tabId) === wraps) return;
+        if (wraps) this.wrappedTitles.add(item.tabId);
+        else this.wrappedTitles.delete(item.tabId);
+        cx.notify();
+      });
+    }
     const rowEl = zedRailRow(c, {
       id: `${idPrefix}${item.tabId}`,
       railW: 3,
       h: rowH,
       px: 12,
-      py: 6,
+      py: 8,
       col: true,
-      gap: 1,
+      gap: 2,
       railColor,
       bg,
       hoverBg: isSel ? c.selected : c.hover,
@@ -1761,29 +1794,13 @@ export default class KeepSidebar extends View {
           },
       children: [
         h_flex()
-          .h(24)
-          .items_center()
-          .gap(6)
-          .child(renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
-          .when(item.pinned, (el) => el.child(svg(I("pin")).size(12).flex_none().text_color(c.muted)))
-          .child(
-            flexTruncateText(item.title, {
-              size: UI.fsBody,
-              weight: isSel || item.isOwnBlocked || item.session?.unread ? "semibold" : isRecessive ? null : "medium",
-              color:
-                item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded || isRecessive ? c.muted : c.fg,
-              fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
-            }).tooltip(item.title)
-          )
-          .when(Boolean(rightSlot), (el) => el.child(rightSlot!)),
-        h_flex()
-          .h(20)
-          .items_center()
-          .gap(6)
+          .h(titleH)
+          .flex_none()
+          .gap(9)
           .child(
             renderProjectIcon(projectLabel, {
               isScratch: item.isScratch,
-              size: 16,
+              size: 22,
               c,
               showFavicons: s.showRepoFavicons !== false,
               opacity: isRecessive ? 0.72 : 1,
@@ -1792,9 +1809,19 @@ export default class KeepSidebar extends View {
               faviconMachine: item.projectFaviconMachine,
               icon: item.projectIcon,
               seed: item.projectSeed || item.projectKey,
-            })
+            }).tooltip(projectLabel)
           )
-          .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.muted, flex: false }))
+          .child(v_flex().flex_1().min_w(0).h(titleH).overflow_hidden().tooltip(item.title).child(title)),
+        h_flex()
+          .h(24)
+          .flex_none()
+          .pl(compactActions ? 0 : 31)
+          .items_center()
+          .gap(5)
+          .when(item.pinned && !isHov, (el) => el.child(svg(I("pin")).size(11).flex_none().text_color(c.muted)))
+          .when(!isHov || !item.badge, (el) =>
+            el.child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.muted, flex: false }))
+          )
           .when(!isHov && twoLine && Boolean(item.branch), (el) =>
             el
               .child(
@@ -1806,14 +1833,18 @@ export default class KeepSidebar extends View {
               .child(flexTruncateText(item.branch, { size: UI.fsMeta, color: c.dim, flex: false }))
           )
           .child(div().flex_1())
-          .when(isHov || !item.isScratch || !item.machineLabel || Boolean(item.branch), (el) =>
-            el.child(isHov ? buildHoverSlot() : hostBadge)
-          ),
+          .when(Boolean(hostBadge) && !isHov && !item.isScratch, (el) => el.child(hostBadge!))
+          .when(!compactActions || !item.badge, (el) =>
+            el.child(renderAgentIcon(item.agent, 13, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
+          )
+          .when((!isHov || Boolean(item.badge) || inAttn) && Boolean(rightSlot), (el) => el.child(rightSlot!))
+          .when(isHov, (el) => el.child(buildHoverSlot())),
         // Line 3 (when branch / scratch machineLabel / PR / diff exists):
         ...(!twoLine
           ? [
               h_flex()
-                .h(19)
+                .h(18)
+                .pl(31)
                 .items_center()
                 .justify_between()
                 .gap(6)
@@ -2672,6 +2703,9 @@ export default class KeepSidebar extends View {
         }
 
         endSessionRowPass(this._rowMemo);
+        for (const id of this.wrappedTitles) {
+          if (!this._rowMemo.rows.has(id)) this.wrappedTitles.delete(id);
+        }
         this._spaceProjectMemo = nextSpaceProjects;
 
         const archivedIds = new Set<string>(
@@ -3337,7 +3371,9 @@ export default class KeepSidebar extends View {
             rows.push({ item, y: contentH, h, drawn: true });
             contentH += h;
           }
-          const workWeight = workingRows[0] ? this.cardRowHeight(workingRows[0], s) : CARD_H;
+          const workWeight = workingRows[0]
+            ? this.cardRowHeight(workingRows[0], s)
+            : CARD_CHROME_H + this.titleLineHeight;
           bottomShelves.push({
             key: "working",
             hdrH: 32,
