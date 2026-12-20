@@ -6,6 +6,8 @@ Use the guideline edition applicable to the tested platform. Record the source a
 
 Trace background, foreground and alpha independently through themes, inherited text styles, local overrides and state layers. Check inverse surfaces and transient windows while visible. Composite each layer over its actual backing, including dynamically changing content. Compare resolved colors with lossless native pixels away from antialiased edges. Report sampling uncertainty, especially for thin glyphs. Check the least favorable part of a gradient or moving background.
 
+Sample each message, action and symbol separately. A reviewer can recover text from context even when contrast is poor. Never pass readability from a resized image, OCR or an accessibility label. If observations disagree, verify the foreground app and capture timestamp, repeat after transitions settle, inspect original pixel regions and reconcile the rendering path. Report unresolved disagreements.
+
 For sRGB, divide each channel by 255. Linearize with `c/12.92` for `c <= 0.04045`, otherwise `((c+0.055)/1.055)^2.4`. Relative luminance is `0.2126 R + 0.7152 G + 0.0722 B`. Compare `(lighter + 0.05)/(darker + 0.05)` before rounding. Convert wide-gamut captures to a known color space first.
 
 - Use 4.5:1 for ordinary text and 3:1 for text that qualifies as large under the adopted criterion. Verify size and weight before applying the exception. Exclude incidental decoration, logos and inactive controls as applicable. Record practical problems with disabled text separately. [Contrast minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html)
