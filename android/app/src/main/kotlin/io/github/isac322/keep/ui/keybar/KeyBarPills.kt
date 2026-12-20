@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui.keybar
 
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,14 +23,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -70,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -97,13 +97,14 @@ import kotlin.math.roundToInt
 private val PillShape = RoundedCornerShape(24.dp)
 private val PadKeyShape = RoundedCornerShape(8.dp)
 private val PillHeight = 48.dp
+private val PillMin = 40.dp
 private val KeyMin = 44.dp
 private val KeyMax = 64.dp
 
 private fun named(key: KeyBarNamedKey, shift: Boolean = false) = KeyBarAction.Named(key, shift = shift)
 private fun chord(letter: String) = KeyBarAction.Char(letter, ctrl = true)
 
-private enum class PillKey(
+internal enum class PillKey(
     val action: KeyBarAction? = null,
     val icon: ImageVector? = null,
     val repeats: Boolean = false,
@@ -150,6 +151,22 @@ private val PadRows = listOf(
     listOf(PillKey.Left, PillKey.Enter, PillKey.Right),
     listOf(null, PillKey.Down, null),
 )
+private val PadKeys = PadRows.flatten().filterNotNull()
+
+private val PillsCompactTrailing = listOf(PillKey.Pad, PillKey.More, PillKey.Keyboard)
+private val PillsTrailing = listOf(PillKey.More, PillKey.Keyboard)
+
+internal data class PillLayout(val scrollable: List<PillKey>, val pinned: List<PillKey>, val pasteInOverflow: Boolean)
+
+internal fun pillLayout(availableSlots: Int, approval: Boolean, wide: Boolean): PillLayout {
+    val core = if (approval) Approval else Shell
+    val pasteInOverflow = availableSlots < core.size + PillsTrailing.size
+    if (pasteInOverflow) {
+        return PillLayout(core.dropLast(2), PillsCompactTrailing, pasteInOverflow = true)
+    }
+    val arrows = if (wide) WideArrows.take(availableSlots - core.size - PillsTrailing.size) else emptyList()
+    return PillLayout(if (arrows.isEmpty()) core else core + arrows, PillsTrailing, pasteInOverflow = false)
+}
 
 private class PillsState {
     var padOpen by mutableStateOf(false)
@@ -172,6 +189,7 @@ internal object PillsKeyBar : KeyBarLayoutSpec {
     override fun AboveInput(ctx: KeyBarContext) {
         val c = ctx.c
         val state = ctx.shared.get(this, ::PillsState)
+        if (ctx.ime && !ctx.barFits) return
         val send = rememberPillSend(ctx, state)
         val ctrl by c.ctrlLatched.collectAsState()
         val ctrlStatus = stringResource(when {
@@ -195,57 +213,28 @@ internal object PillsKeyBar : KeyBarLayoutSpec {
             }
         }
 
-        val motion = LocalKeepMotion.current
-        val set = if (ctx.approval) Approval else Shell
-        BoxWithConstraints(
-            Modifier.fillMaxWidth().height(PillHeight).background(K.chrome).padding(horizontal = 6.dp)
-                .clip(PillShape).background(K.raised).border(1.dp, K.border, PillShape).padding(horizontal = 4.dp),
-        ) {
-            val extraCount = if (ctx.wide) {
-                ((maxWidth / KeyMin).toInt() - set.size - 2).coerceIn(0, WideArrows.size)
-            } else 0
-            val rowKeys = remember(set, extraCount) {
-                if (extraCount == 0) set else set + WideArrows.take(extraCount)
-            }
-            val width = (maxWidth / (rowKeys.size + 2)).coerceIn(KeyMin, KeyMax)
-            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-                Crossfade(rowKeys, Modifier.weight(1f).fillMaxHeight(), motion.timing(150), label = "Pill key set") { keys ->
-                    val active = keys == rowKeys
-                    val viewport = Modifier.fillMaxSize().horizontalScroll(rememberScrollState(), enabled = active)
-                    Row(viewport, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        keys.forEach { key ->
-                            PillButton(
-                                key, Modifier.width(width).fillMaxHeight(), enabled = active,
-                                active = (key == PillKey.Ctrl && (ctrl || state.ctrlLocked)) || (key == PillKey.Pad && state.padOpen),
-                                status = ctrlStatus.takeIf { key == PillKey.Ctrl },
-                                locked = key == PillKey.Ctrl && state.ctrlLocked,
-                                description = if (key == PillKey.Pad) {
-                                    stringResource(if (state.padOpen) R.string.kbp_hide_pad else R.string.kbp_show_pad)
-                                } else null,
-                                onLong = if (key == PillKey.Ctrl) ({ state.sheetOpen = true }) else null,
-                                onClick = {
-                                    when (key) {
-                                        PillKey.Ctrl -> state.tapCtrl(c)
-                                        PillKey.Pad -> state.padOpen = !state.padOpen
-                                        else -> send(checkNotNull(key.action))
-                                    }
-                                },
-                            )
-                        }
-                    }
+        val keyboard = LocalSoftwareKeyboardController.current
+        val openShortcuts = { state.padOpen = false; state.sheetOpen = true }
+        BackHandler(enabled = state.padOpen && !ctx.ime) { state.padOpen = false }
+        PillsStrip(
+            approval = ctx.approval, wide = ctx.wide, ctrl = ctrl || state.ctrlLocked,
+            ctrlLocked = state.ctrlLocked, ctrlStatus = ctrlStatus, padOpen = state.padOpen, ime = ctx.ime,
+            onCtrlLong = openShortcuts,
+            onPress = { key ->
+                when (key) {
+                    PillKey.Ctrl -> state.tapCtrl(c)
+                    PillKey.Pad -> state.padOpen = !state.padOpen
+                    PillKey.More -> openShortcuts()
+                    PillKey.Keyboard -> if (ctx.ime) keyboard?.hide() else ctx.onRequestInputFocus()
+                    else -> send(checkNotNull(key.action))
                 }
-                PillButton(PillKey.More, Modifier.width(width).fillMaxHeight()) {
-                    state.padOpen = false
-                    state.sheetOpen = true
+            },
+            shortcuts = { pasteInOverflow ->
+                if (state.sheetOpen) {
+                    PillsShortcutSheet(pasteInOverflow, onClose = { state.sheetOpen = false }, send = send)
                 }
-                PillButton(PillKey.Keyboard, Modifier.width(width).fillMaxHeight()) {
-                    send(checkNotNull(PillKey.Keyboard.action))
-                }
-            }
-        }
-        if (state.sheetOpen) {
-            PillsShortcutSheet(onClose = { state.sheetOpen = false }, send = send)
-        }
+            },
+        )
     }
 
     @Composable
@@ -266,6 +255,72 @@ internal object PillsKeyBar : KeyBarLayoutSpec {
 }
 
 @Composable
+internal fun PillsKeyBarPreview(wide: Boolean, modifier: Modifier = Modifier) {
+    PillsStrip(modifier, wide = wide)
+}
+
+@Composable
+private fun PillsStrip(
+    modifier: Modifier = Modifier,
+    approval: Boolean = false,
+    wide: Boolean = false,
+    ctrl: Boolean = false,
+    ctrlLocked: Boolean = false,
+    ctrlStatus: String? = null,
+    padOpen: Boolean = false,
+    ime: Boolean = false,
+    onCtrlLong: (() -> Unit)? = null,
+    onPress: ((PillKey) -> Unit)? = null,
+    shortcuts: @Composable (Boolean) -> Unit = {},
+) {
+    val motion = LocalKeepMotion.current
+    BoxWithConstraints(
+        modifier.fillMaxWidth().height(PillHeight).background(K.chrome).padding(horizontal = 6.dp)
+            .clip(PillShape).background(K.raised).border(1.dp, K.border, PillShape).padding(horizontal = 4.dp),
+    ) {
+        val availableSlots = (maxWidth / PillMin).toInt()
+        val layout = remember(availableSlots, approval, wide) { pillLayout(availableSlots, approval, wide) }
+        val rowKeys = layout.scrollable
+        val trailing = layout.pinned
+        val width = (maxWidth / (rowKeys.size + trailing.size)).coerceIn(PillMin, KeyMax)
+        val padLabel = stringResource(if (padOpen) R.string.kbp_hide_pad else R.string.kbp_show_pad)
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            Crossfade(rowKeys, Modifier.weight(1f).fillMaxHeight(), motion.timing(150), label = "Pill key set") { keys ->
+                val active = keys == rowKeys
+                Row(
+                    Modifier.fillMaxSize().horizontalScroll(rememberScrollState(), enabled = active),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    keys.forEach { key ->
+                        PillButton(
+                            key, Modifier.width(width).fillMaxHeight(), enabled = active && onPress != null,
+                            active = (key == PillKey.Ctrl && ctrl) || (key == PillKey.Pad && padOpen),
+                            status = ctrlStatus.takeIf { key == PillKey.Ctrl },
+                            locked = key == PillKey.Ctrl && ctrlLocked, onLong = onCtrlLong.takeIf { key == PillKey.Ctrl },
+                            description = padLabel.takeIf { key == PillKey.Pad },
+                        ) { onPress?.invoke(key) }
+                    }
+                }
+            }
+            for (key in trailing) {
+                val description = when (key) {
+                    PillKey.Pad -> padLabel
+                    PillKey.Keyboard -> stringResource(if (ime) R.string.kbp_close_input else R.string.kbp_open_input)
+                    else -> null
+                }
+                PillButton(
+                    key, Modifier.width(minOf(width, this@BoxWithConstraints.maxWidth / trailing.size)).fillMaxHeight(),
+                    enabled = onPress != null, active = key == PillKey.Pad && padOpen, description = description,
+                ) { onPress?.invoke(key) }
+            }
+        }
+        shortcuts(layout.pasteInOverflow)
+    }
+}
+
+
+@Composable
 private fun rememberPillSend(ctx: KeyBarContext, state: PillsState): (KeyBarAction) -> Unit {
     val context = LocalContext.current
     val current by rememberUpdatedState(ctx)
@@ -281,7 +336,7 @@ private fun rememberPillSend(ctx: KeyBarContext, state: PillsState): (KeyBarActi
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PillsShortcutSheet(onClose: () -> Unit, send: (KeyBarAction) -> Unit) {
+private fun PillsShortcutSheet(pasteInOverflow: Boolean, onClose: () -> Unit, send: (KeyBarAction) -> Unit) {
     ThreadSheet(onDismiss = onClose) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.kbp_shortcuts), color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
@@ -298,7 +353,7 @@ private fun PillsShortcutSheet(onClose: () -> Unit, send: (KeyBarAction) -> Unit
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            for (key in Shortcuts) {
+            for (key in if (pasteInOverflow) listOf(PillKey.Paste) + Shortcuts else Shortcuts) {
                 PillButton(key, Modifier.size(width = 76.dp, height = 48.dp), filled = true) {
                     onClose()
                     send(checkNotNull(key.action))
@@ -321,7 +376,22 @@ private fun DirectionPad(
         val width = 144.dp
         val gripHeight = 44.dp
         val height = minOf(188.dp, maxHeight)
-        if (maxWidth < width || height < gripHeight + KeyMin) return@BoxWithConstraints
+        if (maxWidth < width || height < 188.dp) {
+            // The terminal can become very short above the IME. Keep every pad action
+            // reachable there without covering the pills or the live input underneath.
+            Row(
+                Modifier.align(Alignment.BottomEnd).clip(PadKeyShape).background(K.chrome)
+                    .horizontalScroll(rememberScrollState()).padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                for (key in PadKeys) {
+                    PillButton(key, Modifier.size(KeyMin, minOf(KeyMin, height)).claimPadKey(), shape = PadKeyShape, filled = true) {
+                        send(checkNotNull(key.action))
+                    }
+                }
+            }
+            return@BoxWithConstraints
+        }
         val spanX = maxWidth - width
         val spanY = maxHeight - height
         val left = if (x < 0f) (spanX - 13.dp).coerceAtLeast(0.dp) else spanX * x
@@ -380,7 +450,7 @@ private fun DirectionPad(
             // The pad's arrows are physical directions, independent of reading order.
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 Column(
-                    Modifier.heightIn(max = height - gripHeight).verticalScroll(rememberScrollState()).padding(bottom = 4.dp),
+                    Modifier.padding(bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     for (row in PadRows) {
@@ -455,7 +525,7 @@ private fun PillButton(
 }
 
 @Composable
-private fun Modifier.claimPadKey(): Modifier {
+internal fun Modifier.claimPadKey(): Modifier {
     val sidebar = LocalListGestureTarget.current ?: return this
     return pointerInput(sidebar) {
         awaitEachGesture {

@@ -1,14 +1,22 @@
 package io.github.isac322.keep.ui.keybar
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import io.github.isac322.keep.R
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.term.TerminalController
 
 /** Key bar layouts under side-by-side trial. `id` is the persisted `Settings.keyBarStyle` value. */
-internal enum class KeyBarStyle(val id: String) {
-    Current("current"), Grid("grid"), Ring("ring"), Pills("pills"), Rail("rail");
+internal enum class KeyBarStyle(val id: String, @StringRes val title: Int, @StringRes val usage: Int) {
+    Current("current", R.string.kb_layout_current, R.string.kb_layout_current_desc),
+    Grid("grid", R.string.kb_layout_grid, R.string.kb_layout_grid_desc),
+    Ring("ring", R.string.kb_layout_ring, R.string.kb_layout_ring_desc),
+    Pills("pills", R.string.kb_layout_pills, R.string.kb_layout_pills_desc),
+    Rail("rail", R.string.kb_layout_rail, R.string.kb_layout_rail_desc);
 
     companion object {
         fun of(id: String?): KeyBarStyle = entries.firstOrNull { it.id == id } ?: Current
@@ -72,6 +80,18 @@ internal fun KeyBarStyle.spec(): KeyBarLayoutSpec = when (this) {
     KeyBarStyle.Ring -> RingKeyBar
     KeyBarStyle.Pills -> PillsKeyBar
     KeyBarStyle.Rail -> RailKeyBar
+}
+
+@Composable
+internal fun KeyBarStyle.Preview(draft: KeyBarConfig, modifier: Modifier = Modifier) {
+    val wide = LocalConfiguration.current.screenWidthDp >= 600
+    when (this) {
+        KeyBarStyle.Current -> KeyBarStrip(draft, modifier)
+        KeyBarStyle.Grid -> GridKeyBarPreview(wide, modifier)
+        KeyBarStyle.Ring -> KeyBarRingPreview(wide, modifier)
+        KeyBarStyle.Pills -> PillsKeyBarPreview(wide, modifier)
+        KeyBarStyle.Rail -> RailKeyBarPreview(wide, modifier)
+    }
 }
 
 private object CurrentKeyBar : KeyBarLayoutSpec {

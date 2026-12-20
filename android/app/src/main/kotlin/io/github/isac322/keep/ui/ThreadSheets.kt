@@ -32,6 +32,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -53,6 +54,8 @@ internal fun ThreadSheet(
     title: String? = null,
     dismissible: Boolean = true,
     menu: String? = null,
+    form: Boolean = false,
+    footer: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalKeepMotion.current
@@ -85,26 +88,38 @@ internal fun ThreadSheet(
                 }
             }
         }
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val heightLimit = maxHeight * 0.5f
-            val safeBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-            val opacity by animateFloatAsState(if (entered) 0.12f else 0f,
+        Box(Modifier.fillMaxSize()) {
+            val opacity by animateFloatAsState(if (entered) 0.28f else 0f,
                 if (entered) motion.timing(enterMs, EmphasizedDecelerate) else motion.timing(exitMs, EmphasizedAccelerate),
                 label = "Sheet scrim")
             Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = opacity))
-                .clickable(interactionSource = null, indication = null, onClick = hide))
-            AnimatedVisibility(entered, Modifier.align(Alignment.BottomCenter),
-                enter = if (reduced) EnterTransition.None else fadeIn(motion.timing(enterMs, EmphasizedDecelerate)) +
-                    slideInVertically(motion.timing(enterMs, EmphasizedDecelerate)) { it },
-                exit = if (reduced) ExitTransition.None else fadeOut(motion.timing(exitMs, EmphasizedAccelerate)) +
-                    slideOutVertically(motion.timing(exitMs, EmphasizedAccelerate)) { it }) {
-                val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-                Column(Modifier.fillMaxWidth().heightIn(max = heightLimit).clip(shape).background(K.popover)
-                    .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
-                    .verticalScroll(rememberScrollState()).windowInsetsPadding(safeBottom).padding(bottom = 8.dp)) {
-                    if (title != null) Text(title, color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp).semantics { heading() })
-                    CompositionLocalProvider(LocalExitSheet provides exitThen) { content() }
+                .clickable(interactionSource = null, indication = null, enabled = dismissible, onClick = hide)
+                .clearAndSetSemantics { hideFromAccessibility() })
+            BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))) {
+                val heightLimit = if (form) maxHeight else maxHeight * 0.66f
+                AnimatedVisibility(entered, Modifier.align(Alignment.BottomCenter),
+                    enter = if (reduced) EnterTransition.None else fadeIn(motion.timing(enterMs, EmphasizedDecelerate)) +
+                        slideInVertically(motion.timing(enterMs, EmphasizedDecelerate)) { it },
+                    exit = if (reduced) ExitTransition.None else fadeOut(motion.timing(exitMs, EmphasizedAccelerate)) +
+                        slideOutVertically(motion.timing(exitMs, EmphasizedAccelerate)) { it }) {
+                    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                    Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().heightIn(max = heightLimit)
+                        .clip(shape).background(K.popover)
+                        .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }) {
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
+                            if (title != null) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(title, color = K.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f).padding(vertical = 10.dp).semantics { heading() })
+                                if (dismissible) KIcon(Icons.Default.Close, stringResource(R.string.sb_dismiss), hide, target = 48.dp)
+                            }
+                            CompositionLocalProvider(LocalExitSheet provides exitThen) { content() }
+                        }
+                        if (footer != null) {
+                            Divider()
+                            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) { footer() }
+                        }
+                    }
                 }
             }
         }
@@ -148,21 +163,24 @@ internal fun threadSheetPick(menu: String, action: String, index: Int) {
 
 @Composable
 internal fun ThreadSheetRow(label: String, icon: ImageVector, enabled: Boolean = true, destructive: Boolean = false,
-    closes: Boolean = true, spokenLabel: String? = null, action: () -> Unit) {
+    closes: Boolean = true, spokenLabel: String? = null, detail: String? = null, action: () -> Unit) {
     val exitThen = LocalExitSheet.current
     val color = when {
         !enabled -> K.dim
         destructive -> K.error
         else -> K.fg
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).keepClickable(enabled = enabled, immediate = true) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).keepClickable(enabled = enabled, immediate = true) {
         if (closes && exitThen != null) exitThen(action) else action()
     }
         .padding(horizontal = 16.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Icon(icon, contentDescription = null, tint = if (color == K.fg) K.muted else color, modifier = Modifier.size(18.dp))
-        Text(label, color = color, fontSize = 14.sp, modifier = if (spokenLabel == null) Modifier
-            else Modifier.clearAndSetSemantics { contentDescription = spokenLabel })
+        Column(Modifier.weight(1f)) {
+            Text(label, color = color, fontSize = 14.sp, modifier = if (spokenLabel == null) Modifier
+                else Modifier.clearAndSetSemantics { contentDescription = spokenLabel })
+            if (detail != null) Text(detail, color = K.muted, fontSize = 13.sp)
+        }
     }
 }
 

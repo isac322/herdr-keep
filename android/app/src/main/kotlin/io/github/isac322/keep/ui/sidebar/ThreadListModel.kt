@@ -72,6 +72,7 @@ internal fun <T> bucketThreads(
 internal const val RailPopoverMs = 80L
 internal const val ListHoldMs = 420L
 internal const val RailWidthDp = 56
+internal const val SidebarToolbarDp = 48
 internal const val WideMinDp = 600
 internal const val CompactBarDp = 48
 
@@ -86,6 +87,21 @@ internal fun smoothstep(start: Float, end: Float, value: Float): Float {
 }
 
 internal enum class SidebarShelf(val setting: String) { Working("working"), Snoozed("snoozed"), Settled("settled") }
+
+/** Number identical project marks independently of activity order, filters and shelf state. */
+internal fun foldedThreadNumbers(rows: List<SidebarRow>): Map<String, Int> {
+    val groups = rows.groupBy { row ->
+        if (row.session.isScratch || row.project?.isScratch == true) null else row.projectName.lowercase()
+    }
+    return buildMap {
+        for (group in groups.values) {
+            if (group.size < 2) continue
+            group.sortedWith(compareBy({ it.session.createdAt }, { it.session.key })).forEachIndexed { index, row ->
+                put(row.session.key, index + 1)
+            }
+        }
+    }
+}
 
 internal fun rankSidebarRows(rows: List<SidebarRow>, query: String): List<SidebarRow> {
     fun score(text: String?, full: Int, prefix: Int, contains: Int): Int = when {

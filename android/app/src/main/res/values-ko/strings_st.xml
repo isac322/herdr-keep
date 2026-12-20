@@ -75,8 +75,8 @@
     <string name="st_summary_pair">%1$s · %2$s</string>
     <string name="st_summary_custom">사용자 설정</string>
     <string name="st_summary_default_layout">기본 배치</string>
-    <string name="st_summary_background_on">백그라운드 켜짐</string>
-    <string name="st_summary_background_off">백그라운드 꺼짐</string>
+    <string name="st_summary_background_on">백그라운드 알림 켜짐</string>
+    <string name="st_summary_background_off">백그라운드 알림 꺼짐</string>
     <string name="st_summary_turn_alerts_on">완료 알림 켜짐</string>
     <string name="st_summary_turn_alerts_off">완료 알림 꺼짐</string>
     <string name="st_summary_confirmations">3개 중 %1$d개 켜짐</string>

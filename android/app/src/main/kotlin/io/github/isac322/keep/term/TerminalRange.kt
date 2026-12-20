@@ -16,7 +16,7 @@ internal fun TermSelection.toRange() = TerminalRange(
 internal fun terminalTop(height: Int, cellHeight: Float, rows: Int, cursorRow: Int): Float {
     val bottomAligned = minOf(0f, height - rows * cellHeight)
     if (cursorRow < 0) return bottomAligned
-    val cursorTop = -cursorRow * cellHeight
-    // Place an entire cursor row in the viewport, even when it was above the bottom-aligned crop.
-    return maxOf(bottomAligned, cursorTop + minOf(0f, height - cellHeight))
+    // Crop only as much as necessary to keep the prompt visible. Aligning a
+    // short transcript to the bottom of the full PTY hides its previous lines.
+    return (height - (cursorRow + 1) * cellHeight).coerceIn(bottomAligned, 0f)
 }

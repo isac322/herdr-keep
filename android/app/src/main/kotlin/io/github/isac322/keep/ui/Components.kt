@@ -36,6 +36,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -170,7 +173,7 @@ fun KIcon(
     onClick: () -> Unit,
     tint: Color = K.muted,
     enabled: Boolean = true,
-    target: Dp = 44.dp,
+    target: Dp = 48.dp,
     indicator: Color? = null,
 ) {
     Box(
@@ -206,7 +209,7 @@ fun KButton(
     }
     Row(
         modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = 48.dp)
             .background(if (enabled) bg else K.raised)
             .keepClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp),
@@ -264,8 +267,9 @@ fun KField(
     invalid: Boolean = false,
     inputTransformation: InputTransformation? = null,
 ) {
+    var focused by remember { mutableStateOf(false) }
     androidx.compose.foundation.layout.Column(modifier) {
-        Text(label, color = K.muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 4.dp))
+        Text(label, color = if (focused) K.accentText else K.muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 4.dp))
         BasicTextField(
             state = state,
             lineLimits = TextFieldLineLimits.SingleLine,
@@ -276,13 +280,14 @@ fun KField(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(K.input)
-                .border(1.dp, if (invalid) K.error else K.border)
+                .onFocusChanged { focused = it.isFocused }
+                .border(if (focused) 2.dp else 1.dp, if (invalid) K.error else if (focused) K.ring else K.dim)
                 .sizeIn(minHeight = 48.dp)
                 .padding(horizontal = 12.dp, vertical = 12.dp)
                 .semantics { contentDescription = label },
             decorator = { inner ->
                 Box {
-                    if (state.text.isEmpty()) Text(placeholder, color = K.dim.copy(alpha = 0.6f), fontSize = 15.sp)
+                    if (state.text.isEmpty()) Text(placeholder, color = K.dim, fontSize = 15.sp)
                     inner()
                 }
             },

@@ -1,3 +1,4 @@
 [bindings.kotlin]
+android_cleaner = true
 package_name = "io.github.isac322.keep.core"
 cdylib_name = "keep_mobile_core"

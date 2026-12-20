@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GppMaybe
@@ -25,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -34,14 +36,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
@@ -99,14 +99,14 @@ internal fun rememberSidebarAssets(): SidebarAssets {
 
 @Composable
 internal fun rememberSidebarWording(): SidebarWording {
-    val context = LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
     val noProject = stringResource(R.string.sb_no_project)
     val project = stringResource(R.string.sb_project)
     val shell = stringResource(R.string.sb_shell)
     val untitled = stringResource(R.string.sb_untitled)
     val newShell = stringResource(R.string.sb_new_shell)
-    return remember(context, noProject, project, shell, untitled, newShell) {
-        SidebarWording(noProject, project, shell, untitled, newShell) { context.getString(R.string.sb_new_agent_session, it) }
+    return remember(resources, noProject, project, shell, untitled, newShell) {
+        SidebarWording(noProject, project, shell, untitled, newShell) { resources.getString(R.string.sb_new_agent_session, it) }
     }
 }
 
@@ -149,12 +149,13 @@ internal fun ProjectMark(
     name: String,
     settings: Settings,
     hub: Hub,
+    activeCores: Set<String>,
     modifier: Modifier = Modifier,
     size: Dp = 17.dp,
     scratch: Boolean = project?.isScratch == true,
 ) {
     val key = project?.favicon?.takeIf { settings.showRepoFavicons && !scratch }
-    val available = key != null && hub.state.value.cores.any { it.coreId == key.coreId && it.available }
+    val available = key != null && key.coreId in activeCores
     val favicon by produceState<Pair<ProjectFavicon, ByteArray>?>(null, key, available) {
         value = if (key == null) null else try {
             hub.favicon(key, fetch = available)?.let { key to it }
@@ -217,6 +218,7 @@ internal fun SidebarThreadRow(
     assets: SidebarAssets,
     settings: Settings,
     hub: Hub,
+    activeCores: Set<String>,
     onOpen: () -> Unit,
     onActions: () -> Unit,
     modifier: Modifier = Modifier,
@@ -225,6 +227,8 @@ internal fun SidebarThreadRow(
     angle: State<Float>? = null,
     machineTag: MachineTag? = null,
     workingLabel: String? = null,
+    foldedNumber: Int? = null,
+    titleMaxLines: Int = 1,
 ) {
     val session = row.session
     val mark = threadMark(session)
@@ -235,15 +239,18 @@ internal fun SidebarThreadRow(
         else -> null
     }
     var preview by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
     val motion = LocalKeepMotion.current
     val collapsed = presentation?.let { !it.moving && it.fraction == 0f } == true
     val previewAlpha by animateFloatAsState(if (collapsed && preview) 1f else 0f, motion.timing(150), label = "Thread name")
     val overflow = if (presentation?.moving == true) TextOverflow.Clip else TextOverflow.Ellipsis
     val surface = if (active) K.selected else K.chrome
+    val rowShape = RoundedCornerShape(6.dp)
+    val foldedLabel = if (collapsed && foldedNumber != null) stringResource(R.string.sb_folded_thread_number, foldedNumber) else null
     val meta = remember(row.projectName, session.branch, machineTag) {
-        buildAnnotatedString {
+        buildString {
             if (machineTag != null) {
-                withStyle(SpanStyle(color = machineTag.color)) { append(machineTag.label) }
+                append(machineTag.label)
                 append(" · ")
             }
             append(row.projectName)
@@ -251,8 +258,10 @@ internal fun SidebarThreadRow(
         }
     }
     Row(
-        modifier.fillMaxWidth().height(56.dp)
-            .background(if (active) surface else Color.Transparent)
+        modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .background(if (active) surface else Color.Transparent, rowShape)
+            .then(if (focused && !collapsed) Modifier.border(2.dp, K.ring, rowShape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
             .keepClickable(
                 enabled = enabled, longLabel = stringResource(R.string.ss_thread_actions), onLong = onActions,
                 holdMillis = ListHoldMs, previewMillis = RailPopoverMs.takeIf { collapsed }, onPreview = { preview = it },
@@ -260,20 +269,26 @@ internal fun SidebarThreadRow(
             )
             .semantics {
                 selected = active
-                contentDescription = listOfNotNull(row.title, status, meta.text).joinToString(" · ")
+                contentDescription = listOfNotNull(row.title, status, meta, foldedLabel).joinToString(" · ")
+                if (!enabled) hideFromAccessibility()
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(RailWidthDp.dp).fillMaxHeight(), contentAlignment = Alignment.Center) {
-            if (active) Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(K.accent))
-            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.width(RailWidthDp.dp).heightIn(min = 56.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(44.dp).then(
+                when {
+                    focused && collapsed -> Modifier.border(2.dp, K.ring, rowShape)
+                    active -> Modifier.border(1.dp, K.accentText, rowShape)
+                    else -> Modifier
+                }
+            ), contentAlignment = Alignment.Center) {
                 val opacity = when {
                     mark == ThreadMark.Dormant -> 0.42f
                     working -> 0.60f
                     mark == ThreadMark.Idle && !active -> 0.80f
                     else -> 1f
                 }
-                ProjectMark(row.project, row.projectName, settings, hub, Modifier.graphicsLayer { alpha = opacity },
+                ProjectMark(row.project, row.projectName, settings, hub, activeCores, Modifier.graphicsLayer { alpha = opacity },
                     size = 32.dp, scratch = session.isScratch || row.project?.isScratch == true)
                 if (working) WorkingArc(angle, Modifier.size(38.dp), sweep = 105f)
                 Box(Modifier.align(Alignment.BottomStart).size(14.dp).background(surface, CircleShape), contentAlignment = Alignment.Center) {
@@ -284,33 +299,52 @@ internal fun SidebarThreadRow(
                         ThreadStateMark(mark)
                     }
                 }
-                if (machineTag != null && presentation != null) {
-                    Box(Modifier.align(Alignment.BottomEnd).size(7.dp)
+                if (foldedNumber != null && presentation != null) {
+                    Text(foldedNumber.toString(), Modifier.align(Alignment.BottomEnd)
                         .graphicsLayer { alpha = 1f - smoothstep(0.30f, 0.80f, presentation.fraction) }
-                        .background(surface, CircleShape).padding(1.dp).background(machineTag.color, CircleShape))
+                        .background(K.raised, RoundedCornerShape(3.dp))
+                        .border(1.dp, if (active) K.accentText else K.border, RoundedCornerShape(3.dp))
+                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                        .clearAndSetSemantics {},
+                        color = K.fg, fontSize = 10.sp, lineHeight = 11.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, softWrap = false)
                 }
+                if (active) {
+                    Box(Modifier.align(Alignment.TopStart).size(15.dp).background(K.accentText, CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Check, null, tint = K.selected, modifier = Modifier.size(11.dp))
+                    }
+                }
+            }
+            if (machineTag != null && presentation != null) {
+                Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 1.dp).size(4.dp)
+                    .graphicsLayer { alpha = 1f - smoothstep(0.30f, 0.80f, presentation.fraction) }
+                    .background(machineTag.color, CircleShape))
             }
             if (previewAlpha > 0f) Popup(ThreadNamePosition, properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
                 val shape = RoundedCornerShape(6.dp)
                 Column(Modifier.graphicsLayer { alpha = previewAlpha }.widthIn(max = 220.dp)
                     .background(K.popover, shape).border(1.dp, K.border, shape).padding(horizontal = 8.dp, vertical = 6.dp)) {
-                    SidebarText(row.title, size = 14.sp)
+                    SidebarText(row.title, size = 14.sp, maxLines = 2)
+                    SidebarText(meta, K.muted, 12.sp, maxLines = 2)
                     if (status != null) SidebarText(status, mark.wordColor(), 12.sp)
                 }
             }
         }
-        Column(Modifier.weight(1f).padding(end = 12.dp).clearAndSetSemantics {}) {
+        Column(Modifier.weight(1f).padding(end = 12.dp, top = 4.dp, bottom = 4.dp).clearAndSetSemantics {}) {
             Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.50f, 0.85f, presentation?.fraction ?: 1f) },
                 verticalAlignment = Alignment.CenterVertically) {
                 if (status != null) SidebarText(status, mark.wordColor(), 11.sp, Modifier.padding(end = 6.dp), overflow = overflow)
-                Text(meta, Modifier.weight(1f), color = K.muted, fontSize = 11.sp, lineHeight = 13.75.sp,
+                if (machineTag != null) Box(Modifier.padding(end = 4.dp).size(5.dp).background(machineTag.color, CircleShape))
+                Text(meta, Modifier.weight(1f), color = if (active) K.fg else K.muted, fontSize = 11.sp, lineHeight = 13.75.sp,
                     maxLines = 1, softWrap = false, overflow = overflow)
             }
             Row(Modifier.fillMaxWidth().graphicsLayer { alpha = smoothstep(0.22f, 0.55f, presentation?.fraction ?: 1f) },
                 horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (session.shelf == Shelf.Pinned) Icon(Icons.Default.PushPin, null, tint = K.muted, modifier = Modifier.size(12.dp))
                 SidebarText(row.title, size = 14.sp,
-                    weight = if (session.unread) FontWeight.SemiBold else FontWeight.Normal, overflow = overflow)
+                    weight = if (active || session.unread) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = titleMaxLines, overflow = overflow)
             }
         }
     }

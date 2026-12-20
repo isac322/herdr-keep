@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -29,6 +30,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import io.github.isac322.keep.R
@@ -38,12 +43,12 @@ import io.github.isac322.keep.term.TerminalCanvasView.SidebarTouch
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.KeepMotion
 import io.github.isac322.keep.ui.LocalKeepMotion
+import io.github.isac322.keep.ui.compactSessionBarHeight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.floor
 import kotlin.math.roundToInt
 
 internal class ListGestureTarget {
@@ -132,7 +137,8 @@ internal fun ThreadListFrame(
     val openNow by rememberUpdatedState(opened)
     val closed = if (wide) RailWidthDp.toFloat() else 0f
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
-        val top = if (wide) 0.dp else CompactBarDp.dp
+        val top = if (wide) 0.dp else compactSessionBarHeight()
+        val collapseLabel = stringResource(R.string.sb_sidebar_collapse)
         val limit = if (wide) 360f else maxWidth.value * 0.88f
         val savedWidth = clampSidebarWidth(widthDp, limit)
         val panel = remember(wide) { SidebarMotionState(opened) }
@@ -198,8 +204,8 @@ internal fun ThreadListFrame(
                                 val onTerminal = target.bounds?.contains(down.position + frame.topLeft) == true
                                 val inScrim = panel.fraction > 0f && !inColumn
                                 val inSearch = openNow && panel.fraction > 0f && inColumn &&
-                                    down.position.y < top.toPx() + 44.dp.toPx() && down.position.x >= RailWidthDp.dp.toPx() &&
-                                    down.position.x < edge - 44.dp.toPx()
+                                    down.position.y < top.toPx() + SidebarToolbarDp.dp.toPx() && down.position.x >= RailWidthDp.dp.toPx() &&
+                                    down.position.x < edge - 48.dp.toPx()
                                 // Anything right of the column can swipe, including the "Pick a thread" placeholder.
                                 if (inSearch && !inStrip) return@awaitEachGesture
                                 swipeOrigin = when {
@@ -381,7 +387,9 @@ internal fun ThreadListFrame(
                 content = {
                     Box(Modifier.clipToBounds()) { session() }
                     Box(Modifier.drawBehind { drawRect(Color.Black, alpha = 0.10f * panel.fraction) }
-                        .clickable(interactionSource = null, indication = null) { updateOpen(false) })
+                        .semantics { if (opened) contentDescription = collapseLabel else hideFromAccessibility() }
+                        .focusProperties { canFocus = opened }
+                        .clickable(interactionSource = null, indication = null, role = Role.Button) { updateOpen(false) })
                     Box(Modifier.clipToBounds().background(railColor)
                         .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
                         .layout { child, constraints ->

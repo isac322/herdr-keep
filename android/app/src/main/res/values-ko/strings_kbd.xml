@@ -5,6 +5,10 @@
     <string name="kbd_hold_ctrl">Ctrl 모드 바꾸기</string>
     <string name="kbd_hold_modifier">보조 키 잠금 전환</string>
     <string name="kbd_locked">잠김</string>
+    <string name="kbd_keys">키</string>
+    <string name="kbd_control">Ctrl 단축키</string>
+    <string name="kbd_navigation">이동</string>
+    <string name="kbd_terminal_actions">터미널 작업</string>
     <string name="kbd_top_left">왼쪽 위</string>
     <string name="kbd_top_right">오른쪽 위</string>
     <string name="kbd_bottom_left">왼쪽 아래</string>

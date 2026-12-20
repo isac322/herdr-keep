@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="kbp_shortcuts">단축키</string>
+    <string name="kbp_open_input">터미널 입력 및 키보드 열기</string>
+    <string name="kbp_close_input">터미널 입력 및 키보드 닫기</string>
     <string name="kbp_close_shortcuts">단축키 닫기</string>
     <string name="kbp_pad">방향 패드</string>
     <string name="kbp_show_pad">방향 패드 열기</string>

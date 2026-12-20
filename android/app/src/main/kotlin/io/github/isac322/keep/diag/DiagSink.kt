@@ -204,7 +204,7 @@ private class JankFrames : Application.ActivityLifecycleCallbacks, Window.OnFram
     private var max = 0L
 
     override fun onActivityResumed(activity: Activity) {
-        val refresh = activity.display?.refreshRate?.takeIf { it > 1f } ?: 60f
+        val refresh = activity.window.decorView.display?.refreshRate?.takeIf { it > 1f } ?: 60f
         budgetNanos = (1_000_000_000.0 / refresh).toLong()
         activity.window.addOnFrameMetricsAvailableListener(this, handler)
     }

@@ -2,22 +2,16 @@ package io.github.isac322.keep.term
 
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.InputType
-import android.view.ActionMode
 import android.view.HapticFeedbackConstants
 import android.view.GestureDetector
 import android.view.KeyEvent
-import android.view.Menu
-import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -63,13 +57,49 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         fun select(range: TerminalRange)
         fun selectionText(): String
         fun selectionChanged(active: Boolean)
+        fun selectionActionsChanged(hasLink: Boolean?)
         fun clearSelection()
+        fun inputLease(): Any?
+        fun canDisplayPreview(): Boolean
+        fun requestComposer(): Boolean
+        fun onFrameDrawn(display: TerminalDisplay): Boolean
         fun zoom(factor: Float)
         /** Modifiers latched on the on-screen key bar; consumed by the next key. */
         fun takeModifiers(): Pair<Boolean, Boolean>
     }
 
-    var frame: TermFrame? = null
+    private var display: TerminalDisplay? = null
+    private var live = false
+    private var reportedDraw = false
+
+    private fun inputLease() = if (live) sink.inputLease() else null
+    private fun interactive() = inputLease() != null
+
+    fun show(display: TerminalDisplay?, live: Boolean) {
+        val interactive = live && display != null && !display.preview
+        if (this.live != interactive) {
+            this.live = interactive
+            if (!interactive) {
+                reportedDraw = false
+                clearSelection()
+                preedit = ""
+                scroller.forceFinished(true)
+                deferredScroll = 0f
+                scrollAcc = 0f
+            }
+            if (hasFocus() && isAttachedToWindow) {
+                context.getSystemService(InputMethodManager::class.java).restartInput(this)
+            }
+            invalidate()
+        }
+        if (display == null || display.preview != this.display?.preview || display.generation !== this.display?.generation) {
+            reportedDraw = false
+        }
+        this.display = display
+        frame = display?.frame
+    }
+
+    private var frame: TermFrame? = null
         set(value) {
             if (field === value) {
                 invalidatesSkipped++
@@ -83,10 +113,10 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
                 if (value == null || latest == null) clearSelection()
                 else {
                     selection = latest
-                    val viewportMoved = previous?.displayOffset != value.displayOffset || previous?.cursorRow != value.cursorRow
+                    val viewportMoved = previous?.displayOffset != value.displayOffset || previous.cursorRow != value.cursorRow
                     when {
                         dragMoving && viewportMoved -> extendSelection()
-                        !draggingSelection && (selected != latest || viewportMoved) -> refreshToolbar()
+                        !draggingSelection && selected != latest -> refreshSelectionActions()
                     }
                 }
             }
@@ -157,6 +187,10 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         val insets = ViewCompat.getRootWindowInsets(this)
         val (size, _) = gridPolicy.measure(width, height, imeOcclusion(insets), phoneCellW, phoneCellH, reason)
             ?: return@Runnable
+        publishGrid(size, reason)
+    }
+
+    private fun publishGrid(size: GridSize, reason: GridReason) {
         pendingGridReason = null
         committedGrid = size
         sink.onGrid(size, fit, reason)
@@ -206,6 +240,10 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         val insets = ViewCompat.getRootWindowInsets(this)
         reportIme(insets)
         val measurement = gridPolicy.measure(width, height, imeOcclusion(insets), phoneCellW, phoneCellH, reason)
+        if (committedGrid == null && measurement != null) {
+            publishGrid(measurement.first, measurement.second)
+            return
+        }
         pendingGridReason = measurement?.second ?: reason ?: pendingGridReason
         if (pendingGridReason != null && width > 0 && height > 0) {
             // Only a geometry change can schedule a send; layout insets alone cannot.
@@ -224,7 +262,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw) measureCells()
         updateGrid()
-        refreshToolbar()
     }
 
     // --- drawing -----------------------------------------------------------------
@@ -275,20 +312,22 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
 
     override fun onDraw(canvas: Canvas) {
         val start = System.nanoTime()
-        drawTerminal(canvas)
+        val painted = drawTerminal(canvas)
         val bucket = ((System.nanoTime() - start + 250_000) / 500_000).toInt().coerceIn(drawTimes.indices)
         drawTimes[bucket]++
         drawCount++
+        if (painted && !reportedDraw) display?.let { reportedDraw = sink.onFrameDrawn(it) }
     }
 
     private fun gridTop(f: TermFrame) = terminalTop(height, cellH, f.rows.toInt(), f.cursorRow)
 
-    private fun drawTerminal(canvas: Canvas) {
+    private fun drawTerminal(canvas: Canvas): Boolean {
         // Compose hosts this view without clipping; never paint outside our bounds.
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
         fillPaint.color = defaultBg
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fillPaint)
-        val f = frame ?: return
+        val f = frame ?: return false
+        if (display?.preview == true && !sink.canDisplayPreview()) return false
         val top = gridTop(f)
         val selected = selection
         val offset = f.displayOffset.toInt()
@@ -303,7 +342,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
                 for (run in line.runs) drawRunBackground(canvas, run, y)
                 val start = if (row == selected.start.row) selected.start.col else 0
                 val end = if (row == selected.end.row) selected.end.col + 1 else f.cols.toInt()
-                fillPaint.color = K.selected.copy(alpha = 0.38f).toArgb()
+                fillPaint.color = K.ring.copy(alpha = if (K.isLight) 0.26f else 0.42f).toArgb()
                 canvas.drawRect(start * cellW, y, end * cellW, y + cellH, fillPaint)
             }
             for (run in line.runs) {
@@ -317,7 +356,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
                 }
             }
         }
-        if (f.cursorRow >= 0) {
+        if (live && f.cursorRow >= 0) {
             val x = f.cursorCol.toInt() * cellW
             val y = top + f.cursorRow * cellH
             if (preedit.isNotEmpty()) {
@@ -345,6 +384,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
             drawHandle(canvas, selected.start, false)
             drawHandle(canvas, selected.end, true)
         }
+        return true
     }
 
     private fun drawRunBackground(canvas: Canvas, run: TermRun, y: Float) {
@@ -479,7 +519,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     // --- selection and links -------------------------------------------------------
 
     private var selection: TerminalRange? = null
-    private var toolbar: ActionMode? = null
     private var draggingSelection = false
     private var dragMoving = false
     private var dragAnchor: TerminalRange? = null
@@ -511,7 +550,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
                 }
                 if (lines != 0) sink.scroll(lines)
             }
-            toolbar?.hide(300)
             postDelayed(this, 60)
         }
     }
@@ -520,6 +558,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         ceil(width / cellW).toInt().coerceIn(1, f.cols.toInt())
 
     fun screenText(): String? {
+        if (!interactive()) return null
         val f = frame ?: return null
         if (width <= 0 || height <= 0) return null
         val cols = visibleColumns(f)
@@ -652,11 +691,9 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         if (selection == null) return
         selection = null
         resetSelectionDrag()
-        val mode = toolbar
-        toolbar = null
-        mode?.finish()
         sink.clearSelection()
         sink.selectionChanged(false)
+        sink.selectionActionsChanged(null)
         invalidate()
     }
 
@@ -682,7 +719,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         scroller.forceFinished(true)
         deferredScroll = 0f
         scrollAcc = 0f
-        toolbar?.hide(300)
         postDelayed(autoScroll, 60)
         invalidate()
     }
@@ -698,7 +734,6 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         } else {
             applySelection(anchor)
         }
-        toolbar?.hide(300)
     }
 
     private fun reportSelection(phase: String) {
@@ -710,7 +745,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         resetSelectionDrag()
         if (selection == null) return
         reportSelection("end")
-        refreshToolbar()
+        refreshSelectionActions()
         invalidate()
     }
 
@@ -727,7 +762,10 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     private fun drawHandle(canvas: Canvas, cell: TerminalCell, end: Boolean) {
         val (x, y) = handlePosition(cell, end) ?: return
         fillPaint.color = K.ring.toArgb()
-        canvas.drawCircle(x, y, dp(5), fillPaint)
+        fillPaint.style = Paint.Style.STROKE
+        fillPaint.strokeWidth = dp(1) * 1.5f
+        canvas.drawCircle(x, y, dp(4), fillPaint)
+        fillPaint.style = Paint.Style.FILL
     }
 
     private fun startHandleDrag(event: MotionEvent, range: TerminalRange): Boolean {
@@ -749,71 +787,30 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         return true
     }
 
-    private fun refreshToolbar() {
-        if (selection == null || draggingSelection || !isAttachedToWindow) return
-        val existing = toolbar
-        if (existing == null) toolbar = startActionMode(selectionActions, ActionMode.TYPE_FLOATING)
-        else {
-            val item = existing.menu.findItem(3)
-            if (item.isVisible != (selectedLink() != null)) existing.invalidate()
-            existing.invalidateContentRect()
-            existing.hide(0)
+    private fun refreshSelectionActions() {
+        if (selection != null && !draggingSelection && interactive()) {
+            sink.selectionActionsChanged(selectedLink() != null)
         }
     }
 
-    private val selectionActions = object : ActionMode.Callback2() {
-        override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-            menu.add(0, 1, 0, R.string.term_copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-            menu.add(0, 2, 1, R.string.term_select_all).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
-            menu.add(0, 3, 2, R.string.term_open_link).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-            menu.findItem(3).isVisible = selectedLink() != null
-            return true
-        }
+    fun copySelection(): String? {
+        if (!interactive() || selection == null || draggingSelection) return null
+        val text = sink.selectionText().takeIf { it.isNotEmpty() }
+        clearSelection()
+        return text
+    }
 
-        override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
-            menu.findItem(3).isVisible = selectedLink() != null
-            return true
-        }
+    fun selectAll() {
+        if (!interactive() || selection == null || draggingSelection) return
+        val f = frame ?: return
+        applySelection(TerminalRange(TerminalCell(-f.historySize.toInt(), 0),
+            TerminalCell(f.rows.toInt() - 1, f.cols.toInt() - 1)))
+        refreshSelectionActions()
+    }
 
-        override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean = when (item.itemId) {
-            1 -> {
-                val text = sink.selectionText()
-                if (text.isNotEmpty()) context.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(context.getString(R.string.ss_terminal), text))
-                clearSelection()
-                true
-            }
-            2 -> {
-                frame?.let { f ->
-                    applySelection(TerminalRange(TerminalCell(-f.historySize.toInt(), 0),
-                        TerminalCell(f.rows.toInt() - 1, f.cols.toInt() - 1)))
-                    refreshToolbar()
-                }
-                true
-            }
-            3 -> selectedLink()?.let(::openLink)?.also { if (it) clearSelection() } ?: false
-            else -> false
-        }
-
-        override fun onDestroyActionMode(mode: ActionMode) {
-            if (toolbar === mode) {
-                toolbar = null
-                clearSelection()
-            }
-        }
-
-        override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
-            val range = selection ?: return
-            val f = frame ?: return
-            val top = gridTop(f)
-            val offset = f.displayOffset.toInt()
-            val yStart = (top + (range.start.row + offset) * cellH).roundToInt().coerceIn(0, height)
-            val yEnd = (top + (range.end.row + offset + 1) * cellH).roundToInt().coerceIn(yStart, height)
-            val oneRow = range.start.row == range.end.row
-            val xStart = if (oneRow) (range.start.col * cellW).roundToInt().coerceIn(0, width) else 0
-            val xEnd = if (oneRow) ((range.end.col + 1) * cellW).roundToInt().coerceIn(xStart, width) else width
-            outRect.set(xStart, yStart, xEnd, yEnd)
-        }
+    fun openSelectedLink() {
+        if (!interactive() || draggingSelection) return
+        if (selectedLink()?.let(::openLink) == true) clearSelection()
     }
 
     // --- touch ---------------------------------------------------------------------
@@ -849,18 +846,18 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (sidebarTouch == SidebarTouch.Claimed) return true
+            if (sidebarTouch == SidebarTouch.Claimed || !interactive()) return true
             if (selection != null) {
                 clearSelection()
                 return true
             }
             val uri = cellAt(e.x, e.y)?.let(::runAt)?.takeUnless { it.flags.toInt() and 32 != 0 }?.uri
-            if (uri == null || !openLink(uri)) showKeyboard()
+            if ((uri == null || !openLink(uri)) && !sink.requestComposer()) showKeyboard()
             return true
         }
 
         override fun onLongPress(e: MotionEvent) {
-            if (scaling || sidebarTouch == SidebarTouch.Claimed) return
+            if (scaling || sidebarTouch == SidebarTouch.Claimed || !interactive()) return
             val range = cellAt(e.x, e.y)?.let(::wordAt) ?: return
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             applySelection(range)
@@ -869,7 +866,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (scaling) return true
+            if (scaling || !interactive()) return true
             // Until the sidebar decides, keep the detector's deltas without scrolling the PTY.
             when (sidebarTouch) {
                 SidebarTouch.PendingSwipe -> deferredScroll -= dy
@@ -880,7 +877,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (scaling || sidebarTouch != SidebarTouch.Idle) return true
+            if (scaling || sidebarTouch != SidebarTouch.Idle || !interactive()) return true
             lastFlingY = 0
             scroller.fling(0, 0, 0, vy.toInt(), 0, 0, -100_000, 100_000)
             postInvalidateOnAnimation()
@@ -891,6 +888,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     private var scaling = false
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            if (!interactive()) return false
             scaling = true
             return true
         }
@@ -986,7 +984,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL && interactive()) {
             val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
             if (v != 0f) sink.scroll((v * 3).roundToInt())
             return true
@@ -995,6 +993,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     }
 
     fun showKeyboard() {
+        if (!interactive()) return
         requestFocus()
         val imm = context.getSystemService(InputMethodManager::class.java)
         imm.showSoftInput(this, 0)
@@ -1015,11 +1014,11 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
             EditorInfo.IME_ACTION_NONE
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
-        return TermInputConnection()
+        return TermInputConnection(inputLease())
     }
 
     private fun sendText(t: String, ctrlIn: Boolean = false, altIn: Boolean = false) {
-        if (t.isEmpty()) return
+        if (t.isEmpty() || !interactive()) return
         val (ctrl, alt) = sink.takeModifiers()
         if (!ctrl && !alt) {
             sink.text(t, ctrlIn, altIn)
@@ -1032,12 +1031,16 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
     }
 
     private fun sendKey(key: TermKey, shift: Boolean = false, ctrlIn: Boolean = false, altIn: Boolean = false) {
+        if (!interactive()) return
         val (ctrl, alt) = sink.takeModifiers()
         sink.key(key, ctrl || ctrlIn, alt || altIn, shift)
     }
 
-    private inner class TermInputConnection : BaseInputConnection(this, true) {
+    private inner class TermInputConnection(private val lease: Any?) : BaseInputConnection(this, true) {
+        private fun isCurrent() = lease != null && inputLease() === lease
+
         override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+            if (!isCurrent()) return true
             preedit = text.toString()
             invalidate()
             editable?.clear()
@@ -1045,6 +1048,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun finishComposingText(): Boolean {
+            if (!isCurrent()) return true
             if (preedit.isNotEmpty()) {
                 val t = preedit
                 preedit = ""
@@ -1056,6 +1060,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+            if (!isCurrent()) return true
             preedit = ""
             sendText(text.toString())
             editable?.clear()
@@ -1064,7 +1069,7 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            if (preedit.isEmpty()) repeat(max(1, beforeLength)) { sendKey(TermKey.BACKSPACE) }
+            if (isCurrent() && preedit.isEmpty()) repeat(max(1, beforeLength)) { sendKey(TermKey.BACKSPACE) }
             return true
         }
 
@@ -1072,17 +1077,18 @@ internal class TerminalCanvasView(context: Context, private val sink: Sink) : Vi
             deleteSurroundingText(beforeLength, afterLength)
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
-            if (event.action == KeyEvent.ACTION_DOWN) handleKey(event)
+            if (isCurrent() && event.action == KeyEvent.ACTION_DOWN) handleKey(event)
             return true
         }
 
         override fun performEditorAction(actionCode: Int): Boolean {
-            sendKey(TermKey.ENTER)
+            if (isCurrent()) sendKey(TermKey.ENTER)
             return true
         }
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = handleKey(event) || super.onKeyDown(keyCode, event)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        (interactive() && handleKey(event)) || super.onKeyDown(keyCode, event)
 
     private fun handleKey(e: KeyEvent): Boolean {
         val ctrl = e.isCtrlPressed

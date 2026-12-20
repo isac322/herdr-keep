@@ -41,6 +41,7 @@ internal fun ThreadActionsSheet(
     onAction: (Session, ThreadAction) -> Unit, toast: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
     val session = row.session
     var helpers by remember(session.key) { mutableStateOf(false) }
     val hasHelpers = session.children.isNotEmpty() && session.shelf != Shelf.Archived
@@ -71,7 +72,7 @@ internal fun ThreadActionsSheet(
                     scope.launch {
                         try { app.hub.killChild(session, child.address) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { toast(context.getString(R.string.ss_end_helper_error, error.message ?: error.toString())) }
+                        catch (error: Exception) { toast(resources.getString(R.string.ss_end_helper_error, error.message ?: error.toString())) }
                     }
                 }
             }
@@ -104,13 +105,14 @@ internal fun ThreadActionsSheet(
             }
             ThreadSheetGroups(
                 ThreadSheetGroup(if (session.unloaded) 1 else 0) { index ->
-                    ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow) {
+                    ThreadSheetRow(stringResource(R.string.ss_resume), Icons.Default.PlayArrow,
+                        detail = stringResource(R.string.flow_resume_detail)) {
                         threadSheetPick("thread", "resume", index)
                         onDismiss()
                         scope.launch {
                             try { app.hub.resume(session) }
                             catch (cancelled: CancellationException) { throw cancelled }
-                            catch (error: Exception) { toast(context.getString(R.string.ss_resume_error, error.message ?: error.toString())) }
+                            catch (error: Exception) { toast(sidebarError(context, R.string.ss_resume, error).message) }
                         }
                     }
                 },
@@ -144,7 +146,8 @@ internal fun splitThreadScreenActions(sessionCount: Int, screenCount: Int): Bool
 
 @Composable
 internal fun ThreadActionRow(menu: String, action: ThreadAction, index: Int, dispatch: (ThreadAction) -> Unit) {
-    ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete) {
+    ThreadSheetRow(stringResource(action.label), action.icon, destructive = action == ThreadAction.Delete,
+        detail = if (action == ThreadAction.Restore) stringResource(R.string.flow_restore_detail) else null) {
         threadSheetPick(menu, action.name, index)
         dispatch(action)
     }
@@ -170,10 +173,12 @@ internal fun ThreadMetadata(row: SidebarRow, settings: Settings, dividerAfter: B
     val timing = when {
         session.shelf == Shelf.Snoozed && session.snoozedUntil != null -> {
             val deadline = session.snoozedUntil
-            if (settings.timestampFormat == "relative") timeLeft(deadline - now).format(context)
-            else formatTimestamp(context, deadline, settings.timestampFormat, now)
+            val wakeTime = if (settings.timestampFormat == "relative") timeLeft(deadline - now).format(context)
+                else formatTimestamp(context, deadline, settings.timestampFormat, now)
+            stringResource(R.string.flow_snoozed_timing, wakeTime)
         }
-        session.shelf == Shelf.Archived -> formatTimestamp(context, session.archivedAt, settings.timestampFormat, now)
+        session.shelf == Shelf.Archived && session.archivedAt != null ->
+            stringResource(R.string.flow_archived_timing, formatTimestamp(context, session.archivedAt, settings.timestampFormat, now))
         session.shelf == Shelf.Settled -> formatTimestamp(context, session.settledAt, settings.timestampFormat, now)
         session.working && session.workingSince != null -> compactDuration(now - session.workingSince).format(context)
         else -> null

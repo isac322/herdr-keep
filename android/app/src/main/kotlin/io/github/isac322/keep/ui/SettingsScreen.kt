@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Keyboard
@@ -54,11 +56,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -70,7 +74,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -82,7 +85,11 @@ import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.Settings
 import io.github.isac322.keep.notify.WatchService
 import io.github.isac322.keep.ui.keybar.KeyBarConfig
+import io.github.isac322.keep.ui.keybar.KeyBarStyle
+import io.github.isac322.keep.ui.keybar.KeyBarDiscardDialog
+import io.github.isac322.keep.ui.keybar.KeyBarEditorDraft
 import io.github.isac322.keep.ui.keybar.KeyBarEditorScreen
+import io.github.isac322.keep.ui.keybar.rememberKeyBarEditorDraft
 
 @Composable
 internal fun SettingsScreen(
@@ -98,15 +105,20 @@ internal fun SettingsScreen(
     val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
     val listScroll = rememberScrollState()
     val motion = LocalKeepMotion.current
+    val keyBarDraft = rememberKeyBarEditorDraft(app)
+    val exitSettings: () -> Unit = { keyBarDraft.requestLeave(app, onBack) }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(K.canvas)) {
         val expanded = maxWidth >= 600.dp
         val backToList: () -> Unit = { onSelect(null) }
-        BackHandler(enabled = routeActive, onBack = if (!expanded && selected != null) backToList else onBack)
+        BackHandler(
+            enabled = routeActive && (expanded || selected != SettingsCategory.KeyBar),
+            onBack = if (!expanded && selected != null) backToList else exitSettings,
+        )
 
         if (expanded) {
             Column(Modifier.fillMaxSize()) {
-                KeepPageHeader(stringResource(R.string.st_title), onBack)
+                KeepPageHeader(stringResource(R.string.st_title), exitSettings)
                 Row(Modifier.fillMaxSize()) {
                     val detail = selected ?: SettingsCategory.Sidebar
                     SettingsDestinations(app, settings, version, detail, listScroll, Modifier.width(320.dp), onSelect)
@@ -117,7 +129,8 @@ internal fun SettingsScreen(
                         transitionSpec = { motion.fadeThrough() },
                         label = "Settings detail",
                     ) { category ->
-                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, expanded = true, onBack = onBack)
+                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, keyBarDraft,
+                            expanded = true, routeActive = routeActive && category == detail, onBack = exitSettings)
                     }
                 }
             }
@@ -132,16 +145,18 @@ internal fun SettingsScreen(
             ) { category ->
                 Column(Modifier.fillMaxSize().background(K.canvas)) {
                     if (category == null) {
-                        KeepPageHeader(stringResource(R.string.st_title), onBack)
+                        KeepPageHeader(stringResource(R.string.st_title), exitSettings)
                         SettingsDestinations(app, settings, version, null, listScroll, Modifier.fillMaxWidth(), onSelect)
                     } else {
                         if (!category.hasOwnScreen) KeepPageHeader(stringResource(category.title), backToList)
-                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, expanded = false, onBack = backToList)
+                        SettingsPane(category, app, settings, version, keyBarPreviewWidth, keyBarDraft,
+                            expanded = false, routeActive = routeActive && category == selected, onBack = backToList)
                     }
                 }
             }
         }
     }
+    if (routeActive) KeyBarDiscardDialog(keyBarDraft, app)
 }
 
 @Composable
@@ -162,7 +177,7 @@ private fun SettingsDestinations(
         for (section in SettingsSection.entries) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    stringResource(section.title), color = K.muted, fontSize = 12.sp,
+                    stringResource(section.title), color = K.fg, fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
                         .semantics { heading() },
@@ -182,7 +197,9 @@ private fun SettingsPane(
     settings: Settings,
     version: String,
     keyBarPreviewWidth: Dp?,
+    keyBarDraft: KeyBarEditorDraft,
     expanded: Boolean,
+    routeActive: Boolean,
     onBack: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().background(K.canvas)) {
@@ -197,6 +214,7 @@ private fun SettingsPane(
             }
             SettingsCategory.KeyBar -> KeyBarEditorScreen(
                 app, onBack = onBack, sessionWidth = keyBarPreviewWidth, embedded = expanded,
+                editorDraft = keyBarDraft, routeActive = routeActive,
             )
             else -> SettingsDetail(category, app, settings, version, showTitle = expanded)
         }
@@ -253,8 +271,11 @@ private fun SettingsCategory.summary(app: KeepApp, settings: Settings, version: 
         stringResource(R.string.st_sp, settings.fontSizeSp),
     )
     SettingsCategory.KeyBar -> {
-        val usesDefault = remember(settings.keyBar) { KeyBarConfig.decode(settings.keyBar) == KeyBarConfig.default }
-        stringResource(if (usesDefault) R.string.st_summary_default_layout else R.string.st_summary_custom)
+        val style = KeyBarStyle.of(settings.keyBarStyle)
+        if (style == KeyBarStyle.Current) {
+            val usesDefault = remember(settings.keyBar) { KeyBarConfig.decode(settings.keyBar) == KeyBarConfig.default }
+            stringResource(if (usesDefault) R.string.st_summary_default_layout else R.string.st_summary_custom)
+        } else stringResource(style.title)
     }
     SettingsCategory.Alerts -> stringResource(
         R.string.st_summary_pair,
@@ -303,6 +324,7 @@ private fun SettingsDetail(
             SettingsCategory.Appearance -> AppearanceSettings(settings, update)
             SettingsCategory.Terminal -> TerminalSettings(settings, update)
             SettingsCategory.Alerts -> SettingsCard {
+                NotificationPermissionNotice()
                 Toggle(R.string.st_background_alerts, R.string.st_background_alerts_desc, settings.backgroundAlerts) { value ->
                     update { it.copy(backgroundAlerts = value) }
                     WatchService.sync(app)
@@ -351,7 +373,7 @@ private fun EmphasisSettings(settings: Settings, update: ((Settings) -> Settings
 @Composable
 private fun AppearanceSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
     val context = LocalContext.current
-    SettingsCard(R.string.st_appearance_language, R.string.st_appearance_language_desc) {
+    SettingsCard(description = R.string.st_appearance_language_desc) {
         Choice(R.string.st_theme, R.string.st_theme_desc, settings.appearance,
             "system" to R.string.st_follow_system, "dark" to R.string.st_dark, "light" to R.string.st_light,
         ) { value -> update { it.copy(appearance = value) } }
@@ -369,7 +391,7 @@ private fun AppearanceSettings(settings: Settings, update: ((Settings) -> Settin
 
 @Composable
 private fun ConfirmationSettings(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
-    SettingsCard(R.string.st_confirmations, R.string.st_confirm_actions) {
+    SettingsCard(description = R.string.st_confirm_actions) {
         Toggle(R.string.st_confirm_unpin, R.string.st_confirm_unpin_desc, settings.confirmThreadUnpin) { value ->
             update { it.copy(confirmThreadUnpin = value) }
         }
@@ -410,7 +432,7 @@ internal fun KeepPageHeader(title: String, onBack: (() -> Unit)?, trailing: @Com
             Spacer(Modifier.width(16.dp))
         }
         Text(title, color = K.fg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { heading() },
+            modifier = Modifier.weight(1f).padding(top = 8.dp, bottom = 8.dp, end = 12.dp).semantics { heading() },
         )
         trailing()
     }
@@ -422,8 +444,8 @@ private fun SettingsCard(@StringRes title: Int? = null, @StringRes description: 
     Column(Modifier.fillMaxWidth().background(K.chrome).border(1.dp, K.border).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (title != null) Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(stringResource(title), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+        if (title != null || description != null) Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (title != null) Text(stringResource(title), color = K.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.semantics { heading() },
             )
             if (description != null) Text(stringResource(description), color = K.muted, fontSize = 12.sp)
@@ -479,27 +501,34 @@ private fun <T> Choice(@StringRes title: Int, @StringRes description: Int, value
 
 @Composable
 private fun Destination(category: SettingsCategory, summary: String, active: Boolean, onClick: () -> Unit) {
-    val surface = if (active) {
-        val requester = remember { BringIntoViewRequester() }
-        LaunchedEffect(requester) {
+    var focused by remember { mutableStateOf(false) }
+    val requester = remember { BringIntoViewRequester() }
+    LaunchedEffect(active) {
+        if (active) {
             withFrameNanos { }
             requester.bringIntoView()
         }
-        Modifier.background(K.selected).border(1.dp, K.ring).bringIntoViewRequester(requester)
-    } else Modifier.background(K.chrome)
+    }
+    val shape = RoundedCornerShape(6.dp)
+    val outline = when {
+        focused -> Modifier.border(2.dp, K.ring, shape)
+        active -> Modifier.border(1.dp, K.accentText, shape)
+        else -> Modifier
+    }
     Row(
-        Modifier.fillMaxWidth().then(surface).clickable(role = Role.Button, onClick = onClick)
-            .semantics { if (active) selected = true }
+        Modifier.fillMaxWidth().background(if (active) K.selected else K.chrome, shape).then(outline)
+            .bringIntoViewRequester(requester).onFocusChanged { focused = it.isFocused }
+            .clickable(role = Role.Button, onClick = onClick).semantics { selected = active }
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(category.icon, null, tint = if (active) K.accentText else K.muted, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(stringResource(category.title), color = K.fg, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                modifier = Modifier.semantics { heading() },
-            )
-            Text(summary, color = K.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(stringResource(category.title), color = K.fg, fontSize = 14.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
+            Text(summary, color = if (active) K.fg else K.muted, fontSize = 12.sp)
         }
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = K.dim, modifier = Modifier.size(16.dp))
+        Icon(if (active) Icons.Default.Check else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            null, tint = if (active) K.accentText else K.muted, modifier = Modifier.size(16.dp))
     }
 }

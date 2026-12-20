@@ -1,14 +1,15 @@
 package io.github.isac322.keep
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -61,8 +62,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import io.github.isac322.keep.data.ConnStatus
 import io.github.isac322.keep.data.Project
 import io.github.isac322.keep.data.Settings
+import io.github.isac322.keep.term.TerminalSelectionTiming
 import io.github.isac322.keep.ui.EmphasizedAccelerate
 import io.github.isac322.keep.ui.EmphasizedDecelerate
 import io.github.isac322.keep.ui.FadeThroughInMillis
@@ -94,15 +97,6 @@ class MainActivity : FragmentActivity() {
         WindowCompat.enableEdgeToEdge(window)
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) openRequest.value = intent.getStringExtra(EXTRA_SESSION)
-        val wanted = buildList {
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-            if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
-        }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (wanted.isNotEmpty()) {
-            registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-                (application as KeepApp).hub.verifyAll()
-            }.launch(wanted.toTypedArray())
-        }
         val app = application as KeepApp
         setContent {
             val settings by app.store.settings.collectAsState()
@@ -159,6 +153,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val scope = rememberCoroutineScope()
     val toast: (String) -> Unit = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
     val startingThread = stringResource(R.string.ss_starting_thread)
+    val undoLabel = stringResource(R.string.sb_undo)
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val motion = rememberKeepMotion()
@@ -177,13 +172,22 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var undo by remember { mutableStateOf<Pair<io.github.isac322.keep.data.Session, ThreadAction>?>(null) }
     val dispatch = rememberThreadActions(app, settings, onDeleting = { pendingDeletes = pendingDeletes + it.key }) { s, action, error ->
+        // The selected thread already shows the reason and the Resume action in place.
+        if (action == ThreadAction.Unload && error == null && selected == s.key && !settingsOpen) {
+            return@rememberThreadActions
+        }
         val result = threadResult(context, s, action, error)
         if (action == ThreadAction.Delete && error != null) pendingDeletes = pendingDeletes - s.key
         if ((action == ThreadAction.Archive || action == ThreadAction.Delete) && error == null && selected == s.key) selected = null
         scope.launch {
-            if (snackbar.showSnackbar(result.message, actionLabel = result.undo?.let { context.getString(R.string.sb_undo) }, withDismissAction = true) == SnackbarResult.ActionPerformed) {
-                undo = result.undo
-            }
+            snackbar.currentSnackbarData?.dismiss()
+            val response = snackbar.showSnackbar(
+                result.message,
+                actionLabel = result.undo?.let { undoLabel },
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            )
+            if (response == SnackbarResult.ActionPerformed) undo = result.undo
         }
     }
     LaunchedEffect(undo) { undo?.let { (s, action) -> undo = null; dispatch(s, action) } }
@@ -201,6 +205,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         expandList(true)
     }
     fun select(key: String) {
+        if (selected != key) TerminalSelectionTiming.selected(key)
         selected = key
         childAddress = null
     }
@@ -288,16 +293,24 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                                     if (machines.isEmpty()) {
                                         Box(Modifier.weight(1f).fillMaxWidth()) { MachinesScreen(app, onBack = null) }
                                     } else {
-                                        state.machines.filter { it.snap.status !is io.github.isac322.keep.data.ConnStatus.Online &&
-                                            it.snap.status != io.github.isac322.keep.data.ConnStatus.Connecting }.forEach { m ->
-                                            ConnectionLine(m.entry.label, m.snap.status,
-                                                onReconnect = {
-                                                    if (m.snap.status == io.github.isac322.keep.data.ConnStatus.KeyUnavailable) app.hub.retryKeys()
-                                                    else app.hub.conn(m.entry.id)?.verify()
-                                                },
-                                                onUnlock = app.hub::unlockKey, onMachines = { openSettings(SettingsCategory.Machines) })
+                                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                                            for (m in state.machines) {
+                                                val status = m.snap.status
+                                                if (status is ConnStatus.Online || status == ConnStatus.Connecting) continue
+                                                ConnectionLine(
+                                                    m.entry.label, status,
+                                                    onReconnect = {
+                                                        if (status == ConnStatus.KeyUnavailable) app.hub.retryKeys()
+                                                        else app.hub.conn(m.entry.id)?.verify()
+                                                    },
+                                                    onUnlock = app.hub::unlockKey,
+                                                    onMachines = { openSettings(SettingsCategory.Machines) },
+                                                )
+                                            }
                                         }
-                                        CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
+                                        Box(Modifier.weight(1f)) {
+                                            CenterNote(stringResource(if (selected == null) R.string.ss_pick_thread else R.string.ss_waiting_thread))
+                                        }
                                     }
                                 }
                             } else screenState.SaveableStateProvider("session:" + session.key) {
@@ -317,7 +330,12 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                             onOpenChild = { target, child -> select(target.key); childAddress = child.address },
                             onAction = dispatch, toast = toast)
                     }
-                    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+                    val feedbackInset = when {
+                        !wide -> 0.dp
+                        listOpen -> clampSidebarWidth(settings.sidebarWidthDp).dp
+                        else -> RailWidthDp.dp
+                    }
+                    SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).padding(start = feedbackInset, top = 52.dp))
                 }
             }
 
@@ -364,6 +382,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         if (newThread && !settingsOpen && machines.isNotEmpty()) {
             NewThreadSheet(
                 app, initialProject = newThreadProject,
+                onMachines = { newThread = false; newThreadProject = null; openSettings(SettingsCategory.Machines) },
                 onDismiss = { newThread = false; newThreadProject = null },
             ) { _, core, tab ->
                 newThread = false

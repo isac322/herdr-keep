@@ -2,9 +2,6 @@
 <resources>
     <string name="kbg_open_text">터미널 텍스트 입력 열기</string>
     <string name="kbg_back_to_keys">키 그리드로 돌아가기</string>
-    <string name="kbg_text">터미널 텍스트 입력</string>
-    <string name="kbg_text_hint">터미널에 보낼 텍스트</string>
-    <string name="kbg_send">텍스트를 보내고 Enter 입력</string>
     <string name="kbg_alternate">%1$s 입력</string>
     <string name="kbg_lock">보조 키 잠그기</string>
     <string name="kbg_unlock">보조 키 잠금 해제</string>

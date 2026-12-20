@@ -1,0 +1,5 @@
+<resources>
+    <string name="allow_nearby">주변 기기 권한 허용</string>
+    <string name="alerts_permission_help">스레드에 응답이 필요하거나 작업이 끝났을 때 알림을 받으려면 알림 권한을 허용하세요.</string>
+    <string name="allow_alerts">알림 허용</string>
+</resources>

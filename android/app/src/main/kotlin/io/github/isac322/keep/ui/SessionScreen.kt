@@ -5,6 +5,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import io.github.isac322.keep.ui.sidebar.*
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.input.key.Key
@@ -17,7 +19,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import io.github.isac322.keep.term.LiveEdit
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -67,6 +69,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.SubdirectoryArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -87,13 +91,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,6 +124,8 @@ import io.github.isac322.keep.term.GridReason
 import io.github.isac322.keep.term.GridSize
 import io.github.isac322.keep.term.TerminalCanvasView
 import io.github.isac322.keep.term.TerminalController
+import io.github.isac322.keep.term.TerminalDisplay
+import io.github.isac322.keep.term.TerminalSelectionTiming
 import io.github.isac322.keep.term.TerminalRange
 import io.github.isac322.keep.ui.keybar.KeyBarContext
 import io.github.isac322.keep.ui.keybar.KeyBarLayoutSpec
@@ -151,6 +163,8 @@ internal fun SessionScreen(
 ) {
     val hub = app.hub
     val ctx = LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
+    val locale = LocalConfiguration.current.locales[0]
     val conn = hub.conn(session.connId)
     if (conn == null) {
         Column(Modifier.fillMaxSize()) {
@@ -161,13 +175,13 @@ internal fun SessionScreen(
     }
     val connState by conn.state.collectAsState()
     val layout = connState.layouts[session.coreId]?.get(session.tabId)
-    val tabs = remember(layout, session.children, connState.terminals, session.agent, ctx) {
+    val tabs = remember(layout, session.children, connState.terminals, session.agent, locale) {
         val out = ArrayList<TermTab>()
         layout?.panes?.forEachIndexed { i, p ->
             val addr = hub.address(session, p.terminal)
             val rec = connState.terminals[addr]
-            val label = if (i == 0) session.agent ?: rec?.foreground ?: ctx.getString(R.string.ss_main_tab)
-            else rec?.foreground ?: ctx.getString(R.string.ss_pane_tab, i + 1)
+            val label = if (i == 0) session.agent ?: rec?.foreground ?: resources.getString(R.string.ss_main_tab)
+            else rec?.foreground ?: resources.getString(R.string.ss_pane_tab, i + 1)
             out += TermTab(addr, label, rec?.status)
         }
         for (c in session.children) {
@@ -178,8 +192,11 @@ internal fun SessionScreen(
         }
         out
     }
-    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
-    val activeIndex = tabIndex.coerceAtMost(tabs.lastIndex.coerceAtLeast(0))
+    var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
+    val requestedTab = childAddress?.let { child ->
+        tabs.indexOfFirst { it.child?.address == child || it.address == hub.address(session, child) }.takeIf { it >= 0 }
+    }
+    val activeIndex = requestedTab ?: tabs.indexOfFirst { it.address == selectedAddress }.coerceAtLeast(0)
     val current = tabs.getOrNull(activeIndex)
     val tabScroll = rememberScrollState()
 
@@ -202,18 +219,18 @@ internal fun SessionScreen(
 
     var terminalFocused by remember { mutableStateOf(false) }
     var inputFocused by remember { mutableStateOf(false) }
-    LaunchedEffect(childAddress, tabs) {
-        if (childAddress != null) {
-            val wanted = tabs.indexOfFirst { it.child?.address == childAddress || it.address == hub.address(session, childAddress) }
-            if (wanted >= 0) {
-                tabIndex = wanted
-                onChildOpened()
-            }
+    LaunchedEffect(childAddress, requestedTab) {
+        if (requestedTab != null) {
+            selectedAddress = tabs[requestedTab].address
+            onChildOpened()
         }
     }
 
     val controller = current?.takeUnless { session.unloaded }?.let { tab ->
-        val c = remember(conn, tab.address) { TerminalController(conn, tab.address, settings.fitMode) }
+        val c = remember(conn, session.coreId, tab.address) {
+            TerminalController(conn, tab.address, settings.fitMode, session.coreId,
+                TerminalSelectionTiming.consume(session.key) ?: System.nanoTime())
+        }
         DisposableEffect(c) {
             c.start()
             onDispose { c.close() }
@@ -224,19 +241,20 @@ internal fun SessionScreen(
 
     val activeAddress by rememberUpdatedState(current?.address)
     val showToast by rememberUpdatedState(toast)
-    DisposableEffect(session.key, controller) {
+    val attachState = controller?.state?.collectAsState()?.value
+    val ready = visible && attachState == AttachState.Live
+    DisposableEffect(session.key, controller, ready) {
         controls.key = session.key
-        controls.copy = controller?.let { terminal ->
+        controls.copy = controller?.takeIf { ready }?.let { terminal ->
             {
                 terminal.copyScreen()?.let { text ->
                     ctx.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.ss_terminal), text))
-                    showToast(ctx.getString(R.string.term_screen_copied))
+                        .setPrimaryClip(ClipData.newPlainText(resources.getString(R.string.ss_terminal), text))
+                    showToast(resources.getString(R.string.term_screen_copied))
                 }
-                Unit
             }
         }
-        controls.endChildTab = { child -> if (activeAddress == hub.address(session, child.address)) tabIndex = 0 }
+        controls.endChildTab = { child -> if (activeAddress == hub.address(session, child.address)) selectedAddress = null }
         onDispose {
             if (controls.key == session.key) {
                 controls.key = null
@@ -251,11 +269,37 @@ internal fun SessionScreen(
         // Keep one input row and at least a cursor row on the cover display.
         val showKeyBar = maxHeight >= (if (tabs.size > 1) 188.dp else 160.dp)
         val compactInput = ime && maxHeight < 232.dp
-        val keySpec = remember(settings.keyBarStyle) { KeyBarStyle.of(settings.keyBarStyle).spec() }
+        val keyStyle = KeyBarStyle.of(settings.keyBarStyle)
+        val keySpec = keyStyle.spec()
         val wide = LocalConfiguration.current.screenWidthDp >= 600
+        // A null action state means that there is no terminal selection toolbar.
+        var selectionHasLink by remember(controller) { mutableStateOf<Boolean?>(null) }
+        var pillsComposer by remember(controller, keyStyle) { mutableStateOf(keyStyle == KeyBarStyle.Pills && ime && inputFocused) }
+        var pillsSawIme by remember(controller, keyStyle) { mutableStateOf(pillsComposer && ime) }
+        var focusRequest by remember(controller) { mutableIntStateOf(0) }
+        LaunchedEffect(ime, ready, keyStyle) {
+            if (!ready) {
+                pillsComposer = false
+                pillsSawIme = false
+            } else if (keyStyle == KeyBarStyle.Pills) {
+                if (ime && (pillsComposer || inputFocused)) {
+                    pillsComposer = true
+                    pillsSawIme = true
+                } else if (!ime && pillsSawIme) {
+                    pillsComposer = false
+                    pillsSawIme = false
+                }
+            }
+        }
+        val requestInputFocus: () -> Unit = {
+            if (ready && controller.isLive()) {
+                controller.dismissSelection()
+                if (keyStyle == KeyBarStyle.Pills) pillsComposer = true
+                focusRequest++
+            }
+        }
         // The input row registers its image picker here so overlay layouts can reach it too.
-        val attachImage = remember { arrayOf<() -> Unit>({}) }
-        val focusInput = remember { arrayOf<() -> Unit>({}) }
+        val attachImage = remember(controller) { arrayOf<() -> Unit>({}) }
         val keyShared = remember(controller) { KeyBarShared() }
         val keyCtx = controller?.let {
             KeyBarContext(
@@ -264,46 +308,68 @@ internal fun SessionScreen(
                 approval = session.attention == Attention.Approval || session.attention == Attention.Input,
                 onAttachImage = { attachImage[0]() }, onEdit = { onEditKeyBar(sessionWidth) }, toast = toast,
                 shared = keyShared,
-                onRequestInputFocus = { focusInput[0]() },
+                onRequestInputFocus = requestInputFocus,
             )
         }
         Column(Modifier.fillMaxSize()) {
-            header({ SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) { tabIndex = it } }, tabs.size > 1)
+            header({
+                SessionTabs(tabs, activeIndex, tabScroll, Modifier.fillMaxWidth()) {
+                    if (it != activeIndex) {
+                        TerminalSelectionTiming.selected(session.key)
+                        selectedAddress = tabs[it].address
+                    }
+                }
+            }, tabs.size > 1)
 
             val gestureTarget = LocalListGestureTarget.current
             DisposableEffect(gestureTarget) { onDispose { gestureTarget?.bounds = null } }
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-            Box(Modifier.weight(1f).fillMaxHeight().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }) {
-                if (controller != null) {
-                    // One view per attached terminal: its input sink is bound at creation.
-                    key(controller) {
-                        TerminalHost(controller, settings.fontSizeSp, settings.fitMode, visible, onFocus = { terminalFocused = it }) { factor ->
-                            app.store.updateSettings { it.copy(fontSizeSp = (it.fontSizeSp * factor).coerceIn(7f, 22f)) }
+            val bodyAccessibility = if (visible) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() }
+            Column(Modifier.weight(1f).fillMaxWidth().then(bodyAccessibility)) {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    Box(Modifier.weight(1f).fillMaxHeight().onGloballyPositioned { gestureTarget?.bounds = it.boundsInRoot() }) {
+                        if (controller != null && attachState != null) {
+                            // One view per attached terminal: its input sink is bound at creation.
+                            key(controller) {
+                                TerminalHost(
+                                    controller, settings.fontSizeSp, settings.fitMode, visible, attachState,
+                                    onFocus = { terminalFocused = it },
+                                    onSelectionActions = { selectionHasLink = it },
+                                    onRequestComposer = if (keyStyle == KeyBarStyle.Pills) requestInputFocus else null,
+                                ) { factor ->
+                                    app.store.updateSettings { it.copy(fontSizeSp = (it.fontSizeSp * factor).coerceIn(7f, 22f)) }
+                                }
+                            }
+                        } else if (!session.unloaded) {
+                            CenterNote(stringResource(R.string.ss_waiting_terminal))
                         }
+                        // Fade the dormant panel over the live surface, without animating the terminal view.
+                        val motion = LocalKeepMotion.current
+                        Crossfade(
+                            targetState = session.unloaded,
+                            modifier = Modifier.matchParentSize(),
+                            animationSpec = motion.timing(StandardMillis),
+                            label = "Dormant session",
+                        ) { dormant ->
+                            if (dormant) DormantCard(app, session, toast, active = session.unloaded && visible)
+                        }
+                        if (keyCtx != null && !session.unloaded) with(keySpec) { TerminalOverlay(keyCtx) }
                     }
-                } else if (!session.unloaded) {
-                    CenterNote(stringResource(R.string.ss_waiting_terminal))
+                    if (keyCtx != null && !session.unloaded) keySpec.TerminalTrailing(keyCtx)
                 }
-                // Fade the dormant panel over the live surface, without animating the terminal view.
-                val motion = LocalKeepMotion.current
-                Crossfade(
-                    targetState = session.unloaded,
-                    modifier = Modifier.matchParentSize(),
-                    animationSpec = motion.timing(StandardMillis),
-                    label = "Dormant session",
-                ) { dormant ->
-                    if (dormant) DormantCard(app, session, toast, active = session.unloaded)
-                }
-                if (keyCtx != null && !session.unloaded) with(keySpec) { TerminalOverlay(keyCtx) }
-            }
-            if (keyCtx != null && !session.unloaded) keySpec.TerminalTrailing(keyCtx)
-            }
-            if (controller != null && keyCtx != null) {
-                key(controller.address) {
-                    // Focus anywhere in the key row or the input counts, so a layout's own field keeps its row up.
-                    Column(Modifier.fillMaxWidth().onFocusChanged { inputFocused = it.hasFocus }.focusGroup()) {
-                        SessionInput(controller, conn, keySpec, keyCtx, compactInput,
-                            registerAttach = { attachImage[0] = it }, registerFocus = { focusInput[0] = it })
+                if (controller != null && keyCtx != null) {
+                    key(controller) {
+                        // Let focus in a layout's own field keep its row visible.
+                        Column(Modifier.fillMaxWidth().onFocusChanged { inputFocused = it.hasFocus }.focusGroup()) {
+                            SessionInput(
+                                controller, conn, keySpec, keyCtx, compactInput,
+                                narrow = sessionWidth < 340.dp,
+                                ready = ready,
+                                showComposer = keyStyle != KeyBarStyle.Pills || pillsComposer,
+                                focusRequest = focusRequest,
+                                selectionHasLink = selectionHasLink.takeIf { ready },
+                                registerAttach = { attachImage[0] = it },
+                            )
+                        }
                     }
                 }
             }
@@ -318,27 +384,41 @@ private fun SessionTabs(tabs: List<TermTab>, selected: Int, scroll: ScrollState,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         tabs.forEachIndexed { i, tab ->
-            val active = i == selected
-            Row(
-                Modifier.height(28.dp).widthIn(min = 44.dp)
-                    
-                    .selectable(selected = active, role = Role.Tab) { onSelect(i) }.padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val status = when (tab.status) {
-                    "working" -> K.working
-                    "blocked", "pending_approval", "awaiting_input" -> K.blocked
-                    "error", "failed" -> K.error
-                    "done", "completed" -> K.done
-                    else -> K.idle
+            key(tab.address) {
+                val active = i == selected
+                val bringIntoView = remember { BringIntoViewRequester() }
+                var focused by remember { mutableStateOf(false) }
+                LaunchedEffect(active) { if (active) bringIntoView.bringIntoView() }
+                LaunchedEffect(focused) { if (focused && !active) bringIntoView.bringIntoView() }
+                val shape = RoundedCornerShape(4.dp)
+                Row(
+                    Modifier.height(28.dp).widthIn(min = 44.dp, max = 180.dp)
+                        .bringIntoViewRequester(bringIntoView)
+                        .onFocusChanged { focused = it.isFocused }
+                        .selectable(selected = active, role = Role.Tab) { onSelect(i) }
+                        .then(if (active) Modifier.background(K.selected, shape) else Modifier)
+                        .then(if (focused || active) Modifier.border(if (focused) 2.dp else 1.dp,
+                            if (focused) K.ring else K.accentText, shape) else Modifier)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val status = when (tab.status) {
+                        "working" -> K.working
+                        "blocked", "pending_approval", "awaiting_input" -> K.blocked
+                        "error", "failed" -> K.error
+                        "done", "completed" -> K.done
+                        else -> K.idle
+                    }
+                    if (tab.child != null) {
+                        Icon(Icons.Default.SubdirectoryArrowRight, stringResource(R.string.ss_helper), tint = K.dim, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    StatusDot(status, size = 6.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(tab.label, color = if (active) K.accentText else K.muted, fontSize = 13.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (tab.child != null) {
-                    Icon(Icons.Default.SubdirectoryArrowRight, stringResource(R.string.ss_helper), tint = K.dim, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                }
-                StatusDot(status, size = 6.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(tab.label, color = if (active) K.fg else K.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -357,15 +437,22 @@ private fun TerminalHost(
     fontSp: Float,
     fit: FitMode,
     visible: Boolean,
+    state: AttachState,
     onFocus: (Boolean) -> Unit,
+    onSelectionActions: (Boolean?) -> Unit,
+    onRequestComposer: (() -> Unit)?,
     onZoom: (Float) -> Unit,
 ) {
-    val frame by c.frame.collectAsState()
-    val state by c.state.collectAsState()
-    val fitCols = if (fit == FitMode.Desktop) frame?.cols?.toInt() ?: 0 else 0
+    val display by c.frame.collectAsState()
+    val ready = visible && state == AttachState.Live
+    val fitCols = if (fit == FitMode.Desktop) display?.frame?.cols?.toInt() ?: 0 else 0
     val target = LocalListGestureTarget.current
     val currentFocus by rememberUpdatedState(onFocus)
     val currentZoom by rememberUpdatedState(onZoom)
+    val currentVisible by rememberUpdatedState(visible)
+    val currentFit by rememberUpdatedState(fit)
+    val currentSelectionActions by rememberUpdatedState(onSelectionActions)
+    val currentComposer by rememberUpdatedState(onRequestComposer)
     var selectionActive by remember { mutableStateOf(false) }
     BackHandler(enabled = visible && selectionActive) { c.dismissSelection() }
     LaunchedEffect(c, visible) { if (!visible) c.dismissSelection() }
@@ -383,7 +470,16 @@ private fun TerminalHost(
                     override fun select(range: TerminalRange) = c.select(range)
                     override fun selectionText() = c.selectionText()
                     override fun selectionChanged(active: Boolean) { selectionActive = active }
+                    override fun selectionActionsChanged(hasLink: Boolean?) = currentSelectionActions(hasLink)
                     override fun clearSelection() = c.clearSelection()
+                    override fun inputLease() = if (currentVisible) c.liveLease() else null
+                    override fun canDisplayPreview() = c.canDisplayPreview(currentFit)
+                    override fun requestComposer(): Boolean {
+                        val request = currentComposer ?: return false
+                        request()
+                        return true
+                    }
+                    override fun onFrameDrawn(display: TerminalDisplay) = c.onFrameDrawn(display)
                     override fun zoom(factor: Float) = currentZoom(factor)
                     override fun takeModifiers() = c.takeModifiers()
                 }).also { view ->
@@ -397,13 +493,15 @@ private fun TerminalHost(
                 if (target?.view === view) { target.view = null; currentFocus(false) }
             },
             update = { v ->
+                v.importantForAccessibility = if (visible) android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 if (v.defaultBg != terminalBg) v.defaultBg = terminalBg
                 v.configure(fontSp, fit, fitCols)
-                v.frame = frame
+                v.show(display, ready)
             },
         )
         val motion = LocalKeepMotion.current
-        val jump = frame?.displayOffset?.let { it > 0u } == true
+        val jump = ready && display?.frame?.displayOffset?.let { it > 0u } == true
         AnimatedVisibility(
             visible = jump,
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
@@ -417,15 +515,26 @@ private fun TerminalHost(
             )
         }
         val attachState = state
-        if (attachState == AttachState.Connecting && frame == null) CenterNote(stringResource(R.string.ss_attaching))
-        TerminalBanner(
-            if (attachState == AttachState.Connecting && frame != null) stringResource(R.string.ss_reconnecting) else null,
-            K.blocked,
-        )
-        TerminalBanner(
-            (attachState as? AttachState.Error)?.let { stringResource(R.string.ss_attach_error, it.message) },
-            K.error,
-        )
+        if (attachState == AttachState.Connecting) {
+            val label = stringResource(R.string.ss_attaching)
+            if (display == null) {
+                Box(Modifier.fillMaxSize().semantics { liveRegion = LiveRegionMode.Polite }) { CenterNote(label) }
+            } else {
+                Text(label, color = K.fg, fontSize = 13.sp, maxLines = 1,
+                    modifier = Modifier.align(Alignment.TopEnd).background(K.popover)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite })
+            }
+        }
+        if (attachState is AttachState.Error) {
+            Column(Modifier.align(Alignment.Center).padding(horizontal = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(stringResource(R.string.ss_attach_error, attachState.message), color = K.error,
+                    fontSize = 13.sp, textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                KButton(stringResource(R.string.sb_retry), c::retryAttach, tone = Tone.Quiet)
+            }
+        }
         TerminalBanner((attachState as? AttachState.Ended)?.let { ended ->
             val reason = stringResource(when (ended.reason) {
                 "exited" -> R.string.ss_exited
@@ -450,8 +559,9 @@ private fun TerminalBanner(text: String?, color: Color) {
             slideOutVertically(motion.timing(ExitMillis, EmphasizedAccelerate)) { -distance },
     ) {
         if (message != null) {
-            Box(Modifier.fillMaxWidth().background(K.popover).padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Text(message, color = color, fontSize = 13.sp)
+            Box(Modifier.fillMaxWidth().background(K.popover).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(message, color = color, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
     }
@@ -464,10 +574,15 @@ private fun SessionInput(
     keySpec: KeyBarLayoutSpec,
     keyCtx: KeyBarContext,
     compact: Boolean,
+    narrow: Boolean,
+    ready: Boolean,
+    showComposer: Boolean,
+    focusRequest: Int,
+    selectionHasLink: Boolean?,
     registerAttach: (() -> Unit) -> Unit,
-    registerFocus: (() -> Unit) -> Unit,
 ) {
     val fieldFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     val toast = keyCtx.toast
     // Not saveable: the terminal line already holds what was typed, so a new view starts a new run.
     val state = remember(c) { TextFieldState() }
@@ -476,21 +591,32 @@ private fun SessionInput(
     val scope = rememberCoroutineScope()
     // What the PTY has already received from this field since the last reset.
     val sent = remember(c) { arrayOf("") }
-    val flush = {
-        val shown = state.text.toString()
-        if (shown != sent[0]) {
-            val edit = LiveEdit.between(sent[0], shown)
-            if (c.fieldEdit(edit.backspaces, edit.inserted)) sent[0] = shown
-        }
-    }
+    val sentLease = remember(c) { arrayOfNulls<Any>(1) }
+    val currentReady by rememberUpdatedState(ready)
     val reset = {
         sent[0] = ""
+        sentLease[0] = null
         state.clearText()
     }
-    LaunchedEffect(c) {
-        // Retry an edit that found no PTY once the terminal is live again.
-        combine(snapshotFlow { state.text.toString() }, c.state) { _, _ -> }.collect { flush() }
+    val flush = {
+        val lease = c.liveLease()
+        if (lease == null || (sentLease[0] != null && sentLease[0] !== lease)) {
+            reset()
+        } else if (currentReady) {
+            val shown = state.text.toString()
+            if (shown != sent[0]) {
+                val edit = LiveEdit.between(sent[0], shown)
+                if (c.fieldEdit(edit.backspaces, edit.inserted)) {
+                    sentLease[0] = lease
+                    sent[0] = shown
+                }
+            }
+        }
     }
+    LaunchedEffect(c) {
+        snapshotFlow { state.text }.collect { flush() }
+    }
+    LaunchedEffect(c) { c.state.collect { if (it != AttachState.Live) reset() } }
     LaunchedEffect(c) {
         c.lineEpoch.drop(1).collect { reset() }
     }
@@ -502,9 +628,13 @@ private fun SessionInput(
         flush()
         c.key(key) // Resets the field: the line changed in ways the field cannot mirror.
     }
+    val pickerLease = remember(c) { arrayOfNulls<Any>(1) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri != null) scope.launch {
-            uploadImage(ctx, conn, c.address, uri, toast)?.let { path ->
+        val lease = pickerLease[0]
+        pickerLease[0] = null
+        if (uri != null && lease != null && c.liveLease() === lease) scope.launch {
+            uploadImage(ctx, conn, c.address, uri, toast, canSend = { c.liveLease() === lease })?.let { path ->
+                if (c.liveLease() !== lease) return@let
                 state.edit {
                     if (length > 0 && !asCharSequence().endsWith(" ")) append(" ")
                     append(path)
@@ -513,21 +643,38 @@ private fun SessionInput(
             }
         }
     }
-    val attachImage = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-    SideEffect {
-        registerAttach(attachImage)
-        registerFocus { runCatching { fieldFocus.requestFocus() } }
+    val attachImage: () -> Unit = {
+        if (ready && pickerLease[0] == null) c.liveLease()?.let {
+            pickerLease[0] = it
+            pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
     }
+    SideEffect { registerAttach(attachImage) }
+    var handledFocus by remember(c) { mutableIntStateOf(0) }
     keySpec.AboveInput(keyCtx)
+    if (selectionHasLink != null) {
+        TerminalSelectionBar(c, selectionHasLink)
+        return
+    }
+    if (!showComposer) return
+    LaunchedEffect(focusRequest, ready) {
+        if (ready && focusRequest > handledFocus) {
+            handledFocus = focusRequest
+            fieldFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
     Row(
         Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 2.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
         keySpec.InputLeading(keyCtx)
-        ChromeButton(Icons.Default.AddPhotoAlternate, stringResource(R.string.ss_attach_image), attachImage, tint = K.muted)
+        ChromeButton(Icons.Default.AddPhotoAlternate, stringResource(R.string.ss_attach_image), attachImage.takeIf { ready },
+            tint = K.muted, width = 48.dp, height = 48.dp)
         val messageLabel = stringResource(R.string.ss_message)
         BasicTextField(
             state = state,
+            enabled = ready,
             textStyle = TextStyle(color = K.fg, fontSize = 15.sp),
             cursorBrush = SolidColor(K.ring),
             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = if (compact) 1 else 6),
@@ -542,7 +689,7 @@ private fun SessionInput(
                 .weight(1f)
                 .background(K.input)
                 .border(1.dp, K.border)
-                .heightIn(min = 44.dp)
+                .heightIn(min = 48.dp)
                 .focusRequester(fieldFocus)
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -556,14 +703,44 @@ private fun SessionInput(
                 .semantics { contentDescription = messageLabel },
             decorator = { inner ->
                 Box {
-                    if (!hasMessage) Text(stringResource(R.string.ss_message_agent), color = K.dim, fontSize = 15.sp)
+                    if (!hasMessage) Text(
+                        if (narrow) messageLabel else stringResource(R.string.ss_message_agent),
+                        color = K.muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                     inner()
                 }
             },
         )
-        ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), { enter() },
-            tint = if (hasMessage) K.accentText else K.muted,
+        ChromeButton(Icons.AutoMirrored.Filled.Send, stringResource(R.string.ss_send), enter.takeIf { ready },
+            tint = if (hasMessage) K.accentText else K.muted, width = 48.dp, height = 48.dp,
         )
+    }
+}
+
+/** Replaces the composer while selecting, so no action covers a terminal line or handle. */
+@Composable
+private fun TerminalSelectionBar(c: TerminalController, hasLink: Boolean) {
+    val ctx = LocalContext.current
+    val terminalLabel = stringResource(R.string.ss_terminal)
+    Row(Modifier.fillMaxWidth().background(K.chrome).padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        SelectionButton(stringResource(R.string.term_copy), Modifier.weight(1f)) {
+            c.copySelection()?.let { text ->
+                ctx.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText(terminalLabel, text))
+            }
+        }
+        SelectionButton(stringResource(R.string.term_select_all), Modifier.weight(1f), c::selectAll)
+        if (hasLink) SelectionButton(stringResource(R.string.term_open_link), Modifier.weight(1f), c::openSelectedLink)
+    }
+}
+
+@Composable
+private fun SelectionButton(label: String, modifier: Modifier, action: () -> Unit) {
+    TextButton(onClick = action, modifier = modifier.heightIn(min = 48.dp),
+        colors = ButtonDefaults.textButtonColors(contentColor = K.accentText),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
+        Text(label, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -588,6 +765,7 @@ private suspend fun uploadImage(
     address: String,
     uri: Uri,
     toast: (String) -> Unit,
+    canSend: () -> Boolean,
 ): String? = runCatching {
     val bytes = withContext(Dispatchers.IO) {
         ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error(ctx.getString(R.string.ss_image_unreadable))
@@ -595,6 +773,7 @@ private suspend fun uploadImage(
     if (bytes.size > 8 * 1024 * 1024) error(ctx.getString(R.string.ss_image_too_large))
     val mime = ctx.contentResolver.getType(uri) ?: "image/png"
     val ext = mime.substringAfter('/').replace("jpeg", "jpg")
+    if (!canSend()) return null
     val res = conn.hc(
         "terminal.put",
         buildJsonObject {
@@ -612,7 +791,7 @@ private suspend fun uploadImage(
 @Composable
 private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, active: Boolean) {
     val scope = rememberCoroutineScope()
-    val ctx = LocalContext.current
+    val resources = androidx.compose.ui.platform.LocalResources.current
     var lines by remember(s.key) { mutableStateOf<List<String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(s.key) { lines = runCatching { app.hub.preview(s) }.getOrDefault(emptyList()) }
@@ -635,7 +814,7 @@ private fun DormantCard(app: KeepApp, s: Session, toast: (String) -> Unit, activ
             scope.launch {
                 runCatching { app.hub.resume(s) }.onFailure {
                     if (it is CancellationException) throw it
-                    toast(ctx.getString(R.string.ss_resume_error, it.message ?: it.toString()))
+                    toast(resources.getString(R.string.ss_resume_error, it.message ?: it.toString()))
                 }
                 busy = false
             }

@@ -2,16 +2,20 @@ package io.github.isac322.keep.term
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Choreographer
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import io.github.isac322.keep.core.AttachRequest
+import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.TermFrame
 import io.github.isac322.keep.core.TermKey
 import io.github.isac322.keep.core.TermTheme
 import io.github.isac322.keep.core.TerminalListener
 import io.github.isac322.keep.core.TerminalSession
 import io.github.isac322.keep.diag.Diag
+import io.github.isac322.keep.diag.TerminalAttachStage
+import io.github.isac322.keep.diag.TerminalAttachTrace
 import io.github.isac322.keep.data.FitMode
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.ConnStatus
@@ -21,8 +25,10 @@ import io.github.isac322.keep.data.get
 import io.github.isac322.keep.data.long
 import io.github.isac322.keep.ui.K
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -32,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 
 sealed interface AttachState {
@@ -39,6 +46,38 @@ sealed interface AttachState {
     data object Live : AttachState
     data class Ended(val reason: String, val exitCode: Long?) : AttachState
     data class Error(val message: String) : AttachState
+}
+
+internal data class TerminalDisplay(val frame: TermFrame, val preview: Boolean = false, val generation: Any? = null)
+
+private data class CachedTerminalFrame(val frame: TermFrame, val coreId: String, val fit: FitMode, val light: Boolean)
+private val previews = TerminalPreviewCache<CachedTerminalFrame>(now = SystemClock::elapsedRealtimeNanos)
+private val previewHandler by lazy { Handler(Looper.getMainLooper()) }
+private val expirePreviews = object : Runnable {
+    override fun run() {
+        previews.expire()?.let { previewHandler.postDelayed(this, nanosToDelay(it)) }
+    }
+}
+private fun nanosToDelay(nanos: Long) = (nanos + 999_999L) / 1_000_000L
+
+/** Hand off navigation timing once without sending the selected identity to diagnostics. */
+internal object TerminalSelectionTiming {
+    private var pending: Pair<String, Long>? = null
+
+    fun selected(key: String) {
+        pending = key to System.nanoTime()
+    }
+
+    internal fun consume(key: String): Long? {
+        val (candidate, at) = pending ?: return null
+        if (System.nanoTime() - at >= 10_000_000_000L) {
+            pending = null
+            return null
+        }
+        if (key != candidate) return null
+        pending = null
+        return at
+    }
 }
 
 /** The remote size claimed by this attachment, independent of the view's lifetime. */
@@ -74,17 +113,27 @@ class TerminalController(
     private val conn: MachineConn,
     val address: String,
     initialFit: FitMode,
+    private val coreId: String,
+    private val startedAt: Long = System.nanoTime(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val _frame = MutableStateFlow<TermFrame?>(null)
-    val frame: StateFlow<TermFrame?> = _frame.asStateFlow()
+    private val peerAlias = address.substringBefore('/', missingDelimiterValue = "")
+    private var warmMachine: Machine? = null
+    private var warmPreview = onlineMachine()?.let { owner ->
+        previews.get(conn, owner, address)?.takeIf { previewMatches(it.frame, initialFit) }
+            ?.also { warmMachine = owner }
+    }
+    private val _frame = MutableStateFlow(warmPreview?.let { TerminalDisplay(it.frame.frame, preview = true) })
+    internal val frame: StateFlow<TerminalDisplay?> = _frame.asStateFlow()
     private val _state = MutableStateFlow<AttachState>(AttachState.Connecting)
     val state: StateFlow<AttachState> = _state.asStateFlow()
-    private val _title = MutableStateFlow("")
-    val title: StateFlow<String> = _title.asStateFlow()
 
-    @Volatile private var session: TerminalSession? = null
-    private var attachJob: Job? = null
+    private var trace: TerminalAttachTrace? = null
+    private var machine: Machine? = null
+    private var attempt: Attempt? = null
+    private var retry: Job? = null
+    private var closed = false
+    private var previewDrawn = false
     private var phoneCols = 0
     private var phoneRows = 0
     private var gridReason = GridReason.Size
@@ -113,125 +162,289 @@ class TerminalController(
         val view = canvas?.get()?.takeIf { it.isAttachedToWindow } ?: return
         if (ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true) {
             view.hideKeyboard()
-        } else {
+        } else if (isLive()) {
             view.showKeyboard()
         }
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var frameScheduled = false
-    private val frameCallback = Choreographer.FrameCallback {
-        frameScheduled = false
-        session?.let { _frame.value = it.snapshot() }
-    }
+    private var followJob: Job? = null
 
-    private val listener = object : TerminalListener {
+    private fun onlineMachine(): Machine? =
+        if (conn.state.value.status is ConnStatus.Online) conn.machine else null
+
+    private inner class Attempt(val machine: Machine, val trace: TerminalAttachTrace) : TerminalListener {
+        val generation = Any()
+        var session: TerminalSession? = null
+        var framePending = false
+        var frameScheduled = false
+        var emptyFrameFallback: Job? = null
+        var hasFirstFrame = false
+        var drawn = false
+        var themeLight = false
+        var frameLight = false
+        val vsync = Choreographer.FrameCallback {
+            frameScheduled = false
+            if (isCurrent()) publishFrame()
+        }
+
+        fun isCurrent() = attempt === this && onlineMachine() === machine
+
         override fun onFrame() {
             main.post {
-                if (!frameScheduled) {
+                if (!isCurrent()) return@post
+                framePending = true
+                if (!hasFirstFrame) {
+                    // The first real frame need not wait another display cycle.
+                    publishFrame()
+                } else if (!frameScheduled) {
                     frameScheduled = true
-                    Choreographer.getInstance().postFrameCallback(frameCallback)
+                    Choreographer.getInstance().postFrameCallback(vsync)
                 }
             }
         }
 
-        override fun onTitle(title: String) {
-            _title.value = title
+        override fun onTitle(title: String) {}
+        override fun onBell() {}
+        override fun onClosed(reason: String) {
+            main.post { if (attempt === this) onStreamClosed(this, reason) }
         }
 
-        override fun onBell() {}
+        fun publishFrame(allowEmpty: Boolean = false) {
+            val s = session ?: return
+            if (s.isClosed() || (!framePending && (!allowEmpty || hasFirstFrame))) return
+            val snapshot = s.snapshot()
+            frameLight = themeLight
+            clearPreview()
+            _frame.value = TerminalDisplay(snapshot, generation = generation)
+            if (!hasFirstFrame) {
+                hasFirstFrame = true
+                emptyFrameFallback?.cancel()
+                if (!framePending) trace.mark(TerminalAttachStage.InitialSnapshot)
+                trace.mark(TerminalAttachStage.FirstFrame)
+            }
+            framePending = false
+        }
 
-        override fun onClosed(reason: String) {
-            main.post { onStreamClosed(reason) }
+        fun activate() {
+            val s = session ?: return
+            if (!isCurrent() || s.isClosed()) return
+            clearModifiers()
+            _state.value = AttachState.Live
+            trace.mark(TerminalAttachStage.Usable)
+            if (fit == FitMode.Phone && sendPhoneGrid(s)) logGrid(phoneCols, phoneRows, gridReason, remote = true)
+            if (K.isLight != themeLight) applyTheme()
+            if (fit == FitMode.Desktop) {
+                gridReport.reset()
+                followDesktopSize(this)
+            }
         }
     }
 
     fun start() {
-        scope.launch {
-            conn.state.map { it.status is ConnStatus.Online }.distinctUntilChanged().collect { online ->
-                if (online) attach() else if (session != null) {
-                    session = null
-                    clearModifiers()
-                    _state.value = AttachState.Connecting
-                }
+        beginTrace(startedAt)
+        warmPreview?.expiresAt?.let { expiresAt ->
+            scope.launch {
+                val remaining = expiresAt - SystemClock.elapsedRealtimeNanos()
+                if (remaining > 0) delay(nanosToDelay(remaining))
+                clearPreview()
             }
+        }
+        scope.launch {
+            conn.state.map { onlineMachine() }.distinctUntilChanged().collect(::onMachine)
         }
     }
 
-    private fun attach() {
-        if (attachJob?.isActive == true || session != null) return
-        attachJob = scope.launch {
-            _state.value = AttachState.Connecting
-            // Wait for the view to report its grid before claiming a size.
-            while (phoneCols == 0) delay(16)
-            val m = conn.machine ?: return@launch
+    private fun clearPreview() {
+        if (warmPreview == null) return
+        warmPreview = null
+        warmMachine = null
+        if (_frame.value?.preview == true) _frame.value = null
+    }
+
+    private fun previewMatches(frame: CachedTerminalFrame, mode: FitMode): Boolean {
+        val snapshot = conn.state.value
+        return frame.coreId == coreId && frame.fit == mode && frame.light == K.isLight &&
+            snapshot.terminals.containsKey(address) &&
+            (snapshot.localCoreId == coreId || (peerAlias.isNotEmpty() && snapshot.aliases[coreId] == peerAlias))
+    }
+
+    internal fun canDisplayPreview(mode: FitMode): Boolean =
+        warmPreview?.let { SystemClock.elapsedRealtimeNanos() - it.expiresAt < 0 &&
+            onlineMachine() === warmMachine && previewMatches(it.frame, mode) } == true
+
+    private fun beginTrace(startedAt: Long = System.nanoTime()) {
+        trace = Diag.terminalAttach(startedAt).also {
+            it.mark(TerminalAttachStage.Init)
+            if (phoneCols > 0) it.mark(TerminalAttachStage.Grid)
+        }
+    }
+
+    private fun onMachine(online: Machine?) {
+        if (online !== machine) {
+            if (machine != null) {
+                attempt?.let(::disposeAttempt)
+                retry?.cancel()
+                retry = null
+                if (_state.value is AttachState.Ended) {
+                    machine = online
+                    return
+                }
+                _state.value = AttachState.Connecting
+                _frame.value = null
+                beginTrace()
+            }
+            machine = online
+            if (online != null) trace?.mark(TerminalAttachStage.MachineReady)
+        }
+        if (online !== warmMachine) clearPreview()
+        maybeAttach()
+    }
+
+    private fun maybeAttach() {
+        val m = machine ?: return
+        if (closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
+            retry?.isActive == true || _state.value != AttachState.Connecting) return
+        val a = Attempt(m, checkNotNull(trace))
+        attempt = a
+        scope.launch {
             val rec = conn.state.value.terminals[address]
             val phone = fit == FitMode.Phone
             val cols = if (phone) phoneCols else rec?.cols ?: phoneCols
             val rows = if (phone) phoneRows else rec?.rows ?: phoneRows
+            a.themeLight = K.isLight
+            val theme = currentTerminalTheme()
+            a.trace.mark(TerminalAttachStage.Request)
             try {
-                val wasLight = K.isLight
-                val s = m.attach(
-                    AttachRequest(address, cols.toUShort(), rows.toUShort(), observe = false, resumed = !phone),
-                    currentTerminalTheme(),
-                    listener,
-                )
-                session = s
-                // A phone attach already claims its requested grid. A resumed desktop attach does not.
-                if (phone && fit == FitMode.Phone) gridReport.reset(cols, rows) else gridReport.reset()
-                if (phone) logGrid(cols, rows, GridReason.Size, remote = true)
-                // A committed pane resize or fit change can arrive while the attach is suspended.
-                if (fit == FitMode.Phone && sendPhoneGrid(s)) logGrid(phoneCols, phoneRows, gridReason, remote = true)
-                if (K.isLight != wasLight) applyTheme()
-                _state.value = AttachState.Live
-                _frame.value = s.snapshot()
-                if (fit == FitMode.Desktop) followDesktopSize()
+                // Collect the result even if we leave while the RPC is in flight, so a late
+                // attachment is detached instead of remaining open on the remote machine.
+                val s = withContext(NonCancellable) {
+                    m.attach(
+                        AttachRequest(address, cols.toUShort(), rows.toUShort(), observe = false, resumed = !phone),
+                        theme,
+                        a,
+                    )
+                }
+                if (!a.isCurrent()) {
+                    s.detach()
+                    return@launch
+                }
+                a.trace.mark(TerminalAttachStage.Reply)
+                a.session = s
+                // A phone attach claims its requested grid. A resumed desktop attach does not.
+                if (phone) {
+                    gridReport.reset(cols, rows)
+                    logGrid(cols, rows, GridReason.Size, remote = true)
+                } else gridReport.reset()
+                a.publishFrame() // A listener notification may already have arrived.
+                if (!a.hasFirstFrame) a.emptyFrameFallback = scope.launch {
+                    // A confirmed attach may be silent. The local engine's fresh snapshot, never
+                    // the preview, can become usable even when the PTY hasn't emitted output.
+                    delay(250)
+                    if (a.isCurrent()) a.publishFrame(allowEmpty = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.value = AttachState.Error(e.message ?: e.toString())
+                if (a.isCurrent()) fail(a, e.message ?: e.toString())
             }
         }
     }
 
-    private var followJob: Job? = null
-
-    private fun followDesktopSize() {
+    private fun followDesktopSize(a: Attempt) {
         followJob?.cancel()
         followJob = scope.launch {
             conn.state.map { it.terminals[address]?.let { r -> r.cols to r.rows } }.distinctUntilChanged().collect { size ->
-                if (size != null && fit == FitMode.Desktop) {
-                    session?.setLocalSize(size.first.toUShort(), size.second.toUShort())
+                if (size != null && a.isCurrent() && fit == FitMode.Desktop) {
+                    a.session?.setLocalSize(size.first.toUShort(), size.second.toUShort())
                 }
             }
         }
     }
 
-    private fun onStreamClosed(reason: String) {
-        session = null
+    private fun disposeAttempt(a: Attempt) {
+        attempt = null
+        a.emptyFrameFallback?.cancel()
+        followJob?.cancel()
+        if (a.frameScheduled) Choreographer.getInstance().removeFrameCallback(a.vsync)
+        previews.remove(conn, a.machine, address)
         clearModifiers()
+        a.session?.detach()
+    }
+
+    private fun fail(a: Attempt, message: String) {
+        a.trace.mark(TerminalAttachStage.Failed)
+        disposeAttempt(a)
+        clearPreview()
+        _frame.value = null
+        _state.value = AttachState.Error(message)
+    }
+
+    private fun onStreamClosed(a: Attempt, reason: String) {
+        disposeAttempt(a)
+        clearPreview()
         val v = runCatching { json.parseToJsonElement(reason) }.getOrNull()
         val why = v["reason"].str() ?: "closed"
         when (why) {
-            "exited", "killed", "finished" -> _state.value = AttachState.Ended(why, v["exit_code"].long())
-            "detached" -> {}
+            "exited", "killed", "finished" -> {
+                _state.value = AttachState.Ended(why, v["exit_code"].long())
+            }
             else -> {
-                // Lost line, restart, or server stop: attach again once online.
+                _frame.value = null
                 _state.value = AttachState.Connecting
-                scope.launch {
+                beginTrace()
+                if (onlineMachine() === a.machine) trace?.mark(TerminalAttachStage.MachineReady)
+                // Back off if an online machine drops the stream; a new connection can go immediately.
+                retry = scope.launch {
                     delay(500)
-                    if (conn.state.value.status is ConnStatus.Online) attach()
+                    retry = null
+                    maybeAttach()
                 }
             }
         }
     }
 
-    /** Apply fit and geometry together once the view has stopped changing. */
+    private fun liveSession(): TerminalSession? =
+        if (_state.value != AttachState.Live) null else attempt?.takeIf { it.isCurrent() }?.session?.takeUnless { it.isClosed() }
+
+    internal fun onFrameDrawn(display: TerminalDisplay): Boolean {
+        if (display.preview) {
+            if (_frame.value !== display) return false
+            if (!previewDrawn) {
+                previewDrawn = true
+                trace?.mark(TerminalAttachStage.Preview)
+            }
+            return true
+        }
+        // A busy PTY can publish the next frame before Compose draws the previous one.
+        val a = attempt ?: return false
+        if (!a.isCurrent() || display.generation !== a.generation) return false
+        if (!a.drawn) {
+            a.drawn = true
+            main.post { a.activate() }
+        }
+        return true
+    }
+
+    internal fun liveLease(): Any? = attempt?.takeIf { isLive() }
+
+    internal fun retryAttach() {
+        if (_state.value !is AttachState.Error || onlineMachine() == null) return
+        beginTrace()
+        trace?.mark(TerminalAttachStage.MachineReady)
+        _state.value = AttachState.Connecting
+        maybeAttach()
+    }
+
+    /** Report the first grid immediately; apply subsequent fit and geometry changes together. */
     internal fun onGrid(size: GridSize, mode: FitMode, reason: GridReason) {
+        if (phoneCols == 0) trace?.mark(TerminalAttachStage.Grid)
         phoneCols = size.cols
         phoneRows = size.rows
         gridReason = reason
         val fitChanged = mode != fit
         fit = mode
-        val s = session
+        val s = liveSession()
         if (s != null && fitChanged) {
             if (mode == FitMode.Phone) {
                 followJob?.cancel()
@@ -239,11 +452,12 @@ class TerminalController(
                 // Desktop follows external sizes; the next phone grid must claim control again.
                 gridReport.reset()
                 conn.state.value.terminals[address]?.let { s.setLocalSize(it.cols.toUShort(), it.rows.toUShort()) }
-                followDesktopSize()
+                attempt?.let(::followDesktopSize)
             }
         }
         val remote = s != null && mode == FitMode.Phone && sendPhoneGrid(s)
         logGrid(size.cols, size.rows, reason, remote)
+        maybeAttach()
     }
 
     private fun logGrid(cols: Int, rows: Int, reason: GridReason, remote: Boolean) {
@@ -255,7 +469,9 @@ class TerminalController(
 
     /** Repaint the live terminal without changing its grid or claiming the PTY size. */
     fun applyTheme() {
-        session?.setTheme(currentTerminalTheme())
+        val s = liveSession() ?: return
+        attempt?.themeLight = K.isLight
+        s.setTheme(currentTerminalTheme())
     }
 
     fun takeModifiers(): Pair<Boolean, Boolean> {
@@ -272,23 +488,27 @@ class TerminalController(
     }
 
     internal fun barKey(k: TermKey, ctrl: Boolean, alt: Boolean, shift: Boolean) {
+        if (!isLive()) return
         val (latchedCtrl, latchedAlt) = takeModifiers()
         key(k, ctrl || latchedCtrl, alt || latchedAlt, shift)
     }
 
     internal fun barCharacter(value: String, ctrl: Boolean, alt: Boolean) {
+        if (!isLive()) return
         val (latchedCtrl, latchedAlt) = takeModifiers()
         text(value, ctrl || latchedCtrl, alt || latchedAlt)
     }
 
     fun text(t: String, ctrl: Boolean = false, alt: Boolean = false) {
+        val s = liveSession() ?: return
         _lineEpoch.value++
-        session?.sendText(t, ctrl, alt)
+        s.sendText(t, ctrl, alt)
     }
 
     fun key(k: TermKey, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) {
+        val s = liveSession() ?: return
         _lineEpoch.value++
-        session?.sendKey(k, ctrl, alt, shift)
+        s.sendKey(k, ctrl, alt, shift)
     }
 
     /**
@@ -297,7 +517,7 @@ class TerminalController(
      * Returns false when nothing is attached, so the field can keep its text.
      */
     internal fun fieldEdit(backspaces: Int, inserted: String): Boolean {
-        val s = session ?: return false
+        val s = liveSession() ?: return false
         repeat(backspaces) { s.sendKey(TermKey.BACKSPACE, false, false, false) }
         if (inserted.isEmpty()) return true
         val (ctrl, alt) = takeModifiers()
@@ -315,26 +535,29 @@ class TerminalController(
     }
 
     internal fun fieldKey(k: TermKey): Boolean {
-        val s = session ?: return false
+        val s = liveSession() ?: return false
         val (ctrl, alt) = takeModifiers()
         s.sendKey(k, ctrl, alt, false)
         return true
     }
 
-    fun scroll(lines: Int) = session?.scroll(lines)
-    fun scrollToBottom() = session?.scrollToBottom()
-    internal fun copyScreen(): String? = canvas?.get()?.screenText()
+    fun scroll(lines: Int) = liveSession()?.scroll(lines)
+    fun scrollToBottom() = liveSession()?.scrollToBottom()
+    internal fun copyScreen(): String? = if (isLive()) canvas?.get()?.screenText() else null
     internal fun dismissSelection() { canvas?.get()?.clearSelection() }
+    internal fun copySelection(): String? = canvas?.get()?.copySelection()
+    internal fun selectAll() { canvas?.get()?.selectAll() }
+    internal fun openSelectedLink() { canvas?.get()?.openSelectedLink() }
 
     internal fun select(range: TerminalRange) {
-        session?.select(range.start.row, range.start.col.toUShort(), range.end.row, range.end.col.toUShort())
+        liveSession()?.select(range.start.row, range.start.col.toUShort(), range.end.row, range.end.col.toUShort())
     }
 
-    internal fun clearSelection() { session?.clearSelection() }
-    internal fun selectionText(): String = session?.selectionText().orEmpty()
+    internal fun clearSelection() { liveSession()?.clearSelection() }
+    internal fun selectionText(): String = liveSession()?.selectionText().orEmpty()
 
     internal fun barPaste(message: String, enter: Boolean = false): Boolean {
-        val s = session ?: return false
+        val s = liveSession() ?: return false
         clearModifiers()
         _lineEpoch.value++
         if (enter) pasteThenEnter(s, message) else s.paste(message)
@@ -345,22 +568,34 @@ class TerminalController(
         scope.launch {
             s.paste(message)
             delay(60)
-            if (session === s) s.sendKey(TermKey.ENTER, false, false, false)
+            if (liveSession() === s) s.sendKey(TermKey.ENTER, false, false, false)
         }
     }
 
     fun paste(text: String) {
+        val s = liveSession() ?: return
         _lineEpoch.value++
-        session?.paste(text)
+        s.paste(text)
     }
 
-    fun isLive() = session != null
+    fun isLive() = liveSession() != null
 
     fun close() {
+        closed = true
+        val a = attempt
+        val lastLive = _frame.value?.takeUnless { it.preview }?.takeIf { a != null && isLive() }
+        if (a != null) {
+            disposeAttempt(a)
+            if (lastLive != null) {
+                previews.put(conn, a.machine, address, CachedTerminalFrame(lastLive.frame, coreId, fit, a.frameLight))
+                if (!previewHandler.hasCallbacks(expirePreviews)) {
+                    previewHandler.postDelayed(expirePreviews, nanosToDelay(TERMINAL_PREVIEW_LIFETIME_NS))
+                }
+            }
+        }
         scope.cancel()
-        session?.detach()
-        session = null
+        clearPreview()
+        _frame.value = null
         canvas = null
-        clearModifiers()
     }
 }

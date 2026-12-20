@@ -30,7 +30,9 @@ class TerminalGridPolicyTest {
     @Test
     fun anAboveFoldCursorRemainsVisibleWhenTheGridIsCropped() {
         assertEquals(-740f, terminalTop(60, 20f, 40, 39), 0f)
-        assertEquals(-40f, terminalTop(60, 20f, 40, 2), 0f)
+        assertEquals(0f, terminalTop(60, 20f, 40, 2), 0f)
+        assertEquals(-20f, terminalTop(60, 20f, 40, 3), 0f)
+        assertEquals(0f, terminalTop(1000, 20f, 40, 3), 0f)
         assertEquals(-50f, terminalTop(10, 20f, 40, 2), 0f)
         assertEquals(-740f, terminalTop(60, 20f, 40, -1), 0f)
     }

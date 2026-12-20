@@ -75,8 +75,8 @@
     <string name="st_summary_pair">%1$s · %2$s</string>
     <string name="st_summary_custom">Custom</string>
     <string name="st_summary_default_layout">Default layout</string>
-    <string name="st_summary_background_on">Background on</string>
-    <string name="st_summary_background_off">Background off</string>
+    <string name="st_summary_background_on">Background alerts on</string>
+    <string name="st_summary_background_off">Background alerts off</string>
     <string name="st_summary_turn_alerts_on">Completion alerts on</string>
     <string name="st_summary_turn_alerts_off">Completion alerts off</string>
     <string name="st_summary_confirmations">%1$d of 3 prompts on</string>

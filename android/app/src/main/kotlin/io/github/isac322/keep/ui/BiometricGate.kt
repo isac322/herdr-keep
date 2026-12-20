@@ -3,9 +3,11 @@ package io.github.isac322.keep.ui
 import android.app.Activity
 import android.app.Application
 import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -16,6 +18,7 @@ import androidx.fragment.app.FragmentActivity
 import io.github.isac322.keep.MainActivity
 import io.github.isac322.keep.R
 import io.github.isac322.keep.core.CoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +54,17 @@ internal class BiometricGate(
         if (!explicit && automaticBlocked) return@withContext false
         val next = Attempt().also { it.host = activity; attempt = it }
         // The first caller may leave while another machine is still awaiting the same prompt.
-        scope.launch(Dispatchers.Main.immediate) { begin(next, activity) }
+        scope.launch(Dispatchers.Main.immediate) {
+            try {
+                begin(next, activity)
+            } finally {
+                // A successful launch settles via its callback; cancellation or a synchronous
+                // failure before launch must not strand the shared attempt.
+                if (!next.showingBiometric && !next.showingCredential) {
+                    finish(next, false, blockAutomatic = false)
+                }
+            }
+        }
         next.result.await()
     }
 
@@ -61,7 +74,12 @@ internal class BiometricGate(
             false
         } catch (_: CoreException.KeyLocked) {
             true
-        } catch (_: CoreException) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (failure !is CoreException) {
+                Log.w(TAG, "Cannot check SSH key authorization: ${failure.javaClass.simpleName}")
+            }
             finish(next, false, blockAutomatic = false)
             return
         }
@@ -79,8 +97,13 @@ internal class BiometricGate(
                 .setSubtitle(activity.getString(R.string.bio_unlock_subtitle))
                 .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
                 .build()
-            next.showingBiometric = true
-            prompt(activity, next).authenticate(info)
+            try {
+                prompt(activity, next).authenticate(info)
+                next.showingBiometric = true
+            } catch (unavailable: IllegalStateException) {
+                Log.w(TAG, "Cannot show device authentication: ${unavailable.javaClass.simpleName}")
+                finish(next, false)
+            }
         }
     }
 
@@ -106,8 +129,16 @@ internal class BiometricGate(
             finish(next, false)
             return
         }
-        next.showingCredential = true
-        launcher.launch(intent)
+        try {
+            launcher.launch(intent)
+            next.showingCredential = true
+        } catch (unavailable: ActivityNotFoundException) {
+            Log.w(TAG, "Device credential screen is unavailable")
+            finish(next, false)
+        } catch (unavailable: IllegalStateException) {
+            Log.w(TAG, "Cannot launch device credential screen: ${unavailable.javaClass.simpleName}")
+            finish(next, false)
+        }
     }
 
     private fun verifyAuthorization(next: Attempt) {
@@ -115,7 +146,13 @@ internal class BiometricGate(
             val usable = try {
                 withContext(Dispatchers.IO) { probe() }
                 true
-            } catch (_: CoreException) {
+            } catch (cancelled: CancellationException) {
+                finish(next, false, blockAutomatic = false)
+                throw cancelled
+            } catch (failure: Exception) {
+                if (failure !is CoreException) {
+                    Log.w(TAG, "Cannot verify SSH key authorization: ${failure.javaClass.simpleName}")
+                }
                 false
             }
             finish(next, usable)
@@ -182,4 +219,8 @@ internal class BiometricGate(
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityResumed(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+    private companion object {
+        const val TAG = "KeepBiometricGate"
+    }
 }

@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,13 +38,12 @@ import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.OpenWith
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,24 +66,30 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isac322.keep.R
 import io.github.isac322.keep.ui.K
 import io.github.isac322.keep.ui.Mono
+import io.github.isac322.keep.ui.ThreadSheet
+import io.github.isac322.keep.ui.ThreadSheetDivider
+import io.github.isac322.keep.ui.ThreadSheetRow
 import io.github.isac322.keep.ui.keepClickable
 import io.github.isac322.keep.ui.sidebar.LocalListGestureTarget
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,20 +108,36 @@ private val Backspace = KeyBarAction.Named(KeyBarNamedKey.Backspace)
 private val Arrows = listOf(KeyBarNamedKey.Up, KeyBarNamedKey.Right, KeyBarNamedKey.Down, KeyBarNamedKey.Left)
     .map { KeyBarAction.Named(it) }
 private val CoverCaps = listOf(Escape, ShiftTab, Interrupt)
-private val Shortcuts = listOf(
-    Interrupt, KeyBarAction.Char("l", ctrl = true), KeyBarAction.Char("r", ctrl = true),
-    KeyBarAction.Char("d", ctrl = true), KeyBarAction.Char("z", ctrl = true), KeyBarAction.Char("w", ctrl = true),
-    KeyBarAction.Named(KeyBarNamedKey.Home), KeyBarAction.Named(KeyBarNamedKey.End),
-    KeyBarAction.Named(KeyBarNamedKey.PageUp), KeyBarAction.Named(KeyBarNamedKey.PageDown), ShiftTab,
-    KeyBarAction.Latch(KeyBarModifier.Alt), KeyBarAction.App(KeyBarAppAction.AttachImage),
+private val Ctrl = KeyBarAction.Latch(KeyBarModifier.Ctrl)
+private val Alt = KeyBarAction.Latch(KeyBarModifier.Alt)
+private val RailCore = listOf(Keyboard, Escape, Ctrl, ShiftTab, Enter, Interrupt, KeyBarAction.Char("/"), Alt)
+private val ControlShortcuts = listOf("l", "r", "d", "z", "w").map { KeyBarAction.Char(it, ctrl = true) }
+private val NavigationShortcuts = listOf(KeyBarNamedKey.Home, KeyBarNamedKey.End, KeyBarNamedKey.PageUp, KeyBarNamedKey.PageDown)
+    .map { KeyBarAction.Named(it) }
+private val Image = KeyBarAction.App(KeyBarAppAction.AttachImage)
+private val PadRows = listOf(
+    listOf(Backspace, Arrows[0], Interrupt),
+    listOf(Arrows[3], Enter, Arrows[1]),
+    listOf(null, Arrows[2], null),
 )
+private val RailPitch = 48.dp
+private val JoystickPitch = 56.dp
+private val DedicatedPadHeight = 500.dp
+
+internal enum class CoverRailFit { Stacked, Inline, Compact }
+
+internal fun coverRailFit(width: Dp, height: Dp): CoverRailFit = when {
+    height >= 107.dp && width >= 158.dp -> CoverRailFit.Stacked
+    width >= 311.dp -> CoverRailFit.Inline
+    else -> CoverRailFit.Compact
+}
 
 internal object RailKeyBar : KeyBarLayoutSpec {
     @Composable
     override fun TerminalTrailing(ctx: KeyBarContext) {
         if (!ctx.wide) return
-        val ctrl = rememberRailLatch(ctx.c.ctrlLatched)
-        val alt = rememberRailLatch(ctx.c.altLatched)
+        val ctrl = rememberRailLatch(ctx, KeyBarModifier.Ctrl)
+        val alt = rememberRailLatch(ctx, KeyBarModifier.Alt)
         val send = railSender(ctx, ctrl, alt)
         val border = K.border
         BoxWithConstraints(
@@ -120,39 +145,72 @@ internal object RailKeyBar : KeyBarLayoutSpec {
                 drawLine(border, Offset(0.5.dp.toPx(), 0f), Offset(0.5.dp.toPx(), size.height), 1.dp.toPx())
             },
         ) {
-            val tall = maxHeight >= 500.dp
-            Column(
-                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 5.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                RailKey(Keyboard, send)
-                RailKey(Escape, send)
-                RailModifierKey(KeyBarModifier.Ctrl, ctrl)
-                RailKey(ShiftTab, send)
-                RailKey(Enter, send)
-                RailKey(Interrupt, send)
-                RailKey(KeyBarAction.Char("/"), send)
-                RailModifierKey(KeyBarModifier.Alt, alt)
-                RailMore(ctx, send, cover = false)
-                if (tall) RailKey(Backspace, send, repeat = true)
-                for (arrow in Arrows) RailKey(arrow, send, repeat = true)
+            if (maxHeight < 44.dp) return@BoxWithConstraints
+            val tall = maxHeight >= DedicatedPadHeight
+            val menuOnly = maxHeight < RailPitch * 2
+            Column(Modifier.fillMaxHeight().padding(horizontal = 4.dp)) {
+                if (!menuOnly) {
+                    Column(
+                        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                            .padding(top = 5.dp, bottom = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (action in RailCore) when (action) {
+                            Ctrl -> RailModifierKey(KeyBarModifier.Ctrl, ctrl)
+                            Alt -> RailModifierKey(KeyBarModifier.Alt, alt)
+                            else -> RailKey(action, send)
+                        }
+                        if (!tall) for (arrow in Arrows) RailKey(arrow, send, repeat = true)
+                    }
+                }
+                RailMore(
+                    send, ctx.onEdit, cover = false, pitch = minOf(RailPitch, this@BoxWithConstraints.maxHeight),
+                    hiddenKeys = if (menuOnly) RailCore + Arrows else emptyList(),
+                    hasBackspace = tall,
+                )
             }
         }
     }
 
     @Composable
+    override fun InputLeading(ctx: KeyBarContext) {
+        val state = ctx.shared.get(this, ::RailOverlayState)
+        if (!state.menuInInput) return
+        val ctrl = rememberRailLatch(ctx, KeyBarModifier.Ctrl, ownLatch = false)
+        val alt = if (ctx.wide) rememberRailLatch(ctx, KeyBarModifier.Alt, ownLatch = false) else null
+        val hiddenKeys = if (ctx.wide) RailCore + Arrows else CoverCaps + listOf(Ctrl, Enter)
+        RailMore(railSender(ctx, ctrl, alt), ctx.onEdit, cover = !ctx.wide, pitch = 44.dp, hiddenKeys = hiddenKeys, round = true)
+    }
+
+    @Composable
     override fun BoxScope.TerminalOverlay(ctx: KeyBarContext) {
-        if (ctx.wide) return
-        val state = ctx.shared.get(RailKeyBar) { RailOverlayState() }
+        val state = ctx.shared.get(this@RailKeyBar, ::RailOverlayState)
+        val ctrl = rememberRailLatch(ctx, KeyBarModifier.Ctrl, ownLatch = !ctx.wide)
+        val alt = if (ctx.wide) rememberRailLatch(ctx, KeyBarModifier.Alt, ownLatch = false) else null
+        val send = railSender(ctx, ctrl, alt)
         var corner by state.corner
-        val ctrl = rememberRailLatch(ctx.c.ctrlLatched)
-        val send = railSender(ctx, ctrl)
         val density = LocalDensity.current
         val gestureTarget = LocalListGestureTarget.current
         BoxWithConstraints(Modifier.matchParentSize().clipToBounds(), contentAlignment = AbsoluteAlignment.TopLeft) {
-            val compact = maxHeight < 124.dp && maxWidth >= 322.dp
-            val panelWidth = if (compact) 311.dp else 158.dp
-            val panelHeight = if (compact) 56.dp else 107.dp
+            val menuInInput = maxHeight < 44.dp
+            SideEffect { state.menuInInput = menuInInput }
+            if (menuInInput) return@BoxWithConstraints
+            if (ctx.wide) {
+                if (maxHeight >= DedicatedPadHeight) RailDirectionPad(Modifier.align(Alignment.BottomEnd).padding(6.dp), send)
+                return@BoxWithConstraints
+            }
+            val fit = coverRailFit(maxWidth, maxHeight)
+            val stacked = fit == CoverRailFit.Stacked
+            val showCaps = fit != CoverRailFit.Compact
+            val pitchBudget = ((maxWidth - 6.dp) / 3).coerceAtLeast(0.dp)
+            val capPitch = minOf(RailPitch, maxHeight, pitchBudget)
+            val stickPitch = minOf(JoystickPitch, maxHeight, pitchBudget)
+            val panelWidth = when (fit) {
+                CoverRailFit.Stacked -> capPitch * 2 + stickPitch + 6.dp
+                CoverRailFit.Inline -> capPitch * 5 + stickPitch + 15.dp
+                CoverRailFit.Compact -> capPitch * 2 + stickPitch + 6.dp
+            }
+            val panelHeight = if (stacked) capPitch + stickPitch + 3.dp else stickPitch
             val paddingX = minOf(10.dp, ((maxWidth - panelWidth) / 2).coerceAtLeast(0.dp))
             val paddingY = minOf(7.dp, ((maxHeight - panelHeight) / 2).coerceAtLeast(0.dp))
             val low = with(density) { Offset(paddingX.toPx(), paddingY.toPx()) }
@@ -200,19 +258,68 @@ internal object RailKeyBar : KeyBarLayoutSpec {
                 }
             }
             val caps: @Composable () -> Unit = {
-                for (action in CoverCaps) RailKey(action, send, cover = true)
+                for (action in CoverCaps) RailKey(action, send, cover = true, pitch = capPitch)
             }
             val stick: @Composable () -> Unit = {
-                RailMore(ctx, send, cover = true)
-                RailGrip(corner, gripping, grip) { corner = it }
-                RailJoystick(ctrl, send)
+                RailMore(send, ctx.onEdit, cover = true, pitch = capPitch, hiddenKeys = if (showCaps) emptyList() else CoverCaps)
+                RailGrip(corner, gripping, grip, capPitch) { corner = it }
+                RailJoystick(ctrl, send, stickPitch)
             }
-            if (compact) {
-                Row(modifier, Arrangement.spacedBy(3.dp), Alignment.Bottom) { caps(); stick() }
-            } else {
+            if (stacked) {
                 Column(modifier, Arrangement.spacedBy(3.dp), Alignment.End) {
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) { caps() }
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.Bottom) { stick() }
+                }
+            } else {
+                Row(modifier, Arrangement.spacedBy(3.dp), Alignment.Bottom) {
+                    if (showCaps) caps()
+                    stick()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RailKeyBarPreview(wide: Boolean, modifier: Modifier = Modifier) {
+    val more = stringResource(R.string.kb_more_keys)
+    if (wide) {
+        Row(modifier.background(K.canvas).padding(6.dp), horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.Bottom) {
+            RailDirectionPad(Modifier.padding(end = 6.dp), null)
+            Column(Modifier.width(48.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (action in RailCore) RailKey(action, null, pitch = 32.dp)
+                RailTile("", more, icon = Icons.Default.MoreHoriz, pitch = 32.dp, onTap = null)
+            }
+        }
+    } else {
+        Column(modifier.background(K.canvas).padding(6.dp), horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                for (action in CoverCaps) RailKey(action, null, cover = true)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.Bottom) {
+                RailTile("", more, Icons.Default.MoreHoriz, cover = true, onTap = null)
+                RailTile("", stringResource(R.string.kbd_grip), Icons.Default.DragHandle, cover = true, onTap = null)
+                RailTile("", stringResource(R.string.kbd_joystick), Icons.Default.OpenWith, cover = true,
+                    pitch = JoystickPitch, onTap = null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RailDirectionPad(modifier: Modifier, send: ((KeyBarAction) -> Unit)?) {
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier.clip(shape).background(K.chrome).border(1.dp, K.border, shape).padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        for (row in PadRows) {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (action in row) {
+                    if (action == null) Spacer(Modifier.size(44.dp))
+                    else RailKey(action, send, cover = true, repeat = action == Backspace || action in Arrows, pitch = 44.dp)
                 }
             }
         }
@@ -228,6 +335,7 @@ private enum class RailCorner(val right: Boolean, val bottom: Boolean, val label
 
 private class RailOverlayState {
     val corner = mutableStateOf(RailCorner.BottomRight)
+    var menuInInput by mutableStateOf(false)
 }
 
 private class RailLatch(val flow: MutableStateFlow<Boolean>) {
@@ -260,10 +368,16 @@ private class RailLatch(val flow: MutableStateFlow<Boolean>) {
 }
 
 @Composable
-private fun rememberRailLatch(flow: MutableStateFlow<Boolean>): RailLatch {
-    val latch = remember(flow) { RailLatch(flow) }
-    LaunchedEffect(latch) { flow.collect { if (!it) latch.rearm() } }
-    DisposableEffect(latch) { onDispose { latch.unlock() } }
+private fun rememberRailLatch(ctx: KeyBarContext, modifier: KeyBarModifier, ownLatch: Boolean = true): RailLatch {
+    val flow = when (modifier) {
+        KeyBarModifier.Ctrl -> ctx.c.ctrlLatched
+        KeyBarModifier.Alt -> ctx.c.altLatched
+    }
+    val latch = ctx.shared.get(flow) { RailLatch(flow) }
+    if (ownLatch) {
+        LaunchedEffect(latch) { flow.collect { if (!it) latch.rearm() } }
+        DisposableEffect(latch) { onDispose { latch.unlock() } }
+    }
     return latch
 }
 
@@ -271,10 +385,15 @@ private fun rememberRailLatch(flow: MutableStateFlow<Boolean>): RailLatch {
 private fun railSender(ctx: KeyBarContext, ctrl: RailLatch, alt: RailLatch? = null): (KeyBarAction) -> Unit {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val keyboard = LocalSoftwareKeyboardController.current
     return { action ->
         haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
-        if (alt != null && action is KeyBarAction.Latch && action.modifier == KeyBarModifier.Alt) alt.toggle()
-        else ctx.c.dispatchKeyBarAction(action, context, ctx.onAttachImage, ctx.toast)
+        when {
+            action == Keyboard -> if (ctx.ime) keyboard?.hide() else ctx.onRequestInputFocus()
+            action == Ctrl -> ctrl.toggle()
+            action == Alt && alt != null -> alt.toggle()
+            else -> ctx.c.dispatchKeyBarAction(action, context, ctx.onAttachImage, ctx.toast)
+        }
         ctrl.rearm()
         alt?.rearm()
     }
@@ -307,7 +426,13 @@ private fun latchStatus(active: Boolean, locked: Boolean): String = stringResour
 )
 
 @Composable
-private fun RailKey(action: KeyBarAction, send: (KeyBarAction) -> Unit, cover: Boolean = false, repeat: Boolean = false) {
+private fun RailKey(
+    action: KeyBarAction,
+    send: ((KeyBarAction) -> Unit)?,
+    cover: Boolean = false,
+    repeat: Boolean = false,
+    pitch: Dp = RailPitch,
+) {
     RailTile(
         label = actionName(action, compact = true),
         description = actionName(action),
@@ -319,42 +444,89 @@ private fun RailKey(action: KeyBarAction, send: (KeyBarAction) -> Unit, cover: B
         },
         cover = cover,
         repeat = repeat,
-        onTap = { send(action) },
+        pitch = pitch,
+        onTap = send?.let { { it(action) } },
     )
 }
 
 @Composable
-private fun RailMore(ctx: KeyBarContext, send: (KeyBarAction) -> Unit, cover: Boolean) {
+private fun RailMore(
+    send: (KeyBarAction) -> Unit, onEdit: () -> Unit, cover: Boolean, pitch: Dp,
+    hiddenKeys: List<KeyBarAction> = emptyList(), hasBackspace: Boolean = false, round: Boolean = cover,
+) {
     var open by remember { mutableStateOf(false) }
-    Box {
-        RailTile(
-            label = "",
-            description = stringResource(R.string.kb_more_keys),
-            icon = Icons.Default.MoreHoriz,
-            cover = cover,
-            onTap = { open = true },
-        )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = K.popover) {
+    val title = stringResource(R.string.kb_more_keys)
+    RailTile("", title, icon = Icons.Default.MoreHoriz, cover = round, pitch = pitch, onTap = { open = true })
+    if (!open) return
+    val keys = remember(cover, hiddenKeys, hasBackspace) {
+        buildList {
+            hiddenKeys.filterTo(this) { it != Keyboard }
             if (cover) {
-                DropdownMenuItem(text = { Text(actionName(Keyboard)) }, onClick = { open = false; send(Keyboard) })
+                add(Alt)
+                addAll(Arrows)
             }
-            for (action in Shortcuts) {
-                DropdownMenuItem(text = { Text(actionName(action)) }, onClick = { open = false; send(action) })
+            if (!hasBackspace) add(Backspace)
+        }
+    }
+    val choose: (KeyBarAction) -> Unit = { action -> open = false; send(action) }
+    ThreadSheet(onDismiss = { open = false }, title = title) {
+        if (keys.isNotEmpty()) {
+            RailShortcutGroup(R.string.kbd_keys, keys, choose)
+            ThreadSheetDivider()
+        }
+        RailShortcutGroup(R.string.kbd_control, ControlShortcuts, choose)
+        ThreadSheetDivider()
+        RailShortcutGroup(R.string.kbd_navigation, NavigationShortcuts, choose)
+        ThreadSheetDivider()
+        RailShortcutGroup(
+            R.string.kbd_terminal_actions,
+            if (cover || Keyboard in hiddenKeys) listOf(Keyboard, Image) else listOf(Image),
+            choose,
+        )
+        ThreadSheetDivider()
+        ThreadSheetRow(stringResource(R.string.kb_edit), Icons.Default.Keyboard) {
+            open = false
+            onEdit()
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RailShortcutGroup(label: Int, actions: List<KeyBarAction>, choose: (KeyBarAction) -> Unit) {
+    Text(
+        stringResource(label), color = K.muted, fontSize = 13.sp,
+        modifier = Modifier.padding(start = 16.dp, top = 7.dp, bottom = 3.dp).semantics { heading() },
+    )
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        for (action in actions) {
+            val name = actionName(action)
+            Box(
+                Modifier.widthIn(min = 48.dp).height(RailPitch).clip(RoundedCornerShape(8.dp)).background(K.raised)
+                    .keepClickable(onClick = { choose(action) }).semantics { contentDescription = name }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(actionName(action, compact = true), color = K.fg, fontFamily = Mono, fontSize = 13.sp,
+                    modifier = Modifier.clearAndSetSemantics {})
             }
-            DropdownMenuItem(text = { Text(stringResource(R.string.kb_edit)) }, onClick = { open = false; ctx.onEdit() })
         }
     }
 }
 
 @Composable
-private fun RailGrip(corner: RailCorner, pressed: Boolean, drag: Modifier, onMove: (RailCorner) -> Unit) {
+private fun RailGrip(corner: RailCorner, pressed: Boolean, drag: Modifier, pitch: Dp, onMove: (RailCorner) -> Unit) {
     val description = stringResource(R.string.kbd_grip)
     val location = stringResource(corner.label)
     val moves = RailCorner.entries.filter { it != corner }.map { target ->
         CustomAccessibilityAction(stringResource(target.label)) { onMove(target); true }
     }
     Box(
-        Modifier.size(48.dp).railFace(CircleShape, cover = true, pressed = pressed).then(drag).semantics {
+        Modifier.size(pitch).railFace(CircleShape, cover = true, pressed = pressed).then(drag).semantics {
             contentDescription = description
             stateDescription = location
             customActions = moves
@@ -376,17 +548,18 @@ private fun RailTile(
     locked: Boolean = false,
     status: String? = null,
     onLong: (() -> Unit)? = null,
-    onTap: () -> Unit,
+    pitch: Dp = RailPitch,
+    onTap: (() -> Unit)?,
 ) {
     var pressed by remember { mutableStateOf(false) }
     val tap by rememberUpdatedState(onTap)
     val face = if (cover) CircleShape else RoundedCornerShape(11.dp)
-    val size = if (cover) Modifier.size(48.dp) else Modifier.fillMaxWidth().height(48.dp)
+    val size = if (cover) Modifier.size(pitch) else Modifier.fillMaxWidth().height(pitch)
     val longLabel = if (onLong != null) stringResource(R.string.kbd_hold_modifier) else null
-    val interaction = if (repeat) {
+    val interaction = if (onTap == null) Modifier else if (repeat) {
         Modifier.semantics {
             role = Role.Button
-            onClick { tap(); true }
+            onClick { tap?.invoke(); true }
         }.pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown()
@@ -402,11 +575,11 @@ private fun RailTile(
                         if (ended) {
                             if (up != null) {
                                 up.consume()
-                                if (!repeated) tap()
+                                if (!repeated) tap?.invoke()
                             }
                             break
                         }
-                        tap()
+                        tap?.invoke()
                         repeated = true
                         delay = RepeatMillis
                     }
@@ -417,7 +590,9 @@ private fun RailTile(
         }
     } else Modifier.keepClickable(longLabel = longLabel, onLong = onLong, onClick = onTap)
     Box(
-        size.railFace(face, cover, pressed, active, locked).then(interaction).semantics {
+        size.railFace(face, cover, pressed, active, locked)
+            .then(if (cover && onTap != null) Modifier.claimPadKey() else Modifier)
+            .then(interaction).semantics {
             contentDescription = description
             if (status != null) stateDescription = status
         },
@@ -432,7 +607,7 @@ private fun RailTile(
 }
 
 @Composable
-private fun RailJoystick(ctrl: RailLatch, send: (KeyBarAction) -> Unit) {
+private fun RailJoystick(ctrl: RailLatch, send: (KeyBarAction) -> Unit, pitch: Dp) {
     val active by ctrl.flow.collectAsState()
     val gestureTarget = LocalListGestureTarget.current
     val status = latchStatus(active, ctrl.locked)
@@ -448,7 +623,7 @@ private fun RailJoystick(ctrl: RailLatch, send: (KeyBarAction) -> Unit) {
     var pressed by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf<KeyBarAction.Named?>(null) }
     Box(
-        Modifier.size(56.dp).railFace(CircleShape, cover = true, pressed = pressed, active = active, locked = ctrl.locked)
+        Modifier.size(pitch).railFace(CircleShape, cover = true, pressed = pressed, active = active, locked = ctrl.locked)
             .semantics {
                 role = Role.Button
                 contentDescription = description

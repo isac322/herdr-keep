@@ -8,7 +8,7 @@
     <string name="sb_clear_filter">Clear filter</string>
     <string name="sb_add_project">Add project</string>
     <string name="sb_adding_project">Adding project…</string>
-    <string name="sb_project_added">Project added</string>
+    <string name="sb_project_added">Added %1$s</string>
     <string name="sb_project_renamed">Project renamed</string>
     <string name="sb_new_thread">New thread</string>
     <string name="sb_new_thread_in">New thread in %1$s</string>
@@ -37,7 +37,7 @@
     <string name="sb_project_home_named">%1$s · Project Home</string>
     <string name="sb_expand_project">Expand %1$s</string>
     <string name="sb_collapse_project">Collapse %1$s</string>
-    <string name="sb_project_actions">Project actions</string>
+    <string name="sb_project_actions_named">Actions for %1$s</string>
     <string name="sb_rename_project">Rename project</string>
     <string name="sb_host_count">%1$d hosts</string>
     <string name="sb_checkout_count">%1$d checkouts</string>
@@ -161,6 +161,7 @@
     <string name="sb_time_clock_24">%1$02d:%2$02d</string>
     <string name="sb_sidebar_expand">Expand sidebar</string>
     <string name="sb_sidebar_collapse">Collapse sidebar</string>
+    <string name="sb_folded_thread_number">Thread %1$d in this project</string>
     <string name="sb_sidebar_toggle_count">%1$s · %2$d threads</string>
     <string name="sb_sidebar_nothing">Nothing needs you</string>
     <string name="sb_sidebar_shelf_count">%1$s · %2$d</string>

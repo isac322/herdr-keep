@@ -191,8 +191,7 @@ class Alerts(private val ctx: Context) {
 
     fun update(sessions: List<Session>, alertOnDone: Boolean, visible: String?, strings: Context = ctx) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
-        val allowed = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
+        val allowed = nm.areNotificationsEnabled()
         for (s in sessions) {
             val prev = seen[s.key]
             val now = s.needsYou to s.lastTurn

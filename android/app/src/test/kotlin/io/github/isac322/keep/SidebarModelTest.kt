@@ -96,10 +96,32 @@ class SidebarModelTest {
         assertEquals(listOf("title", "project", "branch", "agent", "machine"), matches.map { it.session.tabId })
     }
 
+    @Test
+    fun foldedThreadsWithTheSameProjectMarkKeepDistinctNumbersAcrossActivityReordering() {
+        fun row(id: String, project: String, created: Long, core: String = "core-a", shelf: Shelf = Shelf.Active) =
+            SidebarRow(thread(id, shelf, core = core).copy(createdAt = created), null, project, id, "")
+        val first = row("first", "Keep", 1)
+        val second = row("second", "keep", 2, "core-b", Shelf.Pinned)
+        val other = row("other", "Tools", 0)
+        val expected = mapOf(first.session.key to 1, second.session.key to 2)
+        assertEquals(expected, foldedThreadNumbers(listOf(second, other, first)))
+        assertEquals(expected, foldedThreadNumbers(listOf(first, second.copy(session = second.session.copy(working = true)), other)))
+    }
+
     private fun checkout(id: String, core: String, folder: String) = Project(id, id, folder, null, core, machineName = "Test host")
     private fun git(folder: String, remote: String? = null, common: String = "$folder/.git") = GitInfo(
         folder, folder, folder, common, "main", true, false, remote, remote,
     )
+
+    @Test
+    fun registeredProjectWithoutThreadsRemainsAvailableInProjectGrouping() {
+        val empty = checkout("empty", "core-a", "/test/empty")
+        val catalog = buildProjectCatalog(HubState(projects = listOf(empty)), "repository")
+        val project = catalog.projects.single()
+        assertEquals(listOf(empty), project.bindings)
+        assertEquals(project.key, catalog.aliases["project:core-a:empty"])
+        assertTrue(catalog.projectKeyBySession.isEmpty())
+    }
 
     @Test
     fun repositoryPathAlsoMergesRemoteIdentityButSeparateIsCoreScoped() {

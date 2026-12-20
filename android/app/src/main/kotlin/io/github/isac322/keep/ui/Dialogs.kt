@@ -1,16 +1,19 @@
 package io.github.isac322.keep.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Check
@@ -157,8 +160,14 @@ internal fun customSnooze(text: String, now: ZonedDateTime): Long? {
         return now.toInstant().toEpochMilli() + (minutes.coerceIn(1.0, 43_200.0) * 60_000).toLong()
     }
     val time = parseClock(value.takeIf(customClock::matches) ?: return null) ?: return null
-    val target = now.toLocalDate().atTime(time).atZone(now.zone)
-    return (if (target.isAfter(now)) target else target.plusDays(1)).toInstant().toEpochMilli()
+    val date = now.toLocalDate()
+    val today = date.atTime(time).atZone(now.zone)
+    val target = when {
+        today.isAfter(now) -> today
+        today.withLaterOffsetAtOverlap().isAfter(now) -> today.withLaterOffsetAtOverlap()
+        else -> date.plusDays(1).atTime(time).atZone(now.zone)
+    }
+    return target.toInstant().toEpochMilli()
 }
 
 @Composable
@@ -175,11 +184,13 @@ fun SnoozeSheet(
         snoozePresets(presets, nowMs, zone).partition { it.afterMinutes != null }
     }
     val context = LocalContext.current
-    val locale = context.resources.configuration.locales[0]
+    val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
     val field = rememberTextFieldState()
+    val value = field.text.toString()
     var invalidFor by remember { mutableStateOf<String?>(null) }
-    val invalid = invalidFor == field.text.toString()
-    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), menu = "snooze") {
+    val invalid = invalidFor == value
+    val preview = remember(value, now) { customSnooze(value, now) }
+    ThreadSheet(onDismiss, stringResource(R.string.sb_snooze_until), menu = "snooze", form = true) {
         val presetRows: @Composable (List<SnoozePreset>, Int) -> Unit = { options, firstIndex ->
             options.forEachIndexed { index, option ->
                 val target = Instant.ofEpochMilli(option.untilMs).atZone(now.zone)
@@ -203,44 +214,70 @@ fun SnoozeSheet(
                     target.dayOfWeek == DayOfWeek.MONDAY && days in 2L..7L -> stringResource(R.string.sb_snooze_next_week)
                     else -> target.dayOfWeek.getDisplayName(JavaTextStyle.FULL, locale)
                 }
-                val clock = formatClock(context, option.untilMs, timestampFormat, now.zone)
-                val sub = if (days == 0L) clock else stringResource(R.string.sb_snooze_day_time,
-                    target.dayOfWeek.getDisplayName(JavaTextStyle.SHORT, locale), clock)
+                val sub = snoozeTargetLabel(context, option.untilMs, timestampFormat, now, locale)
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button) {
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
                         threadSheetPick("snooze", if (minutes == null) "at" else "after", firstIndex + index)
                         val current = System.currentTimeMillis()
                         if (option.afterMinutes != null) onPick(current + option.afterMinutes * 60_000)
                         else if (option.untilMs > current) onPick(option.untilMs)
-                    }.padding(horizontal = 16.dp),
+                    }.padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     MenuIcon(Icons.Default.Alarm)
-                    Text(label, color = K.fg, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                    Text(sub, color = K.muted, fontSize = 13.sp)
+                    Column(Modifier.weight(1f)) {
+                        Text(label, color = K.fg, fontSize = 15.sp)
+                        Text(sub, color = K.muted, fontSize = 13.sp)
+                    }
                 }
             }
         }
         ThreadSheetGroups(
             ThreadSheetGroup(1) { index ->
-                Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Bottom) {
-                    KField(field, stringResource(R.string.sb_snooze_custom), modifier = Modifier.weight(1f),
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KField(field, stringResource(R.string.sb_snooze_custom),
                         placeholder = stringResource(R.string.sb_snooze_placeholder), invalid = invalid)
+                    Text(stringResource(R.string.flow_snooze_hint), color = K.muted, fontSize = 13.sp)
+                    if (invalid) FlowError(stringResource(R.string.sb_snooze_invalid))
+                    else if (preview != null) Text(
+                        stringResource(R.string.flow_snooze_preview, snoozeTargetLabel(context, preview, timestampFormat, now, locale)),
+                        color = K.fg, fontSize = 14.sp,
+                    )
                     KButton(stringResource(R.string.sb_snooze_set), {
-                        threadSheetPick("snooze", "custom", index)
-                        val text = field.text.toString()
-                        val until = customSnooze(text, ZonedDateTime.now())
-                        if (until != null) onPick(until) else invalidFor = text
-                    }, modifier = Modifier.heightIn(min = 44.dp), tone = Tone.Primary, icon = Icons.Default.Alarm)
+                        val input = field.text.toString()
+                        val until = customSnooze(input, ZonedDateTime.now())
+                        if (until != null) {
+                            threadSheetPick("snooze", "custom", index)
+                            onPick(until)
+                        } else invalidFor = input
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), tone = Tone.Primary,
+                        icon = Icons.Default.Alarm, enabled = value.isNotBlank())
                 }
-                if (invalid) Text(stringResource(R.string.sb_snooze_invalid), color = K.error,
-                    modifier = Modifier.padding(horizontal = 16.dp))
             },
             ThreadSheetGroup(after.size) { firstIndex -> presetRows(after, firstIndex) },
             ThreadSheetGroup(at.size) { firstIndex -> presetRows(at, firstIndex) },
         )
+    }
+}
+
+private fun snoozeTargetLabel(
+    context: android.content.Context,
+    untilMs: Long,
+    timestampFormat: String,
+    now: ZonedDateTime,
+    locale: java.util.Locale,
+): String {
+    val target = Instant.ofEpochMilli(untilMs).atZone(now.zone)
+    val clock = formatClock(context, untilMs, timestampFormat, now.zone)
+    val days = ChronoUnit.DAYS.between(now.toLocalDate(), target.toLocalDate())
+    return when (days) {
+        0L -> context.getString(R.string.flow_snooze_today_at, clock)
+        1L -> context.getString(R.string.flow_snooze_tomorrow_at, clock)
+        else -> context.getString(R.string.sb_snooze_day_time,
+            java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
+                .withLocale(locale).format(target), clock)
     }
 }
 
@@ -253,7 +290,7 @@ fun RenameDialog(
 ) {
     val state = remember { TextFieldState(current, TextRange(0, current.length)) }
     val focus = remember { FocusRequester() }
-    ThreadSheet(onDismiss, title, menu = "rename") {
+    ThreadSheet(onDismiss, title, menu = "rename", form = true) {
         LaunchedEffect(Unit) { focus.requestFocus() }
         BasicTextField(
             state = state,
@@ -458,21 +495,23 @@ fun rememberThreadActions(
     }
 }
 
-/** A row of mutually exclusive square segments. */
+/** Mutually exclusive controls which wrap rather than compress their labels. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
-    Row(Modifier.fillMaxWidth().background(K.input)) {
+internal fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: Boolean = true, onSelect: (T) -> Unit) {
+    FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((v, label) in options) {
             val sel = v == selected
-            Column(
-                Modifier.weight(1f).heightIn(min = 44.dp).background(if (sel) K.selected else K.input)
-                    .clickable { onSelect(v) }.semantics { contentDescription = label },
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(label, color = if (sel) K.fg else K.muted, fontSize = 13.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
+            Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).background(if (sel) K.selected else K.input)
+                .border(1.dp, if (sel) K.ring else K.border)
+                .selectable(sel, enabled = enabled, role = Role.RadioButton) { onSelect(v) }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, color = if (sel) K.fg else K.muted, fontSize = 14.sp,
+                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
+                if (sel) Icon(Icons.Default.Check, null, tint = K.ring, modifier = Modifier.size(18.dp))
             }
-            Spacer(Modifier.width(1.dp))
         }
     }
 }

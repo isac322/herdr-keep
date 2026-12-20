@@ -8,9 +8,13 @@ import io.github.isac322.keep.ui.keybar.KeyBarModifier
 import io.github.isac322.keep.ui.keybar.KeyBarNamedKey
 import io.github.isac322.keep.ui.keybar.KeyBarPreset
 import io.github.isac322.keep.ui.keybar.KeyBarSize
+import io.github.isac322.keep.ui.keybar.canSaveOver
+import io.github.isac322.keep.ui.keybar.matchesKeyBarSearch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeyBarConfigTest {
@@ -75,6 +79,43 @@ class KeyBarConfigTest {
             KeyBarKey("5", KeyBarAction.App(KeyBarAppAction.Keyboard), size = KeyBarSize.M),
         ))
         assertEquals(custom, KeyBarConfig.decode(custom.encode()))
+    }
+
+    @Test
+    fun editorSavesOnlyChangedConfigsThatRoundTripWithoutLosingKeys() {
+        val saved = KeyBarConfig.default
+        val keys = List(KeyBarConfig.MAX_KEYS) { KeyBarKey("$it", KeyBarAction.Named(KeyBarNamedKey.Tab)) }
+
+        assertFalse(saved.copy().canSaveOver(saved))
+        val valid = listOf(saved.copy(rows = 2), saved.copy(keys = emptyList()), saved.copy(keys = keys))
+        for (draft in valid) {
+            assertTrue(draft.canSaveOver(saved))
+            assertEquals(draft, KeyBarConfig.decode(draft.encode()))
+        }
+
+        val invalid = listOf(
+            saved.copy(version = KeyBarConfig.VERSION + 1),
+            saved.copy(rows = 3),
+            saved.copy(keys = keys + KeyBarKey("one-too-many", KeyBarAction.Named(KeyBarNamedKey.Enter))),
+            saved.copy(keys = listOf(keys.first(), keys.first().copy(action = KeyBarAction.Named(KeyBarNamedKey.Enter)))),
+            saved.copy(keys = listOf(KeyBarKey("snippet", KeyBarAction.Text("first\nsecond")))),
+            saved.copy(keys = listOf(KeyBarKey("chord", KeyBarAction.Char("한", ctrl = true)))),
+        )
+        for (draft in invalid) assertFalse(draft.canSaveOver(saved))
+    }
+
+    @Test
+    fun namedKeySearchFindsLocalizedNamesCompactLabelsAndKeyboardAliases() {
+        with(KeyBarNamedKey.PageDown) {
+            for (query in listOf("  pgDN ", "page-down", "page down", "페이지 아래", "페이지아래로")) {
+                assertTrue(query, matchesKeyBarSearch(query, "페이지 아래로", "PgDn"))
+            }
+            assertFalse(matchesKeyBarSearch("Page Up", "페이지 아래로", "PgDn"))
+            assertFalse(matchesKeyBarSearch("Paste", "페이지 아래로", "PgDn"))
+        }
+        assertTrue(KeyBarNamedKey.Enter.matchesKeyBarSearch("Return", "Enter", "Enter"))
+        assertTrue(KeyBarNamedKey.Left.matchesKeyBarSearch("←", "왼쪽 화살표", "←"))
+        assertFalse(KeyBarNamedKey.Right.matchesKeyBarSearch("←", "오른쪽 화살표", "→"))
     }
 
     private fun decode(value: String): KeyBarConfig = KeyBarConfig.decode(Json.parseToJsonElement(value))

@@ -67,4 +67,18 @@ class SnoozePresetTest {
         assertEquals(ms("2026-03-29T23:30:00Z"), customSnooze("01:30", now))
         assertNull(customSnooze("24:90", now))
     }
+
+    @Test
+    fun customClockUsesRequestedWallTimeTomorrowAfterSpringGap() {
+        val paris = ZoneId.of("Europe/Paris")
+        val now = ZonedDateTime.of(2026, 3, 29, 4, 0, 0, 0, paris)
+        assertEquals(ms("2026-03-30T00:30:00Z"), customSnooze("02:30", now))
+    }
+
+    @Test
+    fun customClockUsesStillUpcomingOccurrenceWhenClocksFallBack() {
+        val paris = ZoneId.of("Europe/Paris")
+        val now = Instant.parse("2026-10-25T00:45:00Z").atZone(paris)
+        assertEquals(ms("2026-10-25T01:30:00Z"), customSnooze("02:30", now))
+    }
 }

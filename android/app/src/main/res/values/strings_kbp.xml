@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="kbp_shortcuts">Shortcuts</string>
+    <string name="kbp_open_input">Open terminal input and keyboard</string>
+    <string name="kbp_close_input">Hide terminal input and keyboard</string>
     <string name="kbp_close_shortcuts">Close shortcuts</string>
     <string name="kbp_pad">Direction pad</string>
     <string name="kbp_show_pad">Show direction pad</string>

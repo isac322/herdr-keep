@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
@@ -240,15 +241,16 @@ private fun KeyBarOverflow(
                         modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                     )
                 } else {
-                    val columns = (width.value / 80f).toInt().coerceIn(1, 5)
+                    val tileWidth = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                    val columns = ((width - 8.dp) / tileWidth).toInt().coerceIn(1, 3)
                     val send = onKey.takeIf { expanded }
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
                         for (start in keys.indices step columns) {
-                            Row(Modifier.fillMaxWidth().height(48.dp)) {
+                            Row(Modifier.fillMaxWidth()) {
                                 for (column in 0 until columns) {
                                     val i = start + column
                                     if (i < keys.size) key(keys[i].id) {
-                                        ShortcutTile(keys[i], Modifier.weight(1f), ctrl, alt, send)
+                                        ShortcutTile(keys[i], Modifier.weight(1f), ctrl, alt, send, inOverflow = true)
                                     } else Spacer(Modifier.weight(1f))
                                 }
                             }
@@ -281,7 +283,14 @@ private object KeyBarPopupPosition : PopupPositionProvider {
 }
 
 @Composable
-private fun ShortcutTile(key: KeyBarKey, modifier: Modifier, ctrl: Boolean, alt: Boolean, onKey: ((KeyBarAction) -> Unit)?) {
+private fun ShortcutTile(
+    key: KeyBarKey,
+    modifier: Modifier,
+    ctrl: Boolean,
+    alt: Boolean,
+    onKey: ((KeyBarAction) -> Unit)?,
+    inOverflow: Boolean = false,
+) {
     val action = key.action
     val active = when ((action as? KeyBarAction.Latch)?.modifier) {
         KeyBarModifier.Ctrl -> ctrl
@@ -289,17 +298,18 @@ private fun ShortcutTile(key: KeyBarKey, modifier: Modifier, ctrl: Boolean, alt:
         null -> null
     }
     val description = actionName(action)
-    val label = key.label ?: actionName(action, compact = true)
+    val label = key.label ?: if (inOverflow && action !is KeyBarAction.Text) description else actionName(action, compact = true)
     KeyTile(
         label = label,
         description = if (key.label != null || action is KeyBarAction.Text) {
             stringResource(R.string.kb_labeled_action, label, description)
         } else description,
-        icon = if (key.label == null) action.icon() else null,
+        icon = if (key.label == null && !inOverflow) action.icon() else null,
         modifier = modifier,
         active = active == true,
         status = active?.let { stringResource(if (it) R.string.kb_latched else R.string.kb_unlatched) },
         onClick = onKey?.let { send -> { send(action) } },
+        wrapLabel = inOverflow,
     )
 }
 
@@ -313,6 +323,7 @@ private fun KeyTile(
     status: String? = null,
     onClick: (() -> Unit)?,
     onLongClick: (() -> Unit)? = null,
+    wrapLabel: Boolean = false,
 ) {
     val interaction = if (onClick == null) Modifier else Modifier.keepClickable(
         onClick = onClick, onLong = onLongClick, downHaptic = HapticFeedbackType.VirtualKey,
@@ -323,9 +334,12 @@ private fun KeyTile(
         if (status != null) stateDescription = status
     }) {
         val shape = RoundedCornerShape(8.dp)
-        var face = Modifier.fillMaxSize().padding(2.dp).background(if (active) K.selected else K.raised, shape)
+        var face = Modifier.padding(2.dp).background(if (active) K.selected else K.raised, shape)
         if (active) face = face.border(1.dp, K.ring, shape)
-        Box(face.clipToBounds(), contentAlignment = Alignment.Center) {
+        val faceSize = if (wrapLabel) {
+            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 6.dp, vertical = 8.dp)
+        } else Modifier.fillMaxSize()
+        Box(face.then(faceSize).clipToBounds(), contentAlignment = Alignment.Center) {
             if (icon != null) {
                 Icon(icon, null, tint = K.fg, modifier = Modifier.size(20.dp))
             } else {
@@ -334,8 +348,12 @@ private fun KeyTile(
                     color = if (active) K.accentText else K.fg,
                     fontFamily = Mono,
                     fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    autoSize = if (wrapLabel) null else androidx.compose.foundation.text.TextAutoSize.StepBased(
+                        minFontSize = 8.sp, maxFontSize = 14.sp, stepSize = 0.5.sp,
+                    ),
+                    maxLines = if (wrapLabel) Int.MAX_VALUE else 1,
+                    overflow = if (wrapLabel) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier.clearAndSetSemantics {},
                 )
             }

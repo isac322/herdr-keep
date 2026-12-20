@@ -2,6 +2,8 @@ package io.github.isac322.keep.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -115,6 +117,9 @@ private class KeepPalette(
         surfaceVariant = raised,
         onSurfaceVariant = muted,
         surfaceTint = accent,
+        inverseSurface = fg,
+        inverseOnSurface = canvas,
+        inversePrimary = if (isLight) Color(0xFFA8CCFF) else Color(0xFF1248AB),
         surfaceContainer = chrome,
         surfaceContainerHigh = popover,
         surfaceContainerHighest = raised,
@@ -127,17 +132,18 @@ private class KeepPalette(
         errorContainer = errorSurface,
         onErrorContainer = error,
     )
-    private val base = TextStyle(color = fg)
+    // Material supplies the content color for each surface, including inverse snackbars.
+    private val base = TextStyle.Default
     val typography = Typography(
         titleLarge = base.copy(fontSize = 20.sp, fontWeight = FontWeight.SemiBold),
         titleMedium = base.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
         titleSmall = base.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
         bodyLarge = base.copy(fontSize = 15.sp),
         bodyMedium = base.copy(fontSize = 14.sp),
-        bodySmall = base.copy(fontSize = 12.sp, color = muted),
+        bodySmall = base.copy(fontSize = 12.sp),
         labelLarge = base.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
         labelMedium = base.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-        labelSmall = base.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium, color = muted),
+        labelSmall = base.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
     )
 }
 
@@ -149,21 +155,21 @@ private val DarkPalette = KeepPalette(
     popover = Color(0xFF171717),
     raised = Color(0xFF222222),
     hover = Color(0xFF252525),
-    selected = Color(0x0FFFFFFF),
-    border = Color(0x12FFFFFF),
+    selected = Color(0xFF1B3556),
+    border = Color(0xFF444B55),
     input = Color(0xFF171717),
     fg = Color(0xFFFAFAFA),
     muted = Color(0xFFACACAC),
-    dim = Color(0xFF8F8F8F),
-    accent = Color(0xFF3276F2),
-    accentText = Color(0xFFACACAC),
-    ring = Color(0xFF3276F2),
+    dim = Color(0xFFA5B1C0),
+    accent = Color(0xFF2461CD),
+    accentText = Color(0xFFA8CCFF),
+    ring = Color(0xFF80B7FF),
     working = Color(0xFFEAB308),
-    blocked = Color(0xFFF97316),
+    blocked = Color(0xFFFF8C40),
     attentionWord = Color(0xFFFDBA74),
     done = Color(0xFF10B981),
     violet = Color(0xFFC084FC),
-    error = Color(0xFFFF6568),
+    error = Color(0xFFFF9295),
     errorSurface = Color(0xFF3A1518),
     termBg = 0xFF08090B.toInt(),
     termFg = 0xFFF3F4F6.toInt(),
@@ -180,19 +186,19 @@ private val LightPalette = KeepPalette(
     popover = Color(0xFFFFFFFF),
     raised = Color(0xFFF5F5F5),
     hover = Color(0xFFF2F2F2),
-    selected = Color(0x0D000000),
-    border = Color(0x14000000),
+    selected = Color(0xFFDBEAFF),
+    border = Color(0xFFCCD2DB),
     input = Color(0xFFFFFFFF),
     fg = Color(0xFF0A0A0A),
     muted = Color(0xFF525252),
-    dim = Color(0xFF696969),
+    dim = Color(0xFF566273),
     accent = Color(0xFF225BE3),
-    accentText = Color(0xFF525252),
+    accentText = Color(0xFF1248AB),
     ring = Color(0xFF225BE3),
-    working = Color(0xFFA16207),
+    working = Color(0xFF855000),
     blocked = Color(0xFF9A3412),
     attentionWord = Color(0xFF9A3412),
-    done = Color(0xFF147638),
+    done = Color(0xFF106531),
     violet = Color(0xFF7E22CE),
     error = Color(0xFFB91C1C),
     errorSurface = Color(0xFFF6E2E2),
@@ -237,5 +243,7 @@ private val keepShapes = Shapes(
 fun KeepTheme(settings: Settings, content: @Composable () -> Unit) {
     val systemDark = isSystemInDarkTheme()
     SideEffect { K.applyAppearance(settings.appearance, systemDark) }
-    MaterialTheme(colorScheme = K.scheme, shapes = keepShapes, typography = K.typography, content = content)
+    MaterialTheme(colorScheme = K.scheme, shapes = keepShapes, typography = K.typography) {
+        CompositionLocalProvider(LocalContentColor provides K.fg, content = content)
+    }
 }
