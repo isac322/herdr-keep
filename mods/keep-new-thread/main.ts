@@ -40,6 +40,8 @@ import {
   expandMachinePath,
   openNewProjectDialog,
   locKey,
+  isMacPlatform,
+  formatStroke,
   zedIconBtn,
   zedBtn,
   zedInputBar,
@@ -71,7 +73,22 @@ import {
   type UnifiedBinding,
   type UnifiedProject,
 } from "../../src/keep_core.ts";
-import type { KeepCx, ProjectMeta, ResolvedMachineAgent, ViewScope } from "../../src/keep_types.ts";
+import type {
+  AgentDef,
+  KeepCx,
+  NormalizedKey,
+  ProjectMeta,
+  ResolvedMachineAgent,
+  ViewScope,
+} from "../../src/keep_types.ts";
+
+/** One-click agent chips in the footer; Ctrl+1..3 everywhere, plus ⌘1..3 on macOS. */
+const QUICK_AGENT_LIMIT = 3;
+/** Chip floor = 8px padding + 14px icon + 8px padding: the icon never clips. */
+const QUICK_CHIP_MIN_W = 30;
+const QUICK_CHIP_MAX_W = 132;
+/** Base-branch popover shows this many rows before it scrolls. */
+const BASE_VISIBLE_ROWS = 6;
 
 type NewThreadTargetItem = ProjectMeta & {
   key: string;
@@ -99,8 +116,10 @@ export default class KeepNewThread extends View {
   query!: string;
   showAgents!: boolean;
   private agentCursor = "";
-  private openingAgents = false;
-  private cancelAgentReveal?: () => void;
+  private pickerOpening = false;
+  private cancelPickerReveal?: () => void;
+  private baseCursor = 0;
+  private baseQuery = "";
   showMachines!: boolean;
   showBasePicker!: boolean;
   _agentProbeGen!: number;
@@ -120,8 +139,11 @@ export default class KeepNewThread extends View {
   isGit!: boolean;
   searchInput!: InputState;
   branchInput!: InputState;
+  baseInput!: InputState;
   listScroll!: ScrollHandle | null;
   agentPopScroll!: ScrollHandle | null;
+  private launchHeight = 0;
+  basePopScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
   private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
@@ -153,6 +175,7 @@ export default class KeepNewThread extends View {
       this._keepLayoutRequired = true;
       this.listScroll = null;
       this.agentPopScroll = null;
+      this.basePopScroll = null;
       this._agentProbeGen = 0;
       this.agentEntries = [];
       this.agentsProbed = false;
@@ -164,6 +187,7 @@ export default class KeepNewThread extends View {
     this._keepLayoutRequired = false;
     this.listScroll = ScrollHandle.new();
     this.agentPopScroll = ScrollHandle.new();
+    this.basePopScroll = ScrollHandle.new();
     this._submitting = false;
     this._seedGen = 0;
     this._branchGen = 0;
@@ -223,6 +247,20 @@ export default class KeepNewThread extends View {
     });
     this.branchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
+    this.baseInput = trackInputFocus(InputState.new({ placeholder: t("newThread.baseFilterPlaceholder") }));
+    onInputChange(this.baseInput, (_e, c2) => {
+      const next = this.baseInput.value();
+      if (next === this.baseQuery) return;
+      this.baseQuery = next;
+      this.baseCursor = 0;
+      this.basePopScroll?.scroll_to_item(0);
+      c2?.notify?.();
+    });
+    // Enter inside the filter picks the highlighted base; it never launches.
+    this.baseInput.on("submit", (_e, c2) => {
+      if (this.showBasePicker) this.baseKey("enter", c2);
+    });
+
     this.handle = cx.focus_handle();
     setInputFocusTracked(this.searchInput, true);
     this.searchInput.focus();
@@ -244,10 +282,13 @@ export default class KeepNewThread extends View {
     this._scope = null;
     this.searchInput?.release();
     this.branchInput?.release();
+    this.baseInput?.release();
     this.listScroll?.release();
     this.listScroll = null;
     this.agentPopScroll?.release();
     this.agentPopScroll = null;
+    this.basePopScroll?.release();
+    this.basePopScroll = null;
     this.handle?.release();
   }
 
@@ -480,6 +521,7 @@ export default class KeepNewThread extends View {
     if (stale()) return;
     this.isGit = Boolean(gi?.isGit);
     if (!this.isGit) {
+      this.dismissBasePicker();
       this.worktreeMode = "local";
       this.branches = [];
       this.branchesLoading = false;
@@ -561,6 +603,7 @@ export default class KeepNewThread extends View {
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
     const prevMachine = this.machine ?? null;
+    this.dismissBasePicker();
     if (item.isScratch) {
       this.applyTarget(null, { forceScratch: true });
     } else {
@@ -611,6 +654,187 @@ export default class KeepNewThread extends View {
     };
   }
 
+  /**
+   * Footer chips: the last launched agent first, then Claude and Codex, then the
+   * machine's pinned agents. Before the first probe, fall back to the static catalog so
+   * the row never renders empty; every other agent stays reachable via "All agents".
+   */
+  getQuickAgents({ pinned, installed } = this.getLauncherAgentBuckets()): AgentDef[] {
+    const useCatalog = installed.length === 0 && !this.agentsProbed;
+    const recent = String(getRememberedLastAgent() || "").trim();
+    const out: AgentDef[] = [];
+    const seen = new Set<string>();
+    for (const id of [recent, "claude", "codex", ...pinned.map((e) => e.id)]) {
+      if (out.length >= QUICK_AGENT_LIMIT) break;
+      if (!id || id === "shell" || seen.has(id)) continue;
+      seen.add(id);
+      const def = useCatalog ? AGENT_DEFS[id] || null : installed.find((e) => e.id === id) || null;
+      if (def) out.push(def);
+    }
+    return out;
+  }
+
+  /**
+   * Index of the quick chip a key press targets, else -1. Exactly one of Ctrl (any platform) or
+   * ⌘ (macOS) plus a bare digit 1..3; every other chord, including IME/editing Ctrl keys, falls through.
+   */
+  private quickAgentIndex(nk: NormalizedKey): number {
+    const cmd = isMacPlatform() && nk.platform;
+    if (cmd === nk.control || nk.alt || nk.shift || (nk.platform && !cmd)) return -1;
+    if (!/^[1-9]$/.test(nk.key)) return -1;
+    const n = Number(nk.key);
+    return n <= QUICK_AGENT_LIMIT ? n - 1 : -1;
+  }
+
+  /**
+   * Close an open base picker whose toggle went away (async non-git result, project switch, empty
+   * search). Without this Enter/arrows would keep routing into a picker nobody can see.
+   */
+  private dismissBasePicker(): void {
+    if (!this.showBasePicker) return;
+    this.showBasePicker = false;
+    setInputFocusTracked(this.baseInput, false);
+    setInputFocusTracked(this.searchInput, true);
+    this.searchInput?.focus();
+  }
+
+  /** The picker only counts while its worktree base toggle is on screen; otherwise it is dropped. */
+  private basePickerActive(): boolean {
+    const toggleVisible =
+      !this.isScratch && this.isGit && this.worktreeMode === "worktree" && this.getTargetItems().length > 0;
+    if (this.showBasePicker && !toggleVisible) this.dismissBasePicker();
+    return this.showBasePicker;
+  }
+
+  private pickAgent(id: string, cx: Context): void {
+    if (this.showAgents) {
+      this.closeAgents(cx, id);
+      return;
+    }
+    this.agent = id;
+    cx.notify();
+  }
+
+  /** Fade a freshly opened picker in; skipped under `herdr-app check` where no frame follows. */
+  private startPickerReveal(): void {
+    this.cancelPickerReveal?.();
+    this.cancelPickerReveal = undefined;
+    this.pickerOpening = !checking();
+    if (this.pickerOpening) {
+      this.cancelPickerReveal = this._scope?.after(16, () => {
+        this.pickerOpening = false;
+        this.cancelPickerReveal = undefined;
+        this._scope?.notify();
+      });
+    }
+  }
+
+  private baseDefaultRef(): string | null {
+    if (!this.defaultBranch) return null;
+    return (
+      this.branches.find((b) => b.kind === "remote" && b.name === this.defaultBranch)?.ref ||
+      `refs/remotes/${this.defaultBranch}`
+    );
+  }
+
+  activeBaseValue(): string {
+    return this.baseRef || this.baseDefaultRef() || this.defaultBranch || "HEAD";
+  }
+
+  getBaseOptions(): Array<{ id: string; value: string; label: string }> {
+    const nameCounts = new Map<string, number>();
+    for (const b of this.branches) {
+      const n = String(b?.name || "");
+      if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+    }
+    const defRef = this.baseDefaultRef();
+    const all = [
+      ...(this.defaultBranch && defRef ? [{ id: this.defaultBranch, value: defRef, label: this.defaultBranch }] : []),
+      { id: "HEAD", value: "HEAD", label: "HEAD" },
+      ...this.branches
+        .filter((b) => {
+          const n = String(b?.name || "");
+          if (!n || n === "HEAD") return false;
+          return !(this.defaultBranch && n === this.defaultBranch && b.kind === "remote");
+        })
+        .map((b) => {
+          const n = String(b?.name || "");
+          const collides = (nameCounts.get(n) || 0) > 1;
+          return {
+            id: collides ? `${b.kind === "local" ? "local:" : "remote:"}${n}` : n,
+            value: String(b?.ref || n),
+            label: collides ? `${n} (${b.kind === "local" ? "local" : "remote"})` : n,
+          };
+        }),
+    ];
+    const q = (this.baseInput?.value() || "").trim().toLowerCase();
+    return (q ? all.filter((o) => o.label.toLowerCase().includes(q)) : all).slice(0, 50);
+  }
+
+  private openBasePicker(cx: Context): void {
+    this.showMachines = false;
+    if (this.showAgents) {
+      this.cancelPickerReveal?.();
+      this.cancelPickerReveal = undefined;
+      this.showAgents = this.showMoreAgents = false;
+    }
+    this.showBasePicker = true;
+    this.baseQuery = "";
+    this.baseInput.set_value("");
+    const active = this.activeBaseValue();
+    const opts = this.getBaseOptions();
+    this.baseCursor = Math.max(
+      0,
+      opts.findIndex((o) => o.value === active || o.label === active)
+    );
+    this.basePopScroll?.scroll_to_item(this.baseCursor);
+    setInputFocusTracked(this.searchInput, false);
+    setInputFocusTracked(this.branchInput, false);
+    setInputFocusTracked(this.baseInput, true);
+    this.baseInput.focus();
+    this.startPickerReveal();
+    cx.notify();
+  }
+
+  private closeBasePicker(cx: KeepCx | Context | null): void {
+    this.showBasePicker = false;
+    setInputFocusTracked(this.baseInput, false);
+    setInputFocusTracked(this.branchInput, true);
+    this.branchInput.focus();
+    cx?.notify?.();
+  }
+
+  private pickBase(idx: number, cx: KeepCx | Context | null): void {
+    const opt = this.getBaseOptions()[idx];
+    if (!opt) return;
+    this.baseRef = opt.value;
+    this.error = null;
+    this.closeBasePicker(cx);
+  }
+
+  /** Keyboard while the base picker owns focus. Returns true when the key was consumed. */
+  baseKey(key: string, cx: KeepCx | Context | null): boolean {
+    if (key === "escape") {
+      this.closeBasePicker(cx);
+      return true;
+    }
+    const opts = this.getBaseOptions();
+    if (key === "enter") {
+      if (opts.length > 0) this.pickBase(Math.min(this.baseCursor, opts.length - 1), cx);
+      return true;
+    }
+    if (key === "tab") return true;
+    const dir = key === "down" || key === "arrowdown" ? 1 : key === "up" || key === "arrowup" ? -1 : 0;
+    if (!dir) return false;
+    if (opts.length > 0) {
+      const cur = Math.min(this.baseCursor, opts.length - 1);
+      this.baseCursor = (cur + dir + opts.length) % opts.length;
+      this.basePopScroll?.scroll_to_item(this.baseCursor);
+      cx?.notify?.();
+    }
+    return true;
+  }
+
   cycleAgent(dir = 1): void {
     const { allAvailable } = this.getLauncherAgentBuckets();
     if (allAvailable.length === 0) return;
@@ -630,25 +854,20 @@ export default class KeepNewThread extends View {
   }
 
   private openAgents(cx: Context): void {
-    this.showBasePicker = this.showMachines = false;
+    this.dismissBasePicker();
+    this.showMachines = false;
     this.showAgents = true;
     this.agentCursor = this.agent;
     this.showMoreAgents = this.getLauncherAgentBuckets().more.some((entry) => entry.id === this.agent);
     // Keep Enter and arrows out of the text field while the picker owns the keyboard.
     this.handle.focus();
-    this.openingAgents = !checking();
-    if (this.openingAgents) {
-      this.cancelAgentReveal = this._scope?.after(16, () => {
-        this.openingAgents = false;
-        this._scope?.notify();
-      });
-    }
+    this.startPickerReveal();
     cx.notify();
   }
 
   private closeAgents(cx: Context, choice?: string): void {
-    this.cancelAgentReveal?.();
-    this.cancelAgentReveal = undefined;
+    this.cancelPickerReveal?.();
+    this.cancelPickerReveal = undefined;
     this.showAgents = this.showMoreAgents = false;
     if (choice) this.agent = choice;
     this.searchInput.focus();
@@ -694,7 +913,7 @@ export default class KeepNewThread extends View {
   }
 
   triggerSubmit(cx: KeepCx | null = null): void {
-    if (this.showAgents || this._submitting || this._closed) return;
+    if (this.showAgents || this.basePickerActive() || this._submitting || this._closed) return;
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
       cx?.notify?.();
@@ -808,9 +1027,17 @@ export default class KeepNewThread extends View {
       setQaScopeMeta(this._scope, { busy: Boolean(this._submitting || this.branchesLoading) });
       const st = getState();
       const filtered = this.getTargetItems();
+      // Measure once per opening. Leave room for both pickers without moving Start on each keystroke.
+      this.launchHeight ||= Math.min(
+        412,
+        Math.max(288, 3 * UI.dlgFootH + UI.listRowH + (filtered.length + 1) * UI.btnSmH)
+      );
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
+      const quickAgents = this.getQuickAgents(agentBuckets);
+      const quickKbdById = new Map(quickAgents.map((a, i) => [String(a.id), formatStroke(`secondary-${i + 1}`)]));
+      const agentInQuick = quickKbdById.has(this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
       const shellFallback = {
         id: "shell",
@@ -851,20 +1078,30 @@ export default class KeepNewThread extends View {
         id: "keep-new-thread-card",
         width: 520,
         captureEscape: Boolean(this.query || this.showAgents || this.showBasePicker || this.showMachines),
-        height: 412,
+        height: this.launchHeight,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
+          const quickIdx = this.quickAgentIndex(nk);
+          if (quickIdx >= 0 && quickAgents[quickIdx]) {
+            c2.stop_propagation();
+            this.pickAgent(String(quickAgents[quickIdx].id), c2);
+            return;
+          }
           if (this.showAgents && nk.unmodified) {
             c2.stop_propagation();
             this.agentKey(nk.key, nk.shift, c2);
             return;
           }
+          if (nk.unmodified && this.basePickerActive()) {
+            if (this.baseKey(nk.key, c2)) c2.stop_propagation();
+            return;
+          }
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
-            if (this.showBasePicker || this.showMachines) {
-              this.showBasePicker = this.showMachines = false;
+            if (this.showMachines) {
+              this.showMachines = false;
               c2.notify();
             } else if (this.query.length > 0) {
               this.clearSearch(c2);
@@ -1190,18 +1427,54 @@ export default class KeepNewThread extends View {
                         )
                     )
                   )
-                  // Band 1: Fixed 32px context strip (branch input / scratch machines / path preview)
+                  // Context band: where the thread runs. Mode stays mounted in every state (zero shift);
+                  // the right side switches between host, base + branch, scratch machines, or path.
                   .child(
                     h_flex()
                       .id("nt-context-band")
                       .flex_none()
                       .w_full()
                       .h(UI.dlgFootH)
-                      .px(10)
-                      .gap(6)
+                      .px(8)
+                      .gap(8)
                       .bg(c.raised)
                       .items_center()
                       .justify_between()
+                      .child(
+                        h_flex()
+                          .id("nt-mode-slot")
+                          .flex_none()
+                          .when(!worktreeAllowed, (el) => el.tooltip(worktreeDisabledReason))
+                          .child(
+                            zedSeg(
+                              c,
+                              "nt-mode",
+                              [
+                                { value: "local", label: t("newThread.modeLocalShort") },
+                                { value: "worktree", label: t("newThread.modeWorktreeShort") },
+                              ],
+                              activeWorktreeMode,
+                              (mode, c2) => {
+                                this.worktreeMode = mode;
+                                if (!isScratch && this.folder) {
+                                  setRememberedWorktreeMode(this.machine, this.folder, mode);
+                                }
+                                if (mode === "worktree") {
+                                  setInputFocusTracked(this.branchInput, true);
+                                  setInputFocusTracked(this.searchInput, false);
+                                  this.branchInput.focus();
+                                } else {
+                                  this.dismissBasePicker();
+                                  setInputFocusTracked(this.searchInput, true);
+                                  setInputFocusTracked(this.branchInput, false);
+                                  this.searchInput.focus();
+                                }
+                                c2.notify();
+                              },
+                              { enabled: worktreeAllowed, h: UI.btnSmH }
+                            )
+                          )
+                      )
                       .when(noMatches, (el) =>
                         el.child(
                           zedBtn(c, {
@@ -1223,7 +1496,7 @@ export default class KeepNewThread extends View {
                               .child(
                                 zedInteractive(
                                   h_flex()
-                                    .w(120)
+                                    .w(108)
                                     .h(UI.btnSmH)
                                     .px(6)
                                     .gap(5)
@@ -1259,7 +1532,7 @@ export default class KeepNewThread extends View {
                                     meta: { expanded: this.showMachines },
                                     onClick: (_e, c2) => {
                                       this.showMachines = !this.showMachines;
-                                      this.showBasePicker = false;
+                                      if (this.showBasePicker) this.closeBasePicker(null);
                                       this.showAgents = false;
                                       c2.notify();
                                     },
@@ -1332,8 +1605,11 @@ export default class KeepNewThread extends View {
                               )
                           )
                       )
-                      .when(!noMatches && worktreeAllowed && activeWorktreeMode === "worktree", (el) =>
-                        el
+                      .when(!noMatches && worktreeAllowed && activeWorktreeMode === "worktree", (el) => {
+                        const baseLabel = this.baseRef
+                          ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
+                          : this.defaultBranch || "HEAD";
+                        return el
                           .child(
                             div()
                               .relative()
@@ -1345,118 +1621,147 @@ export default class KeepNewThread extends View {
                                     .px(6)
                                     .gap(4)
                                     .items_center()
-                                    .bg(c.chrome)
-                                    .hover((sh) => sh.bg(c.hover))
+                                    .bg(this.showBasePicker ? c.selected : c.chrome)
+                                    .hover((sh) => {
+                                      if (!this.showBasePicker) sh.bg(c.hover);
+                                    })
                                     .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom")))
                                     .child(
-                                      flexTruncateText(
-                                        this.baseRef
-                                          ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
-                                          : this.defaultBranch || "HEAD",
-                                        {
-                                          size: UI.fsMeta,
-                                          color: c.fg,
-                                          maxW: 110,
-                                        }
-                                      )
+                                      flexTruncateText(baseLabel, {
+                                        size: UI.fsMeta,
+                                        weight: "medium",
+                                        color: c.fg,
+                                        flex: false,
+                                        maxW: 96,
+                                      })
                                     )
-                                    .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim)),
+                                    .child(
+                                      svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
+                                        .w(10)
+                                        .h(10)
+                                        .flex_none()
+                                        .text_color(c.dim)
+                                    ),
                                   {
                                     id: "nt-base-toggle",
                                     role: "button",
-                                    label: this.baseRef
-                                      ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
-                                      : this.defaultBranch || "HEAD",
+                                    label: baseLabel,
                                     meta: { expanded: this.showBasePicker },
                                     onClick: (_e, c2) => {
-                                      this.showBasePicker = !this.showBasePicker;
-                                      this.showMachines = false;
-                                      this.showAgents = false;
-                                      c2.notify();
+                                      if (this.showBasePicker) this.closeBasePicker(c2);
+                                      else this.openBasePicker(c2);
                                     },
                                   }
                                 )
                               )
                               .when(this.showBasePicker, (e2) => {
-                                const nameCounts = new Map<string, number>();
-                                for (const b of this.branches) {
-                                  const n = String(b?.name || "");
-                                  if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
-                                }
-                                const defRef = this.defaultBranch
-                                  ? this.branches.find((b) => b.kind === "remote" && b.name === this.defaultBranch)
-                                      ?.ref || `refs/remotes/${this.defaultBranch}`
-                                  : null;
-                                const opts: Array<{ id: string; value: string; label: string }> = [
-                                  ...(this.defaultBranch && defRef
-                                    ? [{ id: this.defaultBranch, value: defRef, label: this.defaultBranch }]
-                                    : []),
-                                  { id: "HEAD", value: "HEAD", label: "HEAD" },
-                                  ...this.branches
-                                    .filter((b) => {
-                                      const n = String(b?.name || "");
-                                      if (!n || n === "HEAD") return false;
-                                      if (this.defaultBranch && n === this.defaultBranch && b.kind === "remote")
-                                        return false;
-                                      return true;
-                                    })
-                                    .slice(0, 8)
-                                    .map((b) => {
-                                      const n = String(b?.name || "");
-                                      const val = String(b?.ref || n);
-                                      const collides = (nameCounts.get(n) || 0) > 1;
-                                      return {
-                                        id: collides ? `${b.kind === "local" ? "local:" : "remote:"}${n}` : n,
-                                        value: val,
-                                        label: collides ? `${n} (${b.kind === "local" ? "local" : "remote"})` : n,
-                                      };
-                                    }),
-                                ];
-                                const activeVal = this.baseRef || defRef || this.defaultBranch || "HEAD";
+                                const opts = this.getBaseOptions();
+                                const activeVal = this.activeBaseValue();
+                                const cursor = Math.min(this.baseCursor, Math.max(0, opts.length - 1));
+                                const rows = opts.map((optR, rIdx) => {
+                                  const onR = activeVal === optR.value || activeVal === optR.label;
+                                  const hot = rIdx === cursor;
+                                  return zedListRow(
+                                    h_flex()
+                                      .w_full()
+                                      .flex_none()
+                                      .h(UI.listRowH)
+                                      .px(8)
+                                      .gap(6)
+                                      .bg(hot ? c.selected : "#00000000")
+                                      .items_center()
+                                      .justify_between()
+                                      .hover((sh) => {
+                                        if (!hot) sh.bg(c.hover);
+                                      })
+                                      .child(
+                                        flexTruncateText(optR.label, {
+                                          size: UI.fsControl,
+                                          weight: onR ? "medium" : null,
+                                          color: hot || onR ? c.fg : c.muted,
+                                        })
+                                      )
+                                      .when(onR, (e3) =>
+                                        e3.child(svg(I("check")).w(12).h(12).flex_none().text_color(c.accentText))
+                                      ),
+                                    {
+                                      id: `nt-br-${optR.id}`,
+                                      label: optR.label,
+                                      selected: onR,
+                                      onClick: (_ev, c2) => this.pickBase(rIdx, c2),
+                                    }
+                                  );
+                                });
+                                const listBody =
+                                  rows.length > BASE_VISIBLE_ROWS
+                                    ? zedScrollRegion(
+                                        v_flex()
+                                          .w_full()
+                                          .h(BASE_VISIBLE_ROWS * UI.listRowH)
+                                          .overflow_hidden()
+                                          .overflow_y_scrollbar()
+                                          .children(rows),
+                                        "nt-base-pop-scroll",
+                                        this.basePopScroll,
+                                        { trackScroll: true }
+                                      )
+                                    : v_flex().w_full().children(rows);
                                 return e2.child(
                                   div()
                                     .absolute()
                                     .left(0)
                                     .bottom(26)
+                                    .id("nt-base-reveal")
+                                    .opacity(this.pickerOpening ? 0.4 : 1)
+                                    .transition("opacity", { duration: 120, easing: "ease-out" })
                                     .child(
                                       zedFloatCard(c, {
                                         id: "nt-base-popover",
-                                        width: 220,
+                                        width: 240,
                                         radius: 0,
                                         bg: c.popover,
                                         elevation: "popup",
                                         child: v_flex()
                                           .w_full()
-                                          .py(3)
-                                          .children(
-                                            opts.map((optR) => {
-                                              const onR = activeVal === optR.value || activeVal === optR.label;
-                                              return zedListRow(
-                                                h_flex()
-                                                  .w_full()
-                                                  .h(UI.listRowH)
-                                                  .px(9)
-                                                  .bg(onR ? c.selected : "#00000000")
-                                                  .items_center()
-                                                  .justify_between()
-                                                  .hover((sh) => {
-                                                    if (!onR) sh.bg(c.hover);
-                                                  })
-                                                  .child(
-                                                    flexTruncateText(optR.label, { size: UI.fsMeta, color: c.fg })
-                                                  ),
-                                                {
-                                                  id: `nt-br-${optR.id}`,
-                                                  label: optR.label,
-                                                  selected: onR,
-                                                  onClick: (_ev, c2) => {
-                                                    this.baseRef = optR.value;
-                                                    this.showBasePicker = false;
-                                                    c2.notify();
-                                                  },
-                                                }
-                                              );
-                                            })
+                                          .child(
+                                            h_flex()
+                                              .w_full()
+                                              .flex_none()
+                                              .h(UI.listRowH)
+                                              .pl(8)
+                                              .gap(6)
+                                              .items_center()
+                                              .border_b(1)
+                                              .border_color(c.borderSubtle)
+                                              .child(svg(I("search")).w(12).h(12).flex_none().text_color(c.dim))
+                                              .child(
+                                                zedInputField(c, this.baseInput, cx, {
+                                                  id: "nt-base-filter",
+                                                  flex: true,
+                                                  quiet: true,
+                                                  h: UI.listRowH,
+                                                  px: 0,
+                                                  textSize: UI.fsControl,
+                                                })
+                                              )
+                                          )
+                                          .child(
+                                            v_flex()
+                                              .w_full()
+                                              .py(4)
+                                              .when(rows.length === 0, (e3) =>
+                                                e3.child(
+                                                  div()
+                                                    .px(8)
+                                                    .h(UI.listRowH)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(UI.fsMeta)
+                                                    .text_color(c.dim)
+                                                    .child(t("newThread.baseNoMatches"))
+                                                )
+                                              )
+                                              .when(rows.length > 0, (e3) => e3.child(listBody))
                                           ),
                                       })
                                     )
@@ -1471,64 +1776,60 @@ export default class KeepNewThread extends View {
                               px: 6,
                               textSize: UI.fsSub,
                             })
-                          )
-                      )
+                          );
+                      })
                       .when(!noMatches && isScratch && machineOpts.length > 1, (el) =>
-                        el
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .h_full()
-                              .gap(2)
-                              .items_center()
-                              .children(
-                                machineOpts.map((m) => {
-                                  const on = (this.machine ?? null) === m.name;
-                                  const icon = m.name ? "server" : "monitor";
-                                  const mId = `nt-m-${m.name || "local"}`;
-                                  return zedTab(
-                                    h_flex()
-                                      .h(UI.btnSmH)
-                                      .px(7)
-                                      .gap(4)
-                                      .items_center()
-                                      .bg(on ? c.selected : c.popover)
-                                      .hover((sh) => {
-                                        if (!on) sh.bg(c.hover);
-                                      })
-                                      .child(
-                                        svg(I(icon))
-                                          .w(11)
-                                          .h(11)
-                                          .text_color(on ? c.accentText : c.muted)
-                                      )
-                                      .child(
-                                        div()
-                                          .text_size(UI.fsMeta)
-                                          .font_medium()
-                                          .text_color(!getMachineHealth(m.name).online ? c.dim : on ? c.fg : c.muted)
-                                          .child(formatHostLabel(m.name))
-                                      )
-                                      .when(!getMachineHealth(m.name).online, (e3) =>
-                                        e3.child(div().w(5).h(5).rounded_full().bg(c.blocked))
-                                      ),
-                                    {
-                                      id: mId,
-                                      label: formatHostLabel(m.name),
-                                      selected: on,
-                                      onClick: (_e, c2) => {
-                                        this.selectMachine(m.name, c2);
-                                        this.searchInput.focus();
-                                      },
-                                    }
-                                  );
-                                })
-                              )
-                          )
-                          .child(
-                            div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(t("newThread.scratchHint"))
-                          )
+                        el.child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .h_full()
+                            .gap(2)
+                            .items_center()
+                            .children(
+                              machineOpts.map((m) => {
+                                const on = (this.machine ?? null) === m.name;
+                                const icon = m.name ? "server" : "monitor";
+                                const mId = `nt-m-${m.name || "local"}`;
+                                return zedTab(
+                                  h_flex()
+                                    .h(UI.btnSmH)
+                                    .px(7)
+                                    .gap(4)
+                                    .items_center()
+                                    .bg(on ? c.selected : c.popover)
+                                    .hover((sh) => {
+                                      if (!on) sh.bg(c.hover);
+                                    })
+                                    .child(
+                                      svg(I(icon))
+                                        .w(11)
+                                        .h(11)
+                                        .text_color(on ? c.accentText : c.muted)
+                                    )
+                                    .child(
+                                      div()
+                                        .text_size(UI.fsMeta)
+                                        .font_medium()
+                                        .text_color(!getMachineHealth(m.name).online ? c.dim : on ? c.fg : c.muted)
+                                        .child(formatHostLabel(m.name))
+                                    )
+                                    .when(!getMachineHealth(m.name).online, (e3) =>
+                                      e3.child(div().w(5).h(5).rounded_full().bg(c.blocked))
+                                    ),
+                                  {
+                                    id: mId,
+                                    label: formatHostLabel(m.name),
+                                    selected: on,
+                                    onClick: (_e, c2) => {
+                                      this.selectMachine(m.name, c2);
+                                      this.searchInput.focus();
+                                    },
+                                  }
+                                );
+                              })
+                            )
+                        )
                       )
                       .when(
                         !noMatches &&
@@ -1583,44 +1884,108 @@ export default class KeepNewThread extends View {
                         .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error!))
                     )
                   )
+                  // Footer: one-click agent chips (⌘/Ctrl+1..3), "All agents" picker, primary Start.
                   .child(
                     h_flex()
+                      .id("nt-footer")
                       .flex_none()
                       .w_full()
                       .h(UI.dlgFootH)
                       .border_t(1)
                       .border_color(c.border)
+                      .pl(4)
                       .gap(8)
                       .items_center()
+                      .child(
+                        h_flex()
+                          .id("nt-quick-agents")
+                          .flex_1()
+                          .min_w(0)
+                          .h_full()
+                          .gap(4)
+                          .items_center()
+                          .overflow_hidden()
+                          .children(
+                            quickAgents.map((def) => {
+                              const id = String(def.id);
+                              const on = this.agent === id;
+                              // Equal-share chips: each grows to QUICK_CHIP_MAX_W, shrinks evenly, and bottoms
+                              // out at icon-only (name truncates to nothing) so all chips stay clickable.
+                              return zedTab(
+                                h_flex()
+                                  .flex_1()
+                                  .min_w(QUICK_CHIP_MIN_W)
+                                  .max_w(QUICK_CHIP_MAX_W)
+                                  .h(UI.btnSmH)
+                                  .px(8)
+                                  .gap(6)
+                                  .items_center()
+                                  .overflow_hidden()
+                                  .bg(on ? c.selected : "#00000000")
+                                  .hover((sh) => {
+                                    if (!on) sh.bg(c.hover);
+                                  })
+                                  .tooltip(t("newThread.quickAgentTip", { name: def.name, key: quickKbdById.get(id) }))
+                                  .child(
+                                    div()
+                                      .flex_none()
+                                      .child(renderAgentIcon(def, 14, { c }))
+                                  )
+                                  .child(
+                                    flexTruncateText(def.name, {
+                                      size: UI.fsControl,
+                                      weight: on ? "semibold" : "medium",
+                                      color: on ? c.fg : c.muted,
+                                    })
+                                  ),
+                                {
+                                  id: `nt-qk-${id}`,
+                                  label: def.name,
+                                  selected: on,
+                                  onClick: (_e, c2) => this.pickAgent(id, c2),
+                                }
+                              );
+                            })
+                          )
+                      )
+                      // Overflow stays outside the shrinking chip row so it is always in view.
                       .child(
                         zedInteractive(
                           h_flex()
                             .flex_none()
-                            .w(140)
-                            .h_full()
-                            .px(10)
-                            .gap(6)
+                            .h(UI.btnSmH)
+                            .px(6)
+                            .gap(5)
                             .items_center()
-                            .justify_between()
-                            .bg(this.showAgents ? c.selected : c.raised)
+                            .bg(this.showAgents || !agentInQuick ? c.selected : "#00000000")
                             .hover((sh) => {
-                              if (!this.showAgents) sh.bg(c.hover);
+                              if (!this.showAgents && agentInQuick) sh.bg(c.hover);
                             })
-                            .child(
-                              h_flex()
-                                .flex_1()
-                                .min_w(0)
-                                .gap(6)
-                                .items_center()
-                                .child(renderAgentIcon(curDef, 14, { c }))
+                            .tooltip(t("newThread.allAgents"))
+                            .when(!agentInQuick, (e2) =>
+                              e2
                                 .child(
-                                  flexTruncateText(curDef.name, { size: UI.fsControl, weight: "medium", color: c.fg })
+                                  div()
+                                    .flex_none()
+                                    .child(renderAgentIcon(curDef, 14, { c }))
                                 )
+                                .child(
+                                  flexTruncateText(curDef.name, {
+                                    size: UI.fsControl,
+                                    weight: "semibold",
+                                    color: c.fg,
+                                    flex: false,
+                                    maxW: 96,
+                                  })
+                                )
+                            )
+                            .when(agentInQuick, (e2) =>
+                              e2.child(svg(I("more-horizontal")).w(UI.icon).h(UI.icon).text_color(c.muted))
                             )
                             .child(
                               svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
-                                .w(11)
-                                .h(11)
+                                .w(10)
+                                .h(10)
                                 .flex_none()
                                 .text_color(c.dim)
                             ),
@@ -1637,41 +2002,6 @@ export default class KeepNewThread extends View {
                         )
                       )
                       .child(
-                        h_flex()
-                          .id("nt-mode-slot")
-                          .flex_none()
-                          .when(!worktreeAllowed, (el) => el.tooltip(worktreeDisabledReason))
-                          .child(
-                            zedSeg(
-                              c,
-                              "nt-mode",
-                              [
-                                { value: "local", label: t("newThread.modeLocalShort") },
-                                { value: "worktree", label: t("newThread.modeWorktreeShort") },
-                              ],
-                              activeWorktreeMode,
-                              (mode, c2) => {
-                                this.worktreeMode = mode;
-                                if (!isScratch && this.folder) {
-                                  setRememberedWorktreeMode(this.machine, this.folder, mode);
-                                }
-                                if (mode === "worktree") {
-                                  setInputFocusTracked(this.branchInput, true);
-                                  setInputFocusTracked(this.searchInput, false);
-                                  this.branchInput.focus();
-                                } else {
-                                  setInputFocusTracked(this.searchInput, true);
-                                  setInputFocusTracked(this.branchInput, false);
-                                  this.searchInput.focus();
-                                }
-                                c2.notify();
-                              },
-                              { enabled: worktreeAllowed }
-                            )
-                          )
-                      )
-                      .child(div().flex_1())
-                      .child(
                         zedBtn(c, {
                           id: "nt-start",
                           label: t("newThread.start"),
@@ -1681,7 +2011,11 @@ export default class KeepNewThread extends View {
                           flush: true,
                           minW: 88,
                           disabled: noMatches || this._submitting || !getMachineHealth(this.machine).online,
-                          onClick: (_e, c2) => this.triggerSubmit(c2),
+                          onClick: (_e, c2) => {
+                            // A click on Start is explicit: settle an open base picker, then launch.
+                            if (this.showBasePicker) this.closeBasePicker(c2);
+                            this.triggerSubmit(c2);
+                          },
                         })
                       )
                   )
@@ -1743,7 +2077,7 @@ export default class KeepNewThread extends View {
               );
             };
             const listRows: Element[] = [
-              ...pinnedAgents.map((ag, idx) => renderAgentOption(ag, idx)),
+              ...pinnedAgents.map((ag, idx) => renderAgentOption(ag, idx, quickKbdById.get(ag.id) || "")),
               ...(moreAgents.length > 0
                 ? [
                     zedInteractive(
@@ -1783,17 +2117,19 @@ export default class KeepNewThread extends View {
                         },
                       }
                     ),
-                    ...(this.showMoreAgents ? moreAgents.map((ag, idx) => renderAgentOption(ag, idx)) : []),
+                    ...(this.showMoreAgents
+                      ? moreAgents.map((ag, idx) => renderAgentOption(ag, idx, quickKbdById.get(ag.id) || ""))
+                      : []),
                   ]
                 : []),
             ];
             const estRowCount =
               pinnedAgents.length + (moreAgents.length > 0 ? 1 + (this.showMoreAgents ? moreAgents.length : 0) : 0);
-            const estH = estRowCount * 28;
+            const menuHeight = Math.min(260, this.launchHeight - UI.dlgFootH - UI.listRowH - 24);
             const listBody =
-              estH > 260
+              estRowCount * UI.listRowH > menuHeight
                 ? zedScrollRegion(
-                    v_flex().w_full().h(260).overflow_hidden().overflow_y_scrollbar().children(listRows),
+                    v_flex().w_full().h(menuHeight).overflow_hidden().overflow_y_scrollbar().children(listRows),
                     "nt-agent-pop-scroll",
                     this.agentPopScroll,
                     { trackScroll: true }
@@ -1813,11 +2149,11 @@ export default class KeepNewThread extends View {
               .child(
                 div()
                   .absolute()
-                  .left(10)
+                  .right(10)
                   .id("nt-agent-reveal")
                   .bottom(UI.dlgFootH + 6)
-                  .opacity(this.openingAgents ? 0.45 : 1)
-                  .transition("opacity", { duration: 100, easing: "ease-out" })
+                  .opacity(this.pickerOpening ? 0.4 : 1)
+                  .transition("opacity", { duration: 120, easing: "ease-out" })
                   .child(
                     zedFloatCard(c, {
                       id: "nt-agent-popover",

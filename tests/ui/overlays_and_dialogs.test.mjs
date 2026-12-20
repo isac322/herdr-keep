@@ -1634,6 +1634,155 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
     }
   });
+  test("3-(10b): keep-new-thread one-click agents, searchable base picker & Enter safety", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const prevGitCache = { ...(core.getState().gitCache || {}) };
+    core.mutateState((d) => {
+      d.gitCache = {
+        ...(d.gitCache || {}),
+        [core.locKey(null, "/tmp/alpha")]: {
+          checkedAt: Date.now(),
+          isGit: true,
+          commonDir: "/tmp/alpha/.git",
+          branch: "main",
+          root: "/tmp/alpha",
+        },
+      };
+    });
+    try {
+      const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/alpha" });
+      await flushAsync();
+      const launched = () => host.closedOverlays.length;
+      const before = launched();
+
+      // Claude and Codex are one click away without opening any picker; overflow stays behind "All agents".
+      let ids = collectIds(view.render(cx));
+      assert.ok(ids.includes("nt-qk-claude") && ids.includes("nt-qk-codex"), "Footer shows Claude and Codex chips");
+      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "All agents stays collapsed");
+      clickElement(view.render(cx), "nt-qk-codex");
+      assert.equal(view.agent, "codex", "Chip click selects the agent");
+      assert.equal(view.showAgents, false, "Chip click does not open the picker");
+      assert.equal(launched(), before, "Chip click never launches");
+
+      // ⌘1 picks the first chip; the shortcut is not a launch either.
+      pressKey(view.render(cx), null, "1", { cmd: true });
+      const firstChip = view.getQuickAgents()[0].id;
+      assert.equal(view.agent, firstChip, "⌘1 selects the first quick agent");
+      assert.equal(launched(), before, "⌘1 never launches");
+
+      // Ctrl+2 works on macOS too; other Ctrl/⌘ chords (IME, editing, ⌘⌃1, ⌘4) fall through untouched.
+      const secondChip = view.getQuickAgents()[1].id;
+      assert.ok(pressKey(view.render(cx), null, "2", { ctrl: true })._stopped, "Ctrl+2 is consumed");
+      assert.equal(view.agent, secondChip, "Ctrl+2 selects the second quick agent");
+      for (const [key, mods] of [
+        ["a", { ctrl: true }],
+        ["space", { ctrl: true }],
+        ["1", { ctrl: true, cmd: true }],
+        ["1", { ctrl: true, shift: true }],
+        ["4", { cmd: true }],
+      ]) {
+        const kcx = pressKey(view.render(cx), null, key, mods);
+        assert.ok(!kcx._stopped, `${JSON.stringify(mods)}+${key} is not swallowed by the launcher`);
+        assert.equal(view.agent, secondChip, `${JSON.stringify(mods)}+${key} leaves the agent alone`);
+      }
+
+      // A non-chip agent shows in the always-visible overflow toggle; every chip stays mounted.
+      clickElement(view.render(cx), "nt-agent-toggle");
+      pressKey(view.render(cx), null, "end");
+      pressKey(view.render(cx), null, "enter");
+      assert.equal(view.agent, "shell", "End + Enter in All agents picks Shell");
+      const ovTree = view.render(cx);
+      ids = collectIds(ovTree);
+      for (const a of view.getQuickAgents()) assert.ok(ids.includes(`nt-qk-${a.id}`), `Chip ${a.id} stays mounted`);
+      assert.ok(ids.includes("nt-agent-toggle") && !ids.includes("nt-agent-popover"), "Overflow toggle stays mounted");
+      assert.ok(
+        collectText(findById(ovTree, "nt-agent-toggle").node).join(" ").includes("Shell"),
+        "Overflow toggle names the non-chip selection"
+      );
+      assert.equal(launched(), before);
+
+      // A chip click while All agents is open applies the choice and closes the picker.
+      clickElement(view.render(cx), "nt-agent-toggle");
+      assert.equal(view.showAgents, true);
+      clickElement(view.render(cx), "nt-qk-claude");
+      assert.equal(view.agent, "claude");
+      assert.equal(view.showAgents, false, "Chip click closes the All agents picker");
+
+      // Worktree mode lives in the context band; base picker filters, navigates and picks without launching.
+      view.isGit = true;
+      clickElement(view.render(cx), "nt-mode-worktree");
+      view.defaultBranch = "main";
+      view.branches = [
+        { name: "main", kind: "remote", ref: "refs/remotes/main" },
+        { name: "feat/alpha", kind: "local", ref: "refs/heads/feat/alpha" },
+        { name: "feat/beta", kind: "local", ref: "refs/heads/feat/beta" },
+        { name: "fix/gamma", kind: "local", ref: "refs/heads/fix/gamma" },
+      ];
+      let tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-base-toggle"), "Base toggle renders in worktree mode");
+      clickElement(tree, "nt-base-toggle");
+      tree = view.render(cx);
+      assert.equal(view.showBasePicker, true);
+      assert.ok(collectIds(tree).includes("nt-base-filter"), "Base picker opens with a filter field");
+      assert.ok(collectIds(tree).includes("nt-br-main"), "Default branch is listed first");
+
+      view.baseInput.set_value("feat");
+      view.baseInput.emit("change", {}, cx);
+      tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-br-feat/alpha") && collectIds(tree).includes("nt-br-feat/beta"));
+      assert.ok(!collectIds(tree).includes("nt-br-fix/gamma"), "Filter hides non-matching branches");
+      assert.ok(!collectIds(tree).includes("nt-br-HEAD"), "Filter hides HEAD when it does not match");
+
+      pressKey(tree, null, "down");
+      pressKey(view.render(cx), null, "enter");
+      assert.equal(view.baseRef, "refs/heads/feat/beta", "↓ then Enter picks the highlighted base");
+      assert.equal(view.showBasePicker, false, "Picking closes the base picker");
+      assert.equal(launched(), before, "Enter inside the base picker never launches");
+
+      // No matches: Enter keeps the picker open and launches nothing.
+      clickElement(view.render(cx), "nt-base-toggle");
+      view.baseInput.set_value("zzz-none");
+      view.baseInput.emit("change", {}, cx);
+      tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("nt-base-popover"));
+      pressKey(tree, null, "enter");
+      assert.equal(view.showBasePicker, true, "Enter with no matching base keeps the picker open");
+      assert.equal(view.baseRef, "refs/heads/feat/beta", "Enter with no match keeps the previous base");
+      assert.equal(launched(), before);
+
+      // Escape closes only the picker; the dialog stays open.
+      pressKey(view.render(cx), null, "escape");
+      assert.equal(view.showBasePicker, false, "Escape closes the base picker");
+      assert.equal(launched(), before, "Escape in the base picker does not close the dialog");
+      assert.ok(findById(view.render(cx), "keep-new-thread-card").node, "Launcher card still mounted");
+
+      // Orphaned picker: an async non-git result drops worktree while the picker is open.
+      // Arrows must go back to the project list instead of an invisible picker.
+      clickElement(view.render(cx), "nt-base-toggle");
+      assert.equal(view.showBasePicker, true);
+      view.isGit = false;
+      const projBefore = view.selectedProjKey;
+      pressKey(view.render(cx), null, "down");
+      assert.equal(view.showBasePicker, false, "Orphaned base picker is dismissed");
+      assert.notEqual(view.selectedProjKey, projBefore, "↓ moves the project selection again");
+      assert.ok(!collectIds(view.render(cx)).includes("nt-base-popover"));
+      clickElement(view.render(cx), "nt-pr-" + projBefore);
+      view.isGit = true;
+
+      // Back to local hides base controls; the mode control never unmounts.
+      clickElement(view.render(cx), "nt-mode-local");
+      ids = collectIds(view.render(cx));
+      assert.ok(!ids.includes("nt-base-toggle") && ids.includes("nt-mode-worktree"));
+      view.close();
+    } finally {
+      core.mutateState((d) => {
+        d.gitCache = prevGitCache;
+      });
+    }
+  });
   test("22a: keep-project-home multi-machine pickers, branch-before-machine & baseRef", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

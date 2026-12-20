@@ -131,12 +131,17 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         clickElement(locBrowserTree, "fb-close");
         npLocalBrowserView.close?.();
 
-        // 2. keep-new-thread compact card (520x412)
+        // 2. Short project lists leave room for the picker, with no jump when the user filters.
         const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
         await flushAsync();
         const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
         assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
-        assert.equal(ntCard?.h, 412, "keep-new-thread compact height === 412");
+        assert.ok(ntCard.h < 412, "A short list leaves less empty space above the launch controls");
+        ntCompactView.searchInput.set_value("not-a-project");
+        ntCompactView.searchInput.emit("change", {}, ntCompactCx);
+        assert.equal(findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card").h, ntCard.h);
+        ntCompactView.searchInput.set_value("");
+        ntCompactView.searchInput.emit("change", {}, ntCompactCx);
         assert.equal(ntCard?.rounded, 0, "keep-new-thread card uses square corners (rounded 0)");
         ntCompactView.showAgents = true;
         const ntPopoverCard = findCardProps(ntCompactView.render(ntCompactCx), "nt-agent-popover");
