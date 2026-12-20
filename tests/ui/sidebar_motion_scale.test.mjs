@@ -148,7 +148,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(2000);
         pending.length = 0;
 
-        // User: Settle moves the row from the top list into the collapsed Settled shelf -> it flies there.
+        // A collapsed shelf only needs the departure. The card must not cross the rows below.
         core.settleThread("tb1", "manual");
         assert.deepEqual(
           [...(host.shared.get("keep.userShelfMoves")?.tb1?.secs || [])],
@@ -156,25 +156,15 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           "Settle records a user move toward Settled"
         );
         tree = getTree();
-        const flyIds = idsWith(tree, "sb-fly-tb1-");
-        assert.equal(flyIds.length, 1, "User settle flies the row");
-        const flyStartTop = nodeProps(findById(tree, flyIds[0]).node)?.top;
-        const [face] = idsWith(tree, "sb-face-tb1-");
-        assert.ok(findById(tree, "th-tall-tb1").node, "The full card is still drawn at lift-off");
-        assert.equal(nodeProps(findById(tree, face).node).opacity, 0, "Slim row starts hidden");
+        const [fold] = idsWith(tree, "sb-fold-tb1-");
+        assert.ok(nodeProps(findById(tree, fold).node).h > 0);
+        assert.deepEqual(idsWith(tree, "sb-fly-"), []);
         fireUpTo(M.armMs);
-        tree = getTree();
-        const flying = findById(tree, flyIds[0]).node;
-        assert.equal(nodeProps(findById(flying, face).node).opacity, 1, "Slim row fades in as the card shrinks");
-        assert.ok(nodeProps(flying)?.top > flyStartTop, "Row flies down toward the Settled shelf header");
-        assert.equal(nodeProps(flying)?.opacity, 1, "Flight stays visible while it travels");
-        fireUpTo(M.armMs + M.flightMs - M.flightFadeMs);
-        const fading = findById(getTree(), flyIds[0]).node;
-        assert.equal(nodeProps(fading)?.opacity, 0, "Flight into a collapsed shelf fades out on arrival");
-        const flightFade = nodeProps(fading)?.transitions?.find((tr) => tr[0] === "opacity")?.[1];
-        assert.ok(flightFade && !flightFade.delay, "Flight fade has no native delay");
+        const closing = nodeProps(findById(getTree(), fold).node);
+        assert.equal(closing.h, 0);
+        assert.equal(closing.opacity, 0);
         fireUpTo(2000);
-        assert.deepEqual(idsWith(getTree(), "sb-fly-"), [], "Flight ends after landing");
+        assert.deepEqual(idsWith(getTree(), "sb-fold-"), [], "Departure is released");
 
         core.unsettleThread("tb1");
         getTree();
@@ -369,6 +359,127 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       console.log("PASS (4b): keep-sidebar row motion (background land, user flight, search stays static)");
     }
   });
+  for (const destination of ["working", "settled"]) {
+    test(`Departing to ${destination} releases the last follower on the same frame`, () => {
+      const drv = createUiDriver({ virtualClock: true });
+      activeDrv = drv;
+      drv.seedWorkspace();
+      const { core, patchSessionView, findById } = drv;
+      const { view, cx } = drv.mountView("keep-sidebar");
+      try {
+        core.mutateState((d) => {
+          d.ui.collapsedSections = { working: false, settled: true };
+          for (const id of ["tb1", "tb2"]) {
+            d.sessions[id] = patchSessionView(d.sessions[id], {
+              shelf: "active",
+              pinnedAt: null,
+              ownActivity: "idle",
+              effectiveActivity: "idle",
+              isWorkingEffective: false,
+              lastActivityAt: Date.now() - (id === "tb1" ? 0 : 60000),
+            });
+          }
+        });
+        view.render(cx);
+        const startY = view._motionPrev.get("tb2").y;
+        assert.ok(startY > 0);
+        let starts = 0;
+        const motionCx = {
+          ...cx,
+          timer: {
+            after(ms, fn) {
+              if (ms === core.SIDEBAR_MOTION.armMs) starts++;
+              return cx.timer.after(ms, fn);
+            },
+          },
+        };
+        if (destination === "settled") core.settleThread("tb1", "manual");
+        else {
+          core.mutateState((d) => {
+            d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+              ownActivity: "working",
+              effectiveActivity: "working",
+              isWorkingEffective: true,
+            });
+          });
+        }
+        const start = view.render(motionCx);
+        const path = findById(start, "sb-pos-tb2").path;
+        assert.equal("overflow_hidden" in nodeProps(path.at(-2)), false, "List can paint below its new content height");
+        const fold = drv.collectIds(start).find((id) => id.startsWith("sb-fold-tb1-"));
+        assert.ok(fold);
+        const position = (frame) => nodeProps(nodeChildren(findById(frame, "sb-pos-tb2").node)[0]).top;
+        const offset = startY - view._motionPrev.get("tb2").y;
+        assert.ok(offset > 0);
+        assert.equal(position(start), offset);
+        assert.equal(starts, 1, "A single timer starts the fold and the follower");
+        drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
+        assert.equal(position(view.render(cx)), offset, "A second render before lift retains the old position");
+        drv.clock.advance(1);
+        const lifted = view.render(cx);
+        assert.equal(position(lifted), 0);
+        assert.equal(nodeProps(findById(start, fold).node).h, offset);
+        const departing = nodeProps(findById(lifted, fold).node);
+        assert.equal(departing.h, 0);
+        assert.equal(departing.spring[0], "height");
+        assert.deepEqual(
+          departing.spring[1],
+          nodeProps(nodeChildren(findById(lifted, "sb-pos-tb2").node)[0]).spring[1]
+        );
+        if (destination === "settled") {
+          core.unsettleThread("tb1");
+          const reversed = view.render(cx);
+          assert.equal(nodeProps(findById(reversed, fold).node).h, offset, "An immediate undo opens the same card");
+        }
+      } finally {
+        view.close();
+      }
+    });
+  }
+
+  for (const count of [1, 2]) {
+    test(`Removing the attention header with ${count} departing row(s) keeps followers in front`, () => {
+      const drv = createUiDriver({ virtualClock: true });
+      activeDrv = drv;
+      drv.seedWorkspace();
+      const { core, patchSessionView, findById } = drv;
+      core.updateSettings({ uxGroupAttention: true });
+      const { view, cx } = drv.mountView("keep-sidebar");
+      try {
+        const outgoing = ["tb1", "tb2"].slice(0, count);
+        core.mutateState((d) => {
+          d.ui.collapsedSections = { attn: false, settled: true };
+          for (const id of ["tb1", "tb2", "tb3", "tb4"]) {
+            d.sessions[id] = patchSessionView(d.sessions[id], {
+              shelf: "active",
+              pinnedAt: null,
+              settledAt: null,
+              snoozedUntil: null,
+              wake: null,
+              ownActivity: "idle",
+              effectiveActivity: "idle",
+              isWorkingEffective: false,
+              primaryAttention: null,
+              unread: outgoing.includes(id),
+            });
+          }
+        });
+        assert.ok(findById(view.render(cx), "sec-hdr-attn").node);
+        for (const id of outgoing) core.settleThread(id, "manual");
+        const frame = view.render(cx);
+        assert.equal(findById(frame, "sec-hdr-attn").node, null);
+        const children = nodeChildren(findById(frame, "sb-top-region").node).map(nodeId);
+        const list = children.indexOf("sb-top-scroll");
+        for (const id of outgoing) {
+          const fold = children.findIndex((child) => child?.startsWith(`sb-fold-${id}-`));
+          assert.ok(fold >= 0 && fold < list, "The follower paints over the fold in the clipped viewport");
+        }
+      } finally {
+        view.close();
+      }
+    });
+  }
+
   test("3-(4d): Inbox rows flow edge to edge and a reorder springs from the old place (FLIP)", () => {
     const drv = createUiDriver();
     activeDrv = drv;
