@@ -48,6 +48,7 @@ import {
   normalizeKey,
   onInputChange,
   trackInputFocus,
+  bindPopupEscapeKey,
   flexTruncateText,
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
@@ -136,6 +137,7 @@ export default class KeepNewProject extends View {
   }
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    bindPopupEscapeKey(cx);
     this._closed = false;
     const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
@@ -695,6 +697,7 @@ export default class KeepNewProject extends View {
         return zedDialogFrame(c, {
           id: "keep-new-project-card",
           width: 600,
+          captureEscape: true,
           height: 440,
           onClose: () => {
             this.browser.commitRememberedPath();
@@ -707,6 +710,10 @@ export default class KeepNewProject extends View {
             const nk = normalizeKey(ev);
             if (nk.key === "escape" && nk.unmodified) {
               c2?.stop_propagation?.();
+              if (this.browser.filterQuery) {
+                this.browser.clearFilter(c2);
+                return;
+              }
               this.browser.commitRememberedPath();
               this.browsing = false;
               this.queryInput.focus();
@@ -765,6 +772,7 @@ export default class KeepNewProject extends View {
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
         width: 520,
+        captureEscape: Boolean(this.query),
         height: 400,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
@@ -970,14 +978,28 @@ export default class KeepNewProject extends View {
                   .p(0)
                   .gap(0)
                   .bg(c.popover)
-                  .when(this.scanning && items.length === 0 && !this.query.trim(), (el) =>
+                  .when(this.scanning && items.length === 0, (el) =>
                     el.child(
                       div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning"))
                     )
                   )
-                  .when(!this.scanning && items.length === 0, (el) =>
+                  .when(!this.scanning && !this.error && items.length === 0, (el) =>
                     el.child(
-                      div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.noMatches"))
+                      v_flex()
+                        .w_full()
+                        .px(16)
+                        .py(24)
+                        .gap(6)
+                        .items_center()
+                        .text_center()
+                        .child(
+                          div()
+                            .text_size(UI.fsControl)
+                            .font_semibold()
+                            .text_color(c.fg)
+                            .child(t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"))
+                        )
+                        .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("newProject.addHint")))
                     )
                   )
                   .children(

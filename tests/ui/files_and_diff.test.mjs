@@ -745,6 +745,13 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.equal(nodeProps(findById(tree, "keep-files-list").node).count, 1, "filter narrows virtual list");
         clickElement(tree, "files-filter-clear");
         assert.equal(view.filterQuery, "", "clear resets file filter");
+        view.filterInput.set_value("zzznomatch");
+        view.filterInput.emit("change", {}, cx);
+        tree = view.render(cx);
+        assert.ok(collectText(tree).includes(core.t("files.noMatches")));
+        assert.ok(!collectText(tree).includes(core.t("files.emptyFolder")));
+        assert.ok(drv.pressKey(tree, "files-filter-bar", "escape")._stopped);
+        assert.equal(nodeProps(findById(view.render(cx), "keep-files-list").node).count, 131);
 
         // Clicking a file opens it in main file stage as a full-screen preview tab by default (fileOpenMode="full", 0 SIGWINCH)
         const listNode = findById(view.render(cx), "keep-files-list").node;
@@ -773,6 +780,18 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         assert.ok(fv.editorState, "keep-file-viewer creates EditorState for opened file");
         const fvTexts = collectText(fv.render(fvCx));
         assert.ok(fvTexts.includes("file-000.js"), "keep-file-viewer renders exact filename case");
+        const second = `${tmpFilesDir}/file-001.js`;
+        core.openFileInStage("tb1", { path: second, name: "file-001.js", machine: null, preview: false });
+        const switching = fv.render(fvCx);
+        assert.ok(collectText(switching).includes("file-001.js"));
+        assert.ok(
+          collectText(switching).includes(core.t("files.loadingFile")),
+          "The previous file is hidden in the very first frame"
+        );
+        await flushAsync();
+        assert.equal(fv.primaryDoc.path, second);
+        assert.ok(!collectText(fv.render(fvCx)).includes(core.t("files.loadingFile")));
+        core.closeFileTab("tb1", second, null);
 
         core.closeFileTab("tb1", stageAfterOpen.files[0].path, null);
         assert.equal(core.getThreadFileStage("tb1").files.length, 0);

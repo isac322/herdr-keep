@@ -3851,27 +3851,60 @@ export default class KeepSidebar extends View {
 
       // Only the scroll viewport clips this list. Its content height already excludes a
       // departing row while the last follower is still drawn below the new bottom edge.
-      const topListNode = useFlowTop
-        ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
-        : flowList([
-            ...topHdrEntries.map((hItem) => ({
-              y: hItem.y,
-              node: this.flowSlot(`sb-hdr-${hItem.key}`, `top:hdr:${hItem.key}`, hItem.y, hItem.h, rowView, hItem.node),
-            })),
-            ...topRowEntries.map((r) => ({
-              y: r.y,
-              node: this.motionRowWrap(
-                `sb-pos-${r.tabId}`,
-                `top:${r.tabId}`,
-                r.y,
-                r.h,
-                r.item,
-                r.sec,
-                moveIn(r.tabId, "top"),
-                rowView
-              ),
-            })),
-          ]);
+      const topListNode =
+        !q && !resolvedFilterKey && !projectList.length && !allSpaces.length && !hasBottomShelves && !topContentH
+          ? v_flex()
+              .id("sb-start")
+              .w_full()
+              .p(16)
+              .gap(10)
+              .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).child(t("sidebar.getStarted")))
+              .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("sidebar.startHint")))
+              .child(
+                zedBtn(c, {
+                  id: "sb-start-project",
+                  label: t("sidebar.addProject"),
+                  icon: "folder-plus",
+                  variant: "primary",
+                  onClick: () => openNewProjectDialog({}),
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "sb-start-scratch",
+                  label: t("sidebar.startScratch"),
+                  variant: "ghost",
+                  onClick: () => openNewThreadDialog({ isScratch: true }),
+                })
+              )
+          : useFlowTop
+            ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
+            : flowList([
+                ...topHdrEntries.map((hItem) => ({
+                  y: hItem.y,
+                  node: this.flowSlot(
+                    `sb-hdr-${hItem.key}`,
+                    `top:hdr:${hItem.key}`,
+                    hItem.y,
+                    hItem.h,
+                    rowView,
+                    hItem.node
+                  ),
+                })),
+                ...topRowEntries.map((r) => ({
+                  y: r.y,
+                  node: this.motionRowWrap(
+                    `sb-pos-${r.tabId}`,
+                    `top:${r.tabId}`,
+                    r.y,
+                    r.h,
+                    r.item,
+                    r.sec,
+                    moveIn(r.tabId, "top"),
+                    rowView
+                  ),
+                })),
+              ]);
 
       const focusActiveTerminal = () => {
         const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;

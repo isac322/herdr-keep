@@ -866,6 +866,8 @@ export default class KeepFileViewer extends View {
 
       // Trigger async load or re-reveal if active file changed (defer release/creation past render())
       if (this.primaryDoc.key !== activeKey) {
+        // Reject the previous read now, before the deferred load can start.
+        this._primaryGen++;
         this.primaryDoc = {
           ...emptyDoc(),
           key: activeKey,
@@ -902,6 +904,7 @@ export default class KeepFileViewer extends View {
       if (fileStage.splitCompare && secTab) {
         const secKey = fileTabKey(secTab.path, secTab.machine);
         if (this.secondaryDoc.key !== secKey) {
+          this._secondaryGen++;
           this.secondaryDoc = {
             ...emptyDoc(),
             key: secKey,
@@ -1600,7 +1603,8 @@ export default class KeepFileViewer extends View {
               )
             )
             .when(
-              Boolean(this.editorState) && !(this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered),
+              Boolean(this.primaryDoc.spec && this.editorState) &&
+                !(this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered),
               (el) =>
                 el.child(
                   zedIconBtn(c, {
@@ -1749,7 +1753,8 @@ export default class KeepFileViewer extends View {
               })
             );
         }
-        if (es) {
+        // Editor release is deferred past render. Its content still belongs to the old tab.
+        if (doc.spec && es) {
           return zedCodeEditor({
             id: paneId,
             editorState: es,

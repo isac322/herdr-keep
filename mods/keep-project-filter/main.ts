@@ -191,8 +191,8 @@ export default class KeepProjectFilter extends View {
                     id: "pf-all",
                     h: rowH,
                     px: 8,
-                    bg: !active || this.at === 0 ? c.selected : "#00000000",
-                    hoverBg: !active || this.at === 0 ? c.selected : c.hover,
+                    bg: this.at === 0 ? c.selected : "#00000000",
+                    hoverBg: this.at === 0 ? c.selected : c.hover,
                     onClick: () => selectFilter(null),
                     child: h_flex()
                       .w_full()
@@ -255,8 +255,8 @@ export default class KeepProjectFilter extends View {
                       id: `pf-${pid}`,
                       h: rowH,
                       px: 8,
-                      bg: isSel || isKey ? c.selected : "#00000000",
-                      hoverBg: isSel || isKey ? c.selected : c.hover,
+                      bg: isKey ? c.selected : "#00000000",
+                      hoverBg: isKey ? c.selected : c.hover,
                       onClick: () => selectFilter(pid),
                       onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                       child: h_flex()

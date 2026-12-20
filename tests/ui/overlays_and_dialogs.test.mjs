@@ -181,8 +181,14 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "overflow_y_scrollbar" in pfBigProps,
         "Large project filter list (>340px) enables overflow_y_scrollbar"
       );
+      const initial = core.getState().ui.projectFilter;
       pressKey(pfTree, null, "down");
-      pressKey(pfTree, null, "up");
+      const moved = pfView.render(pfCx);
+      const selectedBg = nodeProps(findById(pfTree, "pf-all").node).bg;
+      assert.notEqual(nodeProps(findById(moved, "pf-all").node).bg, selectedBg);
+      assert.equal(core.getState().ui.projectFilter, initial, "Arrow keys only move the cursor");
+      pressKey(moved, null, "up");
+      assert.equal(nodeProps(findById(pfView.render(pfCx), "pf-all").node).bg, selectedBg);
       clickElement(pfTree, "pf-all");
       const pfAlphaKey = core.getAllProjects().find((p) => p.name === "alpha")?.key || "local::/tmp/alpha";
       clickElement(pfTree, `pf-${pfAlphaKey}`);
@@ -241,6 +247,25 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           !collectIds(ntTree).includes("nt-ag-omo"),
           "Agent strip starts collapsed until nt-agent-toggle clicked"
         );
+
+        const targetBefore = ntView.selectedProjKey;
+        const originalAgent = ntView.agent;
+        const closedBefore = host.closedOverlays.length;
+        clickElement(ntTree, "nt-agent-toggle");
+        pressKey(ntView.render(ntCx), null, "home");
+        pressKey(ntView.render(ntCx), null, "down");
+        assert.equal(ntView.selectedProjKey, targetBefore, "The project behind the menu stays put");
+        assert.equal(ntView.agent, originalAgent);
+        assert.equal(pressKey(ntView.render(ntCx), null, "enter")._stopped, true);
+        await flushAsync();
+        assert.equal(ntView.agent, "codex");
+        assert.equal(ntView.showAgents, false);
+        assert.equal(host.closedOverlays.length, closedBefore, "Enter picks a harness without launching");
+        clickElement(ntView.render(ntCx), "nt-agent-toggle");
+        pressKey(ntView.render(ntCx), null, "end");
+        pressKey(ntView.render(ntCx), null, "escape");
+        assert.equal(ntView.agent, "codex", "Escape cancels the uncommitted choice");
+        ntTree = ntView.render(ntCx);
 
         // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
         clickElement(ntTree, "nt-agent-toggle");
@@ -561,6 +586,11 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         pressKey(npBrowseView.render(npBrowseCx), "fb-filter-wrap", "escape");
         await flushAsync();
         assert.equal(npBrowseView.browser.filterQuery, "", "Escape inside filter clears filter before closing browser");
+        npBrowseView.browser.filterInput.set_value("dir-02");
+        npBrowseView.browser.filterInput.emit("change", {}, npBrowseCx);
+        nodeHandler(npBrowseView.render(npBrowseCx), "action_keep_popup_escape")({}, npBrowseCx);
+        assert.equal(npBrowseView.browser.filterQuery, "");
+        assert.equal(npBrowseView.browsing, true, "A native escape action clears the inner filter first");
         clickElement(npBrowseView.render(npBrowseCx), "fb-up");
         await flushAsync();
         clickElement(npBrowseView.render(npBrowseCx), "fb-home");
@@ -582,6 +612,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const { view: npView, cx: npCx, props: npProps } = mountView("keep-new-project", {});
         await flushAsync();
         npView.cloneBase = "/Users/tester/workspace";
+        npView.discoveredRepos = [];
+        assert.ok(collectText(npView.render(npCx)).includes(core.t("newProject.noRepos")));
+        npView.queryInput.set_value("zzznomatch");
+        npView.queryInput.emit("change", {}, npCx);
+        assert.ok(collectText(npView.render(npCx)).includes(core.t("newProject.noMatches")));
+        pressKey(npView.render(npCx), null, "escape");
+        assert.equal(npView.queryInput.value(), "");
         npView.discoveredRepos = [
           {
             name: "fresh-alpha",
@@ -897,6 +934,17 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
       clickElement(prTree, "prs-refresh");
       await flushAsync();
+      prView.prErrors = [{ machine: null, message: "No such file or directory" }];
+      const partial = prView.render(prCx);
+      assert.ok(collectIds(partial).includes("pr-open-7"));
+      assert.ok(collectText(partial).includes(core.t("prs.partial")));
+      prView.prs = [];
+      const failed = prView.render(prCx);
+      assert.ok(collectText(failed).includes(core.t("prs.failed")));
+      assert.ok(!collectText(failed).includes(core.t("prs.totalCount", { n: 0 })));
+      clickElement(failed, "prs-retry");
+      await flushAsync();
+      assert.ok(collectIds(prView.render(prCx)).includes("pr-open-7"));
 
       let resolvePrRpc;
       host.rpcHandler = (method, _params) =>
@@ -1743,6 +1791,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         await flushAsync();
         phTree = phView.render(phCx);
+        phView._viewW = 328;
+        const slimHome = phView.render(phCx);
+        const launchTarget = drv.findById(slimHome, "ph-launch-target").node;
+        assert.ok(collectIds(launchTarget).includes("ph-cta-start"));
+        assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
+        assert.ok("w_full" in nodeProps(launchTarget), "Start and branch share a dedicated full-width row");
+        phView._viewW = 820;
         clickElement(phTree, "ph-mode-worktree");
         assert.equal(
           core.getRememberedWorktreeMode(null, "/Users/tester/acme"),

@@ -172,7 +172,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         "keep-context-menu renders Korean"
       );
       assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
-      assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("개"), "keep-prs renders Korean");
+      assert.ok(
+        textStr(prM).includes("Pull Request") && textStr(prM).includes("열림"),
+        "keep-prs renders Korean filters even while loading"
+      );
       host.props = prM.props;
       assert.equal(
         collectTooltips(prM.view.render(prM.cx)).get("prs-close"),
@@ -1263,7 +1266,8 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         setV.browser.filterInput.emit("change", {}, setCx);
         assert.equal(setV.browser.dirs.length, 1, "26: local instant filter narrows dirs synchronously");
         assert.equal(setV.browser.dirs[0]?.name, "rust");
-        setV.browser.clearFilter(setCx);
+        nodeHandler(setV.render(setCx), "action_keep_popup_escape")({}, setCx);
+        assert.ok(setV.browsingLoc, "Clearing the current filter keeps the folder browser open");
         assert.equal(setV.browser.dirs.length, 2, "26: local clearFilter restores dirs synchronously");
         await flushAsync();
         assert.equal(dirCalls.length, callsBeforeFilter, "26: complete-dir filter & clear issue 0 remote RPCs");

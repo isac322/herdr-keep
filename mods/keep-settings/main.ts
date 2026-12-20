@@ -104,6 +104,7 @@ import {
   setQaScopeMeta,
   withFrameSnapshot,
   createViewScope,
+  bindPopupEscapeKey,
   normalizeKey,
   onInputChange,
   trackInputFocus,
@@ -939,6 +940,7 @@ export default class KeepSettings extends View {
     this._agentProbeScope = null;
     this._pendingLocEdits = new Map();
     const p = this.liveProps(_props);
+    bindPopupEscapeKey(cx);
     this._scope = createViewScope(this, cx, {
       modName: "keep-settings",
       overlay: p?.overlay as string | undefined,
@@ -1686,12 +1688,12 @@ export default class KeepSettings extends View {
     return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
-  renderScopeSwitcher(c: ThemePalette): Element | null {
+  renderScopeSwitcher(c: ThemePalette, compact: boolean): Element | null {
     const machines = this.getMachinesForScopeUi();
     if (!this.hasScopeSwitchUi()) return null;
     const isAll = !this._targetScope;
 
-    if (machines.length <= 3) {
+    if (!compact && machines.length <= 3) {
       return h_flex()
         .id("set-scope-bar")
         .flex_none()
@@ -1793,8 +1795,15 @@ export default class KeepSettings extends View {
                   .bg(curObj!.online ? c.done : c.blocked)
               )
             )
-            .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(ddLabel))
-            .child(div().text_size(UI.fsMeta).text_color(c.dim).child(`(${machines.length})`))
+            .child(
+              div()
+                .max_w(compact ? 96 : 180)
+                .overflow_hidden()
+                .child(flexTruncateText(ddLabel, { size: UI.fsMeta, weight: "semibold", color: c.fg, flex: false }))
+            )
+            .when(!compact, (el) =>
+              el.child(div().text_size(UI.fsMeta).text_color(c.dim).child(`(${machines.length})`))
+            )
             .child(
               svg(I(this.machineMenuOpen ? "chevron-up" : "chevron-down"))
                 .w(12)
@@ -1817,7 +1826,7 @@ export default class KeepSettings extends View {
 
   renderScopeDropdownMenu(c: ThemePalette): Element | null {
     const machines = this.getMachinesForScopeUi();
-    if (!this.machineMenuOpen || machines.length <= 3) return null;
+    if (!this.machineMenuOpen) return null;
     const isAll = !this._targetScope;
 
     return div()
@@ -4896,20 +4905,18 @@ export default class KeepSettings extends View {
     }).length;
 
     const pcInheritLabel = t("settings.pcInherit");
-    const pcCleanOffLabel = t("settings.pcCleanOff");
     const pcCustomLabel = t("settings.pcCustom");
-    const pcFetchInheritLabel = t("settings.pcFetchInherit");
-    const pcFetchOffLabel = t("settings.pcFetchOff");
+    const ruleGroup = (label: string, control: Element) =>
+      v_flex()
+        .flex_none()
+        .gap(4)
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).child(label))
+        .child(control);
     const projWarnNeverLabel = t("settings.projWarnNever");
     const projResetTip = t("settings.projReset");
-    const cleanupModeOpts = [
+    const ruleModeOpts = [
       { value: "inherit", label: pcInheritLabel },
-      { value: "off", label: pcCleanOffLabel },
-      { value: "custom", label: pcCustomLabel },
-    ];
-    const fetchModeOpts = [
-      { value: "inherit", label: pcFetchInheritLabel },
-      { value: "off", label: pcFetchOffLabel },
+      { value: "off", label: t("settings.pcOff") },
       { value: "custom", label: pcCustomLabel },
     ];
     const hoProjModeOpts = [
@@ -5027,38 +5034,48 @@ export default class KeepSettings extends View {
                         )
                         .child(
                           h_flex()
-                            .flex_none()
-                            .gap(6)
-                            .items_center()
+                            .min_w(0)
+                            .max_w_full()
+                            .gap(12)
+                            .items_end()
                             .flex_wrap()
                             .child(
-                              zedSeg(c, `pcmode-${idx}`, cleanupModeOpts, cMode, (v) => {
-                                if (v === "inherit") setPcRule(null);
-                                else if (v === "off") setPcRule({ mode: "off" });
-                                else {
-                                  const safeKeep =
-                                    pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
-                                  setPcRule({
-                                    ...OFF_WORKTREE_CLEANUP_DEFAULTS,
-                                    ...pWc,
-                                    mode: "custom",
-                                    worktreeKeepWhen: safeKeep,
-                                  });
-                                }
-                              })
+                              ruleGroup(
+                                t("settings.pcCleanup"),
+                                zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
+                                  if (v === "inherit") setPcRule(null);
+                                  else if (v === "off") setPcRule({ mode: "off" });
+                                  else {
+                                    const safeKeep =
+                                      pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
+                                    setPcRule({
+                                      ...OFF_WORKTREE_CLEANUP_DEFAULTS,
+                                      ...pWc,
+                                      mode: "custom",
+                                      worktreeKeepWhen: safeKeep,
+                                    });
+                                  }
+                                })
+                              )
                             )
                             .child(
-                              zedSeg(c, `pc-fetch-mode-${idx}`, fetchModeOpts, fMode, (v) => {
-                                if (v === "inherit") setPfRule(null);
-                                else if (v === "off") setPfRule({ mode: "off" });
-                                else setPfRule({ mode: "custom", minutes: fMin });
-                              })
+                              ruleGroup(
+                                t("settings.gitAutoFetchTitle"),
+                                zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
+                                  if (v === "inherit") setPfRule(null);
+                                  else if (v === "off") setPfRule({ mode: "off" });
+                                  else setPfRule({ mode: "custom", minutes: fMin });
+                                })
+                              )
                             )
                             .child(
-                              zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
-                                if (v === "inherit") setPhoRule(null);
-                                else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
-                              })
+                              ruleGroup(
+                                t("settings.pcHandoffLabel"),
+                                zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
+                                  if (v === "inherit") setPhoRule(null);
+                                  else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
+                                })
+                              )
                             )
                             .when(cMode !== "inherit" || fMode !== "inherit" || hoProjMode !== "inherit", (el) =>
                               el.child(
@@ -6360,6 +6377,7 @@ export default class KeepSettings extends View {
             id: "keep-settings-card",
             width: 940,
             height: 640,
+            captureEscape: true,
             onClose: () => {
               this.browser.commitRememberedPath();
               this.browsingLoc = null;
@@ -6371,6 +6389,10 @@ export default class KeepSettings extends View {
               const nk = normalizeKey(ev);
               if (nk.key === "escape" && nk.unmodified) {
                 c2?.stop_propagation?.();
+                if (this.browser.filterQuery) {
+                  this.browser.clearFilter(c2);
+                  return;
+                }
                 this.browser.commitRememberedPath();
                 this.browsingLoc = null;
                 this.handle.focus();
@@ -6573,8 +6595,11 @@ export default class KeepSettings extends View {
 
           const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
           const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
-          const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c) : null;
-          const ddMenu = showScopeSwitcher ? this.renderScopeDropdownMenu(c) : null;
+          const vp = settingsViewport();
+          const compact = Boolean(vp && vp.width / hostZoom() < 800);
+          const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c, compact) : null;
+          const ddMenu =
+            scopeEl && (compact || this.getMachinesForScopeUi().length > 3) ? this.renderScopeDropdownMenu(c) : null;
           const anyMachineBusy = Object.values(this.machineBusy || {}).some(Boolean);
           setQaScopeMeta(this._scope, {
             busy: Boolean(anyMachineBusy || this._agentProbeInFlight || this._rc?.state?.cleanupRunning),
@@ -6584,6 +6609,7 @@ export default class KeepSettings extends View {
             id: "keep-settings-card",
             width: 940,
             height: dialogH,
+            captureEscape: Boolean(ddMenu),
             onClose: () => safeCloseOverlay(this.liveProps().overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
@@ -6669,7 +6695,7 @@ export default class KeepSettings extends View {
                               return zedTab(
                                 h_flex()
                                   .h(SETTINGS_TAB_H)
-                                  .px(10)
+                                  .px(compact ? 6 : 10)
                                   .gap(6)
                                   .border_b(2)
                                   .border_color(on ? c.accent : "#00000000")
@@ -6678,12 +6704,14 @@ export default class KeepSettings extends View {
                                   .font_weight(on ? 600 : 500)
                                   .text_color(on ? c.fg : c.muted)
                                   .hover((sh) => sh.text_color(c.fg))
-                                  .child(
-                                    svg(I(item.icon))
-                                      .w(13)
-                                      .h(13)
-                                      .flex_none()
-                                      .text_color(on ? c.accentText : c.muted)
+                                  .when(!compact, (el) =>
+                                    el.child(
+                                      svg(I(item.icon))
+                                        .w(13)
+                                        .h(13)
+                                        .flex_none()
+                                        .text_color(on ? c.accentText : c.muted)
+                                    )
                                   )
                                   .child(t(item.labelKey)),
                                 {
