@@ -49,6 +49,7 @@ import {
   zedFloatCard,
   zedDialogFrame,
   createViewScope,
+  bindPopupEscapeKey,
   normalizeKey,
   onInputChange,
   trackInputFocus,
@@ -97,6 +98,9 @@ export default class KeepNewThread extends View {
   error!: string | null;
   query!: string;
   showAgents!: boolean;
+  private agentCursor = "";
+  private openingAgents = false;
+  private cancelAgentReveal?: () => void;
   showMachines!: boolean;
   showBasePicker!: boolean;
   _agentProbeGen!: number;
@@ -137,6 +141,7 @@ export default class KeepNewThread extends View {
   }
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    bindPopupEscapeKey(cx);
     this._closed = false;
     const p = this.liveProps(_props);
     this._scope = createViewScope(this, cx, {
@@ -224,7 +229,7 @@ export default class KeepNewThread extends View {
 
     if (!checking()) {
       this._scope.after(40, () => {
-        if (!this._closed && !isInputFocused(this.branchInput)) {
+        if (!this._closed && !this.showAgents && !isInputFocused(this.branchInput)) {
           setInputFocusTracked(this.searchInput, true);
           this.searchInput?.focus();
         }
@@ -615,8 +620,81 @@ export default class KeepNewThread extends View {
     this.agent = allAvailable[next];
   }
 
+  private clearSearch(cx: Context): void {
+    this.query = "";
+    this.error = null;
+    this.searchInput.set_value("");
+    this.ensureValidSelection(cx);
+    this.searchInput.focus();
+    cx.notify();
+  }
+
+  private openAgents(cx: Context): void {
+    this.showBasePicker = this.showMachines = false;
+    this.showAgents = true;
+    this.agentCursor = this.agent;
+    this.showMoreAgents = this.getLauncherAgentBuckets().more.some((entry) => entry.id === this.agent);
+    // Keep Enter and arrows out of the text field while the picker owns the keyboard.
+    this.handle.focus();
+    this.openingAgents = !checking();
+    if (this.openingAgents) {
+      this.cancelAgentReveal = this._scope?.after(16, () => {
+        this.openingAgents = false;
+        this._scope?.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  private closeAgents(cx: Context, choice?: string): void {
+    this.cancelAgentReveal?.();
+    this.cancelAgentReveal = undefined;
+    this.showAgents = this.showMoreAgents = false;
+    if (choice) this.agent = choice;
+    this.searchInput.focus();
+    cx.notify();
+  }
+
+  private agentKey(key: string, shift: boolean, cx: Context): void {
+    const { pinned, more } = this.getLauncherAgentBuckets();
+    const rows = pinned.map((a) => a.id);
+    if (more.length) {
+      rows.push("more");
+      if (this.showMoreAgents) rows.push(...more.map((a) => a.id));
+    }
+    rows.push("shell");
+    const current = Math.max(0, rows.indexOf(this.agentCursor));
+    if (key === "escape") {
+      this.closeAgents(cx);
+      return;
+    }
+    if (key === "enter" || key === "space" || key === " ") {
+      if (rows[current] === "more") {
+        this.showMoreAgents = !this.showMoreAgents;
+        cx.notify();
+      } else this.closeAgents(cx, rows[current]);
+      return;
+    }
+    const direction =
+      key === "tab"
+        ? shift
+          ? -1
+          : 1
+        : key === "down" || key === "arrowdown"
+          ? 1
+          : key === "up" || key === "arrowup"
+            ? -1
+            : 0;
+    if (!direction && key !== "home" && key !== "end") return;
+    const next =
+      key === "home" ? 0 : key === "end" ? rows.length - 1 : (current + direction + rows.length) % rows.length;
+    this.agentCursor = rows[next];
+    if (this.agentCursor !== "shell") this.agentPopScroll?.scroll_to_item(next);
+    cx.notify();
+  }
+
   triggerSubmit(cx: KeepCx | null = null): void {
-    if (this._submitting || this._closed) return;
+    if (this.showAgents || this._submitting || this._closed) return;
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
       cx?.notify?.();
@@ -772,25 +850,24 @@ export default class KeepNewThread extends View {
       return zedDialogFrame(c, {
         id: "keep-new-thread-card",
         width: 520,
+        captureEscape: Boolean(this.query || this.showAgents || this.showBasePicker || this.showMachines),
         height: 412,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
+          if (this.showAgents && nk.unmodified) {
+            c2.stop_propagation();
+            this.agentKey(nk.key, nk.shift, c2);
+            return;
+          }
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
-            if (this.showAgents) {
-              this.showAgents = false;
-              this.showMoreAgents = false;
-              this.searchInput.focus();
+            if (this.showBasePicker || this.showMachines) {
+              this.showBasePicker = this.showMachines = false;
               c2.notify();
             } else if (this.query.length > 0) {
-              this.query = "";
-              this.error = null;
-              this.searchInput.set_value("");
-              this.ensureValidSelection(c2);
-              this.searchInput.focus();
-              c2.notify();
+              this.clearSearch(c2);
             } else {
               safeCloseOverlay(this.liveProps().overlay);
             }
@@ -862,13 +939,7 @@ export default class KeepNewThread extends View {
                         flush: true,
                         size: UI.dlgHeadH,
                         iconSize: 12,
-                        onClick: (_e, c2) => {
-                          this.query = "";
-                          this.searchInput.set_value("");
-                          this.ensureValidSelection(c2);
-                          this.searchInput.focus();
-                          c2.notify();
-                        },
+                        onClick: (_e, c2) => this.clearSearch(c2),
                       })
                     )
                   )
@@ -1133,18 +1204,13 @@ export default class KeepNewThread extends View {
                       .justify_between()
                       .when(noMatches, (el) =>
                         el.child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(6)
-                            .items_center()
-                            .child(svg(I("search")).w(12).h(12).flex_none().text_color(c.dim))
-                            .child(
-                              flexTruncateText(t("newThread.noMatches", { q: this.query }), {
-                                size: UI.fsSub,
-                                color: c.dim,
-                              })
-                            )
+                          zedBtn(c, {
+                            id: "nt-reset-search",
+                            label: t("common.clearSearch"),
+                            size: "xs",
+                            variant: "ghost",
+                            onClick: (_e, c2) => this.clearSearch(c2),
+                          })
                         )
                       )
                       .when(
@@ -1561,12 +1627,11 @@ export default class KeepNewThread extends View {
                           {
                             id: "nt-agent-toggle",
                             role: "button",
-                            label: curDef.name,
+                            label: `${t("newThread.chooseAgent")} · ${curDef.name}`,
                             meta: { expanded: this.showAgents },
                             onClick: (_e, c2) => {
-                              this.showAgents = !this.showAgents;
-                              if (!this.showAgents) this.searchInput.focus();
-                              c2.notify();
+                              if (this.showAgents) this.closeAgents(c2);
+                              else this.openAgents(c2);
                             },
                           }
                         )
@@ -1624,7 +1689,7 @@ export default class KeepNewThread extends View {
           )
           // Floating Agent Menu Popover (zero shift on parent layout, installed-only)
           .when(this.showAgents, (el) => {
-            const { pinned: pinnedAgents, more: moreAgents } = this.getLauncherAgentBuckets();
+            const { pinned: pinnedAgents, more: moreAgents } = agentBuckets;
             const shellDef = {
               id: "shell",
               name: t("newThread.shell"),
@@ -1635,6 +1700,7 @@ export default class KeepNewThread extends View {
             const renderAgentOption = (def: Record<string, any>, idx: number, kbdHint = "") => {
               const k = String(def.id);
               const on = this.agent === k;
+              const focused = this.agentCursor === k;
               return zedListRow(
                 h_flex()
                   .w_full()
@@ -1643,11 +1709,11 @@ export default class KeepNewThread extends View {
                   .gap(7)
                   .items_center()
                   .justify_between()
-                  .border_l(on ? 3 : 0)
-                  .border_color(c.accent)
-                  .bg(on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                  .border_l(3)
+                  .border_color(focused ? c.accent : "#00000000")
+                  .bg(focused ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                   .hover((sh) => {
-                    if (!on) sh.bg(c.hover);
+                    if (!focused) sh.bg(c.hover);
                   })
                   .child(
                     h_flex()
@@ -1672,12 +1738,7 @@ export default class KeepNewThread extends View {
                   id: `nt-ag-${k}`,
                   label: def.name,
                   selected: on,
-                  onClick: (_e, c2) => {
-                    this.agent = k;
-                    this.showAgents = false;
-                    this.searchInput.focus();
-                    c2.notify();
-                  },
+                  onClick: (_e, c2) => this.closeAgents(c2, k),
                 }
               );
             };
@@ -1690,7 +1751,7 @@ export default class KeepNewThread extends View {
                         .w_full()
                         .h(UI.listRowH)
                         .px(9)
-                        .bg(c.chrome)
+                        .bg(this.agentCursor === "more" ? c.selected : c.chrome)
                         .border_t(1)
                         .border_color(c.borderSubtle)
                         .items_center()
@@ -1716,6 +1777,7 @@ export default class KeepNewThread extends View {
                         label: t("agents.moreCount", { count: moreAgents.length }),
                         meta: { expanded: this.showMoreAgents },
                         onClick: (_e, c2) => {
+                          this.agentCursor = "more";
                           this.showMoreAgents = !this.showMoreAgents;
                           c2.notify();
                         },
@@ -1743,21 +1805,19 @@ export default class KeepNewThread extends View {
                 zedInteractive(div().absolute().top(0).left(0).size_full(), {
                   id: "nt-agent-backdrop",
                   role: "button",
-                  label: "Close agent menu",
+                  label: t("common.close"),
                   cursorPointer: false,
-                  onClick: (_e, c2) => {
-                    this.showAgents = false;
-                    this.showMoreAgents = false;
-                    this.searchInput.focus();
-                    c2.notify();
-                  },
+                  onClick: (_e, c2) => this.closeAgents(c2),
                 })
               )
               .child(
                 div()
                   .absolute()
                   .left(10)
+                  .id("nt-agent-reveal")
                   .bottom(UI.dlgFootH + 6)
+                  .opacity(this.openingAgents ? 0.45 : 1)
+                  .transition("opacity", { duration: 100, easing: "ease-out" })
                   .child(
                     zedFloatCard(c, {
                       id: "nt-agent-popover",

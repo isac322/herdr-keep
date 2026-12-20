@@ -20,6 +20,7 @@ import {
   openExternalUrl,
   locKey,
   type MachinePrListResult,
+  zedBtn,
   zedIconBtn,
   zedDlgHead,
   zedDlgFoot,
@@ -181,6 +182,15 @@ export default class KeepPullRequests extends View {
       const st = getState();
       const allSpaces = spaces();
       const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
+      const failed = this.prErrors.length > 0 && this.prs.length === 0;
+      const refresh = (_e: unknown, c2: Context) => {
+        if (!isKeepLayoutActive()) {
+          this._keepLayoutRequired = true;
+          c2?.notify?.();
+          return;
+        }
+        this._scope?.spawn((c3) => this.loadPrs(c3));
+      };
 
       return zedDialogFrame(c, {
         id: "keep-prs-card",
@@ -210,7 +220,7 @@ export default class KeepPullRequests extends View {
                     .px(10)
                     .text_size(UI.fsMeta)
                     .text_color(c.dim)
-                    .child(t("prs.shownCount", { n: shown.length }))
+                    .child(failed || this.loading ? "" : t("prs.shownCount", { n: shown.length }))
                 )
                 .child(
                   zedIconBtn(c, {
@@ -220,14 +230,7 @@ export default class KeepPullRequests extends View {
                     flush: true,
                     size: UI.dlgHeadH,
                     iconSize: UI.icon,
-                    onClick: (_e, c2) => {
-                      if (!isKeepLayoutActive()) {
-                        this._keepLayoutRequired = true;
-                        c2?.notify?.();
-                        return;
-                      }
-                      this._scope?.spawn((c3) => this.loadPrs(c3));
-                    },
+                    onClick: refresh,
                   })
                 ),
               onClose: () => safeCloseOverlay(this.liveProps().overlay),
@@ -269,13 +272,20 @@ export default class KeepPullRequests extends View {
                 )
                 .when(!this.loading && this.prErrors.length > 0, (el) =>
                   el.child(
-                    h_flex()
+                    v_flex()
                       .w_full()
                       .px(12)
-                      .py(8)
-                      .gap(8)
+                      .py(12)
+                      .gap(6)
                       .bg(c.errorSurface)
-                      .items_center()
+                      .child(
+                        div()
+                          .font_semibold()
+                          .text_size(UI.fsControl)
+                          .text_color(c.error)
+                          .child(t(failed ? "prs.failed" : "prs.partial"))
+                      )
+                      .child(div().text_size(UI.fsControl).text_color(c.fg).child(t("prs.recovery")))
                       .child(
                         flexTruncateText(
                           this.prErrors.map((e) => (e.machine ? `@${e.machine}: ${e.message}` : e.message)).join(" · "),
@@ -419,7 +429,11 @@ export default class KeepPullRequests extends View {
               leftEl: div()
                 .text_size(UI.fsSub)
                 .text_color(c.dim)
-                .child(t("prs.totalCount", { n: shown.length })),
+                .child(failed || this.loading ? "" : t("prs.totalCount", { n: shown.length })),
+              rightEl:
+                failed && !this.loading
+                  ? zedBtn(c, { id: "prs-retry", label: t("common.refresh"), icon: "refresh-cw", onClick: refresh })
+                  : null,
             })
           ),
       });

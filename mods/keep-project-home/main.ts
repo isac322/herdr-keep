@@ -2040,6 +2040,8 @@ export default class KeepProjectHome extends View {
       const wEff = this._viewW > 0 ? this._viewW : Number(shared("keep.hdrW")) || 900;
       const hEff = this._viewH > 0 ? this._viewH : 700;
       const narrowHome = wEff < 700;
+      // The launcher lives beside the sidebar, so size it from its own pane.
+      const stackLaunch = wEff < 520;
       const flipHeroPopUp = hEff < 440;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
@@ -2545,145 +2547,160 @@ export default class KeepProjectHome extends View {
                         );
                       })
                   )
-                  // Row 1: Fixed-Slot Carbon Action Bar (h=36)
                   .child(
-                    h_flex()
+                    (stackLaunch ? v_flex() : h_flex())
+                      .id("ph-launch")
                       .w_full()
-                      .h(36)
                       .gap(6)
                       .items_stretch()
-                      // Slot 1: Agent Trigger
                       .child(
-                        (() => {
-                          const agOpen = agentPopOpen;
-                          const agentTrigger = zedInteractive(
-                            h_flex()
-                              .size_full()
-                              .px(10)
-                              .gap(7)
-                              .items_center()
-                              .justify_between()
-                              .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
-                              .when(agOpen && !flipHeroPopUp, (el) => el.border_b(2).border_color(c.focusBorder))
-                              .when(agOpen && flipHeroPopUp, (el) => el.border_t(2).border_color(c.focusBorder))
-                              .when(isOnline, (el) =>
-                                el.hover((sh) => {
-                                  if (!agOpen) sh.bg(c.hover);
-                                })
-                              )
-                              .child(
+                        h_flex()
+                          .h(36)
+                          .gap(6)
+                          .when(stackLaunch, (row) => row.w_full())
+                          .when(!stackLaunch, (row) => row.flex_none())
+                          // Slot 1: Agent Trigger
+                          .child(
+                            (() => {
+                              const agOpen = agentPopOpen;
+                              const agentTrigger = zedInteractive(
                                 h_flex()
-                                  .flex_1()
-                                  .min_w(0)
+                                  .size_full()
+                                  .px(10)
                                   .gap(7)
                                   .items_center()
-                                  .child(renderAgentIcon(curAgent, 15, { c }))
-                                  .child(
-                                    flexTruncateText(curAgent.name, {
-                                      size: UI.fsControl,
-                                      weight: "medium",
-                                      color: isOnline ? c.fg : c.dim,
+                                  .justify_between()
+                                  .bg(!isOnline ? c.chrome : agOpen ? c.selected : c.raised)
+                                  .when(agOpen && !flipHeroPopUp, (el) => el.border_b(2).border_color(c.focusBorder))
+                                  .when(agOpen && flipHeroPopUp, (el) => el.border_t(2).border_color(c.focusBorder))
+                                  .when(isOnline, (el) =>
+                                    el.hover((sh) => {
+                                      if (!agOpen) sh.bg(c.hover);
                                     })
                                   )
-                              )
-                              .child(
-                                svg(I(agOpen !== flipHeroPopUp ? "chevron-up" : "chevron-down"))
-                                  .w(11)
-                                  .h(11)
-                                  .flex_none()
-                                  .text_color(agOpen ? c.fg : c.dim)
-                              ),
-                            {
-                              id: "ph-trigger-agent",
-                              role: "button",
-                              label: curAgent.name,
-                              enabled: isOnline,
-                              cursorPointer: isOnline,
-                              onClick: (_e, c2) => this.togglePopover("agent", c2),
-                            }
-                          );
-                          return Popup.new("ph-pop-wrap-agent", agentTrigger)
-                            .w(narrowHome ? 124 : 148)
-                            .h(36)
-                            .anchor(flipHeroPopUp ? "bottom_left" : "top_left")
-                            .when(agentPopOpen, (p) =>
-                              p.content(
-                                this.wrapPopoverContent(
-                                  "agent",
-                                  flipHeroPopUp,
-                                  this.renderAgentPopover(binding, hEff, flipHeroPopUp)
-                                )
-                              )
-                            );
-                        })()
-                      )
-                      // Slot 2: Local | Worktree Segment
-                      .when(effIsGit, (el) =>
-                        el.child(
-                          h_flex()
-                            .id("ph-slot-mode")
-                            .w(narrowHome ? 128 : 156)
-                            .h(36)
-                            .bg(isOnline ? c.raised : c.chrome)
-                            .children(
-                              [
-                                { val: "local" as const, label: t("newThread.modeLocalShort") },
-                                { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
-                              ].map((opt) => {
-                                const on = mode === opt.val;
-                                return zedTab(
-                                  h_flex()
-                                    .w(narrowHome ? 64 : 78)
-                                    .h_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(isOnline && on ? c.selected : "#00000000")
-                                    .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
-                                    .when(isOnline, (e2) =>
-                                      e2.hover((sh) => {
-                                        if (!on) sh.bg(c.hover);
-                                      })
+                                  .child(
+                                    h_flex()
+                                      .flex_1()
+                                      .min_w(0)
+                                      .gap(7)
+                                      .items_center()
+                                      .child(renderAgentIcon(curAgent, 15, { c }))
+                                      .child(
+                                        flexTruncateText(curAgent.name, {
+                                          size: UI.fsControl,
+                                          weight: "medium",
+                                          color: isOnline ? c.fg : c.dim,
+                                        })
+                                      )
+                                  )
+                                  .child(
+                                    svg(I(agOpen !== flipHeroPopUp ? "chevron-up" : "chevron-down"))
+                                      .w(11)
+                                      .h(11)
+                                      .flex_none()
+                                      .text_color(agOpen ? c.fg : c.dim)
+                                  ),
+                                {
+                                  id: "ph-trigger-agent",
+                                  role: "button",
+                                  label: curAgent.name,
+                                  enabled: isOnline,
+                                  cursorPointer: isOnline,
+                                  onClick: (_e, c2) => this.togglePopover("agent", c2),
+                                }
+                              );
+                              return Popup.new("ph-pop-wrap-agent", agentTrigger)
+                                .when(stackLaunch, (el) => el.flex_1().min_w(0))
+                                .when(!stackLaunch, (el) => el.w(narrowHome ? 124 : 148))
+                                .h(36)
+                                .anchor(flipHeroPopUp ? "bottom_left" : "top_left")
+                                .when(agentPopOpen, (p) =>
+                                  p.content(
+                                    this.wrapPopoverContent(
+                                      "agent",
+                                      flipHeroPopUp,
+                                      this.renderAgentPopover(binding, hEff, flipHeroPopUp)
                                     )
-                                    .child(
-                                      div()
-                                        .text_size(UI.fsControl)
-                                        .font_medium()
-                                        .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
-                                        .child(opt.label)
-                                    ),
-                                  {
-                                    id: `ph-mode-${opt.val}`,
-                                    label: opt.label,
-                                    selected: on,
-                                    enabled: isOnline,
-                                    cursorPointer: isOnline,
-                                    onClick: (_e, c2) => {
-                                      setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
-                                      this.popover = null;
-                                      this.popIdx = -1;
-                                      c2?.notify?.();
-                                    },
-                                  }
+                                  )
                                 );
-                              })
+                            })()
+                          )
+                          // Slot 2: Local | Worktree Segment
+                          .when(effIsGit, (el) =>
+                            el.child(
+                              h_flex()
+                                .id("ph-slot-mode")
+                                .w(narrowHome ? 128 : 156)
+                                .h(36)
+                                .bg(isOnline ? c.raised : c.chrome)
+                                .children(
+                                  [
+                                    { val: "local" as const, label: t("newThread.modeLocalShort") },
+                                    { val: "worktree" as const, label: t("newThread.modeWorktreeShort") },
+                                  ].map((opt) => {
+                                    const on = mode === opt.val;
+                                    return zedTab(
+                                      h_flex()
+                                        .w(narrowHome ? 64 : 78)
+                                        .h_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(isOnline && on ? c.selected : "#00000000")
+                                        .when(isOnline && on, (e2) => e2.border_b(2).border_color(c.accent))
+                                        .when(isOnline, (e2) =>
+                                          e2.hover((sh) => {
+                                            if (!on) sh.bg(c.hover);
+                                          })
+                                        )
+                                        .child(
+                                          div()
+                                            .text_size(UI.fsControl)
+                                            .font_medium()
+                                            .text_color(!isOnline ? c.dim : on ? c.fg : c.muted)
+                                            .child(opt.label)
+                                        ),
+                                      {
+                                        id: `ph-mode-${opt.val}`,
+                                        label: opt.label,
+                                        selected: on,
+                                        enabled: isOnline,
+                                        cursorPointer: isOnline,
+                                        onClick: (_e, c2) => {
+                                          setRememberedWorktreeMode(binding.machine, binding.folder, opt.val);
+                                          this.popover = null;
+                                          this.popIdx = -1;
+                                          c2?.notify?.();
+                                        },
+                                      }
+                                    );
+                                  })
+                                )
                             )
-                        )
+                          )
                       )
-                      // Slot 3: Constant flex-1 Base/Checkout Slot
-                      .child(slotBaseEl())
-                      // Slot 4: Start CTA
                       .child(
-                        zedBtn(c, {
-                          id: "ph-cta-start",
-                          label: t("newThread.start"),
-                          icon: "play",
-                          kbd: "↵",
-                          variant: "primary",
-                          flush: true,
-                          minW: narrowHome ? 88 : 104,
-                          disabled: !isOnline || this._submitting,
-                          onClick: (_e, c2) => this.launch(c2),
-                        })
+                        h_flex()
+                          .id("ph-launch-target")
+                          .h(36)
+                          .gap(6)
+                          .min_w(0)
+                          .when(stackLaunch, (row) => row.w_full())
+                          .when(!stackLaunch, (row) => row.flex_1())
+                          .child(slotBaseEl())
+                          // Slot 4: Start CTA
+                          .child(
+                            zedBtn(c, {
+                              id: "ph-cta-start",
+                              label: t("newThread.start"),
+                              icon: "play",
+                              kbd: "↵",
+                              variant: "primary",
+                              flush: true,
+                              minW: narrowHome ? 88 : 104,
+                              disabled: !isOnline || this._submitting,
+                              onClick: (_e, c2) => this.launch(c2),
+                            })
+                          )
                       )
                   )
                   // Row 2: Carbon Left-Aligned Input Row (h=34) with permanently mounted 30px clear slot

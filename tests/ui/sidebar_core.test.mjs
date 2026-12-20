@@ -11,6 +11,25 @@ afterEach(() => {
 });
 
 describe("Sidebar core interactions & sort/regression guards", () => {
+  test("An empty workspace offers project setup and a scratch thread, not an empty search", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      const tree = view.render(cx);
+      drv.clickElement(tree, "sb-start-project");
+      assert.equal(drv.host.overlays.at(-1).spec.mod, "keep-new-project");
+      drv.clickElement(tree, "sb-start-scratch");
+      assert.equal(drv.host.overlays.at(-1).spec.mod, "keep-new-thread");
+      assert.equal(drv.host.overlays.at(-1).spec.props.isScratch, true);
+      view.search.set_value("absent");
+      view.search.emit("change", {}, cx);
+      assert.ok(!drv.collectIds(view.render(cx)).includes("sb-start"));
+    } finally {
+      view.close();
+    }
+  });
+
   test("Compact leads with the project and keeps a smaller harness beside the title", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -1519,7 +1538,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         };
 
         const tree = render();
-        assert.ok(collectText(tree).some((s) => s.includes(core.t("settings.pcFetchInherit"))));
+        const ruleText = collectText(findById(tree, "pc-proj-0").node);
+        for (const key of ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"]) {
+          assert.ok(ruleText.includes(core.t(key)), "Each exception identifies the setting it overrides");
+        }
         assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
         selected(tree, "git-auto-fetch-7");
         const alphaRow = collectIds(tree).find((id) => {

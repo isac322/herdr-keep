@@ -135,6 +135,21 @@ describe("Archived threads", () => {
     assertTreeBridgeParity(grouped, await m.snapshot());
   });
 
+  test("clearing search with Escape or the inline button keeps existing picks", async () => {
+    const { drv, m } = await mountArchive();
+    await click(m, "archive-select-all");
+    for (const method of ["escape", "button"]) {
+      assert.ok((await m.act({ id: "archive-search", action: "type", text: "missing" })).ok);
+      const filtered = m.render();
+      assert.deepEqual(archiveRows(filtered), []);
+      if (method === "escape") assert.ok(drv.pressKey(filtered, null, "escape")._stopped);
+      else await click(m, "archive-search-clear");
+      assert.match(m.render().text(), /3 selected/);
+      assert.equal(archiveRows(m.render()).length, 3);
+      assert.equal(drv.host.closedOverlays.length, 0);
+    }
+  });
+
   test("restores one thread and undo re-archives it without asking for confirmation", async () => {
     const { drv, m } = await mountArchive();
     await click(m, "archive-restore-arch-api");

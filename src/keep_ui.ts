@@ -3065,6 +3065,7 @@ export function zedDialogFrame(
     onClose = null,
     focusHandle = null,
     onKeyDown = null,
+    captureEscape = false,
     allow,
     child,
   }: {
@@ -3076,6 +3077,7 @@ export function zedDialogFrame(
     onClose?: ((cx: Context) => void) | null;
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    captureEscape?: boolean;
     allow?: UiAllowFn<any>;
     child: Element;
   }
@@ -3105,37 +3107,46 @@ export function zedDialogFrame(
           })
         )
       : null;
-  return div()
-    .id(`${id}-wrap`)
-    .relative()
-    .size_full()
-    .flex()
-    .items_center()
-    .justify_center()
-    .p(24)
-    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
-    .when(Boolean(onKeyDown), (el) =>
-      el.on_key_down((ev, cx) =>
-        wrapPrim
-          ? wrapPrim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx, source: "user" })
-          : onKeyDown!(ev, cx)
-      )
-    )
-    .child(
-      div()
-        .id(`${id}-scrim`)
-        .absolute()
-        .inset_0()
-        .bg(c.scrim)
-        .on_mouse_down("left", (ev, cx) => {
+  return (
+    div()
+      .id(`${id}-wrap`)
+      .relative()
+      .size_full()
+      .flex()
+      .items_center()
+      .justify_center()
+      .p(24)
+      .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
+      // Only opt in when the dialog has a local layer to dismiss before the host closes it.
+      .when(captureEscape && Boolean(onKeyDown), (el) =>
+        el.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, cx) => {
           cx.stop_propagation();
-          if (!modal && onClose) {
-            if (scrimPrim) scrimPrim.invoke("click", {}, { ev, cx, source: "user" });
-            else onClose(cx);
-          }
+          onKeyDown!(resolveKeyEvent("escape", { cx, source: "user" }), cx);
         })
-    )
-    .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }));
+      )
+      .when(Boolean(onKeyDown), (el) =>
+        el.on_key_down((ev, cx) =>
+          wrapPrim
+            ? wrapPrim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx, source: "user" })
+            : onKeyDown!(ev, cx)
+        )
+      )
+      .child(
+        div()
+          .id(`${id}-scrim`)
+          .absolute()
+          .inset_0()
+          .bg(c.scrim)
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            if (!modal && onClose) {
+              if (scrimPrim) scrimPrim.invoke("click", {}, { ev, cx, source: "user" });
+              else onClose(cx);
+            }
+          })
+      )
+      .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }))
+  );
 }
 
 export function bindPopupEscapeKey(cx: KeepCx | null | undefined): void {

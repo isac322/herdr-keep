@@ -41,6 +41,7 @@ import {
   zedBtn,
   zedInputBar,
   trackInputFocus,
+  normalizeKey,
   onInputChange,
   isInputFocused,
   t,
@@ -313,6 +314,13 @@ export default class KeepFiles extends View {
     return committed && !this._closed && this._navGen === myGen ? myGen : null;
   }
 
+  private clearFilter(cx: Context): void {
+    this.filterInput?.set_value("");
+    this.filterQuery = "";
+    this.filterInput?.focus();
+    cx.notify();
+  }
+
   async loadMore(cx: KeepCx | null = null): Promise<void> {
     if (!this.hasMore || !this.cwd) return;
     await this._loader.runAppend(
@@ -578,20 +586,23 @@ export default class KeepFiles extends View {
                     quiet: true,
                     hoverBg: c.hover,
                     focused: isInputFocused(this.filterInput!, cx),
+                    onKeyDown: (ev, c2) => {
+                      const key = normalizeKey(ev);
+                      if (this.filterQuery && key.unmodified && key.key === "escape") {
+                        c2.stop_propagation();
+                        this.clearFilter(c2);
+                      }
+                    },
                     leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
                     trailing: this.filterQuery
                       ? zedIconBtn(c, {
                           id: "files-filter-clear",
                           icon: "x",
                           tip: t("browser.clearFilterTip"),
-                          size: 18,
-                          iconSize: 11,
+                          size: 24,
+                          iconSize: 12,
                           quiet: true,
-                          onClick: (_e, c2) => {
-                            this.filterInput?.set_value?.("");
-                            this.filterQuery = "";
-                            c2.notify();
-                          },
+                          onClick: (_e, c2) => this.clearFilter(c2),
                         })
                       : null,
                   })
@@ -667,9 +678,11 @@ export default class KeepFiles extends View {
                       .child(
                         this.loading
                           ? t("files.loadingFiles")
-                          : this.cwd
-                            ? t("files.emptyFolder")
-                            : t("files.noWorkspace")
+                          : !this.cwd
+                            ? t("files.noWorkspace")
+                            : q && this.entries.length
+                              ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
+                              : t("files.emptyFolder")
                       )
                   )
                 )

@@ -4,6 +4,7 @@ import { h_flex, InputState, ScrollHandle, v_flex } from "gpui-base";
 import { props, spaces } from "herdr";
 import {
   archiveThread,
+  bindPopupEscapeKey,
   C,
   createViewScope,
   deleteThread,
@@ -35,6 +36,7 @@ import {
   zedDlgFoot,
   zedDlgHead,
   zedInputBar,
+  zedIconBtn,
   zedInteractive,
   zedListRow,
   zedParentScope,
@@ -139,6 +141,7 @@ export default class KeepArchive extends View {
   }
 
   init(input: { overlay?: string } | undefined, cx: AsyncContext): void {
+    bindPopupEscapeKey(cx);
     const p = this.liveProps(input);
     this.overlay = p.overlay;
     this._scope = createViewScope(this, cx, { modName: "keep-archive", overlay: this.overlay, autoReconnect: false });
@@ -161,6 +164,12 @@ export default class KeepArchive extends View {
     this.scroll.release();
     this.confirmScroll?.release();
     this.focus.release();
+  }
+
+  private clearSearch(cx: Context): void {
+    this.search.set_value("");
+    this.search.focus();
+    this.resetScroll(cx);
   }
 
   private resetScroll(cx: Context): void {
@@ -677,6 +686,16 @@ export default class KeepArchive extends View {
               flex: true,
               minW: 172,
               leading: svg(I("search")).size(13).flex_none().text_color(c.muted),
+              trailing: this.search.value()
+                ? zedIconBtn(c, {
+                    id: "archive-search-clear",
+                    icon: "x",
+                    tip: t("common.clearSearch"),
+                    size: 24,
+                    iconSize: 12,
+                    onClick: (_e, c2) => this.clearSearch(c2),
+                  })
+                : null,
             }).tooltip(search)
           )
           .child(
@@ -794,14 +813,18 @@ export default class KeepArchive extends View {
     return zedDialogFrame(c, {
       id: "keep-archive-card",
       width: this.confirming ? 420 : 720,
+      captureEscape: Boolean(this.confirming || this.search.value()),
       height: this.confirming ? null : 720,
       focusHandle: this.focus,
       onClose: (cx) => this.dismiss(cx),
       onKeyDown: (ev, cx) => {
         const key = normalizeKey(ev);
         if (!key.unmodified) return;
-        if (key.key === "escape") this.dismiss(cx);
-        else onKey?.(key.key, cx);
+        if (key.key === "escape") {
+          cx.stop_propagation();
+          if (!this.confirming && this.search.value()) this.clearSearch(cx);
+          else this.dismiss(cx);
+        } else onKey?.(key.key, cx);
       },
       child,
     });

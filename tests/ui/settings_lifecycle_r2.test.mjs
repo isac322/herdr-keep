@@ -211,6 +211,11 @@ describe("Settings thread lifecycle (round 2)", () => {
       }
       view._targetScope = "__local__";
       assert.equal(height(), h820, "a machine banner does not resize the dialog");
+      drv.host.gpuiWindow = { viewport_size: () => ({ width: 640, height: 680 }) };
+      const small = view.render(cx);
+      assert.ok(!findById(small, "set-scope-bar").node);
+      drv.clickElement(small, "set-scope-dd-btn");
+      assert.ok(findById(view.render(cx), "set-scope-dd-all").node);
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 1920, height: 1400 }) };
       assert.equal(height(), 1000, "capped at 1000px");
     } finally {
