@@ -384,7 +384,7 @@ const EN = {
   "prs.filterAll": "All",
   "prs.loading": "Loading pull requests across workspaces...",
   "prs.empty": "No pull requests found in current workspaces.",
-  "prs.failed": "Couldn’t load pull requests",
+  "prs.failed": "Pull request check incomplete",
   "prs.partial": "Some projects couldn’t load pull requests",
   "prs.recovery":
     "Check the project folder and make sure GitHub CLI (gh) is installed and signed in on that machine. Then refresh.",
@@ -1511,7 +1511,7 @@ const KO = {
   "prs.filterAll": "전체",
   "prs.loading": "작업 공간에서 Pull Request를 불러오는 중...",
   "prs.empty": "현재 작업 공간에 Pull Request가 없습니다.",
-  "prs.failed": "Pull Request를 불러오지 못했습니다",
+  "prs.failed": "Pull Request 조회를 완료하지 못했습니다",
   "prs.partial": "일부 프로젝트의 Pull Request를 불러오지 못했습니다",
   "prs.recovery": "해당 머신에서 프로젝트 폴더와 GitHub CLI(gh) 설치 및 로그인 상태를 확인한 뒤 새로고침하세요.",
   "prs.totalCount": "Pull Request {n}개",
