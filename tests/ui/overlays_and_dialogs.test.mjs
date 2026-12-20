@@ -1783,7 +1783,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
     }
   });
-  test("3-(10c): keep-new-thread target viewport height, 55-host picker, branch suggestions & Enter safety", async () => {
+  test("3-(10c): keep-new-thread target viewport height, 55-host picker, plain branch field & Enter safety", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
     const { host, mountView, core, collectIds, findById, clickElement, pressKey, flushAsync } = drv;
@@ -1885,95 +1885,93 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
       host.machines = prevMachines;
 
-      // Branch name suggestions: open only while editing, keyboard + mouse, Enter commits without launching.
+      // Branch name is plain text: nothing predicts, completes or fills it from local/remote refs.
       {
         const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-01" });
         await flushAsync();
-        const before = launched();
         view.isGit = true;
         clickElement(view.render(cx), "nt-mode-worktree");
         view.branches = [
           { name: "main", kind: "local" },
           { name: "feat/auth", kind: "local" },
-          { name: "feat/auth", kind: "remote" },
           { name: "upstream/feature", kind: "remote", remote: "upstream" },
-          { name: "fix/gamma", kind: "local" },
         ];
-        let ids = collectIds(view.render(cx));
-        assert.ok(!ids.includes("nt-branch-suggest"), "Suggestions stay closed until the field is edited");
-
-        view.branchInput.set_value("feat");
-        view.branchInput.emit("change", {}, cx);
-        ids = collectIds(view.render(cx));
-        assert.ok(ids.includes("nt-branch-suggest"), "Typing opens suggestions anchored to the branch field");
-        assert.deepEqual(
-          ids.filter((id) => id.startsWith("nt-branch-sg-")),
-          ["nt-branch-sg-0", "nt-branch-sg-1"],
-          "Matches are deduped: feat/auth once, upstream/feature"
-        );
-        pressKey(view.render(cx), null, "enter");
-        assert.equal(view.branchInput.value(), "feat", "Enter with no highlighted row keeps the typed name");
-        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"), "Enter with no highlight closes");
-        assert.equal(launched(), before, "Enter that closes suggestions never launches");
-
-        pressKey(view.render(cx), null, "down");
-        assert.ok(collectIds(view.render(cx)).includes("nt-branch-suggest"), "Down in the field reopens suggestions");
-        pressKey(view.render(cx), null, "down");
-        pressKey(view.render(cx), null, "enter");
-        assert.equal(view.branchInput.value(), "upstream/feature", "Down, Down, Enter commits the second match");
-        assert.equal(launched(), before, "Committing a suggestion never launches");
-        view.branchInput.emit("change", {}, cx);
-        assert.ok(
-          !collectIds(view.render(cx)).includes("nt-branch-suggest"),
-          "The picked value echo does not reopen suggestions"
-        );
-
-        view.branchInput.set_value("ma");
-        view.branchInput.emit("change", {}, cx);
-        pressKey(view.render(cx), null, "escape");
-        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"), "Escape closes only suggestions");
-        assert.equal(view.branchInput.value(), "ma");
-        assert.equal(launched(), before, "Escape in suggestions keeps the launcher open");
-
-        view.branchInput.emit("change", {}, cx);
-        clickElement(view.render(cx), "nt-branch-sg-0");
-        assert.equal(view.branchInput.value(), "main", "Mouse click commits a suggestion");
-
-        view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
-        view.branchInput.set_value("topic/");
-        view.branchInput.emit("change", {}, cx);
-        const broad = view.render(cx);
-        assert.equal(collectIds(broad).filter((id) => id.startsWith("nt-branch-sg-")).length, 60);
-        view.branchInput.set_value("topic/499");
-        view.branchInput.emit("change", {}, cx);
-        clickElement(view.render(cx), "nt-branch-sg-0");
-        assert.equal(view.branchInput.value(), "topic/499");
-        clickElement(view.render(cx), "nt-base-toggle");
-        view.baseInput.set_value("topic/498");
-        view.baseInput.emit("change", {}, cx);
-        pressKey(view.render(cx), null, "enter");
-        assert.equal(view.baseRef, "topic/498");
-        assert.equal(view.branchInput.value(), "topic/499");
         let starts = 0;
         view.submit = async () => {
           starts++;
         };
+        const noBranchPopup = (ids) => !ids.some((id) => id.startsWith("nt-branch-") && id !== "nt-branch-input");
         view.branchInput.focus();
-        view.branchInput.set_value("topic/4");
+        view.branchInput.set_value("feat");
         view.branchInput.emit("change", {}, cx);
-        const withSuggestions = view.render(cx);
-        assert.ok(collectIds(withSuggestions).includes("nt-branch-suggest"));
-        clickElement(withSuggestions, "nt-start");
-        await flushAsync();
-        assert.equal(starts, 1, "Explicit Start works with suggestions open");
-        assert.equal(view.branchInput.value(), "topic/4");
+        let ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-branch-input"), "Branch name field stays editable");
+        assert.ok(noBranchPopup(ids), "Typing a branch name opens no suggestion list");
+        const projBefore = view.selectedProjKey;
+        pressKey(view.render(cx), null, "down");
+        assert.ok(noBranchPopup(collectIds(view.render(cx))), "Down in the branch field opens nothing");
+        assert.equal(view.selectedProjKey, projBefore, "Down in the branch field never switches project");
+        assert.equal(view.branchInput.value(), "feat", "The typed name is never completed or replaced");
 
-        // Switching to Local drops the field and its suggestions; Enter no longer routes into them.
-        view.branchInput.set_value("topic");
+        // An exact existing name is still accepted as typed; Enter in the field submits it.
+        view.branchInput.set_value("upstream/feature");
         view.branchInput.emit("change", {}, cx);
-        clickElement(view.render(cx), "nt-mode-local");
-        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"));
+        view.branchInput.emit("submit", {}, cx);
+        await flushAsync();
+        assert.equal(starts, 1, "Enter in the branch field starts the thread");
+        assert.equal(view.branchInput.value(), "upstream/feature");
+
+        // The searchable base picker is unchanged and leaves the branch name alone.
+        view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
+        clickElement(view.render(cx), "nt-base-toggle");
+        view.baseInput.set_value("topic/498");
+        view.baseInput.emit("change", {}, cx);
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.baseRef, "topic/498", "Base filter + Enter picks a base");
+        assert.equal(starts, 1, "Picking a base never starts");
+        assert.equal(view.branchInput.value(), "upstream/feature", "Picking a base never touches the branch name");
         view.close();
+      }
+
+      // Local mode uses the existing checkout: a name left in the hidden branch field is never sent.
+      {
+        const prepCalls = [];
+        const prevHandler = host.rpcHandler;
+        const prevWs = host.wsMockActive;
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, params) => {
+          if (method === "fs.stat")
+            return { path: params.path, expanded: params.path, canonical: params.path, exists: true, isDir: true };
+          if (method === "git.refresh")
+            return { git: [{ cwd: "/tmp/proj-02", isGit: true, branch: "main", root: "/tmp/proj-02" }] };
+          if (method === "fs.branches")
+            return { ok: true, isGit: true, current: "main", defaultBranch: "main", branches: [{ name: "main" }] };
+          if (method === "workspace.prepare_thread") {
+            prepCalls.push(params);
+            return { ok: true, cwd: "/tmp/proj-02", argv: ["claude"] };
+          }
+          return { ok: true };
+        };
+        try {
+          const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-02" });
+          view.isScratch = false;
+          view.folder = "/tmp/proj-02";
+          view.isGit = true;
+          await flushAsync();
+          clickElement(view.render(cx), "nt-mode-worktree");
+          view.branchInput.set_value("leftover/name");
+          view.branchInput.emit("change", {}, cx);
+          clickElement(view.render(cx), "nt-mode-local");
+          assert.ok(!collectIds(view.render(cx)).includes("nt-branch-input"), "Local hides the branch field");
+          await view.submit(cx);
+          await flushAsync();
+          assert.ok(prepCalls.length > 0, "Local start reaches workspace.prepare_thread");
+          assert.ok(!prepCalls.at(-1).branch_name, "Local start never sends the hidden branch name");
+          view.close();
+        } finally {
+          host.rpcHandler = prevHandler;
+          host.wsMockActive = prevWs;
+        }
       }
     } finally {
       host.machines = prevMachines;

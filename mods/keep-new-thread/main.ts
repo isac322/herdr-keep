@@ -152,9 +152,6 @@ export default class KeepNewThread extends View {
   private baseQuery = "";
   private hostCursor = 0;
   private hostQuery = "";
-  private branchSuggestOpen = false;
-  private branchCursor = -1;
-  private lastBranchCommit: string | null = null;
   /** Set when a picker consumed Enter; blocks a duplicate submit for the same key press until next render. */
   private enterCommitted = false;
   private sizes: Record<string, number> = {};
@@ -186,7 +183,6 @@ export default class KeepNewThread extends View {
   private launchHeight = 0;
   basePopScroll!: ScrollHandle | null;
   hostPopScroll!: ScrollHandle | null;
-  branchPopScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
   private liveProps(fallback?: Record<string, any> | null): Record<string, any> {
@@ -220,7 +216,6 @@ export default class KeepNewThread extends View {
       this.agentPopScroll = null;
       this.basePopScroll = null;
       this.hostPopScroll = null;
-      this.branchPopScroll = null;
       this._agentProbeGen = 0;
       this.agentEntries = [];
       this.agentsProbed = false;
@@ -234,7 +229,6 @@ export default class KeepNewThread extends View {
     this.agentPopScroll = ScrollHandle.new();
     this.basePopScroll = ScrollHandle.new();
     this.hostPopScroll = ScrollHandle.new();
-    this.branchPopScroll = ScrollHandle.new();
     this._submitting = false;
     this._seedGen = 0;
     this._branchGen = 0;
@@ -290,22 +284,9 @@ export default class KeepNewThread extends View {
     this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
     onInputChange(this.branchInput, (_e, c2) => {
       this.error = null;
-      const next = this.branchInput.value();
-      // Typing opens the suggestions; the echo of a picked name (set_value) does not reopen them.
-      if (next !== this.lastBranchCommit) {
-        this.lastBranchCommit = null;
-        if (!this.branchSuggestOpen) this.startPickerReveal();
-        this.branchSuggestOpen = true;
-        this.branchCursor = -1;
-        this.branchPopScroll?.scroll_to_item(0);
-      }
       c2?.notify?.();
     });
-    this.branchInput.on("submit", (_e, c2) => {
-      if (this.enterCommitted) return;
-      if (this.branchSuggestActive()) this.branchKey("enter", c2);
-      else this.triggerSubmit(c2);
-    });
+    this.branchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
     this.baseInput = trackInputFocus(InputState.new({ placeholder: t("newThread.baseFilterPlaceholder") }));
     onInputChange(this.baseInput, (_e, c2) => {
@@ -371,8 +352,6 @@ export default class KeepNewThread extends View {
     this.basePopScroll = null;
     this.hostPopScroll?.release();
     this.hostPopScroll = null;
-    this.branchPopScroll?.release();
-    this.branchPopScroll = null;
     this.handle?.release();
   }
 
@@ -413,7 +392,6 @@ export default class KeepNewThread extends View {
     this.isScratch = isScr;
     this.showMachines = false;
     this.showBasePicker = false;
-    this.branchSuggestOpen = false;
     this.branches = [];
     this.branchesLoading = false;
 
@@ -481,7 +459,6 @@ export default class KeepNewThread extends View {
     this.branchesLoading = false;
     this.showMachines = false;
     this.showBasePicker = false;
-    this.branchSuggestOpen = false;
     if ((this.machine ?? null) !== prevMachine) {
       this.syncAgentStateForMachine(this.machine);
     }
@@ -798,10 +775,9 @@ export default class KeepNewThread extends View {
   }
 
   /** Close any band popup or the agent menu so only one layer owns the keyboard. */
-  private closeOtherPopups(keep?: "agents" | "base" | "host" | "branch"): void {
+  private closeOtherPopups(keep?: "agents" | "base" | "host"): void {
     if (keep !== "base") this.dismissBasePicker();
     if (keep !== "host") this.dismissHostPicker();
-    if (keep !== "branch") this.branchSuggestOpen = false;
     if (keep !== "agents" && this.showAgents) {
       this.cancelPickerReveal?.();
       this.cancelPickerReveal = undefined;
@@ -813,9 +789,9 @@ export default class KeepNewThread extends View {
    * Rows a band picker can show above the band before it must scroll: the measured launch body
    * minus the footer, the band and the picker's own filter row.
    */
-  private pickRows(withFilter: boolean): number {
+  private pickRows(): number {
     const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgFootH - (withFilter ? UI.listRowH : 0) - 16;
+    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgFootH - UI.listRowH - 16;
     return Math.max(PICK_MIN_ROWS, Math.min(PICK_MAX_ROWS, Math.floor(room / UI.listRowH)));
   }
 
@@ -1060,63 +1036,6 @@ export default class KeepNewThread extends View {
     });
   }
 
-  /** Branch names matching the branch field, deduped (local before remote), for the inline suggestions. */
-  getBranchSuggestions(): Array<{ name: string; remote: boolean }> {
-    const q = (this.branchInput?.value() || "").trim().toLowerCase();
-    const seen = new Set<string>();
-    const out: Array<{ name: string; remote: boolean }> = [];
-    for (const b of Array.isArray(this.branches) ? this.branches : []) {
-      const name = String(b?.name || "").trim();
-      if (!name || name === "HEAD" || seen.has(name)) continue;
-      if (q && !name.toLowerCase().includes(q)) continue;
-      seen.add(name);
-      out.push({ name, remote: b?.kind === "remote" || Boolean(b?.remote) });
-      if (out.length > BRANCH_RESULTS) break;
-    }
-    return out;
-  }
-
-  /** Suggestions show only while the branch field is being edited and something matches. */
-  private branchSuggestActive(visible?: boolean): boolean {
-    if (!this.branchSuggestOpen) return false;
-    if (!(visible ?? this.worktreeControlsVisible()) || !isInputFocused(this.branchInput)) {
-      this.branchSuggestOpen = false;
-      return false;
-    }
-    return this.getBranchSuggestions().length > 0;
-  }
-
-  private pickBranch(idx: number, cx: KeepCx | Context | null): void {
-    const sg = this.getBranchSuggestions()[idx];
-    if (!sg) return;
-    this.lastBranchCommit = sg.name;
-    this.branchSuggestOpen = false;
-    this.branchCursor = -1;
-    this.error = null;
-    this.branchInput.set_value(sg.name);
-    setInputFocusTracked(this.searchInput, false);
-    setInputFocusTracked(this.branchInput, true);
-    this.branchInput.focus();
-    cx?.notify?.();
-  }
-
-  /** Enter with no highlighted row only closes the list: a half-typed name never launches by accident. */
-  branchKey(key: string, cx: KeepCx | Context | null): boolean {
-    return this.listKey(key, cx, {
-      count: Math.min(BRANCH_RESULTS, this.getBranchSuggestions().length),
-      cursor: this.branchCursor,
-      scroll: this.branchPopScroll,
-      move: (i) => {
-        this.branchCursor = i;
-      },
-      pick: (i) => this.pickBranch(i, cx),
-      close: () => {
-        this.branchSuggestOpen = false;
-        this.branchCursor = -1;
-      },
-    });
-  }
-
   private pickAgent(id: string, cx: Context): void {
     if (this.showAgents) {
       this.closeAgents(cx, id);
@@ -1317,7 +1236,6 @@ export default class KeepNewThread extends View {
       this.showAgents ||
       this.basePickerActive() ||
       this.hostPickerActive() ||
-      this.branchSuggestActive() ||
       this._submitting ||
       this._closed
     )
@@ -1394,7 +1312,8 @@ export default class KeepNewThread extends View {
         folder: effFolder,
         name: "",
         worktreeMode: !isScr && this.isGit ? this.worktreeMode : "local",
-        branchName: this.branchInput.value().trim(),
+        // Local and scratch use the existing checkout: a name left in the hidden field is never sent.
+        branchName: !isScr && this.isGit && this.worktreeMode === "worktree" ? this.branchInput.value().trim() : "",
         baseRef: !isScr && this.isGit && this.worktreeMode === "worktree" ? this.baseRef : null,
         agentKind: launchAgentKind,
         customArgv: launchAgentEntry?.run || null,
@@ -1482,7 +1401,6 @@ export default class KeepNewThread extends View {
       );
       const hostActive = this.hostPickerActive(hasHosts);
       const baseActive = this.basePickerActive(worktreeVisible);
-      const branchSuggest = this.branchSuggestActive(worktreeVisible);
       const worktreeDisabledReason = isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal");
       const targetPath = !isScratch ? this.folder || selectedItem?.folder || selectedItem?.root || "" : "";
       const curGi =
@@ -1493,7 +1411,7 @@ export default class KeepNewThread extends View {
       return zedDialogFrame(c, {
         id: "keep-new-thread-card",
         width: 520,
-        captureEscape: Boolean(this.query || this.showAgents || baseActive || hostActive || branchSuggest),
+        captureEscape: Boolean(this.query || this.showAgents || baseActive || hostActive),
         height: this.launchHeight,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
@@ -1518,24 +1436,7 @@ export default class KeepNewThread extends View {
             if (this.hostKey(nk.key, c2)) c2.stop_propagation();
             return;
           }
-          if (nk.unmodified && this.branchSuggestActive()) {
-            if (this.branchKey(nk.key, c2)) c2.stop_propagation();
-            return;
-          }
           const inBranchField = activeWorktreeMode === "worktree" && anyInputFocused([this.branchInput], c2);
-          if (inBranchField && nk.unmodified && (nk.key === "down" || nk.key === "arrowdown")) {
-            // ↓ in the branch field opens its suggestions on the first row instead of moving projects.
-            c2.stop_propagation();
-            if (this.getBranchSuggestions().length > 0) {
-              this.closeOtherPopups("branch");
-              this.branchSuggestOpen = true;
-              this.branchCursor = 0;
-              this.branchPopScroll?.scroll_to_item(0);
-              this.startPickerReveal();
-              c2.notify();
-            }
-            return;
-          }
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
             if (this.query.length > 0) {
@@ -1544,6 +1445,8 @@ export default class KeepNewThread extends View {
               safeCloseOverlay(this.liveProps().overlay);
             }
           } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && filtered.length > 0) {
+            // Arrows inside the branch name stay with the text field; they never switch the project.
+            if (inBranchField) return;
             c2?.stop_propagation?.();
             const idx = Math.max(
               0,
@@ -1962,7 +1865,7 @@ export default class KeepNewThread extends View {
                                             .py(4)
                                             .child(
                                               this.pickListBody(c, rows, {
-                                                maxRows: this.pickRows(true),
+                                                maxRows: this.pickRows(),
                                                 scrollId: "nt-machine-pop-scroll",
                                                 scroll: this.hostPopScroll,
                                                 empty: t("newThread.hostNoMatches"),
@@ -2065,7 +1968,7 @@ export default class KeepNewThread extends View {
                                                 .py(4)
                                                 .child(
                                                   this.pickListBody(c, rows, {
-                                                    maxRows: this.pickRows(true),
+                                                    maxRows: this.pickRows(),
                                                     scrollId: "nt-base-pop-scroll",
                                                     scroll: this.basePopScroll,
                                                     empty: t("newThread.baseNoMatches"),
@@ -2078,10 +1981,9 @@ export default class KeepNewThread extends View {
                                   );
                                 })
                             )
-                            // Branch name field; its suggestions open above it only while it is being edited.
+                            // Branch name: plain text, no completion from local or remote refs.
                             .child(
                               div()
-                                .relative()
                                 .flex_1()
                                 .min_w(0)
                                 .child(
@@ -2093,52 +1995,6 @@ export default class KeepNewThread extends View {
                                     textSize: UI.fsSub,
                                   })
                                 )
-                                .when(branchSuggest, (e2) => {
-                                  const sgs = this.getBranchSuggestions();
-                                  const typed = this.branchInput.value().trim();
-                                  const rows = sgs.slice(0, BRANCH_RESULTS).map((sg, i) =>
-                                    this.pickRow(c, {
-                                      id: `nt-branch-sg-${i}`,
-                                      label: sg.name,
-                                      hot: i === this.branchCursor,
-                                      selected: sg.name === typed,
-                                      color: sg.remote && i !== this.branchCursor ? c.accentText : null,
-                                      onClick: (_ev, c2) => this.pickBranch(i, c2),
-                                    })
-                                  );
-                                  // Right-anchored so it grows left and stays inside the card.
-                                  return e2.child(
-                                    div()
-                                      .absolute()
-                                      .right(0)
-                                      .bottom("100%")
-                                      .pb(4)
-                                      .id("nt-branch-reveal")
-                                      .opacity(this.pickerOpening ? 0.4 : 1)
-                                      .transition("opacity", { duration: 120, easing: "ease-out" })
-                                      .child(
-                                        zedFloatCard(c, {
-                                          id: "nt-branch-suggest",
-                                          width: 240,
-                                          radius: 0,
-                                          bg: c.popover,
-                                          elevation: "popup",
-                                          child: v_flex()
-                                            .w_full()
-                                            .py(4)
-                                            .child(
-                                              this.pickListBody(c, rows, {
-                                                maxRows: this.pickRows(false),
-                                                scrollId: "nt-branch-pop-scroll",
-                                                more: sgs.length > BRANCH_RESULTS,
-                                                scroll: this.branchPopScroll,
-                                                empty: "",
-                                              })
-                                            ),
-                                        })
-                                      )
-                                  );
-                                })
                             )
                         );
                       })
@@ -2318,7 +2174,7 @@ export default class KeepNewThread extends View {
                           minW: 88,
                           disabled: noMatches || this._submitting || !getMachineHealth(this.machine).online,
                           onClick: (_e, c2) => {
-                            // Start uses committed choices. Merely highlighting a suggestion never selects it.
+                            // Start uses the committed machine and base, never the highlighted menu row.
                             this.closeOtherPopups();
                             this.triggerSubmit(c2);
                           },
