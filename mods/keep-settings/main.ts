@@ -87,6 +87,8 @@ import {
   zedIconBtn,
   zedBtn,
   zedInputField,
+  zedInputBar,
+  zedDisclosureHeader,
   zedPill,
   zedKbd,
   zedDlgHead,
@@ -829,6 +831,234 @@ function settingsViewport() {
   return host.window?.viewport_size?.();
 }
 
+/**
+ * One searchable setting. `title`, `desc`, `alias` are i18n keys; the search matches them in every
+ * locale, so a Korean word finds a setting while the UI is English and the other way round.
+ * `section` is the card the setting lives in (scrolled to and expanded), `row` the row it flashes,
+ * `edge` the lifecycle edge whose pane holds it, `adv` an inner disclosure that must open.
+ */
+interface SearchEntry {
+  tab: TabDef["id"];
+  title: string;
+  desc?: string | null;
+  alias?: string | null;
+  section?: string | null;
+  row?: string | null;
+  edge?: LcEdgeId | null;
+  adv?: string | null;
+}
+
+/** Card id → title key, for result breadcrumbs. */
+const SEARCH_SECTION_TITLE: Record<string, string> = {
+  "set-card-sidebar-mode": "settings.cardSidebarModeTitle",
+  "set-card-appearance": "settings.cardAppearanceTitle",
+  "set-card-sidebar-org": "settings.cardSidebarOrgTitle",
+  "set-card-visual-density": "settings.cardVisualDensityTitle",
+  "set-card-terminal-safety": "settings.cardTerminalSafetyTitle",
+  "set-card-paths-git": "settings.cardPathsGitTitle",
+  "set-card-project-rules": "settings.cardProjectRulesTitle",
+  "set-card-machines": "settings.cardMachinesTitle",
+  "set-card-handoff": "settings.cardHandoffTitle",
+  "set-card-agents": "settings.cardAgentsTitle",
+  "set-host-utility-bar": "settings.cardHostTitle",
+};
+
+const HO_ADV = "set-ho-adv";
+
+function searchEntries(): SearchEntry[] {
+  const d = (section: string, row: string | null, key: string, desc: string | null, alias: string | null = null) => ({
+    tab: "display" as const,
+    section,
+    row,
+    title: `settings.${key}`,
+    desc: desc ? `settings.${desc}` : null,
+    alias: alias ? `settings.${alias}` : null,
+  });
+  const a = (edge: LcEdgeId | null, row: string | null, key: string, desc: string | null, alias: string | null) => ({
+    tab: "automation" as const,
+    edge,
+    row,
+    title: `settings.${key}`,
+    desc: desc ? `settings.${desc}` : null,
+    alias: alias ? `settings.${alias}` : null,
+  });
+  const st = (section: string, row: string | null, key: string, desc: string | null, alias: string | null) => ({
+    tab: "storage" as const,
+    section,
+    row,
+    title: `settings.${key}`,
+    desc: desc ? `settings.${desc}` : null,
+    alias: alias ? `settings.${alias}` : null,
+  });
+  const sy = (
+    section: string,
+    row: string | null,
+    key: string,
+    desc: string | null,
+    alias: string | null,
+    adv: string | null = null
+  ) => ({
+    tab: "system" as const,
+    section,
+    row,
+    adv,
+    title: `settings.${key}`,
+    desc: desc ? `settings.${desc}` : null,
+    alias: alias ? `settings.${alias}` : null,
+  });
+  const SM = "set-card-sidebar-mode";
+  const AP = "set-card-appearance";
+  const SO = "set-card-sidebar-org";
+  const VD = "set-card-visual-density";
+  const TS = "set-card-terminal-safety";
+  const HO = "set-card-handoff";
+  return [
+    d(SM, null, "cardSidebarModeTitle", "cardSidebarModeSub", "aliasSidebarMode"),
+    ...SIDEBAR_PRESETS.map((p) => ({
+      ...d(SM, null, "", null, "aliasSidebarMode"),
+      title: p.titleKey,
+      desc: p.subKey,
+    })),
+    d(AP, "set-appearance", "appearanceTitle", "appearanceDesc", "aliasAppearance"),
+    d(AP, "set-language", "languageTitle", "languageDesc", "aliasLanguage"),
+    d(AP, "set-fav", "favTitle", "favDesc", "aliasFav"),
+    d(AP, "set-subtabs-placement", "subtabsPlacementTitle", "subtabsPlacementDesc", "aliasFileOpen"),
+    d(AP, "set-file-open-mode", "fileOpenModeTitle", "fileOpenModeDesc", "aliasFileOpen"),
+    d(SO, "set-boring", "boringTitle", "boringDesc", "aliasGrouping"),
+    d(SO, "set-pgroup", "pgroupTitle", "pgroupDesc", "aliasGrouping"),
+    d(SO, "set-boring-ml", "mlTitle", "mlDesc", "aliasDensity"),
+    d(SO, "set-wshelf", "wshelfTitle", "wshelfDesc"),
+    d(SO, "set-tsort", "tsortTitle", "tsortDesc", "aliasSort"),
+    d(SO, "set-tsfmt", "tsfmtTitle", "tsfmtDesc", "aliasTime"),
+    d(VD, "set-ux-attn", "attnTitle", "attnDesc", "aliasAttention"),
+    d(VD, "set-ux-hl", "hlTitle", "hlDesc", "aliasAttention"),
+    d(VD, "set-ux-sel", "selTitle", "selDesc"),
+    d(VD, "set-ux-cmp", "cmpTitle", "cmpDesc", "aliasDensity"),
+    d(VD, "set-ux-quiet", "quietTitle", "quietDesc", "aliasQuiet"),
+    d(TS, "set-filelinks", "fileLinksTitle", "fileLinksDesc", "aliasFileOpen"),
+    d(TS, "set-cunpin", "cunpinTitle", "cunpinDesc", "aliasConfirm"),
+    d(TS, "set-carch", "carchTitle", "carchDesc", "aliasConfirm"),
+    d(TS, "set-cdel", "cdelTitle", "cdelDesc", "aliasConfirm"),
+    d(TS, "set-reset-remembered", "resetRemembered", "localPrefsDesc", "aliasRemembered"),
+    ...POLICY_PRESETS.map((p) => ({ ...a(null, null, "", null, "aliasPreset"), title: p.titleKey, desc: p.subKey })),
+    { ...a("snztimes", null, "", null, "aliasSnooze"), title: LC_EDGE_Q.snztimes },
+    a("wake", "set-snooze-wake-policy", "lcWakeTitle", "lcWakeDesc", "aliasSnooze"),
+    a("settle", "set-as-days", "lcSettleDaysTitle", "lcSettleDaysDesc", "aliasSettle"),
+    a("settle", "set-as-merge", "lcSettlePrTitle", "lcSettlePrDesc", "aliasPr"),
+    a("settle", "set-as-keeppr", "lcKeepPrTitle", "lcKeepPrDesc", "aliasPr"),
+    a("settle", "set-child-await", "lcChildTitle", "lcChildAutoDesc", "aliasChild"),
+    a("sleep", "set-mem-unload", "lcSleepTitle", "lcSleepDesc", "aliasMemory"),
+    a("sleep", "set-mem-grace", "lcGraceTitle", "lcGraceDesc", "aliasMemory"),
+    a("snzsleep", "set-mem-snz", "lcSnzSleepTitle", "lcSnzSleepDesc", "aliasMemory"),
+    a("resume", "set-mem-res", "lcResumeTitle", "lcResumeDesc", null),
+    a("cleanup", "set-wcmode", "lcCleanupTitle", "lcCleanupDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-act", "lcActionTitle", "lcActionDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-stld", "lcSettledDaysTitle", "lcSettledDaysDesc", "aliasCleanup"),
+    a("cleanup", "set-wc-mrg", "lcMergedTitle", "lcMergedDesc", "aliasPr"),
+    a("cleanup", "set-wc-unch", "lcUnchangedTitle", "lcUnchangedDesc", "aliasCleanup"),
+    a("cleanup", null, "lcRunRules", null, "aliasCleanup"),
+    a("worktree", "set-wc-del", "lcWtDeleteTitle", "lcWtDeleteDesc", "aliasCleanup"),
+    a("worktree", "set-wc-close", "lcWtCloseTitle", "lcWtCloseDesc", "aliasCleanup"),
+    a("worktree", "set-wc-keep", "lcProtectTitle", "lcProtectDesc", "aliasCleanup"),
+    st("set-card-paths-git", "set-loc-projects", "locProjectsTitle", "locProjectsDesc", "aliasFolders"),
+    st("set-card-paths-git", "set-loc-worktrees", "locWorktreesTitle", "locWorktreesDesc", "aliasFolders"),
+    st("set-card-paths-git", "set-loc-scratch", "locScratchTitle", "locScratchDesc", "aliasFolders"),
+    st("set-card-paths-git", "git-auto-fetch", "gitAutoFetchTitle", "gitAutoFetchDesc", "aliasFetch"),
+    st("set-card-project-rules", null, "cardProjectRulesTitle", "cardProjectRulesSub", "aliasProjectRules"),
+    sy("set-card-machines", null, "cardMachinesTitle", "cardMachinesSub", "aliasMachines"),
+    sy("set-card-machines", null, "addMachine", null, "aliasMachines"),
+    sy(HO, null, "cardHandoffTitle", "cardHandoffSub", "aliasHandoff"),
+    sy(HO, "set-ho-mode", "handoffMode", "handoffModeDesc", "aliasHandoff"),
+    sy(HO, "set-ho-disp", "handoffDisposition", "handoffDispositionDesc", "aliasHandoff"),
+    sy(HO, "set-ho-scope", "handoffCodeScope", "handoffCodeScopeDesc", "aliasHandoff", HO_ADV),
+    sy(HO, "set-ho-cross-agent", "handoffCrossAgent", "handoffCrossAgentDesc", "aliasAgents", HO_ADV),
+    sy(HO, "set-ho-gitignored", "handoffGitignoredPolicy", "handoffGitignoredDesc", "aliasHandoff", HO_ADV),
+    sy("set-card-agents", null, "cardAgentsTitle", "cardAgentsSub", "aliasAgents"),
+    sy("set-host-utility-bar", null, "cardHostTitle", "cardHostSub", "aliasHost"),
+    sy("set-host-utility-bar", null, "herdrLook", null, "aliasHost"),
+    sy("set-host-utility-bar", null, "herdrAlerts", null, "aliasHost"),
+  ];
+}
+
+/** A searchable entry with its text in both locales, lower-cased once. */
+interface SearchDoc {
+  e: SearchEntry;
+  title: string[];
+  alias: string[];
+  place: string[];
+  desc: string[];
+}
+
+function buildSearchDocs(): SearchDoc[] {
+  // A key missing from a locale translates to itself; it is not searchable text.
+  const both = (key: string | null | undefined): string[] =>
+    key
+      ? (["en", "ko"] as Locale[])
+          .map((loc) => withActiveLocale(loc, () => t(key)))
+          .filter((s) => s !== key)
+          .map((s) => s.toLowerCase())
+      : [];
+  return searchEntries().map((e) => {
+    const tabKey = SETTINGS_TABS.find((tb) => tb.id === e.tab)?.labelKey;
+    const place = [...both(tabKey), ...both(e.section ? SEARCH_SECTION_TITLE[e.section] : null)];
+    if (e.edge) for (const k of LC_EDGE_ENDS[e.edge]) place.push(...both(k));
+    return { e, title: both(e.title), alias: both(e.alias), place, desc: both(e.desc) };
+  });
+}
+
+/**
+ * Entries matching every word of `query`, best first: the shown title's start, then any title,
+ * alias, card or tab, description. Spaces are optional inside a word (‘다크모드’ finds ‘다크 모드’).
+ */
+function searchSettings(docs: SearchDoc[], query: string): SearchEntry[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const hit = (list: string[], w: string) => list.some((s) => s.includes(w) || s.replace(/\s+/g, "").includes(w));
+  const scored: Array<{ e: SearchEntry; score: number; i: number }> = [];
+  docs.forEach((doc, i) => {
+    let score = 0;
+    for (const w of words) {
+      const best = doc.title.some((s) => s.startsWith(w))
+        ? 100
+        : hit(doc.title, w)
+          ? 60
+          : hit(doc.alias, w)
+            ? 40
+            : hit(doc.place, w)
+              ? 20
+              : hit(doc.desc, w)
+                ? 10
+                : 0;
+      if (!best) return;
+      score += best;
+    }
+    scored.push({ e: doc.e, score, i });
+  });
+  return scored.sort((x, y) => y.score - x.score || x.i - y.i).map((s) => s.e);
+}
+
+/** A tab's top-level block, keyed by the card id a search result scrolls to. */
+type TabSection = [string, Element];
+
+/** A tab's blocks stacked as one column (the body's scroll list holds the same blocks). */
+function sectionsColumn(sections: TabSection[]): Element {
+  return v_flex()
+    .w_full()
+    .gap(12)
+    .children(sections.map(([, el]) => el));
+}
+
+/** ‘N options · all default’ or ‘N options · 2 changed · A, B’, for a collapsed section. */
+function disclosureSummary(items: Array<{ title: string; changed: boolean }>): string {
+  const changed = items.filter((it) => it.changed).map((it) => it.title);
+  const n = t("settings.sumOptions", { n: items.length });
+  return `${n} · ${
+    changed.length
+      ? t("settings.sumChanged", { n: changed.length, names: changed.join(", ") })
+      : t("settings.sumAllDefault")
+  }`;
+}
+
 export default class KeepSettings extends View {
   _closed!: boolean;
   _keepLayoutRequired!: boolean;
@@ -897,6 +1127,20 @@ export default class KeepSettings extends View {
   /** System tab: the machine scope the machine-switch card edits (null = Fleet Common). */
   _hoScope!: string | null;
   lcDetailScroll!: ScrollHandle | null;
+  /** Settings search: the always-visible field in the dialog head and its result list. */
+  searchInput!: InputState;
+  searchScroll!: ScrollHandle | null;
+  /** Keyboard-selected result index. */
+  _searchSel!: number;
+  /** EN+KO search text, built on first use. */
+  _searchDocs!: SearchDoc[] | null;
+  /** Open state of collapsible sections (card id or inner disclosure id), for this dialog session. */
+  _open!: Record<string, boolean>;
+  /** Row id prefix a search result just opened; the row is marked for a moment. */
+  _flash!: string | null;
+  _flashCancel!: (() => void) | null;
+  /** Card a search result opened, scrolled into view after the next render of its tab. */
+  _reveal!: string | null;
 
   get tab(): TabDef["id"] {
     return this._tab;
@@ -1061,6 +1305,14 @@ export default class KeepSettings extends View {
     this.lcGraphScroll = ScrollHandle.new();
     this._hoScope = null;
     this.lcDetailScroll = ScrollHandle.new();
+    this.searchInput = this.mkSearchInput();
+    this.searchScroll = ScrollHandle.new();
+    this._searchSel = 0;
+    this._searchDocs = null;
+    this._open = {};
+    this._flash = null;
+    this._flashCancel = null;
+    this._reveal = null;
     this.tabScrolls = Object.fromEntries(SETTINGS_TABS.map((item) => [item.id, ScrollHandle.new()]));
     this.ddScroll = ScrollHandle.new();
     this.agentGridScroll = ScrollHandle.new();
@@ -1110,9 +1362,109 @@ export default class KeepSettings extends View {
     if (this.browsingLoc?.key === "projectsBaseDir") {
       this.browsingLoc.inputRef = next;
     }
+    // The search placeholder is fixed at creation; a new field carries the query and focus over.
+    const oldSearch = this.searchInput;
+    const searchFocused = isInputFocused(oldSearch);
+    this.searchInput = this.mkSearchInput(oldSearch.value());
+    if (searchFocused) this.searchInput.focus();
+    oldSearch.release();
     this._locLocale = loc;
     if (wasFocused) next.focus();
     old?.release();
+  }
+
+  mkSearchInput(value = ""): InputState {
+    const inp = trackInputFocus(InputState.new({ value, placeholder: t("settings.searchPlaceholder") }));
+    onInputChange(inp, (_e, c2) => {
+      this._searchSel = 0;
+      this.searchScroll?.scroll_to_item?.(0);
+      c2?.notify?.();
+    });
+    return inp;
+  }
+
+  /** Switch tab the way the tab bar does (the system tab refreshes machines and agents). */
+  selectTab(id: TabDef["id"], c2: Context | null): void {
+    this.machineMenuOpen = false;
+    this._tab = id;
+    if (id === "system") {
+      this._scope?.spawn(async (c3, isClosed) => {
+        await refreshMachinesList();
+        if (!this.agentsLoaded) await this.refreshAgentsCheck();
+        if (!isClosed()) c3.notify();
+      });
+    }
+    c2?.notify?.();
+  }
+
+  /** Clear the query; the dialog stays on the tab it showed before the search. */
+  clearSearch(c2: Context | null): void {
+    this.searchInput.set_value("");
+    this._searchSel = 0;
+    c2?.notify?.();
+  }
+
+  /**
+   * Open a search result where the setting lives: its tab, its card (expanded) or lifecycle edge,
+   * scrolled into view, with the row marked briefly. The controls there are the real ones.
+   */
+  openSearchResult(e: SearchEntry, c2: Context | null): void {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      c2?.notify?.();
+      return;
+    }
+    this.searchInput.set_value("");
+    this._searchSel = 0;
+    // A setting hidden by ‘only overrides’ would not be there to land on.
+    if (this._targetScope && this.scopeOnlyOverrides) this.scopeOnlyOverrides = false;
+    if (e.section) this._open[e.section] = true;
+    if (e.adv) this._open[e.adv] = true;
+    if (e.tab === "automation") {
+      if (e.edge) {
+        this._lcSel = e.edge;
+        this._lcHot = null;
+        this.lcDetailScroll?.scroll_to_item?.(0);
+        this.kickEnter("lcPane");
+        if (this.lcFlowMode()) this.revealLcDetailInFlow();
+      } else {
+        this.tabScrolls.automation?.scroll_to_item?.(0);
+      }
+      this._reveal = null;
+    } else {
+      this._reveal = e.section || null;
+    }
+    this._flashCancel?.();
+    this._flash = e.row || null;
+    this._flashCancel = e.row
+      ? (this._scope?.after(
+          1600,
+          () => {
+            this._flash = null;
+            this._flashCancel = null;
+            if (!this._closed) this._scope?.notify?.();
+          },
+          c2
+        ) ?? null)
+      : null;
+    this.handle.focus();
+    this.selectTab(e.tab, c2);
+  }
+
+  /** After a result opened a card: scroll it to the top of the body once the tab has rendered. */
+  revealSection(order: string[], handle: ScrollHandle | undefined): void {
+    const idx = this._reveal ? order.indexOf(this._reveal) : -1;
+    this._reveal = null;
+    if (idx < 0 || !handle) return;
+    // Scrolling to the last card first makes the second scroll come from below, which aligns the
+    // target's top edge with the body's (scroll_to_item only scrolls as far as needed).
+    handle.scroll_to_item?.(order.length - 1);
+    this._scope?.spawn(async (c3, isClosed) => {
+      await c3?.sleep?.(32);
+      if (isClosed()) return;
+      handle.scroll_to_item?.(idx);
+      c3.notify();
+    });
   }
 
   syncLocationInputsForScope(onlyKey: string | null = null): void {
@@ -1290,6 +1642,11 @@ export default class KeepSettings extends View {
     this.ddScroll = null;
     this.lcDetailScroll?.release?.();
     this.lcDetailScroll = null;
+    this._flashCancel?.();
+    this._flashCancel = null;
+    this.searchInput?.release?.();
+    this.searchScroll?.release?.();
+    this.searchScroll = null;
     this.lcGraphScroll?.release?.();
     this.lcGraphScroll = null;
     this.agentGridScroll?.release?.();
@@ -1445,6 +1802,7 @@ export default class KeepSettings extends View {
       rightEl = null,
       bodyEl,
       footerEl = null,
+      collapse = null,
     }: {
       id: string;
       icon: string;
@@ -1454,8 +1812,40 @@ export default class KeepSettings extends View {
       rightEl?: Element | null;
       bodyEl: Element;
       footerEl?: Element | null;
+      /**
+       * An advanced card folds to its header: `summary` replaces the subtitle while folded, and
+       * `initial` is the open state the first time the card shows in this dialog.
+       */
+      collapse?: { summary: string; initial: boolean } | null;
     }
   ): Element {
+    if (collapse && !(id in this._open)) this._open[id] = collapse.initial;
+    const open = !collapse || this._open[id];
+    if (collapse && !open) subtitle = collapse.summary;
+    let head = h_flex()
+      .w_full()
+      .px(8)
+      .py(6)
+      .bg(c.chrome)
+      .when(open, (el) => el.border_b(1).border_color(c.borderSubtle))
+      .items_center()
+      .justify_between()
+      .gap(10);
+    if (collapse) {
+      head = zedDisclosureHeader(
+        head.hover((sh) => sh.bg(c.hover)),
+        {
+          id: `${id}-toggle`,
+          label: t(open ? "settings.discHide" : "settings.discShow", { name: title }),
+          expanded: open,
+          onToggle: (c2) => {
+            this._open[id] = !open;
+            c2?.notify?.();
+          },
+        }
+      );
+    }
+    const body = v_flex().w_full().gap(0).child(bodyEl);
     return v_flex()
       .id(id)
       .w_full()
@@ -1465,16 +1855,7 @@ export default class KeepSettings extends View {
       .border_color(c.borderSubtle)
       .overflow_hidden()
       .child(
-        h_flex()
-          .w_full()
-          .px(8)
-          .py(6)
-          .bg(c.chrome)
-          .border_b(1)
-          .border_color(c.borderSubtle)
-          .items_center()
-          .justify_between()
-          .gap(10)
+        head
           .child(
             h_flex()
               .flex_1()
@@ -1494,8 +1875,19 @@ export default class KeepSettings extends View {
               )
           )
           .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().gap(6).items_center().child(rightEl!)))
+          .when(Boolean(collapse), (el) =>
+            el.child(
+              svg(I(open ? "chevron-down" : "chevron-right"))
+                .w(13)
+                .h(13)
+                .flex_none()
+                .text_color(c.muted)
+            )
+          )
       )
-      .child(v_flex().w_full().gap(0).child(bodyEl))
+      .child(
+        collapse ? zedDisclosureBody(open, () => this.animatedReveal(`${id}-body`, open, body), `${id}-toggle`) : body
+      )
       .when(Boolean(footerEl), (el) =>
         el.child(
           h_flex()
@@ -1584,9 +1976,19 @@ export default class KeepSettings extends View {
     );
 
     const showReset = Boolean(resetAction);
-    const railColor: Color = warn ? c.blocked : scopeHasOv ? c.accent : modified || showReset ? c.selRail : "#00000000";
+    // The row a search result opened stays marked for a moment so the eye lands on it.
+    const flash = this._flash === idPrefix;
+    const railColor: Color = flash
+      ? c.accent
+      : warn
+        ? c.blocked
+        : scopeHasOv
+          ? c.accent
+          : modified || showReset
+            ? c.selRail
+            : "#00000000";
 
-    const rowBg: Color = warn ? c.blockedSurface : scopeHasOv ? c.accentSurface : bg || c.popover;
+    const rowBg: Color = flash ? c.selected : warn ? c.blockedSurface : scopeHasOv ? c.accentSurface : bg || c.popover;
 
     const effectiveOpacity =
       inMachineScope && scopeKey && !scopeHasOv && showScopeUi ? 0.8 : highlightNeeds && dimOff ? 0.68 : 1;
@@ -2246,6 +2648,11 @@ export default class KeepSettings extends View {
   }
 
   renderDisplayTab(c: ThemePalette, s: KeepSettingsData): Element {
+    return sectionsColumn(this.displaySections(c, s));
+  }
+
+  /** Display tab cards, keyed by card id (the order the body scrolls through). */
+  displaySections(c: ThemePalette, s: KeepSettingsData): TabSection[] {
     const hl = Boolean(s.uxHighlightNeedsYou);
     const appearance = getHerdrAppearance();
     const activeSidebarPreset = this.getActiveSidebarPreset(s);
@@ -2479,12 +2886,30 @@ export default class KeepSettings extends View {
         ),
     });
 
+    // Advanced cards fold to a summary of what they hold; they start open when something differs
+    // from the default, so a customised value is never out of sight.
+    const foldOf = (items: Array<[string, string]>) => {
+      const cur = s as Record<string, any>;
+      const def = DEFAULT_SETTINGS as Record<string, any>;
+      const list = items.map(([titleKey, key]) => ({
+        title: t(titleKey),
+        changed: (cur[key] ?? def[key]) !== def[key],
+      }));
+      return { summary: disclosureSummary(list), initial: list.some((it) => it.changed) };
+    };
     const visualCard = this.bentoCard(c, {
       id: "set-card-visual-density",
       icon: "eye",
       tone: "violet",
       title: t("settings.cardVisualDensityTitle"),
       subtitle: t("settings.cardVisualDensitySub"),
+      collapse: foldOf([
+        ["settings.attnTitle", "uxGroupAttention"],
+        ["settings.hlTitle", "uxHighlightNeedsYou"],
+        ["settings.selTitle", "uxSelectionStyle"],
+        ["settings.cmpTitle", "uxCompactRows"],
+        ["settings.quietTitle", "uxQuietChrome"],
+      ]),
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -2770,6 +3195,12 @@ export default class KeepSettings extends View {
       tone: "blocked",
       title: t("settings.cardTerminalSafetyTitle"),
       subtitle: t("settings.cardTerminalSafetySub"),
+      collapse: foldOf([
+        ["settings.fileLinksTitle", "openFileLinksInPanel"],
+        ["settings.cunpinTitle", "confirmThreadUnpin"],
+        ["settings.carchTitle", "confirmThreadArchive"],
+        ["settings.cdelTitle", "confirmThreadDelete"],
+      ]),
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -2898,14 +3329,14 @@ export default class KeepSettings extends View {
         ),
     });
 
-    return v_flex()
-      .w_full()
-      .gap(12)
-      .child(sidebarModeCard)
-      .child(sidebarOrgCard)
-      .child(visualCard)
-      .child(appearanceCard)
-      .child(safetyCard);
+    // Everyday choices first, the folded advanced cards last.
+    return [
+      ["set-card-sidebar-mode", sidebarModeCard],
+      ["set-card-appearance", appearanceCard],
+      ["set-card-sidebar-org", sidebarOrgCard],
+      ["set-card-visual-density", visualCard],
+      ["set-card-terminal-safety", safetyCard],
+    ];
   }
 
   /** Values the lifecycle tab reads for the active scope (snooze times come from the fleet unless a machine is targeted). */
@@ -4659,6 +5090,11 @@ export default class KeepSettings extends View {
   }
 
   renderStorageTab(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
+    return sectionsColumn(this.storageSections(c, s, cx));
+  }
+
+  /** Storage tab blocks, keyed by card id; the scope banners ride on top of the first block. */
+  storageSections(c: ThemePalette, s: KeepSettingsData, cx: Context): TabSection[] {
     const hl = Boolean(s.uxHighlightNeedsYou);
     const ms = this.getScopeSettingsCached(this._targetScope);
     const fleet = this._rc?.fleet || getFleetSettings();
@@ -5310,11 +5746,12 @@ export default class KeepSettings extends View {
               ),
     });
 
-    const out = v_flex().w_full().gap(12);
     const storageBanners = [scopeBanner, offlineBanner].filter(Boolean) as Element[];
+    const sections: TabSection[] = [];
 
     if (!pathsCard && this._targetScope && this.scopeOnlyOverrides) {
-      out.child(
+      sections.push([
+        "set-card-paths-git",
         h_flex()
           .w_full()
           .px(14)
@@ -5336,17 +5773,26 @@ export default class KeepSettings extends View {
                 c2.notify();
               },
             })
-          )
-      );
-    } else {
-      if (pathsCard) out.child(pathsCard);
+          ),
+      ]);
+    } else if (pathsCard) {
+      sections.push(["set-card-paths-git", pathsCard]);
     }
 
-    if (!this._targetScope || !this.scopeOnlyOverrides) out.child(projCard);
-    return v_flex().w_full().child(this.bannerReveal("set-st-banners", storageBanners)).child(out);
+    if (!this._targetScope || !this.scopeOnlyOverrides) sections.push(["set-card-project-rules", projCard]);
+    // The banners slide in inside the first block, so no column gap opens above them while empty.
+    const banners = this.bannerReveal("set-st-banners", storageBanners);
+    if (sections.length) sections[0] = [sections[0][0], v_flex().w_full().child(banners).child(sections[0][1])];
+    else sections.push(["set-st-banners", banners]);
+    return sections;
   }
 
   renderSystemTab(c: ThemePalette): Element {
+    return sectionsColumn(this.systemSections(c));
+  }
+
+  /** System tab cards, keyed by card id. */
+  systemSections(c: ThemePalette): TabSection[] {
     const coreVer = updates()?.core?.version;
     const opts = getMachineOptions();
     const remotes = opts.filter((m): m is MachineOption & { name: string } => m.name !== null);
@@ -6104,13 +6550,12 @@ export default class KeepSettings extends View {
         ),
     });
 
-    return v_flex()
-      .w_full()
-      .gap(12)
-      .child(machinesCard)
-      .child(this.renderHandoffCard(c))
-      .child(agentsCard)
-      .child(hostCard);
+    return [
+      ["set-card-machines", machinesCard],
+      ["set-card-handoff", this.renderHandoffCard(c)],
+      ["set-card-agents", agentsCard],
+      ["set-host-utility-bar", hostCard],
+    ];
   }
 
   /** ‘머신 전환’: defaults for moving a thread to another machine (fleet-wide; the system tab has no scope switch). */
@@ -6245,6 +6690,17 @@ export default class KeepSettings extends View {
             )
           )
       : null;
+    // Code scope, agent fallback and gitignored files fold under ‘Advanced options’; they start open
+    // when one of them differs, so a customised value is never out of sight.
+    const advItems = (
+      [
+        ["settings.handoffCodeScope", "codeScope"],
+        ["settings.handoffCrossAgent", "crossAgentFallback"],
+        ["settings.handoffGitignoredPolicy", "gitignoredPolicy"],
+      ] as const
+    ).map(([key, field]) => ({ title: t(key), changed: rowMod(field).modified }));
+    if (!(HO_ADV in this._open)) this._open[HO_ADV] = advItems.some((it) => it.changed);
+    const advOpen = this._open[HO_ADV];
     return this.bentoCard(c, {
       id: "set-card-handoff",
       icon: "arrow-up-right",
@@ -6297,62 +6753,315 @@ export default class KeepSettings extends View {
             rowMod("sourceDisposition")
           )
         )
+        .child(this.renderHoAdvancedHeader(c, advItems))
         .child(
-          this.row(
-            c,
-            "set-ho-scope",
-            t("settings.handoffCodeScope"),
-            t("settings.handoffCodeScopeDesc"),
-            zedSeg(
-              c,
-              "set-ho-scope",
-              [
-                { value: "working_tree", label: t("settings.handoffScopeWorkingTreeShort") },
-                { value: "committed_only", label: t("settings.handoffScopeCommittedShort") },
-              ],
-              hoCfg.codeScope || "working_tree",
-              (v) => updateHo({ codeScope: v })
-            ),
-            rowMod("codeScope")
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-ho-cross-agent",
-            t("settings.handoffCrossAgent"),
-            t("settings.handoffCrossAgentDesc"),
-            zedSwitch(
-              c,
-              "set-ho-cross-agent",
-              hoCfg.crossAgentFallback !== false,
-              () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
-              { label: t("settings.handoffCrossAgent") }
-            ),
-            rowMod("crossAgentFallback")
-          )
-        )
-        .child(
-          this.row(
-            c,
-            "set-ho-gitignored",
-            t("settings.handoffGitignoredPolicy"),
-            t("settings.handoffGitignoredDesc"),
-            zedSeg(
-              c,
-              "set-ho-gitignored",
-              [
-                { value: "prompt", label: t("settings.handoffGitignoredPromptShort") },
-                { value: "exclude", label: t("settings.handoffGitignoredExcludeShort") },
-              ],
-              hoCfg.gitignoredPolicy || "prompt",
-              (v) => updateHo({ gitignoredPolicy: v })
-            ),
-            rowMod("gitignoredPolicy")
+          zedDisclosureBody(
+            advOpen,
+            () =>
+              this.animatedReveal(
+                `${HO_ADV}-body`,
+                advOpen,
+                v_flex()
+                  .w_full()
+                  .gap(0)
+                  .child(
+                    this.row(
+                      c,
+                      "set-ho-scope",
+                      t("settings.handoffCodeScope"),
+                      t("settings.handoffCodeScopeDesc"),
+                      zedSeg(
+                        c,
+                        "set-ho-scope",
+                        [
+                          { value: "working_tree", label: t("settings.handoffScopeWorkingTreeShort") },
+                          { value: "committed_only", label: t("settings.handoffScopeCommittedShort") },
+                        ],
+                        hoCfg.codeScope || "working_tree",
+                        (v) => updateHo({ codeScope: v })
+                      ),
+                      rowMod("codeScope")
+                    )
+                  )
+                  .child(
+                    this.row(
+                      c,
+                      "set-ho-cross-agent",
+                      t("settings.handoffCrossAgent"),
+                      t("settings.handoffCrossAgentDesc"),
+                      zedSwitch(
+                        c,
+                        "set-ho-cross-agent",
+                        hoCfg.crossAgentFallback !== false,
+                        () => updateHo({ crossAgentFallback: !(hoCfg.crossAgentFallback !== false) }),
+                        { label: t("settings.handoffCrossAgent") }
+                      ),
+                      rowMod("crossAgentFallback")
+                    )
+                  )
+                  .child(
+                    this.row(
+                      c,
+                      "set-ho-gitignored",
+                      t("settings.handoffGitignoredPolicy"),
+                      t("settings.handoffGitignoredDesc"),
+                      zedSeg(
+                        c,
+                        "set-ho-gitignored",
+                        [
+                          { value: "prompt", label: t("settings.handoffGitignoredPromptShort") },
+                          { value: "exclude", label: t("settings.handoffGitignoredExcludeShort") },
+                        ],
+                        hoCfg.gitignoredPolicy || "prompt",
+                        (v) => updateHo({ gitignoredPolicy: v })
+                      ),
+                      rowMod("gitignoredPolicy")
+                    )
+                  )
+              ),
+            `${HO_ADV}-toggle`
           )
         )
         .children(overrideRows),
     });
+  }
+
+  /** The search field in the dialog head: ↑/↓ move through results, Enter opens, Esc clears. */
+  renderSearchField(c: ThemePalette, results: SearchEntry[], compact: boolean, cx: Context): Element {
+    const label = t("settings.searchPlaceholder");
+    const hasQuery = Boolean(this.searchInput.value());
+    return h_flex()
+      .w(compact ? 168 : 232)
+      .flex_none()
+      .child(
+        zedInputBar(c, {
+          id: "set-search",
+          input: this.searchInput,
+          label,
+          placeholder: label,
+          cx,
+          h: 24,
+          textSize: UI.fsControl,
+          leading: svg(I("search")).w(12).h(12).flex_none().text_color(c.muted),
+          trailing: hasQuery
+            ? zedIconBtn(c, {
+                id: "set-search-clear",
+                icon: "x",
+                tip: t("common.clearSearch"),
+                size: 20,
+                iconSize: 11,
+                onClick: (_e, c2) => {
+                  this.clearSearch(c2);
+                  this.searchInput.focus();
+                },
+              })
+            : null,
+          onKeyDown: (ev, c2) => {
+            const nk = normalizeKey(ev);
+            if (!nk.unmodified) return;
+            if (nk.key === "escape" && hasQuery) {
+              c2?.stop_propagation?.();
+              this.clearSearch(c2);
+              return;
+            }
+            if (!results.length) return;
+            const step =
+              nk.key === "down" || nk.key === "arrowdown" ? 1 : nk.key === "up" || nk.key === "arrowup" ? -1 : 0;
+            if (step) {
+              c2?.stop_propagation?.();
+              this._searchSel = (this._searchSel + step + results.length) % results.length;
+              this.searchScroll?.scroll_to_item?.(this._searchSel);
+              c2?.notify?.();
+            } else if (nk.key === "enter") {
+              c2?.stop_propagation?.();
+              this.openSearchResult(results[this._searchSel] || results[0], c2);
+            }
+          },
+        }).tooltip(`${label} (${isMacPlatform() ? "⌘F" : "Ctrl+F"})`)
+      );
+  }
+
+  /** Where a result lives: ‘Tab › Card’, or ‘Thread lifecycle › Active → Settled’ for an edge. */
+  searchPlace(e: SearchEntry, ms: Record<string, any>): string {
+    const tabDef = SETTINGS_TABS.find((tb) => tb.id === e.tab) || SETTINGS_TABS[0];
+    const parts = [t(tabDef.labelKey)];
+    if (e.edge) parts.push(lcEdgeEnds(e.edge, this.lcScopeVals(ms)).join(" → "));
+    else if (e.section && SEARCH_SECTION_TITLE[e.section]) parts.push(t(SEARCH_SECTION_TITLE[e.section]));
+    if (e.adv) parts.push(t("settings.advancedOptions"));
+    return parts.join(" › ");
+  }
+
+  /** The body while a query is typed: matches from all four tabs, or an empty state. */
+  renderSearchResults(c: ThemePalette, query: string, results: SearchEntry[], compact: boolean): Element {
+    const head = h_flex()
+      .id("set-search-head")
+      .w_full()
+      .flex_none()
+      .px(16)
+      .pt(12)
+      .pb(8)
+      .gap(12)
+      .items_center()
+      .justify_between()
+      .child(
+        div()
+          .flex_none()
+          .text_size(UI.fsMeta)
+          .font_semibold()
+          .text_color(c.muted)
+          .child(t("settings.searchCount", { n: results.length }))
+      )
+      .when(!compact && results.length > 0, (el) =>
+        el.child(flexTruncateText(t("settings.searchKeys"), { size: UI.fsMeta, color: c.dim, flex: false }))
+      );
+    if (!results.length) {
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .w_full()
+        .bg(c.chrome)
+        .child(head)
+        .child(
+          v_flex()
+            .id("set-search-empty")
+            .flex_1()
+            .w_full()
+            .px(16)
+            .gap(8)
+            .items_center()
+            .justify_center()
+            .child(svg(I("search")).w(16).h(16).text_color(c.dim))
+            .child(
+              div()
+                .text_size(UI.fsControl)
+                .font_medium()
+                .text_color(c.fg)
+                .child(t("settings.searchEmpty", { q: query }))
+            )
+            .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("settings.searchEmptyHint")))
+        );
+    }
+    const ms = this.getScopeSettingsCached(this._targetScope);
+    const rows = results.map((e, i) => {
+      const sel = i === this._searchSel;
+      const tabDef = SETTINGS_TABS.find((tb) => tb.id === e.tab) || SETTINGS_TABS[0];
+      const title = t(e.title);
+      return zedListRow(
+        h_flex()
+          .w_full()
+          .flex_none()
+          .items_stretch()
+          .bg(sel ? c.selected : c.popover)
+          .border_b(1)
+          .border_color(c.borderSubtle)
+          .hover((sh) => sh.bg(sel ? c.selected : c.hover))
+          .child(
+            div()
+              .w(2)
+              .flex_none()
+              .bg(sel ? c.accent : "#00000000")
+          )
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .px(8)
+              .py(6)
+              .gap(12)
+              .items_center()
+              .child(
+                svg(I(tabDef.icon))
+                  .w(13)
+                  .h(13)
+                  .flex_none()
+                  .text_color(sel ? c.accentText : c.muted)
+              )
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(2)
+                  .child(flexTruncateText(title, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
+                  .child(flexTruncateText(this.searchPlace(e, ms), { size: UI.fsMeta, color: c.dim, flex: false }))
+              )
+              .child(
+                svg(I("chevron-right"))
+                  .w(12)
+                  .h(12)
+                  .flex_none()
+                  .text_color(sel ? c.fg : c.dim)
+              )
+          ),
+        {
+          id: `set-search-result-${i}`,
+          label: title,
+          selected: sel,
+          onHover: (hovered, c2) => {
+            if (!hovered || this._searchSel === i) return;
+            this._searchSel = i;
+            c2?.notify?.();
+          },
+          onClick: (_e, c2) => this.openSearchResult(e, c2),
+        }
+      );
+    });
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .bg(c.chrome)
+      .child(head)
+      .child(
+        zedScrollRegion(
+          v_flex()
+            .flex_1()
+            .min_h(0)
+            .w_full()
+            .px(16)
+            .overflow_y_scrollbar()
+            .children(rows)
+            .child(div().w_full().h(16).flex_none()),
+          "set-search-results",
+          this.searchScroll,
+          { trackScroll: true }
+        )
+      );
+  }
+
+  /** ‘Advanced options’ fold inside the machine-switch card, with what it holds when folded. */
+  renderHoAdvancedHeader(c: ThemePalette, items: Array<{ title: string; changed: boolean }>): Element {
+    const open = this._open[HO_ADV];
+    const title = t("settings.advancedOptions");
+    return zedDisclosureHeader(
+      h_flex()
+        .w_full()
+        .px(8)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .bg(c.chrome)
+        .border_b(1)
+        .border_color(c.borderSubtle)
+        .hover((sh) => sh.bg(c.hover))
+        .child(
+          svg(I(open ? "chevron-down" : "chevron-right"))
+            .w(13)
+            .h(13)
+            .flex_none()
+            .text_color(c.muted)
+        )
+        .child(div().flex_none().text_size(UI.fsControl).font_medium().text_color(c.fg).child(title))
+        .when(!open, (el) => el.child(flexTruncateText(disclosureSummary(items), { size: UI.fsMeta, color: c.dim }))),
+      {
+        id: `${HO_ADV}-toggle`,
+        label: t(open ? "settings.discHide" : "settings.discShow", { name: title }),
+        expanded: open,
+        onToggle: (c2) => {
+          this._open[HO_ADV] = !open;
+          c2?.notify?.();
+        },
+      }
+    );
   }
 
   render(cx: Context): Element {
@@ -6472,9 +7181,17 @@ export default class KeepSettings extends View {
 
           const chromeH = measuredHeight(this._chromeH, "chrome", SETTINGS_CHROME_FALLBACK_H);
           const isClosed = () => Boolean(this._closed);
-          let bodyEl: Element | null = null;
           let bodyRegion: Element;
-          if (this._tab === "automation") {
+          const vp = settingsViewport();
+          const compact = Boolean(vp && vp.width / hostZoom() < 800);
+          // A query replaces the body with results from every tab; clearing it shows the tab again.
+          const query = this.searchInput.value().trim();
+          if (query && !this._searchDocs) this._searchDocs = buildSearchDocs();
+          const results = query ? searchSettings(this._searchDocs!, query) : [];
+          if (this._searchSel >= results.length) this._searchSel = Math.max(0, results.length - 1);
+          if (query) {
+            bodyRegion = this.renderSearchResults(c, query, results, compact);
+          } else if (this._tab === "automation") {
             // Thread lifecycle: presets + graph stay put and only the detail pane scrolls, unless the
             // dialog leaves the pane less than LC_DETAIL_MIN px, when the whole tab scrolls as a page.
             const ms = this.getScopeSettingsCached(this._targetScope);
@@ -6557,36 +7274,45 @@ export default class KeepSettings extends View {
                 );
             }
           } else {
-            if (this._tab === "display") bodyEl = this.renderDisplayTab(c, s);
-            else if (this._tab === "storage") bodyEl = this.renderStorageTab(c, s, cx);
-            else bodyEl = this.renderSystemTab(c);
+            const sections =
+              this._tab === "display"
+                ? this.displaySections(c, s)
+                : this._tab === "storage"
+                  ? this.storageSections(c, s, cx)
+                  : this.systemSections(c);
+            // Cards are the scroll list's own items, so a search result can scroll one into view.
+            // The bottom spacer plus the gap keeps 16px under the last card.
             bodyRegion = zedScrollRegion(
-              div()
+              v_flex()
                 .flex_1()
                 .min_h(0)
                 .w_full()
                 .bg(c.chrome)
                 .overflow_y_scrollbar()
-                .child(
-                  div()
-                    .id(`set-body-inner-${this._tab}`)
-                    .w_full()
-                    .p(16)
-                    .on_size_change((sz, c2) => {
-                      if (this._closed || !sz) return;
-                      const zoom = hostZoom();
-                      const nextW = Math.ceil(sz.width / zoom);
-                      if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
-                        this._bodyWidth = nextW;
-                        c2?.notify?.();
-                      }
-                    })
-                    .child(bodyEl)
-                ),
+                .px(16)
+                .pt(16)
+                .gap(12)
+                .on_size_change((sz, c2) => {
+                  if (this._closed || !sz) return;
+                  const zoom = hostZoom();
+                  const nextW = Math.ceil(sz.width / zoom);
+                  if (nextW > 0 && Math.abs(nextW - this._bodyWidth) >= 24) {
+                    this._bodyWidth = nextW;
+                    c2?.notify?.();
+                  }
+                })
+                .children(sections.map(([, el]) => el))
+                .child(div().w_full().h(4).flex_none()),
               `set-body-scroll-${this._tab}`,
               this.tabScrolls[this._tab],
               { trackScroll: true }
             );
+            if (this._reveal) {
+              this.revealSection(
+                sections.map(([key]) => key),
+                this.tabScrolls[this._tab]
+              );
+            }
           }
           // Same height on every tab, set by the window alone: switching tab, machine or language never
           // moves the dialog or its close button. Content that does not fit scrolls inside the body.
@@ -6594,9 +7320,7 @@ export default class KeepSettings extends View {
           const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
           const activeTabDef = SETTINGS_TABS.find((tb) => tb.id === this._tab) || SETTINGS_TABS[0];
-          const showScopeSwitcher = this._tab === "automation" || this._tab === "storage";
-          const vp = settingsViewport();
-          const compact = Boolean(vp && vp.width / hostZoom() < 800);
+          const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
           const scopeEl = showScopeSwitcher ? this.renderScopeSwitcher(c, compact) : null;
           const ddMenu =
             scopeEl && (compact || this.getMachinesForScopeUi().length > 3) ? this.renderScopeDropdownMenu(c) : null;
@@ -6609,16 +7333,34 @@ export default class KeepSettings extends View {
             id: "keep-settings-card",
             width: 940,
             height: dialogH,
-            captureEscape: Boolean(ddMenu),
+            captureEscape: Boolean(ddMenu || query),
             onClose: () => safeCloseOverlay(this.liveProps().overlay),
             focusHandle: this.handle,
             onKeyDown: (ev, c2) => {
               const nk = normalizeKey(ev);
+              // Cmd+F (Ctrl+F) jumps to the search field from anywhere in the dialog.
+              if (
+                nk.key === "f" &&
+                !nk.alt &&
+                !nk.shift &&
+                (isMacPlatform() ? nk.platform && !nk.control : nk.control && !nk.platform)
+              ) {
+                c2?.stop_propagation?.();
+                this.searchInput.focus();
+                (c2 || cx).notify();
+                return;
+              }
               if (nk.key === "escape" && nk.unmodified) {
                 if (this.machineMenuOpen) {
                   this.machineMenuOpen = false;
                   c2?.stop_propagation?.();
                   (c2 || cx).notify();
+                  return;
+                }
+                // Esc clears a query first; the next Esc closes the dialog.
+                if (this.searchInput.value()) {
+                  c2?.stop_propagation?.();
+                  this.clearSearch(c2 || cx);
                   return;
                 }
                 safeCloseOverlay(this.liveProps().overlay);
@@ -6665,13 +7407,16 @@ export default class KeepSettings extends View {
                 )
                   .child(
                     zedDlgHead(c, {
-                      icon: "settings",
-                      title: t(activeTabDef.labelKey),
-                      rightEl: shortcut("mod.open:keep-settings")
-                        ? div()
-                            .px(12)
-                            .child(zedKbd(c, shortcut("mod.open:keep-settings")))
-                        : null,
+                      icon: query ? "search" : "settings",
+                      title: query ? t("settings.searchPlaceholder") : t(activeTabDef.labelKey),
+                      rightEl: h_flex()
+                        .gap(12)
+                        .pr(8)
+                        .items_center()
+                        .child(this.renderSearchField(c, results, compact, cx))
+                        .when(Boolean(!compact && shortcut("mod.open:keep-settings")), (el) =>
+                          el.child(zedKbd(c, shortcut("mod.open:keep-settings")))
+                        ),
                       onClose: () => safeCloseOverlay(this.liveProps().overlay),
                       closeId: "set-close-btn",
                     })
@@ -6724,16 +7469,9 @@ export default class KeepSettings extends View {
                                       c2.notify();
                                       return;
                                     }
-                                    this.machineMenuOpen = false;
-                                    this._tab = item.id;
-                                    if (item.id === "system") {
-                                      this._scope?.spawn(async (c3, isClosed) => {
-                                        await refreshMachinesList();
-                                        if (!this.agentsLoaded) await this.refreshAgentsCheck();
-                                        if (!isClosed()) c3.notify();
-                                      });
-                                    }
-                                    c2.notify();
+                                    // Picking a tab while searching leaves the results for that tab.
+                                    if (this.searchInput.value()) this.searchInput.set_value("");
+                                    this.selectTab(item.id, c2);
                                   },
                                 }
                               );
