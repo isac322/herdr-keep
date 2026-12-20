@@ -3462,9 +3462,10 @@ export const SIDEBAR_MOTION = {
   armMs: 34,
   springResponse: 220,
   springDamping: 0.92,
-  flightMs: 320,
-  flightResizeMs: 160,
-  flightFadeMs: 140,
+  flightMs: 400,
+  flightResizeMs: 200,
+  flightFadeMs: 100,
+  flightEasing: "ease-in-out" as const,
   landShiftPx: 10,
   landFadeMs: 240,
   landFadeDelayMs: 120,
@@ -3578,14 +3579,11 @@ export interface SidebarUserMove {
 
 /**
  * Diffs two sidebar layouts into row motions.
- * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
- *   one (a collapsed section): `glide` when the user moved the thread within
- *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
- *   status did not change across the move (a status change means the agent moved it, even
- *   when it reached the same render as the action), and both ends have measured positions;
- *   A single visible top list ↔ Working change also glides so the same thread stays in sight.
- *   Other background changes land in place.
- * - Changing section inside one container: `tint` (the existing spring moves the row).
+ * - Measurable moves between containers travel above the list. A collapsed shelf
+ *   uses its header as the endpoint. Offscreen and unmeasured moves land locally.
+ * - Visibility changes within one container only travel for explicit user actions.
+ * - A section change at the same position only tints the row. Neighbors displaced
+ *   by the moving thread keep their list springs.
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
  */
@@ -3603,43 +3601,27 @@ export function planSidebarMotion(
       if (!to.hidden) plans.push({ tabId, kind: "enter", from: null, to, dir: 1 });
       continue;
     }
-    if (from.container !== to.container || from.hidden !== to.hidden) {
-      if (from.hidden && to.hidden) continue;
-      const mark = userMoves?.[tabId];
-      const byUser =
-        !!mark &&
-        now >= mark.at &&
-        now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
-        mark.secs.includes(to.sec) &&
-        (!mark.from || mark.from.includes(from.sec)) &&
-        from.status === to.status &&
-        !from.unmeasured &&
-        !to.unmeasured;
-      plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
-    } else if (from.sec !== to.sec && !to.hidden && !from.hidden) {
-      plans.push({ tabId, kind: "tint", from, to, dir: to.y >= from.y ? 1 : -1 });
-    }
+    if (from.hidden && to.hidden) continue;
+    const across = from.container !== to.container;
+    const visibility = from.hidden !== to.hidden;
+    if (!across && !visibility && from.sec === to.sec) continue;
+    const visiblePath = !from.unmeasured && !to.unmeasured && !from.offscreen && !to.offscreen;
+    // A collapsed group can change visibility for many stationary rows at once.
+    // Only an explicit move should send one of those rows to the group header.
+    const mark = userMoves?.[tabId];
+    const toHeader =
+      !!mark &&
+      now >= mark.at &&
+      now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
+      mark.secs.includes(to.sec) &&
+      (!mark.from || mark.from.includes(from.sec)) &&
+      from.status === to.status;
+    const travel = visiblePath && (across || (visibility ? toHeader : from.absY !== to.absY));
+    const kind = travel ? "glide" : across || visibility ? "land" : "tint";
+    plans.push({ tabId, kind, from, to, dir: to.absY >= from.absY ? 1 : -1 });
   }
   for (const [tabId, from] of prev) {
     if (!next.has(tabId) && !from.hidden) plans.push({ tabId, kind: "exit", from, to: null, dir: 1 });
-  }
-  if (plans.length === 1) {
-    const move = plans[0];
-    const { from, to } = move;
-    if (
-      move.kind === "land" &&
-      from &&
-      to &&
-      ((from.container === "top" && to.sec === "working") || (from.sec === "working" && to.container === "top")) &&
-      !from.hidden &&
-      !to.hidden &&
-      !from.offscreen &&
-      !to.offscreen &&
-      !from.unmeasured &&
-      !to.unmeasured
-    ) {
-      move.kind = "glide";
-    }
   }
   return plans.length > SIDEBAR_MOTION.maxMovesPerFrame ? [] : plans;
 }

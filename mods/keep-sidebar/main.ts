@@ -153,7 +153,6 @@ const DETAIL_H = 20;
 interface SidebarMove extends SidebarMovePlan {
   seq: number;
   flightId: number;
-  fold: boolean;
   step: number;
   /** The row as it looked where it left from, drawn as the departing ghost. */
   fromItem: ResolvedSession | null;
@@ -990,45 +989,43 @@ export default class KeepSidebar extends View {
       this._moveTimers.delete(plan.tabId);
     }
     const seq = ++this._moveSeq;
-    const marks = sidebarMoveMarks(plan);
-    const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
     // Retarget the native transition from its painted position when a move reverses mid-flight.
     // Timers still get a fresh sequence so an old landing cannot finish the new move.
     const prev = this._moves.get(plan.tabId);
     const continuing = plan.kind === "glide" && prev?.kind === "glide" && prev.step < 3;
-    const fold = continuing
-      ? prev.fold && (plan.from?.container === "top" || plan.to?.container === "top")
-      : plan.kind === "glide" &&
-        plan.from?.container === "top" &&
-        plan.to?.container !== "top" &&
-        !plan.from.hidden &&
-        !plan.from.offscreen;
-    this._moves.set(plan.tabId, {
+    const move: SidebarMove = {
       ...plan,
       seq,
       flightId: continuing ? prev.flightId : seq,
-      fold,
       step: continuing ? 1 : 0,
       fromItem,
       toItem,
-      landAt,
+      landAt: null,
       fade: null,
       track: null,
-    });
+    };
+    this._moves.set(plan.tabId, move);
+    if (plan.kind !== "glide" || continuing) this.scheduleMove(move, cx);
+  }
+
+  private scheduleMove(move: SidebarMove, cx: Context) {
+    const marks = sidebarMoveMarks(move);
+    // The first frame of a flight is shared with the list. Count travel time from
+    // that frame, including when a previous batch delayed the lift.
+    const elapsed = move.kind === "glide" ? marks[0] : 0;
+    if (move.kind === "glide") move.landAt = Date.now() + marks[2] - elapsed;
     const cancels: Array<() => void> = [];
     marks.forEach((at, idx) => {
-      // The list and the departing card must receive their first target in the same render.
-      if (idx === 0 && fold) return;
+      if (idx < move.step) return;
       const cancel = this._scope?.after(
-        at,
+        at - elapsed,
         () => {
-          const cur = this._moves.get(plan.tabId);
-          if (!cur || cur.seq !== seq) return;
+          if (this._moves.get(move.tabId) !== move) return;
           if (idx === marks.length - 1) {
-            this._moves.delete(plan.tabId);
-            this._moveTimers.delete(plan.tabId);
+            this._moves.delete(move.tabId);
+            this._moveTimers.delete(move.tabId);
           } else {
-            cur.step = idx + 1;
+            move.step = idx + 1;
           }
           this._scope?.notify();
         },
@@ -1037,7 +1034,7 @@ export default class KeepSidebar extends View {
       if (cancel) cancels.push(cancel);
     });
     if (cancels.length > 0) {
-      this._moveTimers.set(plan.tabId, cancels);
+      this._moveTimers.set(move.tabId, cancels);
     }
   }
 
@@ -1065,7 +1062,7 @@ export default class KeepSidebar extends View {
     // own initial frame, even if a daemon update arrives while this timer is pending.
     let departures: SidebarMove[] | undefined;
     for (const move of this._moves.values()) {
-      if (!move.fold || move.step !== 0) continue;
+      if (move.kind !== "glide" || move.step !== 0) continue;
       departures ??= [];
       departures.push(move);
     }
@@ -1164,10 +1161,6 @@ export default class KeepSidebar extends View {
         fadeMs = M.landFadeMs;
         opacity = move.step < 2 ? 0 : 1;
         if (move.step < 2) shift = -M.landShiftPx * move.dir;
-      } else if (move.fold && move.to.container !== "top") {
-        fadeMs = M.flightFadeMs;
-        opacity = move.step < 2 ? 0 : 1;
-        if (move.step < 2) shift = -M.landShiftPx;
       } else if (move.kind === "glide") {
         opacity = move.step < 3 ? 0 : 1;
       } else if (move.kind === "enter") {
@@ -1290,36 +1283,6 @@ export default class KeepSidebar extends View {
     return out;
   }
 
-  /** Paint behind the surviving rows, inside the viewport. Even if a header or another
-   * row also leaves, the follower's opaque layer always owns the space it moves into. */
-  motionFolds(c: ThemePalette, s: KeepSettings, activeTabId: string | null, now: number): Element[] {
-    const M = SIDEBAR_MOTION;
-    const out: Element[] = [];
-    for (const move of this._moves.values()) {
-      const { from, to, fromItem, toItem } = move;
-      if (!move.fold || !from || !to || !fromItem || !toItem || move.step >= 3) continue;
-      const returning = to.container === "top";
-      const slot = returning ? to : from;
-      const item = returning ? toItem : fromItem;
-      const open = returning || move.step === 0;
-      out.push(
-        div()
-          .id(`sb-fold-${move.tabId}-${move.flightId}`)
-          .absolute()
-          .left(0)
-          .right(0)
-          .top(slot.absY - UI.barH)
-          .h(open ? slot.h : 0)
-          .spring("height", { response: M.springResponse, damping: M.springDamping })
-          .overflow_hidden()
-          .opacity(open ? 1 : 0)
-          .transition("opacity", { duration: M.flightResizeMs, easing: "ease-out" })
-          .child(this.rowNodeFor(c, item, slot.sec, s, activeTabId, now, true, "th-fold-"))
-      );
-    }
-    return out;
-  }
-
   /** Draw one moving row above the lists, with both ends of a size change sharing its bounds. */
   motionFlights(
     c: ThemePalette,
@@ -1332,7 +1295,7 @@ export default class KeepSidebar extends View {
     const out: Element[] = [];
     for (const move of this._moves.values()) {
       const { from, to, toItem } = move;
-      if (move.kind !== "glide" || move.fold || !from || !to || !toItem || move.step >= 3) continue;
+      if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 3) continue;
       const flying = move.step >= 1;
       // A flight from out of view fades in as it starts; one whose destination is out of view
       // fades out over the last `flightFadeMs` (step 2). No native delay and one easing, so a
@@ -1359,11 +1322,11 @@ export default class KeepSidebar extends View {
         .right(0)
         .top(y)
         .h(h)
-        .transition("top", { duration: travelMs, easing: "ease-in-out" })
-        .transition("height", { duration: Math.min(M.flightResizeMs, travelMs), easing: "ease-out" })
-        .shadow_md()
+        .transition("top", { duration: travelMs, easing: M.flightEasing })
+        .transition("height", { duration: Math.min(M.flightResizeMs, travelMs), easing: M.flightEasing })
+        .when(flying, (layer) => layer.shadow_md())
         .opacity(visible ? 1 : 0)
-        .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });
+        .transition("opacity", { duration: move.fade.ms, easing: M.flightEasing });
       const content = div().relative().size_full().overflow_hidden().bg(c.chrome);
       if (move.fromItem && from.h !== to.h) {
         // Always blend the shorter row over the tall one. On reversal the same native
@@ -1380,7 +1343,7 @@ export default class KeepSidebar extends View {
               .inset_0()
               .bg(c.chrome)
               .opacity(flying === shrinking ? 1 : 0)
-              .transition("opacity", { duration: M.flightResizeMs, easing: "ease-out" })
+              .transition("opacity", { duration: M.flightResizeMs, easing: M.flightEasing })
               .child(this.rowNodeFor(c, short, shrinking ? to.sec : from.sec, s, activeTabId, now, true, "th-short-"))
           );
       } else {
@@ -3773,10 +3736,17 @@ export default class KeepSidebar extends View {
           this._userMovesSeen.set(tabId, at);
         }
         for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
-          // A completion can enter Needs attention and be marked seen before landing.
-          // The flight already follows the latest slot below. A tint would reveal it early.
+          // A thread may be marked seen and switch sections during flight.
+          // Follow the new endpoint without restarting the clock for that same list.
           const current = this._moves.get(plan.tabId);
-          if (plan.kind === "tint" && current?.kind === "glide" && current.step < 3) continue;
+          if (
+            current?.kind === "glide" &&
+            current.step < 3 &&
+            plan.to &&
+            plan.to.container === current.to?.container &&
+            plan.to.hidden === current.to.hidden
+          )
+            continue;
           this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
         }
         for (const [tabId, at] of this._userMovesSeen) {
@@ -3796,6 +3766,7 @@ export default class KeepSidebar extends View {
           } else {
             move.to = latest;
             move.toItem = slotItems.get(tabId) ?? move.toItem;
+            if (move.kind === "glide" && move.step === 1 && move.landAt === null) this.scheduleMove(move, cx);
           }
         }
         if (slots.size > 0) this._motionSeeded = true;
@@ -4236,9 +4207,6 @@ export default class KeepSidebar extends View {
               .flex_1()
               .min_h(0)
               .overflow_hidden()
-              .when(this._moves.size > 0, (el) =>
-                el.children(zedInertRegion(true, () => this.motionFolds(c, s, activeTabId, now)))
-              )
               .child(
                 zedScrollRegion(
                   v_flex()

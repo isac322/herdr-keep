@@ -8002,51 +8002,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const bulk = new Map([...working, ["w1", slot("top", "active", 0, 46)]]);
   assert.deepEqual(
     plan(prev, bulk, null, now).map((p) => p.kind),
-    ["land", "land"],
-    "Concurrent updates stay local"
+    ["glide", "glide"],
+    "Two visible threads can move in opposite directions"
   );
 
   const attention = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
   assert.equal(plan(prev, attention, null, now)[0].kind, "glide", "Working can return via Needs attention");
 
-  // Snoozed -> Needs attention: background lands, a fresh user move glides, a stale one lands.
-  const snoozed = new Map([...prev, ["w1", slot("shelf:snoozed", "snoozed", 0, 600)]]);
-  const done = attention;
-  const bgPlans = plan(snoozed, done, null, now);
-  assert.deepEqual(
-    bgPlans.map((p) => [p.tabId, p.kind, p.dir]),
-    [["w1", "land", -1]],
-    "Background move up the sidebar lands with dir -1"
-  );
+  // A wake follows the same route whether it comes from the timer or an explicit action.
   const mark = (at, secs = ["attn"]) => ({ at, secs });
-  assert.equal(plan(snoozed, done, { w1: mark(now - 500) }, now)[0].kind, "glide", "Recent user move glides");
-  assert.equal(
-    plan(snoozed, done, { w1: mark(now - core.SIDEBAR_MOTION.userMoveWindowMs - 1) }, now)[0].kind,
-    "land",
-    "Expired user mark falls back to land"
-  );
-  assert.equal(
-    plan(snoozed, done, { w1: mark(now - 500, ["pinned"]) }, now)[0].kind,
-    "land",
-    "A move into a section the action does not lead to is a background move"
-  );
-  assert.equal(
-    plan(snoozed, done, { w1: { at: now - 500, secs: ["attn"], from: ["active"] } }, now)[0].kind,
-    "land",
-    "A mark for moves out of another section does not claim this move"
-  );
-  assert.equal(
-    plan(snoozed, done, { w1: { at: now - 500, secs: ["attn"], from: ["snoozed"] } }, now)[0].kind,
-    "glide",
-    "A mark for moves out of this section glides"
-  );
-  const statusPrev = new Map([...prev, ["w1", slot("shelf:snoozed", "snoozed", 0, 600, { status: "idle" })]]);
-  const statusNext = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
-  assert.equal(
-    plan(statusPrev, statusNext, { w1: mark(now - 500) }, now)[0].kind,
-    "land",
-    "A move that coincides with a live status change is the agent's, even with a matching mark"
-  );
+  for (const sec of ["snoozed", "settled", "working"]) {
+    const shelf = new Map([...prev, ["w1", slot(`shelf:${sec}`, sec, 0, 600, { status: "idle" })]]);
+    const target = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
+    for (const marks of [null, { w1: mark(now) }, { w1: mark(now - 5000) }, { w1: mark(now, ["pinned"]) }]) {
+      const up = plan(shelf, target, marks, now)[0];
+      const down = plan(target, shelf, marks, now)[0];
+      assert.deepEqual([up.kind, up.dir, down.kind, down.dir], ["glide", -1, "glide", 1]);
+    }
+  }
   const unmeasuredTo = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { unmeasured: true })]]);
   assert.equal(
     plan(prev, unmeasuredTo, { w1: mark(now - 500) }, now)[0].kind,
@@ -8054,7 +8027,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "A user move to a position that cannot be measured lands instead of flying"
   );
 
-  // Section change inside one container only tints: the existing spring moves the row.
+  // A pin or attention change that changes position uses the same overlay as a shelf crossing.
+  for (const sec of ["pinned", "attn"]) {
+    const moved = new Map([...prev, ["a1", slot("top", sec, 0, 46)]]);
+    assert.equal(plan(prev, moved, null, now)[0].kind, "glide");
+    assert.equal(plan(moved, prev, null, now)[0].kind, "glide");
+  }
+  // A section change at the same position needs no travel.
   const toAttn = new Map([...prev, ["a1", slot("top", "attn", 62, 108)]]);
   assert.deepEqual(
     plan(prev, toAttn, null, now).map((p) => p.kind),
