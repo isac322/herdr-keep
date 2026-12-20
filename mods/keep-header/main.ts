@@ -602,6 +602,7 @@ export default class KeepHeader extends View {
       };
       const compactXs = this.headerBucket === "xs";
       const compactSm = this.headerBucket === "sm" || compactXs;
+      const tight = compactXs && this._hdrW > 0 && this._hdrW < 420;
 
       if (isProjectHomeOpen(st)) {
         const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces);
@@ -1068,10 +1069,10 @@ export default class KeepHeader extends View {
               .h_full()
               .flex_initial()
               .min_w(0)
-              .max_w(230)
+              .max_w(extraTabsCount ? 230 : 360)
               .overflow_hidden()
-              .px(11)
-              .gap(7)
+              .px(tight ? 6 : 12)
+              .gap(tight ? 4 : 8)
               .items_center()
               .bg(mainTabActive ? c.canvas : c.chrome)
               .border_l_1()
@@ -1091,7 +1092,25 @@ export default class KeepHeader extends View {
                   .justify_center()
                   .gap(4)
                   .child(renderAgentIcon(info.agent, 15, { c }))
-                  .child(div().w(6).h(6).rounded_full().bg(mainDotColor))
+                  .child(
+                    div()
+                      .size(10)
+                      .flex_none()
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .child(
+                        div()
+                          .id("hdr-activity-dot")
+                          .size(info.isOwnBlocked || info.ownActivity === "failed" ? 10 : info.isWorkingNow ? 8 : 6)
+                          .rounded_full()
+                          .bg(mainDotColor)
+                          .opacity(info.ownActivity === "idle" ? 0.55 : 1)
+                          .transition("width", { duration: 140, easing: "ease-out" })
+                          .transition("height", { duration: 140, easing: "ease-out" })
+                          .transition("opacity", { duration: 120, easing: "ease-out" })
+                      )
+                  )
               )
               .child(
                 flexTruncateText(info.title, {
@@ -1177,7 +1196,13 @@ export default class KeepHeader extends View {
                         .items_center()
                         .px(compactXs ? 4 : 6)
                         .hover((sh) => sh.bg(c.hover))
-                        .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
+                        .tooltip(
+                          tight
+                            ? crumbName
+                            : proj.isScratch
+                              ? t("header.newThreadScratchTip")
+                              : t("projectHome.openTip")
+                        )
                         .child(
                           renderProjectIcon(crumbName, {
                             isScratch: Boolean(proj.isScratch),
@@ -1196,13 +1221,15 @@ export default class KeepHeader extends View {
                               crumbName,
                           })
                         )
-                        .child(
-                          flexTruncateText(crumbName, {
-                            size: UI.fsBody,
-                            color: c.muted,
-                            flex: false,
-                            maxW: compactXs ? 56 : compactSm ? 96 : 136,
-                          })
+                        .when(!tight, (el) =>
+                          el.child(
+                            flexTruncateText(crumbName, {
+                              size: UI.fsBody,
+                              color: c.muted,
+                              flex: false,
+                              maxW: compactXs ? 56 : compactSm ? 96 : 136,
+                            })
+                          )
                         ),
                       {
                         id: "hdr-project-crumb",
@@ -1305,7 +1332,8 @@ export default class KeepHeader extends View {
                             .children(leftFileTabs.map((ft, idx) => renderFileTabEl(ft, idx, false)))
                         )
                         .when(
-                          Boolean(info.badge) &&
+                          !tight &&
+                            Boolean(info.badge) &&
                             (extraTabsCount === 0 ||
                               info.badge.id === "awaiting_children" ||
                               info.badge.id === "pending_approval" ||
@@ -1473,53 +1501,57 @@ export default class KeepHeader extends View {
                   .rounded(0)
                   .bg(c.raised)
                   .when(Boolean(primaryBtn), (el) => el.child(div().mr(2).child(primaryBtn!)))
-                  .child(
-                    zedIconBtn(c, {
-                      id: "hdr-pin",
-                      icon: info.pinned ? "pin-off" : "pin",
-                      tip: tipWithKey(
-                        info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-                        "keep-header.toggle_pin"
-                      ),
-                      active: info.pinned,
-                      activeColor: c.fg,
-                      quiet,
-                      onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
-                    })
+                  .when(!tight, (row) =>
+                    row.child(
+                      zedIconBtn(c, {
+                        id: "hdr-pin",
+                        icon: info.pinned ? "pin-off" : "pin",
+                        tip: tipWithKey(
+                          info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+                          "keep-header.toggle_pin"
+                        ),
+                        active: info.pinned,
+                        activeColor: c.fg,
+                        quiet,
+                        onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
+                      })
+                    )
                   )
-                  .child(
-                    zedIconBtn(c, {
-                      id: "hdr-snooze",
-                      icon: "alarm-clock",
-                      tip:
-                        activePopupTrigger === "hdr-snooze"
-                          ? ""
-                          : tipWithKey(
-                              info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
-                              "keep-header.open_snooze"
-                            ),
-                      active: info.snoozedActive,
-                      activeColor: c.blocked,
-                      quiet,
-                      onMouseDown: (ev) => {
-                        this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
-                      },
-                      onClick: () => {
-                        if (info.snoozedActive) {
-                          wakeThread(tab.id);
-                        } else {
-                          toggleAnchoredPopup({
-                            triggerId: "hdr-snooze",
-                            pressState: this._snoozePress,
-                            mod: "keep-snooze",
-                            width: UI.popupSnoozeW,
-                            align: "right",
-                            props: { tabId: tab.id, title: info.title },
-                          });
-                          this._snoozePress = null;
-                        }
-                      },
-                    })
+                  .when(!tight, (row) =>
+                    row.child(
+                      zedIconBtn(c, {
+                        id: "hdr-snooze",
+                        icon: "alarm-clock",
+                        tip:
+                          activePopupTrigger === "hdr-snooze"
+                            ? ""
+                            : tipWithKey(
+                                info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
+                                "keep-header.open_snooze"
+                              ),
+                        active: info.snoozedActive,
+                        activeColor: c.blocked,
+                        quiet,
+                        onMouseDown: (ev) => {
+                          this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
+                        },
+                        onClick: () => {
+                          if (info.snoozedActive) {
+                            wakeThread(tab.id);
+                          } else {
+                            toggleAnchoredPopup({
+                              triggerId: "hdr-snooze",
+                              pressState: this._snoozePress,
+                              mod: "keep-snooze",
+                              width: UI.popupSnoozeW,
+                              align: "right",
+                              props: { tabId: tab.id, title: info.title },
+                            });
+                            this._snoozePress = null;
+                          }
+                        },
+                      })
+                    )
                   )
                   .when(!primaryBtn || info.snoozedActive, (el) =>
                     el.child(

@@ -2557,7 +2557,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // Exact Herdr Keep mn auto-3L vs auto-2L switching
   assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
-  assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), false);
+  assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
+  assert.equal(core.isTwoLineCard({ branch: "feature/long-branch-context", panes: [] }), false);
   assert.equal(
     core.isTwoLineCard({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }),
     false

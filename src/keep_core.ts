@@ -2284,10 +2284,18 @@ export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean
   const hasBranch = Boolean(item.branch);
   const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
   const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
-  const hasDiff = Boolean(hasPr && ((item.pr?.additions || 0) > 0 || (item.pr?.deletions || 0) > 0));
   const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
   const hasChildren = (item.children?.total || 0) > 0;
-  return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms && !hasChildren;
+  // Short branches fit beside the project. Keep long refs, PRs and child state on their own line.
+  return (
+    !hasScratchMachine &&
+    !hasPr &&
+    !hasExtraTerms &&
+    !hasChildren &&
+    !item.promotedBranchTitle &&
+    !item.machine &&
+    (item.branch?.length ?? 0) <= 16
+  );
 }
 
 export function syncAgentOrder(addresses: string[] | null | undefined): void {

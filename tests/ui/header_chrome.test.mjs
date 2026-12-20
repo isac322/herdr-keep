@@ -9,6 +9,36 @@ afterEach(() => {
 });
 
 describe("Header, side/panel head, subtabs & cascade settle", () => {
+  test("Review jumps to a waiting thread and excludes read-only completions and archives", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-side-head");
+    try {
+      drv.core.mutateState((d) => {
+        for (const [id, shelf, kind] of [
+          ["tb2", "active", "completed"],
+          ["tb3", "archived", "failed"],
+          ["tb4", "active", "awaiting_input"],
+        ]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            shelf,
+            snoozedUntil: null,
+            primaryAttention: { kind, source: "self", urgencyRank: 1, elevatesInActive: kind !== "completed" },
+          });
+        }
+      });
+      drv.clickElement(view.render(cx), "side-next-waiting");
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+      drv.core.mutateState((d) => {
+        d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
+      });
+      assert.ok(!drv.collectIds(view.render(cx)).includes("side-next-waiting"));
+    } finally {
+      view.close();
+    }
+  });
+
   test("3-(1): keep-panel-head active bar suppression, tab switching & hidden fast path", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -280,6 +310,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         true,
         "hdr-thread-agent stays visible across widths"
       );
+      nodeHandler(hdrRootNode, "size_change")({ width: 328, height: 46 }, hdrWCx);
+      const narrow = drv.collectIds(hdrWView.render(hdrWCx));
+      for (const id of ["hdr-thread-title-btn", "hdr-settle", "hdr-panel-toggle", "hdr-more"])
+        assert.ok(narrow.includes(id));
+      assert.ok(!narrow.includes("hdr-pin"), "Pin remains in More when action space is scarce");
       nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
       hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
       const hdrRenameTree = hdrWView.render(hdrWCx);

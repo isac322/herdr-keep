@@ -6,6 +6,12 @@ import {
   C,
   t,
   getSettings,
+  getState,
+  frameSpaces,
+  frameFocused,
+  lookupSessionView,
+  selectThread,
+  zedBtn,
   toggleLeftSidebar,
   closeProjectHome,
   getSideAnim,
@@ -42,6 +48,30 @@ export default class KeepSideHead extends View {
       const quiet = Boolean(getSettings().uxQuietChrome);
       const sideOut = getSideAnim() !== "open";
       const padL = titlebarLeftPadding();
+      const state = getState();
+      const current = frameFocused()?.tab;
+      let waiting = 0;
+      let next: string | null = null;
+      let first: string | null = null;
+      let pastCurrent = !current;
+      // Only tasks requiring attention belong in this shortcut. Unread completions
+      // remain in the inbox and must not interrupt the next action.
+      if (!state.ui.projectFilter && !state.ui.searchQuery) {
+        for (const space of frameSpaces()) {
+          for (const tab of space.tabs || []) {
+            const session = lookupSessionView(state.sessions, tab.id);
+            if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
+              waiting++;
+              if (tab.id !== current) {
+                first ??= tab.id;
+                if (pastCurrent) next ??= tab.id;
+              }
+            }
+            if (tab.id === current) pastCurrent = true;
+          }
+        }
+      }
+      const target = next ?? first;
       const shortcut = buildShortcutMap();
       const toggleKey = shortcut("keep-header.toggle_sidebar");
       const prevKey = shortcut("tab.prev");
@@ -102,6 +132,19 @@ export default class KeepSideHead extends View {
                 },
               })
             )
+        )
+        .when(Boolean(target) && !sideOut, (el) =>
+          el.child(div().flex_1()).child(
+            zedBtn(c, {
+              id: "side-next-waiting",
+              icon: "arrow-down",
+              label: t("sideHead.nextWaiting", { n: waiting }),
+              tooltip: t("sideHead.nextWaitingTip"),
+              size: "xs",
+              variant: "ghost",
+              onClick: () => selectThread(target!),
+            })
+          )
         );
     }, this._scope);
   }

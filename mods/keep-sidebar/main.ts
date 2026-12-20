@@ -145,6 +145,9 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
+const CARD_H = 58;
+const DETAIL_H = 20;
+
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
 interface SidebarMove extends SidebarMovePlan {
   seq: number;
@@ -279,7 +282,8 @@ export default class KeepSidebar extends View {
   _searchLocale!: ReturnType<typeof getActiveLocale>;
   search!: InputState;
   searchQuery!: string;
-  _lastSearchFirstMatch!: ResolvedSession | null;
+  private searchCursor: string | null = null;
+  private searchTarget: string | null = null;
   _scope!: ViewScope | null;
   _localeSyncPending!: boolean;
   hoveredRow!: string | null;
@@ -333,19 +337,23 @@ export default class KeepSidebar extends View {
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
   _cancelScrollEdgeTimers!: Array<() => void>;
 
-  createSearchInput() {
-    this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
-    onInputChange(this.search, (_e, c2) => {
-      this.searchQuery = this.search.value();
+  private bindSearch(input: InputState) {
+    onInputChange(input, (_e, c2) => {
+      this.searchQuery = input.value();
+      this.searchCursor = this.searchTarget = null;
+      this.topScroll?.scroll_to_item?.(0);
       setUi({ searchQuery: this.searchQuery });
       c2.notify();
     });
-    this.search.on("submit", () => {
-      if (this._lastSearchFirstMatch) {
-        selectThread(this._lastSearchFirstMatch.tabId);
-      }
+    input.on("submit", () => {
+      if (this.searchTarget && input.value().trim()) selectThread(this.searchTarget);
     });
+  }
+
+  createSearchInput() {
+    this._searchLocale = getActiveLocale();
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
+    this.bindSearch(this.search);
   }
 
   syncSearchLocale() {
@@ -360,16 +368,7 @@ export default class KeepSidebar extends View {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
       });
-      onInputChange(next, (_e, c2) => {
-        this.searchQuery = next!.value();
-        setUi({ searchQuery: this.searchQuery });
-        c2.notify();
-      });
-      next.on("submit", () => {
-        if (this._lastSearchFirstMatch) {
-          selectThread(this._lastSearchFirstMatch.tabId);
-        }
-      });
+      this.bindSearch(next);
     } catch {
       next?.release?.();
       return;
@@ -394,7 +393,7 @@ export default class KeepSidebar extends View {
     this._projMenuPress = null;
     this._modelCache = null;
     this._syncedOrderedAddrs = null;
-    this._lastSearchFirstMatch = null;
+    this.searchCursor = this.searchTarget = null;
     this.viewH = 0;
     this.viewW = 0;
     this.handle = cx.focus_handle();
@@ -895,7 +894,7 @@ export default class KeepSidebar extends View {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return (item.children?.total || 0) > 0 ? 58 : 38;
     }
-    return (item.twoLine ?? isTwoLineCard(item)) ? 62 : 84;
+    return (item.twoLine ?? isTwoLineCard(item)) ? CARD_H : CARD_H + DETAIL_H;
   }
 
   slimRowHeight(item: ResolvedSession, s: KeepSettings, mode = "slim"): number {
@@ -1456,7 +1455,7 @@ export default class KeepSidebar extends View {
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
     const twoLine = item.twoLine ?? isTwoLineCard(item);
-    const rowH = twoLine ? 62 : 84;
+    const rowH = twoLine ? CARD_H : CARD_H + DETAIL_H;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
     // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
@@ -1482,11 +1481,22 @@ export default class KeepSidebar extends View {
     const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
     const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
     const needsYouSlot = (icon: string, color: Color, label: string) => {
+      const tone =
+        item.badge?.id === "pending_approval"
+          ? c.blockedSurface
+          : item.badge?.id === "failed"
+            ? c.errorSurface
+            : item.badge?.id === "plan_ready"
+              ? c.violetSurface
+              : c.indigoSurface;
       const waitAge = formatStatusAge(item.statusSince, now);
       // Only a wait age this render can show (not a motion ghost) keeps the minute tick alive.
       if (!inert && item.statusSince) this._waitingRows.push(item);
       return h_flex()
         .h(20)
+        .flex_none()
+        .px(6)
+        .bg(tone)
         .gap(4)
         .items_center()
         .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
@@ -1569,9 +1579,7 @@ export default class KeepSidebar extends View {
             })
           )
       );
-    if (isHov) {
-      rightSlot = buildHoverSlot();
-    } else if (item.badge?.id === "pending_approval") {
+    if (item.badge?.id === "pending_approval") {
       rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
     } else if (item.badge?.id === "awaiting_input") {
       rightSlot = needsYouSlot("edit", c.indigo, t("badge.shortInput"));
@@ -1712,9 +1720,9 @@ export default class KeepSidebar extends View {
       railW: 3,
       h: rowH,
       px: 12,
-      py: 7,
+      py: 6,
       col: true,
-      gap: 3,
+      gap: 1,
       railColor,
       bg,
       hoverBg: isSel ? c.selected : c.hover,
@@ -1752,68 +1760,53 @@ export default class KeepSidebar extends View {
             });
           },
       children: [
-        // Line 1: [ProjectIcon] [Pin?] [ProjectDisplayName] ... [Locked 76px Right Rail]
-        h_flex()
-          .h(20)
-          .items_center()
-          .justify_between()
-          .gap(6)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(7)
-              .items_center()
-              .child(
-                renderProjectIcon(projectLabel, {
-                  isScratch: item.isScratch,
-                  size: 16,
-                  c,
-                  showFavicons: s.showRepoFavicons !== false,
-                  opacity: isRecessive ? 0.72 : 1,
-                  color: item.projectColor,
-                  faviconPath: item.projectFavicon,
-                  faviconMachine: item.projectFaviconMachine,
-                  icon: item.projectIcon,
-                  seed: item.projectSeed || item.projectKey,
-                })
-              )
-              .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
-              .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.dim, flex: false }))
-          )
-          .child(
-            h_flex()
-              .min_w(76)
-              .flex_none()
-              .justify_end()
-              .items_center()
-              .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
-          ),
-        // Line 2: Single-line Title (+ right Device/Agent when in automatic 2-Line mode)
         h_flex()
           .h(24)
           .items_center()
-          .justify_between()
           .gap(6)
+          .child(renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
+          .when(item.pinned, (el) => el.child(svg(I("pin")).size(12).flex_none().text_color(c.muted)))
           .child(
             flexTruncateText(item.title, {
               size: UI.fsBody,
-              weight: isRecessive ? null : "medium",
+              weight: isSel || item.isOwnBlocked || item.session?.unread ? "semibold" : isRecessive ? null : "medium",
               color:
                 item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded || isRecessive ? c.muted : c.fg,
               fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
+            }).tooltip(item.title)
+          )
+          .when(Boolean(rightSlot), (el) => el.child(rightSlot!)),
+        h_flex()
+          .h(20)
+          .items_center()
+          .gap(6)
+          .child(
+            renderProjectIcon(projectLabel, {
+              isScratch: item.isScratch,
+              size: 16,
+              c,
+              showFavicons: s.showRepoFavicons !== false,
+              opacity: isRecessive ? 0.72 : 1,
+              color: item.projectColor,
+              faviconPath: item.projectFavicon,
+              faviconMachine: item.projectFaviconMachine,
+              icon: item.projectIcon,
+              seed: item.projectSeed || item.projectKey,
             })
           )
-          .when(twoLine, (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .gap(6)
-                .items_center()
-                .child(hostBadge)
-                .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
-            )
-          ),
+          .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.muted, flex: false }))
+          .when(!isHov && twoLine && Boolean(item.branch), (el) =>
+            el
+              .child(
+                svg(I(item.isWorktree ? "folder-git" : "git-branch"))
+                  .size(12)
+                  .flex_none()
+                  .text_color(c.dim)
+              )
+              .child(flexTruncateText(item.branch, { size: UI.fsMeta, color: c.dim, flex: false }))
+          )
+          .child(div().flex_1())
+          .child(isHov ? buildHoverSlot() : hostBadge),
         // Line 3 (when branch / scratch machineLabel / PR / diff exists):
         ...(!twoLine
           ? [
@@ -1908,8 +1901,6 @@ export default class KeepSidebar extends View {
                           .child(`#${pr.number}`)
                       )
                     )
-                    .when(!item.isScratch, (el) => el.child(hostBadge))
-                    .child(renderAgentIcon(item.agent, 17, { c, opacity: isRecessive ? 0.72 : 1 }))
                 ),
             ]
           : []),
@@ -2833,7 +2824,14 @@ export default class KeepSidebar extends View {
         filterName,
         resolvedFilterKey,
       } = model;
-      this._lastSearchFirstMatch = searchMatches[0] || null;
+      const searchIndex = this.searchCursor
+        ? Math.max(
+            0,
+            searchMatches.findIndex((item) => item.tabId === this.searchCursor)
+          )
+        : 0;
+      this.searchTarget = searchMatches[searchIndex]?.tabId ?? null;
+      let searchStart = 0;
       const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
         (i) => i.isWorkingNow && i.workingSince
       );
@@ -2980,10 +2978,15 @@ export default class KeepSidebar extends View {
             .font_semibold()
             .text_color(c.dim)
             .child(t("sidebar.resultsCount", { n: searchMatches.length }))
+            .when(searchMatches.length > 0, (el) =>
+              el.child(div().flex_1()).child(div().text_color(c.muted).child(t("sidebar.searchNavigate")))
+            )
         );
         topCursorY += 32;
+        searchStart = topFlowNodes.length;
+        const marked = isInputFocused(this.search, cx) ? this.searchTarget : activeTabId;
         for (const item of searchMatches) {
-          topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
+          topFlowNodes.push(this.cardRow(c, item, s, marked, false, now));
           topCursorY += this.cardRowHeight(item, s);
         }
         if (searchMatches.length === 0 && matchingProjs.length === 0) {
@@ -3329,7 +3332,7 @@ export default class KeepSidebar extends View {
             rows.push({ item, y: contentH, h, drawn: true });
             contentH += h;
           }
-          const workWeight = workingRows[0] ? this.cardRowHeight(workingRows[0], s) : 84;
+          const workWeight = workingRows[0] ? this.cardRowHeight(workingRows[0], s) : CARD_H;
           bottomShelves.push({
             key: "working",
             hdrH: 32,
@@ -3851,8 +3854,9 @@ export default class KeepSidebar extends View {
 
       // Only the scroll viewport clips this list. Its content height already excludes a
       // departing row while the last follower is still drawn below the new bottom edge.
-      const topListNode =
-        !q && !resolvedFilterKey && !projectList.length && !allSpaces.length && !hasBottomShelves && !topContentH
+      const topListNode = q
+        ? null
+        : !resolvedFilterKey && !projectList.length && !allSpaces.length && !hasBottomShelves && !topContentH
           ? v_flex()
               .id("sb-start")
               .w_full()
@@ -4058,6 +4062,22 @@ export default class KeepSidebar extends View {
                       : null,
                   onKeyDown: (ev, c2) => {
                     const nk = normalizeKey(ev);
+                    if (nk.unmodified && searchMatches.length) {
+                      const direction =
+                        nk.key === "down" || nk.key === "arrowdown"
+                          ? 1
+                          : nk.key === "up" || nk.key === "arrowup"
+                            ? -1
+                            : 0;
+                      if (direction) {
+                        c2.stop_propagation();
+                        const next = (searchIndex + direction + searchMatches.length) % searchMatches.length;
+                        this.searchCursor = this.searchTarget = searchMatches[next].tabId;
+                        this.topScroll?.scroll_to_item?.(searchStart + next);
+                        c2.notify();
+                        return;
+                      }
+                    }
                     if (nk.key === "escape" && nk.unmodified) {
                       c2.stop_propagation();
                       if (closeActivePopup("escape")) {
@@ -4180,7 +4200,13 @@ export default class KeepSidebar extends View {
               )
               .child(
                 zedScrollRegion(
-                  v_flex().size_full().overflow_hidden().overflow_y_scrollbar().p(0).gap(0).child(topListNode),
+                  v_flex()
+                    .size_full()
+                    .overflow_hidden()
+                    .overflow_y_scrollbar()
+                    .p(0)
+                    .gap(0)
+                    .children(topListNode ? [topListNode] : topFlowNodes),
                   "sb-top-scroll",
                   this.topScroll,
                   {
