@@ -1436,15 +1436,23 @@ impl HandoffManager {
             req.cross_agent_fallback.unwrap_or(true),
         )
         .ok_or_else(|| {
-            format!(
-                "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts, and cross-agent fallback is disabled",
-                dst_machine,
-                req.target_agent
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&view.agent),
-            )
+            let explicit_req = req
+                .target_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let requested_name = explicit_req.unwrap_or(&view.agent);
+            if explicit_req.is_some_and(|t| t != view.agent) {
+                format!(
+                    "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts (explicit harness selection does not fall back)",
+                    dst_machine, requested_name
+                )
+            } else {
+                format!(
+                    "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts, and cross-agent fallback is disabled",
+                    dst_machine, requested_name
+                )
+            }
         })?;
 
         view.target_agent = resolved_target_agent.clone();

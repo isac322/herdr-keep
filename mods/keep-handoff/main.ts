@@ -406,7 +406,8 @@ export default class KeepHandoff extends View {
 
     this.starting = true;
     cx?.notify?.();
-    const waitForIdle = Boolean(this.preflight?.isBusy ? this.waitForIdle : false);
+    const isSessionBusy = Boolean(this.preflight && (this.preflight.isBusy || (this.preflight.busyChildren || 0) > 0));
+    const waitForIdle = Boolean(isSessionBusy ? this.waitForIdle : false);
     const srcAgent = this.srcAgent(st);
     const srcCat = AGENT_CATALOG.find((a) => a.id === srcAgent);
     const effectiveCross = Boolean(this.explicitAgent && this.explicitAgent !== srcAgent);
@@ -474,7 +475,7 @@ export default class KeepHandoff extends View {
       const pf = this.preflight;
       const srcAgent = this.srcAgent(st);
       const srcCat = AGENT_CATALOG.find((a) => a.id === srcAgent);
-      const effectiveAgent = pf?.targetAgent || this.explicitAgent || srcAgent;
+      const effectiveAgent = this.explicitAgent || pf?.targetAgent || srcAgent;
       const effectiveCat = AGENT_CATALOG.find((a) => a.id === effectiveAgent);
       const isCrossHarness = effectiveAgent !== srcAgent;
       const isFallback = Boolean(pf?.willFallback && !this.explicitAgent && effectiveAgent !== srcAgent);
@@ -505,9 +506,10 @@ export default class KeepHandoff extends View {
         Boolean(id && selectedCand?.online && !this.starting && !this.preflightLoading && !this.preflightErr) &&
         (!pf || pf.canMove);
 
+      const isSessionBusy = Boolean(pf && (pf.isBusy || (pf.busyChildren || 0) > 0));
       const startLabel = this.preflightLoading
         ? t("common.loading")
-        : pf?.isBusy
+        : isSessionBusy
           ? this.waitForIdle
             ? t("handoff.queueBtn")
             : t("handoff.startBtn")
@@ -852,7 +854,7 @@ export default class KeepHandoff extends View {
                   )
               )
               // Single-line busy control (replaces both legacy busy box and duplicate session_busy banner)
-              .when(Boolean(pf?.isBusy), (el2) =>
+              .when(isSessionBusy, (el2) =>
                 el2.child(
                   h_flex()
                     .w_full()
@@ -1114,6 +1116,7 @@ export default class KeepHandoff extends View {
                           .min_w(0)
                           .gap(5)
                           .items_start()
+                          .when(Boolean(w.detail), (x) => x.tooltip(w.detail))
                           .child(
                             div()
                               .flex_none()

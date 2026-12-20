@@ -3861,6 +3861,25 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         1,
         "28a: estimated transfer size appears exactly once"
       );
+
+      // Child-only busy state still shows the Busy strip, Queue switch CTA, and sends wait_for_idle: true
+      kh28.view.preflight = {
+        ...kh28.view.preflight,
+        isBusy: false,
+        busyChildren: 2,
+      };
+      kh28.view.waitForIdle = true;
+      const khChildBusy = kh28.view.render(kh28.cx);
+      assert.ok(collectIds(khChildBusy).includes("ho-busy-wait"), "28a: busyChildren>0 shows Busy wait selector");
+      assert.ok(
+        collectText(khChildBusy).join(" ").includes("Queue switch"),
+        "28a: busyChildren>0 uses Queue switch CTA"
+      );
+      clickElement(khChildBusy, "ho-start");
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      const startCall = hoRpcCalls.filter((c) => c.method === "session.handoff.start").at(-1);
+      assert.equal(startCall?.params?.wait_for_idle, true, "28a: busyChildren>0 sends wait_for_idle: true");
       assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");
       kh28.view.close();
       assert.equal(
