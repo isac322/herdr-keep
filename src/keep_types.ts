@@ -406,6 +406,7 @@ export interface HandoffPreflightReport {
   reuseWorktree: boolean;
   issues: HandoffIssue[];
   gitignoredCandidates: HandoffGitignoredCandidate[];
+  targetInstalledAgents?: AgentRuntimeInfo[];
 }
 
 export interface HandoffTransferView {

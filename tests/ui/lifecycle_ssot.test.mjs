@@ -3719,25 +3719,39 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           };
         }
         if (method === "session.handoff.preflight") {
+          const requestedAgent = params?.target_agent || params?.targetAgent || null;
+          const effAgent = requestedAgent || "claude";
           return {
             srcTabId: "tb1",
             srcMachine: "local",
             targetMachine: "server-b",
             targetOnline: true,
             agent: "claude",
-            targetAgent: "claude",
+            targetAgent: effAgent,
             isBusy: true,
             busyChildren: 0,
             canMove: true,
-            willFallback: false,
+            willFallback: effAgent !== "claude",
             estimatedBytes: 4096,
             mode: "auto",
             sourceDisposition: "settle_unload",
             codeScope: "working_tree",
             targetCwdPreview: "/srv/p1",
             reuseWorktree: true,
-            issues: [],
+            issues: [
+              {
+                severity: "warn",
+                code: "session_busy",
+                title: "Agent turn currently running",
+                detail: "Waiting avoids torn JSONL state.",
+              },
+            ],
             gitignoredCandidates: [{ path: ".env.local", sizeBytes: 120, sensitive: true, selected: false }],
+            targetInstalledAgents: [
+              { agent: "claude", installed: true, providers: [], mcpServers: [] },
+              { agent: "codex", installed: true, providers: [], mcpServers: [] },
+              { agent: "omp", installed: false, providers: [], mcpServers: [] },
+            ],
           };
         }
         if (
@@ -3782,21 +3796,90 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         { name: "server-b", core_id: "c-b", state: "connected", os: "linux", arch: "aarch64" },
       ]);
 
-      // 28a) keep-handoff popup renders peer list, Busy selector, collapsed Options -> expands, binds ScrollHandle
+      // 28a) keep-handoff popup renders all machines (self disabled), harness picker, slim Busy strip, deduplicated Options, binds ScrollHandle
       const preHoScrollCreated = stats.scrollCreated;
       const kh28 = mountView("keep-handoff", { tabId: "tb1", triggerId: "hdr-handoff-btn", overlay: "ov-ho-28" });
       views29.push(kh28.view);
       await flushAsync();
       await new Promise((r) => setTimeout(r, 20));
       const khTree1 = kh28.view.render(kh28.cx);
-      assert.ok(collectIds(khTree1).includes("ho-peer-server-b"), "28a: lists remote peer server-b");
-      assert.ok(collectIds(khTree1).includes("ho-busy-wait"), "28a: renders Busy wait selector");
-      assert.ok(collectIds(khTree1).includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
-      assert.ok(!collectIds(khTree1).includes("ho-opt-clean"), "28a: Options drawer starts collapsed");
-      clickElement(khTree1, "ho-opt-toggle");
+      const khIds1 = collectIds(khTree1);
+      assert.ok(khIds1.includes("ho-peer-local"), "28a: includes current machine row");
+      assert.equal(kh28.view.buildMachines(core.getState()).find((m) => m.key === "local")?.isCurrent, true);
+      assert.ok(khIds1.includes("ho-peer-server-b"), "28a: lists remote peer server-b");
+      assert.ok(khIds1.includes("ho-harness-toggle"), "28a: renders harness picker toggle");
+      assert.ok(khIds1.includes("ho-busy-wait"), "28a: renders Busy wait selector");
+      assert.ok(khIds1.includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
+      const khText1 = collectText(khTree1).join(" ");
+      assert.ok(
+        !khText1.includes("Agent turn currently running"),
+        "28a: deduplicates session_busy issue banner when Busy strip is shown"
+      );
+      assert.ok(khText1.includes("Queue switch"), "28a: default busy CTA is Queue switch");
+      clickElement(khTree1, "ho-busy-now");
+      const khTreeNow = kh28.view.render(kh28.cx);
+      assert.ok(
+        collectText(khTreeNow).join(" ").includes("Switch now"),
+        "28a: switching to Now updates CTA to Switch now"
+      );
+      clickElement(khTreeNow, "ho-busy-wait");
+
+      // Expand harness picker -> select Codex explicitly -> verify target_agent passed -> reset to source
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-toggle");
+      const khTreeMenu = kh28.view.render(kh28.cx);
+      assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-source"), "28a: source option present");
+      assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-codex"), "28a: installed codex option present");
+      clickElement(khTreeMenu, "ho-harness-opt-codex");
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      const pfCalls = () => hoRpcCalls.filter((c) => c.method === "session.handoff.preflight");
+      assert.equal(
+        pfCalls().at(-1)?.params?.target_agent,
+        "codex",
+        "28a: explicit harness selection forwards target_agent to preflight"
+      );
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-toggle");
+      clickElement(kh28.view.render(kh28.cx), "ho-harness-opt-source");
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        pfCalls().at(-1)?.params?.target_agent,
+        undefined,
+        "28a: selecting source omits target_agent (keeps source harness)"
+      );
+
+      assert.ok(
+        !collectIds(kh28.view.render(kh28.cx)).includes("ho-opt-clean"),
+        "28a: Options drawer starts collapsed"
+      );
+      clickElement(kh28.view.render(kh28.cx), "ho-opt-toggle");
       const khTree2 = kh28.view.render(kh28.cx);
       assert.ok(collectIds(khTree2).includes("ho-opt-clean"), "28a: clicking ho-opt-toggle reveals options");
       assert.ok(collectIds(khTree2).includes("ho-gi-0"), "28a: shows opt-in .env.local checkbox");
+      assert.equal(
+        collectText(khTree2).join(" ").split("4 KB").length - 1,
+        1,
+        "28a: estimated transfer size appears exactly once"
+      );
+
+      // Child-only busy state still shows the Busy strip, Queue switch CTA, and sends wait_for_idle: true
+      kh28.view.preflight = {
+        ...kh28.view.preflight,
+        isBusy: false,
+        busyChildren: 2,
+      };
+      kh28.view.waitForIdle = true;
+      const khChildBusy = kh28.view.render(kh28.cx);
+      assert.ok(collectIds(khChildBusy).includes("ho-busy-wait"), "28a: busyChildren>0 shows Busy wait selector");
+      assert.ok(
+        collectText(khChildBusy).join(" ").includes("Queue switch"),
+        "28a: busyChildren>0 uses Queue switch CTA"
+      );
+      clickElement(khChildBusy, "ho-start");
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      const startCall = hoRpcCalls.filter((c) => c.method === "session.handoff.start").at(-1);
+      assert.equal(startCall?.params?.wait_for_idle, true, "28a: busyChildren>0 sends wait_for_idle: true");
       assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");
       kh28.view.close();
       assert.equal(

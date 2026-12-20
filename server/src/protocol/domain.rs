@@ -374,6 +374,8 @@ pub struct HandoffPreflightReport {
     pub issues: Vec<HandoffIssue>,
     #[serde(default)]
     pub gitignored_candidates: Vec<HandoffGitignoredCandidate>,
+    #[serde(default)]
+    pub target_installed_agents: Vec<AgentRuntimeInfo>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1000,6 +1002,8 @@ pub enum DomainRequest {
         code_scope: Option<String>,
         #[serde(default)]
         cross_agent_fallback: Option<bool>,
+        #[serde(default)]
+        target_agent: Option<String>,
         #[serde(default)]
         include_gitignored: Vec<String>,
     },

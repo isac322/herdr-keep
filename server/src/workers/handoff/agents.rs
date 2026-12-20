@@ -186,17 +186,19 @@ pub fn pick_handoff_fallback_agent(
 }
 
 /// Resolves which agent to launch on Target B, returning `(effective_agent, fallback_reason_opt)`.
-/// Returns `None` if target lacks a viable agent and `cross_agent_fallback` is disabled.
+/// Returns `None` if an explicit cross-harness choice is unavailable, or if target lacks a viable
+/// agent and `cross_agent_fallback` is disabled.
 pub fn resolve_effective_handoff_agent(
     src_agent: &str,
     requested_target_agent: Option<&str>,
     target_agents: &[AgentRuntimeInfo],
     cross_agent_fallback: bool,
 ) -> Option<(String, Option<String>)> {
-    let preferred = requested_target_agent
+    let explicit_target = requested_target_agent
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(src_agent);
+        .filter(|s| !s.is_empty());
+    let preferred = explicit_target.unwrap_or(src_agent);
+    let explicit_cross_harness = explicit_target.is_some_and(|t| t != src_agent);
 
     let is_handoff_viable = |name: &str| {
         name == "shell"
@@ -212,7 +214,7 @@ pub fn resolve_effective_handoff_agent(
         };
         return Some((preferred.to_string(), reason));
     }
-    if !cross_agent_fallback {
+    if explicit_cross_harness || !cross_agent_fallback {
         return None;
     }
     if let Some(cand) = pick_handoff_fallback_agent(target_agents, preferred) {
@@ -1713,6 +1715,16 @@ mod tests {
         let (fallback, _) =
             resolve_effective_handoff_agent("kimi", None, &non_candidate_only, true).unwrap();
         assert_eq!(fallback, "opencode");
+
+        // Explicit cross-harness choice must never silently fall back when missing or promptless
+        let missing_explicit = vec![mk_runtime("omp", true), mk_runtime("claude", true)];
+        assert!(
+            resolve_effective_handoff_agent("omp", Some("codex"), &missing_explicit, true)
+                .is_none()
+        );
+        assert!(
+            resolve_effective_handoff_agent("omp", Some("kimi"), &target_agents, true).is_none()
+        );
     }
 
     #[test]

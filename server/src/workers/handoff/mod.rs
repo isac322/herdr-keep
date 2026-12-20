@@ -362,6 +362,11 @@ impl HandoffManager {
                         .get("crossAgentFallback")
                         .or_else(|| params.get("cross_agent_fallback"))
                         .and_then(|v| v.as_bool()),
+                    target_agent: params
+                        .get("targetAgent")
+                        .or_else(|| params.get("target_agent"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     include_gitignored: params
                         .get("includeGitignored")
                         .or_else(|| params.get("include_gitignored"))
@@ -1431,15 +1436,23 @@ impl HandoffManager {
             req.cross_agent_fallback.unwrap_or(true),
         )
         .ok_or_else(|| {
-            format!(
-                "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts, and cross-agent fallback is disabled",
-                dst_machine,
-                req.target_agent
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&view.agent),
-            )
+            let explicit_req = req
+                .target_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let requested_name = explicit_req.unwrap_or(&view.agent);
+            if explicit_req.is_some_and(|t| t != view.agent) {
+                format!(
+                    "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts (explicit harness selection does not fall back)",
+                    dst_machine, requested_name
+                )
+            } else {
+                format!(
+                    "Target machine {} does not have a viable '{}' installation supporting startup handoff prompts, and cross-agent fallback is disabled",
+                    dst_machine, requested_name
+                )
+            }
         })?;
 
         view.target_agent = resolved_target_agent.clone();
