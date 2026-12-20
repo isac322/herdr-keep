@@ -2088,6 +2088,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         return {
           cwd: params.cwd,
           repoRoot: "/tmp/alpha",
+          repoPrefix: "",
           statusLines: [" M src/app.js", "R  old.ts -> src/my file.ts", " D gone.ts", "?? todo.md", "?? notes/"],
           diffLines: [
             { kind: "d", text: "diff --git a/src/app.js b/src/app.js" },
@@ -2132,6 +2133,27 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     dTree = dm.view.render(dm.cx);
     let dTxt = collectText(dTree).join("\n");
     assert.ok(dTxt.includes("+APP_NEW") && !dTxt.includes("+RENAMED_LINE"), "focus shows only that file's diff");
+    const originalRoot = dm.view.repoRoot;
+    const originalCwd = dm.view.cwd;
+    try {
+      dm.view.repoRoot = "/private/tmp/alpha";
+      dm.view.cwd = "/tmp/alias/src";
+      dm.view.repoPrefix = "src/";
+      dm.view._fileLines = null;
+      assert.ok(
+        dm.view.fileLines("/tmp/alias/src/app.js").some((line) => line.text === "+APP_NEW"),
+        "Symlinked working folder resolves hunks"
+      );
+      assert.ok(
+        dm.view.fileLines("/tmp/alias/gone.ts").some((line) => line.text === "-GONE_LINE"),
+        "A sibling above the working folder resolves too"
+      );
+    } finally {
+      dm.view.repoRoot = originalRoot;
+      dm.view.cwd = originalCwd;
+      dm.view.repoPrefix = "";
+      dm.view._fileLines = null;
+    }
     assert.equal(nodeProps(findById(dTree, "keep-diff-patch:/tmp/alpha/src/app.js").node).count, 4);
     assert.ok(collectIds(dTree).includes("diff-all-changes"), "focus offers a way back to all changes");
     assert.equal(

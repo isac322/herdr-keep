@@ -82,6 +82,7 @@ interface ChangedFile {
 /** Joins a `/`-separated base and relative path, folding `.` and `..` (git status prints `../x` outside the folder). */
 function joinPath(base: string, rel: string): string {
   const out: string[] = [];
+  if (/^[A-Za-z]:[\\/]/.test(base) || base.startsWith("\\\\")) base = base.replace(/\\/g, "/");
   for (const part of `${base.replace(/\/+$/, "")}/${rel}`.split("/")) {
     if (part === "." || (part === "" && out.length > 0)) continue;
     if (part === "..") {
@@ -90,13 +91,14 @@ function joinPath(base: string, rel: string): string {
     }
     out.push(part);
   }
-  return out.join("/") || "/";
+  return (base.startsWith("//") ? "/" : "") + (out.join("/") || "/");
 }
 
 /** Git quotes paths with special characters; undo the escapes that matter for a path. */
 function unquoteGitPath(p: string): string {
   if (p.length < 2 || !p.startsWith('"') || !p.endsWith('"')) return p;
-  return p.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  const escapes: Record<string, string> = { t: "\t", n: "\n", r: "\r", a: "\x07", b: "\b", f: "\f", v: "\v" };
+  return p.slice(1, -1).replace(/\\(["\\tnrabfv])/g, (_, ch) => escapes[ch] ?? ch);
 }
 
 function parseStatusLine(line: string, cwd: string): ChangedFile | null {
@@ -161,6 +163,7 @@ export default class KeepDiff extends View {
   /** Laid-out height of the changed-files rows (`measureHeight`), so the open section closes around them. */
   _filesBodyH!: Record<string, number>;
   repoRoot!: string | null;
+  private repoPrefix?: string;
   /** Absolute path whose diff the panel is narrowed to; cleared with the location. */
   focusPath!: string | null;
   _lastFocusReqId!: string | null;
@@ -302,6 +305,8 @@ export default class KeepDiff extends View {
     this.error = null;
     this.loadedLocKey = null;
     this.repoRoot = null;
+    this.repoPrefix = undefined;
+    this._fileLines = this._fileLinesOf = null;
   }
 
   /** The focused file's diff lines; empty when git printed none for it (untracked, binary, or no change). */
@@ -314,7 +319,18 @@ export default class KeepDiff extends View {
           const rel = this.repoRoot ? diffHeaderPath(l.text) : null;
           const abs = rel && this.repoRoot ? joinPath(this.repoRoot, rel) : null;
           cur = abs ? map.get(abs) || [] : null;
-          if (abs && cur) map.set(abs, cur);
+          if (abs && cur && rel) {
+            map.set(abs, cur);
+            // Git resolves symlinks for --show-toplevel. The file browser and terminal
+            // retain the user's spelling, so index this hunk under that path as well.
+            if (this.repoPrefix !== undefined && this.cwd) {
+              const local = rel.startsWith(this.repoPrefix)
+                ? rel.slice(this.repoPrefix.length)
+                : "../".repeat(this.repoPrefix.split("/").length - 1) + rel;
+              const alias = joinPath(this.cwd, local);
+              if (alias !== abs) map.set(alias, cur);
+            }
+          }
         }
         cur?.push(l);
       }
@@ -397,6 +413,7 @@ export default class KeepDiff extends View {
         this.truncated = Boolean(diffRes?.truncated);
         repoRoot = diffRes?.repoRoot || null;
         this.repoRoot = repoRoot;
+        this.repoPrefix = diffRes?.repoPrefix;
         if (diffRes?.error) {
           this.loadedLocKey = null;
           return { error: diffRes.error };

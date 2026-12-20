@@ -2293,7 +2293,7 @@ export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean
     !hasExtraTerms &&
     !hasChildren &&
     !item.promotedBranchTitle &&
-    !item.machine &&
+    !(item.machine && hasBranch) &&
     (item.branch?.length ?? 0) <= 16
   );
 }
@@ -10093,6 +10093,7 @@ export async function fetchGitDiff(
 ): Promise<{
   cwd: string;
   repoRoot: string | null;
+  repoPrefix?: string;
   statusLines: any[];
   diffLines: any[];
   truncated: boolean;
@@ -10108,6 +10109,7 @@ export async function fetchGitDiff(
       return {
         cwd: res.cwd || target,
         repoRoot: res.repoRoot || null,
+        repoPrefix: typeof res.repoPrefix === "string" ? res.repoPrefix : undefined,
         statusLines: Array.isArray(res.statusLines) ? res.statusLines : [],
         diffLines: Array.isArray(res.diffLines) ? res.diffLines : [],
         truncated: Boolean(res.truncated),
