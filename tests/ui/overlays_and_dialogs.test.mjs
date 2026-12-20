@@ -1783,6 +1783,206 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
     }
   });
+  test("3-(10c): keep-new-thread target viewport height, 55-host picker, branch suggestions & Enter safety", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    const prevWindow = host.gpuiWindow;
+    const prevMachines = host.machines;
+    const prevGitCache = { ...(core.getState().gitCache || {}) };
+    let viewportH = 680;
+    host.gpuiWindow = { viewport_size: () => ({ width: 640, height: viewportH }) };
+    const cardH = (view, cx) => nodeProps(findById(view.render(cx), "keep-new-thread-card").node).h;
+    try {
+      for (let i = 1; i <= 14; i++) {
+        const n = String(i).padStart(2, "0");
+        core.registerProject({ name: `proj-${n}`, folder: `/tmp/proj-${n}`, machine: null });
+      }
+      core.mutateState((d) => {
+        d.gitCache = {
+          ...(d.gitCache || {}),
+          [core.locKey(null, "/tmp/proj-01")]: {
+            checkedAt: Date.now(),
+            isGit: true,
+            commonDir: "/tmp/proj-01/.git",
+            branch: "main",
+            root: "/tmp/proj-01",
+          },
+        };
+      });
+      const launched = () => host.closedOverlays.length;
+
+      // Target viewport: 14+ projects get a tall card, capped to the 640x680 window, stable while filtering.
+      {
+        const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-01" });
+        await flushAsync();
+        const h0 = cardH(view, cx);
+        assert.ok(h0 >= 400, `Many projects open at least 400px tall (got ${h0})`);
+        assert.ok(h0 <= 680 * 0.75 && h0 <= 680 - 48, `Card fits the 680px window (got ${h0})`);
+        view.searchInput.set_value("proj-1");
+        view.searchInput.emit("change", {}, cx);
+        assert.equal(cardH(view, cx), h0, "Filtering keeps the card height");
+        view.searchInput.set_value("");
+        view.searchInput.emit("change", {}, cx);
+        viewportH = 300;
+        assert.ok(cardH(view, cx) <= 300 - 48, "Resizing the window with the launcher open refits the card");
+        viewportH = 680;
+        assert.equal(cardH(view, cx), h0, "Growing the window back restores the frozen content height");
+        view.close();
+      }
+
+      // 55 scratch hosts: every host reachable by scrolling and keyboard, filter narrows, Enter picks.
+      host.machines = Array.from({ length: 55 }, (_, i) => ({ name: `dev-${i + 1}`, layout: "ready" }));
+      {
+        const { view, cx } = mountView("keep-new-thread", { isScratch: true });
+        await flushAsync();
+        const before = launched();
+        let ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-machine-toggle"), "Scratch with many hosts shows the host picker toggle");
+        assert.ok(!ids.some((id) => id.startsWith("nt-m-")), "Host rows stay hidden until the picker opens");
+        clickElement(view.render(cx), "nt-machine-toggle");
+        ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-machine-popover") && ids.includes("nt-machine-filter"));
+        assert.ok(ids.includes("nt-machine-pop-scroll"), "Long host list scrolls");
+        for (let i = 1; i <= 55; i++) assert.ok(ids.includes(`nt-m-dev-${i}`), `Host dev-${i} is listed`);
+        const lastHost = view.getHostOptions().at(-1);
+        pressKey(view.render(cx), null, "end");
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(`nt-m-${view.machine || "local"}`, lastHost.id, "End + Enter picks the last host, no filtering");
+        assert.equal(view.showMachines, false);
+        assert.equal(launched(), before, "Picking a host never launches");
+
+        clickElement(view.render(cx), "nt-machine-toggle");
+        view.hostInput.set_value("dev-12");
+        view.hostInput.emit("change", {}, cx);
+        ids = collectIds(view.render(cx));
+        assert.deepEqual(
+          ids.filter((id) => id.startsWith("nt-m-")),
+          ["nt-m-dev-12"],
+          "Filter narrows to dev-12"
+        );
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.machine, "dev-12", "Enter picks the filtered host");
+        assert.equal(launched(), before);
+
+        clickElement(view.render(cx), "nt-machine-toggle");
+        pressKey(view.render(cx), null, "down");
+        pressKey(view.render(cx), null, "escape");
+        assert.equal(view.showMachines, false, "Escape closes only the host picker");
+        assert.equal(view.machine, "dev-12", "Escape keeps the current host");
+        assert.equal(launched(), before, "Escape in the host picker keeps the launcher open");
+        view.machine = null;
+        let starts = 0;
+        view.submit = async () => {
+          starts++;
+        };
+        clickElement(view.render(cx), "nt-machine-toggle");
+        clickElement(view.render(cx), "nt-start");
+        await flushAsync();
+        assert.equal(starts, 1, "Explicit Start uses the selected machine even when the menu is open");
+        view.close();
+      }
+      host.machines = prevMachines;
+
+      // Branch name suggestions: open only while editing, keyboard + mouse, Enter commits without launching.
+      {
+        const { view, cx } = mountView("keep-new-thread", { folder: "/tmp/proj-01" });
+        await flushAsync();
+        const before = launched();
+        view.isGit = true;
+        clickElement(view.render(cx), "nt-mode-worktree");
+        view.branches = [
+          { name: "main", kind: "local" },
+          { name: "feat/auth", kind: "local" },
+          { name: "feat/auth", kind: "remote" },
+          { name: "upstream/feature", kind: "remote", remote: "upstream" },
+          { name: "fix/gamma", kind: "local" },
+        ];
+        let ids = collectIds(view.render(cx));
+        assert.ok(!ids.includes("nt-branch-suggest"), "Suggestions stay closed until the field is edited");
+
+        view.branchInput.set_value("feat");
+        view.branchInput.emit("change", {}, cx);
+        ids = collectIds(view.render(cx));
+        assert.ok(ids.includes("nt-branch-suggest"), "Typing opens suggestions anchored to the branch field");
+        assert.deepEqual(
+          ids.filter((id) => id.startsWith("nt-branch-sg-")),
+          ["nt-branch-sg-0", "nt-branch-sg-1"],
+          "Matches are deduped: feat/auth once, upstream/feature"
+        );
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.branchInput.value(), "feat", "Enter with no highlighted row keeps the typed name");
+        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"), "Enter with no highlight closes");
+        assert.equal(launched(), before, "Enter that closes suggestions never launches");
+
+        pressKey(view.render(cx), null, "down");
+        assert.ok(collectIds(view.render(cx)).includes("nt-branch-suggest"), "Down in the field reopens suggestions");
+        pressKey(view.render(cx), null, "down");
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.branchInput.value(), "upstream/feature", "Down, Down, Enter commits the second match");
+        assert.equal(launched(), before, "Committing a suggestion never launches");
+        view.branchInput.emit("change", {}, cx);
+        assert.ok(
+          !collectIds(view.render(cx)).includes("nt-branch-suggest"),
+          "The picked value echo does not reopen suggestions"
+        );
+
+        view.branchInput.set_value("ma");
+        view.branchInput.emit("change", {}, cx);
+        pressKey(view.render(cx), null, "escape");
+        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"), "Escape closes only suggestions");
+        assert.equal(view.branchInput.value(), "ma");
+        assert.equal(launched(), before, "Escape in suggestions keeps the launcher open");
+
+        view.branchInput.emit("change", {}, cx);
+        clickElement(view.render(cx), "nt-branch-sg-0");
+        assert.equal(view.branchInput.value(), "main", "Mouse click commits a suggestion");
+
+        view.branches = Array.from({ length: 500 }, (_, i) => ({ name: `topic/${i}`, kind: "local" }));
+        view.branchInput.set_value("topic/");
+        view.branchInput.emit("change", {}, cx);
+        const broad = view.render(cx);
+        assert.equal(collectIds(broad).filter((id) => id.startsWith("nt-branch-sg-")).length, 60);
+        view.branchInput.set_value("topic/499");
+        view.branchInput.emit("change", {}, cx);
+        clickElement(view.render(cx), "nt-branch-sg-0");
+        assert.equal(view.branchInput.value(), "topic/499");
+        clickElement(view.render(cx), "nt-base-toggle");
+        view.baseInput.set_value("topic/498");
+        view.baseInput.emit("change", {}, cx);
+        pressKey(view.render(cx), null, "enter");
+        assert.equal(view.baseRef, "topic/498");
+        assert.equal(view.branchInput.value(), "topic/499");
+        let starts = 0;
+        view.submit = async () => {
+          starts++;
+        };
+        view.branchInput.focus();
+        view.branchInput.set_value("topic/4");
+        view.branchInput.emit("change", {}, cx);
+        const withSuggestions = view.render(cx);
+        assert.ok(collectIds(withSuggestions).includes("nt-branch-suggest"));
+        clickElement(withSuggestions, "nt-start");
+        await flushAsync();
+        assert.equal(starts, 1, "Explicit Start works with suggestions open");
+        assert.equal(view.branchInput.value(), "topic/4");
+
+        // Switching to Local drops the field and its suggestions; Enter no longer routes into them.
+        view.branchInput.set_value("topic");
+        view.branchInput.emit("change", {}, cx);
+        clickElement(view.render(cx), "nt-mode-local");
+        assert.ok(!collectIds(view.render(cx)).includes("nt-branch-suggest"));
+        view.close();
+      }
+    } finally {
+      host.machines = prevMachines;
+      host.gpuiWindow = prevWindow;
+      core.mutateState((d) => {
+        d.gitCache = prevGitCache;
+      });
+    }
+  });
   test("22a: keep-project-home multi-machine pickers, branch-before-machine & baseRef", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

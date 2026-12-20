@@ -136,7 +136,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         await flushAsync();
         const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
         assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
-        assert.ok(ntCard.h < 412, "A short list leaves less empty space above the launch controls");
+        assert.ok(ntCard.h >= 400 && ntCard.h <= 640, "Launcher opens at least 400px tall, at most 640px");
         ntCompactView.searchInput.set_value("not-a-project");
         ntCompactView.searchInput.emit("change", {}, ntCompactCx);
         assert.equal(findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card").h, ntCard.h);
