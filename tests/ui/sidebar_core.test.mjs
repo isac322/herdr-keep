@@ -2122,4 +2122,164 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       }
     }
   });
+
+  test("Compact bottom shelves use grey tones, time-before-icon order, animated moon slots, and no duplicate left dots", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host, findById, patchSessionView } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    const c = core.C();
+    try {
+      core.updateSettings({
+        uxCompactRows: true,
+        uxCompactShelfRows: true,
+        boringSidebarEnabled: false,
+        uxGroupAttention: false,
+      });
+      const now = Date.now();
+      host.spaces[0].tabs.push({
+        id: "tb5",
+        name: "Snoozed Two",
+        status: "idle",
+        active: false,
+      });
+      host.panes.push({ pane: "pn5", tab: "tb5", terminal: "term5", active: false });
+      host.terminals.push({ address: "term5", status: "idle", title: "Snoozed Two" });
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { working: false, snoozed: false, settled: false };
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
+          shelf: "active",
+          ownActivity: "pending_approval",
+          effectiveActivity: "pending_approval",
+          isOwnBlocked: true,
+        });
+        d.sessions.tb2 = patchSessionView(d.sessions.tb2, {
+          shelf: "working",
+          ownActivity: "working",
+          effectiveActivity: "working",
+          isWorkingEffective: true,
+          workingSince: now - 600_000,
+        });
+        d.sessions.tb3 = patchSessionView(d.sessions.tb3, {
+          shelf: "settled",
+          settledAt: now - 180_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          shelf: "snoozed",
+          snoozedUntil: now + 3_600_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+        d.sessions.tb5 = patchSessionView(d.sessions.tb5, {
+          shelf: "snoozed",
+          snoozedUntil: now + 7_200_000,
+          residency: "live",
+          unloadedAt: null,
+        });
+      });
+
+      const hasDot6 = (root) => {
+        let found = false;
+        walkTree(root, (n) => {
+          const p = nodeProps(n);
+          if (p?.w === 6 && p?.h === 6 && "rounded_full" in p) found = true;
+        });
+        return found;
+      };
+      const collectRightOrder = (rowNode) => {
+        const rightItems = [];
+        let seenSpinner = false;
+        walkTree(rowNode, (n) => {
+          const p = nodeProps(n);
+          const id = nodeId(n);
+          if (p?.src?.endsWith("spinner.svg")) {
+            rightItems.push({ kind: "spinner", color: p.text_color });
+            seenSpinner = true;
+          } else if (typeof id === "string" && id.startsWith("ra-moon-slot-")) {
+            rightItems.push({ kind: "moon-slot", id, w: p.w, opacity: p.opacity, transitions: p.transitions });
+          } else if (
+            typeof p?.text_size === "number" &&
+            p.text_size === core.UI.fsMeta &&
+            nodeChildren(n).some((ch) => typeof ch === "string" && /\d/.test(ch))
+          ) {
+            rightItems.push({ kind: "time", color: p.text_color, text: nodeChildren(n).join("") });
+          }
+        });
+        return { rightItems, seenSpinner };
+      };
+
+      // Case 1: All snoozed/settled rows resident -> moon slots collapse to w: 0
+      const treeResident = view.render(cx);
+      const upperRow = findById(treeResident, "th-item-tb1").node;
+      assert.ok(hasDot6(upperRow), "Upper compact list keeps its attention status dot on the project icon");
+
+      const workRow = findById(treeResident, "th-item-tb2").node;
+      assert.ok(!hasDot6(workRow), "Bottom compact working row removes duplicate left status dot");
+      const workMeta = collectRightOrder(workRow);
+      assert.ok(workMeta.seenSpinner, "Working row shows trailing spinner");
+      const timeIdx = workMeta.rightItems.findIndex((x) => x.kind === "time");
+      const spinIdx = workMeta.rightItems.findIndex((x) => x.kind === "spinner");
+      assert.ok(timeIdx >= 0 && spinIdx > timeIdx, "Working compact shelf renders time before spinner icon");
+      assert.equal(workMeta.rightItems[timeIdx].color, c.dim, "Working shelf time is grey (c.dim)");
+      assert.equal(workMeta.rightItems[spinIdx].color, c.dim, "Working shelf spinner is grey (c.dim)");
+
+      // Verify project title on working shelf uses c.muted and harness badge remains
+      let workHasHarness = false;
+      let workTitleColor = null;
+      walkTree(workRow, (n) => {
+        const p = nodeProps(n);
+        if (p?.w === 12 && p?.h === 12 && typeof p?.src === "string" && !p.src.endsWith("spinner.svg")) {
+          workHasHarness = true;
+        }
+        if (p?.text_size === core.UI.fsSub && nodeChildren(n).some((ch) => typeof ch === "string")) {
+          workTitleColor = p.text_color;
+        }
+      });
+      assert.ok(workHasHarness, "Bottom compact shelf preserves harness badge on project icon");
+      assert.equal(workTitleColor, c.muted, "Bottom compact working shelf title uses c.muted");
+
+      const snz4Res = findById(treeResident, "th-item-tb4").node;
+      const snz5Res = findById(treeResident, "th-item-tb5").node;
+      assert.ok(!hasDot6(snz4Res), "Snoozed compact row removes duplicate left status dot");
+      const slot4Res = findById(snz4Res, "ra-moon-slot-tb4").node;
+      const slot5Res = findById(snz5Res, "ra-moon-slot-tb5").node;
+      assert.equal(nodeProps(slot4Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
+      assert.equal(nodeProps(slot5Res).w, 0, "Resident snoozed shelf collapses moon slot to w: 0");
+      assert.ok(
+        nodeProps(slot4Res).transitions.some(([k]) => k === "width"),
+        "Moon slot animates width"
+      );
+      assert.ok(
+        nodeProps(slot4Res).transitions.some(([k]) => k === "opacity"),
+        "Moon slot animates opacity"
+      );
+      const snzMeta = collectRightOrder(snz4Res);
+      const snzTimeIdx = snzMeta.rightItems.findIndex((x) => x.kind === "time");
+      const snzSlotIdx = snzMeta.rightItems.findIndex((x) => x.kind === "moon-slot");
+      assert.ok(snzTimeIdx >= 0 && snzSlotIdx > snzTimeIdx, "Snoozed compact shelf renders time before moon slot");
+      assert.equal(snzMeta.rightItems[snzTimeIdx].color, c.dim, "Snoozed compact shelf countdown is grey (c.dim)");
+
+      // Case 2: One snoozed row unloaded -> ALL snoozed rows reserve w: 15 moon slot
+      core.mutateState((d) => {
+        d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
+          residency: "unloaded",
+          unloadedAt: now - 30_000,
+        });
+      });
+      const treeMixed = view.render(cx);
+      const slot4Unl = findById(treeMixed, "ra-moon-slot-tb4").node;
+      const slot5Keep = findById(treeMixed, "ra-moon-slot-tb5").node;
+      assert.equal(nodeProps(slot4Unl).w, 15, "Unloaded snoozed row reserves moon slot width");
+      assert.equal(nodeProps(slot4Unl).opacity, 1, "Unloaded snoozed row shows moon icon");
+      assert.equal(nodeProps(slot5Keep).w, 15, "Resident sibling shifts left by reserving moon slot width");
+      assert.equal(nodeProps(slot5Keep).opacity, 0, "Resident sibling keeps moon slot invisible");
+      assert.equal(nodeProps(findById(treeMixed, "ra-moon-slot-tb3").node).w, 0, "Settled shelf unaffected");
+      assert.ok(!hasDot6(findById(treeMixed, "th-item-tb4").node), "Unloaded snoozed row has no duplicate left dot");
+    } finally {
+      view.close();
+    }
+  });
 });

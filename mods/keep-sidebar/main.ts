@@ -152,6 +152,7 @@ const CARD_TITLE_LINES = 2;
 const CARD_PADDING = 8;
 const META_H = 24;
 const ROW_GAP = 4;
+const MOON_SLOT_W = 15;
 
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
 interface SidebarMove extends SidebarMovePlan {
@@ -333,6 +334,7 @@ export default class KeepSidebar extends View {
   _prevViewH!: number;
   _prevShelfCollapsed!: Record<string, boolean> | null;
   _prevShelfSnapshots!: Record<string, { rows: any[]; contentH: number; allocH: number; scrollY: number }>;
+  _shelfHasUnloaded: Record<string, boolean> = {};
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
   /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
   _shelfBodyH!: Record<string, number>;
@@ -1804,7 +1806,8 @@ export default class KeepSidebar extends View {
     isRecessive: boolean,
     compactActions: boolean,
     innerId: (id: string) => string,
-    iconOnly = false
+    iconOnly = false,
+    trailingIcon = false
   ): Element {
     const badge = item.badge?.id;
     const alert = (icon: string, color: Color, surface: Color, label: string) => {
@@ -1829,19 +1832,19 @@ export default class KeepSidebar extends View {
     if (badge === "awaiting_input") return alert("edit", c.indigo, c.indigoSurface, t("badge.shortInput"));
     if (badge === "failed") return alert("x", c.error, c.errorSurface, t("badge.shortFail"));
     if (badge === "plan_ready") return alert("sparkles", c.violet, c.violetSurface, t("badge.shortPlan"));
-    const status = (icon: string, color: Color, label: string) =>
-      h_flex()
+    const status = (icon: string, color: Color, label: string) => {
+      const iconEl = svg(I(icon))
+        .size(12)
+        .flex_none()
+        .text_color(color)
+        .when(icon === "spinner", (el) => el.spin(900));
+      const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(color).child(label);
+      return h_flex()
         .h(20)
         .gap(4)
         .items_center()
-        .child(
-          svg(I(icon))
-            .size(12)
-            .flex_none()
-            .text_color(color)
-            .when(icon === "spinner", (el) => el.spin(900))
-        )
-        .child(div().text_size(UI.fsMeta).font_medium().text_color(color).child(label));
+        .children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
+    };
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
     if (item.children?.failed || item.recentFailedChildren?.length)
@@ -1853,7 +1856,11 @@ export default class KeepSidebar extends View {
         item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : t("badge.shortWork")
       );
     if (item.children?.working)
-      return status("spinner", c.working, t("sidebar.childWorkingBadge", { n: item.children.working }));
+      return status(
+        "spinner",
+        isRecessive ? c.dim : c.working,
+        t("sidebar.childWorkingBadge", { n: item.children.working })
+      );
     if (this.isWokeAttention(item))
       return zedPill(c, {
         id: innerId(`ra-woke-${item.tabId}`),
@@ -1902,6 +1909,7 @@ export default class KeepSidebar extends View {
     idPrefix = "th-item-"
   ): Element {
     const recessive = mode === "working";
+    const compactShelf = onShelf && s.uxCompactShelfRows !== false;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1972,6 +1980,22 @@ export default class KeepSidebar extends View {
         item.badge?.id === "plan_ready" ||
         item.badge?.id === "pending_approval" ||
         item.badge?.id === "awaiting_input");
+    const renderMoonSlot = () => {
+      const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
+      return div()
+        .id(innerId(`ra-moon-slot-${item.tabId}`))
+        .flex_none()
+        .h(16)
+        .w(reserveMoon ? MOON_SLOT_W : 0)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_end()
+        .opacity(item.isUnloaded ? 1 : 0)
+        .transition("width", { duration: checking() ? 0 : 180, easing: "ease-out" })
+        .transition("opacity", { duration: checking() ? 0 : 140, easing: "ease-out" })
+        .when(item.isUnloaded, (el) => el.child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)));
+    };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
     if (isHov && !keepStatus) {
       rightSlot = buildSlimHoverSlot();
@@ -1983,33 +2007,38 @@ export default class KeepSidebar extends View {
         age,
         mode === "attn",
         inert,
-        isRecessive,
+        compactShelf || isRecessive,
         isHov || (this.viewW > 0 && this.viewW < 300),
         innerId,
-        tightHover
+        tightHover,
+        compactShelf
       );
       if (isHov) rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
         .text_size(UI.fsMeta)
-        .text_color(c.blocked)
+        .text_color(compactShelf ? c.dim : c.blocked)
         .child(formatTimeLeft(item.snoozedUntil - now));
-      rightSlot = item.isUnloaded
-        ? h_flex()
-            .gap(4)
-            .items_center()
-            .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-            .child(leftEl)
-        : leftEl;
+      rightSlot = compactShelf
+        ? h_flex().items_center().child(leftEl).child(renderMoonSlot())
+        : item.isUnloaded
+          ? h_flex()
+              .gap(4)
+              .items_center()
+              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
+              .child(leftEl)
+          : leftEl;
     } else {
       const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
-      rightSlot = item.isUnloaded
-        ? h_flex()
-            .gap(4)
-            .items_center()
-            .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
-            .child(ageEl)
-        : ageEl;
+      rightSlot = compactShelf
+        ? h_flex().items_center().child(ageEl).child(renderMoonSlot())
+        : item.isUnloaded
+          ? h_flex()
+              .gap(4)
+              .items_center()
+              .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
+              .child(ageEl)
+          : ageEl;
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -2042,8 +2071,8 @@ export default class KeepSidebar extends View {
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
     const compact = onShelf || s.uxCompactRows;
     const hostLine = compact && (onShelf || dormant);
-    const dimOpacity = dormant && !isSel && !isHov ? (compact ? 0.9 : 0.72) : 1;
-    const iconOpacity = mode === "settled" && !isSel && !isHov ? (compact ? 0.8 : 0.55) : 1;
+    const dimOpacity = (compactShelf || dormant) && !isSel && !isHov ? (compact ? 0.9 : 0.72) : 1;
+    const iconOpacity = (compactShelf || mode === "settled") && !isSel && !isHov ? (compact ? 0.8 : 0.55) : 1;
     const iconSize = compact ? 22 : 16;
     const leadingIcon =
       compact || dormant
@@ -2067,7 +2096,7 @@ export default class KeepSidebar extends View {
       color:
         item.isUntitled && !item.promotedBranchTitle
           ? c.dim
-          : mode === "settled" || (!compact && isRecessive)
+          : compactShelf || mode === "settled" || (!compact && isRecessive)
             ? c.muted
             : c.fg,
       fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
@@ -2160,7 +2189,7 @@ export default class KeepSidebar extends View {
                                 )
                             )
                           )
-                          .when(item.isWorkingNow, (el) =>
+                          .when(!compactShelf && item.isWorkingNow, (el) =>
                             el.child(
                               div()
                                 .absolute()
@@ -2174,7 +2203,9 @@ export default class KeepSidebar extends View {
                             )
                           )
                           .when(
-                            !item.isWorkingNow && resolveSessionAttentionTone(item, { includeUnread: false }) != null,
+                            !compactShelf &&
+                              !item.isWorkingNow &&
+                              resolveSessionAttentionTone(item, { includeUnread: false }) != null,
                             (el) => {
                               const tone = resolveSessionAttentionTone(item, { includeUnread: false });
                               const dotColor =
@@ -2199,7 +2230,8 @@ export default class KeepSidebar extends View {
                             }
                           )
                           .when(
-                            !item.isWorkingNow &&
+                            !compactShelf &&
+                              !item.isWorkingNow &&
                               resolveSessionAttentionTone(item, { includeUnread: false }) == null &&
                               item.isUnloaded,
                             (el) =>
@@ -3285,6 +3317,10 @@ export default class KeepSidebar extends View {
         needsScroll: boolean;
       }
       const bottomShelves: BottomShelf[] = [];
+      this._shelfHasUnloaded = {
+        snoozed: snoozedRows.some((item) => Boolean(item.isUnloaded)),
+        settled: shownSettled.some((item) => Boolean(item.isUnloaded)),
+      };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
           const colWork = secCollapsed("working");
