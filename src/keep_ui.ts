@@ -3463,7 +3463,6 @@ export const SIDEBAR_MOTION = {
   springResponse: 220,
   springDamping: 0.92,
   flightMs: 400,
-  flightResizeMs: 200,
   flightFadeMs: 100,
   flightEasing: "ease-in-out" as const,
   landShiftPx: 10,

@@ -156,14 +156,18 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(M.armMs);
         tree = getTree();
         const [returnId] = idsWith(tree, "sb-fly-tb1-");
-        const [returnFace] = idsWith(tree, "sb-face-tb1-");
-        const returnTop = nodeProps(findById(tree, returnId).node).top;
-        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 0, "Restoring fades out the slim row");
+        const returningRow = nodeProps(findById(tree, returnId).node);
+        const returnTop = returningRow.top;
+        assert.equal(returningRow.h, descending.h, "A returning card keeps its departure height");
+        assert.ok(
+          !returningRow.transitions.some(([key]) => key === "height"),
+          "Travel only changes position and opacity"
+        );
         core.settleThread("tb1", "manual");
         tree = getTree();
         assert.deepEqual(idsWith(tree, "sb-fly-tb1-"), [returnId], "Reversal retargets the same moving layer");
         assert.ok(nodeProps(findById(tree, returnId).node).top > returnTop, "Reversal immediately targets the shelf");
-        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 1, "The same slim row fades back in");
+        assert.equal(nodeProps(findById(tree, returnId).node).h, returningRow.h, "Reversal does not resize the row");
         fireUpTo(2000);
 
         // Removal (archived from elsewhere): an inert copy fades out where the row was.
@@ -242,9 +246,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         );
         fireUpTo(2000);
 
-        // A scrolled shelf that stops scrolling as its bottom row leaves: three 38 px Settled rows
-        // in an 82 px body, scrolled 32 px. The copy starts where the row showed (76 - 32 = 44 px),
-        // not at its content position, and keeps the old viewport's crop.
+        // The last row leaves a scrolled shelf. Its copy keeps the old viewport crop.
         core.mutateState((d) => {
           d.sessions.tb2 = mkSessionView({
             ...d.sessions.tb2,
@@ -257,7 +259,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
             primaryAttention: null,
           });
         });
-        view.viewH = 200;
+        view.viewH = 330;
         view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
         try {
           getTree();

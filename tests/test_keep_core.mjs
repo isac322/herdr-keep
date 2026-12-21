@@ -954,7 +954,6 @@ for (const liveSt of ["working", "blocked", "failed"]) {
     core.trackedPrTooltip(pal, trackedPrs),
     "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
   );
-  assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
   const resettled = [
     { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", causedSettleAt: 100 },
     { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", causedSettleAt: 200 },
@@ -2554,33 +2553,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.projectMonogram("herdr-keep").code, "HK");
   const mt = core.middleTruncate("feat/very-long-branch-name-exceeding-limit", 20);
   assert.ok(mt.length <= 20 && mt.includes("…"));
-
-  // Exact Herdr Keep mn auto-3L vs auto-2L switching
-  assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
-  assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
-  assert.equal(core.isTwoLineCard({ branch: "feature/long-branch-context", panes: [] }), false);
-  assert.equal(
-    core.isTwoLineCard({ machine: "build", branch: null, panes: [] }),
-    true,
-    "The machine badge fits beside a non-Git project"
-  );
-  assert.equal(
-    core.isTwoLineCard({ machine: "build", branch: "main", panes: [] }),
-    false,
-    "A remote branch gets its own line"
-  );
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }),
-    false
-  );
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: false, pr: { number: 9, additions: 0, deletions: 0 }, panes: [] }),
-    false
-  );
-  assert.equal(
-    core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }, { terminal: "t2" }] }),
-    false
-  );
 
   // Clean P4 preview parity defaults + compact non-modal New Thread Command Launcher dialog
   assert.equal(core.DEFAULT_SETTINGS.uxHighlightNeedsYou, false);

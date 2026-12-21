@@ -2279,25 +2279,6 @@ export async function refreshLocalHostLabel(): Promise<string> {
   return finalLabel || t("common.thisComputer");
 }
 
-export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean {
-  if (!item) return true;
-  const hasBranch = Boolean(item.branch);
-  const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
-  const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
-  const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
-  const hasChildren = (item.children?.total || 0) > 0;
-  // Short branches fit beside the project. Keep long refs, PRs and child state on their own line.
-  return (
-    !hasScratchMachine &&
-    !hasPr &&
-    !hasExtraTerms &&
-    !hasChildren &&
-    !item.promotedBranchTitle &&
-    !(item.machine && hasBranch) &&
-    (item.branch?.length ?? 0) <= 16
-  );
-}
-
 export function syncAgentOrder(addresses: string[] | null | undefined): void {
   if (!Array.isArray(addresses)) return;
   const clean = addresses.filter((a) => typeof a === "string" && a.length > 0);
@@ -12864,7 +12845,6 @@ export function resolveSessionView(
     attentionSource: session.primaryAttention?.source || "none",
     detachedFromTab: session.detachedFromTab ?? null,
   };
-  baseItem.twoLine = isTwoLineCard(baseItem);
   return baseItem;
 }
 

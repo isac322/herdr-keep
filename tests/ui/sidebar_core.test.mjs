@@ -310,16 +310,20 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const title = findById(firstCard, "ra-title-tb1").node;
       assert.ok(nodeProps(title).text_size > core.UI.fsBody, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "22px", "GPUI treats numeric line heights as font multipliers");
-      nodeHandler(title, "size_change")({ width: 240, height: 44 }, cx);
-      const wrapped = findById(getTree(), "th-item-tb1").node;
-      assert.equal(nodeProps(wrapped).h, activeH + 22);
-      nodeHandler(findById(wrapped, "ra-title-tb1").node, "size_change")({ width: 240, height: 88 }, cx);
-      assert.equal(
-        nodeProps(findById(getTree(), "th-item-tb1").node).h,
-        activeH + 22,
-        "A long name reserves at most two lines"
+      assert.equal(activeH, 88);
+      const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
+      const original = tab.name;
+      const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
+      tab.name = "테스트 제목 ".repeat(12);
+      view.viewW = 240;
+      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
+      assert.deepEqual(
+        [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
+        slotsBefore,
+        "Renaming and narrowing never push another row down"
       );
-      nodeHandler(title, "size_change")({ width: 240, height: 22 }, cx);
+      tab.name = original;
+      view.viewW = 312;
       const prevSpaces = [...host.spaces];
       const prevPanes = [...host.panes];
       const prevTerms = [...host.terminals];
@@ -342,8 +346,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
       assert.equal(
         nodeProps(findById(getTree(), "th-item-tb-2l").node).h,
-        66,
-        "Bare non-git thread uses the two-line layout"
+        activeH,
+        "Bare non-git and metadata-rich threads have the same height"
       );
       host.spaces = prevSpaces;
       host.panes = prevPanes;
@@ -499,7 +503,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const addedThreadIds = [];
       try {
         const now = Date.now();
-        // Add 5 more Working threads (6 total -> 504px)
+        // Add five more Working threads.
         for (let i = 2; i <= 6; i++) {
           const tid = `tb-work-${i}`;
           const pid = `p-work-${i}`;
@@ -537,7 +541,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             });
           });
         }
-        // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
+        // Add eleven more Settled threads to exercise the show-more limit.
         for (let i = 2; i <= 12; i++) {
           const tid = `tb-set-${i}`;
           const pid = `p-set-${i}`;
@@ -594,23 +598,17 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         );
         assert.equal(
           nodeProps(expSnzBody)?.h,
-          38,
-          "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar"
+          activeH,
+          "One snoozed row occupies the same space as a visible active row"
         );
         assert.equal(
           "overflow_y_scrollbar" in (nodeProps(expSnzBody) || {}),
           false,
           "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
         );
-        const weight = nodeProps(
-          findById(
-            expWorkBody,
-            collectIds(expWorkBody).find((id) => id.startsWith("th-item-"))
-          ).node
-        ).h;
         assert.ok(
-          Math.abs(nodeProps(expWorkBody).h / weight - nodeProps(expSetBody).h / 38) < 0.05,
-          "Expanded shelves have room for the same number of rows"
+          Math.abs(nodeProps(expWorkBody).h - nodeProps(expSetBody).h) <= 1,
+          "Expanded shelves split the remaining space evenly"
         );
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
@@ -1171,14 +1169,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(
         collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
         "Wide 320px sidebar renders sb-footer-keys"
-      );
-      assert.equal(
-        sbNarrowView.cardRowHeight(
-          { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
-          core.getSettings()
-        ),
-        86,
-        "Local scratch card keeps a separate line for its host"
       );
 
       core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });

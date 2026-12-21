@@ -580,17 +580,53 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           new Map((host.agents || []).map((a) => [a.address, a]))
         );
         assert.equal(compactWithChild.isWorkingNow, true);
-        assert.equal(
-          sbView.cardRowHeight(compactWithChild, { ...core.getSettings(), uxCompactRows: true }),
-          58,
-          "cardRowHeight matches slimRow 58px height when uxCompactRows is true and children exist"
-        );
-        const compactWithoutChild = { ...compactWithChild, children: null };
-        assert.equal(
-          sbView.cardRowHeight(compactWithoutChild, { ...core.getSettings(), uxCompactRows: true }),
-          38,
-          "cardRowHeight returns 38px when uxCompactRows is true and no children exist"
-        );
+        for (const [compact, grouped, multiline, height] of [
+          [false, false, false, 88],
+          [true, false, false, 38],
+          [false, true, true, 58],
+          [true, true, true, 38],
+          [false, true, false, 38],
+        ]) {
+          const settings = {
+            ...core.getSettings(),
+            uxCompactRows: compact,
+            boringSidebarEnabled: grouped,
+            boringSidebarMultilineRows: multiline,
+          };
+          const waitRow = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(
+            drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
+            "Approval remains visible in every layout"
+          );
+          for (const section of ["active", "pinned", "attn", "working", "settled", "snoozed"]) {
+            for (const item of [
+              compactWithChild,
+              { ...compactWithChild, children: null, title: "A" },
+              {
+                ...compactWithChild,
+                branch: "feature/" + "long".repeat(20),
+                title: "긴 이름 ".repeat(30),
+                machine: "peer",
+                pr: { number: 7 },
+                children: { total: 3, working: 1 },
+              },
+            ]) {
+              const row = sbView.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+              assert.equal(
+                nodeProps(findById(row, "th-item-tb1").node).h,
+                height,
+                `${section} keeps ${height}px regardless of content`
+              );
+            }
+          }
+        }
 
         // hdr-reattach shows when detachedFromTab is present
         const { view: hdrView, cx: hdrCx } = mountView("keep-header");
