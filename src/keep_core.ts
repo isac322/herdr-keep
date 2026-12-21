@@ -3654,6 +3654,26 @@ function paneTabHasLiveTerm(allPanes: any[], allTerms: any[], tabId: string | nu
   return allPanes.some((p) => p.tab === tabId && Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
 }
 
+function collectSpaceTabIds(allSpaces: any[]): string[] {
+  if (!Array.isArray(allSpaces)) return [];
+  const out: string[] = [];
+  for (const sp of allSpaces) {
+    if (!Array.isArray(sp?.tabs)) continue;
+    for (const tb of sp.tabs) {
+      if (tb?.id) out.push(tb.id);
+    }
+  }
+  return out;
+}
+
+function sameStringArray(a: unknown, b: string[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function isRawSessionUnloaded(
   tabId: string | null | undefined,
   projectedExisting: Partial<SessionView> | null = null
@@ -3695,16 +3715,27 @@ export function trackObservedFocus(
   if (typeof checking === "function" && checking()) return null;
   const curTab = activeFocused?.tab || null;
   const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
+  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const curTabHasDormant = paneTabHasDormant(curPanes, curTab);
+  const curTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, curTab);
+  const curTabIds = collectSpaceTabIds(allSpaces);
   const prev = (shared("keep.focusTrack") as Record<string, any> | null) || null;
   const now = Date.now();
   if (prev && prev.currentTab === curTab) {
     const prevWasDormant = Boolean(prev.currentTabHasDormant);
-    if (prevWasDormant !== curTabHasDormant) {
+    const prevHadLiveTerm = Boolean(prev.currentTabHadLiveTerm);
+    if (
+      prevWasDormant !== curTabHasDormant ||
+      prevHadLiveTerm !== curTabHasLiveTerm ||
+      !sameStringArray(prev.knownTabIds, curTabIds)
+    ) {
       const updated = {
         ...prev,
         currentTabHasDormant: curTabHasDormant,
+        currentTabHadLiveTerm: curTabHasLiveTerm,
         currentTabDormantSince: curTabHasDormant ? (!prevWasDormant ? now : (prev.currentTabDormantSince ?? 0)) : null,
+        knownTabIds: curTabIds,
+        curTabIsNew: false,
       };
       setShared("keep.focusTrack", updated);
       return updated;
@@ -3717,19 +3748,31 @@ export function trackObservedFocus(
     prevTab && Array.isArray(allSpaces) && allSpaces.some((sp) => sp.tabs?.some((tb: any) => tb.id === prevTab))
   );
   const prevTabHasDormant = paneTabHasDormant(curPanes, prevTab);
-  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const prevTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, prevTab);
   const prevWasDormant = Boolean(prev?.currentTabHasDormant);
+  const prevHadLiveTerm = Boolean(prev?.currentTabHadLiveTerm);
   const prevDormantSince = Number(prev?.currentTabDormantSince || 0);
-  const justBecameDormantBeforeBounce = Boolean(
-    prevTabHasDormant && prevDormantSince > 0 && now - prevDormantSince < FOCUS_VANISH_HOLD_MS
+  const curTabIsNew = Boolean(
+    curTab && Array.isArray(prev?.knownTabIds) && prev.knownTabIds.length > 0 && !prev.knownTabIds.includes(curTab)
+  );
+  const prevTabLostLiveTermWhileDormant = Boolean(
+    prevTabHasDormant &&
+      prevHadLiveTerm &&
+      !prevTabHasLiveTerm &&
+      prevDormantSince > 0 &&
+      now - prevDormantSince < FOCUS_VANISH_HOLD_MS
   );
   const prevTabBecameDormant = Boolean(
-    prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawSessionUnloaded(prevTab))
+    prevTab &&
+      prevTabHasDormant &&
+      (!prevWasDormant || prevTabLostLiveTermWhileDormant || !isRawSessionUnloaded(prevTab))
   );
   const prevTabBecameLive = Boolean(prevTab && prevWasDormant && !prevTabHasDormant && prevTabHasLiveTerm);
   const prevTabVanished = Boolean(
-    prevTab && !pendingDel.has(prevTab) && (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
+    prevTab &&
+      !curTabIsNew &&
+      !pendingDel.has(prevTab) &&
+      (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
   );
   const prevTabTransitionKind = !prevTabVanished
     ? null
@@ -3741,6 +3784,7 @@ export function trackObservedFocus(
   let nextTrack: Record<string, any>;
   if (
     !prevTab &&
+    !curTabIsNew &&
     prev?.prevTab &&
     prev.prevTabVanished &&
     curTab &&
@@ -3750,7 +3794,10 @@ export function trackObservedFocus(
     nextTrack = {
       currentTab: curTab,
       currentTabHasDormant: curTabHasDormant,
+      currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
+      knownTabIds: curTabIds,
+      curTabIsNew,
       prevTab: prev.prevTab,
       prevTabVanished: true,
       prevTabTransitionKind: prev.prevTabTransitionKind || "vanished",
@@ -3761,7 +3808,10 @@ export function trackObservedFocus(
     nextTrack = {
       currentTab: curTab,
       currentTabHasDormant: curTabHasDormant,
+      currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
+      knownTabIds: curTabIds,
+      curTabIsNew,
       prevTab,
       prevTabVanished,
       prevTabTransitionKind,
@@ -3884,8 +3934,9 @@ export function reconcileFocusRetain(
       now - (lastUserSel.at || 0) < 5000 &&
       (lastUserSel.at || 0) >= Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
   );
+  const switchedToNewTab = Boolean(track?.curTabIsNew && activeFocused?.tab && activeFocused.tab !== retain.tabId);
   const maxed = (retain.attempts || 0) >= FOCUS_MAX_ATTEMPTS;
-  if (expired || deleted || userSelectedElsewhere || maxed) {
+  if (expired || deleted || userSelectedElsewhere || switchedToNewTab || maxed) {
     setShared("keep.focusRetain", null);
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
