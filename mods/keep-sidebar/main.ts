@@ -144,8 +144,9 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
-// Layout is a property of the whole list, never of the individual thread.
-const COMPACT_ROW_H = 38;
+// Upper rows and bottom shelves have independent densities. Pins always use full cards.
+const COMPACT_ROW_H = 42;
+const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
 const CARD_TITLE_LINES = 2;
 const CARD_PADDING = 8;
@@ -335,6 +336,8 @@ export default class KeepSidebar extends View {
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
   /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
   _shelfBodyH!: Record<string, number>;
+  private previousTopHeight = 0;
+  private previousShelfHeight = 0;
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
@@ -897,10 +900,19 @@ export default class KeepSidebar extends View {
     return Math.max(22, Math.ceil(UI.fsTitle * 1.4));
   }
 
-  rowHeight(s: KeepSettings): number {
-    if (s.uxCompactRows) return COMPACT_ROW_H;
-    if (s.boringSidebarEnabled) return s.boringSidebarMultilineRows ? PROJECT_ROW_H : COMPACT_ROW_H;
+  private get cardHeight(): number {
     return CARD_PADDING * 2 + this.titleLineHeight * CARD_TITLE_LINES + ROW_GAP + META_H;
+  }
+
+  rowHeight(s: KeepSettings, pinned = false): number {
+    if (pinned) return this.cardHeight;
+    if (s.uxCompactRows) return COMPACT_ROW_H;
+    if (s.boringSidebarEnabled) return s.boringSidebarMultilineRows ? PROJECT_ROW_H : SINGLE_PROJECT_ROW_H;
+    return this.cardHeight;
+  }
+
+  private shelfRowHeight(s: KeepSettings): number {
+    return s.uxCompactShelfRows !== false ? COMPACT_ROW_H : this.cardHeight;
   }
 
   rowNodeFor(
@@ -913,11 +925,13 @@ export default class KeepSidebar extends View {
     inert = false,
     idPrefix = "th-item-"
   ): Element {
-    const recessive = sec === "working";
-    if (sec === "snoozed" || sec === "settled") {
-      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, recessive, idPrefix);
+    if (sec === "working" || sec === "snoozed" || sec === "settled") {
+      if (sec === "working" && s.uxCompactShelfRows === false) {
+        return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix);
+      }
+      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, true, idPrefix);
     }
-    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, recessive, idPrefix);
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, idPrefix);
   }
 
   /**
@@ -1268,7 +1282,7 @@ export default class KeepSidebar extends View {
     return out;
   }
 
-  /** Draw one inert copy above the lists at the layout's fixed row height. */
+  /** Draw one inert copy above the lists, resizing when a pin crosses shelves. */
   motionFlights(
     c: ThemePalette,
     s: KeepSettings,
@@ -1305,7 +1319,8 @@ export default class KeepSidebar extends View {
         .left(0)
         .right(0)
         .top(y)
-        .h(to.h)
+        .h(flying || from.hidden || from.offscreen ? to.h : from.h)
+        .when(from.h !== to.h, (el) => el.transition("height", { duration: travelMs, easing: M.flightEasing }))
         .transition("top", { duration: travelMs, easing: M.flightEasing })
         .when(flying, (layer) => layer.shadow_md())
         .opacity(visible ? 1 : 0)
@@ -1379,10 +1394,9 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
     idPrefix = "th-item-"
   ): Element {
-    if (s.uxCompactRows || s.boringSidebarEnabled) {
+    if (!item.pinned && (s.uxCompactRows || s.boringSidebarEnabled)) {
       return this.slimRow(
         c,
         item,
@@ -1400,12 +1414,12 @@ export default class KeepSidebar extends View {
         now,
         inert,
         showHostInFolder,
-        recessive,
+        false,
         idPrefix
       );
     }
 
-    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, recessive, idPrefix);
+    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, false, idPrefix);
   }
 
   private activeActions(
@@ -1506,7 +1520,7 @@ export default class KeepSidebar extends View {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
-    const rowH = this.rowHeight(s);
+    const rowH = this.cardHeight;
     const titleH = this.titleLineHeight * CARD_TITLE_LINES;
     const compactActions = isHov && this.viewW > 0 && this.viewW < 300;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
@@ -1883,9 +1897,10 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
+    onShelf = false,
     idPrefix = "th-item-"
   ): Element {
+    const recessive = mode === "working";
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -2003,10 +2018,10 @@ export default class KeepSidebar extends View {
       rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
     }
 
-    if (!s.uxCompactRows && !s.boringSidebarEnabled && (mode === "settled" || mode === "snoozed")) {
+    if (onShelf && s.uxCompactShelfRows === false) {
       return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, rightSlot);
     }
-    const rowH = this.rowHeight(s);
+    const rowH = onShelf ? this.shelfRowHeight(s) : this.rowHeight(s);
     const multiline = rowH === PROJECT_ROW_H;
     const sub: string[] = [];
     if (multiline) {
@@ -2024,13 +2039,16 @@ export default class KeepSidebar extends View {
     if (multiline && !sub.length) sub.push(item.machineLabel || projectLabel);
 
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-    const dimOpacity = dormant && !isSel && !isHov ? 0.72 : 1;
-    const iconOpacity = mode === "settled" && !isSel && !isHov ? 0.55 : 1;
+    const compact = onShelf || s.uxCompactRows;
+    const hostLine = compact && (onShelf || dormant);
+    const dimOpacity = dormant && !isSel && !isHov ? (compact ? 0.9 : 0.72) : 1;
+    const iconOpacity = mode === "settled" && !isSel && !isHov ? (compact ? 0.8 : 0.55) : 1;
+    const iconSize = compact ? 22 : 16;
     const leadingIcon =
-      s.uxCompactRows || dormant
+      compact || dormant
         ? renderProjectIcon(projectLabel, {
             isScratch: item.isScratch,
-            size: 16,
+            size: iconSize,
             c,
             showFavicons: s.showRepoFavicons !== false,
             opacity: iconOpacity,
@@ -2042,6 +2060,18 @@ export default class KeepSidebar extends View {
           })
         : renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 });
 
+    const title = flexTruncateText(item.title, {
+      size: UI.fsControl,
+      weight: compact && isSel ? "semibold" : "medium",
+      color:
+        item.isUntitled && !item.promotedBranchTitle
+          ? c.dim
+          : mode === "settled" || (!compact && isRecessive)
+            ? c.muted
+            : c.fg,
+      fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
+    });
+    const machine = item.machine || t("common.thisComputer");
     return div()
       .opacity(dimOpacity)
       .child(
@@ -2049,7 +2079,7 @@ export default class KeepSidebar extends View {
           id: `${idPrefix}${item.tabId}`,
           railW: 3,
           h: rowH,
-          px: mode === "folder" ? 14 : 12,
+          px: compact ? 10 : mode === "folder" ? 14 : 12,
           py: multiline ? 6 : 0,
           col: multiline,
           gap: 3,
@@ -2099,26 +2129,42 @@ export default class KeepSidebar extends View {
                 h_flex()
                   .flex_1()
                   .min_w(0)
-                  .gap(8)
+                  .gap(compact ? 12 : 8)
                   .items_center()
                   .child(
-                    dormant && !s.uxCompactRows
+                    dormant && !compact
                       ? leadingIcon
                       : div()
-                          .w(16)
-                          .h(16)
+                          .size(iconSize)
                           .flex_none()
                           .relative()
                           .flex()
                           .items_center()
                           .justify_center()
                           .child(leadingIcon)
+                          .when(compact, (el) =>
+                            el.child(
+                              div()
+                                .absolute()
+                                .right(-5)
+                                .bottom(-5)
+                                .size(16)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(isSel ? c.selected : isHov ? c.hover : c.chrome)
+                                .child(
+                                  renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name)
+                                )
+                            )
+                          )
                           .when(item.isWorkingNow, (el) =>
                             el.child(
                               div()
                                 .absolute()
-                                .right(-2)
-                                .bottom(-2)
+                                .when(compact, (dot) => dot.left(-2).top(-2))
+                                .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                 .w(6)
                                 .h(6)
                                 .rounded_full()
@@ -2141,8 +2187,8 @@ export default class KeepSidebar extends View {
                               return el.child(
                                 div()
                                   .absolute()
-                                  .right(-2)
-                                  .bottom(-2)
+                                  .when(compact, (dot) => dot.left(-2).top(-2))
+                                  .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                   .w(6)
                                   .h(6)
                                   .rounded_full()
@@ -2159,8 +2205,8 @@ export default class KeepSidebar extends View {
                               el.child(
                                 div()
                                   .absolute()
-                                  .right(-2)
-                                  .bottom(-2)
+                                  .when(compact, (dot) => dot.left(-2).top(-2))
+                                  .when(!compact, (dot) => dot.right(-2).bottom(-2))
                                   .w(6)
                                   .h(6)
                                   .rounded_full()
@@ -2170,22 +2216,35 @@ export default class KeepSidebar extends View {
                               )
                           )
                   )
-                  .when(s.uxCompactRows && !tightHover, (el) =>
-                    el.child(renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name))
-                  )
                   .child(
-                    flexTruncateText(item.title, {
-                      size: UI.fsControl,
-                      color:
-                        item.isUntitled && !item.promotedBranchTitle
-                          ? c.dim
-                          : mode === "settled" || isRecessive
-                            ? c.muted
-                            : c.fg,
-                      fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
-                    })
+                    hostLine
+                      ? v_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .justify_center()
+                          .child(h_flex().h(19).w_full().items_center().child(title))
+                          .child(
+                            h_flex()
+                              .h(15)
+                              .w_full()
+                              .items_center()
+                              .gap(4)
+                              .child(
+                                svg(I(item.machine ? "server" : "monitor"))
+                                  .size(11)
+                                  .flex_none()
+                                  .text_color(c.muted)
+                              )
+                              .child(
+                                flexTruncateText(sub.length ? [machine, ...sub].join(" · ") : machine, {
+                                  size: UI.fsMeta,
+                                  color: c.muted,
+                                }).tooltip(machine)
+                              )
+                          )
+                      : title
                   )
-                  .when(!isHov && !multiline && sub.length > 0, (el) =>
+                  .when(!hostLine && !isHov && !multiline && sub.length > 0, (el) =>
                     el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.muted).child(sub.join(" · ")))
                   )
                   .when(!isHov && mode === "folder" && showHostInFolder && !item.machine, (el) =>
@@ -2193,13 +2252,19 @@ export default class KeepSidebar extends View {
                       svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim).tooltip(t("common.thisComputer"))
                     )
                   )
-                  .when(!isHov && (mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
-                    el.child(zedPill(c, { label: item.machine!, size: "xs" }))
+                  .when(!hostLine && !isHov && (mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
+                    el.child(
+                      compact
+                        ? flexTruncateText(machine, { size: UI.fsMeta, color: c.muted, flex: false, maxW: 60 }).tooltip(
+                            machine
+                          )
+                        : zedPill(c, { label: machine, size: "xs" })
+                    )
                   )
               )
               .child(
                 h_flex()
-                  .min_w(68)
+                  .min_w(compact ? 0 : 68)
                   .flex_none()
                   .justify_end()
                   .items_center()
@@ -2772,6 +2837,18 @@ export default class KeepSidebar extends View {
       // and deterministic .spring("top") canvas only for Inbox mode.
       const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
       const rowH = this.rowHeight(s);
+      const shelfRowH = this.shelfRowHeight(s);
+      // Density changes replace slot geometry, not the order of the threads.
+      if (this.previousTopHeight !== rowH || this.previousShelfHeight !== shelfRowH) {
+        this.clearFlips();
+        this.previousTopHeight = rowH;
+        if (this.previousShelfHeight !== shelfRowH) {
+          this.previousShelfHeight = shelfRowH;
+          this._shelfBodyH = {};
+          this.cancelClosingShelves();
+          this._prevShelfSnapshots = {};
+        }
+      }
       const topFlowNodes: Element[] = [];
       let topCursorY = 0;
       const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
@@ -2878,7 +2955,7 @@ export default class KeepSidebar extends View {
         const marked = isInputFocused(this.search, cx) ? this.searchTarget : activeTabId;
         for (const item of searchMatches) {
           topFlowNodes.push(this.cardRow(c, item, s, marked, false, now));
-          topCursorY += rowH;
+          topCursorY += this.rowHeight(s, item.pinned);
         }
         if (searchMatches.length === 0 && matchingProjs.length === 0) {
           topFlowNodes.push(
@@ -2902,7 +2979,7 @@ export default class KeepSidebar extends View {
           if (!colAttn) {
             for (const item of attnRows) {
               topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
-              topCursorY += rowH;
+              topCursorY += this.rowHeight(s, item.pinned);
             }
           }
         }
@@ -3100,10 +3177,8 @@ export default class KeepSidebar extends View {
             topCursorY += 36;
             if (!col) {
               for (const item of pg.rows) {
-                groupChildren.push(
-                  this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiHost))
-                );
-                topCursorY += rowH;
+                groupChildren.push(this.cardRow(c, item, s, activeTabId, false, now, false, Boolean(pg.isMultiHost)));
+                topCursorY += this.rowHeight(s, item.pinned);
               }
               if (pg.rows.length === 0) {
                 groupChildren.push(
@@ -3131,16 +3206,16 @@ export default class KeepSidebar extends View {
           pushTopHdr("attn", 32, this.attnShelfHeader(c, attnRows.length));
           for (const item of attnRows) {
             if (colAttn) {
-              topHiddenRows.push({ item, y: attnHdrY, h: rowH });
+              topHiddenRows.push({ item, y: attnHdrY, h: this.rowHeight(s, item.pinned) });
             } else {
-              pushTopRow(item, rowH, "attn");
+              pushTopRow(item, this.rowHeight(s, item.pinned), "attn");
             }
           }
         }
 
         // Canonical Inbox: Headerless Pinned -> Headerless Active
         for (const item of pinnedRows) {
-          pushTopRow(item, rowH, "pinned");
+          pushTopRow(item, this.cardHeight, "pinned");
         }
         for (const item of activeRows) {
           pushTopRow(item, rowH, "active");
@@ -3217,7 +3292,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of workingRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (colWork) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3251,7 +3326,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of snoozedRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (colSnz) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3286,7 +3361,7 @@ export default class KeepSidebar extends View {
           const extras: BottomShelf["extras"] = [];
           let contentH = 0;
           for (const item of settledRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (!shownIds.has(item.tabId)) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3522,7 +3597,8 @@ export default class KeepSidebar extends View {
         projFilter || "",
         s.uxGroupAttention ? 1 : 0,
         s.sidebarWorkingShelfEnabled ? 1 : 0,
-        s.uxCompactRows ? 1 : 0,
+        rowH,
+        shelfRowH,
         flatMapSig(st.ui.collapsedSections),
         settledLimit,
         expandedSettled ? 1 : 0,

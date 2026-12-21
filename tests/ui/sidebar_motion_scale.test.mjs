@@ -158,16 +158,18 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const [returnId] = idsWith(tree, "sb-fly-tb1-");
         const returningRow = nodeProps(findById(tree, returnId).node);
         const returnTop = returningRow.top;
-        assert.equal(returningRow.h, descending.h, "A returning card keeps its departure height");
-        assert.ok(
-          !returningRow.transitions.some(([key]) => key === "height"),
-          "Travel only changes position and opacity"
-        );
+        assert.equal(descending.h, 42, "Default bottom rows use Compact");
+        assert.equal(returningRow.h, 88, "The return flight grows to the upper card height");
+        assert.deepEqual(returningRow.transitions.find(([key]) => key === "height")[1], travel);
         core.settleThread("tb1", "manual");
         tree = getTree();
         assert.deepEqual(idsWith(tree, "sb-fly-tb1-"), [returnId], "Reversal retargets the same moving layer");
         assert.ok(nodeProps(findById(tree, returnId).node).top > returnTop, "Reversal immediately targets the shelf");
-        assert.equal(nodeProps(findById(tree, returnId).node).h, returningRow.h, "Reversal does not resize the row");
+        assert.equal(
+          nodeProps(findById(tree, returnId).node).h,
+          descending.h,
+          "Reversal retargets the compact shelf height"
+        );
         fireUpTo(2000);
 
         // Removal (archived from elsewhere): an inert copy fades out where the row was.
@@ -259,6 +261,8 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
             primaryAttention: null,
           });
         });
+        // Fit exactly two full cards so deleting the third removes the scrollbar.
+        core.updateSettings({ uxCompactShelfRows: false });
         view.viewH = 330;
         view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
         try {
@@ -304,6 +308,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         } finally {
           delete view.shelfScrolls.settled.offset;
           view.viewH = 720;
+          core.resetSettingKey("uxCompactShelfRows");
         }
         fireUpTo(2000);
 
@@ -341,6 +346,102 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       console.log("PASS (4b): keep-sidebar bidirectional travel, reversal, and static search");
     }
   });
+  test("Changing either density updates the corresponding rendered rows and measured shelf slots", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, findById } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { working: false, snoozed: false, settled: false };
+        for (const [id, shelf] of [
+          ["tb1", "active"],
+          ["tb2", "active"],
+          ["tb3", "settled"],
+          ["tb4", "snoozed"],
+        ]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            shelf,
+            pinnedAt: null,
+            isWorkingEffective: id === "tb2",
+            ownActivity: id === "tb2" ? "working" : "idle",
+            effectiveActivity: id === "tb2" ? "working" : "idle",
+            snoozedUntil: id === "tb4" ? Date.now() + 3600000 : null,
+          });
+        }
+      });
+      for (const [top, bottom] of [
+        [false, true],
+        [false, false],
+        [true, false],
+        [true, true],
+        [false, true],
+      ]) {
+        core.updateSettings({ uxCompactRows: top, uxCompactShelfRows: bottom });
+        const tree = view.render(cx);
+        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 88);
+        for (const [id, sec] of [
+          ["tb2", "working"],
+          ["tb3", "settled"],
+          ["tb4", "snoozed"],
+        ]) {
+          const expected = bottom ? 42 : 88;
+          assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
+          assert.equal(view._motionPrev.get(id).h, expected);
+          assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
+          nodeHandler(findById(tree, `sb-shelf-content-${sec}`).node, "size_change")(
+            { width: 312, height: expected },
+            cx
+          );
+        }
+        assert.equal(view._moves.size, 0);
+      }
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Pinned Compact rows reserve a full card until they depart for Settled", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, patchSessionView, findById } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      core.updateSettings({ uxCompactRows: true, boringSidebarEnabled: false, uxGroupAttention: false });
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: false };
+        for (const id of ["tb1", "tb2"]) {
+          d.sessions[id] = patchSessionView(d.sessions[id], {
+            shelf: id === "tb1" ? "pinned" : "active",
+            pinnedAt: id === "tb1" ? Date.now() : null,
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            isWorkingEffective: false,
+            lastActivityAt: Date.now(),
+          });
+        }
+      });
+      const tree = view.render(cx);
+      const pinned = view._motionPrev.get("tb1");
+      assert.equal(pinned.h, 88);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 88);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 88);
+      core.mutateState((d) => {
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
+      });
+      const start = view.render(cx);
+      assert.equal(view._motionPrev.get("tb1").h, 42);
+      assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
+      const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
+      assert.ok(flight);
+      assert.equal(nodeProps(findById(start, flight).node).h, 88);
+    } finally {
+      view.close();
+    }
+  });
+
   for (const destination of ["working", "settled", "snoozed"]) {
     test(`Departing to ${destination} releases the last follower on the same frame`, () => {
       const drv = createUiDriver({ virtualClock: true });
@@ -614,6 +715,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
     activeDrv = drv;
     const { host, mkSessionView, mountView, core, findById, clickElement } = drv;
     drv.seedWorkspace();
+    core.updateSettings({ uxCompactShelfRows: false });
     // --- (4c) keep-sidebar dock improvements: 1-A Sash, P2-A Physical Ledge shadows, 1안 header/recessive tier, M4 close-linger & Zero-Leak ---
     {
       const { view, cx } = mountView("keep-sidebar");

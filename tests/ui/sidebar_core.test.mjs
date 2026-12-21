@@ -70,7 +70,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
-  test("Compact leads with the project and keeps a smaller harness beside the title", () => {
+  test("Compact overlays the smaller harness on the project and keeps pins full size", () => {
     const drv = createUiDriver();
     activeDrv = drv;
     drv.seedWorkspace();
@@ -88,10 +88,65 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(icons[0]?.src && !icons[0].src.includes("harness-"), "project glyph leads");
       assert.match(icons[1].src, /harness-claude\.svg$/);
       assert.equal(icons[1].w, 12);
-      assert.equal(nodeProps(row).h, 38);
+      assert.equal(nodeProps(row).h, 42);
+      const pin = (shelf) =>
+        drv.core.mutateState((d) => {
+          d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, {
+            shelf,
+            pinnedAt: shelf === "pinned" ? Date.now() : null,
+          });
+        });
+      pin("pinned");
+      const pinned = sidebar.view.render(sidebar.cx);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 88);
+      assert.ok(drv.findById(pinned, "ra-title-tb1").node);
+      pin("active");
+      assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
     } finally {
       settings.view.close();
       sidebar.view.close();
+    }
+  });
+
+  test("Compact shelf machine names remain visible on hover, including the local host", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      view.render(cx);
+      const base = view._motionItems.get("tb1");
+      const settings = core.getSettings();
+      for (const section of ["working", "snoozed", "settled"]) {
+        for (const machine of [null, "build-linux-02"]) {
+          for (const hovered of [null, "tb1"]) {
+            view.hoveredRow = hovered;
+            const item = {
+              ...base,
+              pinned: false,
+              machine,
+              settled: section === "settled",
+              snoozedActive: section === "snoozed",
+              children: null,
+            };
+            const row = view.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+            const harnesses = [];
+            walkTree(row, (node) => {
+              const src = nodeProps(node)?.src;
+              if (src?.includes("harness-")) harnesses.push(src);
+            });
+            assert.equal(harnesses.length, 1, `${section} has one harness badge over the project`);
+            assert.ok(
+              drv.collectText(row).includes(machine || core.t("common.thisComputer")),
+              `${section} shows machine on hover and at rest`
+            );
+            assert.equal(nodeProps(drv.findById(row, "th-item-tb1").node).h, 42);
+          }
+        }
+      }
+    } finally {
+      view.close();
     }
   });
 
@@ -495,6 +550,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       clickElement(getTree(), "sec-hdr-working");
 
+      // Large cards make both shelves overflow even on the tall viewport below.
+      core.updateSettings({ uxCompactShelfRows: false });
       // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
       const prevSpWork = [...host.spaces[0].tabs];
       const prevPnWork = [...host.panes];

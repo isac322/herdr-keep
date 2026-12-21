@@ -478,6 +478,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         // 1. 1-host hides scope bar/dropdown & renders Display 1-click presets
         const { view: b1View, cx: b1Cx } = mountView("keep-settings", { tab: "display" });
         await flushAsync();
+        core.updateSettings({ uxCompactShelfRows: false });
         clickElement(b1View.render(b1Cx), "set-preset-sidebar-projects");
         assert.equal(core.getSettings().boringSidebarEnabled, true, "24: sidebar preset 'projects' enables grouping");
         assert.equal(
@@ -487,6 +488,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         );
         clickElement(b1View.render(b1Cx), "set-preset-sidebar-compact");
         assert.equal(core.getSettings().uxCompactRows, true, "24: sidebar preset 'compact' enables compact rows");
+        assert.equal(core.getSettings().uxCompactShelfRows, true);
+        clickElement(b1View.render(b1Cx), "set-preset-sidebar-inbox");
+        assert.equal(core.getSettings().uxCompactRows, false);
+        assert.equal(core.getSettings().uxCompactShelfRows, true);
 
         clickElement(b1View.render(b1Cx), "set-nav-automation");
         const auto1HostIds = collectIds(b1View.render(b1Cx));
@@ -1355,10 +1360,23 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       assert.ok(collectIds(tree).includes("set-boring"), "27: common sidebar rows stay open");
       clickElement(tree, "set-card-visual-density-toggle");
       assert.notEqual(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold opens");
+      const density = () => [core.getSettings().uxCompactRows, core.getSettings().uxCompactShelfRows];
+      assert.deepEqual(density(), [false, true]);
+      clickElement(render(), "set-ux-cmp-shelf");
+      assert.deepEqual(density(), [false, false]);
+      clickElement(render(), "set-ux-cmp");
+      assert.deepEqual(density(), [true, false]);
+      clickElement(render(), "set-ux-cmp-shelf-reset");
+      assert.deepEqual(density(), [true, true]);
+      clickElement(render(), "set-ux-cmp-reset");
+      assert.deepEqual(density(), [false, true]);
       clickElement(render(), "set-card-visual-density-toggle");
       assert.equal(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold closes again");
 
       // English alias, and a Korean word whatever the UI locale is.
+      const matches = text(search("compact"));
+      assert.ok(matches.includes(core.t("settings.cmpTitle")));
+      assert.ok(matches.includes(core.t("settings.cmpShelfTitle")));
       tree = search("dark");
       assert.ok(collectIds(tree).includes("set-search-result-0"), "27: alias ‘dark’ finds a setting");
       assert.ok(text(tree).includes(core.t("settings.appearanceTitle")), "27: ‘dark’ lists the color theme");
