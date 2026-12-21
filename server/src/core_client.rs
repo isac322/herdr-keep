@@ -5218,6 +5218,10 @@ mod tests {
         let doc_srv = Arc::clone(&doc_state);
         let (doc_push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = doc_push_tx.clone();
+        let doc_subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let doc_subscribed_srv = Arc::clone(&doc_subscribed);
+        let doc_get_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let doc_get_done_srv = Arc::clone(&doc_get_done);
         let sub_ready = Arc::new(tokio::sync::Notify::new());
         let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
@@ -5225,6 +5229,8 @@ mod tests {
             while let Ok(stream) = listener.accept().await {
                 let doc_c = Arc::clone(&doc_srv);
                 let mut push_rx = push_srv.subscribe();
+                let doc_subscribed_c = Arc::clone(&doc_subscribed_srv);
+                let doc_get_done_c = Arc::clone(&doc_get_done_srv);
                 let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
@@ -5248,20 +5254,22 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                                let mut did_subscribe = false;
+                                let mut did_doc_subscribe = false;
+                                let mut did_doc_get = false;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-cold", "name": "cold" } } }),
                                     "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
                                     "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_subscribe = req
+                                        did_doc_subscribe = req
                                             .pointer("/params/docs")
                                             .and_then(|v| v.as_array())
                                             .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
                                     }
                                     "doc.get" => {
+                                        did_doc_get = true;
                                         if let Some((ref val, ver)) = *doc_c.lock().unwrap() {
                                             json!({ "jsonrpc": "2.0", "id": id, "result": { "value": val, "version": ver } })
                                         } else {
@@ -5274,7 +5282,16 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
-                                if did_subscribe {
+                                if did_doc_subscribe {
+                                    doc_subscribed_c.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                if did_doc_get {
+                                    doc_get_done_c.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                if (did_doc_subscribe || did_doc_get)
+                                    && doc_subscribed_c.load(std::sync::atomic::Ordering::Acquire)
+                                    && doc_get_done_c.load(std::sync::atomic::Ordering::Acquire)
+                                {
                                     sub_ready_c.notify_waiters();
                                 }
                             }
@@ -5291,14 +5308,19 @@ mod tests {
 
         let client = CoreClient::new(sock_path);
         let _ = client.refresh_all().await;
+        // Clear the flag from refresh_all()'s doc.get so sub_ready fires only after
+        // run_doc_subscription finishes BOTH events.subscribe({"docs":["herdr-app"]})
+        // AND its own initial doc.get(-32004).
+        doc_get_done.store(false, std::sync::atomic::Ordering::Release);
         let sub_notified = sub_ready.notified();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
 
-        // Wait deterministically until the mock server completes events.subscribe while doc is still missing.
         tokio::time::timeout(Duration::from_secs(5), sub_notified)
             .await
-            .expect("doc subscription did not complete events.subscribe within 5s");
+            .expect(
+                "doc subscription did not complete events.subscribe + initial doc.get within 5s",
+            );
         assert!(client.snapshot().await.doc_loaded);
         assert!(client.snapshot().await.spaces.is_empty());
 
@@ -6063,6 +6085,10 @@ mod tests {
         let calls_srv = Arc::clone(&doc_get_calls);
         let (push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = push_tx.clone();
+        let doc_subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let doc_subscribed_srv = Arc::clone(&doc_subscribed);
+        let initial_doc_get_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let initial_doc_get_done_srv = Arc::clone(&initial_doc_get_done);
         let sub_ready = Arc::new(tokio::sync::Notify::new());
         let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
@@ -6070,6 +6096,8 @@ mod tests {
             while let Ok(stream) = listener.accept().await {
                 let calls_c = Arc::clone(&calls_srv);
                 let mut push_rx = push_srv.subscribe();
+                let doc_subscribed_c = Arc::clone(&doc_subscribed_srv);
+                let initial_doc_get_done_c = Arc::clone(&initial_doc_get_done_srv);
                 let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
@@ -6092,12 +6120,13 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                                let mut did_subscribe = false;
+                                let mut did_doc_subscribe = false;
+                                let mut did_initial_doc_get = false;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-miss" } } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_subscribe = req
+                                        did_doc_subscribe = req
                                             .pointer("/params/docs")
                                             .and_then(|v| v.as_array())
                                             .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
@@ -6106,6 +6135,7 @@ mod tests {
                                     "doc.get" => {
                                         let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         if n == 0 {
+                                            did_initial_doc_get = true;
                                             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": "doc not found" } })
                                         } else if n == 1 {
                                             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "transient error" } })
@@ -6126,7 +6156,16 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
-                                if did_subscribe {
+                                if did_doc_subscribe {
+                                    doc_subscribed_c.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                if did_initial_doc_get {
+                                    initial_doc_get_done_c.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                if (did_doc_subscribe || did_initial_doc_get)
+                                    && doc_subscribed_c.load(std::sync::atomic::Ordering::Acquire)
+                                    && initial_doc_get_done_c.load(std::sync::atomic::Ordering::Acquire)
+                                {
                                     sub_ready_c.notify_waiters();
                                 }
                             }
@@ -6147,7 +6186,9 @@ mod tests {
         client.spawn_listeners(stop_rx);
         tokio::time::timeout(Duration::from_secs(5), sub_notified)
             .await
-            .expect("doc subscription did not complete events.subscribe within 5s");
+            .expect(
+                "doc subscription did not complete events.subscribe + initial doc.get within 5s",
+            );
 
         // Emit event-wrapped missed (as herdr-core can send inside method="event").
         let _ = push_tx.send(format!(
