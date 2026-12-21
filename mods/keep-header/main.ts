@@ -978,7 +978,7 @@ export default class KeepHeader extends View {
             .child(div().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
             .child(
               flexTruncateText(ft.name, {
-                size: UI.fsMeta,
+                size: UI.fsSub,
                 weight: isActiveFile ? "semibold" : "medium",
                 color: isActiveFile ? c.fg : c.muted,
                 flex: false,
@@ -1036,7 +1036,7 @@ export default class KeepHeader extends View {
             h: 28,
             px: 6,
             gap: 4,
-            textSize: UI.fsBody,
+            textSize: UI.fsSub,
             trailing: [
               zedIconBtn(c, {
                 id: "hdr-rename-ok",
@@ -1114,7 +1114,7 @@ export default class KeepHeader extends View {
               )
               .child(
                 flexTruncateText(info.title, {
-                  size: UI.fsBody,
+                  size: UI.fsSub,
                   weight: mainTabActive ? "semibold" : "medium",
                   color: mainTabActive ? c.fg : c.muted,
                   flex: false,
@@ -1293,7 +1293,7 @@ export default class KeepHeader extends View {
                                     .child(div().w(6).h(6).rounded_full().bg(dotCol))
                                     .child(
                                       flexTruncateText(ch.name || ch.address, {
-                                        size: UI.fsMeta,
+                                        size: UI.fsSub,
                                         weight: active ? "semibold" : "medium",
                                         color: active ? c.fg : c.muted,
                                         flex: false,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -1460,6 +1460,21 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(wideTree, "hdr-thread-agent")?.node, "main tab keeps agent icon");
     assert.ok(findById(wideTree, "hdr-subtab-0")?.node, "sub-agent tab renders in header left rail");
     assert.ok(findById(wideTree, "hdr-filetab-0")?.node, "unsplit file tab renders in header left rail");
+    const tabTextSizes = (id) => {
+      const out = [];
+      walkTree(findById(wideTree, id).node, (n) => {
+        const sz = nodeProps(n)?.text_size;
+        if (typeof sz === "number" && nodeChildren(n).some((c) => typeof c === "string")) out.push(sz);
+      });
+      return out;
+    };
+    assert.deepEqual(tabTextSizes("hdr-thread-title-btn"), [core.UI.fsSub], "main session tab uses fsSub");
+    assert.deepEqual(tabTextSizes("hdr-subtab-0"), [core.UI.fsSub], "sub-agent tab uses fsSub");
+    assert.deepEqual(
+      tabTextSizes("hdr-filetab-0"),
+      [core.UI.fsMicro, core.UI.fsSub],
+      "file tab uses fsMicro ext badge and fsSub label"
+    );
     assert.equal(core.getHeaderSubtabsMode(), "header");
 
     // Split file tab -> moves to right-stacked header split rail, unsplit returns to left rail
