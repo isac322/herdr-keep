@@ -3622,6 +3622,8 @@ const FOCUS_RETAIN_TTL_MS = 8000;
 const FOCUS_VANISH_WINDOW_MS = 4000;
 const FOCUS_VANISH_HOLD_MS = 1200;
 const USER_SELECT_GRACE_MS = 1500;
+const NEW_TAB_GRACE_MS = 5000;
+const SEEN_TABS_CAP = 512;
 const FOCUS_SELECT_THROTTLE_MS = 80;
 const FOCUS_MAX_ATTEMPTS = 8;
 
@@ -3666,12 +3668,88 @@ function collectSpaceTabIds(allSpaces: any[]): string[] {
   return out;
 }
 
-function sameStringArray(a: unknown, b: string[]): boolean {
-  if (!Array.isArray(a) || a.length !== b.length) return false;
-  for (let i = 0; i < b.length; i++) {
-    if (a[i] !== b[i]) return false;
+function updateSeenAndNewTabs(
+  prev: Record<string, any> | null,
+  curTabIds: string[],
+  now: number
+): {
+  seenTabs: Record<string, true>;
+  recentNewTabs: Record<string, number>;
+  hasSeenBaseline: boolean;
+  changed: boolean;
+} {
+  const prevSeen = prev?.seenTabs && typeof prev.seenTabs === "object" ? (prev.seenTabs as Record<string, true>) : {};
+  const hasBaseline = Boolean(prev?.hasSeenBaseline) || Object.keys(prevSeen).length > 0;
+  const prevRecent =
+    prev?.recentNewTabs && typeof prev.recentNewTabs === "object" ? (prev.recentNewTabs as Record<string, number>) : {};
+
+  let recentNewTabs: Record<string, number> = prevRecent;
+  let recentChanged = false;
+  for (const [id, ts] of Object.entries(prevRecent)) {
+    if (!(typeof ts === "number" && now - ts <= NEW_TAB_GRACE_MS)) {
+      if (!recentChanged) {
+        recentNewTabs = {};
+        for (const [k, v] of Object.entries(prevRecent)) {
+          if (typeof v === "number" && now - v <= NEW_TAB_GRACE_MS) recentNewTabs[k] = v;
+        }
+        recentChanged = true;
+      }
+      break;
+    }
   }
-  return true;
+
+  let seenTabs: Record<string, true> = prevSeen;
+  let seenChanged = false;
+  if (curTabIds.length > 0) {
+    for (const id of curTabIds) {
+      if (!seenTabs[id]) {
+        if (!seenChanged) {
+          seenTabs = { ...prevSeen };
+          seenChanged = true;
+        }
+        seenTabs[id] = true;
+        if (hasBaseline) {
+          if (!recentChanged) {
+            recentNewTabs = { ...recentNewTabs };
+            recentChanged = true;
+          }
+          recentNewTabs[id] = now;
+        }
+      }
+    }
+    if (seenChanged) {
+      const keys = Object.keys(seenTabs);
+      if (keys.length > SEEN_TABS_CAP) {
+        const keep = new Set<string>(curTabIds);
+        for (const id of Object.keys(recentNewTabs)) keep.add(id);
+        let toDrop = keys.length - SEEN_TABS_CAP;
+        const trimmed: Record<string, true> = {};
+        for (const id of keys) {
+          if (toDrop > 0 && !keep.has(id)) {
+            toDrop--;
+            continue;
+          }
+          trimmed[id] = true;
+        }
+        seenTabs = trimmed;
+      }
+    }
+  }
+
+  const hasSeenBaseline = hasBaseline || curTabIds.length > 0;
+  const changed = seenChanged || recentChanged || hasSeenBaseline !== Boolean(prev?.hasSeenBaseline);
+  return { seenTabs, recentNewTabs, hasSeenBaseline, changed };
+}
+
+function isRecentlyCreatedTab(
+  tabId: string | null | undefined,
+  track: Record<string, any> | null,
+  now = Date.now(),
+  minCreatedAt = 0
+): boolean {
+  if (!tabId) return false;
+  const createdAt = Number(track?.recentNewTabs?.[tabId] || 0);
+  return createdAt > 0 && now - createdAt <= NEW_TAB_GRACE_MS && createdAt >= minCreatedAt;
 }
 
 function isRawSessionUnloaded(
@@ -3721,21 +3799,24 @@ export function trackObservedFocus(
   const curTabIds = collectSpaceTabIds(allSpaces);
   const prev = (shared("keep.focusTrack") as Record<string, any> | null) || null;
   const now = Date.now();
+  const {
+    seenTabs,
+    recentNewTabs,
+    hasSeenBaseline,
+    changed: tabRegistryChanged,
+  } = updateSeenAndNewTabs(prev, curTabIds, now);
   if (prev && prev.currentTab === curTab) {
     const prevWasDormant = Boolean(prev.currentTabHasDormant);
     const prevHadLiveTerm = Boolean(prev.currentTabHadLiveTerm);
-    if (
-      prevWasDormant !== curTabHasDormant ||
-      prevHadLiveTerm !== curTabHasLiveTerm ||
-      !sameStringArray(prev.knownTabIds, curTabIds)
-    ) {
+    if (prevWasDormant !== curTabHasDormant || prevHadLiveTerm !== curTabHasLiveTerm || tabRegistryChanged) {
       const updated = {
         ...prev,
         currentTabHasDormant: curTabHasDormant,
         currentTabHadLiveTerm: curTabHasLiveTerm,
         currentTabDormantSince: curTabHasDormant ? (!prevWasDormant ? now : (prev.currentTabDormantSince ?? 0)) : null,
-        knownTabIds: curTabIds,
-        curTabIsNew: false,
+        seenTabs,
+        recentNewTabs,
+        hasSeenBaseline,
       };
       setShared("keep.focusTrack", updated);
       return updated;
@@ -3751,17 +3832,8 @@ export function trackObservedFocus(
   const prevTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, prevTab);
   const prevWasDormant = Boolean(prev?.currentTabHasDormant);
   const prevHadLiveTerm = Boolean(prev?.currentTabHadLiveTerm);
-  const prevDormantSince = Number(prev?.currentTabDormantSince || 0);
-  const curTabIsNew = Boolean(
-    curTab && Array.isArray(prev?.knownTabIds) && prev.knownTabIds.length > 0 && !prev.knownTabIds.includes(curTab)
-  );
-  const prevTabLostLiveTermWhileDormant = Boolean(
-    prevTabHasDormant &&
-      prevHadLiveTerm &&
-      !prevTabHasLiveTerm &&
-      prevDormantSince > 0 &&
-      now - prevDormantSince < FOCUS_VANISH_HOLD_MS
-  );
+  const curTabIsNew = Boolean(curTab && recentNewTabs[curTab] && now - recentNewTabs[curTab] <= NEW_TAB_GRACE_MS);
+  const prevTabLostLiveTermWhileDormant = Boolean(prevTabHasDormant && prevHadLiveTerm && !prevTabHasLiveTerm);
   const prevTabBecameDormant = Boolean(
     prevTab &&
       prevTabHasDormant &&
@@ -3796,8 +3868,9 @@ export function trackObservedFocus(
       currentTabHasDormant: curTabHasDormant,
       currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
-      knownTabIds: curTabIds,
-      curTabIsNew,
+      seenTabs,
+      recentNewTabs,
+      hasSeenBaseline,
       prevTab: prev.prevTab,
       prevTabVanished: true,
       prevTabTransitionKind: prev.prevTabTransitionKind || "vanished",
@@ -3810,8 +3883,9 @@ export function trackObservedFocus(
       currentTabHasDormant: curTabHasDormant,
       currentTabHadLiveTerm: curTabHasLiveTerm,
       currentTabDormantSince: curTabHasDormant ? 0 : null,
-      knownTabIds: curTabIds,
-      curTabIsNew,
+      seenTabs,
+      recentNewTabs,
+      hasSeenBaseline,
       prevTab,
       prevTabVanished,
       prevTabTransitionKind,
@@ -3863,6 +3937,16 @@ function shouldRetainFocusForTransition(
   }
   if (track?.prevTab === tabId && track.prevTabVanished && now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS) {
     if (isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now)) {
+      return false;
+    }
+    if (
+      isRecentlyCreatedTab(
+        activeFocused?.tab,
+        track,
+        now,
+        Math.max(Number(track?.prevTabEnteredAt || 0), Number(track?.changedAt || 0) - USER_SELECT_GRACE_MS)
+      )
+    ) {
       return false;
     }
     if (
@@ -3934,7 +4018,16 @@ export function reconcileFocusRetain(
       now - (lastUserSel.at || 0) < 5000 &&
       (lastUserSel.at || 0) >= Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
   );
-  const switchedToNewTab = Boolean(track?.curTabIsNew && activeFocused?.tab && activeFocused.tab !== retain.tabId);
+  const switchedToNewTab = Boolean(
+    activeFocused?.tab &&
+      activeFocused.tab !== retain.tabId &&
+      isRecentlyCreatedTab(
+        activeFocused.tab,
+        track,
+        now,
+        Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
+      )
+  );
   const maxed = (retain.attempts || 0) >= FOCUS_MAX_ATTEMPTS;
   if (expired || deleted || userSelectedElsewhere || switchedToNewTab || maxed) {
     setShared("keep.focusRetain", null);
