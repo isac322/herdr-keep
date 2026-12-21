@@ -2279,17 +2279,6 @@ export async function refreshLocalHostLabel(): Promise<string> {
   return finalLabel || t("common.thisComputer");
 }
 
-export function isTwoLineCard(item: ResolvedSession | null | undefined): boolean {
-  if (!item) return true;
-  const hasBranch = Boolean(item.branch);
-  const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
-  const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
-  const hasDiff = Boolean(hasPr && ((item.pr?.additions || 0) > 0 || (item.pr?.deletions || 0) > 0));
-  const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
-  const hasChildren = (item.children?.total || 0) > 0;
-  return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms && !hasChildren;
-}
-
 export function syncAgentOrder(addresses: string[] | null | undefined): void {
   if (!Array.isArray(addresses)) return;
   const clean = addresses.filter((a) => typeof a === "string" && a.length > 0);
@@ -10085,6 +10074,7 @@ export async function fetchGitDiff(
 ): Promise<{
   cwd: string;
   repoRoot: string | null;
+  repoPrefix?: string;
   statusLines: any[];
   diffLines: any[];
   truncated: boolean;
@@ -10100,6 +10090,7 @@ export async function fetchGitDiff(
       return {
         cwd: res.cwd || target,
         repoRoot: res.repoRoot || null,
+        repoPrefix: typeof res.repoPrefix === "string" ? res.repoPrefix : undefined,
         statusLines: Array.isArray(res.statusLines) ? res.statusLines : [],
         diffLines: Array.isArray(res.diffLines) ? res.diffLines : [],
         truncated: Boolean(res.truncated),
@@ -12854,7 +12845,6 @@ export function resolveSessionView(
     attentionSource: session.primaryAttention?.source || "none",
     detachedFromTab: session.detachedFromTab ?? null,
   };
-  baseItem.twoLine = isTwoLineCard(baseItem);
   return baseItem;
 }
 

@@ -1322,4 +1322,124 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       }
     }
   });
+
+  test("27: settings search across tabs (EN/KO), result navigation, folds, keyboard & 640px", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, mountView, core, collectIds, collectText, findById, clickElement, pressKey, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS });
+    const { view, cx } = mountView("keep-settings", { tab: "display" });
+    const overlayId = host.props.overlay;
+    const render = () => view.render(cx);
+    const search = (q) => {
+      view.searchInput.set_value(q);
+      return render();
+    };
+    const text = (tree) => collectText(tree).join("\n");
+    try {
+      await flushAsync();
+
+      // The field is in the dialog head on every tab.
+      for (const tab of ["display", "automation", "storage", "system"]) {
+        clickElement(render(), `set-nav-${tab}`);
+        assert.ok(collectIds(render()).includes("set-search"), `27: ${tab} tab shows the search field`);
+      }
+      clickElement(render(), "set-nav-display");
+
+      // Advanced cards fold to a summary while every value is default; the fold is reversible.
+      let tree = render();
+      assert.equal(nodeProps(findById(tree, "set-card-visual-density-body").node)?.h, 0, "27: density folded");
+      assert.equal(nodeProps(findById(tree, "set-card-terminal-safety-body").node)?.h, 0, "27: safety folded");
+      assert.ok(text(tree).includes(core.t("settings.sumAllDefault")), "27: folded card summarises its values");
+      assert.ok(collectIds(tree).includes("set-boring"), "27: common sidebar rows stay open");
+      clickElement(tree, "set-card-visual-density-toggle");
+      assert.notEqual(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold opens");
+      clickElement(render(), "set-card-visual-density-toggle");
+      assert.equal(nodeProps(findById(render(), "set-card-visual-density-body").node)?.h, 0, "27: fold closes again");
+
+      // English alias, and a Korean word whatever the UI locale is.
+      tree = search("dark");
+      assert.ok(collectIds(tree).includes("set-search-result-0"), "27: alias ‘dark’ finds a setting");
+      assert.ok(text(tree).includes(core.t("settings.appearanceTitle")), "27: ‘dark’ lists the color theme");
+      assert.equal(collectIds(tree).includes("set-body-scroll-display"), false, "27: results replace the tab body");
+
+      tree = search("메모리");
+      assert.ok(text(tree).includes(core.t("settings.lcSleepTitle")), "27: Korean query finds a lifecycle setting");
+      clickElement(tree, "set-search-result-0");
+      assert.equal(view.searchInput.value(), "", "27: opening a result clears the query");
+      assert.equal(view.tab, "automation", "27: result opens its tab");
+      assert.equal(view._lcSel, "sleep", "27: result selects the lifecycle edge that holds it");
+      assert.equal(view._flash, "set-mem-unload", "27: the opened row is marked");
+      tree = render();
+      assert.ok(collectIds(tree).includes("set-mem-unload-row"), "27: the setting row is on screen");
+      // The lifecycle tab edits the Fleet Common scope here (no machine picked), as in test 24.
+      const unloadBefore = Boolean(core.getFleetSettings().unloadSettledWhenIdle);
+      clickElement(tree, "set-mem-unload");
+      assert.equal(Boolean(core.getFleetSettings().unloadSettledWhenIdle), !unloadBefore, "27: the real control works");
+
+      // A setting inside a folded card: Enter opens it, unfolds the card and scrolls it in.
+      tree = search("before deleting");
+      pressKey(tree, "set-search", "enter");
+      assert.equal(view.tab, "display", "27: Enter opens the first result");
+      assert.equal(view._flash, "set-cdel", "27: Enter lands on ‘Before deleting’");
+      tree = render();
+      assert.notEqual(nodeProps(findById(tree, "set-card-terminal-safety-body").node)?.h, 0, "27: its card unfolds");
+      assert.ok(view.tabScrolls.display.scrollToCalls.includes(4), "27: the card is scrolled into view");
+      const delBefore = core.getSettings().confirmThreadDelete !== false;
+      clickElement(tree, "set-cdel");
+      assert.equal(core.getSettings().confirmThreadDelete !== false, !delBefore, "27: the unfolded control works");
+
+      // Inner fold on the system tab.
+      tree = search("gitignored");
+      clickElement(tree, "set-search-result-0");
+      assert.equal(view.tab, "system", "27: handoff result opens the system tab");
+      assert.equal(view._open["set-ho-adv"], true, "27: the advanced handoff options unfold");
+      assert.ok(collectIds(render()).includes("set-ho-gitignored-row"), "27: the gitignored row renders");
+
+      // Keyboard: arrows move and wrap, Esc clears before it closes.
+      tree = search("sidebar");
+      assert.ok(collectIds(tree).includes("set-search-result-1"), "27: broad query lists several results");
+      pressKey(tree, "set-search", "down");
+      assert.equal(view._searchSel, 1, "27: ↓ moves down");
+      pressKey(render(), "set-search", "up");
+      pressKey(render(), "set-search", "up");
+      assert.ok(view._searchSel > 1, "27: ↑ from the first result wraps to the last");
+      assert.equal(view.searchScroll.scrollToCalls.at(-1), view._searchSel, "27: the selection scrolls into view");
+      assert.ok(text(render()).includes(core.t("settings.searchKeys")), "27: wide dialog shows the key hint");
+      pressKey(render(), "set-search", "escape");
+      assert.equal(view.searchInput.value(), "", "27: Esc in the field clears the query");
+      search("sidebar");
+      pressKey(render(), "keep-settings-card-wrap", "escape");
+      assert.equal(view.searchInput.value(), "", "27: dialog Esc clears a query first");
+      assert.equal(host.closedOverlays.includes(overlayId), false, "27: …and keeps the dialog open");
+
+      // Empty state.
+      tree = search("zzqx");
+      assert.ok(collectIds(tree).includes("set-search-empty"), "27: no match shows the empty state");
+      assert.ok(text(tree).includes(core.t("settings.searchEmpty", { q: "zzqx" })), "27: empty state names the query");
+
+      // Picking a tab while searching shows that tab.
+      tree = search("sidebar");
+      clickElement(tree, "set-nav-storage");
+      assert.equal(view.searchInput.value(), "", "27: tab click clears the query");
+      assert.ok(collectIds(render()).includes("set-body-scroll-storage"), "27: storage tab is back");
+
+      // 640px window: the field stays, the key hint goes.
+      host.gpuiWindow = { viewport_size: () => ({ width: 640, height: 700 }) };
+      try {
+        tree = search("sidebar");
+        assert.ok(collectIds(tree).includes("set-search"), "27: 640px keeps the search field");
+        assert.ok(collectIds(tree).includes("set-search-result-0"), "27: 640px lists results");
+        assert.equal(text(tree).includes(core.t("settings.searchKeys")), false, "27: 640px drops the key hint");
+      } finally {
+        host.gpuiWindow = undefined;
+      }
+      view.searchInput.set_value("");
+      console.log("PASS (27): settings search, folds, keyboard & narrow layout");
+    } finally {
+      view.close?.();
+      core.updateSettings({ ...core.DEFAULT_SETTINGS });
+    }
+  });
 });

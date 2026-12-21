@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeId, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -11,6 +11,46 @@ afterEach(() => {
 });
 
 describe("Sidebar core interactions & sort/regression guards", () => {
+  test("Keyboard search keeps the highlighted match visible and submits that thread", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      view.search.focus();
+      view.search.set_value("alpha");
+      view.search.emit("change", {}, cx);
+      const first = view.render(cx);
+      const rows = drv.collectIds(first).filter((id) => id.startsWith("th-item-"));
+      assert.ok(rows.length >= 2);
+      const firstBg = nodeProps(drv.findById(first, rows[0]).node).bg;
+      drv.pressKey(first, "sb-search-wrap", "down");
+      const next = view.render(cx);
+      assert.equal(nodeProps(drv.findById(next, rows[1]).node).bg, firstBg);
+      assert.notEqual(nodeProps(drv.findById(next, rows[0]).node).bg, firstBg);
+      const list = drv.findById(next, "sb-top-scroll").node;
+      const index = view.topScroll.scrollToCalls.at(-1);
+      assert.equal(nodeId(nodeChildren(list)[index]), rows[1]);
+      assert.ok(
+        nodeChildren(list).every((child) => "flex_none" in nodeProps(child)),
+        "Scroll targets keep their row heights"
+      );
+      drv.pressKey(next, "sb-search-wrap", "up");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "up");
+      assert.equal(
+        nodeId(nodeChildren(list)[view.topScroll.scrollToCalls.at(-1)]),
+        rows.at(-1),
+        "Up from the first result reveals the last result"
+      );
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
+      drv.pressKey(view.render(cx), "sb-search-wrap", "down");
+      view.search.emit("submit", {}, cx);
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === rows[1].slice("th-item-".length)));
+    } finally {
+      view.close();
+    }
+  });
+
   test("An empty workspace offers project setup and a scratch thread, not an empty search", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -263,8 +303,27 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       clickElement(getTree(), "sec-hdr-working");
       assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working expands Working shelf");
 
-      // Automatic 3-line (84px for branch/PR/scratch+machine) vs 2-line (62px for bare non-git row) at 13px UI scale
-      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, 84, "Git/PR thread uses 84px 3-line card");
+      const firstCard = findById(getTree(), "th-item-tb1").node;
+      const firstText = drv.collectText(firstCard);
+      assert.ok(firstText[0].includes("Active"), "The task title leads, ahead of the project name");
+      const activeH = nodeProps(firstCard).h;
+      const title = findById(firstCard, "ra-title-tb1").node;
+      assert.ok(nodeProps(title).text_size > core.UI.fsBody, "The session title is larger than the metadata");
+      assert.equal(nodeProps(title).line_height, "22px", "GPUI treats numeric line heights as font multipliers");
+      assert.equal(activeH, 88);
+      const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
+      const original = tab.name;
+      const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
+      tab.name = "테스트 제목 ".repeat(12);
+      view.viewW = 240;
+      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
+      assert.deepEqual(
+        [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
+        slotsBefore,
+        "Renaming and narrowing never push another row down"
+      );
+      tab.name = original;
+      view.viewW = 312;
       const prevSpaces = [...host.spaces];
       const prevPanes = [...host.panes];
       const prevTerms = [...host.terminals];
@@ -287,8 +346,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
       assert.equal(
         nodeProps(findById(getTree(), "th-item-tb-2l").node).h,
-        62,
-        "Bare non-git/non-scratch thread auto-switches to 62px 2-line card"
+        activeH,
+        "Bare non-git and metadata-rich threads have the same height"
       );
       host.spaces = prevSpaces;
       host.panes = prevPanes;
@@ -390,7 +449,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const defSnzBody = findById(defBotTree, "sb-shelf-body-snoozed").node;
       const defSetBody = findById(defBotTree, "sb-shelf-body-settled").node;
       assert.equal(nodeProps(defBot)?.h, undefined, "sb-bottom-shelves auto-sizes for 1:1 lockstep motion");
-      assert.equal(nodeProps(defWorkBody)?.h, 84, "sb-shelf-body-working hugs exact 84px height");
+      const workingH = nodeProps(findById(defWorkBody, "th-item-tb2").node).h;
+      assert.equal(nodeProps(defWorkBody)?.h, workingH, "Working shelf hugs its only row");
       assert.equal(nodeProps(defSnzBody)?.h, 0, "Collapsed sb-shelf-body-snoozed stays mounted at h=0");
       assert.equal(nodeProps(defSetBody)?.h, 0, "Collapsed sb-shelf-body-settled stays mounted at h=0");
       assert.equal(
@@ -399,19 +459,22 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
       );
       {
-        // At zoom 1.1 the 84px row lays out 92 window px tall, not 92.4: a fitting shelf takes the
-        // measured height so its edge rounds to the row's edge instead of leaving a hairline.
+        // A fitting shelf follows the measured edge rather than leaving a fractional hairline.
+        const physical = Math.round(workingH * 1.1);
         const savedZoom = host.settings.zoom;
         host.settings.zoom = 1.1;
         try {
           const content = findById(defBotTree, "sb-shelf-content-working").node;
-          nodeHandler(content, "size_change")({ width: 230, height: 92 }, cx);
+          nodeHandler(content, "size_change")({ width: 230, height: physical }, cx);
           const measuredBody = findById(getTree(), "sb-shelf-body-working").node;
-          assert.ok(Math.abs(nodeProps(measuredBody)?.h - 92 / 1.1) < 1e-9, "fitting shelf takes its measured height");
+          assert.ok(
+            Math.abs(nodeProps(measuredBody)?.h - physical / 1.1) < 1e-9,
+            "fitting shelf takes its measured height"
+          );
         } finally {
           host.settings.zoom = savedZoom;
           nodeHandler(findById(getTree(), "sb-shelf-content-working").node, "size_change")(
-            { width: 230, height: 84 },
+            { width: 230, height: workingH },
             cx
           );
         }
@@ -427,7 +490,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       clickElement(getTree(), "sec-hdr-working");
       assert.equal(
         nodeProps(findById(getTree(), "sb-shelf-body-working").node)?.h,
-        84,
+        workingH,
         "reopened shelf opens to its rows, not the empty height it had while shut"
       );
       clickElement(getTree(), "sec-hdr-working");
@@ -440,7 +503,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const addedThreadIds = [];
       try {
         const now = Date.now();
-        // Add 5 more Working threads (6 total -> 504px)
+        // Add five more Working threads.
         for (let i = 2; i <= 6; i++) {
           const tid = `tb-work-${i}`;
           const pid = `p-work-${i}`;
@@ -478,7 +541,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             });
           });
         }
-        // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
+        // Add eleven more Settled threads to exercise the show-more limit.
         for (let i = 2; i <= 12; i++) {
           const tid = `tb-set-${i}`;
           const pid = `p-set-${i}`;
@@ -525,7 +588,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           (nodeProps(expSetBody)?.h || 0);
         assert.equal(
           expTotalH,
-          900 - core.UI.barH - core.UI.statusH - 84,
+          900 - core.UI.barH - core.UI.statusH - activeH,
           "Uncapped expanded bottom shelves take the space left under the head, footer and one card at a 900px viewport"
         );
         assert.equal(
@@ -535,20 +598,22 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         );
         assert.equal(
           nodeProps(expSnzBody)?.h,
-          38,
-          "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar"
+          activeH,
+          "One snoozed row occupies the same space as a visible active row"
         );
         assert.equal(
           "overflow_y_scrollbar" in (nodeProps(expSnzBody) || {}),
           false,
           "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
         );
-        assert.equal(nodeProps(expWorkBody)?.h, 415, "Weighted water-filling gives 84px Working shelf 415px");
+        assert.ok(
+          Math.abs(nodeProps(expWorkBody).h - nodeProps(expSetBody).h) <= 1,
+          "Expanded shelves split the remaining space evenly"
+        );
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expWorkBody) || {}),
           "sb-shelf-body-working enables independent vertical scrollbar"
         );
-        assert.equal(nodeProps(expSetBody)?.h, 187, "Weighted water-filling gives 38px Settled shelf 187px");
         assert.ok(
           "overflow_y_scrollbar" in (nodeProps(expSetBody) || {}),
           "sb-shelf-body-settled enables independent vertical scrollbar"
@@ -1092,7 +1157,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       scopeTimers.pop().fn();
       assert.equal(firedClosed, false, "Pending scope timer must never fire after view.close()");
 
-      // 3) keep-sidebar narrow width hides sb-footer-keys, wide shows it, By-Project honors projectFilter & uxGroupAttention, 3L 84px scratch preserved
+      // Narrow footer, project filter, attention grouping and scratch machine context.
       seedWorkspace();
       const { view: sbNarrowView, cx: sbNarrowCx } = mountView("keep-sidebar");
       sbNarrowView.viewW = 252;
@@ -1104,14 +1169,6 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(
         collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
         "Wide 320px sidebar renders sb-footer-keys"
-      );
-      assert.equal(
-        sbNarrowView.cardRowHeight(
-          { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
-          core.getSettings()
-        ),
-        84,
-        "Local scratch card keeps 3-line 84px height"
       );
 
       core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });

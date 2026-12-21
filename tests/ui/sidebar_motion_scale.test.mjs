@@ -91,7 +91,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         getTree();
         pending.length = 0;
 
-        // Background: the snooze ends on its own -> the row arrives in Needs attention without flying.
+        // An automatic wake travels from the shelf header to the same landing point as a manual wake.
         core.mutateState((d) => {
           d.sessions.tb4 = patchSessionView(d.sessions.tb4, {
             shelf: "active",
@@ -102,53 +102,32 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         let tree = getTree();
         const landingStart = findById(tree, "sb-pos-tb4").node;
         assert.equal(nodeProps(landingStart)?.opacity, 0, "Woken row starts transparent");
-        // GPUI adopts the first value of a newly declared transition, so the fade must exist from step 0.
-        assert.ok(
-          nodeProps(landingStart)?.transitions?.some((tr) => tr[0] === "opacity"),
-          "Arrival declares its fade on the first frame"
-        );
-        assert.equal(
-          nodeHandler(findById(landingStart, "th-item-tb4").node, "click"),
-          undefined,
-          "Row is not clickable while it is still invisible"
-        );
-        const startTint = idsWith(tree, "sb-tint-tb4-");
-        assert.ok(
-          nodeProps(findById(tree, startTint[0]).node)?.transitions?.some((tr) => tr[0] === "opacity"),
-          "Tint declares its fade on the first frame"
-        );
-        assert.deepEqual(idsWith(tree, "sb-fly-"), [], "Background change does not fly the row");
+        const [wakeId] = idsWith(tree, "sb-fly-tb4-");
+        const wakeStart = nodeProps(findById(tree, wakeId).node).top;
         const M = core.SIDEBAR_MOTION;
         fireUpTo(M.armMs);
         tree = getTree();
         assert.equal(
           nodeProps(findById(tree, "sb-pos-tb4").node)?.opacity,
           0,
-          "Row stays hidden while the ghost leaves"
+          "The actual row stays hidden until the overlay lands"
         );
         assert.equal(
           nodeHandler(findById(tree, "th-item-tb4").node, "click"),
           undefined,
           "Arriving row stays inert until its fade starts"
         );
-        const tintIds = idsWith(tree, "sb-tint-tb4-");
-        assert.equal(tintIds.length, 1, "Arrival tints the row in its new state color");
-        assert.equal(nodeProps(findById(tree, tintIds[0]).node)?.opacity, 0, "Tint fades out");
-        fireUpTo(M.armMs + M.landFadeDelayMs);
+        const waking = nodeProps(findById(tree, wakeId).node);
+        assert.ok(waking.top < wakeStart);
+        const travel = waking.transitions.find(([name]) => name === "top")[1];
+        fireUpTo(M.flightMs);
         tree = getTree();
-        const arrived = findById(tree, "sb-pos-tb4").node;
-        assert.equal(nodeProps(arrived)?.opacity, 1, "Woken row fades in at its new place");
-        const arrivalFade = nodeProps(arrived)?.transitions?.find((tr) => tr[0] === "opacity")?.[1];
-        assert.ok(arrivalFade && !arrivalFade.delay, "Arrival fade starts in this frame, with no native delay");
-        assert.equal(
-          typeof nodeHandler(findById(tree, "th-item-tb4").node, "click"),
-          "function",
-          "Arriving row takes clicks from the frame that starts its fade"
-        );
+        assert.equal(nodeProps(findById(tree, "sb-pos-tb4").node).opacity, 1);
+        assert.equal(typeof nodeHandler(findById(tree, "th-item-tb4").node, "click"), "function");
         fireUpTo(2000);
         pending.length = 0;
 
-        // A collapsed shelf only needs the departure. The card must not cross the rows below.
+        // A collapsed destination is still a real target at its shelf header.
         core.settleThread("tb1", "manual");
         assert.deepEqual(
           [...(host.shared.get("keep.userShelfMoves")?.tb1?.secs || [])],
@@ -156,29 +135,39 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           "Settle records a user move toward Settled"
         );
         tree = getTree();
-        const [fold] = idsWith(tree, "sb-fold-tb1-");
-        assert.ok(nodeProps(findById(tree, fold).node).h > 0);
-        assert.deepEqual(idsWith(tree, "sb-fly-"), []);
+        const [outId] = idsWith(tree, "sb-fly-tb1-");
+        const outStart = nodeProps(findById(tree, outId).node).top;
         fireUpTo(M.armMs);
-        const closing = nodeProps(findById(getTree(), fold).node);
-        assert.equal(closing.h, 0);
-        assert.equal(closing.opacity, 0);
+        const descending = nodeProps(findById(getTree(), outId).node);
+        assert.ok(descending.top > outStart);
+        assert.equal(descending.opacity, 1);
+        assert.deepEqual(descending.transitions.find(([name]) => name === "top")[1], travel);
+        fireUpTo(M.flightMs - M.flightFadeMs);
+        assert.equal(
+          nodeProps(findById(getTree(), outId).node).opacity,
+          0,
+          "Fade only as the card reaches the collapsed header"
+        );
         fireUpTo(2000);
-        assert.deepEqual(idsWith(getTree(), "sb-fold-"), [], "Departure is released");
+        assert.deepEqual(idsWith(getTree(), "sb-fly-"), []);
 
         core.unsettleThread("tb1");
         getTree();
         fireUpTo(M.armMs);
         tree = getTree();
         const [returnId] = idsWith(tree, "sb-fly-tb1-");
-        const [returnFace] = idsWith(tree, "sb-face-tb1-");
-        const returnTop = nodeProps(findById(tree, returnId).node).top;
-        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 0, "Restoring fades out the slim row");
+        const returningRow = nodeProps(findById(tree, returnId).node);
+        const returnTop = returningRow.top;
+        assert.equal(returningRow.h, descending.h, "A returning card keeps its departure height");
+        assert.ok(
+          !returningRow.transitions.some(([key]) => key === "height"),
+          "Travel only changes position and opacity"
+        );
         core.settleThread("tb1", "manual");
         tree = getTree();
         assert.deepEqual(idsWith(tree, "sb-fly-tb1-"), [returnId], "Reversal retargets the same moving layer");
         assert.ok(nodeProps(findById(tree, returnId).node).top > returnTop, "Reversal immediately targets the shelf");
-        assert.equal(nodeProps(findById(tree, returnFace).node).opacity, 1, "The same slim row fades back in");
+        assert.equal(nodeProps(findById(tree, returnId).node).h, returningRow.h, "Reversal does not resize the row");
         fireUpTo(2000);
 
         // Removal (archived from elsewhere): an inert copy fades out where the row was.
@@ -208,8 +197,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(2000);
         assert.deepEqual(idsWith(getTree(), "sb-ghost-"), [], "Copy is removed after fading");
 
-        // A user mark explains only moves into the sections its action leads to, even when the
-        // action and a background change reach the same render.
+        // Travel between shelves does not depend on a pending user action.
         host.shared.set("keep.userShelfMoves", { tb2: { at: Date.now(), secs: ["attn"] } });
         core.mutateState((d) => {
           d.sessions.tb2 = mkSessionView({
@@ -225,7 +213,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         });
         tree = getTree();
         assert.ok(view._moves.get("tb2"), "Working row moving to Settled plans a move");
-        assert.equal(view._moves.get("tb2").kind, "land", "A mark for another section does not make the move fly");
+        assert.equal(view._moves.get("tb2").kind, "glide");
+        fireUpTo(M.armMs);
+        getTree();
         fireUpTo(2000);
 
         // A row leaving a shelf that stays open: the shelf shrinks and its header moves into the
@@ -247,24 +237,16 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           });
         });
         tree = getTree();
-        // The copy sits in a non-scrolling layer over the Settled body, which GPUI clips as the
-        // shelf resizes, so the header never sits under it; nothing is drawn for it in the overlay.
-        assert.deepEqual(
-          idsWith(findById(tree, "sb-motion-layer").node, "sb-ghost-tb2-"),
-          [],
-          "Open-shelf copy is not in the overlay layer"
-        );
-        const settledGhosts = findById(tree, "sb-shelf-ghosts-settled").node;
-        assert.equal(
-          idsWith(settledGhosts, "sb-ghost-tb2-").length,
-          1,
-          "Row leaving the open Settled shelf fades out over that shelf's body"
+        const [crossing] = idsWith(findById(tree, "sb-motion-layer").node, "sb-fly-tb2-");
+        const startY = nodeProps(findById(tree, crossing).node).top;
+        fireUpTo(M.armMs);
+        assert.ok(
+          nodeProps(findById(getTree(), crossing).node).top < startY,
+          "Settled to Working crosses the shelf boundary"
         );
         fireUpTo(2000);
 
-        // A scrolled shelf that stops scrolling as its bottom row leaves: three 38 px Settled rows
-        // in an 82 px body, scrolled 32 px. The copy starts where the row showed (76 - 32 = 44 px),
-        // not at its content position, and keeps the old viewport's crop.
+        // The last row leaves a scrolled shelf. Its copy keeps the old viewport crop.
         core.mutateState((d) => {
           d.sessions.tb2 = mkSessionView({
             ...d.sessions.tb2,
@@ -277,7 +259,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
             primaryAttention: null,
           });
         });
-        view.viewH = 200;
+        view.viewH = 330;
         view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
         try {
           getTree();
@@ -356,10 +338,10 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         });
         host.shared.delete("keep.userShelfMoves");
       }
-      console.log("PASS (4b): keep-sidebar row motion (background land, user flight, search stays static)");
+      console.log("PASS (4b): keep-sidebar bidirectional travel, reversal, and static search");
     }
   });
-  for (const destination of ["working", "settled"]) {
+  for (const destination of ["working", "settled", "snoozed"]) {
     test(`Departing to ${destination} releases the last follower on the same frame`, () => {
       const drv = createUiDriver({ virtualClock: true });
       activeDrv = drv;
@@ -394,6 +376,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           },
         };
         if (destination === "settled") core.settleThread("tb1", "manual");
+        else if (destination === "snoozed") core.snoozeThread("tb1", Date.now() + 3600000);
         else {
           core.mutateState((d) => {
             d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
@@ -406,30 +389,27 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const start = view.render(motionCx);
         const path = findById(start, "sb-pos-tb2").path;
         assert.equal("overflow_hidden" in nodeProps(path.at(-2)), false, "List can paint below its new content height");
-        const fold = drv.collectIds(start).find((id) => id.startsWith("sb-fold-tb1-"));
-        assert.ok(fold);
+        const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
+        const origin = nodeProps(findById(start, flight).node);
+        assert.equal(origin.opacity, 1);
         const position = (frame) => nodeProps(nodeChildren(findById(frame, "sb-pos-tb2").node)[0]).top;
         const offset = startY - view._motionPrev.get("tb2").y;
         assert.ok(offset > 0);
         assert.equal(position(start), offset);
-        assert.equal(starts, 1, "A single timer starts the fold and the follower");
+        assert.equal(starts, 1, "One frame starts both the flight and the follower");
         drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
         assert.equal(position(view.render(cx)), offset, "A second render before lift retains the old position");
         drv.clock.advance(1);
         const lifted = view.render(cx);
         assert.equal(position(lifted), 0);
-        assert.equal(nodeProps(findById(start, fold).node).h, offset);
-        const departing = nodeProps(findById(lifted, fold).node);
-        assert.equal(departing.h, 0);
-        assert.equal(departing.spring[0], "height");
-        assert.deepEqual(
-          departing.spring[1],
-          nodeProps(nodeChildren(findById(lifted, "sb-pos-tb2").node)[0]).spring[1]
-        );
+        assert.equal(origin.h, offset);
+        const departing = nodeProps(findById(lifted, flight).node);
+        assert.ok(departing.top > origin.top && departing.h > 0);
+        assert.equal(departing.opacity, 1);
         if (destination === "settled") {
           core.unsettleThread("tb1");
           const reversed = view.render(cx);
-          assert.equal(nodeProps(findById(reversed, fold).node).h, offset, "An immediate undo opens the same card");
+          assert.equal(nodeProps(findById(reversed, flight).node).top, origin.top, "Undo sends the same card back");
         }
       } finally {
         view.close();
@@ -438,7 +418,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
   }
 
   for (const count of [1, 2]) {
-    test(`Removing the attention header with ${count} departing row(s) keeps followers in front`, () => {
+    test(`Removing the attention header with ${count} departing row(s) keeps each above the list`, () => {
       const drv = createUiDriver({ virtualClock: true });
       activeDrv = drv;
       drv.seedWorkspace();
@@ -468,11 +448,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         for (const id of outgoing) core.settleThread(id, "manual");
         const frame = view.render(cx);
         assert.equal(findById(frame, "sec-hdr-attn").node, null);
-        const children = nodeChildren(findById(frame, "sb-top-region").node).map(nodeId);
-        const list = children.indexOf("sb-top-scroll");
+        const layer = findById(frame, "sb-motion-layer").node;
         for (const id of outgoing) {
-          const fold = children.findIndex((child) => child?.startsWith(`sb-fold-${id}-`));
-          assert.ok(fold >= 0 && fold < list, "The follower paints over the fold in the clipped viewport");
+          assert.equal(drv.collectIds(layer).filter((child) => child.startsWith(`sb-fly-${id}-`)).length, 1);
         }
       } finally {
         view.close();

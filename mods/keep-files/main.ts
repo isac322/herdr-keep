@@ -1,6 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
+import type { VirtualListScrollHandle } from "gpui-base";
+import * as gpuiBase from "gpui-base";
 import {
   focused,
   spaces,
@@ -51,17 +53,47 @@ import {
   closeLeftSidebar,
   getThreadFileStage,
   openFileInStage,
+  openRightPanel,
   pinFileTab,
   fileTabKey,
+  basenameOfPath,
+  showToast,
   zedVirtualList,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
-import { FILE_LINK_REQUEST_KEY, readFileLinkRequest, splitLinkParentAndName } from "../../src/keep_links.ts";
+import {
+  DIFF_FOCUS_REQUEST_KEY,
+  FILE_LINK_REQUEST_KEY,
+  panelRequest,
+  readFileLinkRequest,
+  splitLinkParentAndName,
+} from "../../src/keep_links.ts";
 import type { FileLinkRequest } from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
 const FILES_PAGE_LIMIT = 120;
+/** Pages Show-in-tree loads past the first while looking for its entry (120 × 10 entries). */
+const REVEAL_MAX_PAGES = 10;
+/** Hosts older than the virtual-list scroll API lack it; Show in tree then highlights without scrolling. */
+const VListScroll = "VirtualListScrollHandle" in gpuiBase ? gpuiBase.VirtualListScrollHandle : null;
+
+/** Header crumb: the folder name, and the path leading to it relative to the workspace root when inside it. */
+function folderCrumb(cwd: string | null, root: string | null): { trail: string; name: string } {
+  if (!cwd) return { trail: "", name: "" };
+  if (cwd === "/" || isWindowsDriveRoot(cwd)) return { trail: "", name: cwd };
+  const name = basenameOfPath(cwd) || cwd;
+  const base = root ? root.replace(/\/+$/, "") : "";
+  if (base && cwd !== root && cwd.startsWith(`${base}/`)) {
+    const rel = cwd.slice(base.length + 1);
+    const cut = rel.lastIndexOf("/");
+    const rootName = basenameOfPath(base) || base;
+    return { trail: cut < 0 ? `${rootName}/` : `${rootName}/${rel.slice(0, cut)}/`, name };
+  }
+  if (base && cwd === root) return { trail: "", name };
+  const parent = parentDir(cwd);
+  return { trail: parent.endsWith("/") ? parent : `${parent}/`, name };
+}
 
 // The daemon reports `/`-separated paths, so only `/` is a separator here; POSIX names may end in `\`.
 function childPath(dir: string, name: string): string {
@@ -120,6 +152,9 @@ export default class KeepFiles extends View {
   filterQuery!: string;
   _lastClickEntry!: string | null;
   _lastClickAt!: number;
+  /** Entry Show-in-tree landed on; highlighted until the folder changes or another row is clicked. */
+  revealName!: string | null;
+  listScroll!: VirtualListScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._closed = false;
@@ -153,6 +188,8 @@ export default class KeepFiles extends View {
     this.filterQuery = "";
     this._lastClickEntry = null;
     this._lastClickAt = 0;
+    this.revealName = null;
+    this.listScroll = VListScroll ? VListScroll.new() : null;
 
     this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }));
     onInputChange(this.filterInput, (_e, c2) => {
@@ -169,6 +206,8 @@ export default class KeepFiles extends View {
     this.stopWatch();
     this.filterInput?.release();
     this.filterInput = null;
+    this.listScroll?.release();
+    this.listScroll = null;
   }
 
   stopWatch(): void {
@@ -181,6 +220,7 @@ export default class KeepFiles extends View {
   leaveFolder(): void {
     this.pendingReload = false;
     this.reloadTimer = null;
+    this.revealName = null;
   }
 
   queueReload(): void {
@@ -321,6 +361,49 @@ export default class KeepFiles extends View {
     cx.notify();
   }
 
+  visibleEntries(): string[] {
+    const q = this.filterQuery.trim().toLowerCase();
+    return q ? this.entries.filter((e) => e.toLowerCase().includes(q)) : this.entries;
+  }
+
+  /** Highlights `name` in the loaded folder and scrolls it into view, paging in entries past the first page. */
+  async revealEntry(name: string, cx: KeepCx): Promise<void> {
+    const gen = this._navGen;
+    const hit = (): boolean => this.entries.includes(name) || this.entries.includes(`${name}/`);
+    for (let page = 0; !hit() && this.hasMore && page < REVEAL_MAX_PAGES; page++) {
+      await this.loadMore(cx);
+      if (this._closed || this._navGen !== gen) return;
+    }
+    if (this._closed || this._navGen !== gen) return;
+    const entry = this.entries.includes(name) ? name : `${name}/`;
+    if (!this.entries.includes(entry)) {
+      showToast(t("files.revealMissing", { name }));
+      return;
+    }
+    if (!this.visibleEntries().includes(entry)) {
+      this.filterInput?.set_value("");
+      this.filterQuery = "";
+    }
+    this.revealName = entry;
+    this.listScroll?.scroll_to_item(this.visibleEntries().indexOf(entry), "center");
+    cx.notify();
+  }
+
+  /** Shows the folder holding `path` and lands on its entry, without opening it in the main view. */
+  async revealPath(path: string, machine: string | null, cx: KeepCx): Promise<void> {
+    const gen = await this.loadFiles(parentDir(path), cx, machine);
+    if (gen === null || this._closed || this._navGen !== gen) return;
+    await this.revealEntry(basenameOfPath(path), cx);
+  }
+
+  /** Opens Changes narrowed to `path`'s diff. */
+  showDiffFor(path: string, machine: string | null, cx: KeepCx): void {
+    const { tabId } = resolveFocusedTab(focused(), spaces());
+    if (!tabId) return;
+    setShared(DIFF_FOCUS_REQUEST_KEY, panelRequest(tabId, path, machine));
+    openRightPanel("diff", cx);
+  }
+
   async loadMore(cx: KeepCx | null = null): Promise<void> {
     if (!this.hasMore || !this.cwd) return;
     await this._loader.runAppend(
@@ -388,6 +471,7 @@ export default class KeepFiles extends View {
     cx.notify();
   }
 
+  /** `reveal`: land on the entry in the tree (Changes' Show in Files) instead of opening it in the main view. */
   async openLinkTarget(req: FileLinkRequest, cx: KeepCx): Promise<void> {
     if ((shared(FILE_LINK_REQUEST_KEY) as { id?: string } | null)?.id === req.id) {
       setShared(FILE_LINK_REQUEST_KEY, null);
@@ -412,6 +496,10 @@ export default class KeepFiles extends View {
     if (linkGen === null || !isCurrent() || this._navGen !== linkGen || !this.cwd || !name) return;
     if (this.entries.includes(`${name}/`)) {
       await this.loadFiles(req.path, cx, req.machine);
+      return;
+    }
+    if (req.reveal) {
+      await this.revealEntry(name, cx);
       return;
     }
     const { tabId } = resolveFocusedTab(focused(), spaces());
@@ -450,12 +538,20 @@ export default class KeepFiles extends View {
       const { cwd, on } = this.activeLoc();
       const k = rootKeyFor(on, cwd);
       const dragSafe = fileDragSafe();
-      const linkReq = checking() ? null : readFileLinkRequest(shared(FILE_LINK_REQUEST_KEY), Date.now());
+      const rawLink = checking() ? null : shared(FILE_LINK_REQUEST_KEY);
+      const linkReq = rawLink ? readFileLinkRequest(rawLink, Date.now()) : null;
       if (linkReq && linkReq.id !== this._lastLinkId) {
         this._lastLinkId = linkReq.id;
         this.wasVisible = true;
         this.rootKey = k;
         this._scope?.spawn(async (c2, isClosed) => {
+          if (linkReq.tabId && linkReq.tabId !== resolveFocusedTab(focused(), spaces()).tabId) {
+            if ((shared(FILE_LINK_REQUEST_KEY) as { id?: string } | null)?.id === linkReq.id)
+              setShared(FILE_LINK_REQUEST_KEY, null);
+            this.wasVisible = false;
+            if (!isClosed()) c2.notify();
+            return;
+          }
           await this.openLinkTarget(linkReq, c2);
           if (!isClosed()) c2.notify();
         });
@@ -485,10 +581,21 @@ export default class KeepFiles extends View {
       const stage = tabId ? getThreadFileStage(tabId) : null;
       const openKeys = new Set((stage?.files || []).map((ft) => fileTabKey(ft.path, ft.machine)));
       const activeStageKey = stage?.activePath ? fileTabKey(stage.activePath, stage.activeMachine) : "";
+      const activeFile =
+        stage?.activePath && (stage.activeMachine ?? null) === (effectiveMachine ?? null)
+          ? { path: stage.activePath, machine: stage.activeMachine ?? null }
+          : null;
 
       const q = this.filterQuery.trim().toLowerCase();
-      const filteredEntries = q ? this.entries.filter((e) => e.toLowerCase().includes(q)) : this.entries;
+      const filteredEntries = this.visibleEntries();
       const displayEntries = !q && this.hasMore ? [...filteredEntries, "__LOAD_MORE__"] : filteredEntries;
+      // The workspace root is where the focused thread works; the tree may have walked below it.
+      const root = cwd && (on ?? null) === (this.machine ?? null) ? cwd : null;
+      const crumb = folderCrumb(this.cwd, root);
+      const awayFromRoot = Boolean(root && this.cwd && this.cwd !== root);
+      const busy = Boolean(this.loading || this.loadingMore);
+      // A folder switch keeps the old rows on screen, dimmed only if it runs long, so quick loads never flicker.
+      const listDim = Boolean(this.loading && this.entries.length > 0);
 
       return div()
         .size_full()
@@ -507,19 +614,23 @@ export default class KeepFiles extends View {
             .bg(c.chrome)
             .child(
               h_flex()
+                .id("files-head")
+                .relative()
                 .flex_none()
                 .h(40)
-                .px(14)
+                .px(12)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
                 .gap(8)
                 .child(
                   h_flex()
+                    .id("files-crumb")
                     .flex_1()
                     .min_w(0)
-                    .gap(6)
+                    .gap(8)
                     .items_center()
+                    .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
                     .when(Boolean(this.cwd || this.machine), (el) =>
                       el.child(
                         renderHostPill(c, {
@@ -530,7 +641,25 @@ export default class KeepFiles extends View {
                         })
                       )
                     )
-                    .child(flexTruncateText(this.cwd || t("files.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+                    .child(
+                      this.cwd
+                        ? h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .items_center()
+                            .when(Boolean(crumb.trail), (el) =>
+                              el.child(flexTruncateText(crumb.trail, { size: UI.fsMeta, color: c.dim, flex: false }))
+                            )
+                            .child(
+                              flexTruncateText(crumb.name, {
+                                size: UI.fsControl,
+                                weight: "medium",
+                                color: c.fg,
+                                flex: false,
+                              })
+                            )
+                        : flexTruncateText(t("files.noWorkspace"), { size: UI.fsControl, color: c.dim })
+                    )
                 )
                 .child(
                   h_flex()
@@ -542,11 +671,28 @@ export default class KeepFiles extends View {
                           id: "files-up",
                           icon: "arrow-up",
                           tip: t("files.parentFolder"),
-                          size: 30,
-                          iconSize: 15,
+                          size: 28,
+                          iconSize: 14,
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.loadFiles(parentDir(this.cwd), c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                    )
+                    .when(awayFromRoot, (el) =>
+                      el.child(
+                        zedIconBtn(c, {
+                          id: "files-root",
+                          icon: "home",
+                          tip: t("files.workspaceRoot"),
+                          size: 28,
+                          iconSize: 14,
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.loadFiles(root, c3, on);
                               c3.notify();
                             });
                           },
@@ -558,8 +704,8 @@ export default class KeepFiles extends View {
                         id: "files-refresh",
                         icon: "refresh-cw",
                         tip: t("common.refresh"),
-                        size: 30,
-                        iconSize: 15,
+                        size: 28,
+                        iconSize: 14,
                         onClick: (_e, c2) => {
                           c2.spawn(async (c3) => {
                             await this.loadFiles(this.cwd, c3);
@@ -569,7 +715,82 @@ export default class KeepFiles extends View {
                       })
                     )
                 )
+                .child(
+                  div()
+                    .id("files-busy")
+                    .absolute()
+                    .left(0)
+                    .right(0)
+                    .bottom(0)
+                    .h(2)
+                    .bg(c.accent)
+                    .opacity(busy ? 1 : 0)
+                    .transition(
+                      "opacity",
+                      busy ? { duration: 160, delay: 220, easing: "ease-out" } : { duration: 120, easing: "ease-out" }
+                    )
+                )
             )
+            .when(Boolean(activeFile), (el) => {
+              const af = activeFile as { path: string; machine: string | null };
+              const afName = basenameOfPath(af.path) || af.path;
+              const afDir = folderCrumb(parentDir(af.path), root);
+              return el.child(
+                h_flex()
+                  .id("files-active")
+                  .flex_none()
+                  .w_full()
+                  .min_w(0)
+                  .h(32)
+                  .px(12)
+                  .gap(8)
+                  .bg(c.raised)
+                  .items_center()
+                  .tooltip(af.path)
+                  .child(svg(I("files")).w(14).h(14).flex_none().text_color(c.accentText))
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(8)
+                      .items_center()
+                      .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
+                      .child(
+                        flexTruncateText(`${afDir.trail}${afDir.name}`, { size: UI.fsMeta, color: c.dim, flex: true })
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .gap(4)
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-reveal-active",
+                          icon: "folder-open",
+                          tip: t("files.revealActive"),
+                          size: 24,
+                          iconSize: 13,
+                          onClick: (_e, c2) => {
+                            c2.spawn(async (c3) => {
+                              await this.revealPath(af.path, af.machine, c3);
+                              c3.notify();
+                            });
+                          },
+                        })
+                      )
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-view-diff",
+                          icon: "file-diff",
+                          tip: t("files.viewDiff"),
+                          size: 24,
+                          iconSize: 13,
+                          onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
+                        })
+                      )
+                  )
+              );
+            })
             .child(
               div()
                 .flex_none()
@@ -665,10 +886,16 @@ export default class KeepFiles extends View {
             )
             .child(
               div()
+                .id("files-list-wrap")
                 .relative()
                 .flex_1()
                 .min_h(0)
                 .w_full()
+                .opacity(listDim ? 0.55 : 1)
+                .transition(
+                  "opacity",
+                  listDim ? { duration: 160, delay: 220, easing: "ease-out" } : { duration: 120, easing: "ease-out" }
+                )
                 .when(!this.loadError && displayEntries.length === 0, (el) =>
                   el.child(
                     div()
@@ -693,7 +920,10 @@ export default class KeepFiles extends View {
                         if (!entry || !c2) return;
                         if (entry === "__LOAD_MORE__") {
                           c2.spawn?.(async (c3: AsyncContext) => this.loadMore(c3));
-                        } else if (entry.endsWith("/")) {
+                          return;
+                        }
+                        this.revealName = null;
+                        if (entry.endsWith("/")) {
                           const sub = childPath(this.cwd || "/", entry);
                           c2.spawn?.(async (c3: AsyncContext) => {
                             await this.loadFiles(sub, c3);
@@ -713,6 +943,8 @@ export default class KeepFiles extends View {
                         rowHeight: 36,
                         keyFn: (i) => displayEntries[i] || String(i),
                         items: displayEntries.map((e) => ({ key: e, id: e, label: e })),
+                        selectedKey: this.revealName,
+                        scrollHandle: this.listScroll,
                         scrollbar: true,
                         onSelect: (v, c2) => onItemClick(String(v ?? ""), c2),
                         renderRange: (range) =>
@@ -743,8 +975,11 @@ export default class KeepFiles extends View {
                             const fk = fullPath ? fileTabKey(fullPath, this.machine) : "";
                             const isActiveInStage = Boolean(fk && fk === activeStageKey);
                             const isOpenInStage = Boolean(fk && openKeys.has(fk));
+                            const isRevealed = entry === this.revealName;
+                            const isSelected = isActiveInStage || isRevealed;
+                            const rowId = `files-row-${this.machine || ""}:${this.cwd}/${entry}`;
                             return h_flex()
-                              .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
+                              .id(rowId)
                               .when(dragSafe, (el2) =>
                                 el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
@@ -753,29 +988,33 @@ export default class KeepFiles extends View {
                               .pr(12)
                               .gap(9)
                               .items_center()
-                              .bg(isActiveInStage ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .bg(isSelected ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                               .cursor_pointer()
                               .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
-                              .hover((sh) => sh.bg(isActiveInStage ? c.selected : c.hover))
+                              .hover((sh) => sh.bg(isSelected ? c.selected : c.hover))
                               .child(
+                                // The rail stays mounted and fades, so moving the selection never pops.
                                 div()
+                                  .id(`${rowId}-rail`)
                                   .w(3)
                                   .h_full()
                                   .flex_none()
                                   .mr(2)
-                                  .bg(isActiveInStage ? c.selRail : isOpenInStage ? c.borderStrong : "#00000000")
+                                  .bg(isSelected ? c.selRail : c.borderStrong)
+                                  .opacity(isSelected || isOpenInStage ? 1 : 0)
+                                  .transition("opacity", { duration: 150, easing: "ease-out" })
                               )
                               .child(
                                 svg(I(isDir ? "folder" : "files"))
                                   .w(15)
                                   .h(15)
                                   .flex_none()
-                                  .text_color(isDir ? c.accentText : isActiveInStage ? c.fg : c.muted)
+                                  .text_color(isDir ? c.accentText : isSelected ? c.fg : c.muted)
                               )
                               .child(
                                 flexTruncateText(entry, {
                                   size: UI.fsControl,
-                                  color: isActiveInStage ? c.fg : c.muted,
+                                  color: isSelected ? c.fg : c.muted,
                                 })
                               )
                               .when(isOpenInStage && !isActiveInStage, (el2) =>

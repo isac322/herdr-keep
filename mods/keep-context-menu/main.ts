@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { props, panes, terminals, spaces } from "herdr";
+import { checking, props, panes, terminals, spaces } from "herdr";
 import {
   C,
   I,
@@ -109,6 +109,7 @@ export default class KeepContextMenu extends View {
   _settingRename!: boolean;
   _renameCancelled!: boolean;
   _threadRenameActive!: boolean;
+  private opening = false;
   selectedBindingKey!: string | null;
   _props!: Record<string, any>;
   handle!: FocusHandle | null;
@@ -139,6 +140,13 @@ export default class KeepContextMenu extends View {
     });
     bindPopupEscapeKey(cx);
     this._closed = false;
+    this.opening = !checking();
+    if (this.opening) {
+      this._scope.after(16, () => {
+        this.opening = false;
+        this._scope?.notify();
+      });
+    }
     this.at = 0;
     this._busy = false;
     this._settingRename = false;
@@ -965,7 +973,9 @@ export default class KeepContextMenu extends View {
       const p = this.liveProps();
       const c = C();
       if (p.mode === "project") {
-        return this.renderProjectMenu(c, p, cx);
+        return this.renderProjectMenu(c, p, cx)
+          .opacity(this.opening ? 0.6 : 1)
+          .transition("opacity", { duration: 110, easing: "ease-out" });
       }
       const items = this.buildItems(buildShortcutMap());
       const actionable = items.filter((x): x is MenuActionItem => !x.sep);
@@ -1054,7 +1064,9 @@ export default class KeepContextMenu extends View {
               );
             })
           ),
-      });
+      })
+        .opacity(this.opening ? 0.6 : 1)
+        .transition("opacity", { duration: 110, easing: "ease-out" });
     }, this._scope);
   }
 }

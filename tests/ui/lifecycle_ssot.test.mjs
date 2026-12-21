@@ -284,7 +284,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread"
       );
 
-      // F-33: keep-new-thread populates branch quick-picks when worktree mode is active
+      // F-33: typing a branch prefix only edits the name, never the base.
       host.wsMockActive = true;
       host.rpcHandler = async (method) => {
         if (method === "fs.stat")
@@ -325,17 +325,17 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       await ntView.checkFolderGit();
       await flushAsync();
       clickElement(ntView.render(ntCx), "nt-mode-worktree");
-      const ntTree = ntView.render(ntCx);
-      assert.ok(
-        collectIds(ntTree).includes("nt-branch-opt-1"),
-        `F-33: keep-new-thread renders branch quick-pick options (got branches=${JSON.stringify(ntView.branches)}, isScratch=${ntView.isScratch}, isGit=${ntView.isGit})`
-      );
-      clickElement(ntTree, "nt-branch-opt-1");
-      assert.equal(
-        ntView.branchInput.value(),
-        "upstream/feature",
-        "F-33: clicking remote branch pick populates branchInput"
-      );
+      const priorBase = ntView.baseRef;
+      const priorLaunches = host.runs.length;
+      ntView.branchInput.set_value("feat");
+      ntView.branchInput.emit("change", {}, ntCx);
+      const editing = ntView.render(ntCx);
+      assert.ok(!collectText(editing).some((label) => label.includes("upstream/feature")));
+      assert.equal(ntView.baseRef, priorBase);
+      assert.equal(host.runs.length, priorLaunches);
+      assert.equal(ntView.branchInput.value(), "feat");
+      clickElement(editing, "nt-base-toggle");
+      assert.ok(collectText(ntView.render(ntCx)).some((label) => label.includes("feature")));
       ntView.close?.();
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});

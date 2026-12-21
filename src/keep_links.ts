@@ -3,6 +3,7 @@
 // the view runtime (gpui-kit) and tests can exercise it directly.
 
 export const FILE_LINK_REQUEST_KEY = "keep.fileLinkRequest";
+export const DIFF_FOCUS_REQUEST_KEY = "keep.diffFocusRequest";
 /** A request older than this is a leftover from an earlier session (shared values persist). */
 export const FILE_LINK_REQUEST_TTL_MS = 30000;
 
@@ -31,6 +32,25 @@ export interface FileLinkRequest extends FileLinkTarget {
   at: number;
   /** The handler had to show the panel, so the view applies the narrow-window sidebar rule. */
   openedPanel: boolean;
+  /** Cross-panel requests stay within the thread that sent them. */
+  tabId?: string;
+  reveal?: boolean;
+}
+
+export function panelRequest(tabId: string, path: string, machine: string | null, dir = false): FileLinkRequest {
+  const at = Date.now();
+  return {
+    id: `${at.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    at,
+    tabId,
+    path,
+    machine,
+    dir,
+    line: null,
+    column: null,
+    openedPanel: false,
+    reveal: true,
+  };
 }
 
 // Files the system opener shows better than a text preview. A local click on one
@@ -277,6 +297,7 @@ export function readFileLinkRequest(value: unknown, now: number): FileLinkReques
     column: line === null ? null : positiveInt(v.column),
     dir: v.dir === true,
     openedPanel: v.openedPanel === true,
+    ...(typeof v.tabId === "string" && v.tabId ? { tabId: v.tabId, reveal: v.reveal === true } : {}),
   };
 }
 

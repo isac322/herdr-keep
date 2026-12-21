@@ -9,6 +9,36 @@ afterEach(() => {
 });
 
 describe("Header, side/panel head, subtabs & cascade settle", () => {
+  test("Review jumps to a waiting thread and excludes read-only completions and archives", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-side-head");
+    try {
+      drv.core.mutateState((d) => {
+        for (const [id, shelf, kind] of [
+          ["tb2", "active", "completed"],
+          ["tb3", "archived", "failed"],
+          ["tb4", "active", "awaiting_input"],
+        ]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+            shelf,
+            snoozedUntil: null,
+            primaryAttention: { kind, source: "self", urgencyRank: 1, elevatesInActive: kind !== "completed" },
+          });
+        }
+      });
+      drv.clickElement(view.render(cx), "side-next-waiting");
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+      drv.core.mutateState((d) => {
+        d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
+      });
+      assert.ok(!drv.collectIds(view.render(cx)).includes("side-next-waiting"));
+    } finally {
+      view.close();
+    }
+  });
+
   test("3-(1): keep-panel-head active bar suppression, tab switching & hidden fast path", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -280,6 +310,11 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         true,
         "hdr-thread-agent stays visible across widths"
       );
+      nodeHandler(hdrRootNode, "size_change")({ width: 328, height: 46 }, hdrWCx);
+      const narrow = drv.collectIds(hdrWView.render(hdrWCx));
+      for (const id of ["hdr-thread-title-btn", "hdr-settle", "hdr-panel-toggle", "hdr-more"])
+        assert.ok(narrow.includes(id));
+      assert.ok(!narrow.includes("hdr-pin"), "Pin remains in More when action space is scarce");
       nodeHandler(hdrRootNode, "size_change")({ width: 800, height: 42 }, hdrWCx);
       hdrWView.startRename?.(host.focused?.tabId, hdrWCx);
       const hdrRenameTree = hdrWView.render(hdrWCx);
@@ -545,17 +580,87 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           new Map((host.agents || []).map((a) => [a.address, a]))
         );
         assert.equal(compactWithChild.isWorkingNow, true);
-        assert.equal(
-          sbView.cardRowHeight(compactWithChild, { ...core.getSettings(), uxCompactRows: true }),
-          58,
-          "cardRowHeight matches slimRow 58px height when uxCompactRows is true and children exist"
-        );
-        const compactWithoutChild = { ...compactWithChild, children: null };
-        assert.equal(
-          sbView.cardRowHeight(compactWithoutChild, { ...core.getSettings(), uxCompactRows: true }),
-          38,
-          "cardRowHeight returns 38px when uxCompactRows is true and no children exist"
-        );
+        for (const [compact, grouped, multiline, height] of [
+          [false, false, false, 88],
+          [true, false, false, 38],
+          [false, true, true, 58],
+          [true, true, true, 38],
+          [false, true, false, 38],
+        ]) {
+          const settings = {
+            ...core.getSettings(),
+            uxCompactRows: compact,
+            boringSidebarEnabled: grouped,
+            boringSidebarMultilineRows: multiline,
+          };
+          const waitRow = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(
+            drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
+            "Approval remains visible in every layout"
+          );
+          sbView.hoveredRow = "tb1";
+          const savedW = sbView.viewW;
+          sbView.viewW = 312;
+          const hovering = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, canAwaitChildren: true, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
+          for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
+          if (compact || grouped) {
+            sbView.viewW = 220;
+            const narrow = sbView.rowNodeFor(
+              core.C(),
+              {
+                ...compactWithChild,
+                machine: "long-host-name",
+                canAwaitChildren: true,
+                badge: { id: "pending_approval" },
+              },
+              "attn",
+              settings,
+              "tb1",
+              Date.now()
+            );
+            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.shortApprove"));
+            assert.ok(findById(narrow, "ra-stl-tb1").node);
+            assert.ok(!drv.collectText(narrow).includes("long-host-name"));
+          }
+          sbView.viewW = savedW;
+          sbView.hoveredRow = null;
+          for (const section of ["active", "pinned", "attn", "working", "settled", "snoozed"]) {
+            for (const item of [
+              compactWithChild,
+              { ...compactWithChild, children: null, title: "A" },
+              {
+                ...compactWithChild,
+                branch: "feature/" + "long".repeat(20),
+                title: "긴 이름 ".repeat(30),
+                machine: "peer",
+                pr: { number: 7 },
+                children: { total: 3, working: 1 },
+              },
+            ]) {
+              const row = sbView.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+              assert.equal(
+                nodeProps(findById(row, "th-item-tb1").node).h,
+                height,
+                `${section} keeps ${height}px regardless of content`
+              );
+            }
+          }
+        }
 
         // hdr-reattach shows when detachedFromTab is present
         const { view: hdrView, cx: hdrCx } = mountView("keep-header");
