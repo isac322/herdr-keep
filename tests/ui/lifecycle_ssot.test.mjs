@@ -2537,6 +2537,183 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           );
           kh6c.close?.();
 
+          // 1B-6D (#47): Already dormant+unloaded tab within 1.2s must not pull focus back.
+          // Drives real peerDormant: false -> true transitions without mutating currentTabDormantSince.
+          const transitionPeerToDormantUnloaded = async (view, cx) => {
+            host.shared.set("keep.focusRetain", null);
+            host.shared.set("keep.focusTrack", null);
+            host.shared.set("keep.lastUserSelect", null);
+            seedDualFocusSpaces({ peerDormant: false });
+            host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+            view.render(cx);
+            await flushAsync();
+            seedDualFocusSpaces({ peerDormant: true });
+            host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+            view.render(cx);
+            await flushAsync();
+          };
+          const addCliTab = (id) => {
+            host.spaces = [
+              ...host.spaces,
+              { id: `sp-${id}`, name: id, folder: `/tmp/${id}`, tabs: [{ id, title: id }] },
+            ];
+            host.panes = [...host.panes, { pane: `p-${id}`, tab: id, terminal: `t-${id}`, cwd: `/tmp/${id}` }];
+            host.terminals = [
+              ...host.terminals,
+              { address: `t-${id}`, state: "running", cwd: `/tmp/${id}`, command: "zsh" },
+            ];
+          };
+          core.stopDaemonSync({ disconnect: true });
+          markSeenCalls1b = [];
+          mockPeerUnloaded1b = true;
+          mockAlphaUnread1b = true;
+          host.rpcHandler = rpcFor1b;
+          const { view: kh6d, cx: cx6d } = mountView("keep-header", { overlay: "self-kh-1b6d" });
+          await flushAsync();
+          await flushAsync();
+
+          // Case 1A: CLI tab.new added + focused in the same frame within 1.2s
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          addCliTab("tb-cli-1a");
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-1a", tab: "tb-cli-1a", pane: "p-tb-cli-1a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 1A: CLI tab.new within 1.2s never pulls focus back to archived dormant tab"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 1A: focusRetain stays null");
+
+          // Case 1B: CLI tab.new appears in allSpaces one render BEFORE focus moves to it
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          addCliTab("tb-cli-1b");
+          kh6d.render(cx6d); // pre-focus render absorbs tb-cli-1b into seenTabs while marking it in recentNewTabs
+          await flushAsync();
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-1b", tab: "tb-cli-1b", pane: "p-tb-cli-1b" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 1B: pre-focus allSpaces render still recognizes newly created tab"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 1B: focusRetain stays null");
+
+          // Case 2: Existing unread tab native focus switch within 1.2s from already dormant+unloaded tab
+          mockAlphaUnread1b = true;
+          markSeenCalls1b = [];
+          core.mutateState((d) => {
+            if (d.sessions["tb-alpha-unr"]) {
+              d.sessions["tb-alpha-unr"].unread = true;
+              d.sessions["tb-alpha-unr"].seenTurn = 0;
+            }
+          });
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          host.runs.length = 0;
+          host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 2: native switch to existing tab within 1.2s never snaps back to unloaded dormant tab"
+          );
+          assert.ok(
+            markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"),
+            "1B-6D Case 2: native switch sends mark_seen RPC"
+          );
+          assert.equal(
+            core.getState().sessions["tb-alpha-unr"]?.unread,
+            false,
+            "1B-6D Case 2: native switch clears alpha.unread"
+          );
+
+          // Case 3: Real unload bounce — live term coexists with keep-dormant, exits without manual timestamp
+          host.shared.set("keep.focusRetain", null);
+          host.shared.set("keep.focusTrack", null);
+          host.shared.set("keep.lastUserSelect", null);
+          seedDualFocusSpaces({ peerDormant: true });
+          host.panes = [
+            ...host.panes,
+            { pane: "p-r-live-tmp", tab: "qa-peer/tb-r", terminal: "qa-peer/t-r", cwd: "/tmp/peer" },
+          ];
+          host.terminals = [
+            ...host.terminals,
+            { address: "qa-peer/t-r", state: "running", cwd: "/tmp/peer", command: "claude" },
+          ];
+          host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          seedDualFocusSpaces({ peerDormant: true });
+          host.runs.length = 0;
+          host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.ok(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            "1B-6D Case 3: real unload bounce (live term lost while dormant) still restores focus"
+          );
+
+          // Case 4: Existing focusRetain cleared on new tab even after pre-focus render + intermediate same-tab update
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          core.armFocusRetain("qa-peer/tb-r", "unload");
+          addCliTab("tb-cli-4");
+          host.panes = host.panes.filter((p) => p.tab !== "tb-cli-4");
+          kh6d.render(cx6d); // pre-focus render sees tb-cli-4 before focus moves
+          await flushAsync();
+          host.focused = { space: "sp-tb-cli-4", tab: "tb-cli-4", pane: "p-tb-cli-4" };
+          core.trackObservedFocus(host.focused, host.spaces, host.panes, host.terminals);
+          // Simulate shell pane spawning in tb-cli-4 before reconcileFocusRetain runs
+          host.panes = [
+            ...host.panes,
+            { pane: "p-tb-cli-4", tab: "tb-cli-4", terminal: "t-tb-cli-4", cwd: "/tmp/tb-cli-4" },
+          ];
+          host.runs.length = 0;
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 4: existing focusRetain clears on new tab even after pre-focus and same-tab updates"
+          );
+          assert.equal(host.shared.get("keep.focusRetain"), null, "1B-6D Case 4: focusRetain cleared on new tab");
+
+          // Case 5: Transient null focus between dormant tab and CLI tab.new
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          host.focused = null;
+          kh6d.render(cx6d);
+          await flushAsync();
+          addCliTab("tb-cli-5");
+          host.runs.length = 0;
+          host.focused = { space: "sp-tb-cli-5", tab: "tb-cli-5", pane: "p-tb-cli-5" };
+          kh6d.render(cx6d);
+          await flushAsync();
+          assert.equal(
+            host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+            false,
+            "1B-6D Case 5: transient null focus before tab.new never pulls focus back"
+          );
+
+          // Case 6: Existing peer tab disappearing for one frame and reappearing is not classified as new
+          await transitionPeerToDormantUnloaded(kh6d, cx6d);
+          const fullSpaces6 = [...host.spaces];
+          host.spaces = fullSpaces6.filter((sp) => sp.id !== "sp-alpha");
+          kh6d.render(cx6d);
+          await flushAsync();
+          host.spaces = fullSpaces6;
+          kh6d.render(cx6d);
+          await flushAsync();
+          const trk6 = host.shared.get("keep.focusTrack");
+          assert.equal(
+            Boolean(trk6?.recentNewTabs?.["tb-alpha-unr"]),
+            false,
+            "1B-6D Case 6: reappearing existing tab is not misclassified as recently created"
+          );
+          kh6d.close?.();
+
           // 1B-7: state.snapshot transition unloaded false -> true retains focus & protects alpha.unread
           core.stopDaemonSync({ disconnect: true });
           host.shared.set("keep.focusRetain", null);
