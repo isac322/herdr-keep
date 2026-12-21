@@ -443,8 +443,11 @@ export function createUiDriver(opts = {}) {
         if (inRender) throw new Error("cx.focus_handle() cannot be called during render");
         stats.focusCreated++;
         let released = false;
-        return {
-          focus() {},
+        const handle = {
+          focusCalls: 0,
+          focus() {
+            handle.focusCalls++;
+          },
           release() {
             if (!released) {
               released = true;
@@ -452,6 +455,7 @@ export function createUiDriver(opts = {}) {
             }
           },
         };
+        return handle;
       },
       notify() {},
       stop_propagation() {

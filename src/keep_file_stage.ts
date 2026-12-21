@@ -31,6 +31,7 @@ export interface ThreadFileStage {
   mode: FileStageMode;
   splitAxis: FileSplitAxis;
   focus: FileStageFocus;
+  focusNonce: number;
   splitCompare: boolean;
   secondaryPath: string | null;
   secondaryMachine: string | null;
@@ -43,6 +44,12 @@ let _revealSeq = 0;
 function nextRevealNonce(): number {
   _revealSeq = (_revealSeq + 1) % 1_000_000_000;
   return Date.now() * 1000 + (_revealSeq % 1000);
+}
+
+let _focusSeq = 0;
+function nextFocusNonce(): number {
+  _focusSeq = (_focusSeq + 1) % 1_000_000_000;
+  return Date.now() * 1000 + (_focusSeq % 1000);
 }
 
 export function fileTabKey(path: string, machine?: string | null): string {
@@ -72,6 +79,7 @@ export function emptyThreadFileStage(): ThreadFileStage {
     mode: "terminal_full",
     splitAxis: "row",
     focus: "terminal",
+    focusNonce: 0,
     splitCompare: false,
     secondaryPath: null,
     secondaryMachine: null,
@@ -154,6 +162,7 @@ function normalizeThreadStage(raw: unknown): ThreadFileStage {
     mode,
     splitAxis,
     focus,
+    focusNonce: typeof r.focusNonce === "number" && Number.isFinite(r.focusNonce) ? r.focusNonce : 0,
     splitCompare: r.splitCompare === true && files.length > 0,
     secondaryPath: secHit?.path ?? null,
     secondaryMachine: secHit?.machine ?? null,
@@ -290,6 +299,7 @@ export function openFileInStage(
 
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : entry.focusFiles === false ? cur.focus : "files";
+  const nextFocusVal = nextMode !== "terminal_full" && entry.focusFiles !== false ? nextFocusNonce() : cur.focusNonce;
 
   return writeThreadFileStage(tabId, {
     ...cur,
@@ -301,6 +311,7 @@ export function openFileInStage(
     activeSplitMachine: nextActiveSplitMachine,
     mode: nextMode,
     focus: nextFocus,
+    focusNonce: nextFocusVal,
   });
 }
 
@@ -323,6 +334,7 @@ export function pinFileTab(tabId: string, path: string, machine: string | null =
     activeMachine: machine ?? null,
     mode: cur.mode === "terminal_full" ? "split" : cur.mode,
     focus: "files",
+    focusNonce: nextFocusNonce(),
   });
 }
 
@@ -342,6 +354,8 @@ export function activateFileTab(
   const nextMode: FileStageMode = inSplit ? "split" : ensureVisible ? "file_full" : cur.mode;
   const nextFocus: FileStageFocus =
     nextMode === "terminal_full" ? "terminal" : options?.focusFiles === false ? cur.focus : "files";
+  const nextFocusVal =
+    nextMode !== "terminal_full" && options?.focusFiles !== false ? nextFocusNonce() : cur.focusNonce;
   return writeThreadFileStage(tabId, {
     ...cur,
     activePath: hit.path,
@@ -350,6 +364,7 @@ export function activateFileTab(
     activeSplitMachine: inSplit ? (hit.machine ?? null) : cur.activeSplitMachine,
     mode: nextMode,
     focus: nextFocus,
+    focusNonce: nextFocusVal,
   });
 }
 
@@ -489,6 +504,7 @@ export function setFileStageMode(tabId: string, mode: FileStageMode): ThreadFile
     ...cur,
     mode: effective,
     focus,
+    focusNonce: focus === "files" ? nextFocusNonce() : cur.focusNonce,
     splitFiles,
     activeSplitPath,
     activeSplitMachine,
@@ -502,7 +518,13 @@ export function setFileSplitAxis(tabId: string, axis: FileSplitAxis): ThreadFile
   const cur = getThreadFileStage(tabId);
   const nextMode: FileStageMode = cur.files.length > 0 ? "split" : cur.mode;
   if (cur.splitAxis === axis && cur.mode === nextMode) return cur;
-  return writeThreadFileStage(tabId, { ...cur, splitAxis: axis, mode: nextMode, focus: "files" });
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    splitAxis: axis,
+    mode: nextMode,
+    focus: "files",
+    focusNonce: nextMode !== "terminal_full" ? nextFocusNonce() : cur.focusNonce,
+  });
 }
 
 export function setFileStageFocus(tabId: string, focus: FileStageFocus): ThreadFileStage {
@@ -510,7 +532,11 @@ export function setFileStageFocus(tabId: string, focus: FileStageFocus): ThreadF
   const cur = getThreadFileStage(tabId);
   const effective: FileStageFocus = cur.files.length === 0 || cur.mode === "terminal_full" ? "terminal" : focus;
   if (cur.focus === effective) return cur;
-  return writeThreadFileStage(tabId, { ...cur, focus: effective });
+  return writeThreadFileStage(tabId, {
+    ...cur,
+    focus: effective,
+    focusNonce: effective === "files" && cur.focus !== "files" ? nextFocusNonce() : cur.focusNonce,
+  });
 }
 
 export function toggleFileSplitCompare(tabId: string): ThreadFileStage {
@@ -676,5 +702,5 @@ export function fileStageSignature(stage: ThreadFileStage): string {
     .map((f) => `${f.machine || ""}:${f.path}:${f.line || 0}:${f.column || 0}:${f.revealNonce}:${f.preview ? 1 : 0}`)
     .join("|");
   const splitSig = (stage.splitFiles || []).join(",");
-  return `${stage.mode}:${stage.splitAxis}:${stage.focus}:${stage.activeMachine || ""}:${stage.activePath || ""}:${stage.activeSplitMachine || ""}:${stage.activeSplitPath || ""}:${splitSig}:${stage.splitCompare ? 1 : 0}:${stage.secondaryMachine || ""}:${stage.secondaryPath || ""}:${filesSig}`;
+  return `${stage.mode}:${stage.splitAxis}:${stage.focus}:${stage.focusNonce}:${stage.activeMachine || ""}:${stage.activePath || ""}:${stage.activeSplitMachine || ""}:${stage.activeSplitPath || ""}:${splitSig}:${stage.splitCompare ? 1 : 0}:${stage.secondaryMachine || ""}:${stage.secondaryPath || ""}:${filesSig}`;
 }

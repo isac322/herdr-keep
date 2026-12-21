@@ -293,6 +293,9 @@ export default class KeepFileViewer extends View {
   _secTriggerPress!: { bounds: any; suppressOpen: boolean } | null;
   _ovPickerPress!: { bounds: any; suppressOpen: boolean } | null;
   _lastActiveTabKey!: string;
+  _lastFocusNonce!: number;
+  _cancelFocusTimer!: (() => void) | null;
+  _focusPendingOnLoad!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
@@ -361,6 +364,9 @@ export default class KeepFileViewer extends View {
     this._secTriggerPress = null;
     this._ovPickerPress = null;
     this._lastActiveTabKey = "";
+    this._lastFocusNonce = 0;
+    this._cancelFocusTimer = null;
+    this._focusPendingOnLoad = false;
 
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
@@ -368,6 +374,8 @@ export default class KeepFileViewer extends View {
           const cmd = await nextCommand().catch(() => null);
           if (!cmd || isClosed()) break;
           if (cmd === "focus") {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             const tabId = this.activeTabId();
             if (tabId) setFileStageFocus(tabId, "files");
             this.focusHandle?.focus();
@@ -378,8 +386,42 @@ export default class KeepFileViewer extends View {
     }
   }
 
+  cancelViewerFocusTimer(): void {
+    this._cancelFocusTimer?.();
+    this._cancelFocusTimer = null;
+  }
+
+  tryFocusViewer(tabId: string): boolean {
+    if (this._closed || !this.wasVisible || this.findOpen) return false;
+    if (this.activeTabId() !== tabId) return false;
+    if (getThreadFileStage(tabId).focus !== "files") return false;
+    if ((shared("keep.activePopup") as Record<string, any> | null)?.open) return false;
+    if (isInputFocused(this.findInput)) return false;
+    this.focusHandle?.focus();
+    return true;
+  }
+
+  scheduleViewerFocus(tabId: string): void {
+    this.cancelViewerFocusTimer();
+    this._focusPendingOnLoad = true;
+    this._scope?.spawn(async (_c2, isClosed) => {
+      await Promise.resolve();
+      if (isClosed()) return;
+      this.tryFocusViewer(tabId);
+    });
+    if (!checking()) {
+      this._cancelFocusTimer =
+        this._scope?.after(40, () => {
+          this._cancelFocusTimer = null;
+          this.tryFocusViewer(tabId);
+        }) ?? null;
+    }
+  }
+
   close(): void {
     this._closed = true;
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this._cancelWheelRefresh?.();
     this._cancelWheelRefresh = null;
     this._computeOverflowMetrics = null;
@@ -710,6 +752,11 @@ export default class KeepFileViewer extends View {
       } else if (this.findOpen && this.findQuery.trim()) {
         this.revealCurrentFindMatch();
       }
+      if (this._focusPendingOnLoad) {
+        this._focusPendingOnLoad = false;
+        const curTabId = this.activeTabId();
+        if (curTabId) this.tryFocusViewer(curTabId);
+      }
     } else {
       this.secondaryDoc = readyDoc;
       this.secondaryEditorState = es;
@@ -741,6 +788,8 @@ export default class KeepFileViewer extends View {
   }
 
   openFind(c2?: Context): void {
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this.findOpen = true;
     const q = this.findInput?.value() || "";
     if (q) this.findInput?.set_selected_range?.({ start: 0, end: q.length });
@@ -757,6 +806,8 @@ export default class KeepFileViewer extends View {
   }
 
   returnTerminalFocus(tabId: string | null, opts: { backToTerminal?: boolean } = {}): void {
+    this._focusPendingOnLoad = false;
+    this.cancelViewerFocusTimer();
     this.editorState?.blur?.();
     this.secondaryEditorState?.blur?.();
     this.findInput?.blur?.();
@@ -811,6 +862,9 @@ export default class KeepFileViewer extends View {
           this._cancelWheelRefresh
         ) {
           this.wasVisible = false;
+          this._focusPendingOnLoad = false;
+          this._lastFocusNonce = 0;
+          this.cancelViewerFocusTimer();
           this._lastActiveTabKey = "";
           this._cancelWheelRefresh?.();
           this._cancelWheelRefresh = null;
@@ -840,7 +894,14 @@ export default class KeepFileViewer extends View {
         slot: mySlot,
         busy: Boolean(this.primaryDoc.loading || this.secondaryDoc.loading),
       });
+      const wasVisibleBefore = this.wasVisible;
       this.wasVisible = true;
+      const wantViewerFocus =
+        fileStage.focus === "files" && (!wasVisibleBefore || fileStage.focusNonce !== this._lastFocusNonce);
+      this._lastFocusNonce = fileStage.focusNonce;
+      if (wantViewerFocus) {
+        this.scheduleViewerFocus(tabId);
+      }
       const files = fileStage.files;
       const activeTab =
         files.find(
@@ -1898,6 +1959,8 @@ export default class KeepFileViewer extends View {
           focusHandle: this.focusHandle,
           cursorPointer: false,
           onClick: (_ev, c2) => {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus !== "files") setFileStageFocus(tabId, "files");
             this.focusHandle?.focus();
             c2?.notify?.();
@@ -1907,6 +1970,8 @@ export default class KeepFileViewer extends View {
             this.focusHandle?.focus();
           },
           onBlur: (c2) => {
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus === "files") {
               this.editorState?.blur?.();
               this.secondaryEditorState?.blur?.();
@@ -1923,6 +1988,8 @@ export default class KeepFileViewer extends View {
           onMouseDownOut: (_ev, c2) => {
             const popupOpen = Boolean((shared("keep.activePopup") as Record<string, any> | null)?.open);
             if (popupOpen) return;
+            this._focusPendingOnLoad = false;
+            this.cancelViewerFocusTimer();
             if (fileStage.focus === "files") {
               this.editorState?.blur?.();
               this.secondaryEditorState?.blur?.();
