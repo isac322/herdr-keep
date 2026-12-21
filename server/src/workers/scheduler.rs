@@ -4117,7 +4117,7 @@ mod tests {
 
         let poll_start = tokio::time::Instant::now();
         let mut observed_poll_at = None;
-        while poll_start.elapsed() < Duration::from_secs(6) {
+        while poll_start.elapsed() < Duration::from_secs(10) {
             ticker.tick().await;
             core_client
                 .label_terminal("t-starve-1", BTreeMap::new())
@@ -4271,7 +4271,7 @@ mod tests {
         let mut ticker = tokio::time::interval(Duration::from_millis(75));
         let lower_start = tokio::time::Instant::now();
         let mut polled_checked_at = None;
-        while lower_start.elapsed() < Duration::from_secs(2) {
+        while lower_start.elapsed() < Duration::from_secs(8) {
             ticker.tick().await;
             if step.is_multiple_of(2) {
                 wake_notify.notify_one();

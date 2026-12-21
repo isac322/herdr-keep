@@ -592,7 +592,8 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
             ledger_text = (self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8")
-            self.assertNotIn("b64", ledger_text)
+            ledger = json.loads(ledger_text)
+            self._assert_no_inline_preview_backup(ledger, ledger_text, user_svg_bytes)
             backup_dir = self.app_home / ".herdr-keep-backups"
             backup_file = backup_dir / "layout-preview-backup.json"
             self.assert_posix_mode(backup_dir, 0o700)
@@ -608,6 +609,46 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assert_posix_mode(preview_path, 0o600)
         finally:
             os.umask(old_umask)
+
+    def _assert_no_inline_preview_backup(self, ledger: dict, ledger_text: str, user_svg_bytes: bytes) -> None:
+        import base64
+
+        def has_b64_key(obj) -> bool:
+            if isinstance(obj, dict):
+                return any("b64" in str(k).lower() or has_b64_key(v) for k, v in obj.items())
+            if isinstance(obj, list):
+                return any(has_b64_key(v) for v in obj)
+            return False
+
+        self.assertNotIn("layoutPreviewBackup", ledger)
+        self.assertFalse(has_b64_key(ledger), f"Unexpected b64 key in install ledger: {ledger!r}")
+        self.assertNotIn(base64.b64encode(user_svg_bytes).decode("ascii"), ledger_text)
+        self.assertNotIn("secret 0600 svg", ledger_text)
+
+    def test_no_inline_preview_backup_allows_b64_hex_gen_and_rejects_inline_payload(self):
+        import base64
+
+        user_svg_bytes = b"<svg><!-- secret 0600 svg --></svg>\n"
+        safe_ledger = {
+            "layout": "keep",
+            "layoutPreviewBackupFile": ".herdr-keep-backups/layout-preview-backup.json",
+            "layoutPreviewBackupGen": "8b64a2531937538a",
+        }
+        self._assert_no_inline_preview_backup(safe_ledger, json.dumps(safe_ledger), user_svg_bytes)
+
+        bad_key_ledger = {
+            "layout": "keep",
+            "nested": {"layoutPreviewBackupB64": "eA=="},
+        }
+        with self.assertRaises(AssertionError):
+            self._assert_no_inline_preview_backup(bad_key_ledger, json.dumps(bad_key_ledger), user_svg_bytes)
+
+        bad_bytes_ledger = {
+            "layout": "keep",
+            "note": base64.b64encode(user_svg_bytes).decode("ascii"),
+        }
+        with self.assertRaises(AssertionError):
+            self._assert_no_inline_preview_backup(bad_bytes_ledger, json.dumps(bad_bytes_ledger), user_svg_bytes)
 
     def test_interrupted_upgrade_retains_durable_backup_across_retry_and_uninstall(self):
         import base64

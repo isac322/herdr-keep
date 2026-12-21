@@ -764,10 +764,14 @@ try {
   await clientA.pinSession("tb-sync-1", true);
   await clientA.upsertProject({ folder: workRepo, name: "Sync Repo", custom_name: true });
 
-  const deadline = Date.now() + 2000;
+  const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    const hasPin = receivedEvents.some((e) => e.event === "session.upserted" && e.data?.session?.id === "tb-sync-1");
-    const hasProj = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project");
+    const hasPin = receivedEvents.some(
+      (e) => e.event === "session.upserted" && e.data?.session?.id === "tb-sync-1" && e.data?.session?.pinnedAt != null
+    );
+    const hasProj = receivedEvents.some(
+      (e) => e.event === "state.patch" && e.data?.kind === "upsert_project" && e.data?.payload?.name === "Sync Repo"
+    );
     if (hasPin && hasProj) break;
     await sleep(15);
   }
@@ -894,12 +898,21 @@ try {
   );
 
   // 9. herdr-keepd connect --no-autostart stdio NDJSON peer tunnel & sync.since replay
-  const runPeerDialog = (framesToSend) =>
+  const runPeerDialog = (framesToSend, expectedResponses) =>
     new Promise((resolve, reject) => {
       const child = spawn(DAEMON_BIN, ["connect", "--no-autostart"], { env, stdio: ["pipe", "pipe", "pipe"] });
       const lines = [];
       let buf = "";
       let errText = "";
+      let stdinEnded = false;
+      const endStdinOnce = () => {
+        if (!stdinEnded) {
+          stdinEnded = true;
+          try {
+            child.stdin.end();
+          } catch {}
+        }
+      };
       child.stderr.on("data", (d) => {
         errText += d.toString("utf8");
       });
@@ -916,6 +929,7 @@ try {
             } catch {}
           }
         }
+        if (lines.length >= expectedResponses) endStdinOnce();
       });
       child.once("error", reject);
       const watchdog = setTimeout(() => {
@@ -927,25 +941,25 @@ try {
       for (const f of framesToSend) {
         child.stdin.write(`${JSON.stringify(f)}\n`);
       }
-      setTimeout(() => {
-        child.stdin.end();
-      }, 250);
       child.once("close", () => {
         clearTimeout(watchdog);
         resolve({ lines, errText });
       });
     });
 
-  const validPeer = await runPeerDialog([
-    {
-      type: "peer_hello",
-      id: "ph-1",
-      peer_core_id: "remote-core",
-      peer_version: "0.1.0",
-      schema_range: { min: 3, max: 3 },
-    },
-    { type: "req", id: "sync-1", method: "sync.since", params: { after_seq: 0 } },
-  ]);
+  const validPeer = await runPeerDialog(
+    [
+      {
+        type: "peer_hello",
+        id: "ph-1",
+        peer_core_id: "remote-core",
+        peer_version: "0.1.0",
+        schema_range: { min: 3, max: 3 },
+      },
+      { type: "req", id: "sync-1", method: "sync.since", params: { after_seq: 0 } },
+    ],
+    2
+  );
   assert.equal(validPeer.lines[0]?.type, "peer_welcome");
   assert.equal(validPeer.lines[0]?.ok, true);
   assert.equal(validPeer.lines[0]?.negotiated_schema, 3);
@@ -954,15 +968,18 @@ try {
   assert.equal(syncResFrame?.result?.mode, "delta");
   assert.ok(syncResFrame.result.events.some((e) => e.entity_id === "tb-sync-1" || e.session?.id === "tb-sync-1"));
 
-  const badPeer = await runPeerDialog([
-    {
-      type: "peer_hello",
-      id: "ph-2",
-      peer_core_id: "future-core",
-      peer_version: "0.9.0",
-      schema_range: { min: 4, max: 5 },
-    },
-  ]);
+  const badPeer = await runPeerDialog(
+    [
+      {
+        type: "peer_hello",
+        id: "ph-2",
+        peer_core_id: "future-core",
+        peer_version: "0.9.0",
+        schema_range: { min: 4, max: 5 },
+      },
+    ],
+    1
+  );
   assert.equal(badPeer.lines[0]?.type, "peer_welcome");
   assert.equal(badPeer.lines[0]?.ok, false);
   assert.equal(badPeer.lines[0]?.error?.code, "peer_version_incompatible");
@@ -1898,21 +1915,47 @@ try {
           port,
           socket: {
             open(s) {
+              const nextLine = (timeoutMs = 5000) => {
+                if (lines.length > 0) return Promise.resolve(lines.shift());
+                if (closed) return Promise.resolve(null);
+                return new Promise((res, rej) => {
+                  const t = setTimeout(() => rej(new Error("TCP nextLine timeout")), timeoutMs);
+                  waiters.push((v) => {
+                    clearTimeout(t);
+                    res(v);
+                  });
+                });
+              };
+              const nextMatching = async (pred, timeoutMs = 5000, label = "frame") => {
+                const deadline = Date.now() + timeoutMs;
+                for (;;) {
+                  const rem = deadline - Date.now();
+                  if (rem <= 0) throw new Error(`TCP nextMatching(${label}) timed out after ${timeoutMs}ms`);
+                  const msg = await nextLine(rem);
+                  if (msg === null) throw new Error(`TCP nextMatching(${label}) hit unexpected EOF`);
+                  if (msg?.type === "event") continue;
+                  if (pred(msg)) return msg;
+                  throw new Error(`TCP nextMatching(${label}) got unexpected frame: ${JSON.stringify(msg)}`);
+                }
+              };
+              const waitForEof = async (timeoutMs = 5000) => {
+                const deadline = Date.now() + timeoutMs;
+                for (;;) {
+                  const rem = deadline - Date.now();
+                  if (rem <= 0) throw new Error(`TCP waitForEof timed out after ${timeoutMs}ms`);
+                  const msg = await nextLine(rem);
+                  if (msg === null) return null;
+                  if (msg?.type === "event") continue;
+                  throw new Error(`TCP waitForEof got unexpected non-event frame: ${JSON.stringify(msg)}`);
+                }
+              };
               resolve({
                 send(obj) {
                   s.write(`${JSON.stringify(obj)}\n`);
                 },
-                nextLine(timeoutMs = 3000) {
-                  if (lines.length > 0) return Promise.resolve(lines.shift());
-                  if (closed) return Promise.resolve(null);
-                  return new Promise((res, rej) => {
-                    const t = setTimeout(() => rej(new Error("TCP nextLine timeout")), timeoutMs);
-                    waiters.push((v) => {
-                      clearTimeout(t);
-                      res(v);
-                    });
-                  });
-                },
+                nextLine,
+                nextMatching,
+                waitForEof,
                 close() {
                   s.end();
                 },
@@ -1952,13 +1995,13 @@ try {
         slot_id: "e2e-slot-1",
         client: { kind: "herdr-app", name: "e2e-tcp-1", version: "0.7.1", schema_version: 3, subscribe_events: true },
       });
-      const tw1 = await tc1.nextLine();
+      const tw1 = await tc1.nextMatching((m) => m?.type === "welcome", 5000, "tc1 welcome");
       assert.equal(tw1?.type, "welcome", "TCP NDJSON peek(1) accepted on same port as WS");
       assert.equal(tw1?.ok, true);
 
       tc1.send({ type: "hb" });
       tc1.send({ type: "req", id: "tcp-r1", method: "protocol.describe", params: {} });
-      const tr1 = await tc1.nextLine();
+      const tr1 = await tc1.nextMatching((m) => m?.type === "res" && m?.id === "tcp-r1", 5000, "tc1 tcp-r1");
       assert.equal(tr1?.type, "res");
       assert.equal(tr1?.id, "tcp-r1");
       assert.equal(tr1?.ok, true);
@@ -1979,7 +2022,7 @@ try {
           subscribe_events: true,
         },
       });
-      const twOther = await tcOther.nextLine();
+      const twOther = await tcOther.nextMatching((m) => m?.type === "welcome", 5000, "tcOther welcome");
       assert.equal(twOther?.type, "welcome");
 
       // 2nd connection with matching slot_id evicts tc1 cleanly while tcOther stays intact
@@ -1992,12 +2035,16 @@ try {
         slot_id: "e2e-slot-1",
         client: { kind: "herdr-app", name: "e2e-tcp-2", version: "0.7.1", schema_version: 3, subscribe_events: true },
       });
-      const tw2 = await tc2.nextLine();
+      const tw2 = await tc2.nextMatching((m) => m?.type === "welcome", 5000, "tc2 welcome");
       assert.equal(tw2?.type, "welcome");
-      const evictedEof = await tc1.nextLine();
+      const evictedEof = await tc1.waitForEof(5000);
       assert.equal(evictedEof, null, "replace_slot with matching slot_id evicts previous connection cleanly");
       tcOther.send({ type: "req", id: "tcp-r-other", method: "protocol.describe", params: {} });
-      const trOther = await tcOther.nextLine();
+      const trOther = await tcOther.nextMatching(
+        (m) => m?.type === "res" && m?.id === "tcp-r-other",
+        5000,
+        "tcOther tcp-r-other"
+      );
       assert.equal(trOther?.id, "tcp-r-other");
       assert.equal(trOther?.ok, true, "distinct slot_id connection stays connected");
       tcOther.close();
@@ -3167,12 +3214,20 @@ try {
         }
       })();
 
-      // Wait briefly for ui_register processing then test all `herdr-keepd ui` subcommands
-      await sleep(100);
-      const { stdout: instOut } = await execFileAsync(DAEMON_BIN, ["ui", "instances"], { env: ubEnv, timeout: 10000 });
-      const instJson = JSON.parse(instOut);
+      // Wait for ui_register processing then test all `herdr-keepd ui` subcommands
+      let instJson = null;
+      const uiRegDeadline = Date.now() + 5000;
+      while (Date.now() < uiRegDeadline) {
+        const { stdout: instOut } = await execFileAsync(DAEMON_BIN, ["ui", "instances"], {
+          env: ubEnv,
+          timeout: 10000,
+        });
+        instJson = JSON.parse(instOut);
+        if (instJson.instances?.some((x) => x.instanceId === "keep-test-mod")) break;
+        await sleep(50);
+      }
       assert.ok(
-        instJson.instances?.some((x) => x.instanceId === "keep-test-mod"),
+        instJson?.instances?.some((x) => x.instanceId === "keep-test-mod"),
         "E2E-24b: herdr-keepd ui instances lists registered mod"
       );
 

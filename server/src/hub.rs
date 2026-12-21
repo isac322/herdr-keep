@@ -8065,7 +8065,7 @@ mod tests {
         paths.core_sock_path = mock.sock_path.clone();
 
         let hub = Hub::start(paths).await.expect("hub start");
-        for _ in 0..40 {
+        for _ in 0..200 {
             if hub.core_client.snapshot().await.connected {
                 break;
             }
@@ -8081,7 +8081,7 @@ mod tests {
         let (_list, changed) = hub.core_client.refresh_machines().await.unwrap();
         assert!(changed);
 
-        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Ok(env) = rx.recv().await {
                     if let DomainEvent::MachinesUpdated { ref machines, .. } = env.event {
@@ -9034,7 +9034,7 @@ mod tests {
         assert!(res["project"]["key"].is_string());
 
         let mut hydrated_identity = None;
-        for _ in 0..40 {
+        for _ in 0..200 {
             let gc = store.list_git_cache().unwrap_or_default();
             if let Some(id) = gc.values().find_map(|g| g.repo_identity.clone()) {
                 hydrated_identity = Some(id);

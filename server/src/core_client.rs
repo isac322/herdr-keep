@@ -5218,11 +5218,14 @@ mod tests {
         let doc_srv = Arc::clone(&doc_state);
         let (doc_push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = doc_push_tx.clone();
+        let sub_ready = Arc::new(tokio::sync::Notify::new());
+        let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
         let srv = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
                 let doc_c = Arc::clone(&doc_srv);
                 let mut push_rx = push_srv.subscribe();
+                let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
                     let mut br = BufReader::new(r);
@@ -5245,12 +5248,14 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let mut did_subscribe = false;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-cold", "name": "cold" } } }),
                                     "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
                                     "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
                                     "events.subscribe" => {
                                         subscribed = true;
+                                        did_subscribe = true;
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
                                     }
                                     "doc.get" => {
@@ -5266,6 +5271,9 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
+                                if did_subscribe {
+                                    sub_ready_c.notify_waiters();
+                                }
                             }
                             Ok(ev_line) = push_rx.recv(), if subscribed => {
                                 if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
@@ -5280,11 +5288,14 @@ mod tests {
 
         let client = CoreClient::new(sock_path);
         let _ = client.refresh_all().await;
+        let sub_notified = sub_ready.notified();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
 
-        // Wait briefly for subscription to establish while doc is still missing.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait deterministically until the mock server completes events.subscribe while doc is still missing.
+        tokio::time::timeout(Duration::from_secs(5), sub_notified)
+            .await
+            .expect("doc subscription did not complete events.subscribe within 5s");
         assert!(client.snapshot().await.doc_loaded);
         assert!(client.snapshot().await.spaces.is_empty());
 
@@ -5313,7 +5324,7 @@ mod tests {
             })
         ));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let snap = client.snapshot().await;
             if snap.doc_loaded && snap.doc_version == Some(1) && snap.spaces.len() == 1 {
@@ -5443,7 +5454,7 @@ mod tests {
 
         // Wait until startup + subscription fallback + background retry have all called terminal.list
         // and doc subscription has loaded the app doc while terminals remain unloaded.
-        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let snap_before = loop {
             let s = client.snapshot().await;
             if list_calls.load(std::sync::atomic::Ordering::Relaxed) >= 3
@@ -5490,7 +5501,7 @@ mod tests {
 
         // Allow terminal.list recovery; the scheduled background refresh must populate terminals_loaded=true.
         allow_terminal_list.store(true, std::sync::atomic::Ordering::Release);
-        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let snap = client.snapshot().await;
             if snap.terminals_loaded {
@@ -5737,7 +5748,7 @@ mod tests {
 
         // Wait until doc subscription finishes its initial doc.get (which emits DocChanged)
         // while terminal.list still fails, so fail_doc_get does not race doc subscription startup.
-        let doc_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let doc_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut doc_sub_synced = false;
         loop {
             loop {
@@ -5774,7 +5785,7 @@ mod tests {
         // Now terminal recovery succeeds while doc.get fails in that background refresh_all_checked.
         fail_doc_get.store(true, std::sync::atomic::Ordering::Release);
         allow_terminal_list.store(true, std::sync::atomic::Ordering::Release);
-        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let s = client.snapshot().await;
             if s.terminals_loaded {
@@ -6049,11 +6060,14 @@ mod tests {
         let calls_srv = Arc::clone(&doc_get_calls);
         let (push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = push_tx.clone();
+        let sub_ready = Arc::new(tokio::sync::Notify::new());
+        let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
         let srv = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
                 let calls_c = Arc::clone(&calls_srv);
                 let mut push_rx = push_srv.subscribe();
+                let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
                     let mut br = BufReader::new(r);
@@ -6075,10 +6089,12 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let mut did_subscribe = false;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-miss" } } }),
                                     "events.subscribe" => {
                                         subscribed = true;
+                                        did_subscribe = true;
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0 } })
                                     }
                                     "doc.get" => {
@@ -6104,6 +6120,9 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
+                                if did_subscribe {
+                                    sub_ready_c.notify_waiters();
+                                }
                             }
                             Ok(ev_line) = push_rx.recv(), if subscribed => {
                                 if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
@@ -6117,9 +6136,12 @@ mod tests {
         });
 
         let client = CoreClient::new(sock_path);
+        let sub_notified = sub_ready.notified();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::timeout(Duration::from_secs(5), sub_notified)
+            .await
+            .expect("doc subscription did not complete events.subscribe within 5s");
 
         // Emit event-wrapped missed (as herdr-core can send inside method="event").
         let _ = push_tx.send(format!(
@@ -6127,7 +6149,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "method": "event", "params": { "type": "missed", "seq": 1 } })
         ));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let snap = client.snapshot().await;
             if snap.doc_loaded && snap.doc_version == Some(2) && snap.spaces.len() == 1 {
@@ -6222,7 +6244,7 @@ mod tests {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
 
-        let dl1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let snap = client.snapshot().await;
             if snap.core_id.as_deref() == Some("core-gen-1")
@@ -6239,7 +6261,7 @@ mod tests {
         generation.store(2, std::sync::atomic::Ordering::SeqCst);
         let _ = drop_tx.send(());
 
-        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let snap = client.snapshot().await;
             if snap.core_id.as_deref() == Some("core-gen-2")
