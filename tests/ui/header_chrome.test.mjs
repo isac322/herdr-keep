@@ -605,6 +605,18 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
             "Approval remains visible in every layout"
           );
+          sbView.hoveredRow = "tb1";
+          const hovering = sbView.rowNodeFor(
+            core.C(),
+            { ...compactWithChild, canAwaitChildren: true, badge: { id: "pending_approval" } },
+            "attn",
+            settings,
+            "tb1",
+            Date.now()
+          );
+          assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
+          for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
+          sbView.hoveredRow = null;
           for (const section of ["active", "pinned", "attn", "working", "settled", "snoozed"]) {
             for (const item of [
               compactWithChild,

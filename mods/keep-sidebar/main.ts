@@ -1408,6 +1408,89 @@ export default class KeepSidebar extends View {
     return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, recessive, idPrefix);
   }
 
+  private activeActions(
+    c: ThemePalette,
+    item: ResolvedSession,
+    idPrefix: string,
+    innerId: (id: string) => string
+  ): Element {
+    const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
+    const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
+    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
+    return zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+      h_flex()
+        .h(24)
+        .gap(2)
+        .items_center()
+        .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
+          el.child(
+            zedIconBtn(c, {
+              id: innerId(`ra-await-${item.tabId}`),
+              icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
+              tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
+              bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
+              color: c.working,
+              hoverBg: c.workingSurface,
+              active: Boolean(item.isAwaitingChildren),
+              activeBg: c.workingSurface,
+              activeColor: c.working,
+              size: 24,
+              iconSize: 13,
+              onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
+            })
+          )
+        )
+        .child(
+          zedIconBtn(c, {
+            id: innerId(`ra-pin-${item.tabId}`),
+            icon: item.pinned ? "pin-off" : "pin",
+            tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+            bg: c.raised,
+            active: item.pinned,
+            activeColor: c.fg,
+            size: 24,
+            iconSize: 13,
+            onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
+          })
+        )
+        .child(
+          zedIconBtn(c, {
+            id: snoozeTriggerId,
+            icon: "alarm-clock",
+            tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
+            bg: c.raised,
+            size: 24,
+            iconSize: 13,
+            onMouseDown: (ev) => {
+              this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
+            },
+            onClick: () => {
+              toggleAnchoredPopup({
+                triggerId: snoozeTriggerId,
+                pressState: this._snoozePress,
+                mod: "keep-snooze",
+                width: UI.popupSnoozeW,
+                align: "left",
+                props: { tabId: item.tabId, title: item.title },
+              });
+              this._snoozePress = null;
+            },
+          })
+        )
+        .child(
+          zedIconBtn(c, {
+            id: innerId(`ra-stl-${item.tabId}`),
+            icon: item.settled ? "rotate-ccw" : "circle-check",
+            tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+            bg: c.raised,
+            size: 24,
+            iconSize: 13,
+            onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
+          })
+        )
+    );
+  }
+
   private fullCard(
     c: ThemePalette,
     item: ResolvedSession,
@@ -1428,105 +1511,25 @@ export default class KeepSidebar extends View {
     const compactActions = isHov && this.viewW > 0 && this.viewW < 300;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
-    // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
-    // predates tracked PRs sends no list (`null`), and then the branch PR keeps its old full badge.
+    // Only show diff totals when the counts describe a single tracked PR.
     const tracked = sortTrackedPrs(item.trackedPrs);
     const branchPrOwnershipKnown = Array.isArray(item.trackedPrs);
     const lead = tracked[0] || null;
     const leadVis = lead ? prVisual(c, lead) : null;
-    // Diff counts only for a single PR; for several they would not say which one they belong to.
     const diffPr = tracked.length === 1 && lead?.number ? lead : null;
     const diffAdds = diffPr?.additions || 0;
     const diffDels = diffPr?.deletions || 0;
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
-
     const hostBadge = item.machine ? zedPill(c, { label: item.machine, size: "xs" }) : null;
-
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
-    const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
-    const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
-    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
     const rightSlot =
       dormantSlot ?? this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, compactActions, innerId);
-    const buildHoverSlot = () =>
-      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
-        h_flex()
-          .h(24)
-          .gap(2)
-          .items_center()
-          .when(Boolean(item.isAwaitingChildren || item.canAwaitChildren), (el) =>
-            el.child(
-              zedIconBtn(c, {
-                id: innerId(`ra-await-${item.tabId}`),
-                icon: item.isAwaitingChildren ? "rotate-ccw" : "hourglass",
-                tip: item.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-                bg: item.isAwaitingChildren ? c.workingSurface : c.raised,
-                color: c.working,
-                hoverBg: c.workingSurface,
-                active: Boolean(item.isAwaitingChildren),
-                activeBg: c.workingSurface,
-                activeColor: c.working,
-                size: 24,
-                iconSize: 13,
-                onClick: () => awaitChildrenThread(item.tabId, !item.isAwaitingChildren),
-              })
-            )
-          )
-          .child(
-            zedIconBtn(c, {
-              id: innerId(`ra-pin-${item.tabId}`),
-              icon: item.pinned ? "pin-off" : "pin",
-              tip: item.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-              bg: c.raised,
-              active: item.pinned,
-              activeColor: c.fg,
-              size: 24,
-              iconSize: 13,
-              onClick: () => (item.pinned ? unpinThread(item.tabId) : pinThread(item.tabId)),
-            })
-          )
-          .child(
-            zedIconBtn(c, {
-              id: snoozeTriggerId,
-              icon: "alarm-clock",
-              tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
-              bg: c.raised,
-              size: 24,
-              iconSize: 13,
-              onMouseDown: (ev) => {
-                this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
-              },
-              onClick: () => {
-                toggleAnchoredPopup({
-                  triggerId: snoozeTriggerId,
-                  pressState: this._snoozePress,
-                  mod: "keep-snooze",
-                  width: UI.popupSnoozeW,
-                  align: "left",
-                  props: { tabId: item.tabId, title: item.title },
-                });
-                this._snoozePress = null;
-              },
-            })
-          )
-          .child(
-            zedIconBtn(c, {
-              id: innerId(`ra-stl-${item.tabId}`),
-              icon: item.settled ? "rotate-ccw" : "circle-check",
-              tip: item.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-              bg: c.raised,
-              size: 24,
-              iconSize: 13,
-              onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
-            })
-          )
-      );
     const hasDiff = diffAdds > 0 || diffDels > 0;
     if (!dormantSlot && !isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed row actions for QA bridge revealHover without altering GPUI unhovered badges.
-      buildHoverSlot();
+      this.activeActions(c, item, idPrefix, innerId);
     }
     const leadPrEl = leadVis
       ? h_flex()
@@ -1749,7 +1752,7 @@ export default class KeepSidebar extends View {
           .when((dormantSlot !== null || !isHov || Boolean(item.badge) || inAttn) && Boolean(rightSlot), (el) =>
             el.child(rightSlot!)
           )
-          .when(!dormantSlot && isHov, (el) => el.child(buildHoverSlot())),
+          .when(!dormantSlot && isHov, (el) => el.child(this.activeActions(c, item, idPrefix, innerId))),
       ],
     });
     if (!hasActiveHandoff || !activeHandoff) return rowEl;
@@ -1916,73 +1919,41 @@ export default class KeepSidebar extends View {
       : null;
 
     let rightSlot: Element | null = null;
+    const dormant = mode === "settled" || mode === "snoozed";
     const buildSlimHoverSlot = () =>
-      zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
-        mode === "snoozed"
-          ? zedIconBtn(c, {
-              id: innerId(`ra-wake-${item.tabId}`),
-              icon: "bell",
-              tip: t("sidebar.wakeThread"),
-              bg: c.raised,
-              activeColor: c.blocked,
-              size: 24,
-              iconSize: 13,
-              onClick: () => wakeThread(item.tabId),
-            })
-          : mode === "settled"
-            ? zedIconBtn(c, {
-                id: innerId(`ra-unstl-${item.tabId}`),
-                icon: "rotate-ccw",
-                tip: t("sidebar.unsettleThread"),
-                bg: c.raised,
-                size: 24,
-                iconSize: 13,
-                onClick: () => requestSettleThread(item.tabId, false, "manual"),
-              })
-            : item.isAwaitingChildren
-              ? h_flex()
-                  .h(20)
-                  .gap(2)
-                  .items_center()
-                  .child(
-                    zedIconBtn(c, {
-                      id: innerId(`ra-await-s-${item.tabId}`),
-                      icon: "rotate-ccw",
-                      tip: t("sidebar.stopAwaitChildren"),
-                      bg: c.workingSurface,
-                      color: c.working,
-                      hoverBg: c.workingSurface,
-                      active: true,
-                      activeBg: c.workingSurface,
-                      activeColor: c.working,
-                      size: 24,
-                      iconSize: 13,
-                      onClick: () => awaitChildrenThread(item.tabId, false),
-                    })
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: innerId(`ra-stl-s-${item.tabId}`),
-                      icon: "circle-check",
-                      tip: t("sidebar.settleThread"),
-                      bg: c.raised,
-                      size: 24,
-                      iconSize: 13,
-                      onClick: () => requestSettleThread(item.tabId, true, "manual"),
-                    })
-                  )
+      !dormant
+        ? this.activeActions(c, item, idPrefix, innerId)
+        : zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
+            mode === "snoozed"
+              ? zedIconBtn(c, {
+                  id: innerId(`ra-wake-${item.tabId}`),
+                  icon: "bell",
+                  tip: t("sidebar.wakeThread"),
+                  bg: c.raised,
+                  activeColor: c.blocked,
+                  size: 24,
+                  iconSize: 13,
+                  onClick: () => wakeThread(item.tabId),
+                })
               : zedIconBtn(c, {
-                  id: innerId(`ra-stl-s-${item.tabId}`),
-                  icon: "circle-check",
-                  tip: t("sidebar.settleThread"),
+                  id: innerId(`ra-unstl-${item.tabId}`),
+                  icon: "rotate-ccw",
+                  tip: t("sidebar.unsettleThread"),
                   bg: c.raised,
                   size: 24,
                   iconSize: 13,
-                  onClick: () => requestSettleThread(item.tabId, true, "manual"),
+                  onClick: () => requestSettleThread(item.tabId, false, "manual"),
                 })
-      );
-    const dormant = mode === "settled" || mode === "snoozed";
-    const keepStatus = !dormant && (this.isWokeAttention(item) || canShowUnreadSettlePill(item, mode === "attn"));
+          );
+    const keepStatus =
+      !dormant &&
+      (this.isWokeAttention(item) ||
+        canShowUnreadSettlePill(item, mode === "attn") ||
+        Boolean(item.isOwnBlocked) ||
+        item.badge?.id === "failed" ||
+        item.badge?.id === "plan_ready" ||
+        item.badge?.id === "pending_approval" ||
+        item.badge?.id === "awaiting_input");
     if (isHov && !keepStatus) {
       rightSlot = buildSlimHoverSlot();
     } else if (!dormant) {
@@ -1994,9 +1965,10 @@ export default class KeepSidebar extends View {
         mode === "attn",
         inert,
         isRecessive,
-        this.viewW > 0 && this.viewW < 300,
+        isHov || (this.viewW > 0 && this.viewW < 300),
         innerId
       );
+      if (isHov) rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
         .text_size(UI.fsMeta)
@@ -2019,7 +1991,7 @@ export default class KeepSidebar extends View {
             .child(ageEl)
         : ageEl;
     }
-    if (!keepStatus && !isHov && !inert && getQaFrameCollector()) {
+    if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
       buildSlimHoverSlot();
     }
