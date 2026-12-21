@@ -606,6 +606,8 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             "Approval remains visible in every layout"
           );
           sbView.hoveredRow = "tb1";
+          const savedW = sbView.viewW;
+          sbView.viewW = 312;
           const hovering = sbView.rowNodeFor(
             core.C(),
             { ...compactWithChild, canAwaitChildren: true, badge: { id: "pending_approval" } },
@@ -616,6 +618,26 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           );
           assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
           for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
+          if (compact || grouped) {
+            sbView.viewW = 220;
+            const narrow = sbView.rowNodeFor(
+              core.C(),
+              {
+                ...compactWithChild,
+                machine: "long-host-name",
+                canAwaitChildren: true,
+                badge: { id: "pending_approval" },
+              },
+              "attn",
+              settings,
+              "tb1",
+              Date.now()
+            );
+            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.shortApprove"));
+            assert.ok(findById(narrow, "ra-stl-tb1").node);
+            assert.ok(!drv.collectText(narrow).includes("long-host-name"));
+          }
+          sbView.viewW = savedW;
           sbView.hoveredRow = null;
           for (const section of ["active", "pinned", "attn", "working", "settled", "snoozed"]) {
             for (const item of [

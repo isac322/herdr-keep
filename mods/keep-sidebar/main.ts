@@ -1788,7 +1788,8 @@ export default class KeepSidebar extends View {
     inert: boolean,
     isRecessive: boolean,
     compactActions: boolean,
-    innerId: (id: string) => string
+    innerId: (id: string) => string,
+    iconOnly = false
   ): Element {
     const badge = item.badge?.id;
     const alert = (icon: string, color: Color, surface: Color, label: string) => {
@@ -1802,7 +1803,8 @@ export default class KeepSidebar extends View {
         .gap(4)
         .items_center()
         .child(svg(I(icon)).size(12).flex_none().text_color(color))
-        .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
+        .when(iconOnly, (el) => el.id(innerId(`ra-status-${item.tabId}`)).tooltip(label))
+        .when(!iconOnly, (el) => el.child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label)))
         .when(Boolean(waitAge) && !compactActions, (el) =>
           el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
         );
@@ -1954,6 +1956,7 @@ export default class KeepSidebar extends View {
         item.badge?.id === "plan_ready" ||
         item.badge?.id === "pending_approval" ||
         item.badge?.id === "awaiting_input");
+    const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
     if (isHov && !keepStatus) {
       rightSlot = buildSlimHoverSlot();
     } else if (!dormant) {
@@ -1966,7 +1969,8 @@ export default class KeepSidebar extends View {
         inert,
         isRecessive,
         isHov || (this.viewW > 0 && this.viewW < 300),
-        innerId
+        innerId,
+        tightHover
       );
       if (isHov) rightSlot = h_flex().items_center().gap(4).child(rightSlot).child(buildSlimHoverSlot());
     } else if (mode === "snoozed" && item.snoozedUntil) {
@@ -2166,7 +2170,7 @@ export default class KeepSidebar extends View {
                               )
                           )
                   )
-                  .when(s.uxCompactRows, (el) =>
+                  .when(s.uxCompactRows && !tightHover, (el) =>
                     el.child(renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name))
                   )
                   .child(
@@ -2181,15 +2185,15 @@ export default class KeepSidebar extends View {
                       fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
                     })
                   )
-                  .when(!multiline && sub.length > 0, (el) =>
+                  .when(!isHov && !multiline && sub.length > 0, (el) =>
                     el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.muted).child(sub.join(" · ")))
                   )
-                  .when(mode === "folder" && showHostInFolder && !item.machine, (el) =>
+                  .when(!isHov && mode === "folder" && showHostInFolder && !item.machine, (el) =>
                     el.child(
                       svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim).tooltip(t("common.thisComputer"))
                     )
                   )
-                  .when((mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
+                  .when(!isHov && (mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
                     el.child(zedPill(c, { label: item.machine!, size: "xs" }))
                   )
               )
