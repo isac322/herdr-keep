@@ -3609,8 +3609,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             "Unverified favicon falls back to Bauhaus instead of blank image box"
           );
           await flushAsync();
-          for (let i = 0; i < 10; i++) {
-            await new Promise((r) => setTimeout(r, 10));
+          for (let i = 0; i < 100; i++) {
+            await new Promise((r) => setTimeout(r, 15));
             await flushAsync();
             if (
               JSON.stringify(

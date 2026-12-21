@@ -241,10 +241,16 @@ mod tests {
         reg.clear_worktree_lease("/tmp/wts/repo/wt-1");
         assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-1"));
 
-        reg.lease_worktree("/tmp/wts/repo/wt-short", Duration::from_millis(15));
+        reg.lease_worktree("/tmp/wts/repo/wt-short", Duration::from_millis(150));
         assert!(reg.is_worktree_leased("/tmp/wts/repo/wt-short"));
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(!reg.is_worktree_leased("/tmp/wts/repo/wt-short"));
+        let lease_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while reg.is_worktree_leased("/tmp/wts/repo/wt-short") {
+            assert!(
+                std::time::Instant::now() < lease_deadline,
+                "short worktree lease did not expire within 2s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         reg.mark_worktree_removing("/tmp/wts/repo/wt-del/");
         assert_eq!(

@@ -1587,8 +1587,12 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           false,
           "keep-toast waits quietly during 180ms grace check"
         );
-        await new Promise((r) => setTimeout(r, 230));
-        await flushAsync();
+        const ktGraceDeadline = Date.now() + 1500;
+        while (Date.now() < ktGraceDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+          await flushAsync();
+          if (collectIds(ktGenView.render(ktGenCx)).includes("keep-toast")) break;
+        }
         assert.equal(
           host.closedOverlays.includes("ov-toast-gen"),
           false,
@@ -2031,9 +2035,13 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             khRetryView._cancelFocusRetainTimer,
             "Retry Timer Recovery: KeepHeader schedules 100ms retry timer"
           );
-          await new Promise((r) => setTimeout(r, 130));
-          await flushAsync();
-          khRetryView.render(khRetryCx);
+          const retryDeadline = Date.now() + 1500;
+          while (Date.now() < retryDeadline) {
+            await new Promise((r) => setTimeout(r, 15));
+            await flushAsync();
+            khRetryView.render(khRetryCx);
+            if (host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length >= 2) break;
+          }
           assert.equal(
             host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length,
             2,
@@ -3856,8 +3864,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         return { ok: true };
       };
       core.startDaemonSync(makeCx());
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && !core.isDaemonConnected(); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       core.mutateState((d) => {
         d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
       });
@@ -3869,8 +3879,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const preHoScrollCreated = stats.scrollCreated;
       const kh28 = mountView("keep-handoff", { tabId: "tb1", triggerId: "hdr-handoff-btn", overlay: "ov-ho-28" });
       views29.push(kh28.view);
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && !hoRpcCalls.some((c) => c.method === "session.handoff.preflight"); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       const khTree1 = kh28.view.render(kh28.cx);
       const khIds1 = collectIds(khTree1);
       assert.ok(khIds1.includes("ho-peer-local"), "28a: includes current machine row");
@@ -3898,19 +3910,25 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const khTreeMenu = kh28.view.render(kh28.cx);
       assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-source"), "28a: source option present");
       assert.ok(collectIds(khTreeMenu).includes("ho-harness-opt-codex"), "28a: installed codex option present");
-      clickElement(khTreeMenu, "ho-harness-opt-codex");
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
       const pfCalls = () => hoRpcCalls.filter((c) => c.method === "session.handoff.preflight");
+      const pfBeforeCodex = pfCalls().length;
+      clickElement(khTreeMenu, "ho-harness-opt-codex");
+      for (let i = 0; i < 100 && pfCalls().length <= pfBeforeCodex; i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       assert.equal(
         pfCalls().at(-1)?.params?.target_agent,
         "codex",
         "28a: explicit harness selection forwards target_agent to preflight"
       );
+      const pfBeforeSource = pfCalls().length;
       clickElement(kh28.view.render(kh28.cx), "ho-harness-toggle");
       clickElement(kh28.view.render(kh28.cx), "ho-harness-opt-source");
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && pfCalls().length <= pfBeforeSource; i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       assert.equal(
         pfCalls().at(-1)?.params?.target_agent,
         undefined,
@@ -3945,8 +3963,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "28a: busyChildren>0 uses Queue switch CTA"
       );
       clickElement(khChildBusy, "ho-start");
-      await flushAsync();
-      await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && !hoRpcCalls.some((c) => c.method === "session.handoff.start"); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 15));
+      }
       const startCall = hoRpcCalls.filter((c) => c.method === "session.handoff.start").at(-1);
       assert.equal(startCall?.params?.wait_for_idle, true, "28a: busyChildren>0 sends wait_for_idle: true");
       assert.equal(stats.scrollCreated, preHoScrollCreated + 1, "28a: keep-handoff owns 1 ScrollHandle");

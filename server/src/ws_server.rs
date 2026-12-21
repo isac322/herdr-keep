@@ -3324,135 +3324,152 @@ mod tests {
 
     #[tokio::test]
     async fn ws_server_counts_and_prioritizes_rpc_replies_within_pacing_window() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let hub = build_ws_test_hub(tmp.path()).await;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-        let addr = listener.local_addr().unwrap();
-        let tok = "ws-rpc-pace-secret".to_string();
-        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let hub_srv = Arc::clone(&hub);
-        let tok_srv = tok.clone();
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let hub = build_ws_test_hub(tmp.path()).await;
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+            let addr = listener.local_addr().unwrap();
+            let tok = "ws-rpc-pace-secret".to_string();
+            let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let hub_srv = Arc::clone(&hub);
+            let tok_srv = tok.clone();
 
-        let srv = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
-        });
-
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .expect("ws connect");
-        let hello = json!({
-            "type": "hello",
-            "id": "hw-rpc-pace",
-            "token": tok,
-            "client": {
-                "kind": "herdr-app",
-                "name": "ws-rpc-pace-test",
-                "version": "0.2.0",
-                "schema_version": 3,
-                "subscribe_events": true
-            }
-        });
-        ws.send(Message::Text(hello.to_string().into()))
-            .await
-            .unwrap();
-        let _ = ws.next().await.unwrap().unwrap();
-
-        let core_id = hub.local_core_id().await;
-        let t_start = tokio::time::Instant::now();
-        // Saturate the initial 4-frame window with events.
-        for seq in 1..=4i64 {
-            let _ = hub.events.send(DomainEvent::StatePatch {
-                core_id: core_id.clone(),
-                machine: None,
-                seq,
-                kind: "upsert_project".into(),
-                entity_id: format!("rp-{seq}"),
-                payload: json!({ "seq": seq }),
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
             });
-        }
-        let mut initial_events = 0usize;
-        while initial_events < 4 {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
                 .await
-                .unwrap()
-                .unwrap()
+                .expect("ws connect");
+            let hello = json!({
+                "type": "hello",
+                "id": "hw-rpc-pace",
+                "token": tok,
+                "client": {
+                    "kind": "herdr-app",
+                    "name": "ws-rpc-pace-test",
+                    "version": "0.2.0",
+                    "schema_version": 3,
+                    "subscribe_events": true
+                }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
                 .unwrap();
-            if let Message::Text(txt) = msg {
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v["type"] == "event" && v["event"] == "state.patch" {
-                    initial_events += 1;
+            let _ = ws.next().await.unwrap().unwrap();
+
+            let core_id = hub.local_core_id().await;
+            let t_start = tokio::time::Instant::now();
+            // Saturate the initial 4-frame window with events.
+            for seq in 1..=4i64 {
+                let _ = hub.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: "upsert_project".into(),
+                    entity_id: format!("rp-{seq}"),
+                    payload: json!({ "seq": seq }),
+                });
+            }
+            let mut initial_events = 0usize;
+            while initial_events < 4 {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(txt) = msg {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    if v["type"] == "event" && v["event"] == "state.patch" {
+                        initial_events += 1;
+                    }
                 }
             }
-        }
 
-        // During the 60ms cooldown window, enqueue 2 staged events and flush 3 synchronous-reply
-        // requests in a single TCP batch so all 3 replies sit in `out_rx` before the window reopens.
-        for seq in 5..=6i64 {
-            let _ = hub.events.send(DomainEvent::StatePatch {
-                core_id: core_id.clone(),
-                machine: None,
-                seq,
-                kind: "upsert_project".into(),
-                entity_id: format!("rp-{seq}"),
-                payload: json!({ "seq": seq }),
-            });
-        }
-        for i in 1..=3 {
-            let req = json!({
-                "type": "req",
-                "id": format!("r-{i}"),
-                "method": "__pace_probe__",
-                "params": {}
-            });
-            ws.feed(Message::Text(req.to_string().into()))
-                .await
-                .unwrap();
-        }
-        ws.flush().await.unwrap();
+            // During the 60ms cooldown window, enqueue 2 staged events and flush 3 synchronous-reply
+            // requests in a single TCP batch so all 3 replies sit in `out_rx` before the window reopens.
+            for seq in 5..=6i64 {
+                let _ = hub.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: "upsert_project".into(),
+                    entity_id: format!("rp-{seq}"),
+                    payload: json!({ "seq": seq }),
+                });
+            }
+            for i in 1..=3 {
+                let req = json!({
+                    "type": "req",
+                    "id": format!("r-{i}"),
+                    "method": "__pace_probe__",
+                    "params": {}
+                });
+                ws.feed(Message::Text(req.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            ws.flush().await.unwrap();
 
-        // Next 5 frames: the 3 RPC replies + 2 events. Because the 3 RPC replies debit 3 of the 4
-        // slots in the second window, only 1 event can ride with them and the 2nd event must wait
-        // until the third window (>= ~110ms from t_start).
-        let mut labels: Vec<String> = Vec::new();
-        let mut frame_times = Vec::new();
-        while labels.len() < 5 {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if let Message::Text(txt) = msg {
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v["type"] == "res" {
-                    labels.push(format!("res:{}", v["id"].as_str().unwrap_or("")));
-                    frame_times.push(tokio::time::Instant::now());
-                } else if v["type"] == "event" && v["event"] == "state.patch" {
-                    labels.push(format!("ev:{}", v["seq"].as_i64().unwrap()));
-                    frame_times.push(tokio::time::Instant::now());
+            // If OS scheduling stalled past 45ms before our test setup even flushed, retry cleanly
+            // instead of falsely failing (or trivially passing) the 60ms window assertion.
+            if t_start.elapsed() >= std::time::Duration::from_millis(45) {
+                let _ = ws.close(None).await;
+                let _ = srv.await;
+                assert!(
+                    attempt < 3,
+                    "WS pacing test setup stalled past 45ms on all 3 attempts"
+                );
+                continue;
+            }
+
+            // Next 5 frames: the 3 RPC replies + 2 events. Because the 3 RPC replies debit 3 of the 4
+            // slots in the second window, only 1 event can ride with them and the 2nd event must wait
+            // until the third window (>= ~110ms from t_start).
+            let mut labels: Vec<String> = Vec::new();
+            let mut frame_times = Vec::new();
+            while labels.len() < 5 {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(txt) = msg {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    if v["type"] == "res" {
+                        labels.push(format!("res:{}", v["id"].as_str().unwrap_or("")));
+                        frame_times.push(tokio::time::Instant::now());
+                    } else if v["type"] == "event" && v["event"] == "state.patch" {
+                        labels.push(format!("ev:{}", v["seq"].as_i64().unwrap()));
+                        frame_times.push(tokio::time::Instant::now());
+                    }
                 }
             }
-        }
-        assert!(
-            labels[..3].iter().all(|l| l.starts_with("res:")),
-            "RPC replies must be prioritized ahead of staged events when window opens: {labels:?}"
-        );
-        assert_eq!(labels[3], "ev:5");
-        assert_eq!(labels[4], "ev:6");
-        assert!(
-            frame_times[0].saturating_duration_since(t_start)
-                >= std::time::Duration::from_millis(55),
-            "RPC replies must wait during active pacing cooldown"
-        );
-        assert!(
-            frame_times[4].saturating_duration_since(t_start)
-                >= std::time::Duration::from_millis(110),
-            "2nd staged event after 3 RPC replies + 1 event must wait for next 60ms window (elapsed={:?})",
-            frame_times[4].saturating_duration_since(t_start)
-        );
+            assert!(
+                labels[..3].iter().all(|l| l.starts_with("res:")),
+                "RPC replies must be prioritized ahead of staged events when window opens: {labels:?}"
+            );
+            assert_eq!(labels[3], "ev:5");
+            assert_eq!(labels[4], "ev:6");
+            assert!(
+                frame_times[0].saturating_duration_since(t_start)
+                    >= std::time::Duration::from_millis(55),
+                "RPC replies must wait during active pacing cooldown"
+            );
+            assert!(
+                frame_times[4].saturating_duration_since(t_start)
+                    >= std::time::Duration::from_millis(110),
+                "2nd staged event after 3 RPC replies + 1 event must wait for next 60ms window (elapsed={:?})",
+                frame_times[4].saturating_duration_since(t_start)
+            );
 
-        let _ = ws.close(None).await;
-        let _ = srv.await;
+            let _ = ws.close(None).await;
+            let _ = srv.await;
+            break;
+        }
     }
 
     #[tokio::test]
@@ -3924,7 +3941,8 @@ mod tests {
         let _ = ws.next().await.unwrap().unwrap();
 
         let t_start = tokio::time::Instant::now();
-        for i in 1..=8 {
+        // With 4-frame/60ms WS pacing enabled, 24 sequential RPCs would take at least 5 * 60ms = 300ms.
+        for i in 1..=24 {
             let req = json!({
                 "type": "req",
                 "id": format!("np-{i}"),
@@ -3946,8 +3964,8 @@ mod tests {
         }
         let elapsed = t_start.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(55),
-            "subscribe_events=false must not incur 60ms WS pacing across 8 sequential RPCs (elapsed={elapsed:?})"
+            elapsed < std::time::Duration::from_millis(240),
+            "subscribe_events=false must not incur 60ms WS pacing across 24 sequential RPCs (elapsed={elapsed:?})"
         );
 
         let _ = ws.close(None).await;
