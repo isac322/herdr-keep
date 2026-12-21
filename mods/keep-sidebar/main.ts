@@ -897,7 +897,7 @@ export default class KeepSidebar extends View {
   }
 
   private get titleLineHeight(): number {
-    return Math.max(22, Math.ceil(UI.fsTitle * 1.4));
+    return Math.max(19, Math.ceil(UI.fsBody * 1.46));
   }
 
   private get cardHeight(): number {
@@ -1579,8 +1579,9 @@ export default class KeepSidebar extends View {
       .w_full()
       .whitespace_normal()
       .line_height(`${this.titleLineHeight}px`)
-      .text_size(UI.fsTitle)
-      .font_semibold()
+      .text_size(UI.fsBody)
+      .when(isSel || inAttn, (el) => el.font_semibold())
+      .when(!isSel && !inAttn, (el) => el.font_medium())
       .text_color((item.isUntitled && !item.promotedBranchTitle) || item.isUnloaded || isRecessive ? c.muted : c.fg)
       .child(item.title);
     const font = item.promotedBranchTitle && hostCodeFont().family;
@@ -1672,7 +1673,7 @@ export default class KeepSidebar extends View {
               .gap(5)
               .items_center()
               .tooltip([projectLabel, item.branch, item.machineLabel].filter(Boolean).join(" · "))
-              .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.muted, flex: false }))
+              .child(flexTruncateText(projectLabel, { size: UI.fsMeta, color: c.muted, flex: false }))
               .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
                 el.child(flexTruncateText(item.untitledSubLabel!, { size: UI.fsMeta, color: c.dim, flex: false }))
               )
@@ -1818,9 +1819,9 @@ export default class KeepSidebar extends View {
         .items_center()
         .child(svg(I(icon)).size(12).flex_none().text_color(color))
         .when(iconOnly, (el) => el.id(innerId(`ra-status-${item.tabId}`)).tooltip(label))
-        .when(!iconOnly, (el) => el.child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label)))
+        .when(!iconOnly, (el) => el.child(div().text_size(UI.fsMeta).font_semibold().text_color(color).child(label)))
         .when(Boolean(waitAge) && !compactActions, (el) =>
-          el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
+          el.child(div().text_size(UI.fsMeta).font_medium().text_color(color).opacity(0.8).child(waitAge))
         );
     };
     if (badge === "pending_approval")
@@ -1840,7 +1841,7 @@ export default class KeepSidebar extends View {
             .text_color(color)
             .when(icon === "spinner", (el) => el.spin(900))
         )
-        .child(div().text_size(UI.fsSub).font_medium().text_color(color).child(label));
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(color).child(label));
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
     if (item.children?.failed || item.recentFailedChildren?.length)
@@ -1871,7 +1872,7 @@ export default class KeepSidebar extends View {
         .px(7)
         .bg(c.doneSurface)
         .items_center()
-        .child(div().text_size(UI.fsSub).font_medium().text_color(c.done).child(t("common.settle")));
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
       return inert
         ? pill
         : zedInteractive(pill.hover((sh) => sh.opacity(0.85)).tooltip(t("sidebar.settleUnreadTip")), {
@@ -1884,7 +1885,7 @@ export default class KeepSidebar extends View {
     }
     if (badge && badge !== "sleeping") return status("check", c.done, age || t("badge.shortDone"));
     if (item.isUnloaded) return status("moon", c.dim, t("badge.sleeping"));
-    return div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
+    return div().h(20).flex().items_center().text_size(UI.fsMeta).text_color(c.dim).child(age);
   }
 
   slimRow(
@@ -2061,7 +2062,7 @@ export default class KeepSidebar extends View {
         : renderAgentIcon(item.agent, 16, { c, opacity: isRecessive ? 0.72 : 1 });
 
     const title = flexTruncateText(item.title, {
-      size: UI.fsControl,
+      size: onShelf ? UI.fsSub : UI.fsControl,
       weight: compact && isSel ? "semibold" : "medium",
       color:
         item.isUntitled && !item.promotedBranchTitle
@@ -2819,7 +2820,7 @@ export default class KeepSidebar extends View {
             .hover((sh) => sh.bg(c.hover).opacity(1))
             .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
             .when(countBadge > 0, (el) =>
-              el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
+              el.child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).child(`${countBadge}`))
             )
             .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked))),
           {
@@ -3599,6 +3600,7 @@ export default class KeepSidebar extends View {
         s.sidebarWorkingShelfEnabled ? 1 : 0,
         rowH,
         shelfRowH,
+        this.cardHeight,
         flatMapSig(st.ui.collapsedSections),
         settledLimit,
         expandedSettled ? 1 : 0,
@@ -3836,7 +3838,7 @@ export default class KeepSidebar extends View {
               .p(16)
               .gap(10)
               .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).child(t("sidebar.getStarted")))
-              .child(div().text_size(UI.fsControl).text_color(c.muted).child(t("sidebar.startHint")))
+              .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("sidebar.startHint")))
               .child(
                 zedBtn(c, {
                   id: "sb-start-project",
@@ -4003,7 +4005,7 @@ export default class KeepSidebar extends View {
                   h: UI.inputH,
                   px: 10,
                   gap: 7,
-                  textSize: UI.fsBody,
+                  textSize: UI.fsControl,
                   quiet: true,
                   hoverBg: c.hover,
                   leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),

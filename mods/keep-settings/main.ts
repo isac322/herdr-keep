@@ -5151,7 +5151,13 @@ export default class KeepSettings extends View {
           .gap(0)
           .items_center()
           .child(
-            zedInputField(c, inputRef, cx, { id: `${idPrefix}-input`, w: 196, hFull: true, px: 9, textSize: UI.fsSub })
+            zedInputField(c, inputRef, cx, {
+              id: `${idPrefix}-input`,
+              w: 196,
+              hFull: true,
+              px: 9,
+              textSize: UI.fsControl,
+            })
           )
           .child(
             zedBtn(c, {
@@ -6403,12 +6409,12 @@ export default class KeepSettings extends View {
                           .top(3)
                           .right(3)
                           .px(4)
-                          .h(14)
+                          .h(Math.max(14, UI.fsMicro + 4))
                           .bg(c.accent)
                           .flex()
                           .items_center()
                           .justify_center()
-                          .text_size(10)
+                          .text_size(UI.fsMicro)
                           .font_semibold()
                           .text_color(c.accentFg)
                           .child(String(entry.pinIndex + 1))

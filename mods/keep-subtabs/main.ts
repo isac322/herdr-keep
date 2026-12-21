@@ -539,14 +539,7 @@ export default class KeepSubtabs extends View {
                       .bg(c.raised)
                       .tooltip(t("files.openFilesSwitch"))
                       .hover((sh) => sh.bg(c.hover))
-                      .child(
-                        div()
-                          .flex_none()
-                          .text_size(Math.max(8.5, UI.fsMeta - 1))
-                          .font_semibold()
-                          .text_color(ec)
-                          .child(ext)
-                      )
+                      .child(div().flex_none().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                       .child(
                         div()
                           .flex_none()
@@ -613,14 +606,7 @@ export default class KeepSubtabs extends View {
                                   if (shouldCompactFiles() !== this._compactFiles) c2.notify();
                                 }
                               })
-                              .child(
-                                div()
-                                  .flex_none()
-                                  .text_size(Math.max(8.5, UI.fsMeta - 1))
-                                  .font_semibold()
-                                  .text_color(ec)
-                                  .child(ext)
-                              )
+                              .child(div().flex_none().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                               .child(
                                 flexTruncateText(ft.name, {
                                   size: UI.fsMeta,

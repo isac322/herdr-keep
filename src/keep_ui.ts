@@ -553,20 +553,31 @@ export function hostCodeFont(): { family: string | null; size: number } {
 }
 
 export const UI = {
+  // Role-based productive type ramp anchored to rounded host ui_font_size (default 13px):
+  // Display 17 / Title 15 / Body & Control 13 / Sub 12 / Meta 11 / Micro 10.
+  get fsDisplay() {
+    return Math.round(hostUiFontSize()) + 4;
+  },
   get fsTitle() {
-    return Math.round((hostUiFontSize() + 1.5) * 10) / 10;
+    return Math.round(hostUiFontSize()) + 2;
   },
   get fsBody() {
-    return hostUiFontSize();
+    return Math.round(hostUiFontSize());
   },
   get fsControl() {
-    return Math.round((hostUiFontSize() - 0.2) * 10) / 10;
+    return Math.round(hostUiFontSize());
   },
   get fsSub() {
-    return Math.max(9.5, Math.round((hostUiFontSize() - 1) * 10) / 10);
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(10, b - 1));
   },
   get fsMeta() {
-    return Math.max(9, Math.round((hostUiFontSize() - 2) * 10) / 10);
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(9, b - 2));
+  },
+  get fsMicro() {
+    const b = Math.round(hostUiFontSize());
+    return Math.min(b, Math.max(9, b - 3));
   },
   // One size ladder for the whole UI, so the window chrome and everything that opens over it scale
   // together: chrome bars (46) > overlay bars (32) > controls and list rows (28) > small (24).

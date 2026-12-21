@@ -2444,7 +2444,7 @@ export default class KeepProjectHome extends View {
                           )
                           .child(
                             flexTruncateText(proj.name, {
-                              size: Math.round(UI.fsTitle * 1.3),
+                              size: UI.fsDisplay,
                               weight: "semibold",
                               color: c.fg,
                             })
