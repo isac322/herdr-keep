@@ -599,6 +599,8 @@ export type SubtabsPlacement = "auto" | "header" | "overlay";
 export type FileOpenMode = "full" | "split";
 
 export type KeepSettings = Record<string, any> & {
+  uxCompactRows?: boolean;
+  uxCompactShelfRows?: boolean;
   subtabsPlacement?: SubtabsPlacement;
   fileOpenMode?: FileOpenMode;
   sidebarAutoSettleOnMerge?: boolean;

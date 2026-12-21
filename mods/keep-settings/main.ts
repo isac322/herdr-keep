@@ -207,6 +207,7 @@ const SIDEBAR_PRESETS = [
       boringSidebarEnabled: false,
       boringSidebarMultilineRows: false,
       uxCompactRows: false,
+      uxCompactShelfRows: true,
       uxQuietChrome: false,
       uxSelectionStyle: "rail",
     },
@@ -222,6 +223,7 @@ const SIDEBAR_PRESETS = [
       boringSidebarEnabled: true,
       boringSidebarMultilineRows: true,
       uxCompactRows: false,
+      uxCompactShelfRows: true,
       uxQuietChrome: false,
       uxSelectionStyle: "surface",
     },
@@ -237,6 +239,7 @@ const SIDEBAR_PRESETS = [
       boringSidebarEnabled: true,
       boringSidebarMultilineRows: false,
       uxCompactRows: true,
+      uxCompactShelfRows: true,
       uxQuietChrome: true,
       uxSelectionStyle: "rail",
     },
@@ -934,6 +937,7 @@ function searchEntries(): SearchEntry[] {
     d(VD, "set-ux-hl", "hlTitle", "hlDesc", "aliasAttention"),
     d(VD, "set-ux-sel", "selTitle", "selDesc"),
     d(VD, "set-ux-cmp", "cmpTitle", "cmpDesc", "aliasDensity"),
+    d(VD, "set-ux-cmp-shelf", "cmpShelfTitle", "cmpShelfDesc", "aliasDensity"),
     d(VD, "set-ux-quiet", "quietTitle", "quietDesc", "aliasQuiet"),
     d(TS, "set-filelinks", "fileLinksTitle", "fileLinksDesc", "aliasFileOpen"),
     d(TS, "set-cunpin", "cunpinTitle", "cunpinDesc", "aliasConfirm"),
@@ -2909,6 +2913,7 @@ export default class KeepSettings extends View {
         ["settings.hlTitle", "uxHighlightNeedsYou"],
         ["settings.selTitle", "uxSelectionStyle"],
         ["settings.cmpTitle", "uxCompactRows"],
+        ["settings.cmpShelfTitle", "uxCompactShelfRows"],
         ["settings.quietTitle", "uxQuietChrome"],
       ]),
       bodyEl: v_flex()
@@ -2987,28 +2992,25 @@ export default class KeepSettings extends View {
             }
           )
         )
-        .child(
-          this.row(
-            c,
-            "set-ux-cmp",
-            t("settings.cmpTitle"),
-            t("settings.cmpDesc"),
-            zedSwitch(
+        .children(
+          (
+            [
+              ["set-ux-cmp", "uxCompactRows", "settings.cmpTitle", "settings.cmpDesc"],
+              ["set-ux-cmp-shelf", "uxCompactShelfRows", "settings.cmpShelfTitle", "settings.cmpShelfDesc"],
+            ] as const
+          ).map(([id, key, title, description]) => {
+            const enabled = Boolean(s[key]);
+            const modified = enabled !== DEFAULT_SETTINGS[key];
+            const label = t(title);
+            return this.row(
               c,
-              "set-ux-cmp",
-              Boolean(s.uxCompactRows),
-              () => updateSettings({ uxCompactRows: !s.uxCompactRows }),
-              { label: t("settings.cmpTitle") }
-            ),
-            {
-              modified: Boolean(s.uxCompactRows) !== DEFAULT_SETTINGS.uxCompactRows,
-              highlightNeeds: hl,
-              resetAction:
-                Boolean(s.uxCompactRows) !== DEFAULT_SETTINGS.uxCompactRows
-                  ? () => resetSettingKey("uxCompactRows")
-                  : null,
-            }
-          )
+              id,
+              label,
+              t(description),
+              zedSwitch(c, id, enabled, () => updateSettings({ [key]: !enabled }), { label }),
+              { modified, highlightNeeds: hl, resetAction: modified ? () => resetSettingKey(key) : null }
+            );
+          })
         )
         .child(
           this.row(

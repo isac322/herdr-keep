@@ -117,7 +117,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     try {
       view.render(cx);
       const base = view._motionItems.get("tb1");
-      const settings = { ...core.getSettings(), uxCompactRows: true };
+      const settings = core.getSettings();
       for (const section of ["working", "snoozed", "settled"]) {
         for (const machine of [null, "build-linux-02"]) {
           for (const hovered of [null, "tb1"]) {
@@ -131,6 +131,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
               children: null,
             };
             const row = view.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+            const harnesses = [];
+            walkTree(row, (node) => {
+              const src = nodeProps(node)?.src;
+              if (src?.includes("harness-")) harnesses.push(src);
+            });
+            assert.equal(harnesses.length, 1, `${section} has one harness badge over the project`);
             assert.ok(
               drv.collectText(row).includes(machine || core.t("common.thisComputer")),
               `${section} shows machine on hover and at rest`
@@ -544,6 +550,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       clickElement(getTree(), "sec-hdr-working");
 
+      // Large cards make both shelves overflow even on the tall viewport below.
+      core.updateSettings({ uxCompactShelfRows: false });
       // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
       const prevSpWork = [...host.spaces[0].tabs];
       const prevPnWork = [...host.panes];

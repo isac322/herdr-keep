@@ -3473,7 +3473,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // Local view prefs go to keep-local-prefs.json while core settings sync to daemon
-    core.updateSettings({ language: "ko", uxCompactRows: true, unloadGraceSeconds: 45 });
+    core.updateSettings({ language: "ko", uxCompactRows: true, uxCompactShelfRows: false, unloadGraceSeconds: 45 });
     await waitUntil(
       () =>
         Array.from(writtenFiles.keys()).some((p) => p.endsWith("keep-local-prefs.json")) &&
@@ -3485,6 +3485,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const parsedLocalPrefs = JSON.parse(localPrefsEntry[1]);
     assert.equal(parsedLocalPrefs.language, "ko");
     assert.equal(parsedLocalPrefs.uxCompactRows, true);
+    assert.equal(parsedLocalPrefs.uxCompactShelfRows, false);
+    assert.ok(
+      !syncRpcCalls.some((c) => c.method === "settings.update" && Object.hasOwn(c.params.patch, "uxCompactShelfRows"))
+    );
     assert.equal(
       parsedLocalPrefs.unloadGraceSeconds,
       undefined,
@@ -3495,7 +3499,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Core settings sync via settings.update RPC"
     );
   } finally {
-    core.updateSettings({ language: "system", uxCompactRows: false });
+    core.updateSettings({ language: "system", uxCompactRows: false, uxCompactShelfRows: true });
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});

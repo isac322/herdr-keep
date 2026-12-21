@@ -144,7 +144,7 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
-// Pinned threads always use the full card. Other rows share their layout's height.
+// Upper rows and bottom shelves have independent densities. Pins always use full cards.
 const COMPACT_ROW_H = 42;
 const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
@@ -336,6 +336,8 @@ export default class KeepSidebar extends View {
   _closingShelves!: Map<string, { rows: any[]; contentH: number; scrollY: number; cancel: (() => void) | null }>;
   /** Laid-out body height of each bottom shelf (`measureHeight`), so a shelf that fits closes around its rows. */
   _shelfBodyH!: Record<string, number>;
+  private previousTopHeight = 0;
+  private previousShelfHeight = 0;
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
@@ -909,6 +911,10 @@ export default class KeepSidebar extends View {
     return this.cardHeight;
   }
 
+  private shelfRowHeight(s: KeepSettings): number {
+    return s.uxCompactShelfRows !== false ? COMPACT_ROW_H : this.cardHeight;
+  }
+
   rowNodeFor(
     c: ThemePalette,
     item: ResolvedSession,
@@ -919,11 +925,13 @@ export default class KeepSidebar extends View {
     inert = false,
     idPrefix = "th-item-"
   ): Element {
-    const recessive = sec === "working";
-    if (sec === "snoozed" || sec === "settled") {
-      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, recessive, idPrefix);
+    if (sec === "working" || sec === "snoozed" || sec === "settled") {
+      if (sec === "working" && s.uxCompactShelfRows === false) {
+        return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix);
+      }
+      return this.slimRow(c, item, s, activeTabId, sec, now, inert, false, true, idPrefix);
     }
-    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, recessive, idPrefix);
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert, false, idPrefix);
   }
 
   /**
@@ -1386,7 +1394,6 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
     idPrefix = "th-item-"
   ): Element {
     if (!item.pinned && (s.uxCompactRows || s.boringSidebarEnabled)) {
@@ -1407,12 +1414,12 @@ export default class KeepSidebar extends View {
         now,
         inert,
         showHostInFolder,
-        recessive,
+        false,
         idPrefix
       );
     }
 
-    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, recessive, idPrefix);
+    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, false, idPrefix);
   }
 
   private activeActions(
@@ -1890,9 +1897,10 @@ export default class KeepSidebar extends View {
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
     inert = false,
     showHostInFolder = false,
-    recessive = false,
+    onShelf = false,
     idPrefix = "th-item-"
   ): Element {
+    const recessive = mode === "working";
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -2010,10 +2018,10 @@ export default class KeepSidebar extends View {
       rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
     }
 
-    if (!s.uxCompactRows && !s.boringSidebarEnabled && (mode === "settled" || mode === "snoozed")) {
+    if (onShelf && s.uxCompactShelfRows === false) {
       return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, rightSlot);
     }
-    const rowH = this.rowHeight(s);
+    const rowH = onShelf ? this.shelfRowHeight(s) : this.rowHeight(s);
     const multiline = rowH === PROJECT_ROW_H;
     const sub: string[] = [];
     if (multiline) {
@@ -2031,13 +2039,13 @@ export default class KeepSidebar extends View {
     if (multiline && !sub.length) sub.push(item.machineLabel || projectLabel);
 
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-    const compact = s.uxCompactRows;
-    const hostLine = compact && (dormant || recessive);
+    const compact = onShelf || s.uxCompactRows;
+    const hostLine = compact && (onShelf || dormant);
     const dimOpacity = dormant && !isSel && !isHov ? (compact ? 0.9 : 0.72) : 1;
     const iconOpacity = mode === "settled" && !isSel && !isHov ? (compact ? 0.8 : 0.55) : 1;
     const iconSize = compact ? 22 : 16;
     const leadingIcon =
-      s.uxCompactRows || dormant
+      compact || dormant
         ? renderProjectIcon(projectLabel, {
             isScratch: item.isScratch,
             size: iconSize,
@@ -2829,6 +2837,18 @@ export default class KeepSidebar extends View {
       // and deterministic .spring("top") canvas only for Inbox mode.
       const useFlowTop = q.length > 0 || Boolean(s.boringSidebarEnabled);
       const rowH = this.rowHeight(s);
+      const shelfRowH = this.shelfRowHeight(s);
+      // Density changes replace slot geometry, not the order of the threads.
+      if (this.previousTopHeight !== rowH || this.previousShelfHeight !== shelfRowH) {
+        this.clearFlips();
+        this.previousTopHeight = rowH;
+        if (this.previousShelfHeight !== shelfRowH) {
+          this.previousShelfHeight = shelfRowH;
+          this._shelfBodyH = {};
+          this.cancelClosingShelves();
+          this._prevShelfSnapshots = {};
+        }
+      }
       const topFlowNodes: Element[] = [];
       let topCursorY = 0;
       const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
@@ -3272,7 +3292,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of workingRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (colWork) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3306,7 +3326,7 @@ export default class KeepSidebar extends View {
           const rows: ShelfRow[] = [];
           let contentH = 0;
           for (const item of snoozedRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (colSnz) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3341,7 +3361,7 @@ export default class KeepSidebar extends View {
           const extras: BottomShelf["extras"] = [];
           let contentH = 0;
           for (const item of settledRows) {
-            const h = rowH;
+            const h = shelfRowH;
             if (!shownIds.has(item.tabId)) {
               rows.push({ item, y: 0, h, drawn: false });
               continue;
@@ -3577,7 +3597,8 @@ export default class KeepSidebar extends View {
         projFilter || "",
         s.uxGroupAttention ? 1 : 0,
         s.sidebarWorkingShelfEnabled ? 1 : 0,
-        s.uxCompactRows ? 1 : 0,
+        rowH,
+        shelfRowH,
         flatMapSig(st.ui.collapsedSections),
         settledLimit,
         expandedSettled ? 1 : 0,

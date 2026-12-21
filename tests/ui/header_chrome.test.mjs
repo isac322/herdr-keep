@@ -580,16 +580,19 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           new Map((host.agents || []).map((a) => [a.address, a]))
         );
         assert.equal(compactWithChild.isWorkingNow, true);
-        for (const [compact, grouped, multiline, height] of [
-          [false, false, false, 88],
-          [true, false, false, 42],
-          [false, true, true, 58],
-          [true, true, true, 42],
-          [false, true, false, 38],
+        for (const [compact, grouped, multiline, height, shelfCompact] of [
+          [false, false, false, 88, true],
+          [false, false, false, 88, false],
+          [true, false, false, 42, true],
+          [true, false, false, 42, false],
+          [false, true, true, 58, true],
+          [true, true, true, 42, false],
+          [false, true, false, 38, false],
         ]) {
           const settings = {
             ...core.getSettings(),
             uxCompactRows: compact,
+            uxCompactShelfRows: shelfCompact,
             boringSidebarEnabled: grouped,
             boringSidebarMultilineRows: multiline,
           };
@@ -663,8 +666,8 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                pinned ? 88 : height,
-                `${section} keeps ${height}px regardless of content`
+                pinned ? 88 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 88) : height,
+                `${section} respects independent list and shelf densities`
               );
             }
           }
