@@ -2328,4 +2328,130 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     fm.view.close();
     dm.view.close();
   });
+
+  test("#128: opening a file link full screen focuses the viewer for immediate Ctrl+F", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const {
+      host,
+      core,
+      mountView,
+      loadModuleFile,
+      JS_ROOT,
+      layoutJson,
+      linksMod,
+      fileStageMod,
+      findById,
+      flushAsync,
+      makeCx,
+    } = drv;
+    drv.seedWorkspace();
+
+    const files = {
+      "/w/src/a.ts": "export const alpha = 1;\nexport const beta = 2;\n",
+      "/w/src/b.ts": "export const gamma = 3;\n",
+    };
+    host.readTextFileImpl = async (p) => files[p] ?? null;
+    host.layout = JSON.parse(JSON.stringify(layoutJson));
+    host.shared.delete("keep.fileStage");
+    host.shared.delete("keep.activePopup");
+    host.wsMockActive = true;
+    host.rpcHandler = async () => ({ error: "daemon read unavailable" });
+
+    const linkJs = loadModuleFile(path.join(JS_ROOT, "mods", "keep-files", "link.js"), {
+      "./keep_links.js": linksMod,
+      "./keep_file_stage.js": fileStageMod,
+    });
+    const applyLayoutRuns = () => {
+      for (const r of host.runs) {
+        if (r.cmd !== "layout.show" && r.cmd !== "layout.hide") continue;
+        const node = core.findLayoutNode(host.layout, r.args?.id);
+        if (node) node.hidden = r.cmd === "layout.hide";
+      }
+      host.runs.length = 0;
+    };
+
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
+    fv.render(fvCx);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, 0, "hidden viewer does not claim focus on mount");
+
+    // 1. Ctrl-clicking a terminal file link opens full screen and focuses viewer without an extra click.
+    assert.equal(
+      await linkJs.handleLink({
+        link: { kind: "file", raw: "src/a.ts", path: "/w/src/a.ts", line: null, column: null },
+        source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "tb1", space: "sp1" },
+      }),
+      "handled"
+    );
+    core.syncHostChrome();
+    applyLayoutRuns();
+    let tree = fv.render(fvCx);
+    await flushAsync();
+    assert.ok(fv.focusHandle.focusCalls >= 1, "viewer focuses its focusHandle when opened from a link");
+
+    // Pressing Ctrl+F right away opens the find bar with no click on the document.
+    tree = fv.render(fvCx);
+    const root = findById(tree, "keep-file-viewer-right").node;
+    nodeHandler(root, "keydown")({ key: "f", keystroke: "ctrl-f", modifiers: { control: true } }, makeCx());
+    assert.equal(fv.findOpen, true, "Ctrl+F opens find bar immediately after link open");
+    const callsWhileFindOpen = fv.focusHandle.focusCalls;
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsWhileFindOpen, "delayed focus never steals focus from open find bar");
+    fv.closeFind(fvCx);
+
+    // 2. Opening a second link while already visible re-focuses via focusNonce.
+    const callsBeforeSecond = fv.focusHandle.focusCalls;
+    assert.equal(
+      await linkJs.handleLink({
+        link: { kind: "file", raw: "src/b.ts", path: "/w/src/b.ts", line: null, column: null },
+        source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "tb1", space: "sp1" },
+      }),
+      "handled"
+    );
+    core.syncHostChrome();
+    applyLayoutRuns();
+    fv.render(fvCx);
+    await flushAsync();
+    assert.ok(fv.focusHandle.focusCalls > callsBeforeSecond, "focusNonce re-focuses an already visible viewer");
+    drv.clock.advance(50);
+    await flushAsync();
+
+    // 3. focusFiles: false keeps focus out of the viewer.
+    const callsBeforeNoFocus = fv.focusHandle.focusCalls;
+    core.openFileInStage("tb1", {
+      path: "/w/src/a.ts",
+      name: "a.ts",
+      machine: null,
+      preview: false,
+      switchMode: "file_full",
+      focusFiles: false,
+    });
+    fv.render(fvCx);
+    await flushAsync();
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsBeforeNoFocus, "focusFiles: false does not steal focus");
+
+    // 4. Active popup guard prevents delayed focus from stealing keyboard input.
+    const callsBeforePopup = fv.focusHandle.focusCalls;
+    host.shared.set("keep.activePopup", { open: true });
+    core.openFileInStage("tb1", {
+      path: "/w/src/b.ts",
+      name: "b.ts",
+      machine: null,
+      preview: false,
+      switchMode: "file_full",
+      focusFiles: true,
+    });
+    fv.render(fvCx);
+    await flushAsync();
+    drv.clock.advance(50);
+    await flushAsync();
+    assert.equal(fv.focusHandle.focusCalls, callsBeforePopup, "active popup blocks viewer auto-focus");
+    host.shared.delete("keep.activePopup");
+
+    fv.close();
+  });
 });
