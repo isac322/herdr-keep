@@ -1930,7 +1930,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(listed.cwd, fs.realpathSync(tmpRoot));
     assert.equal(listed.dirs.length, 10);
     assert.equal(listed.dirs.find((d) => d.name === "sub-0")?.isGit, true);
-    assert.ok(elapsed < 5000, `Expected < 5000ms for 2500-file folder via RPC, took ${elapsed}ms`);
+    assert.ok(elapsed < 1500, `Expected < 1500ms for 2500-file folder via RPC, took ${elapsed}ms`);
 
     // Missing subdir must still update cwd to the attempted path on error!
     const badSub = path.join(tmpRoot, "does-not-exist");
@@ -8500,7 +8500,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     return {};
   };
   core.startDaemonSync({ notify: () => notifyCount++ });
-  await firstSnapStarted;
+  await Promise.race([
+    firstSnapStarted,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("initial state.snapshot did not start within 5s")), 5000)),
+  ]);
   // Calling checkPendingDaemonReconnect right after startup must NOT reconnect for stale persisted ts!
   const beforeReconnectClient = core.getDaemonClient();
   core.checkPendingDaemonReconnect();

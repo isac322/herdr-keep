@@ -8093,7 +8093,7 @@ mod tests {
             }
         })
         .await
-        .expect("MachinesUpdated event received within 2s");
+        .expect("MachinesUpdated event received within 5s");
         assert!(got);
 
         let _ = hub.shutdown_tx.send(true);

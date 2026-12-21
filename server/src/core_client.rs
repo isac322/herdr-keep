@@ -5255,7 +5255,10 @@ mod tests {
                                     "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_subscribe = true;
+                                        did_subscribe = req
+                                            .pointer("/params/docs")
+                                            .and_then(|v| v.as_array())
+                                            .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
                                     }
                                     "doc.get" => {
@@ -5335,7 +5338,7 @@ mod tests {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "cold-start doc subscription failed to pick up initial doc event within 2s (doc_loaded={}, doc_version={:?}, spaces={})",
+                "cold-start doc subscription failed to pick up initial doc event within 5s (doc_loaded={}, doc_version={:?}, spaces={})",
                 snap.doc_loaded,
                 snap.doc_version,
                 snap.spaces.len()
@@ -6094,7 +6097,10 @@ mod tests {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-miss" } } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_subscribe = true;
+                                        did_subscribe = req
+                                            .pointer("/params/docs")
+                                            .and_then(|v| v.as_array())
+                                            .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0 } })
                                     }
                                     "doc.get" => {
@@ -6157,7 +6163,7 @@ mod tests {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "event-wrapped missed + transient doc.get retry did not recover within 2s"
+                "event-wrapped missed + transient doc.get retry did not recover within 5s"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

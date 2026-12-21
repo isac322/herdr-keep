@@ -3415,10 +3415,14 @@ mod tests {
             ws.flush().await.unwrap();
 
             // If OS scheduling stalled past 45ms before our test setup even flushed, retry cleanly
-            // instead of falsely failing the 60ms window assertion.
-            if t_start.elapsed() >= std::time::Duration::from_millis(45) && attempt < 3 {
+            // instead of falsely failing (or trivially passing) the 60ms window assertion.
+            if t_start.elapsed() >= std::time::Duration::from_millis(45) {
                 let _ = ws.close(None).await;
                 let _ = srv.await;
+                assert!(
+                    attempt < 3,
+                    "WS pacing test setup stalled past 45ms on all 3 attempts"
+                );
                 continue;
             }
 
