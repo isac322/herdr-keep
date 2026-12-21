@@ -3667,6 +3667,75 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
     );
   });
 
+  for (const [agent, mode] of [
+    ["shell", "Native"],
+    ["claude", "Native"],
+    ["pi", "HANDOFF.md"],
+  ]) {
+    test(`handoff source mode for ${agent}`, async () => {
+      const drv = createUiDriver({ qaBridge: true });
+      activeDrv = drv;
+      const { core, host, collectText } = drv;
+      drv.seedWorkspace();
+      core.mutateState((d) => {
+        d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, { liveAgent: agent });
+        d.machines = [{ name: "server-b", state: "connected", target: "qa@server-b" }];
+      });
+      host.shared.set("keep.daemonPeers", [{ name: "server-b", core_id: "c-b", state: "connected" }]);
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: { "local-1": { head_seq: 1, projects: {}, sessions: core.getState().sessions, settings: {} } },
+            peers: [{ name: "server-b", core_id: "c-b", state: "connected" }],
+          };
+        }
+        if (method === "session.handoff.preflight") {
+          const targetAgent = params.target_agent ?? agent;
+          return {
+            agent,
+            targetAgent,
+            targetMachine: "server-b",
+            canMove: true,
+            willFallback: targetAgent !== agent || agent === "pi" || params.mode === "handoff_only",
+            issues: [],
+          };
+        }
+        return {};
+      };
+      core.startDaemonSync(drv.makeCx());
+      await drv.flushAsync();
+
+      const handoff = await drv.mountReady("keep-handoff", { tabId: "tb1" });
+      const toggle = "ho-harness-toggle";
+      const source = "ho-harness-opt-source";
+      const assertMode = (id, expected) => {
+        assert.equal(collectText(handoff.render().find(id)).at(-1), expected, `${agent}: ${id}`);
+      };
+      assertMode(toggle, mode);
+      handoff.render().click(toggle);
+      const menu = handoff.render();
+      menu.assertParity(await handoff.snapshot());
+      assertMode(source, mode);
+
+      if (agent === "shell") {
+        handoff.render().click("ho-opt-toggle");
+        const options = handoff.render();
+        assert.ok(options.hasHandler("ho-opt-clean", "click"), "Shell clean handoff is selectable");
+        options.click("ho-opt-clean");
+        assertMode(toggle, "HANDOFF.md");
+        assertMode(source, "HANDOFF.md");
+      } else if (agent === "claude") {
+        assertMode("ho-harness-opt-shell", "HANDOFF.md");
+        handoff.render().click("ho-harness-opt-shell");
+        assertMode(toggle, "HANDOFF.md");
+        handoff.render().click(toggle);
+        assertMode(source, "Native");
+      }
+    });
+  }
+
   test("29: Cross-Machine Session Handoff UI/UX Contracts & 0-leak ScrollHandle", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
