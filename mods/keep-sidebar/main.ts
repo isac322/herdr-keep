@@ -1994,7 +1994,7 @@ export default class KeepSidebar extends View {
         .opacity(item.isUnloaded ? 1 : 0)
         .transition("width", { duration: checking() ? 0 : 180, easing: "ease-out" })
         .transition("opacity", { duration: checking() ? 0 : 140, easing: "ease-out" })
-        .when(item.isUnloaded, (el) => el.child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)));
+        .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
     };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
     if (isHov && !keepStatus) {
