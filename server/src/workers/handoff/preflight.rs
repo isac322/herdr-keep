@@ -223,9 +223,13 @@ pub fn evaluate_preflight(
                     "{} cannot receive a startup HANDOFF.md prompt automatically",
                     target_agent
                 ),
-                detail:
+                detail: if explicit_cross_harness {
+                    "Choose a target harness that supports startup handoff prompts or switch back to the source harness."
+                        .into()
+                } else {
                     "Choose a target agent that supports initial handoff prompts or enable cross-agent fallback."
-                        .into(),
+                        .into()
+                },
             });
         }
     }
@@ -395,64 +399,102 @@ mod tests {
     fn preflight_handles_promptless_target_agent_by_fallback_setting() {
         let tmp = tempfile::TempDir::new().unwrap();
         let peer = mk_peer(&[("kimi", true), ("claude", true)]);
+        let evaluate = |cross_agent_fallback, requested_target_agent| {
+            evaluate_preflight(
+                "tab_1",
+                "local",
+                "peer-b",
+                Some(&peer),
+                "linux",
+                tmp.path(),
+                "kimi",
+                "full_context",
+                "keep",
+                "working_tree",
+                cross_agent_fallback,
+                requested_target_agent,
+                false,
+                0,
+                &[],
+                tmp.path().to_string_lossy().into_owned(),
+                false,
+                None,
+                &[],
+                &[],
+            )
+        };
 
-        let blocked = evaluate_preflight(
-            "tab_1",
-            "local",
-            "peer-b",
-            Some(&peer),
-            "linux",
-            tmp.path(),
-            "kimi",
-            "full_context",
-            "keep",
-            "working_tree",
-            false,
-            Some("kimi"),
-            false,
-            0,
-            &[],
-            tmp.path().to_string_lossy().into_owned(),
-            false,
-            None,
-            &[],
-            &[],
-        );
-        assert!(!blocked.can_move);
-        assert!(blocked
-            .issues
-            .iter()
-            .any(|i| i.code == "target_agent_no_handoff_prompt"));
+        for requested_target_agent in [None, Some("kimi")] {
+            let blocked = evaluate(false, requested_target_agent);
+            assert!(!blocked.can_move);
+            assert_eq!(blocked.target_agent, "kimi");
+            let issue = blocked
+                .issues
+                .iter()
+                .find(|i| i.code == "target_agent_no_handoff_prompt")
+                .unwrap();
+            assert_eq!(
+                issue.detail,
+                "Choose a target agent that supports initial handoff prompts or enable cross-agent fallback."
+            );
 
-        let fallback = evaluate_preflight(
-            "tab_1",
-            "local",
-            "peer-b",
-            Some(&peer),
-            "linux",
-            tmp.path(),
-            "kimi",
-            "full_context",
-            "keep",
-            "working_tree",
-            true,
-            Some("kimi"),
-            false,
-            0,
-            &[],
-            tmp.path().to_string_lossy().into_owned(),
-            false,
-            None,
-            &[],
-            &[],
-        );
-        assert!(fallback.can_move);
-        assert_eq!(fallback.target_agent, "claude");
-        assert!(fallback.will_fallback);
-        assert!(fallback
-            .issues
-            .iter()
-            .any(|i| i.code == "cross_agent_fallback"));
+            let fallback = evaluate(true, requested_target_agent);
+            assert!(fallback.can_move);
+            assert_eq!(fallback.target_agent, "claude");
+            assert!(fallback.will_fallback);
+            assert!(fallback
+                .issues
+                .iter()
+                .any(|i| i.code == "cross_agent_fallback"));
+        }
+    }
+
+    #[test]
+    fn preflight_blocks_explicit_promptless_target_without_offering_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = mk_peer(&[("amp", true), ("claude", true)]);
+
+        for cross_agent_fallback in [false, true] {
+            let blocked = evaluate_preflight(
+                "tab_1",
+                "local",
+                "peer-b",
+                Some(&peer),
+                "linux",
+                tmp.path(),
+                "claude",
+                "auto",
+                "keep",
+                "working_tree",
+                cross_agent_fallback,
+                Some("amp"),
+                false,
+                0,
+                &[],
+                tmp.path().to_string_lossy().into_owned(),
+                false,
+                None,
+                &[],
+                &[],
+            );
+            assert!(!blocked.can_move);
+            assert_eq!(blocked.target_agent, "amp");
+            assert!(!blocked.issues.iter().any(|i| matches!(
+                i.code.as_str(),
+                "cross_agent_fallback" | "target_agent_missing"
+            )));
+            let issue = blocked
+                .issues
+                .iter()
+                .find(|i| i.code == "target_agent_no_handoff_prompt")
+                .unwrap();
+            assert_eq!(issue.severity, "block");
+            assert_eq!(
+                issue.detail,
+                "Choose a target harness that supports startup handoff prompts or switch back to the source harness.",
+                "cross-agent fallback setting: {cross_agent_fallback}"
+            );
+        }
     }
 
     #[test]
@@ -540,9 +582,14 @@ mod tests {
             &[],
         );
         assert!(!explicit_missing.can_move);
-        assert!(explicit_missing
+        let issue = explicit_missing
             .issues
             .iter()
-            .any(|i| i.code == "target_agent_missing" && i.title.contains("codex")));
+            .find(|i| i.code == "target_agent_missing" && i.title.contains("codex"))
+            .unwrap();
+        assert_eq!(
+            issue.detail,
+            "Choose an installed target harness or switch back to the source harness."
+        );
     }
 }

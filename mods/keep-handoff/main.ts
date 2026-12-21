@@ -746,7 +746,8 @@ export default class KeepHandoff extends View {
                             const enabled = opt.id === "shell" || (opt.installed && opt.supportsPrompt);
                             const selected =
                               enabled && (isSource ? !this.explicitAgent : this.explicitAgent === opt.id);
-                            const useNative = isSource && opt.handoffNative && !this.cleanHandoff;
+                            const useNative =
+                              isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
                             const label = isSource ? `${t("handoff.keepSource")} · ${opt.name}` : opt.name;
                             const rightLabel = !opt.installed
                               ? t("handoff.notInstalled")
