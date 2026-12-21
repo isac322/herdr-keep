@@ -582,9 +582,9 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         assert.equal(compactWithChild.isWorkingNow, true);
         for (const [compact, grouped, multiline, height] of [
           [false, false, false, 88],
-          [true, false, false, 38],
+          [true, false, false, 42],
           [false, true, true, 58],
-          [true, true, true, 38],
+          [true, true, true, 42],
           [false, true, false, 38],
         ]) {
           const settings = {
@@ -652,10 +652,18 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
                 children: { total: 3, working: 1 },
               },
             ]) {
-              const row = sbView.rowNodeFor(core.C(), item, section, settings, "tb1", Date.now());
+              const pinned = section === "pinned";
+              const row = sbView.rowNodeFor(
+                core.C(),
+                { ...item, pinned, sidebarShelf: section },
+                section,
+                settings,
+                "tb1",
+                Date.now()
+              );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                height,
+                pinned ? 88 : height,
                 `${section} keeps ${height}px regardless of content`
               );
             }

@@ -341,6 +341,46 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       console.log("PASS (4b): keep-sidebar bidirectional travel, reversal, and static search");
     }
   });
+  test("Pinned Compact rows reserve a full card until they depart for Settled", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, patchSessionView, findById } = drv;
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      core.updateSettings({ uxCompactRows: true, boringSidebarEnabled: false, uxGroupAttention: false });
+      core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: false };
+        for (const id of ["tb1", "tb2"]) {
+          d.sessions[id] = patchSessionView(d.sessions[id], {
+            shelf: id === "tb1" ? "pinned" : "active",
+            pinnedAt: id === "tb1" ? Date.now() : null,
+            ownActivity: "idle",
+            effectiveActivity: "idle",
+            isWorkingEffective: false,
+            lastActivityAt: Date.now(),
+          });
+        }
+      });
+      const tree = view.render(cx);
+      const pinned = view._motionPrev.get("tb1");
+      assert.equal(pinned.h, 88);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 88);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 88);
+      core.mutateState((d) => {
+        d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
+      });
+      const start = view.render(cx);
+      assert.equal(view._motionPrev.get("tb1").h, 42);
+      assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
+      const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
+      assert.ok(flight);
+      assert.equal(nodeProps(findById(start, flight).node).h, 88);
+    } finally {
+      view.close();
+    }
+  });
+
   for (const destination of ["working", "settled", "snoozed"]) {
     test(`Departing to ${destination} releases the last follower on the same frame`, () => {
       const drv = createUiDriver({ virtualClock: true });

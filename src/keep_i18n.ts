@@ -650,7 +650,7 @@ const EN = {
   "settings.selSurface": "Surface",
   "settings.selRing": "Ring",
   "settings.cmpTitle": "Compact rows",
-  "settings.cmpDesc": "Shrink working, snoozed and settled rows to one line.",
+  "settings.cmpDesc": "Use compact rows except for pinned threads. Bottom shelves show the machine below each title.",
   "settings.quietTitle": "Quiet icons",
   "settings.quietDesc": "Dim the secondary icons above and below the list until you hover.",
   "settings.wshelfTitle": "Working shelf",
@@ -1850,7 +1850,8 @@ const KO = {
   "settings.selSurface": "배경",
   "settings.selRing": "테두리",
   "settings.cmpTitle": "촘촘한 행",
-  "settings.cmpDesc": "작업 중, 미룸, 정리된 스레드를 한 줄 높이로 줄입니다.",
+  "settings.cmpDesc":
+    "고정한 스레드를 제외한 목록을 촘촘하게 표시합니다. 하단에서는 제목 아래에 머신 이름을 표시합니다.",
   "settings.quietTitle": "조용한 아이콘",
   "settings.quietDesc": "목록 위아래의 보조 아이콘을 마우스를 올리기 전까지 흐리게 둡니다.",
   "settings.wshelfTitle": "작업 중 선반",
