@@ -581,8 +581,8 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         );
         assert.equal(compactWithChild.isWorkingNow, true);
         for (const [compact, grouped, multiline, height, shelfCompact] of [
-          [false, false, false, 88, true],
-          [false, false, false, 88, false],
+          [false, false, false, 82, true],
+          [false, false, false, 82, false],
           [true, false, false, 42, true],
           [true, false, false, 42, false],
           [false, true, true, 58, true],
@@ -666,7 +666,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                pinned ? 88 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 88) : height,
+                pinned ? 82 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 82) : height,
                 `${section} respects independent list and shelf densities`
               );
             }

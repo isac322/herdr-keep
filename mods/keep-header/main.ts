@@ -351,7 +351,7 @@ export default class KeepHeader extends View {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(UI.fsBody)
+            .text_size(UI.fsControl)
             .text_color(c.muted)
             .hover((sh) => sh.bg(c.hover).text_color(c.fg))
             .child("−"),
@@ -975,7 +975,7 @@ export default class KeepHeader extends View {
                   .bg(isSplitRail ? c.blocked : c.accent)
               )
             )
-            .child(div().text_size(UI.fsMeta).font_bold().text_color(ec).child(ext))
+            .child(div().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
             .child(
               flexTruncateText(ft.name, {
                 size: UI.fsMeta,

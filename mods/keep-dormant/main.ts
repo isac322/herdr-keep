@@ -793,7 +793,7 @@ export default class KeepDormant extends View {
                           .child(
                             withMonoFont(div())
                               .flex_none()
-                              .text_size(UI.fsControl)
+                              .text_size(UI.fsSub)
                               .font_bold()
                               .text_color(c.accentText)
                               .child("›")
@@ -851,7 +851,7 @@ export default class KeepDormant extends View {
                         )
                         .child(
                           flexTruncateText(displayTitle, {
-                            size: UI.fsTitle + 2,
+                            size: UI.fsTitle,
                             weight: "semibold",
                             color: c.fg,
                             flex: false,

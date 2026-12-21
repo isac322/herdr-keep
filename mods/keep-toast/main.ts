@@ -324,7 +324,7 @@ export default class KeepToast extends View {
               (p.fitHeight
                 ? div().child(body)
                 : div()
-                    .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
+                    .max_h(Math.ceil(UI.fsSub * 1.45 * BODY_LINES))
                     .overflow_hidden()
                     .child(String(body).replace(/\s*\n\s*/g, " "))
               )

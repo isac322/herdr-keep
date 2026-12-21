@@ -364,7 +364,7 @@ export default class KeepPullRequests extends View {
                             .hover((sh) => sh.bg(c.hover))
                             .child(
                               div()
-                                .text_size(UI.fsSub)
+                                .text_size(UI.fsMeta)
                                 .font_semibold()
                                 .text_color(col)
                                 .flex_none()

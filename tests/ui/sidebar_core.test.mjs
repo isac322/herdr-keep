@@ -98,7 +98,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       pin("pinned");
       const pinned = sidebar.view.render(sidebar.cx);
-      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 88);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 82);
       assert.ok(drv.findById(pinned, "ra-title-tb1").node);
       pin("active");
       assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
@@ -363,9 +363,54 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.ok(firstText[0].includes("Active"), "The task title leads, ahead of the project name");
       const activeH = nodeProps(firstCard).h;
       const title = findById(firstCard, "ra-title-tb1").node;
-      assert.ok(nodeProps(title).text_size > core.UI.fsBody, "The session title is larger than the metadata");
-      assert.equal(nodeProps(title).line_height, "22px", "GPUI treats numeric line heights as font multipliers");
-      assert.equal(activeH, 88);
+      assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
+      assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
+      assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
+      assert.equal(activeH, 82);
+      assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
+      // Verify bottom shelf compact row title steps down to fsSub
+      const shelfRow = findById(getTree(), "th-item-tb2").node;
+      const collectTextSizes = (root) => {
+        const out = [];
+        walkTree(root, (n) => {
+          const sz = nodeProps(n)?.text_size;
+          if (typeof sz === "number" && nodeChildren(n).some((c) => typeof c === "string")) {
+            out.push(sz);
+          }
+        });
+        return out;
+      };
+      assert.ok(
+        collectTextSizes(shelfRow).includes(core.UI.fsSub),
+        "Docked shelf compact row title uses fsSub to recede beneath inbox cards"
+      );
+      // Verify unselected, non-attention card title uses medium weight and unified fsMeta row
+      const unselectedItem = {
+        tabId: "tb-unsel",
+        spaceId: "sp1",
+        space: host.spaces[0],
+        title: "Plain task title",
+        projectName: "alpha",
+        branch: "main",
+        agent: { name: "claude" },
+        badge: { id: "idle" },
+        trackedPrs: [],
+        lastActivityAt: Date.now() - 60_000,
+        pinned: false,
+        settled: false,
+      };
+      const unselectedCard = view.rowNodeFor(core.C(), unselectedItem, "active", core.getSettings(), "tb1", Date.now());
+      const unselTitle = findById(unselectedCard, "ra-title-tb-unsel").node;
+      assert.ok(Object.hasOwn(nodeProps(unselTitle), "font_medium"), "Unselected non-attention title uses medium");
+      assert.ok(
+        !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
+        "Unselected non-attention title avoids semibold"
+      );
+      const metaSizes = collectTextSizes(unselectedCard).filter((sz) => sz !== core.UI.fsBody);
+      assert.ok(
+        metaSizes.length > 0 && metaSizes.every((sz) => sz === core.UI.fsMeta),
+        "Card metadata row uses fsMeta"
+      );
       const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
       const original = tab.name;
       const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);

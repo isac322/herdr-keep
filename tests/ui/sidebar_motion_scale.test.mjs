@@ -159,7 +159,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const returningRow = nodeProps(findById(tree, returnId).node);
         const returnTop = returningRow.top;
         assert.equal(descending.h, 42, "Default bottom rows use Compact");
-        assert.equal(returningRow.h, 88, "The return flight grows to the upper card height");
+        assert.equal(returningRow.h, 82, "The return flight grows to the upper card height");
         assert.deepEqual(returningRow.transitions.find(([key]) => key === "height")[1], travel);
         core.settleThread("tb1", "manual");
         tree = getTree();
@@ -380,13 +380,13 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       ]) {
         core.updateSettings({ uxCompactRows: top, uxCompactShelfRows: bottom });
         const tree = view.render(cx);
-        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 88);
+        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 82);
         for (const [id, sec] of [
           ["tb2", "working"],
           ["tb3", "settled"],
           ["tb4", "snoozed"],
         ]) {
-          const expected = bottom ? 42 : 88;
+          const expected = bottom ? 42 : 82;
           assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
           assert.equal(view._motionPrev.get(id).h, expected);
           assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
@@ -425,9 +425,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       });
       const tree = view.render(cx);
       const pinned = view._motionPrev.get("tb1");
-      assert.equal(pinned.h, 88);
-      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 88);
-      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 88);
+      assert.equal(pinned.h, 82);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 82);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 82);
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
       });
@@ -436,7 +436,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
       const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
       assert.ok(flight);
-      assert.equal(nodeProps(findById(start, flight).node).h, 88);
+      assert.equal(nodeProps(findById(start, flight).node).h, 82);
     } finally {
       view.close();
     }

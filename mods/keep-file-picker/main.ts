@@ -191,14 +191,7 @@ export default class KeepFilePicker extends View {
                               .min_w(0)
                               .gap(6)
                               .items_center()
-                              .child(
-                                div()
-                                  .flex_none()
-                                  .text_size(Math.max(8.5, UI.fsMeta - 1))
-                                  .font_semibold()
-                                  .text_color(ec)
-                                  .child(ext)
-                              )
+                              .child(div().flex_none().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                               .child(
                                 flexTruncateText(ft.name, {
                                   size: UI.fsSub,

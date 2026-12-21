@@ -1234,13 +1234,7 @@ export default class KeepFileViewer extends View {
                             this._tabWidths[k] = wLog;
                           }
                         })
-                        .child(
-                          div()
-                            .text_size(Math.max(8.5, UI.fsMeta - 1))
-                            .font_semibold()
-                            .text_color(ec)
-                            .child(ext)
-                        )
+                        .child(div().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
                         .child(
                           flexTruncateText(ft.name, {
                             size: UI.fsMeta,

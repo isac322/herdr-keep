@@ -1756,11 +1756,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.AGENT_DEFS.omo.icon, "mods/keep-sidebar/icons/omo-native.svg");
   assert.equal(core.AGENT_DEFS.omo.tint, true);
   assert.equal(core.AGENT_DEFS.omo.tile, undefined);
-  assert.equal(core.UI.fsTitle, 14.5);
+  assert.equal(core.UI.fsDisplay, 17);
+  assert.equal(core.UI.fsTitle, 15);
   assert.equal(core.UI.fsBody, 13);
-  assert.equal(core.UI.fsControl, 12.8);
+  assert.equal(core.UI.fsControl, 13);
   assert.equal(core.UI.fsSub, 12);
   assert.equal(core.UI.fsMeta, 11);
+  assert.equal(core.UI.fsMicro, 10);
   assert.equal(core.UI.barH, 46);
   assert.equal(core.UI.popupPad, 0);
   assert.equal(core.UI.popupMenuW, 240);
@@ -1771,14 +1773,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const prevHostSettings = { ...host.settings };
   try {
     host.settings = { ...prevHostSettings, ui_font_size: 15, font_size: 16, font_family: "JetBrains Mono" };
+    assert.equal(core.UI.fsDisplay, 19);
+    assert.equal(core.UI.fsTitle, 17);
     assert.equal(core.UI.fsBody, 15);
-    assert.equal(core.UI.fsControl, 14.8);
+    assert.equal(core.UI.fsControl, 15);
     assert.equal(core.UI.fsSub, 14);
     assert.equal(core.UI.fsMeta, 13);
-    assert.equal(core.UI.fsTitle, 16.5);
+    assert.equal(core.UI.fsMicro, 12);
     const cf = core.hostCodeFont();
     assert.equal(cf.family, "JetBrains Mono");
     assert.equal(cf.size, 16);
+    for (const sz of [9, 10, 11]) {
+      host.settings = { ...prevHostSettings, ui_font_size: sz };
+      const ramp = [
+        core.UI.fsDisplay,
+        core.UI.fsTitle,
+        core.UI.fsBody,
+        core.UI.fsControl,
+        core.UI.fsSub,
+        core.UI.fsMeta,
+        core.UI.fsMicro,
+      ];
+      for (const v of ramp) assert.ok(Number.isInteger(v), `type ramp token must be integer at base=${sz}`);
+      for (let i = 1; i < ramp.length; i++) {
+        assert.ok(ramp[i - 1] >= ramp[i], `type ramp must be monotonic at base=${sz}: ${ramp.join(",")}`);
+      }
+      assert.ok(core.UI.fsSub <= core.UI.fsBody);
+      assert.ok(core.UI.fsMicro >= 9);
+    }
   } finally {
     host.settings = prevHostSettings;
   }
