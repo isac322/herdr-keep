@@ -5218,10 +5218,8 @@ mod tests {
         let doc_srv = Arc::clone(&doc_state);
         let (doc_push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = doc_push_tx.clone();
-        let doc_subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let doc_subscribed_srv = Arc::clone(&doc_subscribed);
-        let doc_get_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let doc_get_done_srv = Arc::clone(&doc_get_done);
+        let ready_bits = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let ready_bits_srv = Arc::clone(&ready_bits);
         let sub_ready = Arc::new(tokio::sync::Notify::new());
         let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
@@ -5229,14 +5227,14 @@ mod tests {
             while let Ok(stream) = listener.accept().await {
                 let doc_c = Arc::clone(&doc_srv);
                 let mut push_rx = push_srv.subscribe();
-                let doc_subscribed_c = Arc::clone(&doc_subscribed_srv);
-                let doc_get_done_c = Arc::clone(&doc_get_done_srv);
+                let ready_bits_c = Arc::clone(&ready_bits_srv);
                 let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
                     let mut br = BufReader::new(r);
                     let mut line = String::new();
                     let mut subscribed = false;
+                    let mut is_doc_sub = false;
                     loop {
                         tokio::select! {
                             read_res = br.read_line(&mut line) => {
@@ -5254,22 +5252,24 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                                let mut did_doc_subscribe = false;
-                                let mut did_doc_get = false;
+                                let mut set_bit = 0u8;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-cold", "name": "cold" } } }),
                                     "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
                                     "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_doc_subscribe = req
+                                        is_doc_sub = req
                                             .pointer("/params/docs")
                                             .and_then(|v| v.as_array())
                                             .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
+                                        if is_doc_sub {
+                                            set_bit |= 0b01;
+                                        }
                                         json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
                                     }
                                     "doc.get" => {
-                                        did_doc_get = true;
+                                        set_bit |= 0b10;
                                         if let Some((ref val, ver)) = *doc_c.lock().unwrap() {
                                             json!({ "jsonrpc": "2.0", "id": id, "result": { "value": val, "version": ver } })
                                         } else {
@@ -5282,20 +5282,15 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
-                                if did_doc_subscribe {
-                                    doc_subscribed_c.store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                if did_doc_get {
-                                    doc_get_done_c.store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                if (did_doc_subscribe || did_doc_get)
-                                    && doc_subscribed_c.load(std::sync::atomic::Ordering::Acquire)
-                                    && doc_get_done_c.load(std::sync::atomic::Ordering::Acquire)
+                                if set_bit != 0
+                                    && (ready_bits_c.fetch_or(set_bit, std::sync::atomic::Ordering::AcqRel)
+                                        | set_bit)
+                                        == 0b11
                                 {
                                     sub_ready_c.notify_waiters();
                                 }
                             }
-                            Ok(ev_line) = push_rx.recv(), if subscribed => {
+                            Ok(ev_line) = push_rx.recv(), if subscribed && is_doc_sub => {
                                 if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
@@ -5308,10 +5303,10 @@ mod tests {
 
         let client = CoreClient::new(sock_path);
         let _ = client.refresh_all().await;
-        // Clear the flag from refresh_all()'s doc.get so sub_ready fires only after
+        // Clear the bit from refresh_all()'s doc.get so sub_ready fires only after
         // run_doc_subscription finishes BOTH events.subscribe({"docs":["herdr-app"]})
         // AND its own initial doc.get(-32004).
-        doc_get_done.store(false, std::sync::atomic::Ordering::Release);
+        ready_bits.store(0, std::sync::atomic::Ordering::Release);
         let sub_notified = sub_ready.notified();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         client.spawn_listeners(stop_rx);
@@ -6085,10 +6080,8 @@ mod tests {
         let calls_srv = Arc::clone(&doc_get_calls);
         let (push_tx, _) = broadcast::channel::<String>(16);
         let push_srv = push_tx.clone();
-        let doc_subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let doc_subscribed_srv = Arc::clone(&doc_subscribed);
-        let initial_doc_get_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let initial_doc_get_done_srv = Arc::clone(&initial_doc_get_done);
+        let ready_bits = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let ready_bits_srv = Arc::clone(&ready_bits);
         let sub_ready = Arc::new(tokio::sync::Notify::new());
         let sub_ready_srv = Arc::clone(&sub_ready);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
@@ -6096,14 +6089,14 @@ mod tests {
             while let Ok(stream) = listener.accept().await {
                 let calls_c = Arc::clone(&calls_srv);
                 let mut push_rx = push_srv.subscribe();
-                let doc_subscribed_c = Arc::clone(&doc_subscribed_srv);
-                let initial_doc_get_done_c = Arc::clone(&initial_doc_get_done_srv);
+                let ready_bits_c = Arc::clone(&ready_bits_srv);
                 let sub_ready_c = Arc::clone(&sub_ready_srv);
                 tokio::spawn(async move {
                     let (r, mut w) = split_server(stream);
                     let mut br = BufReader::new(r);
                     let mut line = String::new();
                     let mut subscribed = false;
+                    let mut is_doc_sub = false;
                     loop {
                         tokio::select! {
                             read_res = br.read_line(&mut line) => {
@@ -6120,22 +6113,27 @@ mod tests {
                                 }
                                 let id = req.get("id").cloned().unwrap_or(json!(1));
                                 let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                                let mut did_doc_subscribe = false;
-                                let mut did_initial_doc_get = false;
+                                let mut set_bit = 0u8;
                                 let frame = match method {
                                     "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-miss" } } }),
+                                    "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
                                     "events.subscribe" => {
                                         subscribed = true;
-                                        did_doc_subscribe = req
+                                        is_doc_sub = req
                                             .pointer("/params/docs")
                                             .and_then(|v| v.as_array())
                                             .is_some_and(|a| a.iter().any(|x| x == "herdr-app"));
-                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0 } })
+                                        if is_doc_sub {
+                                            set_bit |= 0b01;
+                                        }
+                                        // Include `terminals: []` so the terminal listener does not schedule
+                                        // an unrelated initial refresh_all() that races doc.get(n == 0).
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
                                     }
                                     "doc.get" => {
                                         let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         if n == 0 {
-                                            did_initial_doc_get = true;
+                                            set_bit |= 0b10;
                                             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": "doc not found" } })
                                         } else if n == 1 {
                                             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "transient error" } })
@@ -6156,20 +6154,15 @@ mod tests {
                                 if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
-                                if did_doc_subscribe {
-                                    doc_subscribed_c.store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                if did_initial_doc_get {
-                                    initial_doc_get_done_c.store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                if (did_doc_subscribe || did_initial_doc_get)
-                                    && doc_subscribed_c.load(std::sync::atomic::Ordering::Acquire)
-                                    && initial_doc_get_done_c.load(std::sync::atomic::Ordering::Acquire)
+                                if set_bit != 0
+                                    && (ready_bits_c.fetch_or(set_bit, std::sync::atomic::Ordering::AcqRel)
+                                        | set_bit)
+                                        == 0b11
                                 {
                                     sub_ready_c.notify_waiters();
                                 }
                             }
-                            Ok(ev_line) = push_rx.recv(), if subscribed => {
+                            Ok(ev_line) = push_rx.recv(), if subscribed && is_doc_sub => {
                                 if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
                                     break;
                                 }
