@@ -77,14 +77,15 @@ export default class KeepProjectFilter extends View {
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
-  close() {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.scroll?.release();
     this.scroll = null;
     this.handle?.release();
+    return closing;
   }
 
   render(_cx: Context): Element {

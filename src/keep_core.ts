@@ -5548,7 +5548,11 @@ export async function releaseTransientRpcClient(): Promise<void> {
 }
 
 registerTimerDisposeHook(() => {
-  releaseTransientRpcClient().catch(() => {});
+  const client = _daemonClient;
+  if (_daemonSyncOwner || !client || hasActiveModTimerEntries()) return;
+  return releaseTransientRpcClient()
+    .then(() => client.whenReadLoopEnds())
+    .catch(() => {});
 });
 
 function recheckTransientResults(): void {

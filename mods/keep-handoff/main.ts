@@ -165,8 +165,8 @@ export default class KeepHandoff extends View {
     }
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
     this.peerScroll?.release?.();
     this.peerScroll = null;
@@ -175,6 +175,7 @@ export default class KeepHandoff extends View {
     this.handle?.release();
     const p = this.liveProps();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
+    return closing;
   }
 
   tabId(): string | null {

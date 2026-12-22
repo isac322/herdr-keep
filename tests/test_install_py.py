@@ -16,6 +16,7 @@ INSTALL_PY = REPO_ROOT / "scripts" / "install.py"
 UNINSTALL_PY = REPO_ROOT / "scripts" / "uninstall.py"
 MANIFEST = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
 EXPECTED_MODS = [m["name"] for m in MANIFEST["mods"]]
+UI_BRIDGE_MARKER = "herdr-keep-ui-bridge"  # client name only src/keep_ui_bridge.ts registers with
 
 
 def run_script(script: Path, args: list[str], *, home_dir: Path | None = None, extra_env: dict[str, str] | None = None):
@@ -105,13 +106,18 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Every mod receives keep_ui_sdk.js, keep_ui.js, keep_core.js, keep_client.js, keep_file_stage.js, keep_session_semantics.js, mod.json, main.js
+        # Every mod is self-contained: main.js (plus link.js for keep-files) and nothing it would have to import.
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            for req in ("mod.json", "keep_ui_sdk.js", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_file_stage.js", "keep_i18n.js", "keep_schema_version.js", "keep_session_semantics.js", "keep_agents.js", "main.js"):
-                self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
-            # Default install must NEVER ship keep_ui_bridge.js and must prune stale copies
-            self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install must omit keep_ui_bridge.js in {mod_name}")
+            self.assertTrue((mod_dir / "mod.json").is_file(), f"Missing mod.json in {mod_name}")
+            expected_js = {"main.js", "link.js"} if mod_name == "keep-files" else {"main.js"}
+            self.assertEqual({p.name for p in mod_dir.glob("*.js")}, expected_js, f"Unexpected JS files in {mod_name}")
+            for js_name in expected_js:
+                code = (mod_dir / js_name).read_text(encoding="utf-8")
+                # The bridge is the one optional file: default installs ship without it and the import fails quietly.
+                local_imports = set(re.findall(r"""(?:from|import)\s*\(?\s*["'](\.[^"']+)["']""", code))
+                self.assertLessEqual(local_imports, {"./keep_ui_bridge.js"}, f"{mod_name}/{js_name} imports an uninstalled file")
+                self.assertNotIn(UI_BRIDGE_MARKER, code, f"Default install must omit the UI bridge in {mod_name}")
 
         # Layout preview SVG is installed and recorded in the ledger
         self.assertTrue((self.app_home / "layouts" / "keep.svg").is_file())
@@ -127,15 +133,13 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         # The terminal link handler ships with keep-files only, and its rules reach mod.json.
         files_dir = self.app_home / "mods" / "keep-files"
-        for req in ("link.js", "keep_links.js", "keep_file_stage.js"):
-            self.assertTrue((files_dir / req).is_file(), f"Missing {req} in keep-files")
         files_manifest = json.loads((files_dir / "mod.json").read_text(encoding="utf-8"))
         self.assertEqual(files_manifest["link_handlers"], [{"kind": "file", "pattern": "."}])
         self.assertFalse((self.app_home / "mods" / "keep-diff" / "link.js").exists())
         layout = json.loads((self.app_home / "layouts" / "keep.json").read_text(encoding="utf-8"))
         self.assertEqual(layout["link_handlers"], ["keep-files"])
 
-        # For linkHandler mods, link.js, keep_links.js, and main.js are staged BEFORE mod.json publishes rules.
+        # For linkHandler mods, link.js and main.js are staged BEFORE mod.json publishes rules.
         inst_order: list[str] = []
         import importlib.util
 
@@ -187,7 +191,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
                 os.environ["USERPROFILE"] = saved_userprofile
         self.assertIn("mod.json", inst_order)
         mod_json_idx = inst_order.index("mod.json")
-        for before_name in ("keep_links.js", "link.js", "main.js"):
+        for before_name in ("link.js", "main.js"):
             self.assertIn(before_name, inst_order)
             self.assertLess(inst_order.index(before_name), mod_json_idx, f"{before_name} must precede mod.json: {inst_order}")
 
@@ -1839,10 +1843,9 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"--qa-bridge must keep keep_ui_sdk.js in {mod_name}")
-            self.assertTrue((mod_dir / "keep_ui_bridge.js").is_file(), f"--qa-bridge must install keep_ui_bridge.js in {mod_name}")
+            self.assertIn(UI_BRIDGE_MARKER, (mod_dir / "main.js").read_text(encoding="utf-8"), f"--qa-bridge must install the bridge in {mod_name}")
 
-        # Re-running without --qa-bridge removes keep_ui_bridge.js from every mod directory
+        # Re-running without --qa-bridge removes the bridge from every mod
         proc2 = run_script(
             INSTALL_PY,
             ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
@@ -1851,8 +1854,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         for mod_name in EXPECTED_MODS:
             mod_dir = self.app_home / "mods" / mod_name
-            self.assertTrue((mod_dir / "keep_ui_sdk.js").is_file(), f"Default install must keep keep_ui_sdk.js in {mod_name}")
-            self.assertFalse((mod_dir / "keep_ui_bridge.js").exists(), f"Default install after --qa-bridge must prune keep_ui_bridge.js in {mod_name}")
+            self.assertNotIn(UI_BRIDGE_MARKER, (mod_dir / "main.js").read_text(encoding="utf-8"), f"Default install after --qa-bridge must remove the bridge in {mod_name}")
 
     def test_atomic_mod_ordering_qa_shim_cleanup_and_layout_state_reset(self):
         state_dir = self.app_home / "layouts" / ".state"

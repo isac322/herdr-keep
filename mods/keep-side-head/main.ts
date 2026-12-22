@@ -27,9 +27,10 @@ export default class KeepSideHead extends View {
     this._scope = createViewScope(this, cx, { modName: "keep-side-head" });
   }
 
-  close(): void {
-    this._scope?.close();
+  close(): void | Promise<void> {
+    const closing = this._scope?.close();
     this._scope = null;
+    return closing;
   }
 
   render(_cx: Context): Element {

@@ -6,6 +6,10 @@ const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DIST_ROOT = path.join(REPO_ROOT, "dist");
 const DIST_SRC = path.join(DIST_ROOT, "src");
 const DIST_MODS = path.join(DIST_ROOT, "mods");
+// Installed output: one minified file per entry. `bundle-qa` also contains the UI bridge.
+const DIST_BUNDLE = path.join(DIST_ROOT, "bundle");
+const DIST_BUNDLE_QA = path.join(DIST_ROOT, "bundle-qa");
+const DIST_BUNDLE_MAPS = path.join(DIST_ROOT, "bundle-maps");
 
 const RUNTIME_SRC_MODULES = [
   "keep_schema_version",
@@ -62,6 +66,44 @@ function buildFile(srcPath: string, outPath: string): void {
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, outCode, "utf8");
+}
+
+function bundleResolver(qaBridge: boolean): Bun.BunPlugin {
+  return {
+    name: "keep-bundle",
+    setup(build) {
+      // Host modules, including "net" and "buffer", which Bun would otherwise replace with browser polyfills.
+      build.onResolve({ filter: /^[^./]/ }, (args) =>
+        args.kind.startsWith("entry-point") || path.isAbsolute(args.path)
+          ? undefined
+          : { path: args.path, external: true }
+      );
+      build.onResolve({ filter: /^\.\/keep_[a-z0-9_]+\.js$/ }, (args) =>
+        args.path === "./keep_ui_bridge.js" && !qaBridge
+          ? { path: args.path, external: true }
+          : { path: path.join(DIST_SRC, args.path) }
+      );
+    },
+  };
+}
+
+async function bundleEntry(modName: string, entry: string, qaBridge: boolean): Promise<number> {
+  const result = await Bun.build({
+    entrypoints: [path.join(DIST_MODS, modName, `${entry}.js`)],
+    format: "esm",
+    minify: true,
+    sourcemap: qaBridge ? "none" : "external",
+    plugins: [bundleResolver(qaBridge)],
+  });
+  if (!result.success) throw new AggregateError(result.logs, `Bundling ${modName}/${entry}.js failed`);
+  let bytes = 0;
+  for (const output of result.outputs) {
+    const isMap = output.kind === "sourcemap";
+    const root = isMap ? DIST_BUNDLE_MAPS : qaBridge ? DIST_BUNDLE_QA : DIST_BUNDLE;
+    await Bun.write(path.join(root, modName, isMap ? `${entry}.js.map` : `${entry}.js`), output);
+    if (!isMap) bytes += output.size;
+  }
+  return bytes;
 }
 
 interface AgentCatalogJson {
@@ -256,7 +298,7 @@ function syncAgentArtifacts(): void {
   writeIfChanged(path.join(REPO_ROOT, "config", "programs.keep.json"), programsJson);
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const t0 = performance.now();
   syncAgentArtifacts();
   const manifestPath = path.join(REPO_ROOT, "manifest.json");
@@ -269,7 +311,9 @@ function main(): void {
   }
 
   fs.rmSync(DIST_SRC, { recursive: true, force: true });
-  fs.rmSync(DIST_MODS, { recursive: true, force: true });
+  for (const dir of [DIST_MODS, DIST_BUNDLE, DIST_BUNDLE_QA, DIST_BUNDLE_MAPS]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   fs.mkdirSync(DIST_SRC, { recursive: true });
   fs.mkdirSync(DIST_MODS, { recursive: true });
 
@@ -282,18 +326,24 @@ function main(): void {
     count += 1;
   }
 
+  const entries: Array<[string, string]> = [];
   for (const modName of modNames) {
     // main.ts is the view; link.ts, when present, is the terminal link handler.
     for (const entry of ["main", "link"]) {
       const srcPath = path.join(REPO_ROOT, "mods", modName, `${entry}.ts`);
       if (entry === "link" && !fs.existsSync(srcPath)) continue;
       buildFile(srcPath, path.join(DIST_MODS, modName, `${entry}.js`));
+      entries.push([modName, entry]);
       count += 1;
     }
   }
 
+  const sizes = await Promise.all(entries.map(([modName, entry]) => bundleEntry(modName, entry, false)));
+  await Promise.all(entries.map(([modName, entry]) => bundleEntry(modName, entry, true)));
+  const bundledMb = (sizes.reduce((sum, size) => sum + size, 0) / 1e6).toFixed(1);
+
   const ms = (performance.now() - t0).toFixed(1);
-  console.log(`Built ${count} JS modules into dist/ in ${ms}ms`);
+  console.log(`Built ${count} JS modules and ${sizes.length} bundles (${bundledMb} MB) into dist/ in ${ms}ms`);
 }
 
-main();
+await main();

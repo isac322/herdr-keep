@@ -302,6 +302,11 @@ function isSectionCollapsed(
   return DEFAULT_COLLAPSED_SHELVES.has(key);
 }
 
+/** `tooltip` only works on a plain element: on an `svg` or `image` the host ignores it and logs a warning per frame. */
+function iconTip(tip: string, icon: Element): Element {
+  return div().flex_none().child(icon).tooltip(tip);
+}
+
 export default class KeepSidebar extends View {
   _closed?: boolean;
   _searchLocale!: ReturnType<typeof getActiveLocale>;
@@ -580,7 +585,7 @@ export default class KeepSidebar extends View {
     }
   }
 
-  close() {
+  close(): void | Promise<void> {
     this.cancelWorkTick();
     this.cancelClosingShelves();
     this.cancelScrollEdgeTimers();
@@ -588,7 +593,7 @@ export default class KeepSidebar extends View {
     this._sashHovered = false;
     this._sashDragging = false;
     this._dragPreviewRatio = null;
-    this._scope?.close();
+    const closing = this._scope?.close();
     this._scope = null;
     this.search?.release();
     clearFocusedField("sidebar-search");
@@ -601,6 +606,7 @@ export default class KeepSidebar extends View {
     this.clearMoves();
     this.clearFlips();
     this._motionPrev = null;
+    return closing;
   }
 
   cancelClosingShelves(): void {
@@ -1830,20 +1836,23 @@ export default class KeepSidebar extends View {
               .items_center()
               .gap(7)
               .child(
-                renderProjectIcon(projectLabel, {
-                  isScratch: item.isScratch,
-                  size: 22,
-                  c,
-                  showFavicons: s.showRepoFavicons !== false,
-                  opacity: isRecessive ? 0.72 : 1,
-                  color: item.projectColor,
-                  faviconPath: item.projectFavicon,
-                  faviconMachine: item.projectFaviconMachine,
-                  icon: item.projectIcon,
-                  seed: item.projectSeed || item.projectKey,
-                }).tooltip(projectLabel)
+                iconTip(
+                  projectLabel,
+                  renderProjectIcon(projectLabel, {
+                    isScratch: item.isScratch,
+                    size: 22,
+                    c,
+                    showFavicons: s.showRepoFavicons !== false,
+                    opacity: isRecessive ? 0.72 : 1,
+                    color: item.projectColor,
+                    faviconPath: item.projectFavicon,
+                    faviconMachine: item.projectFaviconMachine,
+                    icon: item.projectIcon,
+                    seed: item.projectSeed || item.projectKey,
+                  })
+                )
               )
-              .child(renderAgentIcon(item.agent, 14, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
+              .child(iconTip(item.agent.name, renderAgentIcon(item.agent, 14, { c, opacity: isRecessive ? 0.72 : 1 })))
           )
           .child(
             v_flex()
@@ -2310,7 +2319,7 @@ export default class KeepSidebar extends View {
                                 .rounded_full()
                                 .bg(isSel ? c.selected : isHov ? c.hover : c.chrome)
                                 .child(
-                                  renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }).tooltip(item.agent.name)
+                                  iconTip(item.agent.name, renderAgentIcon(item.agent, 12, { c, opacity: iconOpacity }))
                                 )
                             )
                           )
@@ -2407,7 +2416,7 @@ export default class KeepSidebar extends View {
                   )
                   .when(!isHov && mode === "folder" && showHostInFolder && !item.machine, (el) =>
                     el.child(
-                      svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim).tooltip(t("common.thisComputer"))
+                      iconTip(t("common.thisComputer"), svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim))
                     )
                   )
                   .when(!hostLine && !isHov && (mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
