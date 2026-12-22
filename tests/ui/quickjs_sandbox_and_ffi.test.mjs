@@ -65,7 +65,7 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
       };
 
       try {
-        // 1. keep-new-project: compact card (520x320) & browser (600x440), remote fs.repos + fs.dirs work without setTimeout
+        // 1. keep-new-project: compact card (640 wide) & browser (600x440), remote fs.repos + fs.dirs work without setTimeout
         const { view: npCompactView, cx: npCompactCx } = mountView("keep-new-project", { machine: "gpu-box" });
         await flushAsync();
         await flushAsync();
@@ -76,8 +76,8 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
           "keep-new-project discovers remote repos without global setTimeout"
         );
         const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
-        assert.equal(npCard?.w, 520, "keep-new-project compact width === 520");
-        assert.equal(npCard?.h, 320, "keep-new-project with one repository opens at its minimum height");
+        assert.equal(npCard?.w, 640, "keep-new-project is as wide as New thread");
+        assert.equal(npCard?.h, 231, "keep-new-project with one repository opens at its minimum height");
         assert.equal(npCard?.rounded, 0, "keep-new-project card uses square corners (rounded 0)");
 
         clickElement(npCompactView.render(npCompactCx), "np-browse");
@@ -135,8 +135,8 @@ describe("QuickJS no-timer parity & Frame snapshot FFI budget", () => {
         const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
         await flushAsync();
         const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
-        assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
-        assert.ok(ntCard.h >= 320 && ntCard.h <= 640, "Launcher opens at least 320px tall, at most 640px");
+        assert.equal(ntCard?.w, 640, "keep-new-thread is 640 wide");
+        assert.ok(ntCard.h >= 200 && ntCard.h <= 640, "Launcher opens between 200px and 640px tall");
         ntCompactView.searchInput.set_value("not-a-project");
         ntCompactView.searchInput.emit("change", {}, ntCompactCx);
         assert.equal(findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card").h, ntCard.h);

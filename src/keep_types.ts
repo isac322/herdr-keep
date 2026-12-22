@@ -109,7 +109,7 @@ export interface ThemePalette {
   raised: Color;
   hover: Color;
   selected: Color;
-  /** The chosen cell of a segmented control: `selected` is too close to the `raised` track. */
+  /** A stored choice: segment, chip, card. `selected` is the open item of a list. Takes `fg` and `muted` text. */
   segSelected: Color;
   active: Color;
   btnBg: Color;
@@ -156,7 +156,6 @@ export interface ThemePalette {
   indigoSoft: Color;
   sleeping: Color;
   sleepingSurface: Color;
-  switchKnobOff: Color;
 }
 
 export interface ViewScope {

@@ -50,10 +50,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         "Context menu cm-changes sets keep.panelAnim='open' cleanly"
       );
 
-      core.updateSettings({ uxGroupAttention: true });
-      const cmGridTree = cmView.render(cmCx);
-      clickElement(cmGridTree, "cm-grid-pin");
-      core.updateSettings({ uxGroupAttention: false });
+      clickElement(cmView.render(cmCx), "cm-pin-0");
       assert.equal(host.shared.get("keep.activePopup")?.reason, "action");
 
       // cm-mem-* awaits unloadThread before closing popup when daemon is connected
@@ -142,7 +139,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       host.rpcHandler = prevHandlerCm;
       seedWorkspace();
 
-      pressKey(cmGridTree, null, "escape");
+      pressKey(cmFlatTree, null, "escape");
 
       const { view: snzView, cx: snzCx } = mountView("keep-snooze", { tabId: "tb1", triggerId: "hdr-snooze" });
       const snzTree = snzView.render(snzCx);
@@ -915,6 +912,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         collectIds(prTree).includes("pr-stl-7"),
         "keep-prs matches unsettled live space git branch and renders pr-stl-7"
       );
+      assert.ok(collectText(prTree).includes(`${core.t("prs.filterOpen")} 1`), "the filter counts its rows");
       assert.ok(collectIds(prTree).includes("pr-thread-7"), "a linked thread can be opened from its pull request");
       assert.equal(
         collectTooltips(prTree).get("prs-close"),
@@ -934,7 +932,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       prView.prs = [];
       const failed = prView.render(prCx);
       assert.ok(collectText(failed).includes(core.t("prs.failed")));
-      assert.ok(!collectText(failed).includes(core.t("prs.totalCount", { n: 0 })));
+      assert.ok(collectText(failed).includes(core.t("prs.filterOpen")), "a failed load claims no count");
       clickElement(failed, "prs-retry");
       await flushAsync();
       assert.ok(collectIds(prView.render(prCx)).includes("pr-open-7"));
@@ -1220,7 +1218,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       );
       host.machines = [{ name: "devbox", layout: "ready" }];
       clickElement(setView.render(setCx), "set-nav-storage");
-      clickElement(setView.render(setCx), "set-scope-devbox");
+      setView.selectTargetScope("devbox", setCx);
       assert.equal(setView.targetMachine, "devbox");
       const remoteStorageIds = collectIds(setView.render(setCx));
       assert.ok(
@@ -1501,7 +1499,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       clickElement(setView.render(setCx), "set-scope-reset");
       assert.equal(core.hasMachineOverride("devbox"), false, "set-scope-reset clears per-machine overrides");
       assert.equal(setView.worktreeDirInput.value(), "");
-      clickElement(setView.render(setCx), "set-scope-__local__");
+      setView.selectTargetScope("__local__", setCx);
       host.machines = [{ name: null, status: "connected" }];
 
       clickElement(setView.render(setCx), "set-nav-display");
@@ -2977,38 +2975,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.equal(phView.agent, "codex", "Opening the agent menu and pressing Enter keeps the agent");
         assert.equal(phView.popover, null);
 
-        // The page takes the status bar's room, unless a hidden sidebar's undo strip is in the bar.
-        const statusbar = { id: "statusbar", hidden: false };
-        const savedLayout = host.layout;
-        const side = { id: "sidebar", hidden: false };
-        host.layout = {
-          id: "root",
-          children: [side, statusbar, ...savedLayout.children.filter((n) => !["sidebar", "statusbar"].includes(n.id))],
-        };
-        const statusbarRun = () => {
-          host.runs.length = 0;
-          core.syncHostChrome();
-          return host.runs.find((r) => r.args?.id === "statusbar")?.cmd;
-        };
-        assert.equal(statusbarRun(), "layout.hide", "Project home hides the empty status bar");
-        statusbar.hidden = true;
-        assert.equal(statusbarRun(), undefined, "A hidden bar is not hidden twice");
-        core.setUi({ toast: { id: "u", message: "Archived", createdAt: 1, expiresAt: Date.now() + 5000 } });
-        assert.equal(statusbarRun(), undefined, "The sidebar shows the undo strip while it is open");
-        side.hidden = true;
-        assert.equal(statusbarRun(), "layout.show", "Undo stays reachable with the sidebar hidden");
-        core.setUi({ toast: null });
-        side.hidden = false;
-        host.runs.length = 0;
         phView.close?.();
         core.closeProjectHome();
-        const homeEnd = host.runs.map((r) => `${r.cmd}:${r.args?.id || r.args?.stack}`);
-        assert.ok(
-          homeEnd.indexOf("layout.show:statusbar") >= 0 &&
-            homeEnd.indexOf("layout.show:statusbar") < homeEnd.indexOf("layout.select:work-content"),
-          "The bar is back before the terminal, which keeps its size"
-        );
-        host.layout = savedLayout;
 
         // 2. keep-settings: scope offline notice + local-prefs reset button
         const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "general", overlay: "ov-set-23" });
@@ -3248,7 +3216,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         });
         const grpBuckets = phU2View.projectThreadBuckets(phU2Proj);
         const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
-        assert.deepEqual(grpOrderIds, ["attn", "working", "active", "settled"], "Threads group in the sidebar's order");
+        assert.deepEqual(grpOrderIds, ["attn", "threads", "settled"], "Threads group in the sidebar's order");
         assert.equal(grpBuckets.all.find((r) => r.tabId === "tb-g-working").view.badge?.id, "working");
         assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-modified"), "A clean checkout has no mark");
         const setDirty = (dirty) =>
@@ -3402,9 +3370,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           collectIds(phU2View.render(phU2Cx)).filter((id) => id.startsWith("ph-th-tb-g-extra-")).length;
         const firstRows = extraRows();
         assert.ok(firstRows < 20, "A long group starts with its first rows");
-        clickElement(phU2View.render(phU2Cx), "ph-th-more-active");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-threads");
         assert.ok(extraRows() > firstRows, "Show more adds rows");
-        clickElement(phU2View.render(phU2Cx), "ph-th-more-active");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-threads");
         assert.equal(extraRows(), 20, "Show more reaches the last row");
 
         phU2View.close?.();

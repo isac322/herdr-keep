@@ -41,6 +41,8 @@ import {
   localHostTooltip,
   renderHostPill,
   zedBtn,
+  zedIconBtn,
+  zedVRule,
   zedPill,
   zedInteractive,
   withFrameSnapshot,
@@ -50,11 +52,24 @@ import {
 const FALLBACK_GLYPH = /([\u2190-\u24ff\u25a0-\u2bff])/;
 const DIFF_LINE = /^\s*\d+\s+([+-])(?:\s|$)/;
 
-/** The last lines of a terminal at its pitch, with every symbol held to one cell of the grid. */
-function renderSnapshot(c: ThemePalette, lines: string[]): Element {
+const SNAP_PAD_Y = 16;
+
+function snapshotFont(): { family: string | null; size: number; lineH: number } {
   const cf = hostCodeFont();
   const size = Math.min(cf.size, UI.fsBody);
-  const lineH = codeLineH(size);
+  return { family: cf.family, size, lineH: codeLineH(size) };
+}
+
+/** The last stored lines that fit, from the first one that begins a step rather than inside one. */
+function snapshotLines(stored: string[], fit: number): string[] {
+  const last = stored.slice(-fit);
+  const start = last.findIndex((line) => /^\S/.test(line));
+  return start > 0 && start * 2 <= last.length ? last.slice(start) : last;
+}
+
+/** The last lines of a terminal at its pitch, with every symbol held to one cell of the grid. */
+function renderSnapshot(c: ThemePalette, lines: string[]): Element {
+  const { family, size, lineH } = snapshotFont();
   const added = mixHex(c.muted, c.diffAdd, 0.7);
   const removed = mixHex(c.muted, c.diffDel, 0.7);
   return v_flex()
@@ -64,7 +79,7 @@ function renderSnapshot(c: ThemePalette, lines: string[]): Element {
     .text_size(size)
     .line_height(`${lineH}px`)
     .text_color(c.muted)
-    .when(Boolean(cf.family), (el) => el.font_family(cf.family!))
+    .when(Boolean(family), (el) => el.font_family(family!))
     .children(
       lines.map((line) => {
         const sign = DIFF_LINE.exec(line)?.[1];
@@ -107,7 +122,8 @@ export default class KeepDormant extends View {
   _closed!: boolean;
   /** Logical width; 0 until the first layout. */
   _paneW!: number;
-  _deleteHovered!: boolean;
+  /** Logical height, for how many snapshot lines fit; 0 until the first layout. */
+  _paneH!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-dormant" });
@@ -125,7 +141,7 @@ export default class KeepDormant extends View {
     this._previewReqSeq = 0;
     this._closed = false;
     this._paneW = 0;
-    this._deleteHovered = false;
+    this._paneH = 0;
     if (!checking()) {
       this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
         while (!isClosed()) {
@@ -328,7 +344,12 @@ export default class KeepDormant extends View {
         : snap.capturedAt
           ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now)
           : t("common.justNow");
-      const lines = snap.previewLines.slice(-14);
+      const snapFont = snapshotFont();
+      const snapRoom = this._paneH - UI.dlgHeadH - 2 * SNAP_PAD_Y - UI.btnSmH - 8;
+      const lines = snapshotLines(
+        snap.previewLines,
+        this._paneH > 0 ? Math.max(1, Math.floor(snapRoom / snapFont.lineH)) : snap.previewLines.length
+      );
       const snoozedDetail =
         snoozed && sess?.snoozedUntil && sess.snoozedUntil > now
           ? t("dormant.stripSnoozedUntil", {
@@ -337,13 +358,15 @@ export default class KeepDormant extends View {
             })
           : null;
       const backup = sess?.handoffLineage?.toMachine ? sess.handoffLineage : null;
+      const narrow = this._paneW > 0 && this._paneW < 520;
       const statusLabel = backup
         ? t("handoff.backupTitle", { target: backup.toMachine })
         : settled
           ? sess?.settledAt
             ? t("banner.settled", {
                 age: formatRelativeAge(sess.settledAt, s.timestampFormat, now),
-                suffix: t("banner.settledSuffixUnloaded"),
+                // The moon beside it says that it sleeps.
+                suffix: narrow ? "" : t("banner.settledSuffixUnloaded"),
               })
             : t("dormant.statusSettled")
           : snoozed
@@ -374,11 +397,13 @@ export default class KeepDormant extends View {
           : archived
             ? t("dormant.promptHintArchived")
             : t("dormant.promptHint");
-      const narrow = this._paneW > 0 && this._paneW < 520;
       const onPaneSize = (sz: Size, c2: Context) => {
         const w = Math.round((sz?.width || 0) / hostZoom());
-        if (w <= 0 || Math.abs(w - this._paneW) < 16) return;
+        const h = Math.round((sz?.height || 0) / hostZoom());
+        if (w <= 0 || h <= 0) return;
+        if (Math.abs(w - this._paneW) < 16 && Math.abs(h - this._paneH) < 8) return;
         this._paneW = w;
+        this._paneH = h;
         c2.notify();
       };
       const cwd = String(snap.cwd || "—");
@@ -698,12 +723,11 @@ export default class KeepDormant extends View {
           );
       }
       const copyIdBtn = snap.transcriptId
-        ? zedBtn(c, {
+        ? zedIconBtn(c, {
             id: "dormant-copy-sid",
-            label: this.copied ? t("common.copied") : t("dormant.copyId"),
-            variant: "ghost",
-            size: "xs",
-            minW: 66,
+            icon: this.copied ? "check" : "copy",
+            tip: this.copied ? t("common.copied") : t("dormant.copyId"),
+            size: "sm",
             onClick: (_e, cx) => {
               copyToClipboard(snap.transcriptId, cx);
               this.copied = true;
@@ -758,10 +782,16 @@ export default class KeepDormant extends View {
                       .text_color(woke ? c.blocked : c.dim)
                   )
                   .child(
-                    flexTruncateText(statusLabel, { size: UI.fsSub, weight: "semibold", color: c.fg, flex: false })
-                  )
-                  .when(Boolean(stripText), (el) =>
-                    el.child(flexTruncateText(stripText, { size: UI.fsSub, color: c.dim }))
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(4)
+                      .child(
+                        flexTruncateText(statusLabel, { size: UI.fsSub, weight: "semibold", color: c.fg, flex: false })
+                      )
+                      .when(Boolean(stripText), (el) =>
+                        el.child(flexTruncateText(stripText, { size: UI.fsSub, color: c.dim }))
+                      )
                   )
               )
               .child(
@@ -769,38 +799,21 @@ export default class KeepDormant extends View {
                   .flex_none()
                   .gap(8)
                   .items_center()
-                  // Quiet until hovered: Resume is what this screen is for.
                   .child(
-                    zedInteractive(
-                      h_flex()
-                        .flex_none()
-                        .child(
-                          zedBtn(c, {
-                            id: "dormant-delete",
-                            label: narrow ? null : t("common.delete"),
-                            tooltip: narrow ? t("common.delete") : null,
-                            icon: ACTION_ICON.delete,
-                            variant: this._deleteHovered && !isResuming ? "dangerGhost" : "ghost",
-                            confirmRequired: true,
-                            size: "xs",
-                            disabled: isResuming,
-                            onClick: () => {
-                              if (tabId) deleteThread(tabId);
-                            },
-                          })
-                        ),
-                      {
-                        id: "dormant-delete-hover",
-                        role: "region",
-                        label: t("common.delete"),
-                        cursorPointer: false,
-                        onHover: (hovered, c2) => {
-                          this._deleteHovered = hovered;
-                          c2.notify();
-                        },
-                      }
-                    )
+                    zedBtn(c, {
+                      id: "dormant-delete",
+                      label: narrow ? null : t("common.delete"),
+                      tooltip: narrow ? t("common.delete") : null,
+                      icon: ACTION_ICON.delete,
+                      variant: "dangerText",
+                      size: "xs",
+                      disabled: isResuming,
+                      onClick: () => {
+                        if (tabId) deleteThread(tabId);
+                      },
+                    })
                   )
+                  .child(zedVRule(c))
                   .when(Boolean(backup), (el) =>
                     el
                       .child(
@@ -845,8 +858,9 @@ export default class KeepDormant extends View {
                     el.child(
                       zedBtn(c, {
                         id: "dormant-resume-primary",
-                        label: this._paneW > 0 && this._paneW < 440 && !archived ? t("common.resume") : primaryLabel,
-                        tooltip: primaryLabel,
+                        label: narrow && !archived ? t("common.resume") : primaryLabel,
+                        tooltip: resumeHint,
+                        kbd: "↵",
                         icon: archived ? ACTION_ICON.restore : "play",
                         variant: "primary",
                         size: "xs",
@@ -863,7 +877,7 @@ export default class KeepDormant extends View {
               .min_h(0)
               .w_full()
               .px(UI.inset)
-              .py(16)
+              .py(SNAP_PAD_Y)
               .overflow_hidden()
               .when(lines.length > 0, (el) =>
                 el
@@ -896,23 +910,6 @@ export default class KeepDormant extends View {
                       .when(Boolean(copyIdBtn), (x) => x.child(copyIdBtn!))
                   )
                   .child(renderSnapshot(c, lines))
-                  .child(
-                    h_flex()
-                      .mt(16)
-                      .pt(12)
-                      .min_w(0)
-                      .items_center()
-                      .gap(8)
-                      .child(
-                        withMonoFont(div())
-                          .flex_none()
-                          .text_size(UI.fsSub)
-                          .font_bold()
-                          .text_color(c.accentText)
-                          .child("›")
-                      )
-                      .child(flexTruncateText(resumeHint, { size: UI.fsSub, color: c.dim }))
-                  )
               )
               .when(lines.length === 0, (el) =>
                 el.child(

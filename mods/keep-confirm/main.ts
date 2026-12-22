@@ -11,6 +11,7 @@ import {
   settleThread,
   archiveThread,
   deleteThread,
+  killChild,
   removeProject,
   removeUnifiedProject,
   getScopeSettings,
@@ -105,6 +106,10 @@ export default class KeepConfirm extends View {
       return;
     }
     safeCloseOverlay(this.liveProps().overlay);
+    if (action.type === "stopChild" && action.tabId && action.address) {
+      void killChild(action.tabId, action.address);
+      return;
+    }
     if (action.type === "worktreeKeepNever") {
       // Settings asked before turning worktree protection off: write it to the scope it was edited in.
       const scope = typeof action.scope === "string" ? action.scope : null;

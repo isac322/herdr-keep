@@ -23,7 +23,8 @@ import {
   resolveSubtabChildren,
   showSubAgent,
   detachChild,
-  killChild,
+  stopSubAgent,
+  isSubAgentRunning,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
   getThreadFileStage,
@@ -46,19 +47,7 @@ import {
   withFrameSnapshot,
   hostZoom,
 } from "../../src/keep_core.ts";
-import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
-
-type SubtabChild = {
-  address: string;
-  agent?: string;
-  branch?: string;
-  isCrossProject?: boolean;
-  isCrossWorktree?: boolean;
-  name?: string;
-  projectName?: string;
-  status?: string;
-  termState?: string;
-};
+import type { ChildAgentView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
 function statusDot(c: ThemePalette, status: string | undefined): Element {
   const st = status || "idle";
@@ -189,7 +178,7 @@ export default class KeepSubtabs extends View {
       }
 
       const view = getSessionView(tab.id, st);
-      const children: SubtabChild[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
+      const children: ChildAgentView[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
       const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
       const fileStage = getThreadFileStage(tab.id);
       const openFiles = fileStage.files;
@@ -963,13 +952,13 @@ export default class KeepSubtabs extends View {
                                         zedHoverGroup(`subtab-child-${idx}`, () =>
                                           zedIconBtn(c, {
                                             id: `subtab-kill-${idx}`,
-                                            icon: "x",
-                                            tip: t("subtabs.killTip"),
+                                            icon: isSubAgentRunning(child) ? "stop" : "x",
+                                            tip: t(isSubAgentRunning(child) ? "subtabs.killTip" : "subtabs.closeTip"),
                                             size: "xs",
                                             confirmRequired: true,
                                             onClick: () => {
                                               if (this._hoveredChildAddr === child.address) {
-                                                killChild(tab.id, child.address);
+                                                stopSubAgent(tab.id, child);
                                               }
                                             },
                                           })

@@ -1,4 +1,4 @@
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import type { VirtualListScrollHandle } from "gpui-base";
@@ -20,6 +20,7 @@ import type { FolderWatch, PaneInfo } from "herdr";
 import {
   ACTION_ICON,
   C,
+  I,
   UI,
   codeLineH,
   hostCodeFont,
@@ -53,7 +54,7 @@ import {
   t,
   zedEmpty,
   zedNotice,
-  zedSectionHead,
+  zedDisclosureHeader,
   zedDisclosureBody,
   zedScrollRegion,
   zedVirtualList,
@@ -131,9 +132,11 @@ const SCROLL_SETTLE_MS = 60;
 const CELL_SAMPLE = "0".repeat(40);
 
 const FILE_HEAD_H = 28;
-/** Space above every file head but the first. */
+/** Space above every file head. */
 const FILE_GAP = 8;
 const HUNK_H = 24;
+/** Space between the gutter and the code. */
+const CODE_PAD = 5;
 
 /** Word beside a file's name; a plain edit needs none. */
 const STATUS_TAG: Record<string, string> = {
@@ -328,7 +331,7 @@ function layoutPatch(files: PatchFile[], cols: number, lineH: number): PatchLayo
   for (const file of files) {
     adds += file.adds;
     dels += file.dels;
-    if (file.path) push(file, null, file.path, false, FILE_HEAD_H + (rows.length > 0 ? FILE_GAP : 0));
+    if (file.path) push(file, null, file.path, false, FILE_GAP + FILE_HEAD_H);
     for (const line of file.lines) {
       const { kind, text } = line;
       if (kind === "@" || kind === "n") {
@@ -396,7 +399,7 @@ export default class KeepDiff extends View {
   watchGen!: number;
   pendingReload!: boolean;
   reloadTimer!: object | null;
-  collapsed!: { files: boolean; diff: boolean };
+  filesFolded!: boolean;
   filesScroll!: ScrollHandle | null;
   /** Laid-out height of the changed-files rows (`measureHeight`), so the open section closes around them. */
   _filesBodyH!: Record<string, number>;
@@ -441,7 +444,7 @@ export default class KeepDiff extends View {
     this.watchGen = 0;
     this.pendingReload = false;
     this.reloadTimer = null;
-    this.collapsed = { files: false, diff: false };
+    this.filesFolded = false;
     this.repoRoot = null;
     this.focusPath = null;
     this._lastFocusReqId = null;
@@ -640,10 +643,7 @@ export default class KeepDiff extends View {
 
   setFocus(path: string | null, cx: KeepCx | Context | null | undefined): void {
     this.focusPath = path;
-    if (path) {
-      this.ensurePatchScroll(path);
-      this.collapsed.diff = false;
-    }
+    if (path) this.ensurePatchScroll(path);
     cx?.notify?.();
   }
 
@@ -734,25 +734,6 @@ export default class KeepDiff extends View {
     this.resumePendingReload();
   }
 
-  sectionHead(
-    c: ThemePalette,
-    key: "files" | "diff",
-    label: string,
-    { count, trailing }: { count?: number | string; trailing?: Element }
-  ): Element {
-    return zedSectionHead(c, {
-      id: `diff-hdr-${key}`,
-      label,
-      count,
-      trailing,
-      expanded: !this.collapsed[key],
-      onToggle: (c2) => {
-        this.collapsed[key] = !this.collapsed[key];
-        c2?.notify?.();
-      },
-    });
-  }
-
   /** The rows of `files` as drawn, kept between renders of the same files at the same width. */
   patchOf(files: PatchFile[], cols: number, lineH: number): PatchLayout {
     const last = this._patch;
@@ -762,7 +743,7 @@ export default class KeepDiff extends View {
   }
 
   /** Name, status and counts of one file, over the rows of its patch. */
-  renderFileHead(c: ThemePalette, file: PatchFile, first: boolean): Element {
+  renderFileHead(c: ThemePalette, file: PatchFile): Element {
     const { name, dir } = splitPath(file.path);
     const tag = STATUS_TAG[file.code];
     const counts = lineCounts(c, file.adds, file.dels);
@@ -777,7 +758,7 @@ export default class KeepDiff extends View {
       .bg(c.chrome)
       .border_color(c.border)
       .border_b(1)
-      .when(!first, (el) => el.border_t(1))
+      .border_t(1)
       .child(
         div()
           .w(UI.icon)
@@ -823,7 +804,6 @@ export default class KeepDiff extends View {
         this._lastFocusReqId = focusReq.id;
         if (targetLocKey && focusReq.tabId === tabId && focusReq.machine === this.machine) {
           this.focusPath = focusReq.path;
-          this.collapsed.diff = false;
         }
         this._scope?.spawn(async (c2, isClosed) => {
           if (isClosed()) return;
@@ -865,12 +845,11 @@ export default class KeepDiff extends View {
       const lineH = codeLineH(codeSize);
       const mHealth = getMachineHealth(this.machine);
       const panelOut = getPanelAnim() !== "open";
-      const filesOpen = !this.collapsed.files;
+      const filesOpen = !this.filesFolded;
       const filesBodyH = Math.min(
         200,
         measuredHeight(this._filesBodyH, "files", this.statusLines.length * UI.listRowH)
       );
-      const diffOpen = !this.collapsed.diff;
       const listCwd = this.cwd;
       const changed = listCwd
         ? this.statusLines.map((l) => parseStatusLine(String(l), listCwd)).filter((f): f is ChangedFile => f !== null)
@@ -899,6 +878,120 @@ export default class KeepDiff extends View {
       const showClean =
         !showLoading && !this.error && hasDataForLoc && this.statusLines.length === 0 && this.files.length === 0;
 
+      // One head for the tab: it names the place, sums the changes and folds the file list.
+      const canFold = hasDataForLoc && this.statusLines.length > 0;
+      const totals = focusPath ? null : lineCounts(c, patch.adds, patch.dels);
+      const head = h_flex()
+        .id("diff-head")
+        .relative()
+        .flex_none()
+        .w_full()
+        .min_w(0)
+        .h(UI.dlgHeadH)
+        .px(UI.inset)
+        .gap(8)
+        .items_center()
+        .child(
+          svg(I(!canFold ? "folder" : filesOpen ? "chevron-down" : "chevron-right"))
+            .size(UI.icon)
+            .flex_none()
+            .text_color(c.muted)
+        )
+        .child(
+          h_flex()
+            .id("diff-loc")
+            .flex_1()
+            .min_w(0)
+            .overflow_hidden()
+            .gap(8)
+            .items_center()
+            .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
+            .when(Boolean(this.machine), (el) =>
+              el.child(renderHostPill(c, { id: "diff-host-pill", machine: this.machine, health: mHealth }))
+            )
+            .child(
+              flexTruncateText(this.cwd ? basenameOfPath(this.cwd) || this.cwd : t("diff.noWorkspace"), {
+                size: UI.fsControl,
+                weight: this.cwd ? "medium" : null,
+                color: this.cwd ? c.fg : c.dim,
+                flex: false,
+              })
+            )
+            .when(canFold && !focusPath, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .whitespace_nowrap()
+                  .text_size(UI.fsMeta)
+                  .text_color(c.dim)
+                  .child(t("statusbar.fileCount", { n: this.statusLines.length }))
+              )
+            )
+            .when(Boolean(totals), (el) => (totals ? el.child(totals) : el))
+        )
+        .child(
+          zedParentScope("diff-hdr-files", () =>
+            h_flex()
+              .flex_none()
+              .gap(4)
+              .items_center()
+              .when(hasDataForLoc && Boolean(focusPath), (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "diff-all-changes",
+                    label: t("diff.allChanges"),
+                    icon: "chevron-left",
+                    variant: "ghost",
+                    size: "xs",
+                    onClick: (_e, c2) => this.setFocus(null, c2),
+                  })
+                )
+              )
+              .when(hasDataForLoc && patch.rows.length > 0, (el) =>
+                el.child(
+                  zedIconBtn(c, {
+                    id: "diff-wrap-toggle",
+                    icon: "wrap-text",
+                    tip: t("files.softWrap"),
+                    active: wrap,
+                    size: "sm",
+                    onClick: (_e, c2) => {
+                      setFileViewerSoftWrap(!getFileViewerSoftWrap());
+                      c2.notify();
+                    },
+                  })
+                )
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "diff-refresh",
+                  icon: "refresh-cw",
+                  tip: this.machine
+                    ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
+                    : t("diff.refreshTip"),
+                  onClick: () => {
+                    this._scope?.spawn((c3) => this.refresh(c3));
+                  },
+                })
+              )
+          )
+        )
+        .child(
+          div()
+            .id("diff-busy")
+            .absolute()
+            .left(0)
+            .right(0)
+            .bottom(0)
+            .h(2)
+            .bg(c.accent)
+            .opacity(busy ? 1 : 0)
+            .transition(
+              "opacity",
+              busy ? { duration: 160, delay: 220, easing: "ease-out" } : { duration: 120, easing: "ease-out" }
+            )
+        );
+
       return div()
         .size_full()
         .min_w(0)
@@ -917,70 +1010,20 @@ export default class KeepDiff extends View {
             .transition("opacity", { duration: 140, easing: "ease-out" })
             .bg(c.chrome)
             .child(
-              h_flex()
-                .id("diff-head")
-                .relative()
-                .flex_none()
-                .min_w(0)
-                .h(40)
-                .px(UI.inset)
-                .bg(c.chrome)
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .child(
-                  h_flex()
-                    .id("diff-loc")
-                    .flex_1()
-                    .min_w(0)
-                    .gap(8)
-                    .items_center()
-                    .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-                    .when(Boolean(this.cwd || this.machine), (el) =>
-                      el.child(
-                        renderHostPill(c, {
-                          id: "diff-host-pill",
-                          machine: this.machine,
-                          health: mHealth,
-                          showLocalIcon: true,
-                        })
-                      )
-                    )
-                    .child(
-                      flexTruncateText(this.cwd ? basenameOfPath(this.cwd) || this.cwd : t("diff.noWorkspace"), {
-                        size: UI.fsControl,
-                        weight: this.cwd ? "medium" : null,
-                        color: this.cwd ? c.fg : c.dim,
-                      })
-                    )
-                )
-                .child(
-                  zedIconBtn(c, {
-                    id: "diff-refresh",
-                    icon: "refresh-cw",
-                    tip: this.machine
-                      ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
-                      : t("diff.refreshTip"),
-                    onClick: () => {
-                      this._scope?.spawn((c3) => this.refresh(c3));
-                    },
-                  })
-                )
-                .child(
-                  div()
-                    .id("diff-busy")
-                    .absolute()
-                    .left(0)
-                    .right(0)
-                    .bottom(0)
-                    .h(2)
-                    .bg(c.accent)
-                    .opacity(busy ? 1 : 0)
-                    .transition(
-                      "opacity",
-                      busy ? { duration: 160, delay: 220, easing: "ease-out" } : { duration: 120, easing: "ease-out" }
-                    )
-                )
+              canFold
+                ? zedDisclosureHeader(
+                    head.hover((sh) => sh.bg(c.hover)),
+                    {
+                      id: "diff-hdr-files",
+                      label: t("diff.changedFiles"),
+                      expanded: filesOpen,
+                      onToggle: (c2) => {
+                        this.filesFolded = !this.filesFolded;
+                        c2?.notify?.();
+                      },
+                    }
+                  )
+                : head
             )
             .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
               el.child(
@@ -1019,7 +1062,7 @@ export default class KeepDiff extends View {
               el.child(zedEmpty(c, { id: "diff-clean", title: t("diff.clean"), hint: t("diff.cleanHint") }))
             )
             .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
-              el.child(this.sectionHead(c, "files", t("diff.changedFiles"), { count: this.statusLines.length })).child(
+              el.child(
                 zedScrollRegion(
                   v_flex()
                     .w_full()
@@ -1152,61 +1195,12 @@ export default class KeepDiff extends View {
             )
             .when(hasDataForLoc && (this.files.length > 0 || Boolean(focusPath)), (el) =>
               el
-                .child(
-                  this.sectionHead(
-                    c,
-                    "diff",
-                    // A file with a patch is named by its own head below.
-                    focusPath && patch.rows.length === 0 ? basenameOfPath(focusPath) : t("diff.unifiedDiff"),
-                    {
-                      // Totals follow the label like every other count, so the heads below own the right column.
-                      count: focusPath
-                        ? undefined
-                        : [patch.adds > 0 && `+${patch.adds}`, patch.dels > 0 && `-${patch.dels}`]
-                            .filter(Boolean)
-                            .join(" "),
-                      trailing: zedParentScope("diff-hdr-diff", () =>
-                        h_flex()
-                          .flex_none()
-                          .gap(8)
-                          .items_center()
-                          .when(Boolean(focusPath), (e2) =>
-                            e2.child(
-                              zedBtn(c, {
-                                id: "diff-all-changes",
-                                label: t("diff.allChanges"),
-                                icon: "chevron-left",
-                                variant: "ghost",
-                                size: "xs",
-                                onClick: (_e, c2) => this.setFocus(null, c2),
-                              })
-                            )
-                          )
-                          .when(diffOpen && patch.rows.length > 0, (e2) =>
-                            e2.child(
-                              zedIconBtn(c, {
-                                id: "diff-wrap-toggle",
-                                icon: "wrap-text",
-                                tip: t("files.softWrap"),
-                                active: wrap,
-                                size: "sm",
-                                onClick: (_e, c2) => {
-                                  setFileViewerSoftWrap(!getFileViewerSoftWrap());
-                                  c2.notify();
-                                },
-                              })
-                            )
-                          )
-                      ),
-                    }
-                  )
-                )
-                .when(diffOpen && Boolean(focusPath) && patch.rows.length === 0, (e2) =>
+                .when(Boolean(focusPath) && patch.rows.length === 0, (e2) =>
                   e2.child(
                     zedEmpty(c, { id: "diff-focus-empty", title: t("diff.noFileDiff"), hint: t("diff.noFileDiffHint") })
                   )
                 )
-                .when(diffOpen && patch.rows.length > 0, (e2) =>
+                .when(patch.rows.length > 0, (e2) =>
                   e2.child(
                     zedInteractive(
                       div()
@@ -1296,36 +1290,46 @@ export default class KeepDiff extends View {
                                                         color: c.dim,
                                                       })
                                                     )
-                                                : this.renderFileHead(c, item.file, index === 0)
+                                                : this.renderFileHead(c, item.file)
                                             )
                                         );
                                       }
                                       const { kind, no } = line;
                                       const tone = kind === "+" ? c.diffAdd : kind === "-" ? c.diffDel : c.dim;
+                                      // In a file that is all new or all gone every line changed, so a fill would mark nothing.
+                                      const fill = kind === "+" ? c.doneSurface : kind === "-" ? c.errorSurface : null;
+                                      const whole = item.file.code === "A" || item.file.code === "D";
+                                      const gutterFill = whole && fill ? fill : "#00000000";
                                       return row
                                         .items_center()
                                         .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
                                         .text_size(codeSize)
                                         .text_color(tone)
-                                        .when(kind === "+", (el) => el.bg(c.doneSurface))
-                                        .when(kind === "-", (el) => el.bg(c.errorSurface))
+                                        .when(!whole && fill !== null, (el) => (fill ? el.bg(fill) : el))
                                         .child(
-                                          div()
+                                          h_flex()
                                             .flex_none()
                                             .w(gutterW)
-                                            .text_right()
+                                            .h_full()
+                                            .items_center()
+                                            .justify_end()
+                                            .bg(gutterFill)
                                             .child(kind === "@" ? "…" : no > 0 && !item.cont ? String(no) : "")
                                         )
                                         .child(
-                                          div()
+                                          h_flex()
                                             .flex_none()
-                                            .w(signW)
-                                            .pl(8)
+                                            .w(signW - CODE_PAD)
+                                            .h_full()
+                                            .items_center()
+                                            .bg(gutterFill)
+                                            .pl(6)
                                             .child((kind === "+" || kind === "-") && !item.cont ? kind : "")
                                         )
                                         .child(
                                           div()
                                             .flex_none()
+                                            .pl(CODE_PAD)
                                             .when(kind === "+" || kind === "-", (el) => el.text_color(c.fg))
                                             .when(kind === " ", (el) => el.text_color(c.muted))
                                             .child(item.text)

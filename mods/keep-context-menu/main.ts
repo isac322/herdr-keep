@@ -83,13 +83,12 @@ import {
 } from "../../src/keep_core.ts";
 import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
-const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
-
 type MenuActionItem = {
   sep?: false;
   id: string;
   label: string;
-  shortLabel?: string;
+  /** Accessible name when `label` leaves out what the menu is about. */
+  fullLabel?: string;
   icon: string;
   shortcut?: string;
   danger?: boolean;
@@ -331,8 +330,8 @@ export default class KeepContextMenu extends View {
     return [
       {
         id: "pin",
-        label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
-        shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
+        label: isPinned ? t("common.unpin") : t("common.pin"),
+        fullLabel: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
         icon: isPinned ? ACTION_ICON.unpin : ACTION_ICON.pin,
         shortcut: shortcut("keep-header.toggle_pin"),
         directAsync: !isPinned && autoResumes,
@@ -341,7 +340,6 @@ export default class KeepContextMenu extends View {
       {
         id: "snooze",
         label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}…`,
-        shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
         icon: isSnoozed ? "bell" : ACTION_ICON.snooze,
         shortcut: shortcut("keep-header.open_snooze"),
         opensPopup: !isSnoozed,
@@ -358,8 +356,8 @@ export default class KeepContextMenu extends View {
       },
       {
         id: "settle",
-        label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
-        shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
+        label: isSettled ? t("common.unsettle") : t("common.settle"),
+        fullLabel: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
         icon: isSettled ? ACTION_ICON.unsettle : ACTION_ICON.settle,
         shortcut: shortcut("keep-header.toggle_settle"),
         directAsync: isSettled && autoResumes,
@@ -367,8 +365,7 @@ export default class KeepContextMenu extends View {
       },
       {
         id: "mem",
-        label: memBusyLabel ?? (isUnloaded ? t("ctx.memResume") : t("ctx.memUnload")),
-        shortLabel: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
+        label: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
         icon: isUnloaded ? ACTION_ICON.resume : ACTION_ICON.sleep,
         disabled: memBusyLabel != null,
         directAsync: true,
@@ -403,7 +400,8 @@ export default class KeepContextMenu extends View {
       },
       {
         id: "rename",
-        label: t("ctx.renameThread"),
+        label: t("ctx.rename"),
+        fullLabel: t("ctx.renameThread"),
         icon: ACTION_ICON.rename,
         shortcut: shortcut("keep-header.rename_thread", "F2"),
         keepOpen: true,
@@ -428,14 +426,16 @@ export default class KeepContextMenu extends View {
       },
       {
         id: "details",
-        label: t("ctx.threadDetails"),
+        label: t("ctx.details"),
+        fullLabel: t("ctx.threadDetails"),
         icon: "info",
         run: () => openRightPanel("details"),
       },
       { sep: true },
       {
         id: "copy-id",
-        label: t("ctx.copyThreadId"),
+        label: t("ctx.copyId"),
+        fullLabel: t("ctx.copyThreadId"),
         icon: "copy",
         run: (c2) => {
           copyToClipboard(String(tabId || ""), c2);
@@ -444,14 +444,16 @@ export default class KeepContextMenu extends View {
       },
       {
         id: "archive",
-        label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
+        label: isArchived ? t("common.restore") : t("confirm.archiveBtn"),
+        fullLabel: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
         icon: isArchived ? ACTION_ICON.restore : ACTION_ICON.archive,
         directAsync: isArchived && autoResumes,
         run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
       },
       {
         id: "delete",
-        label: t("ctx.deleteThread"),
+        label: t("common.delete"),
+        fullLabel: t("ctx.deleteThread"),
         icon: ACTION_ICON.delete,
         danger: true,
         directAsync: !s.confirmThreadDelete,
@@ -460,11 +462,11 @@ export default class KeepContextMenu extends View {
     ];
   }
 
-  renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number, triage = false): Element {
+  renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number): Element {
     return zedMenuRow(c, {
-      id: triage ? `cm-grid-${item.id}` : `cm-${item.id}-${idx}`,
-      role: triage ? "button" : "row",
-      label: (triage && item.shortLabel) || item.label,
+      id: `cm-${item.id}-${idx}`,
+      label: item.label,
+      fullLabel: item.fullLabel,
       icon: item.icon,
       trailing: item.shortcut,
       cursor: actIdx === this.at,
@@ -909,7 +911,6 @@ export default class KeepContextMenu extends View {
       }
       const items = this.buildItems(buildShortcutMap());
       const actionable = items.filter((x): x is MenuActionItem => !x.sep);
-      const compactTriageLabels = getSettings().uxGroupAttention;
 
       return zedPopupFrame(c, {
         id: "keep-context-menu-popup",
@@ -973,13 +974,7 @@ export default class KeepContextMenu extends View {
             zedMenuList(
               items.map((item, idx) => {
                 if (item.sep) return zedMenuSep(c);
-                return this.renderMenuRow(
-                  c,
-                  item,
-                  compactTriageLabels ? idx - TRIAGE_IDS.size : idx,
-                  actionable.indexOf(item),
-                  Boolean(compactTriageLabels && TRIAGE_IDS.has(item.id))
-                );
+                return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
               })
             )
           ),

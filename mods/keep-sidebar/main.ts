@@ -53,6 +53,7 @@ import {
   onInputChange,
   isInputFocused,
   flexTruncateText,
+  fairTextWidth,
   getDaemonStatus,
   getDaemonPeers,
   daemonPeersSignature,
@@ -165,6 +166,8 @@ const COMPACT_ROW_H = 42;
 const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
 const PROJECT_HEAD_H = UI.sectionHeadH;
+/** Space above each shelf head, in place of a line. */
+const SHELF_GAP = 4;
 /** Room an empty top list asks for: a title and two small buttons. */
 const EMPTY_LIST_H = 134;
 /** Space above every project but the first. */
@@ -234,13 +237,13 @@ function revealOffset(
   return rows.reduce((best, r) => (r.y >= least && r.y < best ? r.y : best), top);
 }
 
-/** The title color of rows that need the eye, or `c.muted` for read, finished and shelved ones. */
+/** The title color: `c.fg` for rows that need the eye, `c.dim` for read and finished ones. */
 function rowTitleColor(c: ThemePalette, item: ResolvedSession, marked: boolean, recessive: boolean): Color {
   if (item.isUntitled && !item.promotedBranchTitle) return c.muted;
   if (marked) return c.fg;
-  if (recessive) return c.muted;
   const live = item.unread || item.isWorkingNow || resolveSessionAttentionTone(item, { includeUnread: false }) != null;
-  return live ? c.fg : c.muted;
+  if (!live) return c.dim;
+  return recessive ? c.muted : c.fg;
 }
 
 /** One line of text with the searched part marked, or null when `text` does not hold it. */
@@ -400,8 +403,7 @@ interface ShelfRow {
 interface BottomShelf {
   key: string;
   hdrH: number;
-  /** The shelf's head; `capped` when it shows one row of an open shelf. */
-  head: (capped: boolean) => Element;
+  head: Element;
   /** Shut by the user; it may still show the open thread's row. */
   folded: boolean;
   /** Shows no row at all. */
@@ -1016,28 +1018,6 @@ export default class KeepSidebar extends View {
       .when(Boolean(opts.holdsActive), (el) =>
         el.child(div().absolute().left(0).top(0).bottom(0).w(RAIL_W).bg(c.selRail))
       );
-  }
-
-  shelfHeader(
-    c: ThemePalette,
-    key: string,
-    label: string,
-    count: string,
-    expanded: boolean,
-    trailing: Element | undefined
-  ): Element {
-    return this.sectionHead(c, key, { label, count, expanded, trailing, bg: c.chrome }).child(
-      div()
-        .id(`sec-hdr-rule-${key}`)
-        .absolute()
-        .left(UI.inset)
-        .right(UI.inset)
-        .bottom(0)
-        .border_b(1)
-        .border_color(c.borderSubtle)
-        .opacity(expanded ? 1 : 0)
-        .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
-    );
   }
 
   /**
@@ -2037,7 +2017,7 @@ export default class KeepSidebar extends View {
                 line(metaH + 2, [
                   leading([
                     item.pinned ? svg(I("pin")).size(UI.iconXs).flex_none().text_color(c.muted) : null,
-                    metaText(projectLabel, c.muted),
+                    metaText(projectLabel, titleColor === c.dim ? c.dim : c.muted),
                     tier === "narrow" ? null : machineEl,
                   ]),
                   hoverActions,
@@ -2203,7 +2183,7 @@ export default class KeepSidebar extends View {
       );
     if (item.settled) return status(ACTION_ICON.settle, c.dim, t("shelf.titleSettled"), c.dim, asleep);
     if (badge && badge !== "sleeping")
-      return status("check", c.done, age || t("badge.shortDone"), item.unread ? c.done : c.dim);
+      return status("check", item.unread ? c.done : c.dim, age || t("badge.shortDone"));
     if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
     return div().h(20).flex().items_center().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(age);
   }
@@ -2460,10 +2440,10 @@ export default class KeepSidebar extends View {
             .when(!item.isWorkingNow && attnTone === null && item.isUnloaded, (el) =>
               el.child(cornerDot(c.background).border_1().border_color(c.dim))
             );
-    // The project gives way first: the setting promises the machine. It is cut by
-    // characters, so its box ends at its text and the separator follows closely.
-    const place = [machine, ...sub];
+    // Only what tells rows apart: the branch, and a machine other than this one.
     let projectText = projectLabel;
+    let branchText = item.promotedBranchTitle ? item.untitledSubLabel || "" : item.branch || "";
+    const placeRest = item.machine ? [item.machine, ...sub] : sub;
     if (hostLine) {
       const restText = !dormant
         ? workingLabel(item.workingSince, now)
@@ -2483,13 +2463,20 @@ export default class KeepSidebar extends View {
         8 -
         (UI.iconXs + 4) -
         rightW -
-        place.reduce((sum, text) => sum + Math.min(110, estimateTextW(text)) + 12, 0);
-      const fullW = estimateTextW(projectLabel);
+        (branchText ? 12 : 0) -
+        placeRest.reduce((sum, text) => sum + Math.min(110, estimateTextW(text)) + 12, 0);
+      // The project and the branch share the rest. They are cut by characters, so a box ends at its text.
+      const wants = [estimateTextW(projectLabel), estimateTextW(branchText)];
       // An ellipsis is about as wide as the few pixels a near fit is short of.
-      if (fullW > placeRoom + 6) {
-        projectText = middleTruncate(projectLabel, Math.max(5, Math.floor((placeRoom * projectLabel.length) / fullW)));
+      if (wants[0] + wants[1] > placeRoom + 6) {
+        const share = fairTextWidth(wants, placeRoom, 30, placeRoom);
+        const cut = (text: string, w: number) =>
+          w > share ? middleTruncate(text, Math.max(5, Math.floor((share * text.length) / w))) : text;
+        projectText = cut(projectLabel, wants[0]);
+        branchText = cut(branchText, wants[1]);
       }
     }
+    const place = branchText ? [branchText, ...placeRest] : placeRest;
     const placeLine = h_flex()
       .h(15)
       .w_full()
@@ -3709,22 +3696,26 @@ export default class KeepSidebar extends View {
         return { rows, contentH };
       };
       // A shut shelf that shows the open thread's row stands open, says how much it shows and offers the rest.
-      const shelfHead =
-        (key: "working" | "snoozed" | "settled", label: string, rows: ShelfRow[], folded: boolean, note = "") =>
-        (capped: boolean) => {
-          const total = rows.length;
-          const partial = folded && rows.some((r) => r.drawn);
-          let count = (partial || capped) && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
-          const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
-          if (pinned > 0) count += ` · ${t("sidebar.pinnedCount", { n: pinned })}`;
-          const trailing =
-            partial && total > 1
-              ? zedKbd(c, t("sidebar.showMore", { n: total - 1 }), c.muted)
-              : note
-                ? zedKbd(c, note)
-                : undefined;
-          return this.shelfHeader(c, key, label, count, !folded || partial, trailing);
-        };
+      const shelfHead = (
+        key: "working" | "snoozed" | "settled",
+        label: string,
+        rows: ShelfRow[],
+        folded: boolean,
+        note = ""
+      ) => {
+        const total = rows.length;
+        const partial = folded && rows.some((r) => r.drawn);
+        let count = partial && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
+        const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
+        if (pinned > 0) count += ` + ${t("sidebar.pinnedCount", { n: pinned })}`;
+        const trailing =
+          partial && total > 1
+            ? zedKbd(c, t("sidebar.showMore", { n: total - 1 }), c.muted)
+            : note
+              ? zedKbd(c, note)
+              : undefined;
+        return this.sectionHead(c, key, { label, count, expanded: !folded || partial, trailing, bg: c.chrome });
+      };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
           const colWork = secCollapsed("working");
@@ -3734,7 +3725,7 @@ export default class KeepSidebar extends View {
           const { rows, contentH } = layoutShelf(workingRows, () => !colWork);
           bottomShelves.push({
             key: "working",
-            hdrH: UI.sectionHeadH,
+            hdrH: SHELF_GAP + UI.sectionHeadH,
             head: shelfHead("working", t("shelf.titleWorking"), rows, colWork, workTelemetry),
             folded: colWork,
             collapsed: contentH === 0,
@@ -3752,7 +3743,7 @@ export default class KeepSidebar extends View {
           const { rows, contentH } = layoutShelf(snoozedRows, () => !colSnz);
           bottomShelves.push({
             key: "snoozed",
-            hdrH: UI.sectionHeadH,
+            hdrH: SHELF_GAP + UI.sectionHeadH,
             head: shelfHead("snoozed", t("shelf.titleSnoozed"), rows, colSnz, nextWake),
             folded: colSnz,
             collapsed: contentH === 0,
@@ -3812,7 +3803,7 @@ export default class KeepSidebar extends View {
           }
           bottomShelves.push({
             key: "settled",
-            hdrH: UI.sectionHeadH,
+            hdrH: SHELF_GAP + UI.sectionHeadH,
             head: shelfHead("settled", t("shelf.titleSettled"), rows, colSet),
             folded: colSet,
             collapsed: contentH === 0,
@@ -4671,8 +4662,7 @@ export default class KeepSidebar extends View {
                 }
               )
                 .children(
-                  bottomShelves.map((sh, idx) => {
-                    const above = idx > 0 ? this._scrollEdgeState[bottomShelves[idx - 1].key] : null;
+                  bottomShelves.map((sh) => {
                     const isOpen = !sh.collapsed && sh.allocH > 0;
                     const closingSnap = !isOpen ? this._closingShelves.get(sh.key) || null : null;
                     const edge = this._scrollEdgeState[sh.key] || { top: false, bottom: false };
@@ -4686,20 +4676,7 @@ export default class KeepSidebar extends View {
                       .flex_none()
                       .w_full()
                       .gap(0)
-                      .child(
-                        sh.head(sh === working && this._workingCapped === true && sh.needsScroll).when(idx > 0, (el) =>
-                          el.child(
-                            div()
-                              .id(`sec-hdr-sep-${sh.key}`)
-                              .absolute()
-                              .left(0)
-                              .right(0)
-                              .top(0)
-                              .border_t(1)
-                              .border_color(above?.bottom ? c.borderStrong : c.border)
-                          )
-                        )
-                      )
+                      .child(div().flex_none().w_full().pt(SHELF_GAP).child(sh.head))
                       .child(
                         // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
                         div()
@@ -4785,7 +4762,7 @@ export default class KeepSidebar extends View {
                               c,
                               `sb-shelf-edge-bottom-${sh.key}`,
                               "bottom",
-                              isOpen && sh.needsScroll && edge.bottom && idx === bottomShelves.length - 1,
+                              isOpen && sh.needsScroll && edge.bottom,
                               shadowMs
                             )
                           )

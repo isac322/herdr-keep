@@ -7613,7 +7613,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         blocked: "#c93c2c",
         done: "#2f6fe4",
       },
-      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#c8d9f6", "#e0f2fe", "#fef3c7", "#dcfce7"],
+      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#d5e2f7", "#e0f2fe", "#fef3c7", "#dcfce7"],
     ],
   ];
   for (const [themeLabel, isDark, tMock, forbiddenKeepHexes] of builtInThemes) {

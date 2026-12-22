@@ -107,9 +107,10 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
     const atEnd = draw();
     assert.ok(!marked(atEnd), "the end was reached");
     assert.equal(nodeChildren(atEnd).length, 2, "the thumb stays while the content overflows");
-    // The host reports a list that fits as its own height plus the padding.
+    const area = drv.findById(atEnd, "cue").node;
+    assert.equal(nodeProps(area).pt, undefined, "its own padding would let a list that fits scroll");
     handle._mockOffset = { x: 0, y: 0 };
-    handle._mockContentSize = { width: 100, height: 120 };
+    handle._mockContentSize = { width: 100, height: 100 };
     invokeHandler(atEnd, "size_change", { width: 100, height: 100 }, cx);
     assert.equal(notified, 1, "a region that starts to fit is drawn again");
     assert.equal(nodeChildren(draw()).length, 1, "a list that fits has no thumb");

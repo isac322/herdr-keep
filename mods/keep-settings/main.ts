@@ -498,7 +498,7 @@ function lcCleanupName(action: string): string {
 
 /**
  * A chip's rule name and current value: ‘자동 정리’ + ‘7일 · PR 종료’. `full` spells out every cleanup
- * condition; without it the cleanup chip shows the first one and a count, so compare and announce with
+ * condition; without it the cleanup chip shows several as a count, so compare and announce with
  * `full`, never with the shortened text.
  */
 function lcChipLabel(id: LcEdgeId, v: LcVals, full = false): [string, string] {
@@ -536,12 +536,9 @@ function lcChipLabel(id: LcEdgeId, v: LcVals, full = false): [string, string] {
         v.wcOnMerge ? t("settings.lcValMerged") : "",
         v.wcUnchanged ? t("settings.lcValUnchanged") : "",
       ].filter(Boolean);
-      // The chip sits in the gap between Settled and the results and must never be cut off: the first
-      // condition and a count of the rest always fit; the pane lists them all.
-      const value =
-        full || parts.length < 2
-          ? parts.join(" · ")
-          : `${parts[0]} ${t("settings.lcValMore", { n: parts.length - 1 })}`;
+      // The chip sits in the gap between Settled and the results and must never be cut off: several
+      // conditions show as a count, and the pane lists them.
+      const value = full || parts.length < 2 ? parts.join(" · ") : t("settings.lcValRules", { n: parts.length });
       return [lcCleanupName(v.action), value];
     }
     case "worktree": {
@@ -575,8 +572,8 @@ const LC_WIDEST: Record<LcEdgeId, ReadonlyArray<Partial<LcVals>>> = {
   worktree: [{ wcOn: true, wcOnDelete: true, wcOnClose: true }],
 };
 
-/** The three value pills a preset card shows: settle · sleep · removal. */
-function lcPresetPills(v: LcVals) {
+/** The three values a preset card names: settle · sleep · removal. */
+function lcPresetParts(v: LcVals) {
   const settle =
     v.settleDays != null
       ? t("settings.lcPillSettleDays", { n: v.settleDays })
@@ -616,7 +613,7 @@ function lcPresetPills(v: LcVals) {
       tooltip: sleep,
     },
     {
-      // This pill speaks of threads; a rule that only removes worktrees keeps them.
+      // This part speaks of threads; a rule that only removes worktrees keeps them.
       label:
         !rules || v.action === "worktree_only"
           ? t("settings.lcPillThreadsKept")
@@ -628,7 +625,7 @@ function lcPresetPills(v: LcVals) {
   ];
 }
 
-/** What happens to worktrees, beside the pills that speak of threads. */
+/** What happens to worktrees, under the line that speaks of threads. */
 function lcWorktreeLine(v: LcVals): string {
   const cleanup = lcCleanupOn(v);
   const del = v.wcOn && v.wcOnDelete;
@@ -730,8 +727,8 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
   // Even widths keep a centered chip on whole pixels.
   const chipW = (id: LcEdgeId) => 2 * Math.ceil(m.chip[id] / 2);
   const node = m.col.map((w) => Math.ceil(w) + LC_NODE_PAD);
-  // Column 1 holds two lanes, with their chips at different heights.
-  const laneGap = Math.max(chipW("snztimes"), chipW("wake")) / 2 + 2 * LC_LANE_GAP;
+  // Column 1 holds two lanes side by side, their chips on one line.
+  const laneGap = (chipW("snztimes") + chipW("wake")) / 2 + 2 * LC_LANE_GAP;
   const lanes = chipW("snztimes") / 2 + laneGap + chipW("wake") / 2;
   const w0 = Math.max(node[0], lanes);
   const w1 = Math.max(node[1], chipW("sleep"));
@@ -741,7 +738,7 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
     chipW("snzsleep") + 2 * LC_LINE_END,
     chipW("resume") + 2 * LC_LANE_GAP
   );
-  const gap1 = chipW("cleanup") + 2 * LC_LANE_GAP + LC_FORK_W;
+  const gap1 = chipW("cleanup") + 2 * LC_LINE_END + LC_FORK_W;
   const slack = avail - (w0 + gap0 + w1 + gap1 + w2);
   if (slack < 0) return null;
   const x1 = w0 + gap0 + Math.floor(slack / 2);
@@ -770,8 +767,8 @@ function lcGeom(m: LcMeasure, avail: number): LcGeom | null {
       wt: at("wt", LC_ROW_WORKTREE),
     },
     chips: {
-      snztimes: chip("snztimes", snoozeX, LC_ROW_DELETED - 18),
-      wake: chip("wake", snoozeX + laneGap, LC_ROW_DELETED + 18),
+      snztimes: chip("snztimes", snoozeX, LC_ROW_DELETED),
+      wake: chip("wake", snoozeX + laneGap, LC_ROW_DELETED),
       settle: chip("settle", mid0, LC_ROW_TOP - LC_PORT),
       resume: chip("resume", mid0, LC_ROW_DELETED),
       snzsleep: chip("snzsleep", mid0, LC_ROW_BOTTOM + LC_PORT),
@@ -1003,11 +1000,11 @@ function searchEntries(): SearchEntry[] {
       title: p.titleKey,
       desc: p.subKey,
     })),
-    d(AP, "set-appearance", "appearanceTitle", "appearanceDesc", "aliasAppearance"),
-    d(AP, "set-language", "languageTitle", "languageDesc", "aliasLanguage"),
+    d(AP, "set-appearance", "appearanceTitle", null, "aliasAppearance"),
+    d(AP, "set-language", "languageTitle", null, "aliasLanguage"),
     d(AP, "set-fav", "favTitle", "favDesc", "aliasFav"),
     d(AP, "set-subtabs-placement", "subtabsPlacementTitle", "subtabsPlacementDesc", "aliasFileOpen"),
-    d(AP, "set-file-open-mode", "fileOpenModeTitle", "fileOpenModeDesc", "aliasFileOpen"),
+    d(AP, "set-file-open-mode", "fileOpenModeTitle", null, "aliasFileOpen"),
     d(SO, "set-boring", "boringTitle", "boringDesc", "aliasGrouping"),
     d(SO, "set-pgroup", "pgroupTitle", "pgroupDesc", "aliasGrouping"),
     d(SO, "set-boring-ml", "mlTitle", "mlDesc", "aliasDensity"),
@@ -1052,9 +1049,9 @@ function searchEntries(): SearchEntry[] {
     st("set-card-project-rules", null, "cardProjectRulesTitle", null, "aliasProjectRules"),
     sy("set-card-machines", null, "cardMachinesTitle", null, "aliasMachines"),
     sy("set-card-machines", null, "addMachine", null, "aliasMachines"),
-    sy(HO, null, "cardHandoffTitle", "cardHandoffSub", "aliasHandoff"),
+    sy(HO, null, "cardHandoffTitle", null, "aliasHandoff"),
     sy(HO, "set-ho-mode", "handoffMode", "handoffModeDesc", "aliasHandoff"),
-    sy(HO, "set-ho-disp", "handoffDisposition", "handoffDispositionDesc", "aliasHandoff"),
+    sy(HO, "set-ho-disp", "handoffDisposition", null, "aliasHandoff"),
     sy(HO, "set-ho-scope", "handoffCodeScope", "handoffCodeScopeDesc", "aliasHandoff", HO_ADV),
     sy(HO, "set-ho-cross-agent", "handoffCrossAgent", "handoffCrossAgentDesc", "aliasAgents", HO_ADV),
     sy(HO, "set-ho-gitignored", "handoffGitignoredPolicy", "handoffGitignoredDesc", "aliasHandoff", HO_ADV),
@@ -1204,6 +1201,8 @@ export default class KeepSettings extends View {
   _lcH!: Record<string, number>;
   /** Lifecycle graph probe widths (`col0..2` and each edge id), in logical px. */
   _lcTW!: Record<string, number>;
+  /** Laid-out width of each chip in the graph: its line stops there. */
+  _lcChipW!: Partial<Record<LcEdgeId, number>>;
   /** The locale and font size `_lcTW` was measured in. */
   _lcTWKey!: string;
   /** One-shot enter transitions armed by `kickEnter` (true for the first frame only). */
@@ -1365,9 +1364,16 @@ export default class KeepSettings extends View {
       return inp;
     };
 
-    this.projectsDirInput = mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"));
-    this.worktreeDirInput = mkLocInput("worktreeBaseDir", "~/.keep-worktrees");
-    this.scratchDirInput = mkLocInput("scratchBaseDir", "~/.herdr/scratch");
+    // An empty field names the folder in use as a default, so it never looks like a saved path.
+    const mkProjectsDir = (value?: string) =>
+      mkLocInput("projectsBaseDir", t("settings.locAuto", { path: "~/workspace" }), value);
+    const mkWorktreeDir = (value?: string) =>
+      mkLocInput("worktreeBaseDir", t("settings.locDefault", { path: "~/.keep-worktrees" }), value);
+    const mkScratchDir = (value?: string) =>
+      mkLocInput("scratchBaseDir", t("settings.locDefault", { path: "~/.herdr/scratch" }), value);
+    this.projectsDirInput = mkProjectsDir();
+    this.worktreeDirInput = mkWorktreeDir();
+    this.scratchDirInput = mkScratchDir();
     this.browsingLoc = null;
     this.browser = new FolderBrowserController({ scope: this._scope });
     this.handle = cx.focus_handle();
@@ -1379,6 +1385,7 @@ export default class KeepSettings extends View {
     this._lcToast = null;
     this._lcH = {};
     this._lcTW = {};
+    this._lcChipW = {};
     this._lcTWKey = "";
     this._enter = {};
     this.lcDetailScroll = ScrollHandle.new();
@@ -1386,9 +1393,23 @@ export default class KeepSettings extends View {
     this._syncPlaceholders = createPlaceholderSync(this._scope, [
       {
         get: () => this.projectsDirInput,
-        make: (value) => mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"), value),
+        make: mkProjectsDir,
         set: (next) => {
           this.projectsDirInput = next;
+        },
+      },
+      {
+        get: () => this.worktreeDirInput,
+        make: mkWorktreeDir,
+        set: (next) => {
+          this.worktreeDirInput = next;
+        },
+      },
+      {
+        get: () => this.scratchDirInput,
+        make: mkScratchDir,
+        set: (next) => {
+          this.scratchDirInput = next;
         },
       },
       {
@@ -1830,94 +1851,83 @@ export default class KeepSettings extends View {
     return formatHostLabel(scope);
   }
 
-  bentoCard(
+  /** One settings section: its title on the page, its rows in a card under it. */
+  section(
     c: ThemePalette,
     {
       id,
-      icon,
       title,
-      subtitle,
+      hint = "",
       rightEl = null,
-      bodyEl,
+      bodyEl = null,
+      card = true,
       collapse = null,
     }: {
       id: string;
-      icon: string;
       title: string;
-      subtitle?: string;
+      hint?: string;
       rightEl?: Element | null;
-      /** A card that folds passes a function, so Tab skips its controls while it is closed. */
-      bodyEl: Element | (() => Element);
+      /** A section that folds passes a function, so Tab skips its controls while it is closed. */
+      bodyEl?: Element | (() => Element) | null;
+      /** False when the body is a set of cards itself. */
+      card?: boolean;
       /**
-       * An advanced card folds to its header: `summary` replaces the subtitle while folded, and
-       * `initial` is the open state the first time the card shows in this dialog.
+       * An advanced section folds to its title: `summary` stands beside it while folded, and
+       * `initial` is the open state the first time the section shows in this dialog.
        */
       collapse?: { summary: string; initial: boolean } | null;
     }
   ): Element {
     if (collapse && !(id in this._open)) this._open[id] = collapse.initial;
     const open = !collapse || this._open[id];
-    if (collapse && !open) subtitle = collapse.summary;
-    let head = h_flex().w_full().min_h(44).px(12).py(8).items_center().justify_between().gap(10);
-    if (collapse) {
-      head = zedDisclosureHeader(
-        head.hover((sh) => sh.bg(c.hover)),
-        {
-          id: `${id}-toggle`,
-          label: t(open ? "settings.discHide" : "settings.discShow", { name: title }),
-          expanded: open,
-          onToggle: (c2) => {
-            this._open[id] = !open;
-            c2?.notify?.();
-          },
-        }
-      );
-    }
-    const body = () =>
-      v_flex()
-        .w_full()
-        .gap(0)
-        .child(typeof bodyEl === "function" ? bodyEl() : bodyEl);
+    const body = () => {
+      const el = typeof bodyEl === "function" ? bodyEl() : bodyEl!;
+      // Rows draw the line above them, so the card leaves its top edge to the first one.
+      return card
+        ? v_flex()
+            .w_full()
+            .bg(c.popover)
+            .border_l(1)
+            .border_r(1)
+            .border_b(1)
+            .border_color(c.ruleOnPopover)
+            .overflow_hidden()
+            .child(el)
+        : el;
+    };
+    const chevron = () =>
+      svg(I(open ? "chevron-down" : "chevron-right"))
+        .size(UI.iconSm)
+        .flex_none()
+        .text_color(c.muted);
+    const head = this.sectionHead(
+      c,
+      title,
+      collapse && !open ? collapse.summary : hint,
+      collapse ? chevron() : rightEl
+    );
     return v_flex()
       .id(id)
       .w_full()
-      .rounded(0)
-      .bg(c.popover)
-      .border_1()
-      .border_color(c.ruleOnPopover)
-      .overflow_hidden()
-      .child(
-        head
-          .child(
-            v_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(2)
-              .child(
-                h_flex()
-                  .w_full()
-                  .min_w(0)
-                  .gap(8)
-                  .items_center()
-                  .child(svg(I(icon)).size(UI.icon).flex_none().text_color(c.muted))
-                  .child(flexTruncateText(title, { size: UI.fsTitle, weight: "semibold", color: c.fg, flex: false }))
-              )
-              .when(Boolean(subtitle), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(subtitle!)))
-          )
-          .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().gap(6).items_center().child(rightEl!)))
-          .when(Boolean(collapse), (el) =>
-            el.child(
-              svg(I(open ? "chevron-down" : "chevron-right"))
-                .size(UI.iconSm)
-                .flex_none()
-                .text_color(c.muted)
-            )
-          )
-      )
       .child(
         collapse
-          ? zedDisclosureBody(open, () => this.animatedReveal(`${id}-body`, open, body()), `${id}-toggle`)
-          : body()
+          ? zedDisclosureHeader(head, {
+              id: `${id}-toggle`,
+              label: t(open ? "settings.discHide" : "settings.discShow", { name: title }),
+              expanded: open,
+              onToggle: (c2) => {
+                this._open[id] = !open;
+                c2?.notify?.();
+              },
+            })
+          : head
+      )
+      .when(Boolean(bodyEl), (el) =>
+        el.child(
+          collapse
+            ? zedDisclosureBody(open, () => this.animatedReveal(`${id}-body`, open, body()), `${id}-toggle`)
+            : body()
+        )
       );
   }
 
@@ -2080,6 +2090,7 @@ export default class KeepSettings extends View {
     return h_flex()
       .id(`${idPrefix}-row`)
       .w_full()
+      .min_h(40)
       .items_stretch()
       .border_t(1)
       .border_color(c.ruleOnPopover)
@@ -2093,69 +2104,58 @@ export default class KeepSettings extends View {
     return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
-  /** Says what a machine choice is for. */
-  appliesTo(c: ThemePalette): Element {
-    return div().flex_none().text_size(UI.fsSub).text_color(c.dim).whitespace_nowrap().child(t("settings.appliesTo"));
-  }
-
-  /** The one machine choice of this dialog: a segment per machine, after ‘All’ where a shared value exists. */
-  scopeSeg(
+  /** A section's own machine choice after its label: segments, or buttons that wrap past three machines. */
+  machineChoice(
     c: ThemePalette,
     idPrefix: string,
+    label: string,
     current: string | null,
     onPick: (scope: string | null, cx: Context) => void,
-    { all = true, counts = false }: { all?: boolean; counts?: boolean } = {}
+    all: boolean
   ): Element {
-    const machines = this.getMachinesForScopeUi().map((m) => {
-      const n = counts ? this.countTotalOverridesCached(m.scope) : 0;
-      return {
+    const machines = this.getMachinesForScopeUi();
+    const options = [
+      ...(all ? [{ value: SCOPE_ALL, label: t("settings.scopeAll"), dot: null, tooltip: null }] : []),
+      ...machines.map((m) => ({
         value: m.scope,
-        label: n > 0 ? `${m.label} · ${n}` : m.label,
+        label: m.label,
         dot: m.online ? null : c[machineTone({ online: false })],
-        tooltip: n > 0 ? `${m.hostLabel} · ${t("settings.scopeBadgeCustomCount", { count: n })}` : m.hostLabel,
-      };
-    });
-    return zedSeg(
-      c,
-      idPrefix,
-      all ? [{ value: SCOPE_ALL, label: t("settings.scopeAll") }, ...machines] : machines,
-      current ?? SCOPE_ALL,
-      (v, cx) => onPick(v === SCOPE_ALL ? null : v, cx)
-    );
+        tooltip: m.hostLabel,
+      })),
+    ];
+    const value = current ?? SCOPE_ALL;
+    const pick = (v: string, cx: Context) => onPick(v === SCOPE_ALL ? null : v, cx);
+    return h_flex()
+      .gap(8)
+      .items_center()
+      .child(div().flex_none().text_size(UI.fsSub).text_color(c.dim).whitespace_nowrap().child(label))
+      .child(
+        machines.length <= 3
+          ? zedSeg(c, idPrefix, options, value, pick)
+          : h_flex()
+              .flex_wrap()
+              .gap(4)
+              .children(
+                options.map((o) =>
+                  zedBtn(c, {
+                    id: `${idPrefix}-${o.value}`,
+                    label: o.label,
+                    size: "xs",
+                    onClick: (_e, cx) => pick(o.value, cx),
+                  }).when(o.value === value, (el) => el.bg(c.segSelected))
+                )
+              )
+      );
   }
 
-  /** The tab bar holds a segment for up to three machines; more, or a narrow window, open a menu. */
-  scopeAsMenu(compact: boolean): boolean {
-    const count = this.getMachinesForScopeUi().length;
-    return compact || count > 3 || (count === 3 && settingsDialogW() < 860);
-  }
-
+  /** The machine choice of a whole tab: a quiet menu button, blue only while one machine is chosen. */
   renderScopeSwitcher(c: ThemePalette, compact: boolean): Element | null {
     if (!this.hasScopeSwitchUi()) return null;
-
-    if (!this.scopeAsMenu(compact)) {
-      return (
-        h_flex()
-          .id("set-scope-bar")
-          .flex_none()
-          .h(SETTINGS_TAB_H)
-          .gap(8)
-          .items_center()
-          // A narrow dialog has no room for the label beside the tabs.
-          .when(settingsDialogW() >= 800, (el) => el.child(this.appliesTo(c)))
-          .child(
-            this.scopeSeg(c, "set-scope", this._targetScope, (scope, c2) => this.selectTargetScope(scope, c2), {
-              counts: true,
-            })
-          )
-      );
-    }
-
-    const machines = this.getMachinesForScopeUi();
-    const curObj = machines.find((m) => m.scope === this._targetScope) || null;
-    const ddLabel = curObj ? curObj.label : t("settings.scopeAll");
+    const curObj = this.getMachinesForScopeUi().find((m) => m.scope === this._targetScope) || null;
+    const value = curObj ? curObj.label : t("settings.scopeAll");
+    const open = this.machineMenuOpen;
     return div()
-      .id("set-scope-dd-wrap")
+      .id("set-scope-bar")
       .relative()
       .flex_none()
       .h(SETTINGS_TAB_H)
@@ -2167,31 +2167,38 @@ export default class KeepSettings extends View {
             .h(UI.ctlH)
             .px(8)
             .gap(6)
-            .bg(this.machineMenuOpen ? c.hover : c.raised)
             .items_center()
+            .bg(open ? c.hover : curObj ? c.segSelected : c.raised)
             .hover((sh) => sh.bg(c.hover))
-            .when(Boolean(curObj), (el) => el.child(this.machineDot(c, curObj!)))
+            .when(!compact, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(UI.fsControl)
+                  .text_color(c.muted)
+                  .whitespace_nowrap()
+                  .child(t("settings.appliesTo"))
+              )
+            )
             .child(
               div()
                 .max_w(compact ? 96 : 180)
                 .overflow_hidden()
-                .child(flexTruncateText(ddLabel, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
-            )
-            .when(!compact, (el) =>
-              el.child(div().text_size(UI.fsMeta).text_color(c.dim).child(String(machines.length)))
+                .child(flexTruncateText(value, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
             )
             .child(
-              svg(I(this.machineMenuOpen ? "chevron-up" : "chevron-down"))
+              svg(I(open ? "chevron-up" : "chevron-down"))
                 .size(UI.iconSm)
+                .flex_none()
                 .text_color(c.muted)
             ),
           {
             id: "set-scope-dd-btn",
             role: "button",
-            label: ddLabel,
-            meta: { expanded: this.machineMenuOpen },
+            label: `${t("settings.appliesTo")}: ${value}`,
+            meta: { expanded: open },
             onClick: (_e, c2) => {
-              this.machineMenuOpen = !this.machineMenuOpen;
+              this.machineMenuOpen = !open;
               c2.notify();
             },
           }
@@ -2479,11 +2486,10 @@ export default class KeepSettings extends View {
     const activeSidebarPreset = this.getActiveSidebarPreset(s);
     const projectGrouped = Boolean(s.boringSidebarEnabled);
 
-    const sidebarModeCard = this.bentoCard(c, {
+    const sidebarModeCard = this.section(c, {
       id: "set-card-sidebar-mode",
-      icon: "sidebar",
       title: t("settings.cardSidebarModeTitle"),
-      subtitle: t("settings.cardSidebarModeSub"),
+      hint: t("settings.cardSidebarModeSub"),
       rightEl: activeSidebarPreset
         ? null
         : zedPill(c, {
@@ -2491,72 +2497,56 @@ export default class KeepSettings extends View {
             label: t("settings.presetSidebarCustom"),
             size: "xs",
           }),
-      bodyEl: div()
-        .w_full()
-        .p(12)
-        .border_t(1)
-        .border_color(c.ruleOnPopover)
-        .child(
-          this.pairedCards(
-            SIDEBAR_PRESETS.map((p) => {
-              const on = activeSidebarPreset === p.id;
-              return zedInteractive(
+      card: false,
+      bodyEl: this.pairedCards(
+        SIDEBAR_PRESETS.map((p) => {
+          const on = activeSidebarPreset === p.id;
+          return zedInteractive(
+            v_flex()
+              .relative()
+              .flex_1()
+              .min_w(0)
+              .p(8)
+              .gap(8)
+              .bg(on ? c.segSelected : c.popover)
+              .border_1()
+              .border_color(on ? c.segSelected : c.ruleOnPopover)
+              .hover((sh) => {
+                if (!on) sh.bg(c.hover);
+              })
+              .child(this.renderMiniSidebarPreview(c, p.id))
+              .child(
                 v_flex()
-                  .relative()
-                  .flex_1()
-                  .min_w(0)
-                  .p(8)
-                  .gap(8)
-                  .bg(on ? c.selected : c.chrome)
-                  .border_1()
-                  .border_color(on ? c.selected : c.ruleOnPopover)
-                  .hover((sh) => {
-                    if (!on) sh.bg(c.hover);
-                  })
-                  .child(this.renderMiniSidebarPreview(c, p.id))
+                  .w_full()
+                  .gap(1)
                   .child(
                     h_flex()
                       .w_full()
-                      .items_center()
-                      .justify_between()
                       .gap(6)
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(1)
-                          .child(
-                            flexTruncateText(t(p.titleKey), {
-                              size: UI.fsControl,
-                              weight: "semibold",
-                              color: c.fg,
-                              flex: false,
-                            })
-                          )
-                          .child(flexTruncateText(t(p.subKey), { size: UI.fsSub, color: c.dim, flex: false }))
-                      )
+                      .items_center()
+                      .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
                       .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
-                  ),
-                {
-                  id: `set-preset-sidebar-${p.id}`,
-                  role: "button",
-                  label: t(p.titleKey),
-                  selected: on,
-                  onClick: (_e, c2) => {
-                    updateSettings(p.patch);
-                    c2.notify();
-                  },
-                }
-              );
-            }),
-            settingsDialogW() < 760
-          )
-        ),
+                  )
+                  .child(flexTruncateText(t(p.subKey), { size: UI.fsSub, color: on ? c.muted : c.dim, flex: false }))
+              ),
+            {
+              id: `set-preset-sidebar-${p.id}`,
+              role: "button",
+              label: t(p.titleKey),
+              selected: on,
+              onClick: (_e, c2) => {
+                updateSettings(p.patch);
+                c2.notify();
+              },
+            }
+          );
+        }),
+        settingsDialogW() < 760
+      ),
     });
 
-    const sidebarOrgCard = this.bentoCard(c, {
+    const sidebarOrgCard = this.section(c, {
       id: "set-card-sidebar-org",
-      icon: "folder",
       title: t("settings.cardSidebarOrgTitle"),
       bodyEl: v_flex()
         .w_full()
@@ -2720,9 +2710,8 @@ export default class KeepSettings extends View {
       }));
       return { summary: disclosureSummary(list), initial: list.some((it) => it.changed) };
     };
-    const visualCard = this.bentoCard(c, {
+    const visualCard = this.section(c, {
       id: "set-card-visual-density",
-      icon: "eye",
       title: t("settings.cardVisualDensityTitle"),
       collapse: foldOf([
         ["settings.attnTitle", "uxGroupAttention"],
@@ -2850,9 +2839,8 @@ export default class KeepSettings extends View {
           ),
     });
 
-    const appearanceCard = this.bentoCard(c, {
+    const appearanceCard = this.section(c, {
       id: "set-card-appearance",
-      icon: "palette",
       title: t("settings.cardAppearanceTitle"),
       bodyEl: v_flex()
         .w_full()
@@ -2862,7 +2850,7 @@ export default class KeepSettings extends View {
             c,
             "set-appearance",
             t("settings.appearanceTitle"),
-            t("settings.appearanceDesc"),
+            null,
             zedSeg(
               c,
               "appearance",
@@ -2898,7 +2886,7 @@ export default class KeepSettings extends View {
             c,
             "set-language",
             t("settings.languageTitle"),
-            t("settings.languageDesc"),
+            null,
             zedSeg(
               c,
               "lang",
@@ -2973,7 +2961,7 @@ export default class KeepSettings extends View {
             c,
             "set-file-open-mode",
             t("settings.fileOpenModeTitle"),
-            t("settings.fileOpenModeDesc"),
+            null,
             zedSeg(
               c,
               "set-file-open-mode-seg",
@@ -2998,9 +2986,8 @@ export default class KeepSettings extends View {
         ),
     });
 
-    const safetyCard = this.bentoCard(c, {
+    const safetyCard = this.section(c, {
       id: "set-card-terminal-safety",
-      icon: "alert-triangle",
       title: t("settings.cardTerminalSafetyTitle"),
       collapse: foldOf([
         ["settings.fileLinksTitle", "openFileLinksInPanel"],
@@ -3143,28 +3130,19 @@ export default class KeepSettings extends View {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
     // One line for threads and one for worktrees; full descriptions on hover.
-    const worktreeLine = (values: LcVals) =>
-      h_flex()
+    const lines = (id: string, values: LcVals) => {
+      const parts = lcPresetParts(values);
+      const line = (text: string) =>
+        h_flex()
+          .w_full()
+          .child(flexTruncateText(text, { size: UI.fsMeta, color: c.muted }));
+      return v_flex()
+        .id(`set-preset-${id}-values`)
         .w_full()
-        .h(16)
-        .child(flexTruncateText(lcWorktreeLine(values), { size: UI.fsMeta, color: c.muted }));
-    const pillRow = (id: string, values: LcVals, on: boolean) =>
-      h_flex()
-        .w_full()
-        .h(18)
-        .overflow_hidden()
-        .items_center()
-        .gap(4)
-        .children(
-          lcPresetPills(values).map((p, index) =>
-            zedPill(c, {
-              id: `set-preset-${id}-${index}`,
-              label: p.label,
-              tooltip: p.tooltip,
-              size: "xs",
-            }).when(on, (el) => el.bg(c.popover))
-          )
-        );
+        .tooltip(parts.map((p) => p.tooltip).join(" · "))
+        .child(line(parts.map((p) => p.label).join(" · ")))
+        .child(line(lcWorktreeLine(values)));
+    };
     const cards = POLICY_PRESETS.map((p) => {
       const on = active === p.id;
       const pv = lcVals(lcWithPatch(ms, p.patch), cur.snoozeCount);
@@ -3173,10 +3151,10 @@ export default class KeepSettings extends View {
           .flex_1()
           .min_w(0)
           .p(8)
-          .gap(6)
-          .bg(on ? c.selected : c.popover)
+          .gap(4)
+          .bg(on ? c.segSelected : c.popover)
           .border_1()
-          .border_color(on ? c.selected : c.ruleOnPopover)
+          .border_color(on ? c.segSelected : c.ruleOnPopover)
           .hover((sh) => {
             if (!on) sh.bg(c.hover);
           })
@@ -3190,8 +3168,7 @@ export default class KeepSettings extends View {
               .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
               .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
           )
-          .child(pillRow(p.id, pv, on))
-          .child(worktreeLine(pv)),
+          .child(lines(p.id, pv)),
         {
           id: `set-preset-policy-${p.id}`,
           role: "toggle",
@@ -3216,10 +3193,10 @@ export default class KeepSettings extends View {
         .flex_1()
         .min_w(0)
         .p(8)
-        .gap(6)
-        .bg(custom ? c.selected : c.popover)
+        .gap(4)
+        .bg(custom ? c.segSelected : c.popover)
         .border_1()
-        .border_color(custom ? c.selected : c.ruleOnPopover)
+        .border_color(custom ? c.segSelected : c.ruleOnPopover)
         .child(
           h_flex()
             .w_full()
@@ -3243,15 +3220,11 @@ export default class KeepSettings extends View {
         )
         .child(
           custom
-            ? pillRow("custom", cur, true)
-            : div()
-                .h(18)
+            ? lines("custom", cur)
+            : h_flex()
                 .w_full()
-                .flex()
-                .items_center()
-                .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsSub, color: c.dim }))
-        )
-        .when(custom, (el) => el.child(worktreeLine(cur))),
+                .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsMeta, color: c.muted }))
+        ),
       {
         id: "set-preset-policy-custom",
         role: "toggle",
@@ -3262,9 +3235,9 @@ export default class KeepSettings extends View {
         cursorPointer: false,
       }
     );
-    // Allow for the padding of the card and its three pills, and about 30 letters of values.
+    // Allow for the padding of the card and a line of about 36 letters.
     // Only the column count changes with the window or font, never the button height.
-    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 56 + 15 * UI.fsMeta;
+    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 18 + 18 * UI.fsMeta;
     return div()
       .w_full()
       .pb(10)
@@ -3354,34 +3327,64 @@ export default class KeepSettings extends View {
     if (Object.keys(patch).length > 0) updateScopeSettings(toast.scope, patch);
   }
 
-  /** One graph line as a native path: on = solid, off = dashed, manual = dotted; accent only when picked. */
-  lcPathEl(line: LcLine, c: ThemePalette, sel: boolean, hot: boolean): Element[] {
+  /**
+   * One graph line as native paths: on = solid, off = dashed, manual = dotted; accent only when picked.
+   * It stops at the chip that sits on it, and each piece starts and ends with a whole dash.
+   */
+  lcPathEl(line: LcLine, c: ThemePalette, active: boolean, chip: { x: number; y: number; w: number }): Element[] {
     const pb = PathBuilder as any;
     const win = (globalThis as any).window;
     if (typeof pb?.stroke !== "function" || typeof win?.paint_path !== "function") return [];
-    const color: Color = sel || hot ? c.accentText : line.kind === "on" ? c.muted : c.dim;
-    const width = sel || hot ? 2.5 : 1.5;
-    let b = pb.stroke(width);
-    // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
-    if (line.kind === "off") b = b.dash_array([5, 4]);
-    else if (line.kind === "manual") b = b.dash_array([1.5, 3]);
-    b = b.move_to(line.pts[0][0], line.pts[0][1]);
-    for (const [x, y] of line.pts.slice(1)) b = b.line_to(x, y);
-    const out: Element[] = [win.paint_path(b.build(), color)];
+    const color: Color = active ? c.accentText : line.kind === "on" ? c.muted : c.dim;
+    const out: Element[] = [];
+    const pts = line.pts.map(([x, y]): [number, number] => [x, y]);
     if (line.arrow) {
-      const [x1, y1] = line.pts[line.pts.length - 2];
-      const [x2, y2] = line.pts[line.pts.length - 1];
+      const [x1, y1] = pts[pts.length - 2];
+      const [x2, y2] = pts[pts.length - 1];
       const len = Math.hypot(x2 - x1, y2 - y1) || 1;
       const dx = (x2 - x1) / len;
       const dy = (y2 - y1) / len;
-      const tip: [number, number] = [x2 + dx * 0.5, y2 + dy * 0.5];
       const bx = x2 - dx * 7.5;
       const by = y2 - dy * 7.5;
       const head = pb
         .fill()
-        .add_polygon([tip, [bx - dy * 4, by + dx * 4], [bx + dy * 4, by - dx * 4]], true)
+        .add_polygon(
+          [
+            [x2 + dx * 0.5, y2 + dy * 0.5],
+            [bx - dy * 4, by + dx * 4],
+            [bx + dy * 4, by - dx * 4],
+          ],
+          true
+        )
         .build();
       out.push(win.paint_path(head, color));
+      pts[pts.length - 1] = [bx, by];
+    }
+    const pieces: Array<Array<[number, number]>> = [pts];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[i + 1];
+      const flat = y1 === y2;
+      const [at, from, to] = flat ? [chip.x, x1, x2] : [chip.y, y1, y2];
+      if ((flat ? chip.y !== y1 : chip.x !== x1) || (at - from) * (at - to) >= 0) continue;
+      const half = (Math.sign(to - from) * (flat ? chip.w : LC_CHIP_H)) / 2;
+      const on = (v: number): [number, number] => (flat ? [v, y1] : [x1, v]);
+      pieces.splice(0, 1, [...pts.slice(0, i + 1), on(at - half)], [on(at + half), ...pts.slice(i + 1)]);
+      break;
+    }
+    for (const piece of pieces) {
+      let b = pb.stroke(active ? 2.5 : 1.5);
+      // Selection recolors and thickens the line but keeps its dash, so an off rule still reads as off.
+      if (line.kind !== "on") {
+        const [dash, gap] = line.kind === "off" ? [5, 4] : [1.5, 3];
+        const len = piece.slice(1).reduce((n, [x, y], i) => n + Math.hypot(x - piece[i][0], y - piece[i][1]), 0);
+        const count = Math.max(1, Math.round((len + gap) / (dash + gap)));
+        const fit = len / (count * dash + (count - 1) * gap);
+        b = b.dash_array([dash * fit, gap * fit]);
+      }
+      b = b.move_to(piece[0][0], piece[0][1]);
+      for (const [x, y] of piece.slice(1)) b = b.line_to(x, y);
+      out.push(win.paint_path(b.build(), color));
     }
     return out;
   }
@@ -3415,18 +3418,18 @@ export default class KeepSettings extends View {
       chip: Object.fromEntries(
         LC_EDGES.map((id) => [
           id,
-          // Padding, two gaps and the pencil take 31px beside the text.
-          tw[id] ?? Math.max(...this.lcWidestLabels(id, v).map(([n, val]) => est(`${n}:${val}`, UI.fsSub) + 31)),
+          // Padding and a gap take 16px beside the text.
+          tw[id] ?? Math.max(...this.lcWidestLabels(id, v).map(([n, val]) => est(`${n}:${val}`, UI.fsSub) + 16)),
         ])
       ) as Record<LcEdgeId, number>,
     };
   }
 
-  /** One rule's text: name, value and a pencil. In the graph it masks the line it sits on. */
+  /** One rule's text: its name and value. */
   lcChipBody(
     name: string,
     value: string,
-    look: { bg: Color; name: Color; value: Color; icon: Color },
+    look: { bg: Color; name: Color; value: Color },
     maxW: number | null
   ): Element {
     let el = h_flex()
@@ -3451,7 +3454,6 @@ export default class KeepSettings extends View {
             ? div().min_w(0).overflow_hidden().text_ellipsis().font_weight(600).child(value)
             : div().flex_none().font_weight(600).child(value)
         )
-        .child(svg(I("pencil")).size(UI.iconXs).flex_none().text_color(look.icon))
     );
   }
 
@@ -3482,7 +3484,7 @@ export default class KeepSettings extends View {
           if (m.sub) out.push(div().text_size(UI.fsMeta).whitespace_nowrap().child(t(m.sub)));
           return out;
         });
-    const look = { bg: c.popover, name: c.muted, value: c.fg, icon: c.dim };
+    const look = { bg: c.popover, name: c.muted, value: c.fg };
     return div()
       .id("set-lc-probes")
       .absolute()
@@ -3522,25 +3524,29 @@ export default class KeepSettings extends View {
         bg,
         name: c.muted,
         value: sel ? c.accentText : kind === "on" || peek || hot ? c.fg : c.muted,
-        icon: sel ? c.accentText : hot ? c.fg : c.dim,
       },
       maxW
     );
     const el =
       maxW != null
-        ? body
+        ? body.on_size_change((sz, cx) => {
+            const w = sz.width / hostZoom();
+            if (this._closed || Math.abs(w - (this._lcChipW[id] ?? -1)) < 0.5) return;
+            this._lcChipW[id] = w;
+            cx?.notify?.();
+          })
         : h_flex()
             .w_full()
             .h(UI.listRowH)
             .pl(UI.inset)
-            // The rule text carries 6px of its own padding, so the pencil ends on the 12px edge.
+            // The rule text carries 6px of its own padding, so it ends on the 12px edge.
             .pr(UI.inset - 6)
             .gap(12)
             .items_center()
             .bg(bg)
             .child(flexTruncateText(`${from} → ${to}`, { size: UI.fsControl, weight: "medium", color: c.fg }))
             .child(body);
-    return zedInteractive(el, {
+    const rule = zedInteractive(el, {
       id: `set-lc-chip-${id}`,
       role: "button",
       label: t("settings.lcChipTip", { from, to, name, value: fullValue }),
@@ -3548,6 +3554,29 @@ export default class KeepSettings extends View {
       onHover: (hov, c2) => this.hoverLcEdge(id, hov, c2),
       onClick: (_e, c2) => this.pickLcEdge(id, c2),
     });
+    if (maxW == null || !(sel || hot)) return rule;
+    // The pencil hangs outside the label, so showing it moves nothing.
+    return div()
+      .relative()
+      .flex_none()
+      .child(rule)
+      .child(
+        div()
+          .absolute()
+          .top(0)
+          .left("100%")
+          .ml(-2)
+          .w(UI.iconXs + 2)
+          .h(LC_CHIP_H)
+          .flex()
+          .items_center()
+          .bg(bg)
+          .child(
+            svg(I("pencil"))
+              .size(UI.iconXs)
+              .text_color(sel ? c.accentText : c.fg)
+          )
+      );
   }
 
   /** The rules as rows, for a dialog too narrow for the graph. */
@@ -3592,7 +3621,13 @@ export default class KeepSettings extends View {
     for (const line of lines) {
       // The cleanup branch that is not in use stays quiet while its rule is on.
       const live = line.kind === "manual" || line.kind === lcEdgeKind(line.id, shown);
-      paths.children(this.lcPathEl(line, c, live && this._lcSel === line.id, live && this._lcHot === line.id));
+      const chip = g.chips[line.id];
+      paths.children(
+        this.lcPathEl(line, c, live && (this._lcSel === line.id || this._lcHot === line.id), {
+          ...chip,
+          w: this._lcChipW[line.id] ?? chip.w,
+        })
+      );
     }
     root.child(paths);
 
@@ -3719,11 +3754,12 @@ export default class KeepSettings extends View {
       .child(item("manual", "settings.lcLegendManual"));
   }
 
-  /** A heading and its hint on one line: one line height for both, so their text shares a baseline. */
-  lcHeading(c: ThemePalette, title: string, hint: string, trailing: Element | null = null): Element {
+  /** A title on the page with its hint: one line height for both, so their text shares a baseline. */
+  sectionHead(c: ThemePalette, title: string, hint: string, trailing: Element | null = null): Element {
     return h_flex()
       .w_full()
-      .pb(8)
+      .min_h(UI.ctlH)
+      .mb(4)
       .gap(10)
       .items_center()
       .line_height(`${UI.fsTitle + 5}px`)
@@ -3753,12 +3789,7 @@ export default class KeepSettings extends View {
       .w_full()
       .flex_none()
       .child(this.renderLcPresets(c, ms))
-      .child(
-        div()
-          .w_full()
-          .pt(6)
-          .child(this.lcHeading(c, t("settings.lcGraphTitle"), hint, g ? this.renderLcLegend(c) : null))
-      )
+      .child(this.sectionHead(c, t("settings.lcGraphTitle"), hint, g ? this.renderLcLegend(c) : null))
       .child(
         v_flex()
           .relative()
@@ -4674,7 +4705,7 @@ export default class KeepSettings extends View {
     return v_flex()
       .id(`set-lc-detail-${id}`)
       .w_full()
-      .child(this.lcHeading(c, `${from} → ${to}`, t(LC_EDGE_Q[id])))
+      .child(this.sectionHead(c, `${from} → ${to}`, t(LC_EDGE_Q[id])))
       .child(
         v_flex()
           .w_full()
@@ -4968,9 +4999,8 @@ export default class KeepSettings extends View {
 
     const pathsCard =
       pathsRows.length > 0
-        ? this.bentoCard(c, {
+        ? this.section(c, {
             id: "set-card-paths-git",
-            icon: "folder-open",
             title: t("settings.cardPathsGitTitle"),
             bodyEl: v_flex().w_full().gap(0).children(pathsRows),
           })
@@ -5102,17 +5132,16 @@ export default class KeepSettings extends View {
     // Which machine a project is on only matters when the table mixes machines.
     const severalScopes = projList.some((p) => p.scope !== projList[0].scope);
 
-    const projCard = this.bentoCard(c, {
+    const projCard = this.section(c, {
       id: "set-card-project-rules",
-      icon: "folder",
       title: t("settings.cardProjectRulesTitle"),
       rightEl:
         customProjCount > 0
-          ? zedPill(c, {
-              label: t("settings.scopeBadgeCustomCount", { count: customProjCount }),
-              tone: "accent",
-              size: "xs",
-            })
+          ? div()
+              .flex_none()
+              .text_size(UI.fsSub)
+              .text_color(c.accentText)
+              .child(t("settings.scopeBadgeCustomCount", { count: customProjCount }))
           : null,
       bodyEl:
         projList.length === 0
@@ -6031,9 +6060,8 @@ export default class KeepSettings extends View {
         )
       );
 
-    const machinesCard = this.bentoCard(c, {
+    const machinesCard = this.section(c, {
       id: "set-card-machines",
-      icon: "server",
       title: t("settings.cardMachinesTitle"),
       rightEl: h_flex()
         .gap(6)
@@ -6170,17 +6198,22 @@ export default class KeepSettings extends View {
                           .flex_1()
                           .min_w(0)
                           .child(
-                            flexTruncateText(entry.name, {
-                              size: UI.fsSub,
-                              weight: "medium",
-                              color: isReady ? c.fg : c.dim,
-                              flex: false,
-                            })
+                            h_flex()
+                              .w_full()
+                              .gap(6)
+                              .items_center()
+                              .child(
+                                flexTruncateText(entry.name, {
+                                  size: UI.fsSub,
+                                  weight: "medium",
+                                  color: isReady ? c.fg : c.dim,
+                                })
+                              )
+                              .when(isPinned, (el) =>
+                                el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText))
+                              )
                           )
                           .when(isPinned, (el) => el.child(zedKbd(c, `Ctrl+${entry.pinIndex + 1}`)))
-                      )
-                      .when(isPinned, (el) =>
-                        el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText))
                       );
 
                     return zedInteractive(tileFace, {
@@ -6264,53 +6297,34 @@ export default class KeepSettings extends View {
       ? zedPill(c, { label: t("settings.machineStateOffline"), tone: "neutral", size: "xs" })
       : !this.agentsLoaded
         ? zedPill(c, { label: t("settings.agentChecking"), tone: "neutral", size: "xs" })
-        : zedPill(c, {
-            id: "set-ag-pin-count",
-            label: t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }),
-            tone: this._agentPinLimitHit ? "blocked" : "neutral",
-            size: "xs",
-            tooltip: t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }),
-          });
+        : div()
+            .id("set-ag-pin-count")
+            .flex_none()
+            .text_size(UI.fsSub)
+            .text_color(this._agentPinLimitHit ? c.blocked : c.muted)
+            .whitespace_nowrap()
+            .tooltip(t("agents.pinLimitTip", { max: MAX_PINNED_AGENTS }))
+            .child(t("agents.pinnedCount", { count: pinnedCount, max: MAX_PINNED_AGENTS }));
 
-    const hostSwitcher =
-      machinesUi.length > 1
-        ? machinesUi.length <= 3
-          ? this.scopeSeg(
-              c,
-              "set-ag-host",
-              activeInspect,
-              (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
-              { all: false }
-            )
-          : h_flex()
-              .id("set-ag-host-wrap")
-              .flex_wrap()
-              .gap(4)
-              .items_center()
-              .children(
-                machinesUi.map((m, mIdx) =>
-                  zedBtn(c, {
-                    id: `set-ag-host-${mIdx}`,
-                    label: m.label,
-                    size: "xs",
-                    variant: m.scope === activeInspect ? "primary" : "default",
-                    onClick: (_e, c2) => selectAgentHost(m.scope, c2),
-                  })
-                )
-              )
-        : null;
-
-    const agentsCard = this.bentoCard(c, {
+    const agentsCard = this.section(c, {
       id: "set-card-agents",
-      icon: "terminal",
       title: t("settings.cardAgentsTitle"),
-      subtitle: t("settings.cardAgentsSub"),
+      hint: t("settings.cardAgentsSub"),
       rightEl: h_flex()
         .gap(12)
         .items_center()
         .child(statusBadge)
-        .when(Boolean(hostSwitcher), (el) =>
-          el.child(h_flex().gap(8).items_center().child(this.appliesTo(c)).child(hostSwitcher!))
+        .when(machinesUi.length > 1, (el) =>
+          el.child(
+            this.machineChoice(
+              c,
+              "set-ag-host",
+              t("settings.agentsOn"),
+              activeInspect,
+              (scope, c2) => selectAgentHost(scope ?? LOCAL_SCOPE_ID, c2),
+              false
+            )
+          )
         ),
       bodyEl: agentsBody,
     });
@@ -6326,19 +6340,11 @@ export default class KeepSettings extends View {
           run("app.settings", section);
         },
       });
-    const hostCard = this.bentoCard(c, {
+    const hostCard = this.section(c, {
       id: "set-host-utility-bar",
-      icon: "settings",
       title: t("settings.cardHostTitle"),
-      bodyEl: h_flex()
-        .w_full()
-        .px(12)
-        .py(6)
+      rightEl: h_flex()
         .gap(8)
-        .items_center()
-        .flex_wrap()
-        .border_t(1)
-        .border_color(c.ruleOnPopover)
         .child(hostBtn("set-host-look", t("settings.herdrLook"), { section: "appearance" }))
         .child(hostBtn("set-host-alerts", t("settings.herdrAlerts"), { section: "notifications" }))
         .child(
@@ -6358,7 +6364,7 @@ export default class KeepSettings extends View {
     ];
   }
 
-  /** ‘머신 전환’: defaults for moving a thread to another machine, for the scope picked in the tab bar. */
+  /** ‘머신 전환’: defaults for moving a thread to another machine, for the scope picked in its title row. */
   renderHandoffCard(c: ThemePalette): Element {
     const hoScope = this._targetScope;
     const fleet = this._rc?.fleet || getFleetSettings();
@@ -6479,11 +6485,19 @@ export default class KeepSettings extends View {
     ).map(([key, field]) => ({ title: t(key), changed: rowMod(field).modified }));
     if (!(HO_ADV in this._open)) this._open[HO_ADV] = advItems.some((it) => it.changed);
     const advOpen = this._open[HO_ADV];
-    return this.bentoCard(c, {
+    return this.section(c, {
       id: "set-card-handoff",
-      icon: "arrow-up-right",
       title: t("settings.cardHandoffTitle"),
-      subtitle: t("settings.cardHandoffSub"),
+      rightEl: this.hasScopeSwitchUi()
+        ? this.machineChoice(
+            c,
+            "set-scope",
+            t("settings.appliesTo"),
+            hoScope,
+            (scope, c2) => this.selectTargetScope(scope, c2),
+            true
+          )
+        : null,
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -6514,7 +6528,7 @@ export default class KeepSettings extends View {
             c,
             "set-ho-disp",
             t("settings.handoffDisposition"),
-            t("settings.handoffDispositionDesc"),
+            null,
             zedSeg(
               c,
               "set-ho-disp",
@@ -6908,7 +6922,7 @@ export default class KeepSettings extends View {
               v_flex().px(UI.inset),
               "set-body-scroll-automation",
               this.tabScrolls.automation,
-              { trackScroll: true, bar: "fill", padY: [UI.inset, 16], children: [top] }
+              { trackScroll: true, bar: "fill", children: [top.pt(UI.inset).pb(16)] }
             );
           } else if (flow) {
             bodyRegion = zedScrollRegion(
@@ -6918,13 +6932,7 @@ export default class KeepSettings extends View {
               {
                 trackScroll: true,
                 bar: "fill",
-                padY: [UI.inset, 16],
-                children: [
-                  top,
-                  sep,
-                  v_flex().w_full().min_h(160).pt(10).pb(14).child(pane()),
-                  div().id("set-lc-flow-end").w_full().h(1).flex_none(),
-                ],
+                children: [top.pt(UI.inset), sep, v_flex().w_full().min_h(160).pt(8).pb(30).child(pane())],
               }
             );
           } else {
@@ -6941,7 +6949,7 @@ export default class KeepSettings extends View {
                 zedScrollRegion(v_flex(), "set-lc-detail-scroll", this.lcDetailScroll, {
                   trackScroll: true,
                   bar: "fill",
-                  children: [v_flex().w_full().flex_1().px(UI.inset).pt(10).pb(14).child(pane())],
+                  children: [v_flex().w_full().flex_1().px(UI.inset).pt(8).pb(14).child(pane())],
                 })
               );
           }
@@ -6953,16 +6961,22 @@ export default class KeepSettings extends View {
                 ? this.storageSections(c, s, cx)
                 : this.systemSections(c);
           // Cards are the scroll list's own items, so a search result can scroll one into view.
-          // The bottom spacer plus the gap keeps 16px under the last card.
           bodyRegion = zedScrollRegion(
-            v_flex().bg(c.chrome).px(UI.inset).gap(12),
+            v_flex().bg(c.chrome).px(UI.inset).gap(16),
             `set-body-scroll-${this._tab}`,
             this.tabScrolls[this._tab],
             {
               trackScroll: true,
               bar: "fill",
-              padY: [UI.inset, 0],
-              children: [...sections.map(([, el]) => el), div().w_full().h(4).flex_none()],
+              // The space above and below belongs to the cards: as padding, the host would let a tab that
+              // fits scroll by that much.
+              children: sections.map(([, el], i) =>
+                v_flex()
+                  .w_full()
+                  .when(i === 0, (x) => x.pt(UI.inset))
+                  .when(i === sections.length - 1, (x) => x.pb(16))
+                  .child(el)
+              ),
             }
           );
           if (this._reveal) {
@@ -6977,11 +6991,11 @@ export default class KeepSettings extends View {
         const dialogH = this.settingsDialogH();
         const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
-        const showScopeSwitcher = !query && this._tab !== "display";
+        const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
         // Tab order: search and tabs, the machine choice, then the body, which is built first.
         const [scopeEl, ddMenu] = zedFocusOrder(-1, () => {
           const el = showScopeSwitcher ? this.renderScopeSwitcher(c, compact) : null;
-          return [el, el && this.scopeAsMenu(compact) ? this.renderScopeDropdownMenu(c) : null];
+          return [el, el ? this.renderScopeDropdownMenu(c) : null];
         });
         const anyMachineBusy = Object.values(this.machineBusy || {}).some(Boolean);
         setQaScopeMeta(this._scope, {

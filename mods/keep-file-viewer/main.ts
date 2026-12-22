@@ -37,7 +37,6 @@ import {
   isInputFocused,
   getState,
   getUi,
-  getDaemonPeers,
   isPanelOpen,
   isProjectHomeOpen,
   openRightPanel,
@@ -1521,7 +1520,7 @@ export default class KeepFileViewer extends View {
             )
         );
 
-      const showHostPill = activeTab.machine !== null || getDaemonPeers().length > 0;
+      const showHostPill = activeTab.machine !== null;
       const spFolder = (allSpaces.find((sp) => sp?.tabs?.some((tb) => tb?.id === tabId))?.folder || "").replace(
         /[\\/]+$/,
         ""
@@ -1557,7 +1556,6 @@ export default class KeepFileViewer extends View {
                   id: `fv-host-pill-${mySlot}`,
                   machine: activeTab.machine,
                   health: getMachineHealth(activeTab.machine),
-                  showLocalIcon: true,
                 })
               )
             )

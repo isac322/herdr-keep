@@ -582,7 +582,7 @@ interface ScrollRegionOpts {
  * "fill" takes the space left in the parent column, "fit" the height of `el`. `el` is then the empty
  * container without an overflow of its own. Its content goes into `children`, because a flex column
  * would shrink children added directly instead of scrolling them, and its space above and below into
- * `padY`, because the host counts padding as content that does not fit.
+ * `padY`, because the host would let content that fits scroll by the area's own padding.
  */
 export function zedScrollRegion(
   el: Element,
@@ -615,16 +615,21 @@ export function zedScrollRegion(
   }
 
   const [padTop, padBottom] = typeof opts.padY === "number" ? [opts.padY, opts.padY] : (opts.padY ?? [0, 0]);
-  const pad = padTop + padBottom;
-  const cue: ScrollCue = { handle: scrollHandle, pad, ...readScrollCue(scrollHandle, pad) };
+  const cue: ScrollCue = { handle: scrollHandle, ...readScrollCue(scrollHandle) };
   _frameCues?.push(cue);
   const scope = _frameScope;
   if (opts.bar === "fill") out = out.flex_1().min_h(0).w_full();
   out = out
-    .pt(padTop)
-    .pb(padBottom)
     .overflow_y_scroll()
-    .children(opts.children.map((child) => child.flex_shrink_0()))
+    .children(
+      opts.children.map((child, i) => {
+        // The space belongs to the end children, so that `scroll_to_item` still counts the same ones.
+        const top = i === 0 ? padTop : 0;
+        const bottom = i === opts.children.length - 1 ? padBottom : 0;
+        if (!top && !bottom) return child.flex_shrink_0();
+        return v_flex().w_full().flex_none().pt(top).pb(bottom).child(child.flex_shrink_0());
+      })
+    )
     .on_scroll_wheel((ev, c2) => {
       onWheel?.(ev, c2);
       if (scope) watchScrollCues(scope, [cue]);
@@ -667,22 +672,20 @@ export function zedScrollThumb(id: string, axis: "vertical" | "horizontal" = "ve
 /** What a scroll area showed when it was drawn. */
 interface ScrollCue {
   handle: ScrollHandle | null;
-  pad: number;
   overflows: boolean;
   more: boolean;
 }
 
-function readScrollCue(handle: ScrollHandle | null, pad: number): { overflows: boolean; more: boolean } {
+function readScrollCue(handle: ScrollHandle | null): { overflows: boolean; more: boolean } {
   if (!handle) return { overflows: false, more: false };
   const seen = handle.viewport_size().height;
   const rest = handle.content_size().height - 1;
-  // `content_size` is the larger of content and view, plus the padding.
-  const overflows = seen + pad < rest;
+  const overflows = seen < rest;
   return { overflows, more: overflows && handle.offset().y + seen < rest };
 }
 
 function scrollCueChanged(cue: ScrollCue): boolean {
-  const now = readScrollCue(cue.handle, cue.pad);
+  const now = readScrollCue(cue.handle);
   return now.overflows !== cue.overflows || now.more !== cue.more;
 }
 
@@ -1907,7 +1910,7 @@ export function C(): ThemePalette {
   const popover = resolveColor(tTok.popover, surface, isDark ? "#141821" : "#ffffff");
   const raised = resolveColor(tTok.raised, surface, isDark ? "#1f2634" : "#e6eaf1");
   const hover = resolveColor(tTok.hover, surface, isDark ? "#252d3c" : "#dde3ed");
-  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#c8d9f6");
+  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#d5e2f7");
   const rawBorder: Color =
     typeof tTok.border === "string" && tTok.border.startsWith("#")
       ? (tTok.border as Color)
@@ -2005,7 +2008,6 @@ export function C(): ThemePalette {
     indigoSoft: deriveTintedSurface(surface, indigo, indigo, isDark ? 0.1 : 0.08),
     sleeping: dim,
     sleepingSurface: mixHex(surface, chrome, 0.65),
-    switchKnobOff: muted,
   };
 
   _paletteCacheKey = key;
@@ -2865,6 +2867,10 @@ export function zedBtn(
     bg = c.blockedSurface;
     fg = c.blocked;
     hovBg = mixHex(c.blockedSurface, c.blocked, 0.06);
+  } else if (variant === "dangerText") {
+    bg = "#00000000";
+    fg = c.error;
+    hovBg = c.errorSurface;
   } else if (variant === "ghost") {
     bg = "#00000000";
     fg = c.muted;
@@ -2872,7 +2878,8 @@ export function zedBtn(
   }
 
   if (disabled && !busy) {
-    bg = "#00000000";
+    // A primary keeps its bounds, in a fill that no enabled button has.
+    bg = variant === "primary" ? c.chrome : "#00000000";
     fg = c.disabled;
   } else if (open) {
     bg = hovBg;
@@ -2882,7 +2889,9 @@ export function zedBtn(
     role: "button",
     label: label || tooltip || icon || id || "",
     enabled: !inactive,
-    confirmRequired: Boolean(confirmRequired ?? (variant === "danger" || variant === "dangerGhost")),
+    confirmRequired: Boolean(
+      confirmRequired ?? (variant === "danger" || variant === "dangerGhost" || variant === "dangerText")
+    ),
     allow,
     onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
     onMouseDownLeft: onMouseDown
@@ -3051,6 +3060,7 @@ export function zedMenuRow(
   {
     id,
     label,
+    fullLabel = label,
     icon = null,
     iconColor = null,
     trailing = null,
@@ -3071,6 +3081,8 @@ export function zedMenuRow(
   }: {
     id: string;
     label: string;
+    /** The accessible name, when `label` leaves out a word its menu already says. */
+    fullLabel?: string;
     icon?: string | Element | null;
     iconColor?: Color | null;
     /** Shortcut, count or note at 11px, or a ready element. */
@@ -3106,7 +3118,7 @@ export function zedMenuRow(
     .bg(cursor && !inert ? c.hover : "#00000000")
     .role("menu_item")
     .aria_selected(current)
-    .accessibility_label(label);
+    .accessibility_label(fullLabel);
   if (!inert) row = row.hover((sh) => sh.bg(c.hover));
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
@@ -3127,7 +3139,7 @@ export function zedMenuRow(
   return zedInteractive(row, {
     id,
     role,
-    label,
+    label: fullLabel,
     enabled: !inert,
     selected: current,
     confirmRequired,
@@ -3735,7 +3747,6 @@ export function renderHostPill(
     health = null,
     size = "xs",
     maxW = 128,
-    showLocalIcon = false,
     onClick = null,
     tooltip = null,
   }: {
@@ -3747,12 +3758,10 @@ export function renderHostPill(
     health?: { state?: string | null; online?: boolean } | null;
     size?: "sm" | "xs";
     maxW?: number | null;
-    showLocalIcon?: boolean;
     onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
     tooltip?: string | null;
   } = {}
 ): Element {
-  const icon = machineIcon(machine);
   const text = label || formatHostLabel(machine ?? null);
   const up = health ? health.online !== false : online;
   return zedPill(c, {
@@ -3763,7 +3772,6 @@ export function renderHostPill(
     size,
     maxW,
     dot: !up,
-    icon: up && icon === "monitor" && showLocalIcon ? icon : null,
     onClick,
     tooltip: tooltip ?? localHostTooltip(machine),
   });
@@ -4412,7 +4420,7 @@ export function zedSwitch(
     .rounded_full()
     .role("switch")
     .aria_selected(checked)
-    .bg(checked ? c.accent : c.borderStrong);
+    .bg(checked ? c.accent : c.disabled);
   if (disabled) {
     el = el.opacity(0.45);
   } else {
@@ -4430,7 +4438,7 @@ export function zedSwitch(
       .w(UI.switchH - 4)
       .h_full()
       .rounded_full()
-      .bg(checked ? c.accentFg : c.switchKnobOff)
+      .bg(c.accentFg)
       .spring("left", { response: 180, damping: 0.88 })
   );
   if (disabled) return el;

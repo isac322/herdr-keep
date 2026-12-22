@@ -374,6 +374,40 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("On Project home the status bar names the machine, the repository and its open pull requests", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host, findById } = drv;
+    const { view, cx } = drv.mountView("keep-statusbar");
+    try {
+      const proj = core.getUnifiedProjects(core.getState(), host.spaces, core.getSettings()).find((p) => p.bindings[0]);
+      const { root, machine } = proj.bindings[0];
+      const pr = { state: "OPEN", root, machine: machine ?? null };
+      core.mutateState((d) => {
+        d.prCache = {
+          a: { ...pr, number: 7, url: "https://github.com/acme/app/pull/7" },
+          same: { ...pr, number: 7, url: "https://github.com/acme/app/pull/7/" },
+          merged: { ...pr, number: 6, state: "MERGED", url: "https://github.com/acme/app/pull/6" },
+          other: { ...pr, root: "/elsewhere", number: 8, url: "https://github.com/acme/other/pull/8" },
+        };
+      });
+      core.setUi({ projectHomeKey: proj.projectId });
+      const tree = view.render(cx);
+      assert.equal(findById(tree, "sb-machine-btn").node, null, "There is no thread to move");
+      assert.ok(
+        drv.collectText(findById(tree, "sb-home-machine").node).includes(core.formatHostLabel(machine ?? null))
+      );
+      assert.ok(
+        drv.collectText(findById(tree, "sb-home-prs").node).includes(core.t("projectHome.openPrsCount", { n: 1 })),
+        "One open pull request of this project, counted once"
+      );
+    } finally {
+      core.setUi({ projectHomeKey: null });
+      view.close();
+    }
+  });
+
   test("The status bar shows the undo strip while the sidebar is hidden", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -536,7 +570,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
-  test("Compact shelf machine names remain visible on hover, including the local host", () => {
+  test("Compact shelf rows name the branch and only a remote machine, at rest and on hover", () => {
     const drv = createUiDriver();
     activeDrv = drv;
     drv.seedWorkspace();
@@ -554,6 +588,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
               ...base,
               pinned: false,
               machine,
+              branch: "main",
               settled: section === "settled",
               snoozedActive: section === "snoozed",
               children: null,
@@ -565,10 +600,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
               if (src?.includes("harness-")) harnesses.push(src);
             });
             assert.equal(harnesses.length, 1, `${section} has one harness badge over the project`);
-            assert.ok(
-              drv.collectText(row).includes(machine || core.t("common.thisComputer")),
-              `${section} shows machine on hover and at rest`
-            );
+            const texts = drv.collectText(row);
+            assert.ok(texts.includes("main"), `${section} names the branch`);
+            assert.equal(texts.includes("build-linux-02"), machine !== null);
+            assert.ok(!texts.includes(core.t("common.thisComputer")), `${section} leaves the local machine out`);
             assert.equal(nodeProps(drv.findById(row, "th-item-tb1").node).h, 42);
           }
         }
@@ -1170,7 +1205,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
         const expTotalH =
           2 +
-          core.UI.sectionHeadH * 3 +
+          (core.UI.sectionHeadH + 4) * 3 +
           (nodeProps(expWorkBody)?.h || 0) +
           (nodeProps(expSnzBody)?.h || 0) +
           (nodeProps(expSetBody)?.h || 0);
@@ -1250,7 +1285,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const fullSetBody = findById(fullTopTree, "sb-shelf-body-settled").node;
         const fullBotTotal =
           2 +
-          core.UI.sectionHeadH * 3 +
+          (core.UI.sectionHeadH + 4) * 3 +
           (nodeProps(fullWorkBody)?.h || 0) +
           (nodeProps(fullSnzBody)?.h || 0) +
           (nodeProps(fullSetBody)?.h || 0);
@@ -1676,7 +1711,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const { view: cmSleepView, cx: cmSleepCx } = mountView("keep-context-menu", { tabId: "tb3", spaceId: "sp2" });
       const cmSleepTxt = collectText(cmSleepView.render(cmSleepCx)).join(" ");
       assert.ok(
-        cmSleepTxt.includes(core.t("common.resume")) || cmSleepTxt.includes(core.t("ctx.memResume")),
+        cmSleepTxt.includes(core.t("common.resume")),
         "Context menu shows Resume action for settled sleeping thread with finished terminal"
       );
       assert.ok(
@@ -2853,14 +2888,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       });
       const headText = () => drv.collectText(findById(view.render(cx), "sec-hdr-working").node);
-      assert.ok(headText().includes(`2 · ${core.t("sidebar.pinnedCount", { n: 1 })}`));
+      assert.ok(headText().includes(`2 + ${core.t("sidebar.pinnedCount", { n: 1 })}`));
       const hover = (on) => nodeHandler(findById(view.render(cx), "sb-top-region").node, "hover")(on, cx);
       hover(true);
       assert.equal(body(560).h, 84, "The shelf does not move under the pointer");
       hover(false);
       const capped = body(560);
       assert.equal(capped.h, 42);
-      assert.ok(headText().some((text) => text.startsWith("1 of 2")));
+      assert.ok(!headText().some((text) => text.includes("1 of 2")), "The scroll thumb alone says rows are hidden");
       assert.ok("overflow_y_scroll" in capped);
     } finally {
       view.close();

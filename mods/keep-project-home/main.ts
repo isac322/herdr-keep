@@ -889,21 +889,18 @@ export default class KeepProjectHome extends View {
 
   groupThreadRows(rows: ThreadRow[]) {
     const attn: ThreadRow[] = [];
-    const working: ThreadRow[] = [];
-    const active: ThreadRow[] = [];
+    const threads: ThreadRow[] = [];
     const snoozed: ThreadRow[] = [];
     const settled: ThreadRow[] = [];
     for (const r of rows) {
       if (r.settled) settled.push(r);
       else if (r.snoozed) snoozed.push(r);
       else if (r.urgency > 0) attn.push(r);
-      else if (r.status === "working") working.push(r);
-      else active.push(r);
+      else threads.push(r);
     }
     return [
       { id: "attn" as const, label: t("projectHome.threadsAttn"), rows: attn },
-      { id: "working" as const, label: t("badge.working"), rows: working },
-      { id: "active" as const, label: t("projectHome.threadsActive"), rows: active },
+      { id: "threads" as const, label: t("projectHome.threads"), rows: threads },
       { id: "snoozed" as const, label: t("shelf.titleSnoozed"), rows: snoozed },
       { id: "settled" as const, label: t("shelf.titleSettled"), rows: settled },
     ].filter((g) => g.rows.length > 0);
@@ -1282,7 +1279,10 @@ export default class KeepProjectHome extends View {
   }
 
   /** What the thread is doing and since when, with the sidebar's signals. */
-  private threadStatus(c: ThemePalette, { view, updatedAt }: ThreadRow): Element {
+  private threadStatus(c: ThemePalette, { view, updatedAt, attentionKind }: ThreadRow): Element {
+    const quiet = (text: string) => div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
+    // The pill names the state, so only its age is left to say.
+    if (attentionKind) return quiet(formatStatusAge(view.statusSince) || "");
     const now = Date.now();
     const age = formatRelativeAge(updatedAt);
     if (view.snoozedActive && view.snoozedUntil) {
@@ -1313,7 +1313,7 @@ export default class KeepProjectHome extends View {
       if (view.badge?.id === "completed") {
         return renderThreadStatus(c, {
           icon: "check",
-          color: c.done,
+          color: view.unread ? c.done : c.dim,
           label: age,
           labelColor: view.unread ? c.done : c.dim,
         });
@@ -1322,18 +1322,43 @@ export default class KeepProjectHome extends View {
         return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
       }
     }
-    return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(age);
+    return quiet(age);
   }
 
-  /** Title over branch, close together, with the space between threads around the pair. */
-  private renderThreadRow(c: ThemePalette, proj: UnifiedProject, row: ThreadRow, multiMachine: boolean): Element {
+  /**
+   * One line, and a second one only for what differs from the page: another branch or another machine.
+   * What a thread waits for leads the second line, or follows the title when there is none.
+   */
+  private renderThreadRow(
+    c: ThemePalette,
+    proj: UnifiedProject,
+    row: ThreadRow,
+    pageBinding: string,
+    pageBranch: string
+  ): Element {
     const titleH = UI.fsControl + 5;
-    const metaH = UI.fsMeta + 3;
+    const metaH = 18;
     const def = AGENT_DEFS[row.agent] ? agentMeta(row.agent, c) : shellAgentDef(c);
     const dormant = row.settled || row.snoozed;
-    const subText = row.promotedBranchTitle ? row.untitledSubLabel : row.branch;
-    const quietTitle = dormant || (row.isUntitled && !row.promotedBranchTitle);
-    let titleLine = h_flex()
+    const elsewhere = row.bindingKey !== pageBinding;
+    const branchLabel = row.promotedBranchTitle ? row.untitledSubLabel : row.branch;
+    const subText = elsewhere || row.branch !== pageBranch ? branchLabel : null;
+    const twoLines = Boolean(subText) || elsewhere;
+    const unnamed = row.isUntitled && !row.promotedBranchTitle;
+    const live = !dormant && (row.view.unread || row.status === "working" || row.attentionKind !== null);
+    let pill: Element | null = null;
+    if (row.attentionKind === "woke") {
+      pill = zedPill(c, {
+        label: t("badge.shortWoke"),
+        icon: "bell",
+        tone: "blocked",
+        size: "xs",
+        fontWeight: "semibold",
+      });
+    } else if (row.attentionKind) {
+      pill = attentionPill(c, row.attentionKind);
+    }
+    const titleLine = h_flex()
       .w_full()
       .min_w(0)
       .h(titleH)
@@ -1342,39 +1367,39 @@ export default class KeepProjectHome extends View {
       .items_center()
       .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
       .child(
-        flexTruncateText(row.title, {
-          size: UI.fsControl,
-          weight: dormant ? "normal" : "medium",
-          color: quietTitle ? c.muted : c.fg,
-        })
-      );
-    if (row.attentionKind === "woke") {
-      titleLine = titleLine.child(
-        zedPill(c, { label: t("badge.shortWoke"), icon: "bell", tone: "blocked", size: "xs", fontWeight: "semibold" })
-      );
-    } else if (row.attentionKind) {
-      const waited = formatStatusAge(row.view.statusSince);
-      titleLine = titleLine.child(attentionPill(c, row.attentionKind, { suffix: waited }));
-    } else {
-      titleLine = titleLine.child(this.threadStatus(c, row));
-    }
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(8)
+          .items_center()
+          .child(
+            flexTruncateText(row.title, {
+              size: UI.fsControl,
+              weight: "medium",
+              color: unnamed ? c.muted : live ? c.fg : c.dim,
+              flex: false,
+            })
+          )
+          .when(!twoLines && pill !== null, (el) => el.child(pill!))
+      )
+      .child(this.threadStatus(c, row));
     let lines = v_flex().w_full().min_w(0).child(titleLine);
-    if (subText || multiMachine) {
+    if (twoLines) {
       let subLine = h_flex()
         .w_full()
         .min_w(0)
         .h(metaH)
-        .line_height(`${metaH}px`)
         .pl(UI.icon + 8)
         .gap(6)
         .items_center();
+      if (pill) subLine = subLine.child(pill);
       if (subText) {
         if (!row.promotedBranchTitle) {
           subLine = subLine.child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim));
         }
         subLine = subLine.child(flexTruncateText(subText, { size: UI.fsMeta, color: c.dim, flex: false }));
       }
-      if (multiMachine) {
+      if (elsewhere) {
         const binding = proj.bindings.find((b) => b.bindingKey === row.bindingKey);
         subLine = subLine.child(
           zedPill(c, {
@@ -1390,11 +1415,11 @@ export default class KeepProjectHome extends View {
     }
     return zedRailRow(c, {
       id: `ph-th-${row.tabId}`,
-      h: titleH + metaH + 12,
+      h: twoLines ? titleH + metaH + 10 : UI.listRowH,
       px: UI.inset,
       bg: this.threadCursor === row.tabId ? c.hover : "#00000000",
       hoverBg: c.hover,
-      tooltip: subText ? `${row.title} - ${subText}` : row.title,
+      tooltip: branchLabel ? `${row.title} - ${branchLabel}` : row.title,
       onClick: (_e, c2) => this.openThread(row.tabId, c2),
       child: lines,
     });
@@ -2041,13 +2066,7 @@ export default class KeepProjectHome extends View {
       };
       addToPage(masthead(), padTop);
       addToPage(launchPanel(), 16);
-      // Always reserved, so a notice moves neither the launcher nor the threads.
-      addToPage(
-        h_flex()
-          .w_full()
-          .h(UI.dlgHeadH)
-          .when(Boolean(notice), (el) => el.child(notice!))
-      );
+      if (notice) addToPage(notice, 8);
 
       const multiMachine = buckets.hasMultiHostThreads;
       if (multiMachine) {
@@ -2076,22 +2095,20 @@ export default class KeepProjectHome extends View {
                   },
                 })
               )
-            )
+            ),
+          16
         );
       }
 
       const threadOrder: string[] = [];
       const threadPageIndex: number[] = [];
       for (const g of this.groupThreadRows(this.filteredThreadRows(buckets))) {
-        addToPage(
-          zedSectionHead(c, { id: `ph-th-group-${g.id}`, label: g.label, count: g.rows.length, bg: null }),
-          threadOrder.length > 0 ? 8 : 0
-        );
+        addToPage(zedSectionHead(c, { id: `ph-th-group-${g.id}`, label: g.label, count: g.rows.length, bg: null }), 16);
         const limit = this._groupLimits[g.id] ?? GROUP_ROWS;
         for (const row of g.rows.slice(0, limit)) {
           threadOrder.push(row.tabId);
           threadPageIndex.push(page.length);
-          addToPage(this.renderThreadRow(c, proj, row, multiMachine));
+          addToPage(this.renderThreadRow(c, proj, row, binding.bindingKey, currentBranch));
         }
         if (g.rows.length > limit) {
           const label = t("sidebar.showMore", { n: Math.min(GROUP_ROWS, g.rows.length - limit) });
@@ -2139,6 +2156,9 @@ export default class KeepProjectHome extends View {
             )
         );
       }
+
+      // A child, not padding: the host lets a short page scroll by its padding.
+      page.push(div().h(24));
 
       /** Moves the arrow-key cursor over the threads; above the first one is the launcher. */
       const moveThreadCursor = (dir: 1 | -1, c2: KeepCx): void => {
@@ -2277,7 +2297,7 @@ export default class KeepProjectHome extends View {
             .items_center(),
           "ph-page",
           this.pageScroll,
-          { trackScroll: true, bar: "fill", padY: [0, 24], children: page }
+          { trackScroll: true, bar: "fill", children: page }
         )
       );
     }, this._scope);

@@ -79,6 +79,11 @@ describe("Settings thread lifecycle (round 2)", () => {
           });
           const tree = view.render(cx);
           const at = `${language}, ${action}`;
+          assert.equal(
+            nodeBox(tree, "set-lc-slot-snztimes").top,
+            nodeBox(tree, "set-lc-slot-wake").top,
+            `${at}: Snooze and Wake stand on one line`
+          );
           const graph = nodeProps(findById(tree, "set-lc-graph").node);
           assert.ok(graph, `${at}: the graph fits`);
           const cols = [0, 1, 2].map((i) => nodeBox(tree, `set-lc-col-${i}`));
@@ -313,7 +318,7 @@ describe("Settings thread lifecycle (round 2)", () => {
     }
   });
 
-  test("preset buttons reserve one value line across presets and custom values", () => {
+  test("preset cards name their values as text, and custom values in full on hover", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
       for (const choice of ["safe", "balanced", "lean", "custom"]) {
@@ -322,13 +327,14 @@ describe("Settings thread lifecycle (round 2)", () => {
         const tree = view.render(cx);
         for (const id of ["safe", "balanced", "lean", "custom"]) {
           const card = findById(tree, `set-preset-policy-${id}`).node;
-          const [title, values] = nodeChildren(card);
-          assert.equal(nodeProps(values).h, nodeProps(title).h, `${id} uses one line below the title`);
+          assert.equal(nodeChildren(card).length, 2, `${id} is a title over its values`);
+          assert.ok(!collectText(card).some((text) => /undefined|settings\./.test(text)), `${id} names its values`);
         }
         if (choice === "custom") {
-          assert.equal(
-            collectTooltips(tree).get("set-preset-custom-1"),
-            core.t("settings.lcPillSleepSecs", { n: 3600 })
+          assert.ok(
+            collectTooltips(tree)
+              .get("set-preset-custom-values")
+              .includes(core.t("settings.lcPillSleepSecs", { n: 3600 }))
           );
         }
       }
@@ -379,7 +385,6 @@ describe("Settings thread lifecycle (round 2)", () => {
       assert.equal(height(), h820, "a machine banner does not resize the dialog");
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 640, height: 680 }) };
       const small = view.render(cx);
-      assert.ok(!findById(small, "set-scope-bar").node);
       drv.clickElement(small, "set-scope-dd-btn");
       assert.ok(findById(view.render(cx), "set-scope-dd-all").node);
       drv.host.gpuiWindow = { viewport_size: () => ({ width: 1920, height: 1400 }) };

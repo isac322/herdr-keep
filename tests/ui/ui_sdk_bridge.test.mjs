@@ -1148,9 +1148,16 @@ describe("UI SDK primitives & QA bridge", () => {
           true
         );
         await drv.flushAsync();
+        const stopAsk = drv.host.overlays.at(-1).spec;
+        assert.equal(stopAsk.mod, "keep-confirm", "a running sub-agent is stopped only after a question");
+        assert.equal(killRpcs.length, 0);
+        const { view: stopView, cx: stopCx } = drv.mountView("keep-confirm", { ...stopAsk.props, overlay: "ov-stop" });
+        await stopView.confirm(stopCx);
+        stopView.close();
+        await drv.flushAsync();
         assert.ok(
           killRpcs.some((r) => r.params?.address === "sub-qa-1"),
-          "27b (keep-subtabs): subtab-kill-0 sends kill RPC"
+          "27b (keep-subtabs): confirming the stop sends the kill RPC"
         );
       } finally {
         await drv.core.stopDaemonSync?.({ disconnect: true });
@@ -1269,7 +1276,7 @@ describe("UI SDK primitives & QA bridge", () => {
       const snap = await assertSnap(m, "keep-diff", 2, false);
       assert.ok(snap.nodes.some((n) => n.id === "keep-diff-patch"));
       assert.equal((await m.act({ id: "diff-hdr-files", action: "click" })).ok, true);
-      assert.equal(m.view.collapsed.files, true);
+      assert.equal(m.view.filesFolded, true);
     }
 
     // 13. keep-files (async spawn controls: files-up, files-refresh, and directory navigation)
@@ -1412,7 +1419,7 @@ describe("UI SDK primitives & QA bridge", () => {
       const delRow = snap.nodes.find((n) => n.id.startsWith("cm-delete-"));
       assert.ok(delRow?.confirmRequired, "27b (keep-context-menu): delete item marks confirmRequired");
       assert.equal((await m.act({ id: delRow.id, action: "click" })).error?.code, "CONFIRM_REQUIRED");
-      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-grid-pin") || n.id.startsWith("cm-pin-"));
+      const nonDanger = snap.nodes.find((n) => n.id.startsWith("cm-pin-"));
       assert.ok(nonDanger, "27b (keep-context-menu): thread menu exposes pin action");
       assert.equal((await m.act({ id: nonDanger.id, action: "click" })).ok, true);
 

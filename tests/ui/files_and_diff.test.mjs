@@ -65,7 +65,6 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         tree = view.render(cx);
         assert.ok(collectIds(tree).includes("diff-hdr-files"));
         clickElement(tree, "diff-hdr-files");
-        clickElement(tree, "diff-hdr-diff");
         clickElement(tree, "diff-refresh");
         await flushAsync();
         resetLayout({ panelHidden: true });

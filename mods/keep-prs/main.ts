@@ -455,6 +455,8 @@ export default class KeepPullRequests extends View {
       const st = getState();
       const allSpaces = spaces();
       const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
+      const counts: Record<PrFilter, number> = { OPEN: 0, MERGED: 0, CLOSED: 0, ALL: this.prs.length };
+      for (const p of this.prs) if (p.state in counts) counts[p.state as PrFilter]++;
       const failed = this.prErrors.length > 0 && this.prs.length === 0;
       const showErrors = !this.loading && this.prErrors.length > 0;
       const barH = UI.ctlH + 12 + 1;
@@ -465,7 +467,6 @@ export default class KeepPullRequests extends View {
         // Every loaded row, not the filtered ones, so a filter never moves itself from under the pointer.
         this.prs.length * UI.listRowH +
         UI.menuPadY * 2 +
-        UI.dlgActionH +
         2;
       const refresh = (_e: unknown, c2: Context) => {
         if (!isKeepLayoutActive()) {
@@ -527,7 +528,10 @@ export default class KeepPullRequests extends View {
                 zedSeg(
                   c,
                   "prs-flt",
-                  FILTERS.map((f) => ({ value: f, label: t(FILTER_LABEL_KEYS[f]) })),
+                  FILTERS.map((f) => ({
+                    value: f,
+                    label: this.prs.length ? `${t(FILTER_LABEL_KEYS[f])} ${counts[f]}` : t(FILTER_LABEL_KEYS[f]),
+                  })),
                   this.filter,
                   (filter, c2) => {
                     this.filter = filter;
@@ -557,22 +561,17 @@ export default class KeepPullRequests extends View {
                   })
             )
           )
-          .child(
-            zedDlgFoot(c, {
-              leftEl: div()
-                .text_size(UI.fsSub)
-                .text_color(c.dim)
-                .child(failed || this.loading ? "" : t("prs.totalCount", { n: shown.length })),
-              rightEl:
-                failed && !this.loading
-                  ? zedBtn(c, {
-                      id: "prs-retry",
-                      label: t("common.refresh"),
-                      icon: "refresh-cw",
-                      onClick: refresh,
-                    })
-                  : null,
-            })
+          .when(failed && !this.loading, (el) =>
+            el.child(
+              zedDlgFoot(c, {
+                rightEl: zedBtn(c, {
+                  id: "prs-retry",
+                  label: t("common.refresh"),
+                  icon: "refresh-cw",
+                  onClick: refresh,
+                }),
+              })
+            )
           ),
       });
     }, this._scope);

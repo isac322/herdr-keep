@@ -656,7 +656,7 @@ export default class KeepFiles extends View {
                 .id("files-head")
                 .relative()
                 .flex_none()
-                .h(40)
+                .h(UI.dlgHeadH)
                 .px(UI.inset)
                 .bg(c.chrome)
                 .items_center()
@@ -670,13 +670,13 @@ export default class KeepFiles extends View {
                     .gap(8)
                     .items_center()
                     .when(Boolean(this.cwd), (el) => el.tooltip(this.cwd || ""))
-                    .when(Boolean(this.cwd || this.machine), (el) =>
+                    .child(svg(I("folder")).size(UI.icon).flex_none().text_color(c.muted))
+                    .when(Boolean(this.machine), (el) =>
                       el.child(
                         renderHostPill(c, {
                           id: "files-host-pill",
                           machine: this.machine,
                           health: getMachineHealth(this.machine),
-                          showLocalIcon: true,
                         })
                       )
                     )

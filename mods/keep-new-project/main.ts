@@ -71,7 +71,6 @@ import {
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 
 /** Card height bounds; between them the card fits the longest list it has shown. */
-const CARD_MIN_H = 320;
 const CARD_MAX_H = 480;
 
 type NewProjectItem =
@@ -784,14 +783,14 @@ export default class KeepNewProject extends View {
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
-      const toolbarH = UI.inputH + 17;
+      const toolbarH = UI.inputH + 1;
       const chromeH = UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 520,
+        width: 640,
         captureEscape: Boolean(this.query),
-        height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, CARD_MIN_H, CARD_MAX_H),
+        height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, chromeH + 4 * UI.listRowH, CARD_MAX_H),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -904,13 +903,9 @@ export default class KeepNewProject extends View {
           .child(
             h_flex()
               .flex_none()
-              .px(UI.inset)
-              .py(8)
-              .gap(8)
-              .items_center()
-              .bg(c.chrome)
+              .w_full()
               .border_b(1)
-              .border_color(c.borderSubtle)
+              .border_color(c.ruleOnPopover)
               .child(
                 zedInputBar(c, {
                   id: "np-query-bar",

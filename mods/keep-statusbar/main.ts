@@ -1,7 +1,7 @@
 import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, openOverlay } from "herdr";
-import type { ActivePopupState, ViewScope } from "../../src/keep_types.ts";
+import type { ActivePopupState, KeepState, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
   C,
@@ -31,6 +31,9 @@ import {
   HANDOFF_TRIGGER_ID,
   openHandoffPopup,
   openExternalUrl,
+  openPrsDialog,
+  findUnifiedProjectByKey,
+  canonicalComparePath,
   sortTrackedPrs,
   prVisual,
   trackedPrTooltip,
@@ -58,10 +61,43 @@ import {
   type TrackedPr,
 } from "../../src/keep_core.ts";
 
-/** Space between the machine, the branch and the pull requests. */
-const GROUP_GAP = 16;
-/** The machine button's own side padding. */
-const MACHINE_PAD = 5;
+/** The side padding of each item on the left, where a button shows its hover fill. */
+const ITEM_PAD = 5;
+/** Between two of them, which leaves 16px from text to text. */
+const ITEM_GAP = 16 - 2 * ITEM_PAD;
+
+/** One reference on the left: only its icon may have a color, and a fill shows on hover alone. */
+function barItem(
+  c: ThemePalette,
+  opts: {
+    id: string;
+    label: string;
+    icon?: string;
+    iconColor?: Color;
+    textColor?: Color;
+    tooltip?: string;
+    onClick?: ((cx: Context) => void) | null;
+  }
+): Element {
+  let el = h_flex().h(UI.btnSmH).px(ITEM_PAD).gap(4).flex_none().items_center();
+  if (opts.tooltip) el = el.tooltip(opts.tooltip);
+  if (opts.icon)
+    el = el.child(
+      svg(I(opts.icon))
+        .size(UI.iconXs)
+        .flex_none()
+        .text_color(opts.iconColor ?? c.muted)
+    );
+  el = el.child(
+    flexTruncateText(opts.label, { size: UI.fsMeta, color: opts.textColor ?? c.muted, flex: false, maxW: 200 })
+  );
+  const { onClick } = opts;
+  if (!onClick) return el.id(opts.id);
+  return zedInteractive(
+    el.hover((sh) => sh.bg(c.hover)),
+    { id: opts.id, role: "button", label: opts.label, onClick: (_e, cx) => onClick(cx) }
+  );
+}
 
 export default class KeepStatusbar extends View {
   _scope!: ViewScope | null;
@@ -99,23 +135,37 @@ export default class KeepStatusbar extends View {
               .bg(c.popover)
               .child(renderToastStrip(c, UI.statusH))
           : null;
-      const homeOpen = isProjectHomeOpen(st);
-      const emptyBar = () => {
-        setQaScopeMeta(this._scope, { visible: toastEl !== null });
-        const bar = h_flex().id("keep-statusbar-root").size_full().justify_end();
-        // Project home has nothing to say here, so its page runs on to the window's edge.
-        if (homeOpen && !toastEl) return bar.bg(c.canvas);
-        return bar
+      const bar = () =>
+        h_flex()
+          .id("keep-statusbar-root")
+          .size_full()
+          // The first item's own padding completes the inset.
+          .pl(UI.inset - ITEM_PAD)
+          // The toast's close button is flush with the edge.
+          .pr(toastEl ? 0 : UI.inset)
           .bg(c.chrome)
           .border_t_1()
           .border_color(c.border)
-          .when(toastEl !== null, (el) => el.child(toastEl!));
-      };
+          .items_center()
+          .justify_between()
+          .gap(10)
+          .overflow_hidden();
+      const left = () => h_flex().id("sb-left").flex_1().min_w(0).items_center().gap(ITEM_GAP).overflow_hidden();
 
-      if (homeOpen) return emptyBar();
+      if (isProjectHomeOpen(st)) {
+        setQaScopeMeta(this._scope, { visible: true });
+        return bar()
+          .child(left().children(this.homeItems(c, st, allSpaces)))
+          .when(toastEl !== null, (el) => el.child(toastEl!));
+      }
 
       const { space: sp, tab } = resolveFocusedTab(f, allSpaces);
-      if (!sp || !tab) return emptyBar();
+      if (!sp || !tab) {
+        setQaScopeMeta(this._scope, { visible: toastEl !== null });
+        return bar()
+          .child(left())
+          .when(toastEl !== null, (el) => el.child(toastEl!));
+      }
       setQaScopeMeta(this._scope, { visible: true });
 
       const termMap = new Map((terminals() || []).map((tm) => [tm.address, tm]));
@@ -290,24 +340,22 @@ export default class KeepStatusbar extends View {
           })
         : null;
 
-      // A pull request is a reference, not a state of the thread: only its icon is colored.
-      const prPill = (id: string, pr: Partial<TrackedPr>, tooltip: string) => {
+      const prItem = (id: string, pr: Partial<TrackedPr>, tooltip: string) => {
         const vis = prVisual(c, pr);
         const url = pr.url;
-        return zedPill(c, {
+        return barItem(c, {
           id,
-          size: "xs",
           label: vis.label,
           icon: vis.icon,
           iconColor: vis.color,
           tooltip,
-          onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
+          onClick: url ? (cx) => openExternalUrl(url, cx) : null,
         });
       };
-      const prPills = trackedPrs
+      const prItems = trackedPrs
         .slice(0, 2)
         .map((pr: TrackedPr, i: number) =>
-          prPill(
+          prItem(
             `sb-pr-${i}`,
             pr,
             pr.number
@@ -316,144 +364,165 @@ export default class KeepStatusbar extends View {
           )
         );
       if (trackedPrs.length > 2) {
-        prPills.push(
-          zedPill(c, {
+        prItems.push(
+          barItem(c, {
             id: "sb-pr-more",
-            size: "xs",
             label: `+${trackedPrs.length - 2}`,
             tooltip: trackedPrTooltip(c, trackedPrs.slice(2)),
           })
         );
       }
       if (!trackedPrs.length && info.pr && !info.pr.none) {
-        prPills.push(prPill("sb-pr-branch", info.pr, `PR #${info.pr.number}: ${info.pr.title || ""}`));
+        prItems.push(prItem("sb-pr-branch", info.pr, `PR #${info.pr.number}: ${info.pr.title || ""}`));
       }
       // With nothing on the right the branch may take most of the bar; its end tells branches apart.
       const branchMaxW = noticeEl || overlayChip || toastEl ? 160 : 420;
 
-      return (
-        h_flex()
-          .id("keep-statusbar-root")
-          .size_full()
-          // The machine button's own padding completes the inset.
-          .pl(UI.inset - MACHINE_PAD)
-          // The toast's close button is flush with the edge.
-          .pr(toastEl ? 0 : UI.inset)
-          .bg(c.chrome)
-          .border_t_1()
-          .border_color(c.border)
-          .items_center()
-          .justify_between()
-          .gap(10)
-          .overflow_hidden()
-          .child(
-            h_flex()
-              .id("sb-left")
-              .flex_1()
-              .min_w(0)
-              .items_center()
-              .overflow_hidden()
-              .child(
-                zedInteractive(
-                  h_flex()
-                    .h(UI.btnSmH)
-                    .px(MACHINE_PAD)
-                    .gap(5)
-                    .flex_none()
-                    .items_center()
-                    .text_color(c.muted)
-                    .bg(switchOpen ? c.hover : "#00000000")
-                    .hover((sh) => sh.bg(c.hover))
-                    .when(!switchOpen, (el) =>
-                      el.tooltip(t("statusbar.switchMachineTip", { host: hostTip || hostName }))
-                    )
-                    .child(
-                      svg(I(machineIcon(sp.machine)))
+      return bar()
+        .child(
+          left()
+            .child(
+              zedInteractive(
+                h_flex()
+                  .h(UI.btnSmH)
+                  .px(ITEM_PAD)
+                  .gap(5)
+                  .flex_none()
+                  .items_center()
+                  .text_color(c.muted)
+                  .bg(switchOpen ? c.hover : "#00000000")
+                  .hover((sh) => sh.bg(c.hover))
+                  .when(!switchOpen, (el) => el.tooltip(t("statusbar.switchMachineTip", { host: hostTip || hostName })))
+                  .child(
+                    svg(I(machineIcon(sp.machine)))
+                      .size(UI.iconXs)
+                      .flex_none()
+                      .text_color(c.muted)
+                  )
+                  .child(
+                    flexTruncateText(hostName, {
+                      size: UI.fsMeta,
+                      weight: "medium",
+                      color: c.fg,
+                      flex: false,
+                      maxW: 140,
+                    })
+                  )
+                  .when(!activeHo, (el) =>
+                    el.child(
+                      svg(I(switchOpen ? "chevron-up" : "chevron-down"))
                         .size(UI.iconXs)
                         .flex_none()
-                        .text_color(c.muted)
+                        .text_color(c.dim)
                     )
-                    .child(
-                      flexTruncateText(hostName, {
-                        size: UI.fsMeta,
-                        weight: "medium",
-                        color: c.fg,
-                        flex: false,
-                        maxW: 140,
-                      })
-                    )
-                    .when(!activeHo, (el) =>
-                      el
-                        .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).child(t("statusbar.switchMachine")))
-                        .child(
-                          svg(I(switchOpen ? "chevron-up" : "chevron-down"))
-                            .size(UI.iconXs)
-                            .flex_none()
-                            .text_color(c.dim)
-                        )
-                    ),
-                  {
-                    id: "sb-machine-btn",
-                    role: "button",
-                    label: hostName,
-                    onMouseDownLeft: (ev) => {
-                      this._handoffPress = capturePopupTriggerPress(HANDOFF_TRIGGER_ID, ev);
-                    },
-                    onClick: () => {
-                      const press = this._handoffPress || { bounds: null, suppressOpen: false };
-                      this._handoffPress = null;
-                      if (press.suppressOpen) return;
-                      openHandoffPopup(press, { tabId: tab.id, title: info.title });
-                    },
-                  }
-                )
+                  ),
+                {
+                  id: "sb-machine-btn",
+                  role: "button",
+                  label: t("statusbar.switchMachineTip", { host: hostTip || hostName }),
+                  onMouseDownLeft: (ev) => {
+                    this._handoffPress = capturePopupTriggerPress(HANDOFF_TRIGGER_ID, ev);
+                  },
+                  onClick: () => {
+                    const press = this._handoffPress || { bounds: null, suppressOpen: false };
+                    this._handoffPress = null;
+                    if (press.suppressOpen) return;
+                    openHandoffPopup(press, { tabId: tab.id, title: info.title });
+                  },
+                }
               )
-              .when(Boolean(info.branch), (el) =>
-                el.child(
-                  h_flex()
-                    .id("sb-branch")
-                    .ml(GROUP_GAP - MACHINE_PAD)
-                    .flex_initial()
-                    .min_w(0)
-                    .overflow_hidden()
-                    .gap(4)
-                    .items_center()
-                    .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.muted))
-                    .child(
-                      flexTruncateText(middleTruncate(info.branch!, Math.floor(branchMaxW / (UI.fsMeta * 0.55))), {
-                        size: UI.fsMeta,
-                        color: c.muted,
-                        flex: false,
-                        maxW: branchMaxW,
-                      })
-                    )
-                    .tooltip(info.branch!)
-                )
+            )
+            .when(Boolean(info.branch), (el) =>
+              el.child(
+                h_flex()
+                  .id("sb-branch")
+                  .px(ITEM_PAD)
+                  .flex_initial()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .gap(4)
+                  .items_center()
+                  .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.muted))
+                  .child(
+                    flexTruncateText(middleTruncate(info.branch!, Math.floor(branchMaxW / (UI.fsMeta * 0.55))), {
+                      size: UI.fsMeta,
+                      color: c.muted,
+                      flex: false,
+                      maxW: branchMaxW,
+                    })
+                  )
+                  .tooltip(info.branch!)
               )
-              .when(prPills.length > 0, (el) =>
-                el.child(
-                  h_flex()
-                    .flex_none()
-                    .gap(6)
-                    .items_center()
-                    .ml(info.branch ? GROUP_GAP : GROUP_GAP - MACHINE_PAD)
-                    .children(prPills)
-                )
-              )
-          )
-          .child(
-            h_flex()
-              .id("sb-right")
-              .flex_none()
-              .h_full()
-              .items_center()
-              .gap(8)
-              .when(Boolean(overlayChip), (el) => el.child(overlayChip!))
-              // A toast is gone in seconds and holds the only Undo, so it stands in for the notice.
-              .when(Boolean(noticeEl) && !toastEl, (el) => el.child(noticeEl!))
-              .when(toastEl !== null, (el) => el.child(toastEl!))
-          )
-      );
+            )
+            .children(prItems)
+        )
+        .child(
+          h_flex()
+            .id("sb-right")
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap(8)
+            .when(Boolean(overlayChip), (el) => el.child(overlayChip!))
+            // A toast is gone in seconds and holds the only Undo, so it stands in for the notice.
+            .when(Boolean(noticeEl) && !toastEl, (el) => el.child(noticeEl!))
+            .when(toastEl !== null, (el) => el.child(toastEl!))
+        );
     }, this._scope);
+  }
+
+  /** Project home has no thread to move, so the machine is plain text; then the repository and its open PRs. */
+  private homeItems(c: ThemePalette, st: KeepState, allSpaces: ReturnType<typeof spaces>): Element[] {
+    const proj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces);
+    if (!proj) return [];
+    const binding = proj.bindings.find((b) => b.bindingKey === st.ui.projectHomeBindingKey) || proj.bindings[0];
+    const machine = binding?.machine ?? null;
+    const items = [
+      barItem(c, {
+        id: "sb-home-machine",
+        label: formatHostLabel(machine),
+        icon: machineIcon(machine),
+        textColor: c.fg,
+        tooltip: localHostTooltip(machine) || undefined,
+      }),
+    ];
+    const { slug, url } = proj.remote || {};
+    if (slug) {
+      items.push(
+        barItem(c, {
+          id: "sb-home-remote",
+          label: slug,
+          icon: "external-link",
+          tooltip: url || undefined,
+          onClick: url ? (cx) => openExternalUrl(url, cx) : null,
+        })
+      );
+    }
+    const prUrls = new Set<string>();
+    for (const pr of Object.values(st.prCache || {}) as any[]) {
+      if (!pr || pr.none || String(pr.state || "").toUpperCase() !== "OPEN" || !pr.root) continue;
+      const prMachine = pr.machine ?? null;
+      const root = canonicalComparePath(pr.root, prMachine);
+      const ours = proj.bindings.some(
+        (b) => (b.machine ?? null) === prMachine && b.root && root === canonicalComparePath(b.root, prMachine)
+      );
+      const key = String(pr.url || pr.number || "")
+        .trim()
+        .replace(/\/+$/, "")
+        .toLowerCase();
+      if (ours && key) prUrls.add(key);
+    }
+    if (prUrls.size > 0) {
+      items.push(
+        barItem(c, {
+          id: "sb-home-prs",
+          label: t("projectHome.openPrsCount", { n: prUrls.size }),
+          icon: "git-pull-request",
+          tooltip: t("sidebar.pullRequests"),
+          onClick: () => openPrsDialog({ projectId: proj.projectId || null }),
+        })
+      );
+    }
+    return items;
   }
 }

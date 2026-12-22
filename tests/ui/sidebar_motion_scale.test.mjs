@@ -812,7 +812,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(sbRoot, "size_change")({ width: 312, height: 600 }, timedCx);
         let tree = getTree();
 
-        // 1. Shared section head + inset 1px horizontal rule
+        // 1. Shared section head
         const chevron = () => {
           let src = null;
           walkTree(findById(getTree(), "sec-hdr-working").node, (n) => {
@@ -823,11 +823,6 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const hdrWork = findById(tree, "sec-hdr-working").node;
         assert.equal(nodeProps(hdrWork)?.h, core.UI.sectionHeadH, "Shelf heads use the shared section head");
         assert.match(chevron(), /chevron-down/, "An open shelf points down");
-        assert.equal(
-          nodeProps(findById(tree, "sec-hdr-rule-working").node)?.opacity,
-          1,
-          "Open header shows 12px inset 1px horizontal rule"
-        );
 
         // 2. Recessive working row uses c.muted + restores to c.fg on hover or selection
         const cPal = core.C();
@@ -857,11 +852,6 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         // 3. M4 close-linger keeps inert rows during 200ms close animation, then clears
         clickElement(getTree(), "sec-hdr-working");
         tree = getTree();
-        assert.equal(
-          nodeProps(findById(tree, "sec-hdr-rule-working").node)?.opacity,
-          0,
-          "Collapsed header hides inset horizontal rule"
-        );
         assert.match(chevron(), /chevron-right/, "A folded shelf points right");
         const closedWorkBody = findById(tree, "sb-shelf-body-working").node;
         assert.equal(nodeProps(closedWorkBody)?.h, 0, "Collapsing sets sb-shelf-body-working target h=0");

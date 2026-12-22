@@ -3082,8 +3082,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
 
           const openMemMenu = () => mountView("keep-context-menu", { tabId: "tb-1e-live" });
           const memRow = (tree) => {
-            const grid = findById(tree, "cm-grid-mem").node;
-            if (grid) return grid;
             let row;
             walkTree(tree, (node) => {
               if (nodeId(node)?.startsWith("cm-mem-")) row = node;
@@ -3573,7 +3571,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         views27.push(cm27Woke.view);
         const cmWokeTree = cm27Woke.view.render(cm27Woke.cx);
         const cmWokeIds = collectIds(cmWokeTree);
-        for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+        for (const tid of ["cm-pin-0", "cm-snooze-1", "cm-settle-2", "cm-mem-3"]) {
           assert.ok(cmWokeIds.includes(tid), `27d: triage button ${tid} preserved`);
         }
         const dismissIdx = cmWokeIds.findIndex((id) => id.startsWith("cm-dismiss-woke-"));
@@ -3851,7 +3849,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         views28.push(cm28.view);
         const cmTree = cm28.view.render(cm28.cx);
         const cmIds = collectIds(cmTree);
-        for (const tid of ["cm-grid-pin", "cm-grid-snooze", "cm-grid-settle", "cm-grid-mem"]) {
+        for (const tid of ["cm-pin-0", "cm-snooze-1", "cm-settle-2", "cm-mem-3"]) {
           assert.ok(cmIds.includes(tid), `28c: triage button ${tid} preserved`);
         }
         const cmAwaitIdx = cmIds.findIndex((id) => id.startsWith("cm-await-children-"));
@@ -4122,6 +4120,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       assert.ok(khIds1.includes("ho-busy-wait"), "28a: renders Busy wait selector");
       assert.ok(khIds1.includes("ho-busy-now"), "28a: renders Busy snapshot-now selector");
       const khText1 = collectText(khTree1).join(" ");
+      assert.ok(khText1.includes(core.t("handoff.sourceSettle")), "28a: says what happens to this thread");
       assert.ok(
         !khText1.includes("Agent turn currently running"),
         "28a: deduplicates session_busy issue banner when Busy strip is shown"

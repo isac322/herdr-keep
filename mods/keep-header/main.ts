@@ -24,15 +24,14 @@ import {
   resolveEffectiveProject,
   findLayoutNode,
   isPanelOpen,
-  isSidebarHidden,
-  toastMessage,
   getThreadFileStage,
   fileStageSignature,
   resolveSubtabChildren,
   applySubtabOrder,
   runNavigationCommand,
   showSubAgent,
-  killChild,
+  stopSubAgent,
+  isSubAgentRunning,
   activateFileTab,
   closeFileTab,
   pinFileTab,
@@ -60,16 +59,13 @@ import {
   renameThread,
   titlebarLeftPadding,
   buildShortcutMap,
-  openExternalUrl,
   openNewThreadDialog,
-  openPrsDialog,
   openProjectHome,
   closeProjectHome,
   isProjectHomeOpen,
   findUnifiedProjectByKey,
   getUnifiedProjects,
   bindingPrefKey,
-  canonicalComparePath,
   getRememberedRightPanelTab,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
@@ -513,8 +509,6 @@ export default class KeepHeader extends View {
           termColNode ? (termColNode.hidden ? "1" : "0") : "none",
           fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
           fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
-          isSidebarHidden() ? "1" : "0",
-          toastMessage() !== null ? "1" : "0",
           activeFileStageSig,
           fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
           fTrack
@@ -675,31 +669,11 @@ export default class KeepHeader extends View {
       const tight = compactXs && this._hdrW > 0 && this._hdrW < 420;
 
       if (isProjectHomeOpen(st)) {
-        const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces);
         const prevTabId = st.ui.projectHomePrevTabId || null;
         const prevMeta = prevTabId ? lookupSessionView(st.sessions, prevTabId) : null;
         const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
         const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
         const hasBackTarget = Boolean(prevTabId && prevTabObj);
-        const seenPrUrls = new Set<string>();
-        const projPrCount = homeProj
-          ? Object.values(st.prCache || {}).filter((pr) => {
-              if (!pr || pr.none || String(pr.state || "").toUpperCase() !== "OPEN") return false;
-              const prM = pr.machine ?? null;
-              const prRoot = pr.root ? canonicalComparePath(pr.root, prM) : "";
-              const matchesBinding = homeProj.bindings.some(
-                (b) => (b.machine ?? null) === prM && b.root && prRoot === canonicalComparePath(b.root, prM)
-              );
-              if (!matchesBinding) return false;
-              const urlKey = String(pr.url || pr.number || "")
-                .trim()
-                .replace(/\/+$/, "")
-                .toLowerCase();
-              if (!urlKey || seenPrUrls.has(urlKey)) return false;
-              seenPrUrls.add(urlKey);
-              return true;
-            }).length
-          : 0;
         return h_flex()
           .id("keep-header-root")
           .size_full()
@@ -745,43 +719,7 @@ export default class KeepHeader extends View {
                 )
               )
           )
-          .child(
-            h_flex()
-              .flex_none()
-              .gap(6)
-              .items_center()
-              .when(!compactXs && Boolean(homeProj?.remote?.slug), (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "ph-remote-link",
-                    label: homeProj!.remote!.slug,
-                    icon: "external-link",
-                    variant: "ghost",
-                    size: "xs",
-                    onClick: (_e, c2) => {
-                      c2?.stop_propagation?.();
-                      if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url, c2);
-                    },
-                  })
-                )
-              )
-              .when(!compactXs && projPrCount > 0, (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "ph-hdr-prs",
-                    label: t("projectHome.openPrsCount", { n: projPrCount }),
-                    icon: "git-pull-request",
-                    variant: "ghost",
-                    size: "xs",
-                    onClick: (_e, c2) => {
-                      c2?.stop_propagation?.();
-                      openPrsDialog({ projectId: homeProj?.projectId || null });
-                    },
-                  })
-                )
-              )
-              .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
-          );
+          .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
       }
 
       if (!sp || !tab) {
@@ -1449,6 +1387,7 @@ export default class KeepHeader extends View {
                             tabStrip([
                               ...subChildren.map((ch, idx) => {
                                 const active = shownAddr === ch.address && fileStage.mode !== "file_full";
+                                const running = isSubAgentRunning(ch);
                                 return zedTab(
                                   h_flex()
                                     .relative()
@@ -1477,13 +1416,13 @@ export default class KeepHeader extends View {
                                     .child(
                                       zedIconBtn(c, {
                                         id: `hdr-subtab-${idx}-kill`,
-                                        icon: "x",
-                                        tip: t("subtabs.killTip"),
+                                        icon: running ? "stop" : "x",
+                                        tip: t(running ? "subtabs.killTip" : "subtabs.closeTip"),
                                         size: "sm",
                                         color: c.dim,
                                         confirmRequired: true,
                                         onClick: (_e, c2) => {
-                                          killChild(tab.id, ch.address);
+                                          stopSubAgent(tab.id, ch);
                                           c2?.notify?.();
                                         },
                                       })

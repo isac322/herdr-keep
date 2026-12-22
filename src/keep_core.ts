@@ -12063,11 +12063,9 @@ function workStageStackChildId(lTree?: Record<string, any> | null): "work-stage"
   return "active-tab";
 }
 
-/** Back to the terminal from Project home. The status bar returns first, so the terminal is never resized. */
+/** Back to the terminal from Project home. */
 function selectWorkStage(): void {
-  const tree = layout() as Record<string, any> | null;
-  if (findLayoutNode(tree?.root || tree, "statusbar")?.hidden) run("layout.show", { id: "statusbar" });
-  run("layout.select", { stack: "work-content", child: workStageStackChildId(tree) });
+  run("layout.select", { stack: "work-content", child: workStageStackChildId() });
 }
 
 export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean {
@@ -14059,6 +14057,26 @@ export async function killChild(
   return Boolean(await sendDaemonRpc((c) => c.killChild(rpcTabId, wireAddress, resolveDaemonTarget(machine))));
 }
 
+/** Working or waiting for the user: stopping it now loses its work. */
+export function isSubAgentRunning(child: Pick<ChildAgentView, "status">): boolean {
+  return child.status === "working" || child.status === "pending_approval" || child.status === "awaiting_input";
+}
+
+/** Closes a sub-agent's terminal, which ends the agent: asks first while it runs. */
+export function stopSubAgent(tabId: string, child: Pick<ChildAgentView, "address" | "status" | "name">): void {
+  if (!isSubAgentRunning(child)) {
+    void killChild(tabId, child.address);
+    return;
+  }
+  openConfirmDialog({
+    title: t("confirm.stopChildTitle"),
+    message: t("confirm.stopChildMsg", { title: child.name || child.address }),
+    confirmLabel: t("confirm.stopChildBtn"),
+    destructive: true,
+    action: { type: "stopChild", tabId, address: child.address },
+  });
+}
+
 export async function detachChild(
   tabId: string,
   address: string,
@@ -15035,12 +15053,6 @@ export function syncHostChrome(
     }
   }
 
-  // Project home has no status, so its page takes the bar's room, except while the bar holds the undo strip
-  // of a hidden sidebar. The bar is there whenever the terminal is on screen, so the terminal keeps its size.
-  const statusbarNode = findLayoutNode(lTree?.root || lTree, "statusbar");
-  const wantStatusbarHidden = homeOpen && !(isSidebarHidden() && toastMessage() !== null);
-  if (statusbarNode?.hidden && !wantStatusbarHidden) run("layout.show", { id: "statusbar" });
-
   // Neither sub-tabs nor banner ever toggles layout hidden/shown (preventing automatic PTY resizes / SIGWINCH).
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
@@ -15049,7 +15061,6 @@ export function syncHostChrome(
       run("layout.select", { stack: "work-content", child: desiredWorkChild });
     }
   }
-  if (statusbarNode && !statusbarNode.hidden && wantStatusbarHidden) run("layout.hide", { id: "statusbar" });
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
   const allSessions = Object.values(nextState.sessions || {});

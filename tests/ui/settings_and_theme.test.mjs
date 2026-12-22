@@ -195,7 +195,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         "keep-project-filter renders Korean"
       );
       assert.ok(
-        textStr(cmM).includes("스레드 고정") && textStr(cmM).includes("스레드 삭제"),
+        textStr(cmM).includes("고정") && textStr(cmM).includes("이름 변경") && textStr(cmM).includes("삭제"),
         "keep-context-menu renders Korean"
       );
       assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
@@ -584,7 +584,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-jump-ov-snoozePresets"),
           "24 (R3-1): All scope shows jump pill on snoozeCard"
         );
-        clickElement(b1SnzView.render(b1SnzCx), "set-scope-__local__");
+        b1SnzView.selectTargetScope("__local__", b1SnzCx);
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-lc-snooze-times"),
@@ -644,7 +644,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           settleDaysBefore,
           "undo restores preset values that were not edited afterwards"
         );
-        clickElement(lcFixView.render(lcFixCx), "set-scope-__local__");
+        lcFixView.selectTargetScope("__local__", lcFixCx);
         clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
         lcFixView._lcSel = "snztimes";
         assert.equal(
@@ -679,7 +679,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
           sessionHandoff: { ...core.DEFAULT_SESSION_HANDOFF, mode: "handoff_only" },
         });
-        clickElement(lcFixView.render(lcFixCx), "set-scope-__all__");
+        lcFixView.selectTargetScope(null, lcFixCx);
         const hoTree = lcFixView.render(lcFixCx);
         const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
         assert.ok(hoResetId, "System lists a machine that overrides sessionHandoff");
@@ -702,22 +702,24 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const { view: b2View, cx: b2Cx } = mountView("keep-settings", { tab: "automation" });
         await flushAsync();
         b2View._lcSel = "sleep";
-        const t2A = b2View.render(b2Cx);
-        const ids2A = collectIds(t2A);
+        clickElement(b2View.render(b2Cx), "set-scope-dd-btn");
+        const ids2A = collectIds(b2View.render(b2Cx));
         assert.ok(
-          ids2A.includes("set-scope-__all__") &&
-            ids2A.includes("set-scope-__local__") &&
-            ids2A.includes("set-scope-gpu-box"),
-          "24: 2-host shows inline All | Local | @gpu-box scope chips"
+          ids2A.includes("set-scope-dd-all") &&
+            ids2A.includes("set-scope-dd-local") &&
+            ids2A.includes("set-scope-dd-gpu-box"),
+          "24: the scope menu lists All | Local | @gpu-box"
         );
+        b2View.machineMenuOpen = false;
+        const t2A = b2View.render(b2Cx);
         clickElement(t2A, "set-mem-grace-plus");
         assert.equal(host.shared.get("keep.rpcOutbox").at(-1)?.params?.scope, "fleet", "24: All scope edit uses fleet");
 
-        clickElement(b2View.render(b2Cx), "set-scope-gpu-box");
+        b2View.selectTargetScope("gpu-box", b2Cx);
         clickElement(b2View.render(b2Cx), "set-mem-grace-plus");
         assert.equal(core.hasScopeOverride("gpu-box", "unloadGraceSeconds"), true);
 
-        clickElement(b2View.render(b2Cx), "set-scope-__all__");
+        b2View.selectTargetScope(null, b2Cx);
         const allJumpTree = b2View.render(b2Cx);
         assert.ok(
           collectIds(allJumpTree).includes("set-jump-ov-unloadGraceSeconds"),
@@ -749,7 +751,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const { view: b4View, cx: b4Cx } = mountView("keep-settings", { tab: "storage" });
         await flushAsync();
         const t4A = b4View.render(b4Cx);
-        assert.ok(collectIds(t4A).includes("set-scope-dd-btn"), "24: 4+ hosts switch to dropdown selector");
+        assert.ok(collectIds(t4A).includes("set-scope-dd-btn"), "24: 4+ hosts keep the scope menu");
         clickElement(t4A, "set-scope-dd-btn");
         const ddTree = b4View.render(b4Cx);
         assert.ok(collectIds(ddTree).includes("set-scope-dd-menu"), "24: clicking dropdown button opens host menu");
@@ -762,7 +764,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         // E2: System tab CLI agents includes 4th host without slice(0, 3) truncation & resets agentsLoaded on scope change
         b4View._tab = "system";
         const sys4Ids = collectIds(b4View.render(b4Cx));
-        assert.ok(sys4Ids.includes("set-ag-host-3"), "24 (E2): 4+ hosts keep 4th host selectable in Agents card");
+        assert.ok(sys4Ids.includes("set-ag-host-ml-box"), "24 (E2): 4+ hosts keep 4th host selectable in Agents card");
         b4View.agentsLoaded = true;
         b4View.selectTargetScope("arm-node", b4Cx);
         assert.equal(b4View.agentsLoaded, false, "24 (E2): changing target scope invalidates stale agent probe cache");
