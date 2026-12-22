@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
+import { createUiDriver, invokeHandler, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -172,6 +172,23 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal("border_b" in nodeProps(barUnfocused), false, "unfocused zedInputBar omits bottom focus border");
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
+
+        // A search icon belongs to the placeholder: in the box while it is empty, gone with text.
+        const searchBar = () =>
+          core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
+        const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
+        assert.equal(emptyRest.length, 1, "an empty search bar holds the icon and the input");
+        let focusCalls = 0;
+        let stopped = 0;
+        const realFocus = barInput.focus;
+        barInput.focus = () => focusCalls++;
+        invokeHandler(emptyIcon, "mousedown_left", {}, { ...barCx, stop_propagation: () => stopped++ });
+        barInput.focus = realFocus;
+        assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
+        assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
+        barInput.set_value("x");
+        assert.equal(nodeChildren(searchBar()).length, 1, "a search bar with text holds only the input");
+        barInput.set_value("");
 
         let notifyCount = 0;
         const focusCx = { ...makeCx(), notify: () => notifyCount++ };

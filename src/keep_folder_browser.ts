@@ -708,7 +708,7 @@ export class FolderBrowserController {
                 id: "fb-filter-wrap",
                 input: this.filterInput,
                 cx,
-                leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
+                placeholderIcon: "search",
                 trailing: this.filterQuery
                   ? zedIconBtn(c, {
                       id: "fb-filter-clear",

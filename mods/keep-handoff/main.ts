@@ -602,7 +602,7 @@ export default class KeepHandoff extends View {
         });
       };
 
-      return zedPopupFrame(c, {
+      const frame = zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: POPUP_WIDTH,
         focusHandle: this.handle,
@@ -1160,6 +1160,23 @@ export default class KeepHandoff extends View {
             })
           ),
       });
+      const columnH = this.liveProps().columnH;
+      if (!columnH) return frame;
+      // The popup covers the column over its trigger: the card sits at the bottom, and a press on
+      // the empty part above it closes the popup like a press anywhere else outside.
+      return v_flex()
+        .w_full()
+        .h(columnH)
+        .child(
+          zedInteractive(div().flex_1().w_full(), {
+            id: "ho-outside",
+            role: "button",
+            label: t("common.close"),
+            cursorPointer: false,
+            onClick: () => closePopupAction(this.liveProps(), "cancel"),
+          })
+        )
+        .child(frame.flex_none());
     }, this._scope);
   }
 }

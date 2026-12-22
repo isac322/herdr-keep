@@ -793,18 +793,21 @@ export function openPrsDialog(props: Record<string, any> = {}): string {
   });
 }
 
+/** The machine switcher in the status bar; its press and its popup must agree on this id to toggle. */
+export const HANDOFF_TRIGGER_ID = "hdr-handoff-btn";
+
 export function openHandoffPopup(
   pressState: { bounds?: any; suppressOpen?: boolean } | null | undefined,
   props: Record<string, any> = {},
   { fromShortcut = false }: { fromShortcut?: boolean } = {}
 ): boolean {
   return toggleAnchoredPopup({
-    triggerId: "hdr-handoff-btn",
+    triggerId: HANDOFF_TRIGGER_ID,
     pressState,
     fromShortcut,
     mod: "keep-handoff",
     width: 268,
-    align: "right",
+    side: "above",
     props,
   });
 }
@@ -941,6 +944,7 @@ export function toggleAnchoredPopup({
   mod,
   width = 280,
   align = "left",
+  side = "below",
   props = {},
 }: {
   triggerId: string;
@@ -950,6 +954,12 @@ export function toggleAnchoredPopup({
   mod: string;
   width?: number;
   align?: string;
+  /**
+   * "above" is for triggers at the window's bottom edge. The host only takes a popup's top left, so
+   * the popup spans the whole column over the trigger and the mod draws its card at the bottom of
+   * it. The mod sets that height itself, from `props().columnH`: the host gives it no definite one.
+   */
+  side?: "below" | "above";
   props?: Record<string, any>;
 }): boolean {
   const cur = shared("keep.activePopup") as Record<string, any> | null;
@@ -979,13 +989,21 @@ export function toggleAnchoredPopup({
   // (centered, under the header bar), as its own keyboard-opened palette and picker do. Any other
   // open without bounds came from a click, so the pointer is where the user is looking.
   const at = popupAnchor(pressState?.bounds, width, align);
+  const z = hostZoom();
+  const columnH = at && side === "above" ? Math.floor((pressState!.bounds.y - 4 * z - 8) / z) : null;
   const overlayId = openOverlay({
     mod,
     kind: "popup",
     frame: "none",
     width,
-    ...(at ? { at } : fromShortcut ? { at: "top", offset: UI.barH + 4 } : {}),
-    props: { ...props, triggerId },
+    ...(at && columnH != null
+      ? { at: { x: at.x, y: 8 }, height: columnH }
+      : at
+        ? { at }
+        : fromShortcut
+          ? { at: "top", offset: UI.barH + 4 }
+          : {}),
+    props: { ...props, triggerId, ...(columnH != null ? { columnH } : {}) },
   });
   markPopupOpened(triggerId, overlayId);
   return true;

@@ -917,7 +917,7 @@ export default class KeepNewProject extends View {
                   input: this.queryInput,
                   cx,
                   flex: true,
-                  leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
+                  placeholderIcon: "search",
                   trailing:
                     this.query.length > 0
                       ? zedIconBtn(c, {

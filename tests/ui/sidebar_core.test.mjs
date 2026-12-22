@@ -554,7 +554,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         !Object.hasOwn(nodeProps(unselTitle), "font_semibold"),
         "Unselected non-attention title avoids semibold"
       );
-      // Hover actions sit on the first line, clear of the title, and leave every piece of text in place.
+      // Hover actions end the first line, clear of the title. They replace the time and nothing else;
+      // a status that needs an answer stays, to their left.
       const busyItem = {
         ...unselectedItem,
         machine: "gpu-box",
@@ -567,6 +568,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         ["working", busyItem, "ra-pin-tb-unsel", { uxCompactShelfRows: false }],
         ["settled", { ...busyItem, settled: true }, "ra-unstl-tb-unsel", { uxCompactShelfRows: false }],
         ["snoozed", { ...busyItem, snoozedUntil: dormantUntil }, "ra-wake-tb-unsel", { uxCompactShelfRows: false }],
+        ["attn", { ...busyItem, badge: { id: "pending_approval" } }, "ra-pin-tb-unsel", {}],
       ];
       const prevViewW = view.viewW;
       const prevHovered = view.hoveredRow;
@@ -581,11 +583,15 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           };
           const rest = draw(null);
           const hovered = draw("tb-unsel");
-          assert.deepEqual(
-            drv.collectText(hovered),
-            drv.collectText(rest),
-            `${sec} card at ${width}px keeps its text on hover`
-          );
+          const hoveredText = drv.collectText(hovered);
+          const lost = drv.collectText(rest).filter((text) => !hoveredText.includes(text));
+          if (sec !== "attn") {
+            assert.equal(lost.length, 1, `${sec} card at ${width}px loses only its time on hover (lost: ${lost})`);
+          } else if (width === 240) {
+            assert.ok(collectIds(hovered).includes("ra-status-tb-unsel"), "narrow attn card keeps its status icon");
+          } else {
+            assert.deepEqual(lost, [], `attn card at ${width}px keeps its status on hover`);
+          }
           assert.ok(!collectIds(rest).includes(actionId), `${sec} card shows no actions at rest`);
           const { path } = findById(hovered, actionId);
           assert.ok(path.length > 0, `${sec} card shows its own actions`);
@@ -593,6 +599,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           assert.ok(
             !collectIds(firstLine).includes("ra-title-tb-unsel"),
             `${sec} card actions share the project line, not the title's`
+          );
+          assert.ok(
+            collectIds(nodeChildren(firstLine).at(-1)).includes(actionId),
+            `${sec} card at ${width}px ends its first line with the actions`
           );
         }
       }

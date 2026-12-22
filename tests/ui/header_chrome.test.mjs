@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeProps, walkTree } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -159,6 +159,37 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       assert.equal(host.overlays.length, preClick + 1);
       assert.equal(typeof host.overlays.at(-1).spec.at?.x, "number", "a clicked trigger still anchors to its bounds");
       core.closeActivePopup("action");
+      // The machine switcher sits at the window's bottom edge: its popup ends 4px above the button,
+      // starts at the button's left edge, and grows upward at any zoom.
+      const savedZoom = host.settings.zoom;
+      try {
+        for (const zoom of [1, 1.25]) {
+          host.settings.zoom = zoom;
+          const button = { x: 320, y: 840, width: 140, height: 20 };
+          core.openHandoffPopup({ bounds: button }, { tabId: "tb1" });
+          const { spec } = host.overlays.at(-1);
+          assert.equal(spec.mod, "keep-handoff");
+          assert.equal(spec.at.x, button.x, "the popup starts at the button's left edge");
+          const bottom = spec.at.y + spec.height * zoom;
+          const gap = button.y - bottom;
+          assert.ok(gap >= 4 * zoom && gap < 6 * zoom, `the popup ends just above the button (gap ${gap} at ${zoom})`);
+          const { view: hoView, cx: hoCx } = mountView("keep-handoff", { ...spec.props, overlay: "ov-ho-above" });
+          const column = hoView.render(hoCx);
+          assert.equal(nodeProps(column).h, spec.height, "the column takes the popup's full height");
+          assert.deepEqual(
+            nodeChildren(column).map((n) => nodeId(n)),
+            ["ho-outside", "keep-handoff-popup"],
+            "the card sits at the bottom of the column"
+          );
+          const closed = host.closedOverlays.length;
+          clickElement(column, "ho-outside");
+          assert.equal(host.closedOverlays.length, closed + 1, "a press above the card closes the popup");
+          hoView.close?.();
+          core.closeActivePopup("action");
+        }
+      } finally {
+        host.settings.zoom = savedZoom;
+      }
       // A click with no trigger bounds (a menu item opening a popup) still opens at the pointer.
       core.toggleAnchoredPopup({ triggerId: "cm-snooze", mod: "keep-snooze", width: core.UI.popupSnoozeW });
       assert.equal(host.overlays.at(-1).spec.at, undefined, "a clicked menu item keeps the host pointer placement");

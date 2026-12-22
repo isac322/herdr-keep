@@ -814,7 +814,7 @@ export default class KeepFiles extends View {
                         this.clearFilter(c2);
                       }
                     },
-                    leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
+                    placeholderIcon: "search",
                     trailing: this.filterQuery
                       ? zedIconBtn(c, {
                           id: "files-filter-clear",

@@ -685,7 +685,7 @@ export default class KeepArchive extends View {
               cx,
               flex: true,
               minW: 172,
-              leading: svg(I("search")).size(13).flex_none().text_color(c.muted),
+              placeholderIcon: "search",
               trailing: this.search.value()
                 ? zedIconBtn(c, {
                     id: "archive-search-clear",
