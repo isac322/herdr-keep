@@ -796,6 +796,15 @@ export default class KeepFiles extends View {
                       .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
                   )
                   .child(
+                    // Says why a file stands above the filter: it is what the main view shows.
+                    div()
+                      .flex_none()
+                      .whitespace_nowrap()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(t("files.openTag"))
+                  )
+                  .child(
                     h_flex()
                       .flex_none()
                       .gap(4)

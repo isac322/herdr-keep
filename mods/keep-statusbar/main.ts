@@ -26,6 +26,7 @@ import {
   localHostTooltip,
   middleTruncate,
   getActiveHandoffForTab,
+  buildShortcutMap,
   capturePopupTriggerPress,
   HANDOFF_TRIGGER_ID,
   openHandoffPopup,
@@ -173,7 +174,6 @@ export default class KeepStatusbar extends View {
             void handoffDismissBanner(tab.id);
           };
         } else if (bannerModel.kind === "snoozed") {
-          nBg = c.blockedSurface;
           nFg = c.blocked;
           nIcon = ACTION_ICON.snooze;
           const untilMs = typeof bmSess?.snoozedUntil === "number" ? bmSess.snoozedUntil : null;
@@ -191,7 +191,6 @@ export default class KeepStatusbar extends View {
             onClick: () => wakeThread(tab.id),
           });
         } else if (bannerModel.kind === "settled") {
-          nBg = c.raised;
           nFg = c.muted;
           nIcon = ACTION_ICON.settle;
           const age =
@@ -211,7 +210,7 @@ export default class KeepStatusbar extends View {
           actionBtn = zedBtn(c, {
             id: "sb-notice-unsettle",
             label: t("common.unsettle"),
-            variant: "ghost",
+            kbd: buildShortcutMap()("keep-header.toggle_settle") || null,
             size: "xs",
             onClick: () => unsettleThread(tab.id),
           });
@@ -221,11 +220,12 @@ export default class KeepStatusbar extends View {
           noticeEl = h_flex()
             .id("sb-notice")
             .h(UI.btnSmH)
-            .pl(7)
+            // Beside a button the text has no fill, so only the button looks like one.
+            .pl(actionBtn ? 0 : 7)
             .pr(actionBtn ? 0 : onDismiss ? 3 : 7)
             .gap(5)
             .items_center()
-            .bg(nBg)
+            .bg(actionBtn ? "#00000000" : nBg)
             .rounded(0)
             .child(svg(I(nIcon)).size(UI.iconXs).flex_none().text_color(nFg))
             .child(
@@ -237,7 +237,7 @@ export default class KeepStatusbar extends View {
                 maxW: 260,
               })
             )
-            .when(Boolean(actionBtn), (el) => el.child(actionBtn!))
+            .when(Boolean(actionBtn), (el) => el.child(div().flex_none().ml(5).child(actionBtn!)))
             .when(Boolean(onDismiss), (el) =>
               el.child(
                 zedIconBtn(c, {
@@ -361,9 +361,12 @@ export default class KeepStatusbar extends View {
                     .gap(5)
                     .flex_none()
                     .items_center()
-                    .text_color(switchOpen ? c.accentText : c.muted)
-                    .hover((sh) => sh.bg(c.hover).text_color(c.accentText))
-                    .tooltip(t("statusbar.switchMachineTip", { host: hostTip || hostName }))
+                    .text_color(c.muted)
+                    .bg(switchOpen ? c.hover : "#00000000")
+                    .hover((sh) => sh.bg(c.hover))
+                    .when(!switchOpen, (el) =>
+                      el.tooltip(t("statusbar.switchMachineTip", { host: hostTip || hostName }))
+                    )
                     .child(
                       svg(I(machineIcon(sp.machine)))
                         .size(UI.iconXs)
@@ -380,10 +383,14 @@ export default class KeepStatusbar extends View {
                       })
                     )
                     .when(!activeHo, (el) =>
-                      // No color of its own: hover and open state set it.
                       el
                         .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).child(t("statusbar.switchMachine")))
-                        .child(svg(I("chevron-down")).size(UI.iconXs).flex_none().text_color(c.dim))
+                        .child(
+                          svg(I(switchOpen ? "chevron-up" : "chevron-down"))
+                            .size(UI.iconXs)
+                            .flex_none()
+                            .text_color(c.dim)
+                        )
                     ),
                   {
                     id: "sb-machine-btn",

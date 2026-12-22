@@ -646,18 +646,22 @@ export function zedScrollRegion(
 
 /**
  * The thumb of the scroll area named `id`, which lies in the same `relative` box. The host draws it
- * 6px wide and 4px off the edge; this box cuts it to 4px, inside the 12px inset and off the content.
+ * 6px wide and 4px off the edge; this box moves it 3px outward and cuts it to 4px, so 7px of the
+ * 12px inset stay clear beside the content.
  */
-export function zedScrollThumb(id: string, axis: "vertical" | "horizontal" = "vertical", ownBox = false): Element {
-  const bar = (axis === "vertical" ? Scrollbar.vertical(id) : Scrollbar.horizontal(id)).mode("always").size_full();
+export function zedScrollThumb(id: string, axis: "vertical" | "horizontal" = "vertical"): Element {
+  const vertical = axis === "vertical";
+  // Drawn from its own box: from the area's bounds the thumb would not move with `track`.
+  const bar = (vertical ? Scrollbar.vertical(id) : Scrollbar.horizontal(id)).mode("always").viewport_from_layout();
+  const track = div().absolute().child(bar.size_full());
   const box = div()
     .absolute()
     .right(0)
     .bottom(0)
     .overflow_hidden()
     .opacity(0.6)
-    .child(ownBox ? bar.viewport_from_layout() : bar);
-  return axis === "vertical" ? box.top(0).w(8) : box.left(0).h(8);
+    .child(vertical ? track.top(0).bottom(0).right(-3).w(8) : track.left(0).right(0).bottom(-3).h(8));
+  return vertical ? box.top(0).w(5) : box.left(0).h(5);
 }
 
 /** What a scroll area showed when it was drawn. */
@@ -923,10 +927,12 @@ export const UI = {
   statusH: 32,
   /** Left and right inset of the sidebar, panels, menus and dialogs. */
   inset: 12,
-  /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill
-   *  heads, feet and toasts; notices and the dormant bar inset 24px buttons. */
+  /** Overlay bars: dialog head, bands, toast, undo strip, banner, dormant bar. Flush actions fill
+   *  heads and toasts; notices and the dormant bar inset 24px buttons. */
   dlgHeadH: 32,
   dlgFootH: 32,
+  /** Foot of a dialog or popup: 28px buttons with 8px above and below. */
+  dlgActionH: 44,
   sectionHeadH: 28,
   /** Controls inside rows: segments, steppers, inline inputs. */
   ctlH: 28,
@@ -1901,7 +1907,7 @@ export function C(): ThemePalette {
   const popover = resolveColor(tTok.popover, surface, isDark ? "#141821" : "#ffffff");
   const raised = resolveColor(tTok.raised, surface, isDark ? "#1f2634" : "#e6eaf1");
   const hover = resolveColor(tTok.hover, surface, isDark ? "#252d3c" : "#dde3ed");
-  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#d5e2f7");
+  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#c8d9f6");
   const rawBorder: Color =
     typeof tTok.border === "string" && tTok.border.startsWith("#")
       ? (tTok.border as Color)
@@ -2498,8 +2504,8 @@ export function zedVirtualList({
     .relative()
     .size_full()
     .child(listEl as Element)
-    .child(zedScrollThumb(id, "vertical", true));
-  if (scrollX) view = view.child(zedScrollThumb(id, "horizontal", true));
+    .child(zedScrollThumb(id, "vertical"));
+  if (scrollX) view = view.child(zedScrollThumb(id, "horizontal"));
   return view;
 }
 
@@ -2715,6 +2721,7 @@ export function zedIconBtn(
     iconSize,
     quiet = false,
     disabled = false,
+    open = false,
     confirmRequired = false,
     allow,
   }: {
@@ -2737,6 +2744,8 @@ export function zedIconBtn(
     iconSize?: number;
     quiet?: boolean;
     disabled?: boolean;
+    /** Its popup is open: the hover fill stays and the tooltip does not cover the popup. */
+    open?: boolean;
     confirmRequired?: boolean;
     allow?: UiAllowFn<any>;
   }
@@ -2755,15 +2764,15 @@ export function zedIconBtn(
   });
   const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
   const glyph = iconSize ?? (typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon);
-  const fg = disabled ? c.disabled : active ? activeColor || c.fg : color || c.muted;
-  const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
+  const fg = disabled ? c.disabled : active ? activeColor || c.fg : open ? c.fg : color || c.muted;
   const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
+  const idleBg: Color = open ? hovBg : active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
     .when(active && Boolean(activeUnderline), (x) => x.child(edgeLine("bottom", activeUnderline!)))
-    .opacity(quiet && !active && !disabled ? 0.72 : 1)
+    .opacity(quiet && !active && !open && !disabled ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
@@ -2785,7 +2794,7 @@ export function zedIconBtn(
     .child(svg(I(icon)).w(glyph).h(glyph).text_color(fg));
   if (id) el = el.id(id);
   el = flush ? el.w(box || 38).h_full() : el.w(box).h(box);
-  if (tip) el = el.tooltip(tip);
+  if (tip && !open) el = el.tooltip(tip);
   if (disabled || !onClick) return el;
   return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
 }
@@ -2806,6 +2815,7 @@ export function zedBtn(
     onMouseDown = null,
     tooltip = null,
     disabled = false,
+    open = false,
     busy = false,
     confirmRequired,
     allow,
@@ -2824,6 +2834,8 @@ export function zedBtn(
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     tooltip?: string | null;
     disabled?: boolean;
+    /** Its popup is open: the hover fill stays and the tooltip does not cover the popup. */
+    open?: boolean;
     /** Its action is running: not clickable, but it keeps its look and shows a spinner. */
     busy?: boolean;
     confirmRequired?: boolean;
@@ -2862,6 +2874,8 @@ export function zedBtn(
   if (disabled && !busy) {
     bg = "#00000000";
     fg = c.disabled;
+  } else if (open) {
+    bg = hovBg;
   }
 
   const prim = mountPrimitive(id, createAction, {
@@ -2884,7 +2898,7 @@ export function zedBtn(
   el = flush ? el.h_full() : el.h(h);
   if (minW != null) el = el.min_w(minW);
   if (maxW != null) el = el.flex_initial().min_w(0).max_w(maxW);
-  if (tooltip) el = el.tooltip(tooltip);
+  if (tooltip && !open) el = el.tooltip(tooltip);
 
   if (!inactive) {
     el = el
@@ -3042,6 +3056,7 @@ export function zedMenuRow(
     trailing = null,
     cursor = false,
     current = false,
+    selectable = false,
     disabled = false,
     readOnly = false,
     danger = false,
@@ -3062,6 +3077,8 @@ export function zedMenuRow(
     trailing?: string | number | Element | null;
     cursor?: boolean;
     current?: boolean;
+    /** The menu has a current value: every row keeps the check's place, so trailing text shares one edge. */
+    selectable?: boolean;
     disabled?: boolean;
     /** States a fact and takes no press, unlike an option that is off (`disabled`). */
     readOnly?: boolean;
@@ -3101,6 +3118,7 @@ export function zedMenuRow(
   if (typeof trailing === "string" || typeof trailing === "number") {
     if (trailing !== "") row = row.child(zedKbd(c, String(trailing), disabled ? c.disabled : c.dim));
     if (check) row = row.child(check);
+    else if (selectable) row = row.child(div().w(UI.iconSm).flex_none());
   } else {
     // Row buttons keep the right inset, with or without the check.
     if (check) row = row.child(check);
@@ -3135,9 +3153,9 @@ export function zedMenuSep(c: ThemePalette): Element {
   return div().w_full().flex_none().my(2).border_t(1).border_color(c.ruleOnPopover);
 }
 
-/** Vertical divider between groups in a bar. */
-export function zedVRule(c: ThemePalette, { mx = 4 }: { mx?: number } = {}): Element {
-  return div().h(16).flex_none().mx(mx).border_l(1).border_color(c.border);
+/** Vertical divider between groups in a bar. Inside a tonal field it needs `c.borderStrong` to show. */
+export function zedVRule(c: ThemePalette, { mx = 4, color = c.border }: { mx?: number; color?: Color } = {}): Element {
+  return div().h(16).flex_none().mx(mx).border_l(1).border_color(color);
 }
 
 /** Next index for Up, Down, Home and End in a list that wraps, or null for any other key. */
@@ -3192,16 +3210,12 @@ export function zedInputField(
   } = {}
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const bg: Color = invalid ? c.errorSurface : !quiet ? c.popover : isFocused ? c.inputBg : "#00000000";
-  // A standing field is a hole with a 1px border that takes the focus or error color, unlike the
-  // `raised` fill of things you press; a quiet field sits in its surface and only marks focus with
-  // a bottom line, whose space it always keeps.
-  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.borderStrong;
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  // The bottom line marks focus or an error; its space is always kept, so the text never moves.
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
-    .when(!noFocusBorder && !quiet, (x) => x.border_1().border_color(edge))
-    .when(!noFocusBorder && quiet, (x) =>
+    .when(!noFocusBorder, (x) =>
       x.border_b(2).border_color(invalid ? c.error : isFocused ? c.focusBorder : "#00000000")
     )
     .text_size(textSize)
@@ -3230,7 +3244,6 @@ export function zedInputBar(
     flush = false,
     px = null,
     gap = null,
-    boxed = null,
     flex = false,
     minW = null,
     maxW = null,
@@ -3256,8 +3269,6 @@ export function zedInputBar(
     flush?: boolean;
     px?: number | null;
     gap?: number | null;
-    /** A 1px border that takes the focus color, instead of the bottom focus line. */
-    boxed?: boolean | null;
     flex?: boolean;
     minW?: number | null;
     maxW?: number | null;
@@ -3279,11 +3290,7 @@ export function zedInputBar(
   const isFocused = focused ?? isInputFocused(input, cx);
   const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
-  // A standing bar looks like a standing field; a flush bar (it fills a header) and a quiet one
-  // draw a bottom focus line over their edge.
-  const hasBox = boxed ?? (!flush && !quiet);
-  const bg: Color = invalid ? c.errorSurface : hasBox ? c.popover : quiet && !isFocused ? "#00000000" : c.inputBg;
-  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.borderStrong;
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -3292,7 +3299,6 @@ export function zedInputBar(
     .px(padX)
     .gap(itemGap)
     .bg(bg)
-    .when(hasBox, (x) => x.border_1().border_color(edge))
     .when(Boolean(hoverBg && !isFocused && !invalid), (x) => x.hover((sh) => sh.bg(hoverBg!)))
     .items_center();
   if (id) wrap = wrap.id(id);
@@ -3317,7 +3323,7 @@ export function zedInputBar(
         .h_full()
         .items_center()
         .cursor_text()
-        .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
+        .when(flush, (x) => x.pl(inputPadX ?? 8).pr(8))
         .on_mouse_down("left", (_e, c2) => {
           // A focusable ancestor would take the focus back as the press bubbles.
           c2.stop_propagation();
@@ -3337,7 +3343,7 @@ export function zedInputBar(
   for (const item of trailList) {
     if (item) wrap = wrap.child(item);
   }
-  if (!hasBox && (invalid || isFocused)) wrap = wrap.child(edgeLine("bottom", invalid ? c.error : c.focusBorder));
+  if (invalid || isFocused) wrap = wrap.child(edgeLine("bottom", invalid ? c.error : c.focusBorder));
   return wrap;
 }
 
@@ -3393,7 +3399,6 @@ export function zedSearchBar(
     h: compact ? UI.btnSmH : UI.inputH,
     px: UI.inset,
     gap: 8,
-    boxed: false,
     flex,
     minW,
     maxW,
@@ -3415,6 +3420,11 @@ export function zedSearchBar(
       onClick: (_ev, c2) => clear(c2),
     })
   );
+}
+
+/** The Hangul fallback font sits 1px lower in its line than the Latin text beside it. */
+export function raiseHangul(el: Element, text: string): Element {
+  return /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/.test(text) ? el.relative().top(-1) : el;
 }
 
 export function zedPill(
@@ -3514,9 +3524,10 @@ export function zedPill(
     el = el.child(iconEl);
   }
   if (maxW != null) {
-    return el.child(flexTruncateText(label, { size: fs, color: toneStyle.fg, weight: fontWeight, flex: false, maxW }));
+    const cut = flexTruncateText(label, { size: fs, color: toneStyle.fg, weight: fontWeight, flex: false, maxW });
+    return el.child(raiseHangul(cut, label));
   }
-  const textEl = div().text_size(fs).text_color(toneStyle.fg).child(label);
+  const textEl = raiseHangul(div().text_size(fs).text_color(toneStyle.fg).child(label), label);
   return el.child(fontWeight === "semibold" ? textEl.font_semibold() : textEl.font_medium());
 }
 
@@ -3759,7 +3770,8 @@ export function renderHostPill(
 }
 
 export function zedKbd(c: ThemePalette, text: string, color: Color = c.dim): Element {
-  return div().flex_none().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(color).child(text);
+  const el = div().flex_none().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(color).child(text);
+  return raiseHangul(el, text);
 }
 
 /**
@@ -3792,17 +3804,30 @@ export function zedSectionHead(
   }
 ): Element {
   const folds = Boolean(onToggle && id);
-  let el = h_flex().flex_none().w_full().min_w(0).h(UI.sectionHeadH).px(UI.inset).gap(6).items_center();
+  let el = h_flex()
+    .flex_none()
+    .w_full()
+    .min_w(0)
+    .h(UI.sectionHeadH)
+    .px(UI.inset)
+    .gap(folds ? 8 : 6)
+    .items_center();
   if (bg) el = el.bg(bg);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (folds) {
     el = el
       .hover((sh) => sh.bg(c.hover))
       .child(
-        svg(I(expanded ? "chevron-down" : "chevron-right"))
-          .size(UI.iconSm)
+        // As wide as a row's icon, so the label starts where the row names do.
+        h_flex()
+          .w(UI.icon)
           .flex_none()
-          .text_color(c.dim)
+          .justify_center()
+          .child(
+            svg(I(expanded ? "chevron-down" : "chevron-right"))
+              .size(UI.iconSm)
+              .text_color(c.dim)
+          )
       );
   }
   let title = h_flex()
@@ -4006,12 +4031,11 @@ export function zedDlgFoot(
     .flex_none()
     .w_full()
     .min_w(0)
-    .h(UI.dlgFootH)
-    .pl(12)
-    .pr(0)
+    .h(UI.dlgActionH)
+    .px(UI.inset)
     .border_t(1)
     .border_color(c.ruleOnPopover)
-    .items_stretch()
+    .items_center()
     .justify_between()
     .gap(8)
     .child(
@@ -4022,7 +4046,7 @@ export function zedDlgFoot(
         .items_center()
         .when(Boolean(leftEl), (el) => el.child(leftEl!))
     )
-    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().h_full().gap(0).items_stretch().child(rightEl!)));
+    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().child(rightEl!)));
 }
 
 /**
@@ -4101,14 +4125,13 @@ export function zedConfirm(
     .child(
       zedDlgFoot(c, {
         rightEl: h_flex()
-          .h_full()
+          .gap(8)
           .items_center()
           .child(
             zedBtn(c, {
               id: `${idPrefix}-cancel`,
               label: cancelLabel || t("common.cancel"),
               variant: "ghost",
-              flush: true,
               minW: 64,
               disabled: busy,
               onClick: cancel,
@@ -4120,7 +4143,6 @@ export function zedConfirm(
                 id: `${idPrefix}-secondary`,
                 label: secondary!.label,
                 variant: secondary!.variant || "default",
-                flush: true,
                 minW: 64,
                 disabled: busy,
                 onClick: (_ev, cx) => secondary!.onClick(cx),
@@ -4133,7 +4155,6 @@ export function zedConfirm(
               label: confirmLabel,
               kbd: busy ? null : "↵",
               variant: destructive ? "danger" : "primary",
-              flush: true,
               minW: 64,
               disabled: busy,
               confirmRequired: destructive,

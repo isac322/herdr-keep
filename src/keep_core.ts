@@ -213,6 +213,7 @@ import {
   createPlaceholderSync,
   editorSyntaxColors,
   zedKbd,
+  raiseHangul,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -395,6 +396,7 @@ export {
   createPlaceholderSync,
   editorSyntaxColors,
   zedKbd,
+  raiseHangul,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -1549,6 +1551,7 @@ export function renderAgentMenu(
     zedMenuRow(c, {
       id: `${idPrefix}-${a.id}`,
       label: a.name,
+      selectable: true,
       icon: renderAgentIcon(a, UI.icon, { c }),
       trailing: shortcut(a.id),
       cursor: cursor === a.id,
@@ -2473,9 +2476,8 @@ export function renderThreadStatus(
   let el = h_flex().h(20).flex_none().gap(4).items_center().child(iconEl);
   if (id && tooltip) el = el.id(id).tooltip(tooltip);
   if (!label) return el;
-  return el.child(
-    div().text_size(UI.fsMeta).line_height(UI.metaLine).font_medium().text_color(labelColor).child(label)
-  );
+  const text = div().text_size(UI.fsMeta).line_height(UI.metaLine).font_medium().text_color(labelColor).child(label);
+  return el.child(raiseHangul(text, label));
 }
 
 /** How long a thread has been working, as every list says it. */
@@ -12061,6 +12063,13 @@ function workStageStackChildId(lTree?: Record<string, any> | null): "work-stage"
   return "active-tab";
 }
 
+/** Back to the terminal from Project home. The status bar returns first, so the terminal is never resized. */
+function selectWorkStage(): void {
+  const tree = layout() as Record<string, any> | null;
+  if (findLayoutNode(tree?.root || tree, "statusbar")?.hidden) run("layout.show", { id: "statusbar" });
+  run("layout.select", { stack: "work-content", child: workStageStackChildId(tree) });
+}
+
 export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean {
   const curUi = getUi();
   if (!curUi.projectHomeKey) return false;
@@ -12071,7 +12080,7 @@ export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean 
     projectHomeBindingKey: null,
     projectHomePrevTabId: null,
   });
-  run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+  selectWorkStage();
   if (opts.restorePrev !== false && prevTab) {
     const isLivePrev = spaces().some(
       (sp: any) => Array.isArray(sp?.tabs) && sp.tabs.some((tb: any) => tb?.id === prevTab)
@@ -14612,7 +14621,7 @@ export function selectThread(tabId: string): void {
   if (st.ui?.projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+    selectWorkStage();
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });
@@ -15026,6 +15035,12 @@ export function syncHostChrome(
     }
   }
 
+  // Project home has no status, so its page takes the bar's room, except while the bar holds the undo strip
+  // of a hidden sidebar. The bar is there whenever the terminal is on screen, so the terminal keeps its size.
+  const statusbarNode = findLayoutNode(lTree?.root || lTree, "statusbar");
+  const wantStatusbarHidden = homeOpen && !(isSidebarHidden() && toastMessage() !== null);
+  if (statusbarNode?.hidden && !wantStatusbarHidden) run("layout.show", { id: "statusbar" });
+
   // Neither sub-tabs nor banner ever toggles layout hidden/shown (preventing automatic PTY resizes / SIGWINCH).
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
@@ -15034,6 +15049,7 @@ export function syncHostChrome(
       run("layout.select", { stack: "work-content", child: desiredWorkChild });
     }
   }
+  if (statusbarNode && !statusbarNode.hidden && wantStatusbarHidden) run("layout.hide", { id: "statusbar" });
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
   const allSessions = Object.values(nextState.sessions || {});
@@ -15410,16 +15426,13 @@ export function renderKeepLayoutRequiredDialog(
       .child(
         zedDlgFoot(c, {
           rightEl: h_flex()
-            .h_full()
-            .p(0)
-            .gap(0)
+            .gap(8)
             .items_center()
             .child(
               zedBtn(c, {
                 id: `${id}-cancel`,
                 label: t("common.cancel"),
                 variant: "ghost",
-                flush: true,
                 minW: 64,
                 onClick: onClose,
               })
@@ -15429,7 +15442,6 @@ export function renderKeepLayoutRequiredDialog(
                 zedBtn(c, {
                   id: `${id}-look`,
                   label: t("keepLayoutRequired.openLookSettingsBtn"),
-                  flush: true,
                   minW: 64,
                   onClick: openLookSettings,
                 })
@@ -15441,7 +15453,6 @@ export function renderKeepLayoutRequiredDialog(
                 label: primaryLabel,
                 kbd: "↵",
                 variant: "primary",
-                flush: true,
                 minW: 64,
                 onClick: recoverLayout,
               })
@@ -15903,7 +15914,7 @@ export async function createNewThread({
   if (getUi().projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
+    selectWorkStage();
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });

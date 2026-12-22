@@ -58,7 +58,7 @@ import type { SessionView, ThemePalette, ViewScope } from "../../src/keep_types.
 
 type SortMode = "recent" | "project";
 
-const MIN_H = 280;
+const MIN_H = 220;
 const MAX_H = 720;
 
 type ArchiveRow = {
@@ -433,14 +433,13 @@ export default class KeepArchive extends View {
       leftEl: n > 0 || visible.length > 0 ? this.renderSelectAll(c, n, visible) : null,
       rightEl: n
         ? h_flex()
-            .h_full()
+            .gap(8)
             .child(
               zedBtn(c, {
                 id: "archive-bulk-restore",
                 label: t("archive.restoreSelected", { n }),
                 tooltip: t("archive.restoreSelected", { n }),
                 icon: ACTION_ICON.restore,
-                flush: true,
                 minW: 64,
                 disabled: this.busy,
                 onClick: (_ev, cx) => this.restore(picked, cx),
@@ -453,7 +452,6 @@ export default class KeepArchive extends View {
                 tooltip: t("archive.deleteSelected", { n }),
                 icon: ACTION_ICON.delete,
                 variant: "danger",
-                flush: true,
                 minW: 64,
                 confirmRequired: false,
                 disabled: this.busy,
@@ -488,7 +486,7 @@ export default class KeepArchive extends View {
     this.checkWorktrees(rows);
     if (!this.openH) {
       const toolbarH = UI.inputH + 16 + 1;
-      const fit = UI.dlgHeadH + toolbarH + rows.length * UI.listRowH + UI.menuPadY * 2 + UI.dlgFootH + 2;
+      const fit = UI.dlgHeadH + toolbarH + rows.length * UI.listRowH + UI.menuPadY * 2 + UI.dlgActionH + 2;
       this.openH = Math.min(MAX_H, Math.max(MIN_H, fit));
     }
     const q = this.search.value().trim();
@@ -600,7 +598,7 @@ export default class KeepArchive extends View {
             .absolute()
             .left(0)
             .right(0)
-            .bottom(UI.dlgFootH + 8)
+            .bottom(UI.dlgActionH + 8)
             .px(UI.inset)
             .flex()
             .justify_center()

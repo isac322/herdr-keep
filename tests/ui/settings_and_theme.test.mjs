@@ -679,7 +679,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         core.updateScopeSettings(core.LOCAL_SCOPE_ID, {
           sessionHandoff: { ...core.DEFAULT_SESSION_HANDOFF, mode: "handoff_only" },
         });
-        clickElement(lcFixView.render(lcFixCx), "set-ho-scope-sel-__all__");
+        clickElement(lcFixView.render(lcFixCx), "set-scope-__all__");
         const hoTree = lcFixView.render(lcFixCx);
         const hoResetId = collectIds(hoTree).find((id) => id.startsWith("set-ho-ov-reset-"));
         assert.ok(hoResetId, "System lists a machine that overrides sessionHandoff");

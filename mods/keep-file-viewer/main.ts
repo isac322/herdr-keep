@@ -1530,6 +1530,7 @@ export default class KeepFileViewer extends View {
         spFolder && activeTab.path.startsWith(`${spFolder}/`)
           ? activeTab.path.slice(spFolder.length + 1)
           : activeTab.path;
+      const nameAt = Math.max(relDisplayPath.lastIndexOf("/"), relDisplayPath.lastIndexOf("\\")) + 1;
 
       // 2. Second-row File Toolbar (path breadcrumb + find / md / wrap / compare / split-axis)
       const toolbarEl = h_flex()
@@ -1548,7 +1549,7 @@ export default class KeepFileViewer extends View {
           h_flex()
             .flex_1()
             .min_w(0)
-            .gap(6)
+            .gap(8)
             .items_center()
             .when(showHostPill, (el) =>
               el.child(
@@ -1564,12 +1565,19 @@ export default class KeepFileViewer extends View {
               h_flex()
                 .flex_1()
                 .min_w(0)
+                .overflow_hidden()
                 .tooltip(`${activeTab.path}${activeMetaPlace}`)
+                // The folder gives way first; the file name stays whole.
+                .child(flexTruncateText(relDisplayPath.slice(0, nameAt), { size: UI.fsSub, color: c.dim, flex: false }))
                 .child(
-                  flexTruncateText(
-                    `${relDisplayPath}${activeMetaPlace}${this.primaryDoc.truncated ? ` (${t("files.truncatedSuffix")})` : ""}`,
-                    { size: UI.fsSub, color: this.primaryDoc.truncated ? c.blocked : c.muted }
-                  )
+                  div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(UI.fsSub)
+                    .text_color(this.primaryDoc.truncated ? c.blocked : c.fg)
+                    .child(
+                      `${relDisplayPath.slice(nameAt)}${activeMetaPlace}${this.primaryDoc.truncated ? ` (${t("files.truncatedSuffix")})` : ""}`
+                    )
                 )
             )
         )
@@ -1771,6 +1779,8 @@ export default class KeepFileViewer extends View {
           .child(zedEmpty(c, { id: paneId, title: doc.error || t("files.loadingFile") }));
       };
 
+      const popup = shared("keep.activePopup") as Record<string, any> | null;
+      const pickerOpen = Boolean(popup?.open) && popup?.triggerId === `fv-sec-picker-trigger-${mySlot}`;
       const primaryMdActive = this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered;
       const contentEl = fileStage.splitCompare
         ? h_flex()
@@ -1827,6 +1837,7 @@ export default class KeepFileViewer extends View {
                           .px(6)
                           .gap(6)
                           .items_center()
+                          .when(pickerOpen, (el) => el.bg(c.hover))
                           .hover((sh) => sh.bg(c.hover))
                           .tooltip(t("files.comparePickSecond"))
                           .child(
@@ -1836,7 +1847,12 @@ export default class KeepFileViewer extends View {
                               color: c.fg,
                             })
                           )
-                          .child(svg(I("chevron-down")).size(UI.iconSm).flex_none().text_color(c.dim)),
+                          .child(
+                            svg(I(pickerOpen ? "chevron-up" : "chevron-down"))
+                              .size(UI.iconSm)
+                              .flex_none()
+                              .text_color(c.dim)
+                          ),
                         {
                           id: `fv-sec-picker-trigger-${mySlot}`,
                           role: "button",

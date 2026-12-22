@@ -83,7 +83,8 @@ import {
   copyToClipboard,
   zedIconBtn,
   zedBtn,
-  zedInputField,
+  zedInputBar,
+  zedVRule,
   zedSearchBar,
   zedSectionHead,
   zedEmpty,
@@ -584,12 +585,13 @@ function lcPresetPills(v: LcVals) {
         : t("settings.lcPillSettleOff");
   const sleep = v.unloadSettled ? t("settings.lcPillSleepSecs", { n: v.grace }) : t("settings.lcPillSleepOff");
   const rules = lcCleanupOn(v);
-  const [act, icon] =
+  const act = t(
     v.action === "archive_thread"
-      ? [t("settings.lcActArchive"), LC_NODE_META.arc.icon]
+      ? "settings.lcActArchive"
       : v.action === "worktree_only"
-        ? [t("settings.lcActWorktree"), LC_NODE_META.wt.icon]
-        : [t("settings.lcActDelete"), LC_NODE_META.del.icon];
+        ? "settings.lcActWorktree"
+        : "settings.lcActDelete"
+  );
   const gone = rules
     ? v.wcSettledDays != null
       ? t("settings.lcPillGoneDays", { n: v.wcSettledDays, act })
@@ -597,31 +599,44 @@ function lcPresetPills(v: LcVals) {
     : t("settings.lcPillGoneOff");
   return [
     {
-      icon: LC_NODE_META.set.icon,
-      label:
-        v.settleDays != null
-          ? t("settings.lcValDays", { n: v.settleDays })
-          : v.settleOnMerge
-            ? "PR"
-            : t("settings.lcOff"),
+      label: t("settings.lcPillSettleShort", {
+        value:
+          v.settleDays != null
+            ? t("settings.lcValDays", { n: v.settleDays })
+            : v.settleOnMerge
+              ? "PR"
+              : t("settings.lcValOff"),
+      }),
       tooltip: settle,
     },
     {
-      icon: LC_NODE_META.slp.icon,
-      label: v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : t("settings.lcOff"),
+      label: t("settings.lcPillSleepShort", {
+        value: v.unloadSettled ? t("settings.lcSecs", { n: v.grace }) : t("settings.lcValOff"),
+      }),
       tooltip: sleep,
     },
     {
-      icon: rules ? icon : "hard-drive",
+      // This pill speaks of threads; a rule that only removes worktrees keeps them.
       label:
-        rules && v.wcSettledDays != null
-          ? t("settings.lcValDays", { n: v.wcSettledDays })
-          : rules
-            ? t("settings.lcOn")
-            : t("settings.lcValKept"),
+        !rules || v.action === "worktree_only"
+          ? t("settings.lcPillThreadsKept")
+          : v.wcSettledDays != null
+            ? t("settings.lcPillGoneShort", { act: lcCleanupName(v.action), n: v.wcSettledDays })
+            : lcCleanupName(v.action),
       tooltip: gone,
     },
   ];
+}
+
+/** What happens to worktrees, beside the pills that speak of threads. */
+function lcWorktreeLine(v: LcVals): string {
+  const cleanup = lcCleanupOn(v);
+  const del = v.wcOn && v.wcOnDelete;
+  const close = v.wcOn && v.wcOnClose;
+  // Archive and delete are both cleanup, so a cleanup rule covers the delete trigger in this short line.
+  if (cleanup) return t(close ? "settings.lcWtOnCleanupOrClose" : "settings.lcWtOnCleanup");
+  if (del) return t(close ? "settings.lcWtOnDeleteOrClose" : "settings.lcWtOnDelete");
+  return t(close ? "settings.lcWtOnClose" : "settings.lcWtKept");
 }
 
 // The worktree "settled for" steppers can show "0 days (now)", wider than the default value well.
@@ -1193,8 +1208,6 @@ export default class KeepSettings extends View {
   _lcTWKey!: string;
   /** One-shot enter transitions armed by `kickEnter` (true for the first frame only). */
   _enter!: Record<string, boolean>;
-  /** System tab: the machine scope the machine-switch card edits (null = Fleet Common). */
-  _hoScope!: string | null;
   lcDetailScroll!: ScrollHandle | null;
   /** Settings search: the always-visible field in the dialog head and its result list. */
   searchInput!: InputState;
@@ -1368,7 +1381,6 @@ export default class KeepSettings extends View {
     this._lcTW = {};
     this._lcTWKey = "";
     this._enter = {};
-    this._hoScope = null;
     this.lcDetailScroll = ScrollHandle.new();
     this.searchInput = this.mkSearchInput();
     this._syncPlaceholders = createPlaceholderSync(this._scope, [
@@ -1846,7 +1858,7 @@ export default class KeepSettings extends View {
     if (collapse && !(id in this._open)) this._open[id] = collapse.initial;
     const open = !collapse || this._open[id];
     if (collapse && !open) subtitle = collapse.summary;
-    let head = h_flex().w_full().px(12).py(10).items_center().justify_between().gap(10);
+    let head = h_flex().w_full().min_h(44).px(12).py(8).items_center().justify_between().gap(10);
     if (collapse) {
       head = zedDisclosureHeader(
         head.hover((sh) => sh.bg(c.hover)),
@@ -2081,6 +2093,11 @@ export default class KeepSettings extends View {
     return this.getMachinesForScopeUi().length > 1 || hasScopeOverride(LOCAL_SCOPE_ID);
   }
 
+  /** Says what a machine choice is for. */
+  appliesTo(c: ThemePalette): Element {
+    return div().flex_none().text_size(UI.fsSub).text_color(c.dim).whitespace_nowrap().child(t("settings.appliesTo"));
+  }
+
   /** The one machine choice of this dialog: a segment per machine, after ‘All’ where a shared value exists. */
   scopeSeg(
     c: ThemePalette,
@@ -2117,16 +2134,21 @@ export default class KeepSettings extends View {
     if (!this.hasScopeSwitchUi()) return null;
 
     if (!this.scopeAsMenu(compact)) {
-      return h_flex()
-        .id("set-scope-bar")
-        .flex_none()
-        .h(SETTINGS_TAB_H)
-        .items_center()
-        .child(
-          this.scopeSeg(c, "set-scope", this._targetScope, (scope, c2) => this.selectTargetScope(scope, c2), {
-            counts: true,
-          })
-        );
+      return (
+        h_flex()
+          .id("set-scope-bar")
+          .flex_none()
+          .h(SETTINGS_TAB_H)
+          .gap(8)
+          .items_center()
+          // A narrow dialog has no room for the label beside the tabs.
+          .when(settingsDialogW() >= 800, (el) => el.child(this.appliesTo(c)))
+          .child(
+            this.scopeSeg(c, "set-scope", this._targetScope, (scope, c2) => this.selectTargetScope(scope, c2), {
+              counts: true,
+            })
+          )
+      );
     }
 
     const machines = this.getMachinesForScopeUi();
@@ -2145,7 +2167,7 @@ export default class KeepSettings extends View {
             .h(UI.ctlH)
             .px(8)
             .gap(6)
-            .bg(this.machineMenuOpen ? c.selected : c.raised)
+            .bg(this.machineMenuOpen ? c.hover : c.raised)
             .items_center()
             .hover((sh) => sh.bg(c.hover))
             .when(Boolean(curObj), (el) => el.child(this.machineDot(c, curObj!)))
@@ -2195,6 +2217,7 @@ export default class KeepSettings extends View {
         icon: div().size(UI.icon).flex_none().flex().items_center().justify_center().child(this.machineDot(c, m)),
         trailing: n > 0 ? t("settings.scopeBadgeCustomCount", { count: n }) : null,
         tooltip: m.hostLabel,
+        selectable: true,
         current: this._targetScope === m.scope,
         onClick: (_e, c2) => this.selectTargetScope(m.scope, c2),
       });
@@ -2213,6 +2236,7 @@ export default class KeepSettings extends View {
               label: t("settings.scopeAllFull"),
               icon: "server",
               tooltip: t("settings.scopeAllHint"),
+              selectable: true,
               current: !this._targetScope,
               onClick: (_e, c2) => this.selectTargetScope(null, c2),
             }),
@@ -2335,15 +2359,17 @@ export default class KeepSettings extends View {
   /** A layout drawn small, in neutral tones: only the selected row and a waiting thread carry color. */
   renderMiniSidebarPreview(c: ThemePalette, id: (typeof SIDEBAR_PRESETS)[number]["id"]): Element {
     const bar = (color: Color, w: number, h = 3) => div().h(h).w(w).bg(color).flex_none();
-    const row = (w: number, { sub = 0, sel = false, attn = false, indent = 0 } = {}) =>
+    // Card rows are three lines tall, like the sidebar's cards; a compact row is one.
+    const row = (w: number, { sel = false, attn = false, card = false, indent = 0 } = {}) =>
       v_flex()
         .ml(indent)
         .px(4)
-        .py(2)
+        .py(card ? 3 : 2)
         .gap(2)
         .border_l(2)
         .border_color(sel ? c.accent : "#00000000")
         .bg(sel ? c.selected : "#00000000")
+        .when(card, (el) => el.child(bar(c.border, 14, 2)))
         .child(
           h_flex()
             .gap(4)
@@ -2351,39 +2377,45 @@ export default class KeepSettings extends View {
             .child(bar(sel ? c.fg : c.borderStrong, w))
             .when(attn, (el) => el.child(div().size(4).rounded_full().bg(c.blocked).flex_none()))
         )
-        .when(sub > 0, (el) => el.child(bar(c.border, sub, 2)));
+        .when(card, (el) => el.child(bar(c.border, 22, 2)));
     const group = (w: number) =>
       h_flex()
         .px(4)
+        .py(1)
         .gap(4)
         .items_center()
         .child(bar(c.borderStrong, 5, 5))
         .child(bar(c.borderStrong, w));
-    const rule = () => div().w_full().border_t(1).border_color(c.borderSubtle);
+    const rule = () => div().w_full().border_t(1).border_color(c.border);
 
     const rows: Record<typeof id, () => Element[]> = {
-      default: () => [
-        row(38, { sub: 24, sel: true }),
-        row(32, { sub: 28, attn: true }),
-        row(40, { sub: 22 }),
-        rule(),
-        row(30),
-      ],
+      default: () => [row(44, { card: true, sel: true }), row(36, { card: true, attn: true }), row(48, { card: true })],
       inbox: () => [
-        row(32, { sub: 28, attn: true }),
+        row(36, { card: true, attn: true }),
         rule(),
-        row(38, { sub: 24, sel: true }),
+        row(44, { card: true, sel: true }),
         rule(),
         row(30),
-        row(36),
+        row(38),
       ],
       projects: () => [
-        group(26),
-        row(36, { sub: 24, sel: true, indent: 6 }),
-        group(32),
-        row(28, { sub: 20, attn: true, indent: 6 }),
+        group(28),
+        row(40, { sel: true, indent: 8 }),
+        row(32, { attn: true, indent: 8 }),
+        group(34),
+        row(42, { indent: 8 }),
+        row(28, { indent: 8 }),
       ],
-      compact: () => [row(38, { sel: true }), row(32, { attn: true }), row(42), row(28), row(36), row(30)],
+      compact: () => [
+        row(44, { sel: true }),
+        row(36, { attn: true }),
+        row(48),
+        row(30),
+        row(40),
+        row(34),
+        row(46),
+        row(28),
+      ],
     };
 
     return v_flex()
@@ -2411,15 +2443,7 @@ export default class KeepSettings extends View {
           .min_h(0)
           .w_full()
           .child(
-            v_flex()
-              .w("46%")
-              .h_full()
-              .bg(c.chrome)
-              .border_r(1)
-              .border_color(c.borderSubtle)
-              .py(3)
-              .gap(2)
-              .children(rows[id]())
+            v_flex().w("46%").h_full().bg(c.chrome).border_r(1).border_color(c.borderSubtle).py(2).children(rows[id]())
           )
           .child(
             v_flex()
@@ -3087,7 +3111,6 @@ export default class KeepSettings extends View {
                 id: "set-reset-remembered-btn",
                 label: t("settings.resetRememberedBtn"),
                 icon: "rotate-ccw",
-                size: "xs",
                 onClick: (_e, c2) => {
                   resetRememberedLocalPrefs();
                   c2?.notify?.();
@@ -3119,8 +3142,13 @@ export default class KeepSettings extends View {
   renderLcPresets(c: ThemePalette, ms: Record<string, any>): Element {
     const active = this.getActivePolicyPreset(ms);
     const cur = this.lcScopeVals(ms);
-    // One value line per card. Match the graph's icons and keep full descriptions on hover.
-    const pillRow = (id: string, values: LcVals) =>
+    // One line for threads and one for worktrees; full descriptions on hover.
+    const worktreeLine = (values: LcVals) =>
+      h_flex()
+        .w_full()
+        .h(16)
+        .child(flexTruncateText(lcWorktreeLine(values), { size: UI.fsMeta, color: c.muted }));
+    const pillRow = (id: string, values: LcVals, on: boolean) =>
       h_flex()
         .w_full()
         .h(18)
@@ -3132,10 +3160,9 @@ export default class KeepSettings extends View {
             zedPill(c, {
               id: `set-preset-${id}-${index}`,
               label: p.label,
-              icon: p.icon,
               tooltip: p.tooltip,
               size: "xs",
-            })
+            }).when(on, (el) => el.bg(c.popover))
           )
         );
     const cards = POLICY_PRESETS.map((p) => {
@@ -3163,7 +3190,8 @@ export default class KeepSettings extends View {
               .child(flexTruncateText(t(p.titleKey), { size: UI.fsControl, weight: "semibold", color: c.fg }))
               .when(on, (el) => el.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText)))
           )
-          .child(pillRow(p.id, pv)),
+          .child(pillRow(p.id, pv, on))
+          .child(worktreeLine(pv)),
         {
           id: `set-preset-policy-${p.id}`,
           role: "toggle",
@@ -3215,14 +3243,15 @@ export default class KeepSettings extends View {
         )
         .child(
           custom
-            ? pillRow("custom", cur)
+            ? pillRow("custom", cur, true)
             : div()
                 .h(18)
                 .w_full()
                 .flex()
                 .items_center()
                 .child(flexTruncateText(t("settings.lcCustomHint"), { size: UI.fsSub, color: c.dim }))
-        ),
+        )
+        .when(custom, (el) => el.child(worktreeLine(cur))),
       {
         id: "set-preset-policy-custom",
         role: "toggle",
@@ -3233,9 +3262,9 @@ export default class KeepSettings extends View {
         cursorPointer: false,
       }
     );
-    // Allow for three icons, padding and up to ten em of values per card.
+    // Allow for the padding of the card and its three pills, and about 30 letters of values.
     // Only the column count changes with the window or font, never the button height.
-    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 98 + 10 * UI.fsMeta;
+    const narrow = (settingsDialogW() - 2 - 2 * UI.inset - 30) / 4 < 56 + 15 * UI.fsMeta;
     return div()
       .w_full()
       .pb(10)
@@ -3560,7 +3589,11 @@ export default class KeepSettings extends View {
     });
 
     const paths = div().absolute().top(0).left(0).w(g.W).h(LC_GRAPH_H);
-    for (const line of lines) paths.children(this.lcPathEl(line, c, this._lcSel === line.id, this._lcHot === line.id));
+    for (const line of lines) {
+      // The cleanup branch that is not in use stays quiet while its rule is on.
+      const live = line.kind === "manual" || line.kind === lcEdgeKind(line.id, shown);
+      paths.children(this.lcPathEl(line, c, live && this._lcSel === line.id, live && this._lcHot === line.id));
+    }
     root.child(paths);
 
     // Wide invisible strips over each segment: a line is clickable along its length, like its chip.
@@ -4816,24 +4849,21 @@ export default class KeepSettings extends View {
         idPrefix,
         title,
         desc,
-        h_flex()
-          .h(UI.ctlH)
-          .gap(4)
-          .items_center()
-          .child(
-            zedInputField(c, inputRef, cx, {
-              id: `${idPrefix}-input`,
-              w: 196,
-              hFull: true,
-              px: 9,
-              textSize: UI.fsControl,
-            })
-          )
-          .child(
+        zedInputBar(c, {
+          id: `${idPrefix}-input`,
+          label: title,
+          input: inputRef,
+          cx,
+          flush: true,
+          h: UI.ctlH,
+          minW: 276,
+          maxW: 276,
+          trailing: [
+            zedVRule(c, { mx: 0, color: c.borderStrong }),
             zedBtn(c, {
               id: `${idPrefix}-pick`,
               label: t("newProject.browse"),
-              size: "sm",
+              variant: "ghost",
               flush: true,
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
@@ -4869,8 +4899,9 @@ export default class KeepSettings extends View {
                   targetCx?.notify?.();
                 }
               },
-            })
-          ),
+            }),
+          ],
+        }),
         {
           scopeKey: key,
           highlightNeeds: hl,
@@ -5242,249 +5273,254 @@ export default class KeepSettings extends View {
                   if (!open) return item;
                   const pcRow = (idPrefix: string, title: string, control: Element) =>
                     this.row(c, idPrefix, title, null, control, { bg: c.chrome });
-                  return item
-                    .child(
-                      pcRow(
-                        `pc-mode-${idx}`,
-                        t("settings.pcCleanup"),
-                        zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
-                          if (v === "inherit") setPcRule(null);
-                          else if (v === "off") setPcRule({ mode: "off" });
-                          else {
-                            const safeKeep =
-                              pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
-                            setPcRule({
-                              ...OFF_WORKTREE_CLEANUP_DEFAULTS,
-                              ...pWc,
-                              mode: "custom",
-                              worktreeKeepWhen: safeKeep,
-                            });
-                          }
-                        })
+                  // The controls start under the project name, so they read as part of its row.
+                  return item.child(
+                    v_flex()
+                      .w_full()
+                      .pl(UI.iconSm + 8 + 22 + 8)
+                      .bg(c.chrome)
+                      .child(
+                        pcRow(
+                          `pc-mode-${idx}`,
+                          t("settings.pcCleanup"),
+                          zedSeg(c, `pcmode-${idx}`, ruleModeOpts, cMode, (v) => {
+                            if (v === "inherit") setPcRule(null);
+                            else if (v === "off") setPcRule({ mode: "off" });
+                            else {
+                              const safeKeep =
+                                pWc.worktreeKeepWhen === "never" ? "uncommitted-changes" : pWc.worktreeKeepWhen;
+                              setPcRule({
+                                ...OFF_WORKTREE_CLEANUP_DEFAULTS,
+                                ...pWc,
+                                mode: "custom",
+                                worktreeKeepWhen: safeKeep,
+                              });
+                            }
+                          })
+                        )
                       )
-                    )
-                    .child(
-                      this.animatedReveal(
-                        `set-pc-reveal-${proj.ovKey}`,
-                        cMode === "custom",
-                        cMode === "custom"
-                          ? v_flex()
-                              .w_full()
-                              .bg(c.chrome)
-                              .pl(12)
-                              .child(
-                                this.row(
-                                  c,
-                                  `pc-keep-${idx}`,
-                                  t("settings.wcKeepTitle"),
-                                  null,
-                                  isNever
-                                    ? zedBtn(c, {
-                                        id: `pc-keep-restore-${idx}`,
-                                        label: t("settings.restoreSafeProtection"),
-                                        size: "xs",
-                                        onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
-                                      })
-                                    : zedSeg(
-                                        c,
-                                        `pc-keep-${idx}`,
-                                        [
-                                          { value: "any-local-files", label: t("settings.wcKeepAny") },
-                                          { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                                          { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                                        ],
-                                        effC.worktreeKeepWhen || "uncommitted-changes",
-                                        (v) => patchPc({ worktreeKeepWhen: v })
-                                      ),
-                                  { warn: isNever, bg: c.chrome }
-                                )
-                              )
-                              .child(
-                                pcRow(
-                                  `pc-stld-${idx}`,
-                                  t("settings.wcStldTitle"),
-                                  zedStepper(
+                      .child(
+                        this.animatedReveal(
+                          `set-pc-reveal-${proj.ovKey}`,
+                          cMode === "custom",
+                          cMode === "custom"
+                            ? v_flex()
+                                .w_full()
+                                .bg(c.chrome)
+                                .pl(12)
+                                .child(
+                                  this.row(
                                     c,
+                                    `pc-keep-${idx}`,
+                                    t("settings.wcKeepTitle"),
+                                    null,
+                                    isNever
+                                      ? zedBtn(c, {
+                                          id: `pc-keep-restore-${idx}`,
+                                          label: t("settings.restoreSafeProtection"),
+                                          onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                                        })
+                                      : zedSeg(
+                                          c,
+                                          `pc-keep-${idx}`,
+                                          [
+                                            { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                            { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                            { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                                          ],
+                                          effC.worktreeKeepWhen || "uncommitted-changes",
+                                          (v) => patchPc({ worktreeKeepWhen: v })
+                                        ),
+                                    { warn: isNever, bg: c.chrome }
+                                  )
+                                )
+                                .child(
+                                  pcRow(
                                     `pc-stld-${idx}`,
-                                    effC.worktreeSettledAfterDays == null
-                                      ? t("common.off")
-                                      : effC.worktreeSettledAfterDays === 0
-                                        ? t("time.zeroDaysNow")
-                                        : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
-                                    () =>
-                                      patchPc({
-                                        worktreeSettledAfterDays: stepList(
-                                          settledDayOpts,
-                                          effC.worktreeSettledAfterDays,
-                                          -1
-                                        ),
-                                      }),
-                                    () =>
-                                      patchPc({
-                                        worktreeSettledAfterDays: stepList(
-                                          settledDayOpts,
-                                          effC.worktreeSettledAfterDays,
-                                          1
-                                        ),
-                                      }),
-                                    WC_DAYS_STEPPER_W
+                                    t("settings.wcStldTitle"),
+                                    zedStepper(
+                                      c,
+                                      `pc-stld-${idx}`,
+                                      effC.worktreeSettledAfterDays == null
+                                        ? t("common.off")
+                                        : effC.worktreeSettledAfterDays === 0
+                                          ? t("time.zeroDaysNow")
+                                          : t("time.daysCount", { n: effC.worktreeSettledAfterDays }),
+                                      () =>
+                                        patchPc({
+                                          worktreeSettledAfterDays: stepList(
+                                            settledDayOpts,
+                                            effC.worktreeSettledAfterDays,
+                                            -1
+                                          ),
+                                        }),
+                                      () =>
+                                        patchPc({
+                                          worktreeSettledAfterDays: stepList(
+                                            settledDayOpts,
+                                            effC.worktreeSettledAfterDays,
+                                            1
+                                          ),
+                                        }),
+                                      WC_DAYS_STEPPER_W
+                                    )
                                   )
                                 )
-                              )
-                              .child(
-                                pcRow(
-                                  `pc-del-${idx}`,
-                                  t("settings.wcDelTitle"),
-                                  zedSwitch(
-                                    c,
+                                .child(
+                                  pcRow(
                                     `pc-del-${idx}`,
-                                    Boolean(effC.worktreeOnDelete),
-                                    () => patchPc({ worktreeOnDelete: !effC.worktreeOnDelete }),
-                                    { label: `${proj.name}: ${t("settings.wcDelTitle")}` }
+                                    t("settings.wcDelTitle"),
+                                    zedSwitch(
+                                      c,
+                                      `pc-del-${idx}`,
+                                      Boolean(effC.worktreeOnDelete),
+                                      () => patchPc({ worktreeOnDelete: !effC.worktreeOnDelete }),
+                                      { label: `${proj.name}: ${t("settings.wcDelTitle")}` }
+                                    )
                                   )
                                 )
-                              )
-                              .child(
-                                pcRow(
-                                  `pc-close-${idx}`,
-                                  t("settings.wcCloseTitle"),
-                                  zedSwitch(
-                                    c,
+                                .child(
+                                  pcRow(
                                     `pc-close-${idx}`,
-                                    Boolean(effC.worktreeOnClose),
-                                    () => patchPc({ worktreeOnClose: !effC.worktreeOnClose }),
-                                    { label: `${proj.name}: ${t("settings.wcCloseTitle")}` }
+                                    t("settings.wcCloseTitle"),
+                                    zedSwitch(
+                                      c,
+                                      `pc-close-${idx}`,
+                                      Boolean(effC.worktreeOnClose),
+                                      () => patchPc({ worktreeOnClose: !effC.worktreeOnClose }),
+                                      { label: `${proj.name}: ${t("settings.wcCloseTitle")}` }
+                                    )
                                   )
                                 )
-                              )
-                              .child(
-                                pcRow(
-                                  `pc-mrg-${idx}`,
-                                  t("settings.wcMrgTitle"),
-                                  zedSwitch(
-                                    c,
+                                .child(
+                                  pcRow(
                                     `pc-mrg-${idx}`,
-                                    Boolean(effC.worktreeOnMerge),
-                                    () => patchPc({ worktreeOnMerge: !effC.worktreeOnMerge }),
-                                    { label: `${proj.name}: ${t("settings.wcMrgTitle")}` }
+                                    t("settings.wcMrgTitle"),
+                                    zedSwitch(
+                                      c,
+                                      `pc-mrg-${idx}`,
+                                      Boolean(effC.worktreeOnMerge),
+                                      () => patchPc({ worktreeOnMerge: !effC.worktreeOnMerge }),
+                                      { label: `${proj.name}: ${t("settings.wcMrgTitle")}` }
+                                    )
                                   )
                                 )
-                              )
-                              .child(
-                                pcRow(
-                                  `pc-unch-${idx}`,
-                                  t("settings.wcUnchTitle"),
-                                  zedSwitch(
-                                    c,
+                                .child(
+                                  pcRow(
                                     `pc-unch-${idx}`,
-                                    Boolean(effC.worktreeUnchanged),
-                                    () => patchPc({ worktreeUnchanged: !effC.worktreeUnchanged }),
-                                    { label: `${proj.name}: ${t("settings.wcUnchTitle")}` }
+                                    t("settings.wcUnchTitle"),
+                                    zedSwitch(
+                                      c,
+                                      `pc-unch-${idx}`,
+                                      Boolean(effC.worktreeUnchanged),
+                                      () => patchPc({ worktreeUnchanged: !effC.worktreeUnchanged }),
+                                      { label: `${proj.name}: ${t("settings.wcUnchTitle")}` }
+                                    )
                                   )
                                 )
-                              )
-                          : div(),
-                        { duration: 200, opacityDuration: 150 }
+                            : div(),
+                          { duration: 200, opacityDuration: 150 }
+                        )
                       )
-                    )
-                    .child(
-                      pcRow(
-                        `pc-fetch-${idx}`,
-                        t("settings.gitAutoFetchTitle"),
-                        zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
-                          if (v === "inherit") setPfRule(null);
-                          else if (v === "off") setPfRule({ mode: "off" });
-                          else setPfRule({ mode: "custom", minutes: fMin });
-                        })
+                      .child(
+                        pcRow(
+                          `pc-fetch-${idx}`,
+                          t("settings.gitAutoFetchTitle"),
+                          zedSeg(c, `pc-fetch-mode-${idx}`, ruleModeOpts, fMode, (v) => {
+                            if (v === "inherit") setPfRule(null);
+                            else if (v === "off") setPfRule({ mode: "off" });
+                            else setPfRule({ mode: "custom", minutes: fMin });
+                          })
+                        )
                       )
-                    )
-                    .child(
-                      this.animatedReveal(
-                        `set-pc-fetch-reveal-${proj.ovKey}`,
-                        fMode === "custom",
-                        fMode === "custom"
-                          ? this.row(
-                              c,
-                              `pc-fetch-interval-${idx}`,
-                              t("settings.pcFetchInterval"),
-                              null,
-                              zedSeg(
+                      .child(
+                        this.animatedReveal(
+                          `set-pc-fetch-reveal-${proj.ovKey}`,
+                          fMode === "custom",
+                          fMode === "custom"
+                            ? this.row(
                                 c,
                                 `pc-fetch-interval-${idx}`,
-                                fetchIntervalOptions(fMin, false),
-                                String(fMin),
-                                (v) => setPfRule({ mode: "custom", minutes: Number(v) })
-                              ),
-                              { bg: c.chrome }
-                            )
-                          : div(),
-                        { duration: 200, opacityDuration: 150 }
-                      )
-                    )
-                    .child(
-                      pcRow(
-                        `pc-handoff-${idx}`,
-                        t("settings.pcHandoffLabel"),
-                        zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
-                          if (v === "inherit") setPhoRule(null);
-                          else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
-                        })
-                      )
-                    )
-                    .child(
-                      this.animatedReveal(
-                        `set-pho-reveal-${proj.ovKey}`,
-                        hoProjMode === "custom",
-                        hoProjMode === "custom"
-                          ? v_flex()
-                              .w_full()
-                              .bg(c.chrome)
-                              .pl(12)
-                              .child(
-                                this.row(
+                                t("settings.pcFetchInterval"),
+                                null,
+                                zedSeg(
                                   c,
-                                  `pc-ho-mode-${idx}`,
-                                  t("settings.handoffMode"),
-                                  null,
-                                  zedSeg(
+                                  `pc-fetch-interval-${idx}`,
+                                  fetchIntervalOptions(fMin, false),
+                                  String(fMin),
+                                  (v) => setPfRule({ mode: "custom", minutes: Number(v) })
+                                ),
+                                { bg: c.chrome }
+                              )
+                            : div(),
+                          { duration: 200, opacityDuration: 150 }
+                        )
+                      )
+                      .child(
+                        pcRow(
+                          `pc-handoff-${idx}`,
+                          t("settings.pcHandoffLabel"),
+                          zedSeg(c, `pc-handoff-mode-${idx}`, hoProjModeOpts, hoProjMode, (v) => {
+                            if (v === "inherit") setPhoRule(null);
+                            else setPhoRule({ ...DEFAULT_SESSION_HANDOFF, ...(pMs.sessionHandoff || {}) });
+                          })
+                        )
+                      )
+                      .child(
+                        this.animatedReveal(
+                          `set-pho-reveal-${proj.ovKey}`,
+                          hoProjMode === "custom",
+                          hoProjMode === "custom"
+                            ? v_flex()
+                                .w_full()
+                                .bg(c.chrome)
+                                .pl(12)
+                                .child(
+                                  this.row(
                                     c,
                                     `pc-ho-mode-${idx}`,
-                                    [
-                                      { value: "auto", label: t("settings.handoffModeAutoShort") },
-                                      { value: "native_only", label: t("settings.handoffModeNativeShort") },
-                                      { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
-                                      { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
-                                    ],
-                                    effHo.mode || "auto",
-                                    (v) => patchPho({ mode: v })
-                                  ),
-                                  { bg: c.chrome }
+                                    t("settings.handoffMode"),
+                                    null,
+                                    zedSeg(
+                                      c,
+                                      `pc-ho-mode-${idx}`,
+                                      [
+                                        { value: "auto", label: t("settings.handoffModeAutoShort") },
+                                        { value: "native_only", label: t("settings.handoffModeNativeShort") },
+                                        { value: "handoff_only", label: t("settings.handoffModeHandoffShort") },
+                                        { value: "offline_summary", label: t("settings.handoffModeOfflineShort") },
+                                      ],
+                                      effHo.mode || "auto",
+                                      (v) => patchPho({ mode: v })
+                                    ),
+                                    { bg: c.chrome }
+                                  )
                                 )
-                              )
-                              .child(
-                                this.row(
-                                  c,
-                                  `pc-ho-disp-${idx}`,
-                                  t("settings.handoffDisposition"),
-                                  null,
-                                  zedSeg(
+                                .child(
+                                  this.row(
                                     c,
                                     `pc-ho-disp-${idx}`,
-                                    [
-                                      { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
-                                      { value: "archive", label: t("settings.handoffDispArchiveShort") },
-                                      { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
-                                    ],
-                                    effHo.sourceDisposition || "settle_unload",
-                                    (v) => patchPho({ sourceDisposition: v })
-                                  ),
-                                  { bg: c.chrome }
+                                    t("settings.handoffDisposition"),
+                                    null,
+                                    zedSeg(
+                                      c,
+                                      `pc-ho-disp-${idx}`,
+                                      [
+                                        { value: "settle_unload", label: t("settings.handoffDispSettleShort") },
+                                        { value: "archive", label: t("settings.handoffDispArchiveShort") },
+                                        { value: "keep_live", label: t("settings.handoffDispKeepLiveShort") },
+                                      ],
+                                      effHo.sourceDisposition || "settle_unload",
+                                      (v) => patchPho({ sourceDisposition: v })
+                                    ),
+                                    { bg: c.chrome }
+                                  )
                                 )
-                              )
-                          : div(),
-                        { duration: 200, opacityDuration: 150 }
+                            : div(),
+                          { duration: 200, opacityDuration: 150 }
+                        )
                       )
-                    );
+                  );
                 })
               ),
     });
@@ -5665,7 +5701,6 @@ export default class KeepSettings extends View {
                       id: "set-daemon-reconnect",
                       label: t("daemon.reconnect"),
                       icon: "refresh-cw",
-                      size: "xs",
                       onClick: (_e, c2) => {
                         if (!isKeepLayoutActive()) {
                           this._keepLayoutRequired = true;
@@ -5686,7 +5721,6 @@ export default class KeepSettings extends View {
                       id: "set-m-scope-reset-local",
                       label: t("settings.scopeClearAll"),
                       icon: "rotate-ccw",
-                      size: "xs",
                       onClick: () => resetScopeSettings(LOCAL_SCOPE_ID, null),
                     })
                   )
@@ -5744,7 +5778,6 @@ export default class KeepSettings extends View {
             .py(6)
             .border_t(1)
             .border_color(c.ruleOnPopover)
-            .gap(6)
             .child(
               h_flex()
                 .items_center()
@@ -5802,7 +5835,6 @@ export default class KeepSettings extends View {
                           id: `set-m-scope-reset-${m.name}`,
                           label: t("settings.scopeClearAll"),
                           icon: "rotate-ccw",
-                          size: "xs",
                           onClick: () => resetScopeSettings(m.name, null),
                         })
                       )
@@ -5812,7 +5844,6 @@ export default class KeepSettings extends View {
                         zedBtn(c, {
                           id: `set-m-rm-${m.name}`,
                           label: t("common.remove"),
-                          size: "xs",
                           onClick: (_e, cx) => {
                             this.confirmRmMachine = m.name;
                             cx.notify();
@@ -5828,6 +5859,7 @@ export default class KeepSettings extends View {
             .when(protoMismatch, (el) =>
               el.child(
                 div()
+                  .mt(6)
                   .px(10)
                   .py(7)
                   .bg(c.errorSurface)
@@ -5839,6 +5871,7 @@ export default class KeepSettings extends View {
             .when(notInstalled && !protoMismatch, (el) =>
               el.child(
                 h_flex()
+                  .mt(6)
                   .px(10)
                   .py(7)
                   .bg(c.errorSurface)
@@ -5870,6 +5903,7 @@ export default class KeepSettings extends View {
             .when(peerUnreachable && !protoMismatch && !notInstalled, (el) =>
               el.child(
                 div()
+                  .mt(6)
                   .px(10)
                   .py(7)
                   .bg(c.blockedSurface)
@@ -5886,6 +5920,7 @@ export default class KeepSettings extends View {
             .when(needsLogin, (el) =>
               el.child(
                 h_flex()
+                  .mt(6)
                   .px(10)
                   .py(7)
                   .bg(c.blockedSurface)
@@ -5923,7 +5958,9 @@ export default class KeepSettings extends View {
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .pt(2)
+                    .pt(6)
+                    // Under the machine name, past the icon.
+                    .pl(UI.icon + 10)
                     .child(
                       div()
                         .text_size(UI.fsSub)
@@ -5937,7 +5974,6 @@ export default class KeepSettings extends View {
                           zedBtn(c, {
                             id: `set-m-rm-cancel-${m.name}`,
                             label: t("common.cancel"),
-                            size: "xs",
                             onClick: (_e, cx) => {
                               this.confirmRmMachine = null;
                               cx.notify();
@@ -5949,7 +5985,6 @@ export default class KeepSettings extends View {
                             id: `set-m-rm-ok-${m.name}`,
                             label: t("settings.confirmRemoveMachine"),
                             variant: "dangerGhost",
-                            size: "xs",
                             onClick: (_e, cx) => {
                               if (!isKeepLayoutActive()) {
                                 this._keepLayoutRequired = true;
@@ -6007,7 +6042,6 @@ export default class KeepSettings extends View {
             id: "set-m-refresh",
             label: t("common.refresh"),
             icon: "refresh-cw",
-            size: "xs",
             onClick: () => {
               this._scope?.spawn(async (c2, isClosed) => {
                 await refreshMachinesList();
@@ -6021,7 +6055,6 @@ export default class KeepSettings extends View {
             id: "set-m-add",
             label: t("settings.addMachine"),
             icon: "plus",
-            size: "xs",
             onClick: () => {
               safeCloseOverlay(this.liveProps().overlay);
               run("mod.open", { name: "machine-add" });
@@ -6273,10 +6306,12 @@ export default class KeepSettings extends View {
       title: t("settings.cardAgentsTitle"),
       subtitle: t("settings.cardAgentsSub"),
       rightEl: h_flex()
-        .gap(6)
+        .gap(12)
         .items_center()
         .child(statusBadge)
-        .when(Boolean(hostSwitcher), (el) => el.child(hostSwitcher!)),
+        .when(Boolean(hostSwitcher), (el) =>
+          el.child(h_flex().gap(8).items_center().child(this.appliesTo(c)).child(hostSwitcher!))
+        ),
       bodyEl: agentsBody,
     });
 
@@ -6286,7 +6321,6 @@ export default class KeepSettings extends View {
         id,
         label,
         icon: "external-link",
-        size: "xs",
         onClick: () => {
           safeCloseOverlay(this.liveProps().overlay);
           run("app.settings", section);
@@ -6324,15 +6358,9 @@ export default class KeepSettings extends View {
     ];
   }
 
-  /** ‘머신 전환’: defaults for moving a thread to another machine (fleet-wide; the system tab has no scope switch). */
+  /** ‘머신 전환’: defaults for moving a thread to another machine, for the scope picked in the tab bar. */
   renderHandoffCard(c: ThemePalette): Element {
-    // sessionHandoff is machine-scoped. System has no tab-wide scope switch, so this card carries
-    // its own: Fleet Common, or one machine whose override it reads, edits and clears.
-    const machines = this.getMachinesForScopeUi();
-    const showScope = this.hasScopeSwitchUi();
-    // A machine that left the list drops the selection, so it is not re-selected silently later.
-    if (this._hoScope && !(showScope && machines.some((m) => m.scope === this._hoScope))) this._hoScope = null;
-    const hoScope = this._hoScope;
+    const hoScope = this._targetScope;
     const fleet = this._rc?.fleet || getFleetSettings();
     const fleetCfg = { ...DEFAULT_SESSION_HANDOFF, ...(fleet.sessionHandoff || {}) };
     const scoped = hoScope ? this.getScopeSettingsCached(hoScope) : null;
@@ -6360,11 +6388,6 @@ export default class KeepSettings extends View {
         resetTip: hoScope ? t("settings.scopeRevertToCommon") : null,
       };
     };
-    const pick = (scope: string | null, c2: Context) => {
-      this._hoScope = scope;
-      c2?.notify?.();
-    };
-    const scopeSeg = showScope ? this.scopeSeg(c, "set-ho-scope-sel", hoScope, pick) : null;
     // In Fleet Common, machines that keep their own settings are listed with a jump and a revert.
     const overrideRows = hoScope
       ? []
@@ -6393,7 +6416,7 @@ export default class KeepSettings extends View {
                     size: "xs",
                     tone: "indigo",
                     tooltip: t("settings.scopeCustomJumpTip", { host: ov.label }),
-                    onClick: showScope ? (_e, c2) => pick(ov.scope, c2) : undefined,
+                    onClick: (_e, c2) => this.selectTargetScope(ov.scope, c2),
                   })
                 )
                 .child(
@@ -6461,7 +6484,6 @@ export default class KeepSettings extends View {
       icon: "arrow-up-right",
       title: t("settings.cardHandoffTitle"),
       subtitle: t("settings.cardHandoffSub"),
-      rightEl: scopeSeg,
       bodyEl: v_flex()
         .w_full()
         .gap(0)
@@ -6955,7 +6977,7 @@ export default class KeepSettings extends View {
         const dialogH = this.settingsDialogH();
         const toastEl = this._tab === "automation" ? this.renderLcToast(c) : null;
 
-        const showScopeSwitcher = !query && (this._tab === "automation" || this._tab === "storage");
+        const showScopeSwitcher = !query && this._tab !== "display";
         // Tab order: search and tabs, the machine choice, then the body, which is built first.
         const [scopeEl, ddMenu] = zedFocusOrder(-1, () => {
           const el = showScopeSwitcher ? this.renderScopeSwitcher(c, compact) : null;

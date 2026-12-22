@@ -171,6 +171,11 @@ const EMPTY_LIST_H = 134;
 const PROJECT_GAP = 12;
 /** Inbox rows that come before the rows of the Working shelf when the window is short. */
 const INBOX_NEED_ROWS = 6;
+/** Title width a one-line row keeps before its status shrinks to an icon, and while its actions show. */
+const MIN_TITLE_W = 120;
+const MIN_HOVER_TITLE_W = 80;
+/** The scroll thumb's strip, inside the content inset. Row fills end before it. */
+const SCROLL_TRACK_W = 8;
 const CARD_PADDING = 6;
 const CARD_LINE_GAP = 2;
 /** How much wider a semibold title runs than the medium one `estimateTextW` measures. */
@@ -395,8 +400,8 @@ interface ShelfRow {
 interface BottomShelf {
   key: string;
   hdrH: number;
-  /** The shelf's head; `count` stands in for its number of threads. */
-  head: (count?: string) => Element;
+  /** The shelf's head; `capped` when it shows one row of an open shelf. */
+  head: (capped: boolean) => Element;
   /** Shut by the user; it may still show the open thread's row. */
   folded: boolean;
   /** Shows no row at all. */
@@ -439,6 +444,9 @@ export default class KeepSidebar extends View {
   _scope!: ViewScope | null;
   _syncPlaceholder!: () => void;
   hoveredRow!: string | null;
+  private _hoveredGroup: string | null = null;
+  /** The control whose popup is open, or null. */
+  private _popupTrigger: string | null = null;
   workTickScheduled!: boolean;
   _cancelWorkTick!: (() => void) | null;
   _workTickAt!: number;
@@ -979,7 +987,14 @@ export default class KeepSidebar extends View {
   private sectionHead(
     c: ThemePalette,
     key: string,
-    opts: { label: string; count: number | string; trailing?: Element; bg: Color; holdsActive?: boolean }
+    opts: {
+      label: string;
+      count: number | string;
+      expanded: boolean;
+      trailing?: Element;
+      bg: Color;
+      holdsActive?: boolean;
+    }
   ): Element {
     return div()
       .id(`sec-head-${key}`)
@@ -993,7 +1008,7 @@ export default class KeepSidebar extends View {
           label: opts.label,
           count: opts.count,
           trailing: opts.trailing,
-          expanded: !isSectionCollapsed(getState(), key),
+          expanded: opts.expanded,
           bg: opts.holdsActive ? c.selected : opts.bg,
           onToggle: () => this.toggleSection(key),
         })
@@ -1003,13 +1018,15 @@ export default class KeepSidebar extends View {
       );
   }
 
-  shelfHeader(c: ThemePalette, key: string, label: string, count: number | string, telemetryText: string): Element {
-    return this.sectionHead(c, key, {
-      label,
-      count,
-      trailing: telemetryText ? zedKbd(c, telemetryText) : undefined,
-      bg: c.chrome,
-    }).child(
+  shelfHeader(
+    c: ThemePalette,
+    key: string,
+    label: string,
+    count: string,
+    expanded: boolean,
+    trailing: Element | undefined
+  ): Element {
+    return this.sectionHead(c, key, { label, count, expanded, trailing, bg: c.chrome }).child(
       div()
         .id(`sec-hdr-rule-${key}`)
         .absolute()
@@ -1018,9 +1035,21 @@ export default class KeepSidebar extends View {
         .bottom(0)
         .border_b(1)
         .border_color(c.borderSubtle)
-        .opacity(isSectionCollapsed(getState(), key) ? 0 : 1)
+        .opacity(expanded ? 1 : 0)
         .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
     );
+  }
+
+  /**
+   * What the pointer and an open menu do to a row. Actions show on the hovered row while no menu is
+   * open, and on the row whose own snooze button opened one; the row a menu belongs to keeps its fill.
+   */
+  private rowPointer(tabId: string, inert: boolean): { isHov: boolean; hasMenu: boolean } {
+    const open = this._popupTrigger;
+    if (inert || open === null) return { isHov: !inert && this.hoveredRow === tabId, hasMenu: false };
+    const snoozes = open === `ra-snz-${tabId}`;
+    const hasMenu = snoozes || [`row-cm-${tabId}`, `cmd-cm-${tabId}`, `cmd-snz-${tabId}`].includes(open);
+    return { isHov: snoozes, hasMenu };
   }
 
   isWokeAttention(item: ResolvedSession | null | undefined): boolean {
@@ -1031,7 +1060,8 @@ export default class KeepSidebar extends View {
     c: ThemePalette,
     item: ResolvedSession,
     s: KeepSettings,
-    isSel: boolean
+    isSel: boolean,
+    hasMenu = false
   ): {
     railColor: Color;
     bg: Color;
@@ -1042,13 +1072,12 @@ export default class KeepSidebar extends View {
     // While the arrow keys pick a result, the fill is theirs and the open thread keeps its rail alone.
     const isCursor = this._cursorTab !== null && item.tabId === this._cursorTab;
     if (isCursor || (this._cursorTab !== null && isSel)) {
-      const line = isCursor ? c.focusBorder : null;
       return {
         railColor: isSel ? c.selRail : "#00000000",
-        bg: isCursor ? c.hover : "#00000000",
+        bg: isCursor || hasMenu ? c.hover : "#00000000",
         hoverBg: c.hover,
-        borderTopColor: line,
-        borderBottomColor: line,
+        borderTopColor: null,
+        borderBottomColor: null,
       };
     }
     const highlight = Boolean(s.uxHighlightNeedsYou);
@@ -1077,7 +1106,7 @@ export default class KeepSidebar extends View {
     }
 
     let railColor: Color = attnRail;
-    const bg: Color = isSel ? c.selected : attnBg;
+    const bg: Color = isSel ? c.selected : hasMenu ? c.hover : attnBg;
     let borderTopColor: Color | null = null;
     let borderBottomColor: Color | null = null;
 
@@ -1588,6 +1617,7 @@ export default class KeepSidebar extends View {
     return this.sectionHead(c, "attn", {
       label: t("sidebar.needsAttention"),
       count,
+      expanded: !isSectionCollapsed(getState(), "attn"),
       bg: c.indigoSoft,
       holdsActive,
     });
@@ -1630,8 +1660,7 @@ export default class KeepSidebar extends View {
     innerId: (id: string) => string
   ): Element {
     const snoozeTriggerId = innerId(`ra-snz-${item.tabId}`);
-    const activePopupCard = shared("keep.activePopup") as ActivePopupState | null;
-    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
+    const isSnoozeOpen = this._popupTrigger === snoozeTriggerId;
     // The hovered row already has the usual hover fill, so its buttons take the next step up.
     const rowBtn = { size: "row", hoverBg: c.active } as const;
     return zedHoverGroup(`${idPrefix}${item.tabId}`, () =>
@@ -1669,7 +1698,8 @@ export default class KeepSidebar extends View {
             ...rowBtn,
             id: snoozeTriggerId,
             icon: ACTION_ICON.snooze,
-            tip: isSnoozeOpen ? "" : t("sidebar.snoozeThread"),
+            tip: t("sidebar.snoozeThread"),
+            open: isSnoozeOpen,
             onMouseDown: (ev) => {
               this._snoozePress = capturePopupTriggerPress(snoozeTriggerId, ev);
             },
@@ -1712,8 +1742,8 @@ export default class KeepSidebar extends View {
     dormantSlot: { status: Element | null; actions: Element | null } | null = null
   ): Element {
     const isSel = item.tabId === activeTabId;
-    const isHov = !inert && this.hoveredRow === item.tabId;
-    const isRecessive = recessive && !isSel && !isHov;
+    const { isHov, hasMenu } = this.rowPointer(item.tabId, inert);
+    const isRecessive = recessive && !isSel && !isHov && !hasMenu;
     const rowH = this.cardHeight;
     const tier = this.cardTier;
     const metaH = this.cardMetaH;
@@ -1776,7 +1806,13 @@ export default class KeepSidebar extends View {
             )
           )
       : null;
-    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
+    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(
+      c,
+      item,
+      s,
+      isSel,
+      hasMenu
+    );
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
     const handedOffTarget = item.settled
@@ -1784,7 +1820,7 @@ export default class KeepSidebar extends View {
       : null;
 
     const textRoom = (this.viewW || 312) - CARD_TEXT_INSET;
-    const titleColor = rowTitleColor(c, item, isSel || isHov || item.tabId === this._cursorTab, isRecessive);
+    const titleColor = rowTitleColor(c, item, isSel || isHov || hasMenu || item.tabId === this._cursorTab, isRecessive);
     const title = div()
       .id(innerId(`ra-title-${item.tabId}`))
       .flex_none()
@@ -2070,9 +2106,11 @@ export default class KeepSidebar extends View {
       short: boolean;
       hideAge: boolean;
       iconOnly: boolean;
+      /** Attention pills without their icon, for one-line rows. */
+      bare?: boolean;
     }
   ): Element {
-    const { inAttn, inert, short, hideAge, iconOnly } = opts;
+    const { inAttn, inert, short, hideAge, iconOnly, bare = false } = opts;
     const badge = item.badge?.id;
     const statusId = innerId(`ra-status-${item.tabId}`);
     const status = (icon: string, color: Color, label: string, labelColor = color, tooltip: string | null = null) =>
@@ -2086,8 +2124,11 @@ export default class KeepSidebar extends View {
       });
     if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
       const kind = badge as keyof typeof ATTENTION_PILL;
+      const look = ATTENTION_PILL[kind];
+      const waited = formatStatusAge(item.statusSince, now);
+      if (!inert && waited) this._waitingRows.push(item);
+      const tooltip = waited ? `${t(look.label)} · ${waited}` : t(look.label);
       if (iconOnly) {
-        const look = ATTENTION_PILL[kind];
         return h_flex()
           .id(statusId)
           .size(18)
@@ -2096,11 +2137,20 @@ export default class KeepSidebar extends View {
           .justify_center()
           .rounded(2)
           .bg(c[`${look.tone}Surface`])
-          .tooltip(t(look.label))
+          .tooltip(tooltip)
           .child(svg(I(look.icon)).size(UI.iconXs).flex_none().text_color(c[look.tone]));
       }
-      if (!inert && !hideAge && item.statusSince) this._waitingRows.push(item);
-      return attentionPill(c, kind, { short, suffix: hideAge ? null : formatStatusAge(item.statusSince, now) });
+      const suffix = hideAge ? null : waited;
+      if (!bare) return attentionPill(c, kind, { short, suffix });
+      const word = t(look.short);
+      return zedPill(c, {
+        id: statusId,
+        label: suffix ? `${word} · ${suffix}` : word,
+        tone: look.tone,
+        size: "xs",
+        fontWeight: "semibold",
+        tooltip,
+      });
     }
     if (!item.isOwnBlocked && item.children?.attention)
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
@@ -2176,8 +2226,8 @@ export default class KeepSidebar extends View {
     const fullShelf = onShelf && !compactShelf;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
-    const isHov = !inert && this.hoveredRow === item.tabId;
-    const isRecessive = recessive && !isSel && !isHov;
+    const { isHov, hasMenu } = this.rowPointer(item.tabId, inert);
+    const isRecessive = recessive && !isSel && !isHov && !hasMenu;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const projectLabel = item.isScratch
       ? t("common.noProject")
@@ -2249,29 +2299,31 @@ export default class KeepSidebar extends View {
     const machine = item.machine || t("common.thisComputer");
     const showMachine = !hostLine && !isHov && (!inGroup || showHostInFolder) && Boolean(item.machine);
     const showLocal = !isHov && inGroup && showHostInFolder && !item.machine;
-    // What a one-line row has left beside its whole title. The wait time, the status word and the
-    // sub-thread count give way to the title.
-    const spare = hostLine
-      ? 0
-      : (this.viewW || 312) -
-        UI.inset * 2 -
-        (inGroup ? GROUP_INDENT : 0) -
-        (compact ? 31 : 24) -
-        8 -
-        (item.pinned ? UI.iconXs + 6 : 0) -
-        (showMachine ? (compact ? Math.min(60, estimateTextW(machine)) : estimateTextW(machine) + 10) + 8 : 0) -
-        (showLocal ? UI.iconXs + 8 : 0) -
-        estimateTextW(item.title, UI.fsControl);
+    // What a one-line row has for its title and its status.
+    const room =
+      (this.viewW || 312) -
+      UI.inset * 2 -
+      (inGroup ? GROUP_INDENT : 0) -
+      (compact ? 31 : 24) -
+      8 -
+      (item.pinned && !isHov ? UI.iconXs + 6 : 0) -
+      (isHov ? (item.isAwaitingChildren || item.canAwaitChildren ? 4 : 3) * (UI.iconBtn + 2) + 2 : 0) -
+      (showMachine ? (compact ? Math.min(60, estimateTextW(machine)) : estimateTextW(machine) + 10) + 8 : 0) -
+      (showLocal ? UI.iconXs + 8 : 0);
+    const titleW = estimateTextW(item.title, UI.fsControl);
+    const spare = room - titleW;
     const attention =
       item.badge?.id && Object.hasOwn(ATTENTION_PILL, item.badge.id)
         ? ATTENTION_PILL[item.badge.id as keyof typeof ATTENTION_PILL]
         : null;
     const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
-    const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + UI.iconXs + 13 : 0;
+    // The wait time gives way to a whole title. The word stays until the title would get too short.
+    const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + 10 : 0;
     const hideAge = isHov || (attention !== null && spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0));
-    const iconOnly = isHov
-      ? inGroup || (this.viewW > 0 && this.viewW < 300)
-      : attention !== null && !hostLine && spare < pillW;
+    const iconOnly =
+      attention !== null
+        ? !hostLine && room - pillW < Math.min(titleW, isHov ? MIN_HOVER_TITLE_W : MIN_TITLE_W)
+        : isHov && (inGroup || (this.viewW > 0 && this.viewW < 300));
     if (isHov && !keepStatus) {
       rightSlot = fullShelf ? null : buildSlimHoverSlot();
     } else if (!dormant || !onShelf) {
@@ -2281,6 +2333,7 @@ export default class KeepSidebar extends View {
         short: true,
         hideAge,
         iconOnly,
+        bare: !hostLine,
       });
       if (isHov && !fullShelf) {
         rightSlot = h_flex().items_center().gap(4).child(buildSlimHoverSlot()).child(rightSlot);
@@ -2319,15 +2372,27 @@ export default class KeepSidebar extends View {
     }
     if (multiline && !sub.length) sub.push(item.machineLabel || projectLabel);
 
-    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
+    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(
+      c,
+      item,
+      s,
+      isSel,
+      hasMenu
+    );
     const subText = sub.join(" · ");
     const statusW = attention
       ? iconOnly
         ? 18
         : pillW + (hideAge || !waitAge ? 0 : estimateTextW(` · ${waitAge}`))
       : estimateTextW(item.isWorkingNow ? workingLabel(item.workingSince, now) : age) + UI.iconXs + 4;
+    // A running thread names its sub-threads even when that shortens the title.
+    const subRoom = room - statusW - 8 - estimateTextW(subText);
     const showSub =
-      !hostLine && !isHov && !multiline && sub.length > 0 && spare - statusW - 8 >= estimateTextW(subText);
+      !hostLine &&
+      !isHov &&
+      !multiline &&
+      sub.length > 0 &&
+      subRoom >= (item.isWorkingNow ? Math.min(titleW, MIN_TITLE_W) : titleW);
     const iconSize = compact ? 22 : 16;
     const leadingIcon =
       compact || !inGroup
@@ -2348,7 +2413,7 @@ export default class KeepSidebar extends View {
     const titleColor = rowTitleColor(
       c,
       item,
-      isSel || isHov || item.tabId === this._cursorTab,
+      isSel || isHov || hasMenu || item.tabId === this._cursorTab,
       onShelf || dormant || isRecessive
     );
     const title = flexTruncateText(item.title, {
@@ -2358,43 +2423,43 @@ export default class KeepSidebar extends View {
       childEl: matchedText(c, item.title, this._query, titleSize, titleColor)?.font_medium() ?? null,
     }).tooltip(showSub || !subText ? item.title : `${item.title}\n${subText}`);
     const cornerDot = (color: Color) => div().absolute().left(-2).top(-2).w(6).h(6).rounded_full().bg(color);
-    const attnTone =
-      compactShelf || item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
-    // A small icon stays bare: the status at the row's right says the same as a dot would.
-    const iconEl = !compact
-      ? withTip(leadingIcon, inGroup ? item.agent.name : projectLabel)
-      : div()
-          .size(iconSize)
-          .flex_none()
-          .relative()
-          .flex()
-          .items_center()
-          .justify_center()
-          .child(leadingIcon)
-          .child(
-            div()
-              .absolute()
-              // Over the tile's corner only, clear of its symbol and of the text beside it.
-              .right(-4)
-              .bottom(-7)
-              .size(14)
-              .flex()
-              .items_center()
-              .justify_center()
-              .rounded_full()
-              .bg(isHov ? hoverBg : bg === "#00000000" ? c.chrome : bg)
-              .tooltip(item.agent.name)
-              .child(renderAgentIcon(item.agent, 12, { c }))
-          )
-          .when(!compactShelf && item.isWorkingNow, (el) =>
-            el.child(cornerDot(c.working).loop("opacity", { from: 0.35, to: 1, period: 1100 }))
-          )
-          .when(attnTone !== null, (el) =>
-            el.child(cornerDot(c[attnTone!]).loop("opacity", { from: 0.45, to: 1, period: 1200 }))
-          )
-          .when(!compactShelf && !item.isWorkingNow && attnTone === null && item.isUnloaded, (el) =>
-            el.child(cornerDot(c.background).border_1().border_color(c.dim))
-          );
+    const attnTone = item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
+    // A dot and the agent sit on the tile only where the row has no second line or status word for them.
+    const iconEl =
+      !compact || hostLine
+        ? withTip(leadingIcon, inGroup ? item.agent.name : projectLabel)
+        : div()
+            .size(iconSize)
+            .flex_none()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(leadingIcon)
+            .child(
+              div()
+                .absolute()
+                // Over the tile's corner only, clear of its symbol and of the text beside it.
+                .right(-4)
+                .bottom(-7)
+                .size(14)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(isHov ? hoverBg : bg === "#00000000" ? c.chrome : bg)
+                .tooltip(item.agent.name)
+                .child(renderAgentIcon(item.agent, 12, { c }))
+            )
+            .when(item.isWorkingNow, (el) =>
+              el.child(cornerDot(c.working).loop("opacity", { from: 0.35, to: 1, period: 1100 }))
+            )
+            .when(attnTone !== null, (el) =>
+              el.child(cornerDot(c[attnTone!]).loop("opacity", { from: 0.45, to: 1, period: 1200 }))
+            )
+            .when(!item.isWorkingNow && attnTone === null && item.isUnloaded, (el) =>
+              el.child(cornerDot(c.background).border_1().border_color(c.dim))
+            );
     // The project gives way first: the setting promises the machine. It is cut by
     // characters, so its box ends at its text and the separator follows closely.
     const place = [machine, ...sub];
@@ -2412,15 +2477,17 @@ export default class KeepSidebar extends View {
         : estimateTextW(restText) +
           (!dormant || !onShelf || item.isUnloaded ? 16 : 0) +
           (settledVis ? estimateTextW(settledVis.label) + 20 : 0);
-      const room =
+      const placeRoom =
         (this.viewW || 312) -
         CARD_TEXT_INSET -
         8 -
+        (UI.iconXs + 4) -
         rightW -
         place.reduce((sum, text) => sum + Math.min(110, estimateTextW(text)) + 12, 0);
       const fullW = estimateTextW(projectLabel);
-      if (fullW > room) {
-        projectText = middleTruncate(projectLabel, Math.max(5, Math.floor((room * projectLabel.length) / fullW)));
+      // An ellipsis is about as wide as the few pixels a near fit is short of.
+      if (fullW > placeRoom + 6) {
+        projectText = middleTruncate(projectLabel, Math.max(5, Math.floor((placeRoom * projectLabel.length) / fullW)));
       }
     }
     const placeLine = h_flex()
@@ -2429,6 +2496,7 @@ export default class KeepSidebar extends View {
       .min_w(0)
       .items_center()
       .gap(4)
+      .child(withTip(renderAgentIcon(item.agent, UI.iconXs, { c }), item.agent.name))
       .child(flexTruncateText(projectText, { size: UI.fsMeta, color: c.dim, flex: false }).tooltip(projectLabel))
       .children(
         place.flatMap((text) => [
@@ -3065,6 +3133,11 @@ export default class KeepSidebar extends View {
         : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((tab) => tab.active)?.id || null;
       const activePopup = shared("keep.activePopup") as ActivePopupState | null;
       const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
+      // A menu item leads somewhere else, often to a dialog: the row under the pointer drops its actions.
+      if (this._popupTrigger !== null && activePopupTrigger === null && activePopup?.reason === "action") {
+        this.hoveredRow = this._hoveredGroup = null;
+      }
+      this._popupTrigger = activePopupTrigger;
       const userMoves = this._userMoves;
       this._userMoves = {};
       const {
@@ -3096,6 +3169,8 @@ export default class KeepSidebar extends View {
         resolvedFilterKey,
       } = model;
       this._query = q;
+      // Project heads that are not drawn cannot report the pointer leaving.
+      if (q || !s.boringSidebarEnabled) this._hoveredGroup = null;
       const searchIndex = this.searchCursor
         ? Math.max(
             0,
@@ -3361,7 +3436,6 @@ export default class KeepSidebar extends View {
               repoIdentity: pg.repoIdentity || null,
             };
             const openProjMenuFromHdr = (ev: MouseButtonEvent) => {
-              if (pg.isScratch) return;
               const press = capturePopupTriggerPress(pgMenuId, ev);
               toggleAnchoredPopup({
                 triggerId: pgMenuId,
@@ -3372,68 +3446,11 @@ export default class KeepSidebar extends View {
                 props: projMenuProps,
               });
             };
-            const rowBase = h_flex()
-              .id(`pg-row-${pg.key}`)
-              .w_full()
-              .h(PROJECT_HEAD_H)
-              .pr(6)
-              .pl(isMarked ? 0 : RAIL_W)
-              .border_l(isMarked ? RAIL_W : 0)
-              .border_color(c.selRail)
-              .bg(isMarked ? c.selected : c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(4)
-              .child(
-                zedInteractive(
-                  h_flex()
-                    .flex_1()
-                    .h_full()
-                    .pl(ROW_PAD)
-                    .gap(8)
-                    .items_center()
-                    .min_w(0)
-                    .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
-                    .hover((sh) => {
-                      if (!isMarked) sh.bg(c.hover);
-                    })
-                    .child(
-                      renderProjectIcon(pg.name, {
-                        isScratch: Boolean(pg.isScratch),
-                        size: 16,
-                        c,
-                        showFavicons: s.showRepoFavicons !== false,
-                        color: pg.color,
-                        faviconPath: pg.faviconPath,
-                        faviconMachine: pg.faviconMachine,
-                        icon: pg.icon,
-                        seed: pg.repoIdentity || pg.key || pg.name,
-                      })
-                    )
-                    .child(
-                      flexTruncateText(pg.name, {
-                        size: UI.fsSub,
-                        weight: "semibold",
-                        color: isMarked ? c.fg : c.muted,
-                      })
-                    )
-                    .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
-                    .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
-                      e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
-                    ),
-                  {
-                    id: `pg-hdr-${pg.key}`,
-                    role: "button",
-                    label: pg.name,
-                    selected: isHomeActive,
-                    onClick: () => {
-                      if (pg.isScratch) this.toggleSection(pSecKey);
-                      else openProjectHome(pg.key);
-                    },
-                  }
-                )
-              )
-              .child(
+            const menuOpen = activePopupTrigger === pgMenuId;
+            // The buttons show under the pointer, and while their menu is open.
+            const showActions = menuOpen || (activePopupTrigger === null && this._hoveredGroup === pg.key);
+            const buildActions = () =>
+              zedHoverGroup(`pg-row-${pg.key}`, () =>
                 h_flex()
                   .flex_none()
                   .gap(2)
@@ -3443,9 +3460,10 @@ export default class KeepSidebar extends View {
                       zedIconBtn(c, {
                         id: pgMenuId,
                         icon: "more-vertical",
-                        tip: activePopupTrigger === pgMenuId ? "" : t("sidebar.projectMenuTip"),
+                        tip: t("sidebar.projectMenuTip"),
                         size: "sm",
-                        quiet: true,
+                        open: menuOpen,
+                        hoverBg: c.active,
                         onMouseDown: (ev) => {
                           this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
                         },
@@ -3469,6 +3487,7 @@ export default class KeepSidebar extends View {
                       icon: "plus",
                       tip: t("sidebar.newThreadIn", { name: pg.isScratch ? t("common.noProject") : pg.name }),
                       size: "sm",
+                      hoverBg: c.active,
                       onClick: () =>
                         openNewThreadDialog(
                           pg.isScratch
@@ -3484,44 +3503,110 @@ export default class KeepSidebar extends View {
                         ),
                     })
                   )
-                  .child(
-                    zedDisclosureHeader(
-                      h_flex()
-                        .w(UI.btnSmH)
-                        .h_full()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(
-                          svg(I(col ? "chevron-right" : "chevron-down"))
-                            .size(UI.iconSm)
-                            .flex_none()
-                            .text_color(c.dim)
-                        ),
-                      {
-                        id: `pg-chevron-${pg.key}`,
-                        label: t("sidebar.toggleGroup", { name: pg.name }),
-                        expanded: !col,
-                        stopProp: true,
-                        onToggle: () => this.toggleSection(pSecKey),
-                      }
-                    )
-                  )
               );
+            if (!showActions && getQaFrameCollector()) buildActions();
+            const headBg = isMarked ? c.selected : menuOpen ? c.hover : c.chrome;
+            const rowBase = h_flex()
+              .id(`pg-row-${pg.key}`)
+              .w_full()
+              .h(PROJECT_HEAD_H)
+              .pr(BAR_PAD)
+              .pl(isMarked ? 0 : RAIL_W)
+              .border_l(isMarked ? RAIL_W : 0)
+              .border_color(c.selRail)
+              .bg(headBg)
+              .hover((sh) => sh.bg(isMarked ? c.selected : c.hover))
+              .items_center()
+              .child(
+                zedDisclosureHeader(
+                  // The arrow, the tile and the name share the columns of the shelf arrows, agent icons and titles.
+                  h_flex()
+                    .w(ROW_PAD + GROUP_INDENT)
+                    .pl(ROW_PAD)
+                    .h_full()
+                    .flex_none()
+                    .items_center()
+                    .child(
+                      svg(I(col ? "chevron-right" : "chevron-down"))
+                        .size(UI.iconXs)
+                        .flex_none()
+                        .text_color(c.dim)
+                    ),
+                  {
+                    id: `pg-chevron-${pg.key}`,
+                    label: t("sidebar.toggleGroup", { name: pg.name }),
+                    expanded: !col,
+                    stopProp: true,
+                    onToggle: () => this.toggleSection(pSecKey),
+                  }
+                )
+              )
+              .child(
+                zedInteractive(
+                  h_flex()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .min_w(0)
+                    .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
+                    .pl(1)
+                    .gap(9)
+                    .child(
+                      renderProjectIcon(pg.name, {
+                        isScratch: Boolean(pg.isScratch),
+                        size: 14,
+                        c,
+                        showFavicons: s.showRepoFavicons !== false,
+                        color: pg.color,
+                        faviconPath: pg.faviconPath,
+                        faviconMachine: pg.faviconMachine,
+                        icon: pg.icon,
+                        seed: pg.repoIdentity || pg.key || pg.name,
+                      })
+                    )
+                    .child(
+                      flexTruncateText(pg.name, {
+                        size: UI.fsSub,
+                        weight: "semibold",
+                        color: isMarked ? c.fg : c.muted,
+                        flex: false,
+                      })
+                    )
+                    .when(col && pg.rows.length > 0, (e3) => e3.child(zedKbd(c, `${pg.rows.length}`)))
+                    .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
+                    .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
+                      e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
+                    ),
+                  {
+                    id: `pg-hdr-${pg.key}`,
+                    role: "button",
+                    label: pg.name,
+                    selected: isHomeActive,
+                    onClick: () => {
+                      if (pg.isScratch) this.toggleSection(pSecKey);
+                      else openProjectHome(pg.key);
+                    },
+                  }
+                )
+              )
+              .when(showActions, (el) => el.child(buildActions()));
             const entries: FlowEntry[] = [];
             const gap = topFlow.length + topGroups.length > 0 ? PROJECT_GAP : 0;
             topGroups.push({ key: pg.key, gap, entries });
             topCursorY += gap;
             pushFlow(entries, PROJECT_HEAD_H, () =>
-              pg.isScratch
-                ? rowBase
-                : zedListRow(rowBase, {
-                    id: `pg-row-${pg.key}`,
-                    label: pg.name,
-                    cursorPointer: false,
-                    onRightClick: (ev) => openProjMenuFromHdr(ev),
-                  })
+              zedListRow(rowBase, {
+                id: `pg-row-${pg.key}`,
+                label: pg.name,
+                cursorPointer: false,
+                onHover: (hovered, c2) => {
+                  const next = hovered ? pg.key : this._hoveredGroup === pg.key ? null : this._hoveredGroup;
+                  if (next === this._hoveredGroup) return;
+                  this._hoveredGroup = next;
+                  c2.notify();
+                },
+                onRightClick: pg.isScratch ? null : (ev) => openProjMenuFromHdr(ev),
+              })
             );
             for (const item of pg.rows) {
               listThread(item.tabId, !col);
@@ -3623,9 +3708,23 @@ export default class KeepSidebar extends View {
         });
         return { rows, contentH };
       };
-      // A shut shelf that shows the open thread's row says so.
-      const shelfCount = (rows: ShelfRow[], folded: boolean): number | string =>
-        folded && rows.some((r) => r.drawn) ? t("sidebar.shownOf", { n: 1, total: rows.length }) : rows.length;
+      // A shut shelf that shows the open thread's row stands open, says how much it shows and offers the rest.
+      const shelfHead =
+        (key: "working" | "snoozed" | "settled", label: string, rows: ShelfRow[], folded: boolean, note = "") =>
+        (capped: boolean) => {
+          const total = rows.length;
+          const partial = folded && rows.some((r) => r.drawn);
+          let count = (partial || capped) && total > 1 ? t("sidebar.shownOf", { n: 1, total }) : `${total}`;
+          const pinned = key === "working" ? pinnedRows.filter((i) => i.isWorkingNow).length : 0;
+          if (pinned > 0) count += ` · ${t("sidebar.pinnedCount", { n: pinned })}`;
+          const trailing =
+            partial && total > 1
+              ? zedKbd(c, t("sidebar.showMore", { n: total - 1 }), c.muted)
+              : note
+                ? zedKbd(c, note)
+                : undefined;
+          return this.shelfHeader(c, key, label, count, !folded || partial, trailing);
+        };
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
           const colWork = secCollapsed("working");
@@ -3636,14 +3735,7 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "working",
             hdrH: UI.sectionHeadH,
-            head: (count) =>
-              this.shelfHeader(
-                c,
-                "working",
-                t("shelf.titleWorking"),
-                count ?? shelfCount(rows, colWork),
-                workTelemetry
-              ),
+            head: shelfHead("working", t("shelf.titleWorking"), rows, colWork, workTelemetry),
             folded: colWork,
             collapsed: contentH === 0,
             rows,
@@ -3661,8 +3753,7 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "snoozed",
             hdrH: UI.sectionHeadH,
-            head: (count) =>
-              this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), count ?? shelfCount(rows, colSnz), nextWake),
+            head: shelfHead("snoozed", t("shelf.titleSnoozed"), rows, colSnz, nextWake),
             folded: colSnz,
             collapsed: contentH === 0,
             rows,
@@ -3722,8 +3813,7 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "settled",
             hdrH: UI.sectionHeadH,
-            head: (count) =>
-              this.shelfHeader(c, "settled", t("shelf.titleSettled"), count ?? shelfCount(rows, colSet), ""),
+            head: shelfHead("settled", t("shelf.titleSettled"), rows, colSet),
             folded: colSet,
             collapsed: contentH === 0,
             rows,
@@ -4300,6 +4390,7 @@ export default class KeepSidebar extends View {
           focusActiveTerminal();
         }
       };
+      const scrollTrack = () => div().absolute().top(0).bottom(0).right(0).w(SCROLL_TRACK_W).bg(c.chrome);
       const shelvesShown = q.length === 0 && hasBottomShelves && bottomShelves.length > 0;
       const tree = zedInteractive(
         div()
@@ -4460,7 +4551,7 @@ export default class KeepSidebar extends View {
                       .relative()
                       .size(UI.iconBtn)
                       .flex_none()
-                      .bg(projFilter ? c.hover : "#00000000")
+                      .bg(projFilter || activePopupTrigger === "sb-filter-proj" ? c.hover : "#00000000")
                       .flex()
                       .items_center()
                       .justify_center()
@@ -4542,7 +4633,7 @@ export default class KeepSidebar extends View {
                   }
                 )
               )
-              .when(topContentH > topViewportH, (el) => el.child(zedScrollThumb("sb-top-scroll")))
+              .when(topContentH > topViewportH, (el) => el.child(scrollTrack()).child(zedScrollThumb("sb-top-scroll")))
               .child(this.scrollEdge(c, "sb-top-edge-top", "top", Boolean(this._scrollEdgeState.top?.top), shadowMs))
               .child(
                 this.scrollEdge(
@@ -4596,24 +4687,18 @@ export default class KeepSidebar extends View {
                       .w_full()
                       .gap(0)
                       .child(
-                        sh
-                          .head(
-                            sh === working && this._workingCapped && sh.needsScroll
-                              ? t("sidebar.shownOf", { n: 1, total: sh.rows.length })
-                              : undefined
+                        sh.head(sh === working && this._workingCapped === true && sh.needsScroll).when(idx > 0, (el) =>
+                          el.child(
+                            div()
+                              .id(`sec-hdr-sep-${sh.key}`)
+                              .absolute()
+                              .left(0)
+                              .right(0)
+                              .top(0)
+                              .border_t(1)
+                              .border_color(above?.bottom ? c.borderStrong : c.border)
                           )
-                          .when(idx > 0, (el) =>
-                            el.child(
-                              div()
-                                .id(`sec-hdr-sep-${sh.key}`)
-                                .absolute()
-                                .left(0)
-                                .right(0)
-                                .top(0)
-                                .border_t(1)
-                                .border_color(above?.bottom ? c.borderStrong : c.border)
-                            )
-                          )
+                        )
                       )
                       .child(
                         // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
@@ -4672,7 +4757,9 @@ export default class KeepSidebar extends View {
                               }
                             )
                           )
-                          .when(isOpen && sh.needsScroll, (el) => el.child(zedScrollThumb(`sb-shelf-body-${sh.key}`)))
+                          .when(isOpen && sh.needsScroll, (el) =>
+                            el.child(scrollTrack()).child(zedScrollThumb(`sb-shelf-body-${sh.key}`))
+                          )
                           .child(
                             div()
                               .id(`sb-shelf-ghosts-${sh.key}`)
@@ -4821,146 +4908,154 @@ export default class KeepSidebar extends View {
               const buttonsW = (UI.iconBtn + 2) * (archivedCount > 0 ? 5 : 4) + (openPrCount > 0 ? 12 : 0) + 12;
               const modeW = modeTabs.reduce((sum, tab) => sum + estimateTextW(tab.label, UI.fsControl) + 16, 0);
               const wideMode = footerW - BAR_PAD - UI.inset - buttonsW >= modeW;
-              return h_flex()
-                .flex_none()
-                .w_full()
-                .h(UI.statusH)
-                .pl(BAR_PAD)
-                .pr(narrowFooter ? BAR_PAD : UI.inset)
-                .gap(narrowFooter ? 2 : 4)
-                .bg(c.chrome)
-                .items_center()
-                .justify_between()
-                .overflow_hidden()
-                .child(
-                  h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(narrowFooter ? 1 : 2)
-                    .items_center()
-                    .child(
-                      footerBadgeBtn(
-                        "sb-footer-settings",
-                        "settings",
-                        shortcut("mod.open:keep-settings")
-                          ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
-                          : t("sidebar.settings"),
-                        0,
-                        () => openSettingsDialog({})
-                      )
-                    )
-                    .child(
-                      footerBadgeBtn("sb-footer-prs", "git-pull-request", prsTip, openPrCount, () => openPrsDialog({}))
-                    )
-                    .child(
-                      (() => {
-                        const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
-                        const dStatus = getDaemonStatus();
-                        const dPeers = getDaemonPeers();
-                        const issues: string[] = [];
-                        if (dStatus.status === "incompatible") {
-                          issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
-                        } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
-                          issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
-                        }
-                        const seenNames = new Set<string>();
-                        for (const p of dPeers) {
-                          const pName = p?.name || p?.target;
-                          if (!pName || seenNames.has(pName)) continue;
-                          seenNames.add(pName);
-                          if (p?.protocol_mismatch) {
-                            issues.push(`${pName}: ${p.error_code || "incompatible"}`);
-                          } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
-                            issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
-                          } else if (
-                            p?.state === "unreachable" ||
-                            p?.state === "reconnecting" ||
-                            p?.state === "offline"
-                          ) {
-                            issues.push(
-                              `${pName}: ${
-                                p.state === "reconnecting"
-                                  ? t("settings.machineStateConnecting")
-                                  : t("settings.machineStateUnreachable")
-                              }`
-                            );
-                          }
-                        }
-                        for (const m of remoteMachines) {
-                          if (!m.name || seenNames.has(m.name)) continue;
-                          if (m.protocolMismatch) {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
-                          } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
-                          } else if (m.state === "needs_login") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
-                          } else if (m.state === "unreachable" || m.layout === "unavailable") {
-                            seenNames.add(m.name);
-                            issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
-                          }
-                        }
-                        const needsAttn = issues.length > 0;
-                        const tipText = needsAttn
-                          ? `${t("sidebar.machines")} — ${issues.join(", ")}`
-                          : withTotal(t("sidebar.machines"), remoteMachines.length);
-                        return footerBadgeBtn(
-                          "sb-footer-machines",
-                          "server",
-                          tipText,
-                          0,
-                          () => openSettingsDialog({ tab: "machines" }),
-                          needsAttn
-                        );
-                      })()
-                    )
-                    .when(archivedCount > 0, (el) =>
-                      el.child(
+              return (
+                h_flex()
+                  .flex_none()
+                  .w_full()
+                  .h(UI.statusH)
+                  // One line across the window with the status bar's.
+                  .border_t(1)
+                  .border_color(c.border)
+                  .pl(BAR_PAD)
+                  .pr(narrowFooter ? BAR_PAD : UI.inset)
+                  .gap(narrowFooter ? 2 : 4)
+                  .bg(c.chrome)
+                  .items_center()
+                  .justify_between()
+                  .overflow_hidden()
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(narrowFooter ? 1 : 2)
+                      .items_center()
+                      .child(
                         footerBadgeBtn(
-                          "sb-footer-arch",
-                          "archive",
-                          withTotal(t("sidebar.archivedThreads"), archivedCount),
+                          "sb-footer-settings",
+                          "settings",
+                          shortcut("mod.open:keep-settings")
+                            ? `${t("sidebar.settings")} (${shortcut("mod.open:keep-settings")})`
+                            : t("sidebar.settings"),
                           0,
-                          () => run("mod.open", { name: "keep-archive" })
+                          () => openSettingsDialog({})
                         )
                       )
-                    )
-                    .when(!narrowFooter, (el) =>
-                      el.child(
-                        footerBadgeBtn(
-                          "sb-footer-keys",
-                          "keyboard",
-                          shortcut("app.help")
-                            ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
-                            : t("sidebar.keybinds"),
-                          0,
-                          () => run("app.help")
+                      .child(
+                        footerBadgeBtn("sb-footer-prs", "git-pull-request", prsTip, openPrCount, () =>
+                          openPrsDialog({})
                         )
                       )
-                    )
-                )
-                .child(
-                  wideMode
-                    ? zedSeg(c, "sb-footer-mode", modeTabs, mode, setMode, { h: UI.btnSmH })
-                    : h_flex()
-                        .id("sb-footer-mode")
-                        .flex_none()
-                        .bg(c.raised)
-                        .children(
-                          modeTabs.map((tab) =>
-                            zedIconBtn(c, {
-                              id: `sb-footer-mode-${tab.value}`,
-                              icon: tab.icon,
-                              tip: tab.label,
-                              size: "sm",
-                              active: tab.value === mode,
-                              onClick: () => setMode(tab.value),
-                            })
+                      .child(
+                        (() => {
+                          const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
+                          const dStatus = getDaemonStatus();
+                          const dPeers = getDaemonPeers();
+                          const issues: string[] = [];
+                          if (dStatus.status === "incompatible") {
+                            issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
+                          } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
+                            issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
+                          }
+                          const seenNames = new Set<string>();
+                          for (const p of dPeers) {
+                            const pName = p?.name || p?.target;
+                            if (!pName || seenNames.has(pName)) continue;
+                            seenNames.add(pName);
+                            if (p?.protocol_mismatch) {
+                              issues.push(`${pName}: ${p.error_code || "incompatible"}`);
+                            } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
+                              issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
+                            } else if (
+                              p?.state === "unreachable" ||
+                              p?.state === "reconnecting" ||
+                              p?.state === "offline"
+                            ) {
+                              issues.push(
+                                `${pName}: ${
+                                  p.state === "reconnecting"
+                                    ? t("settings.machineStateConnecting")
+                                    : t("settings.machineStateUnreachable")
+                                }`
+                              );
+                            }
+                          }
+                          for (const m of remoteMachines) {
+                            if (!m.name || seenNames.has(m.name)) continue;
+                            if (m.protocolMismatch) {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
+                            } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
+                            } else if (m.state === "needs_login") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
+                            } else if (m.state === "unreachable" || m.layout === "unavailable") {
+                              seenNames.add(m.name);
+                              issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
+                            }
+                          }
+                          const needsAttn = issues.length > 0;
+                          const tipText = needsAttn
+                            ? `${t("sidebar.machines")} — ${issues.join(", ")}`
+                            : withTotal(t("sidebar.machines"), remoteMachines.length);
+                          return footerBadgeBtn(
+                            "sb-footer-machines",
+                            "server",
+                            tipText,
+                            0,
+                            () => openSettingsDialog({ tab: "machines" }),
+                            needsAttn
+                          );
+                        })()
+                      )
+                      .when(archivedCount > 0, (el) =>
+                        el.child(
+                          footerBadgeBtn(
+                            "sb-footer-arch",
+                            "archive",
+                            withTotal(t("sidebar.archivedThreads"), archivedCount),
+                            0,
+                            () => run("mod.open", { name: "keep-archive" })
                           )
                         )
-                );
+                      )
+                      .when(!narrowFooter, (el) =>
+                        el.child(
+                          footerBadgeBtn(
+                            "sb-footer-keys",
+                            "keyboard",
+                            shortcut("app.help")
+                              ? `${t("sidebar.keybinds")} (${shortcut("app.help")})`
+                              : t("sidebar.keybinds"),
+                            0,
+                            () => run("app.help")
+                          )
+                        )
+                      )
+                  )
+                  .child(
+                    wideMode
+                      ? zedSeg(c, "sb-footer-mode", modeTabs, mode, setMode, { h: UI.btnSmH })
+                      : h_flex()
+                          .id("sb-footer-mode")
+                          .flex_none()
+                          .bg(c.raised)
+                          .children(
+                            modeTabs.map((tab) =>
+                              zedIconBtn(c, {
+                                id: `sb-footer-mode-${tab.value}`,
+                                icon: tab.icon,
+                                tip: tab.label,
+                                size: "sm",
+                                active: tab.value === mode,
+                                activeBg: c.segSelected,
+                                onClick: () => setMode(tab.value),
+                              })
+                            )
+                          )
+                  )
+              );
             })()
           )
           // Ghosts and flights move between containers, so they draw in one layer over the

@@ -28,7 +28,6 @@ import {
   selectThread,
   agentMeta,
   lookupSessionView,
-  renderAgentIcon,
   locKey,
   type MachinePrListResult,
   zedBtn,
@@ -38,7 +37,6 @@ import {
   zedDialogFrame,
   zedEmpty,
   zedInertRegion,
-  zedInteractive,
   zedListRow,
   zedParentScope,
   isKeepLayoutActive,
@@ -267,32 +265,20 @@ export default class KeepPullRequests extends View {
       .map(({ pr }) => pr);
   }
 
-  /** The thread's agent, as its tab and sidebar row show it; pressing it opens the thread. */
   private threadBtn(c: ThemePalette, id: string, threadId: string, st: KeepState): Element {
     const m = lookupSessionView(st.sessions, threadId);
     const agent = m?.liveAgent || m?.lastKnownAgent || m?.snapshot?.agent;
-    const label = [t("prs.openThread"), m?.title].filter(Boolean).join(" · ");
-    return zedInteractive(
-      h_flex()
-        .size(UI.btnSmH)
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .hover((sh) => sh.bg(c.selected))
-        .tooltip(label)
-        .child(renderAgentIcon(agentMeta(agent, c), UI.icon, { c })),
-      {
-        id,
-        role: "button",
-        label,
-        stopProp: true,
-        onClick: (_e, c2) => {
-          if (this.needsKeepLayout(c2)) return;
-          safeCloseOverlay(this.liveProps().overlay);
-          selectThread(threadId);
-        },
-      }
-    );
+    return zedIconBtn(c, {
+      id,
+      icon: "terminal",
+      tip: [t("prs.openThread"), m?.title, agent && agentMeta(agent, c).name].filter(Boolean).join(" · "),
+      size: "sm",
+      onClick: (_e, c2) => {
+        if (this.needsKeepLayout(c2)) return;
+        safeCloseOverlay(this.liveProps().overlay);
+        selectThread(threadId);
+      },
+    });
   }
 
   /** Thread actions work only in the Keep layout; outside it the dialog says so instead. */
@@ -348,6 +334,7 @@ export default class KeepPullRequests extends View {
         .filter(Boolean)
         .join(" · ");
       const age = formatRelativeAge(Date.parse(pr.updatedAt));
+      const updated = age && t(age === t("time.now") ? "time.updatedNow" : "time.updatedAgo", { age });
       const row = zedListRow(
         h_flex()
           .flex_none()
@@ -360,11 +347,7 @@ export default class KeepPullRequests extends View {
           .items_center()
           .bg(idx === this.at ? c.hover : "#00000000")
           .hover((sh) => sh.bg(c.hover))
-          .tooltip(
-            [`${vis.label} · ${vis.state}`, pr.title, place, age ? t("time.updatedAgo", { age }) : ""]
-              .filter(Boolean)
-              .join("\n")
-          ),
+          .tooltip([`${vis.label} · ${vis.state}`, pr.title, place, updated].filter(Boolean).join("\n")),
         {
           id: rowId,
           label: pr.title,
@@ -482,7 +465,7 @@ export default class KeepPullRequests extends View {
         // Every loaded row, not the filtered ones, so a filter never moves itself from under the pointer.
         this.prs.length * UI.listRowH +
         UI.menuPadY * 2 +
-        UI.dlgFootH +
+        UI.dlgActionH +
         2;
       const refresh = (_e: unknown, c2: Context) => {
         if (!isKeepLayoutActive()) {
@@ -586,7 +569,6 @@ export default class KeepPullRequests extends View {
                       id: "prs-retry",
                       label: t("common.refresh"),
                       icon: "refresh-cw",
-                      flush: true,
                       onClick: refresh,
                     })
                   : null,

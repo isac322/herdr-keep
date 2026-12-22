@@ -180,6 +180,7 @@ export default class KeepProjectHome extends View {
   threadCursor!: string | null;
   private _groupLimits!: Record<string, number>;
   private _tickPending = false;
+  private _revealPopCursor = false;
   baseByBinding!: Record<string, string>;
   branchCache!: Record<
     string,
@@ -230,7 +231,7 @@ export default class KeepProjectHome extends View {
 
     this.agent = getRememberedLastAgent() || "claude";
 
-    this.branchInput = this.makeInput("projectHome.branchPlaceholder");
+    this.branchInput = this.makeInput("newThread.branchPlaceholder");
     this.titleInput = this.makeInput("projectHome.localNamePlaceholder");
     this._syncPlaceholders = createPlaceholderSync(this._scope, [
       {
@@ -238,7 +239,7 @@ export default class KeepProjectHome extends View {
         set: (next) => {
           this.branchInput = next;
         },
-        make: (value, focused) => this.makeInput("projectHome.branchPlaceholder", value, focused),
+        make: (value, focused) => this.makeInput("newThread.branchPlaceholder", value, focused),
       },
       {
         get: () => this.titleInput,
@@ -834,16 +835,38 @@ export default class KeepProjectHome extends View {
     this._closedOutKind = null;
     if (justClosedSame) return;
     this.popover = this.popover === kind ? null : kind;
-    this.popIdx = -1;
-    if (kind === "agent" && this.popover !== "agent") {
-      this.showMoreAgents = false;
-    }
+    this.showMoreAgents = false;
+    this.popIdx = this.popover ? this.currentPopIdx(kind) : -1;
     if (this.popover) {
       this._popScrollIndexMap = [];
-      this.popScroll?.scroll_to_item?.(0);
+      this._revealPopCursor = true;
       this.handle?.focus?.();
     }
     c2.notify();
+  }
+
+  /** Row of the value in use, where the cursor starts. The worktree list has none. */
+  private currentPopIdx(kind: Exclude<PopoverKind, null>): number {
+    const { proj, binding } = this.resolveContext();
+    if (!proj || !binding) return -1;
+    if (kind === "machine") return proj.bindings.indexOf(binding);
+    if (kind === "agent") {
+      const buckets = this.getAgentBuckets(binding);
+      this.showMoreAgents = buckets.more.some((a) => a.id === this.agent);
+      return agentMenuKeys(buckets, this.showMoreAgents).indexOf(this.agent);
+    }
+    if (kind === "base") {
+      const { flatRows, activeVal } = this.buildBaseGroups(binding, this.resolvedBase(binding));
+      return flatRows.findIndex((r) => r.value === activeVal || r.label === activeVal);
+    }
+    return -1;
+  }
+
+  /** Scrolls a list that has just opened to its cursor, once its rows are known. */
+  private revealPopCursor(): void {
+    if (!this._revealPopCursor) return;
+    this._revealPopCursor = false;
+    this.popScroll.scroll_to_item(this._popScrollIndexMap[this.popIdx] ?? 0);
   }
 
   wrapPopoverContent(kind: Exclude<PopoverKind, null>, card: Element): Element {
@@ -953,10 +976,10 @@ export default class KeepProjectHome extends View {
     this.showMoreAgents = false;
   }
 
-  /** The pointer moves the same cursor as the arrow keys. */
+  /** The pointer moves the same cursor as the arrow keys, and leaves it where it was last. */
   private hoverRow(idx: number, hovered: boolean, cx: Context): void {
-    if (hovered === (this.popIdx === idx)) return;
-    this.popIdx = hovered ? idx : -1;
+    if (!hovered || this.popIdx === idx) return;
+    this.popIdx = idx;
     cx.notify();
   }
 
@@ -965,6 +988,7 @@ export default class KeepProjectHome extends View {
     const scrollMaxH = Math.min(260, Math.max(96, maxH - UI.sectionHeadH - POP_FOOT_H));
     const addIdx = proj.bindings.length;
     this._popScrollIndexMap = proj.bindings.map((_, idx) => idx);
+    this.revealPopCursor();
     const rows = proj.bindings.map((bd, idx) =>
       zedMenuRow(c, {
         id: `ph-m-${bd.bindingKey}`,
@@ -987,6 +1011,7 @@ export default class KeepProjectHome extends View {
               .bg(bd.online ? c.done : c.blocked)
           ),
         cursor: this.popIdx === idx,
+        selectable: true,
         current: bd.bindingKey === activeBinding.bindingKey,
         onHover: (hov, c2) => this.hoverRow(idx, hov, c2),
         onClick: (_e, c2) => {
@@ -1045,6 +1070,7 @@ export default class KeepProjectHome extends View {
     const keys = agentMenuKeys({ pinned, more }, this.showMoreAgents);
     // Shell is below the scrolling rows, so its slot scrolls to the last of them.
     this._popScrollIndexMap = keys.map((_, idx) => Math.max(0, Math.min(idx, keys.length - 2)));
+    this.revealPopCursor();
     return zedFloatCard(c, {
       id: "ph-pop-agent",
       width: 212,
@@ -1097,6 +1123,7 @@ export default class KeepProjectHome extends View {
             tooltip: row.label,
             trailing: row.age,
             cursor: this.popIdx === rowIdx,
+            selectable: true,
             current: activeVal === row.value || activeVal === row.label,
             onHover: (hov, c2) => this.hoverRow(rowIdx, hov, c2),
             onClick: (_e, c2) => {
@@ -1122,6 +1149,7 @@ export default class KeepProjectHome extends View {
       );
     }
     this._popScrollIndexMap = scrollMap;
+    this.revealPopCursor();
 
     return zedFloatCard(c, {
       id: "ph-pop-base",
@@ -1169,6 +1197,7 @@ export default class KeepProjectHome extends View {
     const wts = this.branchCache[binding.bindingKey]?.worktrees || [];
     const scrollMaxH = Math.min(280, Math.max(160, hEff - 130));
     this._popScrollIndexMap = wts.map((_, idx) => idx);
+    this.revealPopCursor();
     const rows = wts.map((wt, idx) => {
       const wtCanon = canonicalComparePath(wt.path, binding.machine);
       const live = buckets.all.find((r) => r.folder && canonicalComparePath(r.folder, r.machine) === wtCanon);
@@ -1479,7 +1508,7 @@ export default class KeepProjectHome extends View {
             .px(10)
             .gap(8)
             .items_center()
-            .bg(!isOnline ? "#00000000" : basePopOpen ? c.selected : c.raised)
+            .bg(!isOnline ? "#00000000" : basePopOpen ? c.hover : c.raised)
             .when(isOnline, (el) =>
               el.hover((sh) => {
                 if (!basePopOpen) sh.bg(c.hover);
@@ -1760,7 +1789,7 @@ export default class KeepProjectHome extends View {
                 .px(10)
                 .gap(8)
                 .items_center()
-                .bg(machinePopOpen ? c.selected : c.raised)
+                .bg(machinePopOpen ? c.hover : c.raised)
                 .hover((sh) => {
                   if (!machinePopOpen) sh.bg(c.hover);
                 })
@@ -1811,7 +1840,7 @@ export default class KeepProjectHome extends View {
             .px(10)
             .gap(8)
             .items_center()
-            .bg(!isOnline ? "#00000000" : agentPopOpen ? c.selected : c.raised)
+            .bg(!isOnline ? "#00000000" : agentPopOpen ? c.hover : c.raised)
             .when(isOnline, (el) =>
               el.hover((sh) => {
                 if (!agentPopOpen) sh.bg(c.hover);
@@ -1853,15 +1882,12 @@ export default class KeepProjectHome extends View {
       const inputRow = (): Element =>
         h_flex()
           .id("ph-input-row")
-          .relative()
           .w_full()
           .h(UI.inputH)
           .items_center()
-          .bg(isOnline ? c.inputBg : "#00000000")
           .child(
             div()
-              .w(68)
-              .pl(10)
+              .w(56)
               .flex_none()
               .text_size(UI.fsSub)
               .font_medium()
@@ -1869,46 +1895,57 @@ export default class KeepProjectHome extends View {
               .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
           )
           .child(
-            zedInputField(c, activeInput, cx, {
-              id: "ph-active-input",
-              quiet: true,
-              noFocusBorder: true,
-              enabled: isOnline,
-              flex: true,
-              hFull: true,
-              textSize: UI.fsControl,
-              textColor: isOnline ? c.fg : c.disabled,
-            })
-          )
-          .child(
-            // Always reserved, so typing never changes the field's width.
             h_flex()
-              .w(30)
+              .relative()
+              .flex_1()
+              .min_w(0)
               .h_full()
-              .flex_none()
               .items_center()
-              .justify_center()
-              .when(hasTyped && isOnline, (el) =>
-                el.child(
-                  zedIconBtn(c, {
-                    id: "ph-input-clear",
-                    icon: "x",
-                    tip: t("projectHome.clearInput"),
-                    size: "xs",
-                    onClick: (_e, c2) => {
-                      activeInput.set_value("");
-                      activeInput.focus();
-                      c2.notify();
-                    },
-                  })
-                )
+              .bg(isOnline ? c.inputBg : "#00000000")
+              .child(
+                zedInputField(c, activeInput, cx, {
+                  id: "ph-active-input",
+                  quiet: true,
+                  noFocusBorder: true,
+                  enabled: isOnline,
+                  flex: true,
+                  hFull: true,
+                  px: 10,
+                  textSize: UI.fsControl,
+                  textColor: isOnline ? c.fg : c.disabled,
+                })
               )
-          )
-          .when(isOnline && isInputFocused(activeInput, cx), (el) =>
-            el.child(div().absolute().left(0).right(0).bottom(0).border_b(2).border_color(c.focusBorder))
+              .child(
+                // Always reserved, so typing never changes the field's width.
+                h_flex()
+                  .w(30)
+                  .h_full()
+                  .flex_none()
+                  .items_center()
+                  .justify_center()
+                  .when(hasTyped && isOnline, (el) =>
+                    el.child(
+                      zedIconBtn(c, {
+                        id: "ph-input-clear",
+                        icon: "x",
+                        tip: t("projectHome.clearInput"),
+                        size: "xs",
+                        onClick: (_e, c2) => {
+                          activeInput.set_value("");
+                          activeInput.focus();
+                          c2.notify();
+                        },
+                      })
+                    )
+                  )
+              )
+              .when(isOnline && isInputFocused(activeInput, cx), (el) =>
+                el.child(div().absolute().left(0).right(0).bottom(0).border_b(2).border_color(c.focusBorder))
+              )
           );
 
       const modeKey = formatStroke("alt-w");
+      const modeTip = t("newThread.modeTip", { key: modeKey });
       const setMode = (next: "local" | "worktree", c2: KeepCx): void => {
         setRememberedWorktreeMode(binding.machine, binding.folder, next);
         this.popover = null;
@@ -1952,12 +1989,12 @@ export default class KeepProjectHome extends View {
                           {
                             value: "local",
                             label: t("newThread.modeLocalShort"),
-                            tooltip: t("common.withKey", { name: t("newThread.modeLocalShort"), key: modeKey }),
+                            tooltip: modeTip,
                           },
                           {
                             value: "worktree",
                             label: t("newThread.modeWorktreeShort"),
-                            tooltip: t("common.withKey", { name: t("newThread.modeWorktreeShort"), key: modeKey }),
+                            tooltip: modeTip,
                           },
                         ],
                         mode,
@@ -2204,8 +2241,7 @@ export default class KeepProjectHome extends View {
               }
               if (nk.key === "enter" && !typing) {
                 c2?.stop_propagation?.();
-                const act = (this.popIdx >= 0 ? actions[this.popIdx] : actions[0]) || actions[0];
-                if (act) act(c2);
+                actions[this.popIdx]?.(c2);
                 return;
               }
             }

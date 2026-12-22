@@ -24,6 +24,8 @@ import {
   resolveEffectiveProject,
   findLayoutNode,
   isPanelOpen,
+  isSidebarHidden,
+  toastMessage,
   getThreadFileStage,
   fileStageSignature,
   resolveSubtabChildren,
@@ -511,6 +513,8 @@ export default class KeepHeader extends View {
           termColNode ? (termColNode.hidden ? "1" : "0") : "none",
           fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
           fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
+          isSidebarHidden() ? "1" : "0",
+          toastMessage() !== null ? "1" : "0",
           activeFileStageSig,
           fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
           fTrack
@@ -1670,14 +1674,12 @@ export default class KeepHeader extends View {
                         zedIconBtn(c, {
                           id: "hdr-snooze",
                           icon: ACTION_ICON.snooze,
-                          tip:
-                            activePopupTrigger === "hdr-snooze"
-                              ? ""
-                              : tipWithKey(
-                                  info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
-                                  "keep-header.open_snooze"
-                                ),
+                          tip: tipWithKey(
+                            info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"),
+                            "keep-header.open_snooze"
+                          ),
                           active: info.snoozedActive,
+                          open: activePopupTrigger === "hdr-snooze",
                           quiet,
                           onMouseDown: (ev) => {
                             this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
@@ -1759,12 +1761,8 @@ export default class KeepHeader extends View {
                   zedIconBtn(c, {
                     id: "hdr-more",
                     icon: "more-horizontal",
-                    tip:
-                      activePopupTrigger === "hdr-more"
-                        ? ""
-                        : compactXs
-                          ? t("header.moreActionsTip")
-                          : t("header.threadActions"),
+                    tip: compactXs ? t("header.moreActionsTip") : t("header.threadActions"),
+                    open: activePopupTrigger === "hdr-more",
                     quiet,
                     onMouseDown: (ev) => {
                       this._morePress = capturePopupTriggerPress("hdr-more", ev);

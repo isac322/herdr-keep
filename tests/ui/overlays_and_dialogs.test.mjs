@@ -2240,7 +2240,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         host.layout.children.find((c) => c.id === "panel").hidden = true;
         host.layout.children.find((c) => c.id === "panel").children[0].active = "diff";
 
-        // keep-new-thread renders branch BEFORE host count pill in right-hand row tags
+        // keep-new-thread rows name the machines; the branch is only in the location band
         const { view: ntView, cx: ntCx } = mountView("keep-new-thread", {});
         const ntTree = ntView.render(ntCx);
         const acmeRow =
@@ -2249,16 +2249,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           findById(ntTree, `nt-pr-${acmeProj.bindings[0].projectKey}`)?.node;
         assert.ok(acmeRow, "(22): keep-new-thread renders acme project row");
         const rowTexts = collectText(acmeRow).join(" | ");
-        const brPos = rowTexts.indexOf("main");
-        const hostPos = Math.max(rowTexts.indexOf("machines"), rowTexts.indexOf("머신"));
-        assert.ok(
-          brPos >= 0 && hostPos > brPos,
-          `(22): keep-new-thread places git branch before host badge (${rowTexts})`
-        );
+        assert.ok(rowTexts.includes("machines") || rowTexts.includes("머신"), "(22): the row counts the machines");
+        assert.ok(!rowTexts.includes("main"), "(22): the row leaves the branch to the location band");
         ntView.close?.();
 
         console.log(
-          "PASS (22): keep-project-home (multi-machine, offline recovery, fetch, base_ref, 0 leaks) & keep-new-thread branch-first order"
+          "PASS (22): keep-project-home (multi-machine, offline recovery, fetch, base_ref, 0 leaks) & keep-new-thread rows"
         );
       } finally {
         core.closeProjectHome();
@@ -2971,8 +2967,48 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Clicking a different trigger after on_mouse_down_out opens it immediately"
         );
 
+        // A picker opens on the value in use, so Enter changes nothing by itself.
+        phView.popover = null;
+        phView.agent = "codex";
+        core.setInputFocusTracked(phView.branchInput, false);
+        core.setInputFocusTracked(phView.titleInput, false);
+        clickElement(phView.render(phCx), "ph-trigger-agent");
+        nodeHandler(phView.render(phCx), "keydown")({ key: "enter" }, phCx);
+        assert.equal(phView.agent, "codex", "Opening the agent menu and pressing Enter keeps the agent");
+        assert.equal(phView.popover, null);
+
+        // The page takes the status bar's room, unless a hidden sidebar's undo strip is in the bar.
+        const statusbar = { id: "statusbar", hidden: false };
+        const savedLayout = host.layout;
+        const side = { id: "sidebar", hidden: false };
+        host.layout = {
+          id: "root",
+          children: [side, statusbar, ...savedLayout.children.filter((n) => !["sidebar", "statusbar"].includes(n.id))],
+        };
+        const statusbarRun = () => {
+          host.runs.length = 0;
+          core.syncHostChrome();
+          return host.runs.find((r) => r.args?.id === "statusbar")?.cmd;
+        };
+        assert.equal(statusbarRun(), "layout.hide", "Project home hides the empty status bar");
+        statusbar.hidden = true;
+        assert.equal(statusbarRun(), undefined, "A hidden bar is not hidden twice");
+        core.setUi({ toast: { id: "u", message: "Archived", createdAt: 1, expiresAt: Date.now() + 5000 } });
+        assert.equal(statusbarRun(), undefined, "The sidebar shows the undo strip while it is open");
+        side.hidden = true;
+        assert.equal(statusbarRun(), "layout.show", "Undo stays reachable with the sidebar hidden");
+        core.setUi({ toast: null });
+        side.hidden = false;
+        host.runs.length = 0;
         phView.close?.();
         core.closeProjectHome();
+        const homeEnd = host.runs.map((r) => `${r.cmd}:${r.args?.id || r.args?.stack}`);
+        assert.ok(
+          homeEnd.indexOf("layout.show:statusbar") >= 0 &&
+            homeEnd.indexOf("layout.show:statusbar") < homeEnd.indexOf("layout.select:work-content"),
+          "The bar is back before the terminal, which keeps its size"
+        );
+        host.layout = savedLayout;
 
         // 2. keep-settings: scope offline notice + local-prefs reset button
         const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "general", overlay: "ov-set-23" });

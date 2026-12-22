@@ -881,14 +881,13 @@ export class FolderBrowserController {
           zedDlgFoot(c, {
             leftEl: this.isGit ? div().text_size(UI.fsMeta).text_color(c.done).child(t("browser.gitRepoPill")) : null,
             rightEl: h_flex()
-              .h_full()
+              .gap(8)
               .items_center()
               .child(
                 zedBtn(c, {
                   id: "fb-cancel",
                   label: t("common.cancel"),
                   variant: "ghost",
-                  flush: true,
                   minW: 64,
                   onClick: (_e, c2) => {
                     this.commitRememberedPath();
@@ -901,7 +900,6 @@ export class FolderBrowserController {
                   zedBtn(c, {
                     id: "fb-load-more",
                     label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
-                    flush: true,
                     minW: 64,
                     disabled: this.loadingMore,
                     onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
@@ -913,7 +911,6 @@ export class FolderBrowserController {
                   id: "fb-select",
                   label: t("browser.selectFolder"),
                   variant: "primary",
-                  flush: true,
                   minW: 64,
                   disabled: !this.cwdValid || Boolean(this.error) || this.showLoading,
                   onClick: (_e, c2) => {

@@ -31,6 +31,7 @@ import {
   threadStateSince,
   copyToClipboard,
   middleTruncate,
+  hostZoom,
   openExternalUrl,
   openLocalFolder,
   showToast,
@@ -58,6 +59,8 @@ import {
 
 /** Width of the label column; every value starts right after it. */
 const LABEL_W = 104;
+/** Average glyph width of a value, to decide where a long one is cut in the middle. */
+const VALUE_CHAR_W = 7;
 
 export default class KeepDetails extends View {
   _scope!: ViewScope | null;
@@ -68,10 +71,13 @@ export default class KeepDetails extends View {
   _cancelSinceTick!: (() => void) | null;
   _sinceTickAt!: number;
   bodyScroll!: ScrollHandle | null;
+  /** Width of the panel in authored px; 0 until the first layout. */
+  _viewW!: number;
   /** Laid-out height of each section's rows (`measureHeight`), so an open section closes around them. */
   _sectionH!: Record<string, number>;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    this._viewW = 0;
     this._sectionH = {};
     this._scope = createViewScope(this, cx, { modName: "keep-details" });
     this.collapsed = { state: false, workspace: false };
@@ -152,6 +158,13 @@ export default class KeepDetails extends View {
       .when(Boolean(actions), (el) =>
         actions ? el.child(h_flex().flex_none().pl(8).items_center().child(actions)) : el
       );
+  }
+
+  /** `v` cut in the middle, where a path or branch says least, to the room beside `actions` icon buttons. */
+  fitValue(v: string, actions: number): string {
+    if (this._viewW <= 0) return middleTruncate(v, 24);
+    const room = this._viewW - UI.inset * 2 - LABEL_W - 8 - actions * (UI.btnSmH + 2);
+    return middleTruncate(v, Math.max(12, Math.floor(room / VALUE_CHAR_W)));
   }
 
   /** Opens Files at `dir`, the same request a terminal folder link makes. */
@@ -361,7 +374,9 @@ export default class KeepDetails extends View {
             },
           })
         );
-      wsRows.push(() => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions }));
+      wsRows.push(() =>
+        this.kv(c, t("details.workspace"), this.fitValue(effCwd, effMachine ? 2 : 3), { actions: wsActions })
+      );
       const projKey = projectStorageKey(effMachine, effCwd);
       const uProj = findUnifiedProjectByKey(projKey, st, spaces());
       if (uProj && !uProj.isScratch) {
@@ -384,7 +399,7 @@ export default class KeepDetails extends View {
     }
     if (effBranch) {
       wsRows.push(() =>
-        this.kv(c, t("details.branch"), middleTruncate(effBranch, 22), {
+        this.kv(c, t("details.branch"), this.fitValue(effBranch, 2), {
           actions: h_flex()
             .items_center()
             .gap(2)
@@ -473,6 +488,13 @@ export default class KeepDetails extends View {
       .size_full()
       .bg(c.chrome)
       .overflow_hidden()
+      .on_size_change((sz, c2) => {
+        if (this._closed || !sz || sz.width <= 0) return;
+        const w = sz.width / hostZoom();
+        if (Math.abs(w - this._viewW) < 0.5) return;
+        this._viewW = w;
+        c2?.notify?.();
+      })
       .child(
         v_flex()
           .id("panel-details-anim")
@@ -535,14 +557,18 @@ export default class KeepDetails extends View {
                   .id("dt-sec-state")
                   .w_full()
                   .flex_none()
-                  .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH) : 0)
+                  .h(
+                    stateOpen
+                      ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH + UI.menuPadY * 2)
+                      : 0
+                  )
                   .opacity(stateOpen ? 1 : 0)
                   .overflow_hidden()
                   .gap(0)
                   .transition("height", { duration: 180, easing: "ease-out" })
                   .transition("opacity", { duration: 150, easing: "ease-out" })
                   .child(
-                    measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "state", () =>
+                    measureHeight(v_flex().w_full().flex_none().py(UI.menuPadY), this._sectionH, "state", () =>
                       Boolean(this._closed)
                     ).children(renderedState)
                   ),
@@ -551,14 +577,18 @@ export default class KeepDetails extends View {
                   .id("dt-sec-ws")
                   .w_full()
                   .flex_none()
-                  .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH) : 0)
+                  .h(
+                    wsOpen
+                      ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH + UI.menuPadY * 2)
+                      : 0
+                  )
                   .opacity(wsOpen ? 1 : 0)
                   .overflow_hidden()
                   .gap(0)
                   .transition("height", { duration: 180, easing: "ease-out" })
                   .transition("opacity", { duration: 150, easing: "ease-out" })
                   .child(
-                    measureHeight(v_flex().w_full().flex_none().gap(0), this._sectionH, "workspace", () =>
+                    measureHeight(v_flex().w_full().flex_none().py(UI.menuPadY), this._sectionH, "workspace", () =>
                       Boolean(this._closed)
                     ).children(renderedWs)
                   ),

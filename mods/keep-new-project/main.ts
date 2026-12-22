@@ -37,7 +37,8 @@ import {
   registerProject,
   zedIconBtn,
   zedBtn,
-  zedSearchBar,
+  zedInputBar,
+  zedVRule,
   zedCheckbox,
   zedEmpty,
   machineTone,
@@ -784,7 +785,7 @@ export default class KeepNewProject extends View {
         : this.fallbackNotice;
       this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
       const toolbarH = UI.inputH + 17;
-      const chromeH = UI.dlgHeadH + toolbarH + UI.dlgFootH + 2 * UI.menuPadY + 2;
+      const chromeH = UI.dlgHeadH + toolbarH + UI.dlgActionH + 2 * UI.menuPadY + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
@@ -911,31 +912,45 @@ export default class KeepNewProject extends View {
               .border_b(1)
               .border_color(c.borderSubtle)
               .child(
-                zedSearchBar(c, {
+                zedInputBar(c, {
                   id: "np-query-bar",
                   input: this.queryInput,
                   cx,
+                  h: UI.inputH,
+                  flush: true,
                   flex: true,
-                  onClear: (c2) => this.clearQuery(c2),
-                })
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .h(UI.inputH)
-                  .child(
+                  inputPadX: 12,
+                  placeholderIcon: "search",
+                  trailing: [
+                    this.query
+                      ? h_flex()
+                          .flex_none()
+                          .pr(8)
+                          .child(
+                            zedIconBtn(c, {
+                              id: "np-query-bar-clear",
+                              icon: "x",
+                              size: "xs",
+                              tip: t("common.clearSearch"),
+                              onClick: (_e, c2) => this.clearQuery(c2),
+                            })
+                          )
+                      : null,
+                    zedVRule(c, { mx: 0, color: c.borderStrong }),
                     zedBtn(c, {
                       id: "np-browse",
                       label: t("newProject.browse"),
                       icon: "folder",
+                      variant: "ghost",
                       flush: true,
                       onClick: (_e, c2) => {
                         const runBrowse = (c3: AsyncContext) => this.browse(c3);
                         if (this._scope?.spawn) this._scope.spawn(runBrowse);
                         else c2.spawn(runBrowse);
                       },
-                    })
-                  )
+                    }),
+                  ],
+                })
               )
           )
           .when(Boolean(machineNotice), (el) =>
@@ -974,10 +989,8 @@ export default class KeepNewProject extends View {
                         .px(UI.inset)
                         .gap(8)
                         .items_center()
-                        .bg(on ? c.selected : "#00000000")
-                        .hover((sh) => {
-                          if (!on) sh.bg(c.hover);
-                        })
+                        .bg(on ? c.hover : "#00000000")
+                        .hover((sh) => sh.bg(c.hover))
                         .child(
                           item.icon
                             ? div()
@@ -1104,7 +1117,6 @@ export default class KeepNewProject extends View {
                 icon: selectedAlreadyBound ? null : "plus",
                 kbd: noMatches ? null : "↵",
                 variant: "primary",
-                flush: true,
                 minW: 64,
                 busy: this._submitting,
                 disabled: noMatches,

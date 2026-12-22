@@ -60,6 +60,7 @@ import {
   zedListRow,
   zedInteractive,
   zedParentScope,
+  zedHoverGroup,
   setQaScopeMeta,
   withFrameSnapshot,
   measureHeight,
@@ -414,6 +415,8 @@ export default class KeepDiff extends View {
   _viewW!: number;
   /** Scroll position of each patch list by its focused path, "" for all changes. */
   _patchScrolls!: Map<string, VirtualListScrollHandle>;
+  /** Path of the changed-file row under the pointer; its actions show only then. */
+  _hoverPath!: string | null;
   /** Sideways scroll the file heads were last drawn against. */
   _headX!: number;
   _cancelHeadSync!: (() => void) | null;
@@ -448,6 +451,7 @@ export default class KeepDiff extends View {
     this._viewW = 0;
     this._patchScrolls = new Map();
     this.ensurePatchScroll("");
+    this._hoverPath = null;
     this._headX = 0;
     this._cancelHeadSync = null;
   }
@@ -734,7 +738,7 @@ export default class KeepDiff extends View {
     c: ThemePalette,
     key: "files" | "diff",
     label: string,
-    { count, trailing }: { count?: number; trailing?: Element }
+    { count, trailing }: { count?: number | string; trailing?: Element }
   ): Element {
     return zedSectionHead(c, {
       id: `diff-hdr-${key}`,
@@ -799,6 +803,7 @@ export default class KeepDiff extends View {
       const panelVisible = isPanelOpen("panel") && panelActive === "diff";
 
       if (!panelVisible) {
+        this._hoverPath = null;
         if (this.wasVisible || this.watcher || this._loader.loading) {
           this.wasVisible = false;
           this._loader.cancel();
@@ -1085,12 +1090,11 @@ export default class KeepDiff extends View {
                                   .child(
                                     flexTruncateText(name, {
                                       size: UI.fsControl,
-                                      color: f.deleted && !on ? c.muted : c.fg,
+                                      color: c.fg,
                                       flex: false,
                                     })
                                   )
-                                  .child(flexTruncateText(dir, { size: UI.fsMeta, color: c.dim }))
-                                  .when(Boolean(counts), (el2) => (counts ? el2.child(counts) : el2)),
+                                  .child(flexTruncateText(dir, { size: UI.fsMeta, color: c.dim })),
                                 {
                                   id: rowId,
                                   label: f.rel,
@@ -1100,37 +1104,43 @@ export default class KeepDiff extends View {
                                     else this.setFocus(on ? null : f.path, c2);
                                   },
                                   onDoubleClick: canOpen ? (_e, c2) => this.openChangedFile(f, c2) : null,
+                                  onHover: (over, c2) => {
+                                    if (over === (this._hoverPath === f.path)) return;
+                                    this._hoverPath = over ? f.path : null;
+                                    c2.notify();
+                                  },
                                 }
                               );
-                              return zedParentScope(rowId, () =>
-                                row.child(
-                                  h_flex()
-                                    .flex_none()
-                                    .gap(2)
-                                    .child(
-                                      // The empty slot keeps the counts in one column.
-                                      canOpen
-                                        ? zedIconBtn(c, {
+                              return zedHoverGroup(rowId, () =>
+                                row
+                                  .child(
+                                    // Mounted at rest too, so pointing at a row moves nothing in it.
+                                    h_flex()
+                                      .flex_none()
+                                      .gap(2)
+                                      .opacity(this._hoverPath === f.path ? 1 : 0)
+                                      .when(canOpen, (el2) =>
+                                        el2.child(
+                                          zedIconBtn(c, {
                                             id: `${rowId}-open`,
                                             icon: "arrow-up-right",
                                             tip: t("files.openInStage"),
                                             size: "sm",
-                                            quiet: true,
                                             onClick: (_e, c2) => this.openChangedFile(f, c2),
                                           })
-                                        : div().w(UI.btnSmH)
-                                    )
-                                    .child(
-                                      zedIconBtn(c, {
-                                        id: `${rowId}-reveal`,
-                                        icon: ACTION_ICON.showInFiles,
-                                        tip: t("diff.showInFiles"),
-                                        size: "sm",
-                                        quiet: true,
-                                        onClick: (_e, c2) => this.showInFiles(f, c2),
-                                      })
-                                    )
-                                )
+                                        )
+                                      )
+                                      .child(
+                                        zedIconBtn(c, {
+                                          id: `${rowId}-reveal`,
+                                          icon: ACTION_ICON.showInFiles,
+                                          tip: t("diff.showInFiles"),
+                                          size: "sm",
+                                          onClick: (_e, c2) => this.showInFiles(f, c2),
+                                        })
+                                      )
+                                  )
+                                  .when(Boolean(counts), (el2) => (counts ? el2.child(counts) : el2))
                               );
                             })
                           ),
@@ -1149,13 +1159,17 @@ export default class KeepDiff extends View {
                     // A file with a patch is named by its own head below.
                     focusPath && patch.rows.length === 0 ? basenameOfPath(focusPath) : t("diff.unifiedDiff"),
                     {
-                      trailing: zedParentScope("diff-hdr-diff", () => {
-                        const counts = focusPath ? null : lineCounts(c, patch.adds, patch.dels);
-                        return h_flex()
+                      // Totals follow the label like every other count, so the heads below own the right column.
+                      count: focusPath
+                        ? undefined
+                        : [patch.adds > 0 && `+${patch.adds}`, patch.dels > 0 && `-${patch.dels}`]
+                            .filter(Boolean)
+                            .join(" "),
+                      trailing: zedParentScope("diff-hdr-diff", () =>
+                        h_flex()
                           .flex_none()
                           .gap(8)
                           .items_center()
-                          .when(Boolean(counts), (e2) => (counts ? e2.child(counts) : e2))
                           .when(Boolean(focusPath), (e2) =>
                             e2.child(
                               zedBtn(c, {
@@ -1182,8 +1196,8 @@ export default class KeepDiff extends View {
                                 },
                               })
                             )
-                          );
-                      }),
+                          )
+                      ),
                     }
                   )
                 )

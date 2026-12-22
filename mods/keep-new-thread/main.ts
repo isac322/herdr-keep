@@ -100,8 +100,6 @@ import type {
 
 /** One-click agent chips in the footer, at most. */
 const QUICK_AGENT_LIMIT = 3;
-/** The key hints under the project list. */
-const HINT_H = 24;
 /** Chip floor = 8px padding + 14px icon + 8px padding: the icon never clips. */
 const QUICK_CHIP_MIN_W = 30;
 const QUICK_CHIP_MAX_W = 132;
@@ -811,7 +809,7 @@ export default class KeepNewThread extends View {
    */
   private pickRows(): number {
     const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgFootH - UI.inputH - 16;
+    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgActionH - UI.inputH - 16;
     return Math.max(PICK_MIN_ROWS, Math.min(PICK_MAX_ROWS, Math.floor(room / UI.listRowH)));
   }
 
@@ -1304,8 +1302,7 @@ export default class KeepNewThread extends View {
       // Content need (every project row plus "Add project") is frozen per opening so filtering never
       // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
       // window, never past its edge, so a resize with the launcher open refits it.
-      this.launchNeed ||=
-        UI.dlgHeadH + 1 + HINT_H + 2 * UI.dlgFootH + 2 * UI.menuPadY + 2 + (filtered.length + 1) * UI.listRowH;
+      this.launchNeed ||= UI.dlgHeadH + 1 + 2 * UI.dlgActionH + 2 * UI.menuPadY + (filtered.length + 1) * UI.listRowH;
       this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, LAUNCH_MAX_H);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
@@ -1334,6 +1331,8 @@ export default class KeepNewThread extends View {
       const hostActive = this.hostPickerActive(hasHosts);
       const baseActive = this.basePickerActive(worktreeVisible);
       const worktreeDisabledReason = t(isScratch ? "newThread.scratchHint" : "newThread.notGitHint");
+      const modeKey = formatStroke("alt-w");
+      const modeTip = worktreeAllowed ? t("newThread.modeTip", { key: modeKey }) : null;
       const targetPath = !isScratch ? this.folder || selectedItem?.folder || selectedItem?.root || "" : "";
       const curGi =
         !isScratch && targetPath
@@ -1465,18 +1464,6 @@ export default class KeepNewThread extends View {
                             item.bindings[0]
                           : null;
                       const rowMachine = activeItemBinding ? activeItemBinding.machine : item.machine;
-                      const rowFolder = activeItemBinding?.folder || item.folder;
-                      const rowRoot = activeItemBinding?.root || item.root;
-                      const gi =
-                        !item.isScratch && rowFolder
-                          ? st.gitCache?.[locKey(rowMachine ?? null, rowFolder)] ||
-                            st.gitCache?.[rowFolder] ||
-                            (rowRoot
-                              ? st.gitCache?.[locKey(rowMachine ?? null, rowRoot)] || st.gitCache?.[rowRoot]
-                              : null) ||
-                            null
-                          : null;
-                      const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
                       const multiHostEnv = machineOpts.length > 1;
                       const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
                       const bindingHostsCount = isMultiBindingRow
@@ -1534,16 +1521,6 @@ export default class KeepNewThread extends View {
                               .flex_none()
                               .gap(6)
                               .items_center()
-                              .when(Boolean(branchTxt), (e2) =>
-                                e2.child(
-                                  flexTruncateText(branchTxt, {
-                                    size: UI.fsMeta,
-                                    color: c.dim,
-                                    flex: false,
-                                    maxW: 120,
-                                  })
-                                )
-                              )
                               .when(Boolean(hostLabel), (e2) =>
                                 e2.child(
                                   flexTruncateText(hostLabel, {
@@ -1557,7 +1534,7 @@ export default class KeepNewThread extends View {
                               .when(item.isScratch, (e2) =>
                                 e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
                               )
-                              // Permanent return-key slot keeps branch & machine tags aligned across active/inactive rows
+                              // Permanent return-key slot keeps machine tags aligned across active/inactive rows
                               .child(
                                 h_flex()
                                   .w(18)
@@ -1610,32 +1587,6 @@ export default class KeepNewThread extends View {
                 })
               )
               .child(
-                h_flex()
-                  .id("nt-key-hints")
-                  .flex_none()
-                  .w_full()
-                  .min_w(0)
-                  .overflow_hidden()
-                  .h(HINT_H)
-                  .px(UI.inset)
-                  .gap(12)
-                  .items_center()
-                  .children(
-                    [
-                      ["↑↓", t("common.project")],
-                      [formatStroke("tab"), t("newThread.agentHint")],
-                      ...(worktreeAllowed ? [[formatStroke("alt-w"), t("newThread.modeHint")]] : []),
-                    ].map(([key, label]) =>
-                      h_flex()
-                        .flex_none()
-                        .gap(4)
-                        .items_center()
-                        .child(zedKbd(c, key, c.muted))
-                        .child(zedKbd(c, label))
-                    )
-                  )
-              )
-              .child(
                 v_flex()
                   .flex_none()
                   .w_full()
@@ -1646,7 +1597,7 @@ export default class KeepNewThread extends View {
                       .id("nt-context-band")
                       .flex_none()
                       .w_full()
-                      .h(UI.dlgFootH)
+                      .h(UI.dlgActionH)
                       .px(UI.inset)
                       .gap(8)
                       .bg(c.chrome)
@@ -1664,13 +1615,17 @@ export default class KeepNewThread extends View {
                               c,
                               "nt-mode",
                               [
-                                { value: "local", label: t("newThread.modeLocalShort") },
-                                { value: "worktree", label: t("newThread.modeWorktreeShort") },
+                                { value: "local", label: t("newThread.modeLocalShort"), tooltip: modeTip },
+                                { value: "worktree", label: t("newThread.modeWorktreeShort"), tooltip: modeTip },
                               ],
                               activeWorktreeMode,
                               (mode, c2) => this.setMode(mode, c2),
-                              { enabled: worktreeAllowed, h: UI.btnSmH }
+                              { enabled: worktreeAllowed }
                             )
+                          )
+                          // The branch field needs this room in Worktree mode.
+                          .when(worktreeAllowed && !worktreeVisible, (el) =>
+                            el.gap(8).items_center().child(zedKbd(c, modeKey))
                           )
                       )
                       .when(noMatches, (el) =>
@@ -1696,11 +1651,11 @@ export default class KeepNewThread extends View {
                               zedInteractive(
                                 h_flex()
                                   .w(isScratch ? 160 : 112)
-                                  .h(UI.btnSmH)
+                                  .h(UI.ctlH)
                                   .px(6)
                                   .gap(4)
                                   .items_center()
-                                  .bg(hostActive ? c.selected : c.raised)
+                                  .bg(hostActive ? c.hover : c.raised)
                                   .hover((sh) => {
                                     if (!hostActive) sh.bg(c.hover);
                                   })
@@ -1744,6 +1699,7 @@ export default class KeepNewThread extends View {
                                   id: o.id,
                                   label: o.label,
                                   cursor: i === cursor,
+                                  selectable: true,
                                   current: o.selected,
                                   trailing: o.online
                                     ? null
@@ -1804,11 +1760,11 @@ export default class KeepNewThread extends View {
                                 .child(
                                   zedInteractive(
                                     h_flex()
-                                      .h(UI.btnSmH)
+                                      .h(UI.ctlH)
                                       .px(6)
                                       .gap(4)
                                       .items_center()
-                                      .bg(this.showBasePicker ? c.selected : c.raised)
+                                      .bg(this.showBasePicker ? c.hover : c.raised)
                                       .hover((sh) => {
                                         if (!this.showBasePicker) sh.bg(c.hover);
                                       })
@@ -1851,6 +1807,7 @@ export default class KeepNewThread extends View {
                                       id: `nt-br-${optR.id}`,
                                       label: optR.label,
                                       cursor: rIdx === cursor,
+                                      selectable: true,
                                       current: activeVal === optR.value || activeVal === optR.label,
                                       onClick: (_ev, c2) => this.pickBase(rIdx, c2),
                                     })
@@ -1899,8 +1856,8 @@ export default class KeepNewThread extends View {
                                   zedInputField(c, this.branchInput, cx, {
                                     id: "nt-branch-input",
                                     flex: true,
-                                    h: UI.btnSmH,
-                                    px: 6,
+                                    h: UI.ctlH,
+                                    px: 8,
                                     textSize: UI.fsSub,
                                   })
                                 )
@@ -1956,10 +1913,10 @@ export default class KeepNewThread extends View {
                       .id("nt-footer")
                       .flex_none()
                       .w_full()
-                      .h(UI.dlgFootH)
+                      .h(UI.dlgActionH)
                       .border_t(1)
                       .border_color(c.ruleOnPopover)
-                      .pl(UI.inset)
+                      .px(UI.inset)
                       .gap(4)
                       .items_center()
                       .child(
@@ -1983,12 +1940,12 @@ export default class KeepNewThread extends View {
                                   .flex_initial()
                                   .min_w(QUICK_CHIP_MIN_W)
                                   .max_w(QUICK_CHIP_MAX_W)
-                                  .h(UI.btnSmH)
+                                  .h(UI.ctlH)
                                   .px(8)
                                   .gap(6)
                                   .items_center()
                                   .overflow_hidden()
-                                  .bg(on ? c.selected : "#00000000")
+                                  .bg(on ? c.segSelected : "#00000000")
                                   .hover((sh) => {
                                     if (!on) sh.bg(c.hover);
                                   })
@@ -2021,11 +1978,11 @@ export default class KeepNewThread extends View {
                         zedInteractive(
                           h_flex()
                             .flex_none()
-                            .h(UI.btnSmH)
+                            .h(UI.ctlH)
                             .px(6)
                             .gap(5)
                             .items_center()
-                            .bg(this.showAgents || !agentInQuick ? c.selected : "#00000000")
+                            .bg(this.showAgents ? c.hover : agentInQuick ? "#00000000" : c.segSelected)
                             .hover((sh) => {
                               if (!this.showAgents && agentInQuick) sh.bg(c.hover);
                             })
@@ -2068,7 +2025,13 @@ export default class KeepNewThread extends View {
                           }
                         )
                       )
-                      .child(div().flex_1())
+                      .child(
+                        h_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .pl(4)
+                          .child(zedKbd(c, formatStroke("tab")).id("nt-agent-key").tooltip(t("newThread.chooseAgent")))
+                      )
                       .child(
                         zedBtn(c, {
                           id: "nt-start",
@@ -2079,7 +2042,6 @@ export default class KeepNewThread extends View {
                           icon: "play",
                           kbd: "↵",
                           variant: "primary",
-                          flush: true,
                           minW: 88,
                           disabled: noMatches || !getMachineHealth(this.machine).online,
                           onClick: (_e, c2) => {
@@ -2108,9 +2070,10 @@ export default class KeepNewThread extends View {
               .child(
                 div()
                   .absolute()
-                  .right(10)
+                  .right(UI.inset)
                   .id("nt-agent-reveal")
-                  .bottom(UI.dlgFootH + 6)
+                  // 4px above the button, which stands 8px inside the foot.
+                  .bottom(UI.dlgActionH - 4)
                   .opacity(this.pickerOpening ? 0.4 : 1)
                   .transition("opacity", { duration: 120, easing: "ease-out" })
                   .child(
@@ -2130,7 +2093,7 @@ export default class KeepNewThread extends View {
                         shortcut: (id) => slotKeyById.get(id) || null,
                         scrollId: "nt-agent-pop-scroll",
                         scroll: this.agentPopScroll,
-                        maxH: Math.min(300, bodyH - UI.dlgFootH - 16),
+                        maxH: Math.min(300, bodyH - UI.dlgActionH - 16),
                         onPick: (id, c2) => this.closeAgents(c2, id),
                         onToggleMore: (c2) => {
                           this.agentCursor = "more";

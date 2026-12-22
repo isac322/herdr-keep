@@ -15,6 +15,7 @@ import {
   zedSectionHead,
   zedIconBtn,
   zedBtn,
+  zedDlgFoot,
   bindPopupEscapeKey,
   markPopupOpened,
   markPopupClosed,
@@ -218,29 +219,20 @@ export default class KeepFilePicker extends View {
           )
           .when(mode !== "secondary" && files.length > 1, (el) =>
             el.child(
-              h_flex()
-                .flex_none()
-                .w_full()
-                .h(UI.dlgFootH)
-                .border_t(1)
-                .border_color(c.ruleOnPopover)
-                .items_stretch()
-                .justify_end()
-                .child(
-                  zedBtn(c, {
-                    id: "fp-close-all",
-                    label: t("files.pickerCloseAll"),
-                    flush: true,
-                    variant: "ghost",
-                    onClick: () => {
-                      if (tabId) {
-                        closeAllFileTabs(tabId);
-                        focusActiveTerminalPane(tabId);
-                      }
-                      closePopupAction(this.liveProps(), "action");
-                    },
-                  })
-                )
+              zedDlgFoot(c, {
+                rightEl: zedBtn(c, {
+                  id: "fp-close-all",
+                  label: t("files.pickerCloseAll"),
+                  variant: "ghost",
+                  onClick: () => {
+                    if (tabId) {
+                      closeAllFileTabs(tabId);
+                      focusActiveTerminalPane(tabId);
+                    }
+                    closePopupAction(this.liveProps(), "action");
+                  },
+                }),
+              })
             )
           ),
       });

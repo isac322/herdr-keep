@@ -738,6 +738,7 @@ export default class KeepHandoff extends View {
           current: active,
           disabled,
           readOnly: cand.isCurrent,
+          selectable: true,
           trailing: cand.isCurrent
             ? t("handoff.currentBadge")
             : cand.online
@@ -757,7 +758,7 @@ export default class KeepHandoff extends View {
         zedScrollRegion(
           v_flex()
             .w_full()
-            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2))),
+            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgActionH - 2))),
           "handoff-body-scroll",
           this.bodyScroll,
           { trackScroll: true, bar: "fit", children: [content] }
@@ -894,6 +895,7 @@ export default class KeepHandoff extends View {
                                       : modeLabel(useNative, opt.id),
                                   cursor: idx === harnessCursor,
                                   current: row.selected,
+                                  selectable: true,
                                   disabled: !enabled,
                                   onClick: (_e, c2) => this.pickHarness(row, c2),
                                 });
@@ -1135,14 +1137,13 @@ export default class KeepHandoff extends View {
           .child(
             zedDlgFoot(c, {
               rightEl: h_flex()
-                .h_full()
+                .gap(8)
                 .child(
                   zedBtn(c, {
                     id: "ho-cancel",
                     label: t("common.cancel"),
                     variant: "ghost",
-                    flush: true,
-                    minW: 58,
+                    minW: 64,
                     onClick: () => closePopupAction(this.liveProps(), "cancel"),
                   })
                 )
@@ -1153,8 +1154,7 @@ export default class KeepHandoff extends View {
                     icon: this.preflightLoading || this.starting ? "spinner" : null,
                     kbd: canStart ? "↵" : null,
                     variant: "primary",
-                    flush: true,
-                    minW: 58,
+                    minW: 64,
                     disabled: !canStart,
                     onClick: (_e, c2) => this.triggerStart(c2),
                   })

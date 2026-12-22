@@ -1543,7 +1543,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           "reveal moves past the line, then selects line 3"
         );
         assert.ok(
-          collectText(fv.render(fvCx)).includes("src/a.ts:3:2"),
+          collectText(fv.render(fvCx)).join("").includes("src/a.ts:3:2"),
           "viewer header shows workspace-relative path:line:column"
         );
 
