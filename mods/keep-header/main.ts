@@ -90,6 +90,8 @@ import {
   flexTruncateText,
   normalizeKey,
   trackInputFocus,
+  clearFocusedField,
+  focusThreadContent,
   setInputFocusTracked,
   loadSettingsFromDisk,
   refreshLocalHostLabel,
@@ -159,8 +161,7 @@ export default class KeepHeader extends View {
     this._cancelNoticeRecheck?.();
     this._cancelNoticeRecheck = null;
     stopDaemonSync({ disconnect: true });
-    this._renameInput?.release?.();
-    this._renameInput = null;
+    this.releaseRenameInput();
     this._renameTabId = null;
     this._scope?.close();
     this._scope = null;
@@ -300,6 +301,7 @@ export default class KeepHeader extends View {
     if (!this._renameInput) {
       this._renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }), {
         initialFocused: true,
+        field: "header-rename",
       });
       this._renameInput.on("submit", (_e, c2) => this.commitRename(c2));
     }
@@ -310,16 +312,20 @@ export default class KeepHeader extends View {
     cx?.notify?.();
   }
 
+  releaseRenameInput(): void {
+    this._renameInput?.release?.();
+    this._renameInput = null;
+    clearFocusedField("header-rename");
+  }
+
   commitRename(cx: KeepCx | null = null) {
     const tabId = this._renameTabId;
     if (!tabId || !this._renameInput) return;
     const val = String(this._renameInput.value() || "").trim();
     this._renameTabId = null;
-    this._renameInput?.release?.();
-    this._renameInput = null;
+    this.releaseRenameInput();
     renameThread(tabId, val);
-    const tp = panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane;
-    if (tp) run("pane.focus", { pane: tp });
+    focusThreadContent(tabId);
     cx?.notify?.();
   }
 
@@ -327,12 +333,8 @@ export default class KeepHeader extends View {
     if (!this._renameTabId && !this._renameInput) return;
     const tabId = this._renameTabId;
     this._renameTabId = null;
-    this._renameInput?.release?.();
-    this._renameInput = null;
-    const tp = tabId
-      ? panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane
-      : null;
-    if (tp) run("pane.focus", { pane: tp });
+    this.releaseRenameInput();
+    if (tabId) focusThreadContent(tabId);
     cx?.notify?.();
   }
 
@@ -556,8 +558,7 @@ export default class KeepHeader extends View {
 
       if (this._renameTabId && (!tab || tab.id !== this._renameTabId)) {
         this._renameTabId = null;
-        this._renameInput?.release?.();
-        this._renameInput = null;
+        this.releaseRenameInput();
       }
 
       const sideHidden = Boolean(findLayoutNode(lTree?.root || lTree, "sidebar")?.hidden);

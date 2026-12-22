@@ -145,6 +145,7 @@ import {
   hasActiveModTimerEntries,
   bindModTimerContext,
   OPEN_DIALOGS_KEY,
+  FOCUSED_FIELD_KEY,
   createViewScope,
   getQaFrameCollector,
   setQaScopeMeta,
@@ -165,6 +166,8 @@ import {
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
+  keepKeyboardAfterPress,
+  clearFocusedField,
   onInputChange,
   setInputFocusTracked,
   isInputFocused,
@@ -321,6 +324,8 @@ export {
   createStepper,
   AsyncLoader,
   normalizeKey,
+  keepKeyboardAfterPress,
+  clearFocusedField,
   trackInputFocus,
   onInputChange,
   setInputFocusTracked,
@@ -7168,6 +7173,7 @@ export function markKeepHeaderMounted(): void {
   _headerMountedLocal = true;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
   setShared(OPEN_DIALOGS_KEY, {});
+  setShared(FOCUSED_FIELD_KEY, null);
 }
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
@@ -14672,6 +14678,21 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
     if (hit) return hit;
   }
   return null;
+}
+
+/** Gives the keyboard to what covers the thread's area: Project Home, a full-screen file, or its terminal. */
+export function focusThreadContent(tabId: string): void {
+  if (isProjectHomeOpen(getState())) {
+    run("keep-project-home.focus");
+    return;
+  }
+  if (getThreadFileStage(tabId).mode === "file_full") {
+    run("keep-file-viewer.focus");
+    return;
+  }
+  const own = panes().filter((p) => p.tab === tabId);
+  const target = own.find((p) => p.terminal) || own[0];
+  if (target) run("pane.focus", { pane: target.pane });
 }
 
 export function focusActiveTerminalPane(tabId: string | null | undefined): void {

@@ -41,6 +41,7 @@ import {
   closeRightPanel,
   findLayoutNode,
   focusActiveTerminalPane,
+  keepKeyboardAfterPress,
   resolveFocusedTab,
   resolveSubtabChildren,
   readMachineFile,
@@ -373,7 +374,8 @@ export default class KeepFileViewer extends View {
         while (!isClosed()) {
           const cmd = await nextCommand().catch(() => null);
           if (!cmd || isClosed()) break;
-          if (cmd === "focus") {
+          // Every copy gets the command; the undrawn slot must not take the keyboard.
+          if (cmd === "focus" && this.wasVisible) {
             this._focusPendingOnLoad = false;
             this.cancelViewerFocusTimer();
             const tabId = this.activeTabId();
@@ -1986,7 +1988,24 @@ export default class KeepFileViewer extends View {
               setFileStageFocus(tabId, "files");
             }
           },
-          onMouseDownOut: (_ev, c2) => {
+          onMouseDownOut: (ev, c2) => {
+            if (fileStage.mode === "file_full") {
+              // A focus still queued for the opening file would ignore what was pressed.
+              this._focusPendingOnLoad = false;
+              this.cancelViewerFocusTimer();
+              keepKeyboardAfterPress(
+                this._scope,
+                this.focusHandle,
+                ev,
+                () =>
+                  this.wasVisible &&
+                  !isInputFocused(this.findInput) &&
+                  !isProjectHomeOpen(getState()) &&
+                  this.activeTabId() === tabId &&
+                  getThreadFileStage(tabId).mode === "file_full"
+              );
+              return;
+            }
             const popupOpen = Boolean((shared("keep.activePopup") as Record<string, any> | null)?.open);
             if (popupOpen) return;
             this._focusPendingOnLoad = false;

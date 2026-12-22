@@ -43,6 +43,8 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  clearFocusedField,
+  focusThreadContent,
   onInputChange,
   isInputFocused,
   flexTruncateText,
@@ -380,7 +382,9 @@ export default class KeepSidebar extends View {
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }), {
+      field: "sidebar-search",
+    });
     this.bindSearch(this.search);
   }
 
@@ -395,6 +399,7 @@ export default class KeepSidebar extends View {
     try {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
+        field: "sidebar-search",
       });
       this.bindSearch(next);
     } catch {
@@ -586,6 +591,7 @@ export default class KeepSidebar extends View {
     this._scope?.close();
     this._scope = null;
     this.search?.release();
+    clearFocusedField("sidebar-search");
     this.handle?.release?.();
     this.handle = null;
     this.topScroll?.release();
@@ -4057,11 +4063,7 @@ export default class KeepSidebar extends View {
 
       const focusActiveTerminal = () => {
         const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
-        const tp = curTabId
-          ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane ||
-            allPanes.find((p) => p.tab === curTabId)?.pane
-          : null;
-        if (tp) run("pane.focus", { pane: tp });
+        if (curTabId) focusThreadContent(curTabId);
       };
 
       const onRootKey = (ev: any, c2: any) => {

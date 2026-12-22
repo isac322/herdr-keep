@@ -43,6 +43,7 @@ import {
   zedBtn,
   zedInputBar,
   trackInputFocus,
+  clearFocusedField,
   normalizeKey,
   onInputChange,
   isInputFocused,
@@ -73,6 +74,7 @@ import type { FileLinkRequest } from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
 const FILES_PAGE_LIMIT = 120;
+const DOUBLE_CLICK_MS = 400;
 /** Pages Show-in-tree loads past the first while looking for its entry (120 × 10 entries). */
 const REVEAL_MAX_PAGES = 10;
 /** Hosts older than the virtual-list scroll API lack it; Show in tree then highlights without scrolling. */
@@ -152,6 +154,9 @@ export default class KeepFiles extends View {
   filterQuery!: string;
   _lastClickEntry!: string | null;
   _lastClickAt!: number;
+  /** Holds back the open-file row, which would push the list down between the clicks of a double-click. */
+  _holdActiveRow!: boolean;
+  _cancelHoldActiveRow!: (() => void) | null;
   /** Entry Show-in-tree landed on; highlighted until the folder changes or another row is clicked. */
   revealName!: string | null;
   listScroll!: VirtualListScrollHandle | null;
@@ -188,10 +193,14 @@ export default class KeepFiles extends View {
     this.filterQuery = "";
     this._lastClickEntry = null;
     this._lastClickAt = 0;
+    this._holdActiveRow = false;
+    this._cancelHoldActiveRow = null;
     this.revealName = null;
     this.listScroll = VListScroll ? VListScroll.new() : null;
 
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }));
+    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }), {
+      field: "files-filter",
+    });
     onInputChange(this.filterInput, (_e, c2) => {
       this.filterQuery = this.filterInput?.value() || "";
       c2.notify();
@@ -205,6 +214,7 @@ export default class KeepFiles extends View {
     this._scope = null;
     this.stopWatch();
     this.filterInput?.release();
+    clearFocusedField("files-filter");
     this.filterInput = null;
     this.listScroll?.release();
     this.listScroll = null;
@@ -444,6 +454,15 @@ export default class KeepFiles extends View {
     const fullPath = childPath(this.cwd, entry);
     const machine = this.machine ?? null;
     const openSwitchMode = getState().settings?.fileOpenMode === "split" ? "split_if_terminal" : "file_full";
+    if (!getThreadFileStage(tabId).activePath) {
+      this._holdActiveRow = true;
+      this._cancelHoldActiveRow?.();
+      this._cancelHoldActiveRow =
+        this._scope?.after(DOUBLE_CLICK_MS, () => {
+          this._holdActiveRow = false;
+          this._scope?.notify();
+        }) ?? null;
+    }
     if (isDouble) {
       openFileInStage(tabId, {
         path: fullPath,
@@ -731,7 +750,7 @@ export default class KeepFiles extends View {
                     )
                 )
             )
-            .when(Boolean(activeFile), (el) => {
+            .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
               const af = activeFile as { path: string; machine: string | null };
               const afName = basenameOfPath(af.path) || af.path;
               const afDir = folderCrumb(parentDir(af.path), root);
@@ -931,7 +950,7 @@ export default class KeepFiles extends View {
                           });
                         } else {
                           const now = Date.now();
-                          const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < 400;
+                          const isDouble = this._lastClickEntry === entry && now - this._lastClickAt < DOUBLE_CLICK_MS;
                           this._lastClickEntry = entry;
                           this._lastClickAt = now;
                           this.openEntryInMainStage(entry, isDouble, c2 as KeepCx);

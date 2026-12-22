@@ -2125,6 +2125,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(acmeProj.projectId, { bindingKey: "gpu-box::/srv/acme" });
         const { view: phView, cx: phCx } = mountView("keep-project-home", {});
         let phTree = phView.render(phCx);
+        // #153: Home covers the terminal, so it takes the keyboard back after a press elsewhere
+        const phFocusBefore = phView.handle.focusCalls;
+        nodeHandler(findById(phTree, "keep-project-home-root").node, "mousedown_out")({}, phCx);
+        await drv.flushAsync();
+        assert.equal(phView.handle.focusCalls, phFocusBefore + 1, "#153: Project Home keeps the keyboard");
+        phTree = phView.render(phCx);
         assert.ok(
           collectIds(phTree).includes("ph-offline-switch"),
           "(22): offline binding renders ph-offline-switch without shifting controls"
