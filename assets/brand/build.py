@@ -124,7 +124,7 @@ def resolve_font(cfg: dict, override: str | None) -> Path:
     font_cfg = cfg["font"]
     cache_dir = Path.home() / ".cache" / "herdr-keep-brand"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / "Archivo-wdth-wght.ttf"
+    target = cache_dir / "PlusJakartaSans-wght.ttf"
     expected = font_cfg["sha256"].lower()
     if target.is_file():
         actual = hashlib.sha256(target.read_bytes()).hexdigest().lower()
@@ -295,9 +295,35 @@ def text_el(
     stretch: str = "normal",
 ) -> str:
     return (
-        f'<text x="{x:.1f}" y="{y:.1f}" font-family="Archivo" font-size="{size:g}" '
+        f'<text x="{x:.1f}" y="{y:.1f}" font-family="Plus Jakarta Sans" font-size="{size:g}" '
         f'font-weight="{weight}" font-stretch="{stretch}" fill="{fill}" '
         f'text-anchor="{anchor}" letter-spacing="{spacing:g}">{escape(s)}</text>'
+    )
+
+
+def split_wordmark_el(
+    x: float,
+    y: float,
+    size: float,
+    pal: dict,
+    *,
+    mono: str | None = None,
+    anchor: str = "start",
+    spacing: float = -2.2,
+) -> str:
+    """Split wordmark: `herdr-` lighter/muted + `keep` bold/ink (mono uses opacity)."""
+    if mono:
+        prefix = f'<tspan font-weight="500" fill="{mono}" fill-opacity="0.62">herdr-</tspan>'
+        suffix = f'<tspan font-weight="700" fill="{mono}">keep</tspan>'
+        base_fill = mono
+    else:
+        prefix = f'<tspan font-weight="500" fill="{pal["muted"]}">herdr-</tspan>'
+        suffix = f'<tspan font-weight="700" fill="{pal["ink"]}">keep</tspan>'
+        base_fill = pal["ink"]
+    return (
+        f'<text x="{x:.1f}" y="{y:.1f}" font-family="Plus Jakarta Sans" font-size="{size:g}" '
+        f'fill="{base_fill}" text-anchor="{anchor}" letter-spacing="{spacing:g}">'
+        f"{prefix}{suffix}</text>"
     )
 
 
@@ -313,20 +339,19 @@ def wordmark_metrics(font: Path, label: str, size: float = 72.0, weight: int = 7
     return " ".join(paths), min(xs), min(ys), max(xs), max(ys)
 
 
-def build_wordmark_svg(font: Path, color: str, *, label: str = "herdr-keep") -> str:
+def build_wordmark_svg(font: Path, pal: dict, *, label: str = "herdr-keep") -> str:
     size = 76.0
     raw = svg_doc(
         560,
         112,
-        "  " + text_el(12, 82, label, size, color, 700, spacing=-2.2, stretch="normal"),
+        "  " + split_wordmark_el(12, 82, size, pal, spacing=-2.2),
         title=label,
     )
     return outline_svg(raw, font)
 
 
 def build_horizontal_logo(font: Path, pal: dict, *, mono: str | None = None) -> str:
-    text_c = mono or pal["ink"]
-    # Mark fits cleanly in left 112x112 box (x=12..124, y=14..126), wordmark starts x=142
+    # Mark fits cleanly in left 112x112 box (x=12..124, y=14..126), wordmark starts x=144
     scale = 112.0 / 696.0
     tx = 12.0 - 164.0 * scale
     ty = 14.0 - 164.0 * scale
@@ -338,7 +363,7 @@ def build_horizontal_logo(font: Path, pal: dict, *, mono: str | None = None) -> 
             transform=f"translate({tx:.2f} {ty:.2f}) scale({scale:.5f})",
         )
         + "\n  "
-        + text_el(144, 96, "herdr-keep", 72, text_c, 700, spacing=-2.1),
+        + split_wordmark_el(144, 96, 72, pal, mono=mono, spacing=-2.1),
         title="herdr-keep",
     )
     return outline_svg(raw, font)
@@ -356,65 +381,44 @@ def build_stacked_logo(font: Path, pal: dict) -> str:
             transform=f"translate({tx:.2f} {ty:.2f}) scale({scale:.5f})",
         )
         + "\n  "
-        + text_el(210, 260, "herdr-keep", 58, pal["ink"], 700, anchor="middle", spacing=-1.7),
+        + split_wordmark_el(210, 260, 58, pal, anchor="middle", spacing=-1.7),
         title="herdr-keep",
     )
     return outline_svg(raw, font)
 
 
 def build_readme_banner(font: Path, pal: dict) -> str:
+    """Editorial minimal 1280x320 banner: mark + split wordmark + A1 tagline (zero chips/ornaments)."""
     w, h = 1280, 320
-    scale = 200.0 / 696.0
-    tx = 112.0 - 164.0 * scale
-    ty = (h - 200.0) * 0.5 - 164.0 * scale
-    chip_bg = pal["surface"]
-    chip_bd = pal["border"]
+    scale = 196.0 / 696.0
+    tx = 148.0 - 164.0 * scale
+    ty = (h - 196.0) * 0.5 - 164.0 * scale
+    bd = pal["border"]
     body = f"""  <defs>
-    <radialGradient id="rb-bg" cx="22%" cy="35%" r="85%">
+    <radialGradient id="bg" cx="24%" cy="38%" r="86%">
       <stop offset="0%" stop-color="{pal["groundHighlight"]}"/>
-      <stop offset="70%" stop-color="{pal["ground"]}"/>
+      <stop offset="68%" stop-color="{pal["ground"]}"/>
       <stop offset="100%" stop-color="{pal["groundEdge"]}"/>
     </radialGradient>
   </defs>
-  <rect width="{w}" height="{h}" rx="20" fill="url(#rb-bg)"/>
-  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="19.25" fill="none" stroke="{chip_bd}" stroke-width="1.5"/>
-  <g opacity="0.22">
-    <line x1="88" y1="0" x2="88" y2="{h}" stroke="{chip_bd}" stroke-width="1"/>
-    <line x1="{w - 88}" y1="0" x2="{w - 88}" y2="{h}" stroke="{chip_bd}" stroke-width="1"/>
-  </g>
+  <rect width="{w}" height="{h}" rx="20" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" rx="19.25" fill="none" stroke="{bd}" stroke-width="1.5"/>
 {mark_group(pal, transform=f"translate({tx:.2f} {ty:.2f}) scale({scale:.5f})")}
-  {text_el(346, 152, "herdr-keep", 92, pal["ink"], 700, spacing=-2.8)}
-  {text_el(350, 204, "Persistent workspace daemon and triage mods for Herdr", 28, pal["muted"], 500, spacing=-0.2)}
-  <g transform="translate(350, 230)">
-    <rect x="0" y="0" width="136" height="32" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1"/>
-    <circle cx="18" cy="16" r="5" fill="{pal["cyan"]}"/>
-    {text_el(32, 21.5, "herdr-keepd", 14.5, pal["ink"], 600)}
-    <rect x="148" y="0" width="128" height="32" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1"/>
-    <circle cx="166" cy="16" r="5" fill="{pal["amber"]}"/>
-    {text_el(180, 21.5, "SQLite WAL", 14.5, pal["ink"], 600)}
-    <rect x="288" y="0" width="152" height="32" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1"/>
-    <circle cx="306" cy="16" r="5" fill="{pal["emerald"]}"/>
-    {text_el(320, 21.5, "26 keep-* mods", 14.5, pal["ink"], 600)}
-  </g>"""
+  {split_wordmark_el(398, 162, 96, pal, spacing=-2.9)}
+  {text_el(402, 214, "An inbox for your coding agents in Herdr.", 31, pal["muted"], 500, spacing=-0.3)}"""
     return outline_svg(svg_doc(w, h, body, title="herdr-keep"), font)
 
 
 def build_social_card(font: Path, pal: dict, *, w: int, h: int) -> str:
-    """1280x640 (GitHub social preview) or 1200x630 (OG image) card."""
+    """Editorial minimal 1280x640 (GitHub social preview) or 1200x630 (OG image) card."""
     is_og = w == 1200
-    mark_px = 310.0 if is_og else 324.0
+    mark_px = 310.0 if is_og else 326.0
     scale = mark_px / 696.0
-    mark_x = 96.0 if is_og else 108.0
+    mark_x = 104.0 if is_og else 118.0
     tx = mark_x - 164.0 * scale
     ty = (h - mark_px) * 0.5 - 164.0 * scale
-    text_x = mark_x + mark_px + 54.0
-    chip_bg = pal["surface"]
-    chip_bd = pal["border"]
-    # Subtle architectural grid dots echoing Option B precision.
-    dots = []
-    for gx in range(60, w, 64):
-        for gy in range(56, h, 64):
-            dots.append(f'<circle cx="{gx}" cy="{gy}" r="1.4" fill="{chip_bd}" opacity="0.55"/>')
+    text_x = mark_x + mark_px + 60.0
+    bd = pal["border"]
     body = f"""  <defs>
     <radialGradient id="bg" cx="24%" cy="38%" r="86%">
       <stop offset="0%" stop-color="{pal["groundHighlight"]}"/>
@@ -423,28 +427,11 @@ def build_social_card(font: Path, pal: dict, *, w: int, h: int) -> str:
     </radialGradient>
   </defs>
   <rect width="{w}" height="{h}" fill="url(#bg)"/>
-  <g>{''.join(dots)}</g>
-  <rect x="44" y="44" width="{w - 88}" height="{h - 88}" fill="none" stroke="{chip_bd}" stroke-width="1.5"/>
-  <line x1="44" y1="44" x2="84" y2="44" stroke="{pal["emerald"]}" stroke-width="3"/>
-  <line x1="44" y1="44" x2="44" y2="84" stroke="{pal["emerald"]}" stroke-width="3"/>
-  <line x1="{w - 84}" y1="{h - 44}" x2="{w - 44}" y2="{h - 44}" stroke="{pal["emerald"]}" stroke-width="3"/>
-  <line x1="{w - 44}" y1="{h - 84}" x2="{w - 44}" y2="{h - 44}" stroke="{pal["emerald"]}" stroke-width="3"/>
+  <rect x="0.75" y="0.75" width="{w - 1.5}" height="{h - 1.5}" fill="none" stroke="{bd}" stroke-width="1.5"/>
 {mark_group(pal, transform=f"translate({tx:.2f} {ty:.2f}) scale({scale:.5f})")}
-  {text_el(text_x, h * 0.42, "herdr-keep", 104, pal["ink"], 700, spacing=-3.2)}
-  {text_el(text_x + 4, h * 0.525, "Persistent workspace daemon", 34, pal["muted"], 500, spacing=-0.3)}
-  {text_el(text_x + 4, h * 0.59, "and triage mods for Herdr.", 34, pal["muted"], 500, spacing=-0.3)}
-  <g transform="translate({text_x + 4:.1f}, {h * 0.655:.1f})">
-    <rect x="0" y="0" width="148" height="38" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1.2"/>
-    <circle cx="20" cy="19" r="5.5" fill="{pal["cyan"]}"/>
-    {text_el(36, 25, "herdr-keepd", 16, pal["ink"], 600)}
-    <rect x="162" y="0" width="158" height="38" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1.2"/>
-    <circle cx="182" cy="19" r="5.5" fill="{pal["amber"]}"/>
-    {text_el(198, 25, "Multi-machine", 16, pal["ink"], 600)}
-    <rect x="334" y="0" width="128" height="38" rx="4" fill="{chip_bg}" stroke="{chip_bd}" stroke-width="1.2"/>
-    <circle cx="354" cy="19" r="5.5" fill="{pal["emerald"]}"/>
-    {text_el(370, 25, "MIT · Open", 16, pal["ink"], 600)}
-  </g>
-  {text_el(w - 68, h - 68, "github.com/isac322/herdr-keep", 19, pal["muted"], 500, anchor="end")}"""
+  {split_wordmark_el(text_x, h * 0.49, 108 if not is_og else 102, pal, spacing=-3.2)}
+  {text_el(text_x + 4, h * 0.585, "An inbox for your coding agents in Herdr.", 31 if not is_og else 29, pal["muted"], 500, spacing=-0.3)}
+  {text_el(w - 58, h - 46, "github.com/isac322/herdr-keep", 19, pal["muted"], 500, anchor="end")}"""
     return outline_svg(svg_doc(w, h, body, title="herdr-keep"), font)
 
 
@@ -586,8 +573,8 @@ def main() -> int:
     write_text(HERE / "logo" / "logo-horizontal-mono.svg", build_horizontal_logo(font, light, mono="currentColor"))
     write_text(HERE / "logo" / "logo-stacked-light.svg", build_stacked_logo(font, light))
     write_text(HERE / "logo" / "logo-stacked-dark.svg", build_stacked_logo(font, dark))
-    write_text(HERE / "logo" / "wordmark-light.svg", build_wordmark_svg(font, light["ink"]))
-    write_text(HERE / "logo" / "wordmark-dark.svg", build_wordmark_svg(font, dark["ink"]))
+    write_text(HERE / "logo" / "wordmark-light.svg", build_wordmark_svg(font, light))
+    write_text(HERE / "logo" / "wordmark-dark.svg", build_wordmark_svg(font, dark))
 
     # 3. App icons & avatars (light + dark)
     icon_light, icon_dark = app_icon_pair(light, dark)

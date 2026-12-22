@@ -1,7 +1,7 @@
 {
   "name": "herdr-keep",
   "short_name": "keep",
-  "description": "Persistent workspace daemon and triage mods for Herdr",
+  "description": "An inbox for your coding agents in Herdr.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

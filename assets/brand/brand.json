@@ -1,16 +1,16 @@
 {
   "name": "herdr-keep",
   "displayName": "herdr-keep",
-  "tagline": "Persistent workspace daemon and triage mods for Herdr",
-  "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-connection SDK (KeepClient), themes, and 26 workspace mods for Herdr.",
+  "tagline": "An inbox for your coding agents in Herdr.",
+  "description": "An inbox for your coding agents in Herdr — triage, snooze, and resume local and remote threads.",
   "homepage": "https://github.com/isac322/herdr-keep",
   "license": "MIT",
   "originConcept": "R20-07 (clockwise spiral horn queue loop with 3-state beads and emerald directional tip)",
   "font": {
-    "family": "Archivo",
+    "family": "Plus Jakarta Sans",
     "license": "SIL Open Font License 1.1",
-    "url": "https://raw.githubusercontent.com/google/fonts/95f4904fc8bcf26d3420fe315560c96417c6dec7/ofl/archivo/Archivo%5Bwdth%2Cwght%5D.ttf",
-    "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053"
+    "url": "https://raw.githubusercontent.com/google/fonts/8cd7d0de182c88592d6852c245fe48f66eef55ee/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf",
+    "sha256": "89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68bc8"
   },
   "palette": {
     "light": {

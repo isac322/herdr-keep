@@ -2,7 +2,7 @@
   <a href="https://github.com/isac322/herdr-keep">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/brand/social/readme-banner-dark.svg">
-      <img src="assets/brand/social/readme-banner-light.svg" alt="herdr-keep — Persistent workspace daemon and triage mods for Herdr" width="640">
+      <img src="assets/brand/social/readme-banner-light.svg" alt="herdr-keep — An inbox for your coding agents in Herdr." width="640">
     </picture>
   </a>
 </p>

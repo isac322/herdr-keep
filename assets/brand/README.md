@@ -54,7 +54,7 @@ Both themes share the same geometry. The light icon uses median interior colors 
 
 ## Typography
 
-- Wordmark & cards use **Archivo** (variable `wdth,wght`, SIL Open Font License 1.1), downloaded at a pinned `google/fonts` commit and SHA-256 verified into `~/.cache/herdr-keep-brand/`.
+- Wordmark & cards use **Plus Jakarta Sans** (variable `wght`, split weight: `herdr-` Medium 500 muted / `keep` Bold 700 ink, SIL Open Font License 1.1), downloaded at a pinned `google/fonts` commit and SHA-256 verified into `~/.cache/herdr-keep-brand/`.
 - All committed SVGs contain outlined `<path>` glyphs only — do not re-typeset the wordmark.
 
 ## Clear Space & Minimum Sizes
@@ -78,4 +78,4 @@ Both themes share the same geometry. The light icon uses median interior colors 
 nix shell nixpkgs#resvg nixpkgs#oxipng --command python3 assets/brand/build.py
 ```
 
-Pass `--font-file /path/to/Archivo.ttf` to build offline with a local copy. The generator is deterministic: running it twice produces zero byte changes.
+Pass `--font-file /path/to/PlusJakartaSans-wght.ttf` to build offline with a local copy. The generator is deterministic: running it twice produces zero byte changes.
