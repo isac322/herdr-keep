@@ -8,60 +8,61 @@ description: >-
 
 # Herdr Keep for Android QA
 
-Never test against your real sessions. The app can type into terminals, end threads and edit `~/.ssh/authorized_keys`. Use an emulator and the isolated stack below, not a personal phone or your own `sshd`.
+| Question | Answer |
+|---|---|
+| What does CI check? | "Lint, Test & Assemble (Android)" runs `scripts/check.sh`: Rust format, Clippy and tests, Kotlin unit and Robolectric tests (invariants I1 to I12, PRD decisions), Android lint, and the R8 release build. The Linux job runs `scripts/check_parity.py`, which checks that every guard in the PRD has its test. **No CI job uses a device.** |
+| What do I run before a pull request? | `scripts/check.sh`, and `python3 scripts/check_parity.py` from the repository root. For a one-time setup, run `scripts/setup.sh` first. |
+| When do I need device QA? | When the table in section 1 says so. In short: anything a person sees or touches, SSH, keys, and terminal size. |
+| What goes in the pull request? | The PRD and invariant IDs the change touches (such as S5, T2, I5), and how each was checked. For UI: wide and cover screenshots. For device QA: the report in section 7. Name what you did not test. |
+
+Read [docs/ANDROID_PRD.md](../../../docs/ANDROID_PRD.md) and [android-invariants.md](../../rules/android-invariants.md) before you change anything. A decision there changes only with the owner's approval.
+
+**Several worktrees at once.** Every worktree can build, test and run QA at the same time without coordination:
+
+- The toolchain is shared and read-only after setup. Build output stays in the worktree.
+- Each QA run has its own `KEEP_QA_DIR`. It holds the SSH port, `hc` server, keepd, AVD, emulator port and adb server. The scripts read them from there, so never pass ports or serials yourself.
+- Never use a run you did not create, and delete yours when you finish. An emulator takes about 5 GB of memory; if the machine is short, run `emulator.sh down` while you edit code.
+
+Never test against your real sessions. The app can type into terminals, end threads and edit `~/.ssh/authorized_keys`. Use the emulator and the isolated stack below, not a personal phone or your own `sshd`.
 
 For readability, layout and accessibility reviews, use [mobile-hci-audit](../mobile-hci-audit/SKILL.md) on top of this setup.
 
 ## 1. Pick the tier
 
-| Change | Run |
-|---|---|
-| Docs, comments | nothing on a device |
-| `android/core` | Tier 1, plus the smoke test in section 3; Tier 2 if SSH, terminal or protocol behavior changed |
-| Kotlin logic with unit tests | Tier 1 |
-| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet |
-| UI, strings, themes | Tier 1 and 2: wide and cover, light and dark, English and Korean, font scale 1.3 |
-| Terminal size, keyboard, sidebar, key bar | Tier 2 with the resize counter |
-| Attach, reconnect, caching | Tier 2 with switch timing and the live-input check |
-| Key, biometrics, host keys, permissions, manifest | Tier 2 from a clean install, plus the PIN-locked boot check |
-| R8 rules, dependencies, AGP, release | All tiers on the signed release APK, installed over the previous release |
+| Change | Run | IDs |
+|---|---|---|
+| Docs, comments | nothing on a device | |
+| `android/core` | Tier 1, plus the smoke test in section 3; Tier 2 if SSH, terminal or protocol behavior changed | I6, I11, C1 |
+| Kotlin logic with unit tests | Tier 1 | |
+| `protocol/agents.json`, `src/icons` | Tier 1, then look at the sidebar and the new-thread sheet | S8 |
+| UI, strings, themes | Tier 1 and 2: wide and cover, light and dark, English and Korean, font scale 1.3 | S1 to S10, L1 to L7, I7 to I10 |
+| Terminal size, keyboard, sidebar, key bar | Tier 2 with the resize counter | I4, I5, S5, T1, T2, T4 |
+| Attach, reconnect, caching | Tier 2 with switch timing and the live-input check | I6, T6 |
+| Alerts, background connection | Tier 2: the notification, lock screen and expired key flows in section 5 | C3 |
+| Key, biometrics, host keys, permissions, manifest | Tier 2 from a clean install, plus the PIN-locked boot check | I11, I12, C2 |
+| R8 rules, dependencies, AGP, release | All tiers on the signed release APK, installed over the previous release | C4, I12 |
 
-- **Tier 1 (no device):** the Android commands in `AGENTS.md`. They include Robolectric tests of the whole app at both widths; [android-invariants.md](../../rules/android-invariants.md) lists what each one covers and what still needs a device.
+- **Tier 1 (no device):** `check.sh`. It includes Robolectric tests of the whole app at both widths; [android-invariants.md](../../rules/android-invariants.md) lists what each one covers and what still needs a device.
 - **Tier 2 (emulator):** sections 2 to 5, on the flows the change touches and their neighbors.
-- **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses anything but an emulator, other attached devices, and an AVD that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a separate AVD. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
+- **Tier 3 (instrumented):** `device.sh instrumented`, never Gradle directly. It refuses an emulator that has Herdr Keep installed, because Gradle uninstalls the app afterwards and that deletes its SSH key and settings. Use a second `KEEP_QA_DIR` with its own emulator. `DeviceKeyTest` needs a screen lock and must run more than 5 minutes after the last unlock.
 
 ## 2. Toolchain and emulator
 
-Use an arm64 host (Apple silicon or arm64 Linux with KVM): the APK contains only `arm64-v8a`. The build packages are listed in [android/README.md](../../../android/README.md#build). Add the emulator parts:
+The emulator needs an Apple silicon Mac: the APK contains only `arm64-v8a`, and Google publishes no arm64 emulator for other hosts. Tier 1 also runs on x86-64 Linux.
 
 ```bash
-export ANDROID_HOME=$HOME/.cache/keep-android-sdk
-export ANDROID_AVD_HOME=$ANDROID_HOME/avd
-export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
-export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
-mkdir -p "$ANDROID_AVD_HOME"
-image="system-images;android-37.0;google_apis;arm64-v8a"
-sdkmanager --sdk_root="$ANDROID_HOME" platform-tools emulator "$image"
-
-echo no | avdmanager create avd -n keepfold -k "$image" -d pixel_10_pro_fold
-# In $ANDROID_AVD_HOME/keepfold.avd/config.ini set:
-#   hw.ramSize=4096
-#   hw.keyboard=no      (otherwise the soft keyboard never opens)
-
-emulator -avd keepfold -port 5580 -no-window -no-audio -no-boot-anim \
-  -gpu swiftshader_indirect -no-snapshot-save
+q=.agents/skills/herdr-keep-android-qa/scripts
+$q/setup.sh --emulator                  # once per machine; quick when nothing is missing
+export KEEP_QA_DIR=$($q/stack.sh new)   # unique for this run; export it in every shell
+$q/emulator.sh up                       # creates this run's AVD, starts it, waits for boot
 ```
 
-Run the emulator as a supervised background service. On this AVD the wide display is 2076x2152 and the cover is 1080x2364.
+The emulator runs in the background until `emulator.sh down`. The wide display is 2076x2152 and the cover is 1080x2364.
 
-`scripts/device.sh` wraps the adb steps and refuses to run unless `ANDROID_SERIAL` is an emulator. Send every other adb command through `device.sh adb`, so that a connected phone is never touched:
+`device.sh` drives this run's emulator. Send every other adb command through `device.sh adb`; plain `adb` talks to a different server and does not see this emulator.
 
 ```bash
-export ANDROID_SERIAL=emulator-5580
-q=.agents/skills/herdr-keep-android-qa/scripts
-$q/device.sh prepare      # sets PIN 1111 and opens fingerprint enrollment
-#                           enter the PIN and accept the consent screens
-$q/device.sh enroll       # sends the touches; repeat until Settings says it is done
+$q/device.sh prepare      # once per AVD: sets PIN 1111 and enrolls a finger
 $q/device.sh adb install -r <apk>
 $q/device.sh launch
 ```
@@ -69,8 +70,7 @@ $q/device.sh launch
 ## 3. Isolated stack
 
 ```bash
-export KEEP_QA_DIR=$($q/stack.sh new)   # unique for this run; export it in every shell
-$q/stack.sh up            # sshd on 127.0.0.1:42222, its own hc server and keepd
+$q/stack.sh up            # its own sshd, hc server and keepd; prints the port for the app
 $q/stack.sh fingerprint   # what the app must show on first connection
 $q/stack.sh run hc ls     # any hc or herdr-keepd command inside the stack
 ```
@@ -83,14 +83,16 @@ Each login and each `run` gets an empty environment with a private HOME under `$
 key=$KEEP_QA_DIR/smoke_key
 ssh-keygen -q -t ecdsa -b 256 -N '' -f "$key"
 $q/stack.sh authorize "$(cat "$key.pub")"
-KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=42222 KEEP_SMOKE_KEY=$key \
+port=$(sed -n 's/^Port //p' "$KEEP_QA_DIR/sshd_config")
+. "$($q/setup.sh)"
+KEEP_SMOKE_HOST=127.0.0.1 KEEP_SMOKE_PORT=$port KEEP_SMOKE_KEY=$key \
   cargo run --manifest-path android/core/Cargo.toml --example smoke
 ```
 
 **Onboarding:** the emulator reaches the host's loopback at `10.0.2.2`.
 
 1. Tap **Allow nearby devices** and allow it. Tap **Show public key**, find the `ecdsa-sha2-nistp256 …` line in `device.sh labels`, and pass it to `stack.sh authorize`.
-2. Tap the host field by its placeholder (`device.sh tap '10.0.0.2 or mac.local'`) and type `10.0.2.2`. `KEYCODE_TAB` moves to the user name, then to the port: delete the `22` and type `42222`. Close the keyboard, scroll down and tap **Connect machine**.
+2. Tap the host field by its placeholder (`device.sh tap '10.0.0.2 or mac.local'`) and type `10.0.2.2`. `KEYCODE_TAB` moves to the user name, then to the port: delete the `22` and type the port that `stack.sh up` printed. Close the keyboard, scroll down and tap **Connect machine**.
 3. Tap **Review host key**, compare the fingerprint with `stack.sh fingerprint`, then tap **Trust and connect**.
 4. Run `device.sh finger` whenever the unlock prompt opens. It opens only while the key is locked, so it can come before step 3, after it, or not at all. **Settings → Machines** then shows the machine online.
 5. Tap **Allow notifications** on that page.
@@ -140,7 +142,7 @@ Expect 0 for opening and closing the keyboard and for expanding the sidebar, and
 ```bash
 $q/stack.sh run hc send t1 "clear; printf '\\033[48;2;10;220;20m%200s\\033[0m\\n' ''"
 $q/stack.sh run hc send t2 "clear; printf '\\033[48;2;210;10;210m%200s\\033[0m\\n' ''"
-$q/switch-timer.py --display "$($q/device.sh display)" --a 68,449 --b 68,588
+$q/device.sh switch-timer --a 68,449 --b 68,588
 ```
 
 Report the first round (cold) apart from the warm ones, and compare two builds only on the same emulator, posture and threads. The timer sees cached frames too, so also run the live-input check. For frame accuracy, use `device.sh adb shell screenrecord --display-id <id>` and count frames.
@@ -186,9 +188,7 @@ Report the first round (cold) apart from the warm ones, and compare two builds o
 ## 7. Teardown
 
 ```bash
-$q/stack.sh destroy                  # stops the stack, then deletes only a directory it created
-$q/device.sh adb emu kill
-avdmanager delete avd -n keepfold    # only if you created it for this run
+$q/stack.sh destroy   # stops this run's stack and emulator, then deletes KEEP_QA_DIR
 ```
 
 Then check that no `sshd`, `hc`, `herdr-keepd` or `qemu-system` process of yours is left. Never run `hc server stop` or `herdr-keepd stop` outside `stack.sh run`: that stops your real sessions.

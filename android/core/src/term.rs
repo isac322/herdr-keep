@@ -1074,6 +1074,7 @@ mod tests {
         );
     }
 
+    // Guards: T3
     #[test]
     fn only_program_set_links_are_flagged_and_long_uris_are_dropped() {
         let mut e = Engine::new(60, 2, theme());
@@ -1111,6 +1112,7 @@ mod tests {
         assert_eq!(e.frame().cols, MAX_COLS);
     }
 
+    // Guards: T3
     #[test]
     fn plain_links_trim_prose_punctuation_but_keep_balanced_delimiters() {
         let text =

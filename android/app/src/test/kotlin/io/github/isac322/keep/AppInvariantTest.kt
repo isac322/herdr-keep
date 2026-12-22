@@ -1,11 +1,8 @@
 package io.github.isac322.keep
 
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.test.SemanticsMatcher
-import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
@@ -15,8 +12,6 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -29,78 +24,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.ParameterizedRobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import java.util.concurrent.TimeUnit
 
 /** The invariants in .agents/rules/android-invariants.md that need the whole app, unfolded and folded. */
-@RunWith(ParameterizedRobolectricTestRunner::class)
-@Config(application = KeepApp::class, shadows = [ShadowCore::class])
-class AppInvariantTest(private val qualifiers: String) {
-    @get:Rule val rule = createEmptyComposeRule()
-    private lateinit var keep: KeepAppHarness
-    private val wide get() = qualifiers == WIDE
-
-    private fun thread(id: String, extra: String = "") =
-        """{"id":"$id","title":"Thread $id","titleSource":"manual","liveAgent":"claude"$extra}"""
-
-    private val asking = """,
-        "primaryAttention":{"kind":"pending_approval","urgencyRank":6,"elevatesInActive":true}"""
-
-    @Before
-    fun setUp() {
-        RuntimeEnvironment.setQualifiers(qualifiers)
-        keep = KeepAppHarness(rule)
-    }
-
-    private fun text(id: Int, vararg args: Any) = keep.app.getString(id, *args)
-    private fun row(id: String) = rule.onNode(hasContentDescription("Thread $id", substring = true))
-    /** Unmerged: a list that covers the whole session hides it from accessibility. */
-    private fun terminal() = rule.onNode(hasContentDescription(text(R.string.ss_terminal_address, "one-term")), useUnmergedTree = true)
-    private fun shelf(label: String) = rule.onNode(SemanticsMatcher("header of the $label shelf") {
-        it.config.getOrNull(SemanticsProperties.ContentDescription)?.single()?.startsWith("$label · ") == true
-    })
-    private fun listOpen() = keep.app.store.settings.value.sidebarExpanded
-    private fun SemanticsNodeInteraction.bounds() = fetchSemanticsNode().boundsInRoot
-    private fun SemanticsNodeInteraction.click() {
-        performSemanticsAction(SemanticsActions.OnClick)
-        keep.settle()
-    }
-    private fun expand(open: Boolean) {
-        keep.app.store.updateSettings { it.copy(sidebarExpanded = open) }
-        keep.settle()
-    }
-
-    /** Opens the first thread and waits until its terminal takes input. */
-    private fun openThread(): FakeTerminal {
-        keep.launch()
-        if (!wide) expand(true)
-        row("one").click()
-        assertFalse(listOpen())
-        val terminal = keep.machines.values.first().attached.single()
-        terminal.resizes.clear()
-        rule.onNode(hasContentDescription(text(R.string.ss_message))).performTextInput("ok")
-        keep.settle()
-        assertEquals("the terminal is live", listOf("ok"), terminal.sent)
-        terminal.sent.clear()
-        return terminal
-    }
-
-    private fun assertLive(terminal: FakeTerminal, after: String) {
-        assertFalse("detached after $after", terminal.detached)
-        terminal.sent.clear()
-        rule.onNode(hasContentDescription(text(R.string.ss_message))).performTextInput("x")
-        rule.waitForIdle()
-        assertEquals("input after $after", listOf("x"), terminal.sent)
-    }
-
-    // 1. The terminal comes first.
+class AppInvariantTest(qualifiers: String) : KeepAppTest(qualifiers) {
+    // The terminal comes first.
+    // Guards: I1
     @Test
     fun theTerminalKeepsMostOfTheScreenBelowAReachableTitleAndActions() {
         keep.addMachine("a", listOf(thread("one", asking)))
@@ -124,7 +55,8 @@ class AppInvariantTest(private val qualifiers: String) {
         rule.onNode(hasText(text(R.string.ss_copy_screen))).assertExists()
     }
 
-    // 2. The collapsed list shows only what needs attention now.
+    // The collapsed list shows only what needs attention now.
+    // Guards: S2, I2
     @Test
     fun theCollapsedListShowsOnlyUnsettledAndWorkingThreads() {
         keep.addMachine("a", listOf(
@@ -145,7 +77,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertEquals(listOf("pinned", "active", "working", "snoozed", "settled") to shelves, shown())
     }
 
-    // 2 and 3. As on desktop the thread stays in Working, so the request must show there.
+    // As on desktop the thread stays in Working, so the request must show there.
+    // Guards: I2, I3
     @Test
     fun aHelpersRequestShowsWhileItsThreadIsWorking() {
         keep.addMachine("a", listOf(thread("one", ""","isWorkingEffective":true,"workingSince":1$asking""")))
@@ -156,14 +89,15 @@ class AppInvariantTest(private val qualifiers: String) {
             expand(true)
         }
         val approval = text(R.string.j_approval)
-        rule.onNode(hasContentDescription("Thread one · $approval", substring = true)).assertIsDisplayed()
-        keep.app.store.updateSettings { it.copy(collapsedShelves = setOf("working")) }
-        keep.settle()
         assertFalse(row("one").isDisplayed())
-        shelf(text(R.string.j_working)).assertIsDisplayed().assertContentDescriptionContains(approval, substring = true)
+        val working = shelf(text(R.string.j_working))
+        working.assertIsDisplayed().assertContentDescriptionContains(approval, substring = true)
+        working.click()
+        rule.onNode(hasContentDescription("Thread one · $approval", substring = true)).assertIsDisplayed()
     }
 
-    // 3. Rows keep their place under a finger, then take desktop's order.
+    // Rows keep their place under a finger, then take desktop's order.
+    // Guards: I3
     @Test
     fun theListReordersOnlyWhenNobodyTouchesIt() {
         fun sessions(one: Int, two: Int) = listOf(
@@ -190,6 +124,7 @@ class AppInvariantTest(private val qualifiers: String) {
         }
     }
 
+    // Guards: I3
     @Test
     fun aFilteredProjectStaysWhileItIsTouched() {
         fun sessions(last: Int) = listOf(thread("one", ""","lastActivityAt":$last"""))
@@ -207,7 +142,8 @@ class AppInvariantTest(private val qualifiers: String) {
         row("one").performTouchInput { cancel() }
     }
 
-    // 4. Input reaches the terminal immediately.
+    // Input reaches the terminal immediately.
+    // Guards: T1, I4
     @Test
     fun theInputFieldSendsEachCharacterWithoutWaitingForSend() {
         keep.addMachine("a", listOf(thread("one")))
@@ -221,7 +157,8 @@ class AppInvariantTest(private val qualifiers: String) {
         }
     }
 
-    // 5. App UI never resizes the remote terminal.
+    // App UI never resizes the remote terminal.
+    // Guards: I5
     @Test
     fun onlyWidthFontAndFitChangesResizeTheTerminalOnceEach() {
         keep.addMachine("a", listOf(thread("one")))
@@ -256,7 +193,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertEquals("the terminal attached once", listOf(terminal), keep.machines.getValue("a").attached)
     }
 
-    // 5. herdr-core resizes a terminal that nobody watches.
+    // herdr-core resizes a terminal that nobody watches.
+    // Guards: I5
     @Test
     fun aTerminalJoinsTheNewConnectionBeforeItLeavesTheOldOne() {
         keep.addMachine("a", listOf(thread("one")))
@@ -268,7 +206,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertEquals("the size", old.size, next.attached.single().size)
     }
 
-    // 7. The sidebar widens with the finger, over a terminal that does not move.
+    // The sidebar widens with the finger, over a terminal that does not move.
+    // Guards: S5, I7
     @Test
     fun theSidebarFollowsTheFingerAndCoversTheTerminal() {
         keep.addMachine("a", listOf(thread("one")))
@@ -291,7 +230,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertEquals("the terminal under the open list", before, terminal().bounds())
     }
 
-    // 8. Terminal gestures stay in the terminal.
+    // Terminal gestures stay in the terminal.
+    // Guards: T3, I8
     @Test
     fun scrollingAndSelectingNeverOpenTheSidebar() {
         keep.addMachine("a", listOf(thread("one")))
@@ -319,7 +259,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertTrue(listOpen())
     }
 
-    // 9. Folded and unfolded offer the same actions.
+    // Folded and unfolded offer the same actions.
+    // Guards: I9
     @Test
     fun bothPosturesOfferTheSameActions() {
         keep.addMachine("a", listOf(thread("one", asking), thread("two")))
@@ -352,7 +293,8 @@ class AppInvariantTest(private val qualifiers: String) {
         assertEquals("including the list", all, otherAll)
     }
 
-    // 10. Machine marks appear only with two or more machines.
+    // Machine marks appear only with two or more machines.
+    // Guards: I10
     @Test
     fun machinesAreNamedOnlyWhenThereAreTwo() {
         keep.addMachine("a", listOf(thread("one")))
@@ -364,11 +306,5 @@ class AppInvariantTest(private val qualifiers: String) {
         keep.addMachine("b", listOf(thread("two")))
         keep.settle()
         assertEquals("the row and the title bar", 1 to 1, named())
-    }
-
-    companion object {
-        @JvmStatic
-        @ParameterizedRobolectricTestRunner.Parameters(name = "{0}")
-        fun widths() = listOf(arrayOf<Any>(WIDE), arrayOf<Any>(COVER))
     }
 }

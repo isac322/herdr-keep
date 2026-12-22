@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TerminalGridReportTest {
+    // Guards: I5
     @Test
     fun skipsRepeatedGridsButSendsEitherDimensionChanging() {
         val grid = TerminalGridReport()

@@ -15,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ThreadMenuGroupingTest {
+    // Guards: L4
     @Test
     fun emptyGroupsAddNoDividers() {
         fun dividerIndices(vararg sizes: Int) = buildList {

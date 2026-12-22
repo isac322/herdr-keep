@@ -1,8 +1,7 @@
 #!/bin/sh
 # Drive the Herdr Keep app on a QA emulator.
 #
-#   device.sh prepare            PIN, screen always on; then enroll a finger by hand
-#   device.sh enroll             send the finger touches while the enroll screen waits
+#   device.sh prepare            once per AVD: set the PIN, enroll a finger, keep the screen on
 #   device.sh finger             one fingerprint touch (unlocks the SSH key)
 #   device.sh unlock             wake the active display and enter the PIN
 #   device.sh launch | restart   open the app, or force-stop and open it
@@ -12,20 +11,26 @@
 #   device.sh display            SurfaceFlinger ID of the display that is on
 #   device.sh shot <file.png>    screenshot of the display that is on
 #   device.sh crashes            number of the app's crashes, Java and native, in the crash log
+#   device.sh switch-timer --a x,y --b x,y [--rounds n]   see switch-timer.py
 #   device.sh adb <args>         any other adb command, on this emulator only
 #   device.sh instrumented       connectedDebugAndroidTest; needs an AVD without Herdr Keep
 #
-# ANDROID_SERIAL must be set, and must be an emulator.
+# Uses the emulator that emulator.sh started for KEEP_QA_DIR. Without one, ANDROID_SERIAL
+# must name an emulator.
 set -eu
+. "$(dirname "$0")/lib.sh"
 
+if [ -n "$dir" ] && [ -f "$emulator_env" ]; then
+  need_dir
+  requested=${ANDROID_SERIAL:-}
+  load_toolchain
+  . "$emulator_env"
+  [ "${requested:-$ANDROID_SERIAL}" = "$ANDROID_SERIAL" ] ||
+    die "ANDROID_SERIAL is $requested, but this run's emulator is $ANDROID_SERIAL"
+fi
 serial=${ANDROID_SERIAL:-}
 pin=${KEEP_QA_PIN:-1111}
 app=${KEEP_QA_APP:-io.github.isac322.keep}
-
-die() {
-  echo "device.sh: $*" >&2
-  exit 1
-}
 
 case $serial in
   emulator-*) export ANDROID_SERIAL ;;
@@ -64,6 +69,21 @@ print((x1 + x2) // 2, (y1 + y2) // 2)
 ' "$@"
 }
 
+tap() {
+  point=$(nodes "$1")
+  # shellcheck disable=SC2086 # two coordinates
+  a shell input tap $point
+}
+
+touch_finger() {
+  a emu finger touch 1 >/dev/null
+  sleep 1
+  a emu finger remove 1 >/dev/null
+}
+
+# Number of enrolled fingers.
+enrolled() { a shell dumpsys fingerprint | grep -oE '"count":[0-9]+' | head -1 | cut -d : -f 2; }
+
 display() {
   a shell dumpsys display | python3 -c '
 import re, sys
@@ -94,24 +114,31 @@ case ${1:-} in
   prepare)
     a wait-for-device
     until [ "$(a shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do sleep 2; done
-    a shell locksettings set-pin "$pin"
     a shell svc power stayon true
+    [ "$(enrolled)" = 0 ] || die "a finger is already enrolled"
+    # Fails when the PIN is already set, which is fine if it is the same one.
+    a shell locksettings set-pin "$pin" >/dev/null 2>&1 || true
     a shell am start -a android.settings.FINGERPRINT_ENROLL >/dev/null
-    echo "Enter PIN $pin, accept the consent screens, then run: device.sh enroll"
-    ;;
-  enroll)
-    for _ in 1 2 3 4 5 6 7 8; do
-      a emu finger touch 1 >/dev/null
-      sleep 0.6
-      a emu finger remove 1 >/dev/null
-      sleep 0.6
+    n=0
+    until [ "$(enrolled)" != 0 ]; do
+      n=$((n + 1))
+      [ "$n" -le 30 ] || die "enrollment did not finish; see 'device.sh labels'"
+      screen=$(nodes)
+      case $screen in
+        *'device PIN'*)
+          a shell input text "$pin"
+          a shell input keyevent KEYCODE_ENTER
+          ;;
+        *'I AGREE'*) tap 'I AGREE' ;;
+        *MORE*) tap MORE ;;
+        *) touch_finger ;;
+      esac
+      sleep 1
     done
+    a shell input keyevent KEYCODE_HOME
+    echo "PIN $pin and one finger are set"
     ;;
-  finger)
-    a emu finger touch 1 >/dev/null
-    sleep 1
-    a emu finger remove 1 >/dev/null
-    ;;
+  finger) touch_finger ;;
   unlock) unlock ;;
   launch) launch ;;
   restart)
@@ -126,9 +153,7 @@ case ${1:-} in
   labels) nodes ;;
   tap)
     [ -n "${2:-}" ] || die "usage: device.sh tap '<label>'"
-    point=$(nodes "$2")
-    # shellcheck disable=SC2086 # two coordinates
-    a shell input tap $point
+    tap "$2"
     ;;
   display) display ;;
   shot)
@@ -142,6 +167,11 @@ case ${1:-} in
     log=$(a logcat -d -b crash) || die "cannot read the crash log"
     # uiautomator logs its own fatal exceptions here when two dumps overlap.
     printf '%s\n' "$log" | grep -cE "Process: $app[,:]|>>> $app(:[^ ]+)? <<<" || true
+    ;;
+  switch-timer)
+    shift
+    id=$(display)
+    exec python3 "$(dirname "$0")/switch-timer.py" --display "$id" "$@"
     ;;
   adb)
     shift
@@ -161,11 +191,10 @@ case ${1:-} in
     if printf '%s\n' "$packages" | tr -d '\r' | grep -Fqx "package:io.github.isac322.keep"; then
       die "Herdr Keep is installed on $serial; use a separate AVD"
     fi
-    cd "$(dirname "$0")/../../../../android"
-    ./gradlew :app:connectedDebugAndroidTest
+    [ -f "$emulator_env" ] || load_toolchain
+    cd "$repo/android"
+    # A running Gradle daemon may still talk to the adb server of another run.
+    ./gradlew --no-daemon :app:connectedDebugAndroidTest
     ;;
-  *)
-    sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'
-    exit 2
-    ;;
+  *) usage ;;
 esac

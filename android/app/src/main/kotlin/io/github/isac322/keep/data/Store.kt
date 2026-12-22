@@ -37,7 +37,7 @@ data class Settings(
 
     val sidebarExpanded: Boolean = false,
     val sidebarWidthDp: Float = 300f,
-    val collapsedShelves: Set<String> = setOf("snoozed", "settled"),
+    val collapsedShelves: Set<String> = setOf("working", "snoozed", "settled"),
 
     // --- Desktop client settings (src/keep_types.ts KeepSettings, same keys and defaults) ---
     val boringSidebarEnabled: Boolean = false,

@@ -2,38 +2,26 @@
 # Isolated sshd + herdr-core + herdr-keepd for Android QA.
 #
 #   stack.sh new                 create a unique directory for this run and print it
-#   stack.sh up                  start everything on 127.0.0.1:$KEEP_QA_PORT
+#   stack.sh up                  start everything on a free loopback port and print it
 #   stack.sh authorize '<key>'   let a public key log in
 #   stack.sh run <cmd> [args]    run hc, herdr-keepd, ... inside the QA stack
 #   stack.sh fingerprint         host key fingerprint the app must show
 #   stack.sh new-host-key        replace the host key; run down first and up after
 #   stack.sh status | down
-#   stack.sh destroy             down, then delete KEEP_QA_DIR
+#   stack.sh destroy             stop everything of this run, emulator too, and delete KEEP_QA_DIR
 #
 # Every login and every `run` gets an empty environment with a private HOME,
 # so your own sessions, SSH keys, git config and agent logins are never used.
 # Set KEEP_QA_DIR to the output of `new`; it holds everything. Only a directory
 # carrying this script's marker is ever used or deleted.
+# The port is chosen once per directory; KEEP_QA_PORT picks a specific one instead.
 # KEEP_QA_HC and KEEP_QA_KEEPD select binaries other than those on PATH.
 set -eu
+. "$(dirname "$0")/lib.sh"
 
-dir=${KEEP_QA_DIR:-}
-port=${KEEP_QA_PORT:-42222}
 run=$dir/run
-marker=$dir/.keep-android-qa
-
-die() {
-  echo "stack.sh: $*" >&2
-  exit 1
-}
-
-# The marker names its own directory, so a copied marker proves nothing.
-owned() { [ ! -L "$dir" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$dir" ]; }
-
-need_dir() {
-  [ -n "$dir" ] || die "set KEEP_QA_DIR to the output of 'stack.sh new'"
-  owned || die "$dir was not created by stack.sh"
-}
+# sshd_config records the port of this run.
+port=$(sed -n 's/^Port //p' "$dir/sshd_config" 2>/dev/null) || port=
 
 need_stack() {
   need_dir
@@ -54,7 +42,6 @@ check_dir() {
 }
 
 write_stack() {
-  check_dir
   hc=${KEEP_QA_HC:-$(command -v hc)} || die "hc is not on PATH"
   keepd=${KEEP_QA_KEEPD:-$(command -v herdr-keepd)} || die "herdr-keepd is not on PATH"
 
@@ -126,14 +113,30 @@ case ${1:-} in
     echo "$dir"
     ;;
   up)
-    write_stack
-    "$run" hc server start
-    "$run" herdr-keepd serve --daemon
+    check_dir
     if ! sshd_pid >/dev/null; then
+      lock_ports
+      if [ -n "${KEEP_QA_PORT:-}" ]; then port=$KEEP_QA_PORT; fi
+      [ -n "$port" ] || port=$(free_port 42223 42999 1 '')
+      write_stack
       sshd=$(command -v sshd || echo /usr/sbin/sshd)
       "$sshd" -t -f "$dir/sshd_config"
-      "$sshd" -f "$dir/sshd_config" -E "$dir/sshd.log"
+      "$sshd" -f "$dir/sshd_config" -E "$dir/sshd.log" 9>&-
+      n=0
+      # sshd writes its PID once it listens.
+      until sshd_pid >/dev/null; do
+        n=$((n + 1))
+        [ "$n" -lt 50 ] || { tail -5 "$dir/sshd.log" >&2; die "sshd did not start on port $port"; }
+        sleep 0.1
+      done
+      unlock_fd
+    elif [ "${KEEP_QA_PORT:-$port}" != "$port" ]; then
+      die "already running on port $port; run 'stack.sh down' first"
+    else
+      write_stack
     fi
+    "$run" hc server start
+    "$run" herdr-keepd serve --daemon
     echo "Ready. In the app: host 10.0.2.2, port $port, user $(id -un)."
     ;;
   authorize)
@@ -169,6 +172,7 @@ case ${1:-} in
     ;;
   destroy)
     need_dir
+    if [ -f "$emulator_env" ]; then "$(dirname "$0")/emulator.sh" down; fi
     if [ -x "$run" ]; then
       stop_stack
       sleep 1
@@ -179,8 +183,5 @@ case ${1:-} in
     rm -rf "$dir"
     echo "Deleted $dir"
     ;;
-  *)
-    sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'
-    exit 2
-    ;;
+  *) usage ;;
 esac

@@ -65,6 +65,7 @@ class KeyBarConfigTest {
         assertEquals(empty, KeyBarConfig.decode(empty.encode()))
     }
 
+    // Guards: T4
     @Test
     fun roundTripsPresetsAndCustomActionsWithModifiersAndLabels() {
         for (preset in KeyBarPreset.entries) {

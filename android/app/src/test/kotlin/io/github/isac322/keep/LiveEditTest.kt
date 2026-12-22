@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LiveEditTest {
+    // Guards: T1, I4
     @Test
     fun typingAppendsOnlyTheNewCharacter() {
         assertEquals(LiveEdit(0, "?"), LiveEdit.between("/help", "/help?"))
@@ -17,6 +18,7 @@ class LiveEditTest {
         assertEquals(LiveEdit(2, ""), LiveEdit.between("a한글", "a"))
     }
 
+    // Guards: I4
     @Test
     fun hangulCompositionReplacesTheTrailingSyllable() {
         // Gboard composes ㅎ → 하 → 한 in place.

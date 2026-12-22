@@ -106,6 +106,11 @@ class TerminalController(
 
     private var machine: Machine? = null
     private var attempt: Attempt? = null
+    /**
+     * Still watches the terminal over an earlier connection. It leaves only when a newer attach
+     * has settled: herdr-core resizes a terminal that has no viewer.
+     */
+    private var lastViewer: Attempt? = null
     private var retry: Job? = null
     private var closed = false
     private var phoneCols = 0
@@ -146,8 +151,9 @@ class TerminalController(
     private fun onlineMachine(): Machine? =
         if (conn.state.value.status is ConnStatus.Online) conn.machine else null
 
-    private inner class Attempt(val machine: Machine, var replaces: TerminalSession?) : TerminalListener {
+    private inner class Attempt(val machine: Machine) : TerminalListener {
         val generation = Any()
+        private val hold = conn.hold(machine)
         var session: TerminalSession? = null
         var framePending = false
         var frameScheduled = false
@@ -161,9 +167,11 @@ class TerminalController(
             if (isCurrent()) publishFrame()
         }
 
-        fun leaveReplaced() {
-            replaces?.detach()
-            replaces = null
+        /** Forgets the session too: Rust keeps this listener alive as long as the session. */
+        fun leave() {
+            session?.detach()
+            session = null
+            hold.close()
         }
 
         fun isCurrent() = attempt === this && onlineMachine() === machine
@@ -248,15 +256,11 @@ class TerminalController(
             onlineMachine() === warmMachine && previewMatches(it.frame, mode) } == true
 
     private fun onMachine(online: Machine?) {
-        var leaving: TerminalSession? = null
         if (online !== machine) {
             if (machine != null) {
                 attempt?.let { a ->
-                    if (online != null) {
-                        leaving = a.session
-                        a.session = null
-                    }
-                    disposeAttempt(a)
+                    stopAttempt(a)
+                    if (a.session != null) lastViewer = a else a.leave()
                 }
                 retry?.cancel()
                 retry = null
@@ -270,21 +274,14 @@ class TerminalController(
             machine = online
         }
         if (online !== warmMachine) clearPreview()
-        maybeAttach(leaving)
+        maybeAttach()
     }
 
-    /**
-     * [leaving] is the same terminal on a connection being replaced. It is detached only after
-     * the new attach: herdr-core resizes a terminal that has no viewer.
-     */
-    private fun maybeAttach(leaving: TerminalSession? = null) {
-        val m = machine
-        if (m == null || closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
-            retry?.isActive == true || _state.value != AttachState.Connecting) {
-            leaving?.detach()
-            return
-        }
-        val a = Attempt(m, leaving)
+    private fun maybeAttach() {
+        val m = machine ?: return
+        if (closed || onlineMachine() !== m || phoneCols == 0 || attempt != null ||
+            retry?.isActive == true || _state.value != AttachState.Connecting) return
+        val a = Attempt(m)
         attempt = a
         scope.launch {
             val rec = conn.state.value.terminals[address]
@@ -303,12 +300,12 @@ class TerminalController(
                         a,
                     )
                 }
-                a.leaveReplaced()
                 if (!a.isCurrent()) {
                     s.detach()
                     return@launch
                 }
                 a.session = s
+                leaveLastViewer()
                 // A phone attach claims its requested grid. A resumed desktop attach does not.
                 if (phone) gridReport.reset(cols, rows) else gridReport.reset()
                 a.publishFrame() // A listener notification may already have arrived.
@@ -337,19 +334,28 @@ class TerminalController(
         }
     }
 
+    private fun leaveLastViewer() {
+        lastViewer?.leave()
+        lastViewer = null
+    }
+
     private fun disposeAttempt(a: Attempt) {
+        stopAttempt(a)
+        a.leave()
+    }
+
+    private fun stopAttempt(a: Attempt) {
         attempt = null
         a.emptyFrameFallback?.cancel()
         followJob?.cancel()
         if (a.frameScheduled) Choreographer.getInstance().removeFrameCallback(a.vsync)
         previews.remove(conn, a.machine, address)
         clearModifiers()
-        a.leaveReplaced()
-        a.session?.detach()
     }
 
     private fun fail(a: Attempt, message: String) {
         disposeAttempt(a)
+        leaveLastViewer()
         clearPreview()
         _frame.value = null
         _state.value = AttachState.Error(message)
@@ -551,6 +557,7 @@ class TerminalController(
                 }
             }
         }
+        leaveLastViewer()
         scope.cancel()
         clearPreview()
         _frame.value = null

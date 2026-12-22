@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeyUseTest {
+    // Guards: I11
     @Test
     fun aDeviceKeyLoginDoesNotProveTheOldKeyIsGone() {
         assertEquals(KeyUse.Legacy, KeyUse.afterLogin(null, usedLegacy = false, legacyKeyExists = true))

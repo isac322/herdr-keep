@@ -7,6 +7,7 @@ import org.junit.Test
 class TerminalPreviewCacheTest {
     private data class Owner(val id: Int)
 
+    // Guards: I6
     @Test
     fun aPreviewBelongsToOneConnectionGenerationAndTerminal() {
         val cache = TerminalPreviewCache<String>()

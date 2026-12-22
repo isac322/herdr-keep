@@ -1,6 +1,7 @@
 package io.github.isac322.keep
 
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.SystemClock
 import androidx.compose.ui.test.junit4.ComposeTestRule
@@ -27,11 +28,13 @@ import io.github.isac322.keep.data.Hub
 import io.github.isac322.keep.data.MachineConn
 import io.github.isac322.keep.data.MachineEntry
 import io.github.isac322.keep.data.PaneRef
+import io.github.isac322.keep.data.Store
 import io.github.isac322.keep.data.TabLayout
 import io.github.isac322.keep.data.TermRecord
 import io.github.isac322.keep.data.get
 import io.github.isac322.keep.data.json
 import io.github.isac322.keep.data.str
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,7 +63,7 @@ class ShadowCore {
 }
 
 /** Records what the app sends to one attached terminal. */
-class FakeTerminal(first: GridSizeArgs) : TerminalSession(NoHandle) {
+class FakeTerminal(first: GridSizeArgs, private val word: String = "word", private val link: String? = null) : TerminalSession(NoHandle) {
     data class GridSizeArgs(val cols: Int, val rows: Int)
 
     var size = first
@@ -91,7 +94,7 @@ class FakeTerminal(first: GridSizeArgs) : TerminalSession(NoHandle) {
         cols = size.cols.toUShort(), rows = size.rows.toUShort(),
         // Words on every row: a long press selects the one under the finger.
         lines = List(size.rows) {
-            TermLine(listOf(TermRun(0u, size.cols.toUShort(), "word ".repeat(size.cols).take(size.cols), 0xffffffffu, 0xff000000u, 0u, null)), false)
+            TermLine(listOf(TermRun(0u, size.cols.toUShort(), "$word ".repeat(size.cols).take(size.cols), 0xffffffffu, 0xff000000u, 0u, link)), false)
         },
         cursorRow = 0, cursorCol = 0u,
         displayOffset = 0u, historySize = 0u, altScreen = false, bracketedPaste = false, mouseMode = false, selection = null,
@@ -100,12 +103,20 @@ class FakeTerminal(first: GridSizeArgs) : TerminalSession(NoHandle) {
 
 class FakeMachine(private val onAttach: () -> Unit = {}) : Machine(NoHandle) {
     val attached = mutableListOf<FakeTerminal>()
-    override suspend fun attach(request: AttachRequest, theme: TermTheme, listener: TerminalListener): TerminalSession =
-        FakeTerminal(FakeTerminal.GridSizeArgs(request.cols.toInt(), request.rows.toInt())).also {
+
+    /** Holds an attach back until it completes. */
+    var attachGate: CompletableDeferred<Unit>? = null
+
+    /** The URL under all text of the terminals attached from now on. */
+    var link: String? = null
+    override suspend fun attach(request: AttachRequest, theme: TermTheme, listener: TerminalListener): TerminalSession {
+        attachGate?.await()
+        return FakeTerminal(FakeTerminal.GridSizeArgs(request.cols.toInt(), request.rows.toInt()), request.terminal, link).also {
             onAttach()
             attached += it
             listener.onFrame()
         }
+    }
     override suspend fun disconnect() = Unit
     override suspend fun hcCall(method: String, paramsJson: String) = "{}"
     override suspend fun keepCall(method: String, paramsJson: String) = "{}"
@@ -184,14 +195,29 @@ class KeepAppHarness(private val rule: ComposeTestRule) {
         settle()
     }
 
+    /** The app's process starts again: only what it saved survives. */
+    fun restart() {
+        activity.pause().stop().destroy()
+        val conns = flow<Map<String, MachineConn>>(app.hub, "conns").value
+        scope.coroutineContext.cancelChildren()
+        val store = Store(app)
+        set(app, "store", store)
+        set(app, "hub", Hub(store, scope))
+        flow<Map<String, MachineConn>>(app.hub, "conns").value = conns
+        launch()
+    }
+
+    fun screenshot(): Bitmap = activity.get().window.decorView.let { screen ->
+        createBitmap(screen.width, screen.height).also { screen.draw(Canvas(it)) }
+    }
+
     /** Lets animations and delayed grid reports finish, and draws: a terminal takes input after its first drawn frame. */
     fun settle() {
         repeat(2) {
             rule.waitForIdle()
             ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
             rule.waitForIdle()
-            val screen = activity.get().window.decorView
-            screen.draw(Canvas(createBitmap(screen.width, screen.height)))
+            screenshot()
         }
         // Touches carry the Compose clock; a lag behind the system clock would read as a long press.
         rule.mainClock.advanceTimeBy((SystemClock.uptimeMillis() - rule.mainClock.currentTime).coerceAtLeast(0))

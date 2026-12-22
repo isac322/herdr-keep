@@ -8,6 +8,8 @@ paths:
 
 # Herdr Keep for Android: Invariants
 
+Read [docs/ANDROID_PRD.md](../../docs/ANDROID_PRD.md) before you plan any change under `android/`. The owner's decisions there are as binding as the invariants here.
+
 - If a request conflicts with an invariant, raise it with the owner before writing code.
 - Changing an invariant, or weakening, skipping or deleting a test that enforces one, needs the owner's approval.
 - Tests cannot judge all of 1, 3, 7 and 9. Check those in PR review, with wide and cover screenshots for every UI change.
@@ -38,7 +40,7 @@ paths:
 | 2 | `AppInvariantTest`, `AlertsTest` | |
 | 3 | `protocol/session_list.golden.json`, checked by `SharedSessionListTest` and by `tests/ui/session_list_golden.test.mjs` against the real desktop sidebar; `AppInvariantTest` | Review: names and meaning of states |
 | 4 | `TerminalInputTest`, `AppInvariantTest`, `LiveEditTest` | A real Korean keyboard |
-| 5 | `AppInvariantTest`, `TerminalGridPolicyTest`, `TerminalGridReportTest` | Resize counter in the QA skill |
+| 5 | `AppInvariantTest`, `ConnectionHandoverTest`, `TerminalGridPolicyTest`, `TerminalGridReportTest` | Resize counter in the QA skill |
 | 6 | `TerminalInputTest`, `TerminalPreviewCacheTest` | Live-input check in the QA skill |
 | 7 | `AppInvariantTest`, `SidebarGestureTest` | Review: motion and continuity |
 | 8 | `AppInvariantTest`, `SidebarGestureTest`, `RemoteTextTest` | |
@@ -49,6 +51,7 @@ paths:
 
 ## Working with the tests
 
-- `AppInvariantTest` runs the real app on the JVM with Robolectric, at both widths, over a fake UniFFI machine (`KeepAppHarness`). Extend it instead of adding an emulator test.
-- To change grouping or order, change desktop first, then the shared case file, then Android.
+- `AppInvariantTest` runs the real app on the JVM with Robolectric, at both widths, over a fake UniFFI machine (`KeepAppHarness`). `ProductDecisionTest` does the same for the PRD. Extend them instead of adding an emulator test.
+- To change grouping or order, change desktop first, then the shared case file, then Android. Where a decision in the PRD differs from desktop, the decision wins.
+- Put `// Guards: S3, I5` directly above every test that guards a decision or an invariant. `scripts/check_parity.py` fails when a guard has no tagged test left.
 - Break the behavior once and see the new test fail before you rely on it.

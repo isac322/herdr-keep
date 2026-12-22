@@ -5,6 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SidebarGestureTest {
+    // Guards: I8
     @Test
     fun swipeNeedsAtLeastTwelveDpAndMustStayInThirtyDegreeCone() {
         val open = SidebarSwipe(opens = true, closes = false, density = 2f, touchSlop = 16f)
@@ -17,6 +18,7 @@ class SidebarGestureTest {
         assertEquals(SwipePhase.Abandoned, diagonal.move(50f, 31f))
     }
 
+    // Guards: I8
     @Test
     fun largerPlatformSlopWinsAndVerticalOrBlockedMovesYield() {
         fun closing() = SidebarSwipe(opens = false, closes = true, density = 1f, touchSlop = 20f)
@@ -45,6 +47,7 @@ class SidebarGestureTest {
         assertEquals(1f, smoothstep(.22f, .55f, .7f), .0001f)
     }
 
+    // Guards: I7
     @Test
     fun widthClampsForFoldAndSmallCoverAndOnlyResistsBeyondOpen() {
         assertEquals(240f, clampSidebarWidth(0f), .0001f)

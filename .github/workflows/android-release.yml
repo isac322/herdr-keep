@@ -64,23 +64,11 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Setup Android SDK, NDK & Cargo tools
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
-          cargo install --locked cargo-ndk@4.1.2
-          cargo install --locked cargo-about@0.9.3 --features cli
+      - name: Setup toolchain
+        run: KEEP_ANDROID_SDK="$ANDROID_HOME" .agents/skills/herdr-keep-android-qa/scripts/setup.sh
 
       - name: Test & build
-        run: |
-          cargo test --manifest-path android/core/Cargo.toml --locked
-          cd android
-          ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+        run: .agents/skills/herdr-keep-android-qa/scripts/check.sh
 
       - name: Write release notes
         run: |

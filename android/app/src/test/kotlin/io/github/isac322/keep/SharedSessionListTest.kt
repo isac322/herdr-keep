@@ -29,6 +29,7 @@ import java.io.File
 /** Threads and projects are grouped and ordered as on desktop: the desktop sidebar checks the same file. */
 @RunWith(Parameterized::class)
 class SharedSessionListTest(private val name: String, private val check: () -> Pair<Any, Any>) {
+    // Guards: S1, W5, I3
     @Test
     fun matchesDesktop() {
         val (desktop, android) = check()

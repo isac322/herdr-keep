@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::hc::{Hc, StreamMsg};
 use crate::keepd::Keepd;
@@ -111,6 +111,8 @@ pub struct Machine {
     listener: Arc<dyn MachineListener>,
     conn: Mutex<Option<Conn>>,
     down: Arc<AtomicBool>,
+    /// Set for good by `disconnect`, also while `connect` is still running.
+    closed: watch::Sender<bool>,
 }
 
 /// Run a future on the core runtime (UniFFI polls it from the foreign side).
@@ -274,6 +276,65 @@ impl Machine {
         Ok(())
     }
 
+    /// Open herdr-core and herdr-keepd on a fresh SSH connection.
+    async fn open(
+        &self,
+        ssh: &Arc<SshHandle>,
+        host_key_fingerprint: String,
+        used_legacy_key: bool,
+    ) -> Result<ConnectInfo, CoreError> {
+        self.down.store(false, Ordering::SeqCst);
+        let hc = self.open_hc(ssh, self.down.clone()).await?;
+        let (keepd, opened) = match self.open_keepd(ssh).await {
+            Ok((k, v)) => (Some(k), Ok(v)),
+            Err(e) => (None, Err(e)),
+        };
+        let core = hc.hello.get("core").cloned().unwrap_or(Value::Null);
+        let info = ConnectInfo {
+            host_key_fingerprint,
+            used_legacy_key,
+            core_id: core
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            core_name: core
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            core_version: hc
+                .hello
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            hc_features: hc
+                .hello
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            keepd: opened.into(),
+        };
+        *self.conn.lock().await = Some(Conn {
+            ssh: ssh.clone(),
+            hc: hc.clone(),
+            keepd,
+        });
+        self.subscribe_events(&hc).await?;
+        Ok(info)
+    }
+
+    /// Resolves once `disconnect` was called.
+    async fn disconnected(&self) {
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
+    }
+
     async fn current(&self) -> Result<(Arc<Hc>, Option<Arc<Keepd>>, Arc<SshHandle>), CoreError> {
         let g = self.conn.lock().await;
         let c = g.as_ref().ok_or(CoreError::Closed)?;
@@ -290,6 +351,7 @@ impl Machine {
             listener,
             conn: Mutex::new(None),
             down: Arc::new(AtomicBool::new(false)),
+            closed: watch::Sender::new(false),
         })
     }
 
@@ -301,55 +363,25 @@ impl Machine {
         legacy_private_key: Option<String>,
     ) -> Result<ConnectInfo, CoreError> {
         on_rt(async move {
-            let (ssh, fp, used_legacy_key) =
-                ssh::connect(self.target(), signer, legacy_private_key.as_deref()).await?;
+            let dial = ssh::connect(self.target(), signer, legacy_private_key.as_deref());
+            let (ssh, host_key_fingerprint, used_legacy_key) = tokio::select! {
+                dialed = dial => dialed?,
+                _ = self.disconnected() => return Err(CoreError::Closed),
+            };
             drop(legacy_private_key);
             let ssh = Arc::new(ssh);
-            self.down.store(false, Ordering::SeqCst);
-            let hc = self.open_hc(&ssh, self.down.clone()).await?;
-            let (keepd, opened) = match self.open_keepd(&ssh).await {
-                Ok((k, v)) => (Some(k), Ok(v)),
-                Err(e) => (None, Err(e)),
+            let mut opened = tokio::select! {
+                opened = self.open(&ssh, host_key_fingerprint, used_legacy_key) => opened,
+                _ = self.disconnected() => Err(CoreError::Closed),
             };
-            let core = hc.hello.get("core").cloned().unwrap_or(Value::Null);
-            let info = ConnectInfo {
-                host_key_fingerprint: fp,
-                used_legacy_key,
-                core_id: core
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                core_name: core
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                core_version: hc
-                    .hello
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                hc_features: hc
-                    .hello
-                    .get("features")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                keepd: opened.into(),
-            };
-            *self.conn.lock().await = Some(Conn {
-                ssh,
-                hc: hc.clone(),
-                keepd,
-            });
-            self.subscribe_events(&hc).await?;
-            Ok(info)
+            if *self.closed.borrow() {
+                opened = Err(CoreError::Closed);
+            }
+            if opened.is_err() {
+                self.conn.lock().await.take();
+                ssh::disconnect(&ssh).await;
+            }
+            opened
         })
         .await
     }
@@ -514,13 +546,135 @@ impl Machine {
             && self.conn.try_lock().map(|g| g.is_some()).unwrap_or(true)
     }
 
+    /// Close the connection, or give up on a `connect` in progress. Final: dial again with a
+    /// new `Machine`.
     pub async fn disconnect(self: Arc<Self>) {
         on_rt(async move {
+            self.closed.send_replace(true);
             self.down.store(true, Ordering::SeqCst);
             if let Some(c) = self.conn.lock().await.take() {
                 ssh::disconnect(&c.ssh).await;
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};
+    use russh::keys::{HashAlg, PrivateKey};
+    use russh::server::{self, Auth, Msg, Session};
+    use tokio::net::TcpListener;
+
+    /// Lets the phone in and then never answers a command.
+    struct SilentServer(mpsc::UnboundedSender<()>);
+
+    impl server::Handler for SilentServer {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            offer: server::PublicKeyOffer<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(match offer.algorithm {
+                russh::keys::Algorithm::Ed25519 => Auth::Accept,
+                _ => Auth::reject(),
+            })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    struct Signer;
+
+    impl KeySigner for Signer {
+        fn public_key_openssh(&self) -> Result<String, CoreError> {
+            // SEC 2's P-256 generator point.
+            let point = concat!(
+                "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+                "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            );
+            let bytes = (0..point.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&point[i..i + 2], 16).unwrap())
+                .collect();
+            crate::encode_device_public_key(bytes, "phone".into())
+        }
+
+        fn sign(&self, _data: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct Ignore;
+
+    impl MachineListener for Ignore {
+        fn on_hc_event(&self, _json: String) {}
+        fn on_keep_event(&self, _json: String) {}
+        fn on_keep_closed(&self, _reason: String) {}
+        fn on_disconnected(&self, _reason: String) {}
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_connect_leaves_no_ssh_connection() {
+        let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let pinned = host_key.fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (opened, mut command) = mpsc::unbounded_channel();
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = server::run_stream(config, stream, SilentServer(opened));
+            let _ = session.await.unwrap().await;
+        });
+
+        let machine = Machine::new(
+            MachineConfig {
+                host: "127.0.0.1".into(),
+                port,
+                user: "me".into(),
+                pinned_host_key: Some(pinned),
+                client_version: "0".into(),
+            },
+            Arc::new(Ignore),
+        );
+        let phone_key = PrivateKey::from(Ed25519Keypair::from_seed(&[8; 32]))
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let connect = tokio::spawn(machine.clone().connect(Arc::new(Signer), Some(phone_key)));
+        command.recv().await.expect("the phone logs in");
+        machine.disconnect().await;
+
+        let soon = Duration::from_secs(3);
+        let result = tokio::time::timeout(soon, connect).await;
+        assert!(matches!(result, Ok(Ok(Err(CoreError::Closed)))));
+        let closed = tokio::time::timeout(soon, served).await;
+        assert!(closed.is_ok(), "the server still has the connection");
     }
 }

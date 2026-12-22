@@ -458,6 +458,7 @@ mod tests {
         }
     }
 
+    // Guards: I11
     #[tokio::test]
     async fn only_the_pinned_host_key_is_trusted() {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));

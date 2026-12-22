@@ -29,6 +29,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface ConnStatus {
     data object Idle : ConnStatus
@@ -66,8 +67,6 @@ data class ConnSnapshot(
 
 private const val KEEP_RETRY_MAX_MS = 30_000L
 private const val KEEP_IDLE_RETRY_MS = 5 * 60_000L
-/** How long a replaced connection stays open. */
-private const val RETIRE_MS = 10_000L
 
 /**
  * How long to wait before looking for herdr-keepd again on a connected machine.
@@ -87,6 +86,7 @@ class MachineConn(
     private val onPinned: (String) -> Unit,
     /** The phone's default network; null while it has none. */
     private val network: StateFlow<Network?> = MutableStateFlow(null),
+    private val newMachine: (MachineConfig, MachineListener) -> Machine = ::Machine,
 ) {
     val id get() = entry.id
     private val _state = MutableStateFlow(ConnSnapshot(usesLegacyKey = store.needsKeySwitch(entry.id)))
@@ -95,6 +95,8 @@ class MachineConn(
     @Volatile var machine: Machine? = null
         private set
     private var loop: Job? = null
+    /** Every connection that is open or being opened. Guarded by itself. */
+    private val links = mutableSetOf<Link>()
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
     private var refreshJob: Job? = null
     private var keepSeq = HashMap<String, Long>()
@@ -122,9 +124,9 @@ class MachineConn(
         wanted = false
         loop?.cancel()
         loop = null
-        val m = machine
         machine = null
-        if (m != null) scope.launch { m.disconnect() }
+        synchronized(links) { links.toList() }.forEach(::close)
+        inbox.close()
         _state.update { it.copy(status = ConnStatus.Idle) }
     }
 
@@ -162,7 +164,7 @@ class MachineConn(
         val live = machine ?: return false
         store.deviceKey.probe()
         val oldKey = store.beginKeySwitch(entry) ?: return true
-        live.switchKey(store.deviceKey, oldKey)
+        hold(live).use { live.switchKey(store.deviceKey, oldKey) }
         finishKeySwitch()
         return true
     }
@@ -181,11 +183,9 @@ class MachineConn(
         var backoff = 1_000L
         while (wanted) {
             _state.update { it.copy(status = ConnStatus.Connecting) }
-            val link = Link()
             try {
-                dial(link)
+                serve()
                 backoff = 1_000L
-                serve(link)
             } catch (e: CoreException.HostKeyUnknown) {
                 _state.update { it.copy(status = ConnStatus.NeedsHostKey(e.fingerprint)) }
                 wanted = false
@@ -203,8 +203,6 @@ class MachineConn(
                 _state.update { it.copy(status = ConnStatus.KeyUnavailable) }
                 keyRetry.first { it != retry }
             } catch (e: CoreException) {
-                machine = null
-                link.machine.disconnect()
                 _state.update { it.copy(status = ConnStatus.Failed(friendly(e), System.currentTimeMillis() + backoff)) }
                 Log.w(TAG, "Cannot connect: ${e.javaClass.simpleName}")
                 withTimeoutOrNull(backoff) { wake.receive() }
@@ -213,51 +211,84 @@ class MachineConn(
         }
     }
 
-    private suspend fun dial(link: Link) {
-        val legacy = withContext(Dispatchers.IO) {
-            store.deviceKey.probe()
-            store.legacyPrivateKey()
-        }
-        val info = link.machine.connect(store.deviceKey, legacy)
-        link.info = info
-        link.usesLegacyKey = withContext(Dispatchers.IO) {
-            runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
-                .onFailure { Log.w(TAG, "Cannot save SSH key migration progress: ${it.javaClass.simpleName}") }
-                .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
+    /** A new connection, or none: it is closed if this fails or is cancelled. */
+    private suspend fun dial(): Link {
+        val link = Link()
+        synchronized(links) { links += link }
+        var opened = false
+        try {
+            val legacy = withContext(Dispatchers.IO) {
+                store.deviceKey.probe()
+                store.legacyPrivateKey()
+            }
+            val info = link.machine.connect(store.deviceKey, legacy)
+            link.info = info
+            link.usesLegacyKey = withContext(Dispatchers.IO) {
+                runCatching { store.noteConnectionKey(entry, info.usedLegacyKey) }
+                    .onFailure { Log.w(TAG, "Cannot save SSH key migration progress: ${it.javaClass.simpleName}") }
+                    .getOrElse { info.usedLegacyKey || store.needsKeySwitch(entry.id) }
+            }
+            opened = true
+            return link
+        } finally {
+            if (!opened) close(link)
         }
     }
 
-    /** Stay online until the connection is lost, moving to a new one when the phone changes networks. */
-    private suspend fun serve(first: Link) {
-        var link = first
+    /**
+     * Keep the connection behind [m] open until the result is closed, also after the phone moved
+     * to another one. Losing the connection or removing the machine still closes it.
+     */
+    internal fun hold(m: Machine): AutoCloseable {
+        val link = synchronized(links) { links.find { it.machine === m }?.also { it.holders++ } }
+        val held = AtomicBoolean(link != null)
+        return AutoCloseable { if (held.getAndSet(false)) release(link!!) }
+    }
+
+    private fun release(link: Link) {
+        // One step, so that hold() cannot pick up a link that is about to close.
+        if (synchronized(links) { --link.holders == 0 && links.remove(link) }) disconnect(link)
+    }
+
+    private fun close(link: Link) {
+        if (synchronized(links) { links.remove(link) }) disconnect(link)
+    }
+
+    private fun disconnect(link: Link) {
+        scope.launch { link.machine.disconnect() }
+    }
+
+    /** Connect and stay online until the connection is lost, moving to a new one when the phone changes networks. */
+    private suspend fun serve() {
+        var link = dial()
+        publish(link)
         while (true) {
-            machine = link.machine
-            generation++
-            _state.update {
-                it.copy(status = ConnStatus.Online(link.info, generation), usesLegacyKey = link.usesLegacyKey, localCoreId = link.info.coreId)
-            }
             val next = coroutineScope {
                 val updates = launch {
                     launch { refreshDoc(link.info.coreId, null) }
-                    followKeep(link.machine, link.info.keepd, link.keepClosed)
+                    followKeep(link.machine, link.info.keepd, link.events.keepClosed)
                 }
                 replacement(link).also { updates.cancel() }
             } ?: break
             Log.i(TAG, "Moved to another network")
-            val old = link
-            old.retired = true
-            // Terminals attach to the new connection before they leave this one.
-            scope.launch {
-                delay(RETIRE_MS)
-                old.machine.disconnect()
-            }
+            link.events.retired = true
+            publish(next)
+            release(link) // Terminals hold it until they are attached to the new one.
             link = next
         }
         Log.i(TAG, "Disconnected")
         machine = null
-        link.machine.disconnect()
+        close(link)
         _state.update { it.copy(status = ConnStatus.Connecting) }
         delay(300)
+    }
+
+    private fun publish(link: Link) {
+        machine = link.machine
+        generation++
+        _state.update {
+            it.copy(status = ConnStatus.Online(link.info, generation), usesLegacyKey = link.usesLegacyKey, localCoreId = link.info.coreId)
+        }
     }
 
     /**
@@ -271,24 +302,24 @@ class MachineConn(
             current = coroutineScope {
                 val moved = async { network.first { it != null && it != current } }
                 select {
-                    link.disconnected.onReceive { null }
+                    link.events.disconnected.onReceive { null }
                     moved.onAwait { it }
                 }.also { moved.cancel() }
             } ?: return null
             try {
                 return coroutineScope {
                     val watch = launch {
-                        val reason = link.disconnected.receive()
+                        val reason = link.events.disconnected.receive()
                         machine = null
                         _state.update { it.copy(status = ConnStatus.Connecting) }
-                        link.disconnected.trySend(reason)
+                        link.events.disconnected.trySend(reason)
                     }
                     val next = try {
-                        dialed()
+                        dial()
                     } catch (e: CoreException.KeyLocked) {
                         // Ask now, not after the old connection is gone. In the background this doesn't ask.
                         if (!unlock()) throw e
-                        dialed()
+                        dial()
                     }
                     watch.cancel()
                     next
@@ -297,17 +328,6 @@ class MachineConn(
                 Log.i(TAG, "Cannot move to another network: ${e.javaClass.simpleName}")
             }
         }
-    }
-
-    private suspend fun dialed(): Link {
-        val link = Link()
-        try {
-            dial(link)
-        } catch (e: CoreException) {
-            link.machine.disconnect()
-            throw e
-        }
-        return link
     }
 
     /** Reopen herdr-keepd whenever it goes away, on the SSH connection the terminals keep using. */
@@ -348,15 +368,14 @@ class MachineConn(
         else -> e.toString()
     }
 
-    /** One SSH connection and the network it was opened on. */
-    private inner class Link : MachineListener {
+    /**
+     * One SSH connection and the network it was opened on. This class owns it; [hold] only delays
+     * its end.
+     */
+    private inner class Link {
         val dialedOn: Network? = network.value
-        val disconnected = Channel<String>(Channel.CONFLATED)
-        val keepClosed = Channel<String>(Channel.CONFLATED)
-        lateinit var info: ConnectInfo
-        var usesLegacyKey = false
-        @Volatile var retired = false
-        val machine = Machine(
+        val events = Events()
+        val machine = newMachine(
             MachineConfig(
                 host = entry.host,
                 port = entry.port.toUShort(),
@@ -364,8 +383,19 @@ class MachineConn(
                 pinnedHostKey = entry.pinnedHostKey,
                 clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
             ),
-            this,
+            events,
         )
+        lateinit var info: ConnectInfo
+        var usesLegacyKey = false
+        /** Starts with this class's own hold. Guarded by [links]. */
+        var holders = 1
+    }
+
+    /** Rust keeps this alive as long as its [Machine], so it must not lead back to the machine. */
+    private inner class Events : MachineListener {
+        val disconnected = Channel<String>(Channel.CONFLATED)
+        val keepClosed = Channel<String>(Channel.CONFLATED)
+        @Volatile var retired = false
 
         override fun onHcEvent(json: String) {
             if (!retired) inbox.trySend { applyHcEvent(json) }
@@ -440,7 +470,7 @@ class MachineConn(
             put("name", "herdr-app")
             if (alias != null) put("on", alias)
         }
-        val res = runCatching { json.parseToJsonElement(m.hcCall("doc.get", params.toString())) }.getOrNull() ?: return
+        val res = runCatching { json.parseToJsonElement(hold(m).use { m.hcCall("doc.get", params.toString()) }) }.getOrNull() ?: return
         val value = res["value"]
         val version = res["version"].long() ?: 0
         _state.update { s ->
@@ -502,7 +532,7 @@ class MachineConn(
     suspend fun refreshKeep() {
         val m = machine ?: return
         val res = runCatching {
-            json.parseToJsonElement(m.keepCall("state.snapshot", """{"machine":"all"}"""))
+            json.parseToJsonElement(hold(m).use { m.keepCall("state.snapshot", """{"machine":"all"}""") })
         }.getOrElse {
             Log.w(TAG, "Cannot read state.snapshot: ${it.javaClass.simpleName}")
             return
@@ -539,12 +569,12 @@ class MachineConn(
 
     suspend fun keep(method: String, params: JsonObject): JsonElement {
         val m = machine ?: throw IllegalStateException("${entry.label} is offline")
-        return json.parseToJsonElement(m.keepCall(method, params.toString()))
+        return json.parseToJsonElement(hold(m).use { m.keepCall(method, params.toString()) })
     }
 
     suspend fun hc(method: String, params: JsonObject): JsonElement {
         val m = machine ?: throw IllegalStateException("${entry.label} is offline")
-        return json.parseToJsonElement(m.hcCall(method, params.toString()))
+        return json.parseToJsonElement(hold(m).use { m.hcCall(method, params.toString()) })
     }
 
     companion object {

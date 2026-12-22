@@ -103,6 +103,7 @@ class TerminalInputTest {
         assertEquals(listOf(first, second), rec.drawn)
     }
 
+    // Guards: I6
     @Test
     fun previewAndReplacedImeConnectionsCannotWriteToTheNewPty() = withView { v, rec ->
         val old = v.onCreateInputConnection(EditorInfo())
@@ -120,6 +121,7 @@ class TerminalInputTest {
         assertEquals(listOf("ready"), rec.out)
     }
 
+    // Guards: T1, I4
     @Test
     fun eachCharacterReachesTheProgramAtOnce() = withView { v, rec ->
         val editor = EditorInfo()
@@ -134,6 +136,7 @@ class TerminalInputTest {
         assertNotEquals(0, editor.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
     }
 
+    // Guards: I4
     @Test
     fun hangulIsComposedLocallyAndSentOncePerSyllable() = withView { v, rec ->
         val ic = v.onCreateInputConnection(EditorInfo())

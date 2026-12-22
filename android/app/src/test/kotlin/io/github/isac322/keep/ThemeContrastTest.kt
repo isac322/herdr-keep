@@ -16,6 +16,7 @@ class ThemeContrastTest {
         assertTrue("$label light=${K.isLight}: $ratio", ratio >= minimum)
     }
 
+    // Guards: I10
     @Test
     fun feedbackAndSelectionRemainReadableInBothThemes() {
         val previous = K.isLight

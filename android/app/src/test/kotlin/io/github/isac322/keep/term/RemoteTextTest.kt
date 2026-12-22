@@ -45,6 +45,7 @@ class RemoteTextTest {
         }
     }
 
+    // Guards: I8
     @Test
     fun labelsThatNameAnotherHostAreCaught() {
         for (label in listOf("https://bank.example/login", "bank.example", "Go to bank.example now", "www.bank.example/", "bank\u200b.example",

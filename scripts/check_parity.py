@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cross-layer parity checks (versions, schema, manifests, settings keys, and flake filesets) for herdr-keep.
+Cross-layer parity checks (versions, schema, manifests, settings keys, flake filesets, and Android guards) for herdr-keep.
 """
 import json
 import pathlib
@@ -180,10 +180,103 @@ def check_flake_fileset() -> None:
         assert covered, f"{src_rs} references {req_rel!r}, missing from flake.nix mkHerdrKeepd fileset {fileset_entries}"
 
 
+# Guards: C4
+def check_android_version_line() -> None:
+    gradle = (ROOT / "android/app/build.gradle.kts").read_text()
+    for field, value in (("versionName", r'"\d+\.\d+\.\d+"'), ("versionCode", r"\d+")):
+        if len(re.findall(rf"(?m)^\s*{field} = {value}$", gradle)) != 1 or len(re.findall(rf"\b{field}\b", gradle)) != 1:
+            fail(f"android/app/build.gradle.kts must set {field} exactly once, as a literal of its own")
+    for workflow, pattern in (("android-release.yml", "android-v*"), ("release.yml", "v*")):
+        text = (ROOT / ".github/workflows" / workflow).read_text()
+        m = re.search(r"(?m)^    tags:\n((?:      - .*\n)+)", text)
+        tags = re.findall(r'- "?([^"\n]+)"?', m.group(1)) if m else []
+        if tags != [pattern]:
+            fail(f"{workflow} must release tags {pattern} only, found {tags}")
+
+
+GUARD_TAG = re.compile(r"(?m)^[ \t]*(?://|#) Guards:(.*)\n((?:[ \t]*(?://|@|#).*\n)*)([^\n]*)")
+
+
+def guard_tags() -> dict[str, set[str]]:
+    """ID -> files with a test directly below a `Guards:` tag. Tests that CI does not run do not count."""
+    files = [pathlib.Path(__file__).resolve()]
+    for top in ("android/app/src/test", "android/core/src", "tests"):
+        files += [p for p in sorted((ROOT / top).rglob("*")) if p.suffix in {".kt", ".rs", ".mjs"}]
+    tags: dict[str, set[str]] = {}
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        for ids, notes, line in GUARD_TAG.findall(path.read_text()):
+            is_test = {
+                ".kt": "@Test" in notes + line,
+                ".rs": re.search(r"#\[(tokio::)?test\]", notes + line),
+                ".mjs": re.match(r"\s*test\(", line),
+                ".py": line.startswith("def check_"),
+            }[path.suffix]
+            if not is_test or re.search(r"@Ignore|#\[ignore", notes):
+                fail(f"{rel}: 'Guards:{ids}' must be directly above a test that runs")
+            for guard in ids.split(","):
+                tags.setdefault(guard.strip(), set()).add(rel)
+    return tags
+
+
+def check_android_guards() -> None:
+    rule_name = ".agents/rules/android-invariants.md"
+    prd = (ROOT / "docs/ANDROID_PRD.md").read_text()
+    rule = (ROOT / rule_name).read_text()
+    decisions: dict[str, str] = {}
+    defaults: set[str] = set()  # Working defaults have no Guard column: tags may name them, but nothing requires it.
+    guarded = False
+    for line in prd.splitlines():
+        cells = [c.strip() for c in line.strip("|").split("|")] if line.startswith("|") else []
+        if cells and cells[0] == "ID":
+            guarded = cells[-1] == "Guard"
+        elif cells and re.fullmatch(r"[A-Z]\d+", cells[0]):
+            if guarded:
+                decisions[cells[0]] = cells[-1]
+            else:
+                defaults.add(cells[0])
+    intro, _, enforcement = rule.partition("## Enforcement")
+    invariants = {f"I{n}" for n in re.findall(r"(?m)^\| (\d+) \|", intro)}
+    rows = {f"I{n}": tests for n, tests in re.findall(r"(?m)^\| (\d+) \| ([^|]*) \|", enforcement)}
+    if "Test" not in decisions.values() or not invariants or set(rows) != invariants:
+        fail(f"Cannot read the decisions in docs/ANDROID_PRD.md or the invariants in {rule_name}")
+
+    tags = guard_tags()
+    unknown = sorted(set(tags) - set(decisions) - defaults - invariants)
+    if unknown:
+        fail(f"'Guards:' tags name unknown IDs {unknown}: {sorted(set().union(*(tags[i] for i in unknown)))}")
+    for guard in [i for i, how in decisions.items() if "Test" in how] + [i for i, tests in rows.items() if tests.strip()]:
+        if guard not in tags:
+            fail(f"{guard} has no test tagged 'Guards: {guard}'. Restore the test, or ask the owner to change the decision")
+
+    def test_file(name: str) -> str:
+        """The file of a test that the rule names as a class, a path, or a Rust function."""
+        if "/" in name:
+            found = [name] if (ROOT / name).is_file() else []
+        elif name.islower():
+            found = [p.relative_to(ROOT).as_posix() for p in (ROOT / "android/core/src").glob("*.rs") if f"fn {name}(" in p.read_text()]
+        else:
+            found = [p.relative_to(ROOT).as_posix() for p in (ROOT / "android/app/src").glob(f"*est/**/{name}.kt")]
+        if len(found) != 1:
+            fail(f"{rule_name} names `{name}`, which does not exist")
+        return found[0]
+
+    names = r"`(\w+/[\w./-]+\.\w+|[A-Z]\w+(?:Test|Harness)|[a-z]+(?:_[a-z]+){2,})`"
+    for name in re.findall(names, enforcement):
+        test_file(name)
+    for guard, tests in rows.items():
+        for name in re.findall(names, tests):
+            path = test_file(name)
+            if path not in tags[guard] and not path.endswith(".json"):
+                fail(f"{path} is listed for {guard} but has no test tagged 'Guards: {guard}'")
+
+
 def main() -> None:
     check_versions_and_mods()
     check_settings_parity()
     check_flake_fileset()
+    check_android_version_line()
+    check_android_guards()
     print("All herdr-keep parity checks PASSED.")
 
 

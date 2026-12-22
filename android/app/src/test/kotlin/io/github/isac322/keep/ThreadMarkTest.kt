@@ -29,7 +29,9 @@ class ThreadMarkTest {
     @After
     fun restore() = K.applyAppearance(if (wasLight) "light" else "dark", !wasLight)
 
+    // Guards: I10
     @Test fun marksDifferInTheLightTheme() = marksDiffer("light")
+    // Guards: I10
     @Test fun marksDifferInTheDarkTheme() = marksDiffer("dark")
 
     /** Idle and dormant threads have no mark. */

@@ -33,6 +33,7 @@ class ThirdPartyTest {
     // XML namespaces, and names that are reserved for examples and never resolve (RFC 2606).
     private val harmlessHost = Regex("schemas\\.android\\.com|(.*\\.)?(test|example|invalid|localhost)|(.*\\.)?example\\.(com|org|net)")
 
+    // Guards: I12
     @Test
     fun everyAppLibraryIsFromAKnownPublisher() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
@@ -42,6 +43,7 @@ class ThirdPartyTest {
         assertEquals(emptyList<String>(), libraries.filter { id -> publishers.none(id::startsWith) })
     }
 
+    // Guards: I12
     @Test
     fun theCoreHasNoTelemetryOrWebClientCrate() {
         val crates = Regex("(?m)^name = \"(.+)\"$").findAll(File("../core/Cargo.lock").readText()).map { it.groupValues[1] }.toList()
@@ -49,6 +51,7 @@ class ThirdPartyTest {
         assertEquals(emptyList<String>(), crates.filter(unwantedCrates::matches))
     }
 
+    // Guards: I12
     @Test
     fun noSourceNamesAnExternalHost() {
         val url = Regex("(?:https?|wss?)://([a-zA-Z0-9.-]*[a-zA-Z0-9])")

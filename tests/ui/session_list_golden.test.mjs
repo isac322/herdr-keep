@@ -99,6 +99,7 @@ function sidebarModel({ spaces, threads, settings, query = "" }) {
 
 describe("Thread list shared with Android (protocol/session_list.golden.json)", () => {
   for (const c of golden.shelves) {
+    // Guards: I3
     test(c.name, () => {
       const { shelves } = sidebarModel({
         spaces: [{ id: "sp", folder: "/work/tool" }],

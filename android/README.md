@@ -37,7 +37,7 @@ On Android 17 or later, allow **Nearby devices** to reach machines on your Wi-Fi
 ## Security model
 
 - **The SSH key stays in Android Keystore.** It is an ECDSA P-256 key that cannot be exported. The app uses StrongBox when the phone has it, then other secure hardware, and the Machines screen says where the key is stored.
-- **Signing needs you.** A fingerprint or the screen lock unlocks the key for 5 minutes. In the background the app never prompts: open connections stay open, and if a reconnect needs the key you get an "Unlock Keep to reconnect" notification.
+- **Signing needs you.** A fingerprint or the screen lock unlocks the key for 5 minutes. In the background the app never prompts: open connections stay open, and if a reconnect needs the key you get an "Unlock Herdr Keep to reconnect" notification.
 - **Host keys are confirmed, not trusted silently.** The app does not log in to a new machine until you accept its fingerprint. If a pinned key changes, the app stops, shows the old and new fingerprints, and connects only if you accept the new one.
 - **The key gives a full login.** Whoever can unlock the phone can run commands as that user on your machines. If you lose the phone, delete its `keep-android@…` line from `~/.ssh/authorized_keys` on each machine.
 - **Removing the screen lock destroys the key.** The app then makes a new one, which you add to each machine again.
@@ -80,16 +80,15 @@ The agent catalog (`../protocol`) and icons (`../src/icons`) are shared with the
 
 ## Build
 
-You need JDK 21, stable Rust with the `aarch64-linux-android` target, `cargo-ndk` 4, `cargo-about` 0.9, and these Android SDK packages: `platforms;android-37.2`, `build-tools;37.0.0`, `ndk;30.0.16248370`.
+You need a JDK 21, on macOS or x86-64 Linux. Everything else is installed at pinned versions by one script, into `~/.cache/keep-android`, shared by all your worktrees:
 
 ```sh
-rustup target add aarch64-linux-android
-cargo install --locked cargo-ndk@4.1.2
-cargo install --locked cargo-about@0.9.3 --features cli
-export ANDROID_HOME=/path/to/sdk ANDROID_NDK_HOME=/path/to/sdk/ndk/30.0.16248370
+. "$(.agents/skills/herdr-keep-android-qa/scripts/setup.sh)"   # prints the environment file to source
 cd android
 ./gradlew :app:assembleDebug
 ```
+
+The versions are in [toolchain.env](toolchain.env), except the NDK's, which is `ndkVersion` in `app/build.gradle.kts`.
 
 Gradle runs `scripts/build-core.sh` first, which builds the Rust library and generates its Kotlin bindings and license notices. The outputs are gitignored. Add `-Pkeep.skipCore` to reuse them when only Kotlin changed.
 
@@ -97,17 +96,20 @@ Release signing reads `android/keystore.properties` (gitignored: `storeFile`, `s
 
 ## Test
 
-Run these from `android/`:
+```sh
+.agents/skills/herdr-keep-android-qa/scripts/check.sh
+```
+
+This runs everything the Android CI job runs: Rust format, Clippy and tests, Kotlin unit tests, lint, and the release build. While you work, run one part from `android/`:
 
 | Suite | Command |
 |---|---|
 | Rust core | `cargo test --manifest-path core/Cargo.toml --locked` |
 | Kotlin unit tests | `./gradlew :app:testDebugUnitTest` |
-| Lint | `./gradlew :app:lintRelease` |
-| Core over real SSH | `cd core && KEEP_SMOKE_HOST=… KEEP_SMOKE_PORT=… KEEP_SMOKE_KEY=<P-256 key file> cargo run --example smoke` |
-| Instrumented (emulator) | `ANDROID_SERIAL=emulator-… ../.agents/skills/herdr-keep-android-qa/scripts/device.sh instrumented` |
+| Core over real SSH | the smoke test in the QA skill |
+| Instrumented (emulator) | `device.sh instrumented` in the QA skill |
 
-Run the instrumented tests and the smoke test only against an emulator and an isolated machine. [The QA skill](../.agents/skills/herdr-keep-android-qa/SKILL.md) sets up both.
+Run the last two only against an emulator and an isolated machine. [The QA skill](../.agents/skills/herdr-keep-android-qa/SKILL.md) sets up both, separately for each worktree, and says which changes need them.
 
 ## Release
 
