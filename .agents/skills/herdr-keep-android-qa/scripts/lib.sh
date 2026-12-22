@@ -13,6 +13,9 @@ usage() {
 
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 
+# These win over ANDROID_ADB_SERVER_PORT, so an inherited one would reach another adb server.
+unset ADB_SERVER_SOCKET ANDROID_ADB_SERVER_ADDRESS
+
 # --- Toolchain, shared by all worktrees ---
 
 cache=${KEEP_ANDROID_HOME:-$HOME/.cache/keep-android}

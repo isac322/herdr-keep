@@ -646,10 +646,6 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
         }
         return res.obj()?.mapNotNull { (k, v) -> k to (v.bool() ?: v["available"].bool() ?: v["installed"].bool() ?: true) }.orEmpty()
     }
-
-    fun refreshAll() {
-        for (c in conns.value.values) scope.launch { c.refreshKeep() }
-    }
 }
 
 internal const val SCRATCH_PROJECT_KEY = "__no_project__"

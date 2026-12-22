@@ -194,6 +194,7 @@ def check_android_version_line() -> None:
             fail(f"{workflow} must release tags {pattern} only, found {tags}")
 
 
+IGNORED_CLASS = re.compile(r"(?m)^\s*@Ignore\b.*\n(?:\s*@.*\n)*\s*(?:\w+ )*class ")
 GUARD_TAG = re.compile(r"(?m)^[ \t]*(?://|#) Guards:(.*)\n((?:[ \t]*(?://|@|#).*\n)*)([^\n]*)")
 
 
@@ -207,7 +208,7 @@ def guard_tags() -> dict[str, set[str]]:
         rel = path.relative_to(ROOT).as_posix()
         for ids, notes, line in GUARD_TAG.findall(path.read_text()):
             is_test = {
-                ".kt": "@Test" in notes + line,
+                ".kt": re.search(r"(?m)^\s*@Test\b", notes + line) and not IGNORED_CLASS.search(path.read_text()),
                 ".rs": re.search(r"#\[(tokio::)?test\]", notes + line),
                 ".mjs": re.match(r"\s*test\(", line),
                 ".py": line.startswith("def check_"),

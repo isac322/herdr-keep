@@ -34,6 +34,7 @@ case ${1:-} in
       # only to its own server, and ADB_LOCAL_TRANSPORT_MAX_PORT keeps that server from searching.
       port=$(free_port 5586 5680 2 '1 10000')
       cat > "$emulator_env" <<ENV
+unset ADB_SERVER_SOCKET ANDROID_ADB_SERVER_ADDRESS
 export ANDROID_SERIAL=emulator-$port
 export ANDROID_ADB_SERVER_PORT=$((port + 10000))
 export ADB_LOCAL_TRANSPORT_MAX_PORT=5554

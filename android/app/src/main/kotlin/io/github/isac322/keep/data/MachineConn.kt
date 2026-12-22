@@ -9,6 +9,7 @@ import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineConfig
 import io.github.isac322.keep.core.MachineListener
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +30,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface ConnStatus {
@@ -98,8 +100,11 @@ class MachineConn(
     /** Every connection that is open or being opened. Guarded by itself. */
     private val links = mutableSetOf<Link>()
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
-    private var refreshJob: Job? = null
-    private var keepSeq = HashMap<String, Long>()
+    private val refresh = Channel<Unit>(Channel.CONFLATED)
+    /** core id → the last sequenced change applied. Touched only by [inbox], like [heldEvents]. */
+    private var keepSeq = emptyMap<String?, Long>()
+    /** herdr-keepd events that arrived since a snapshot was requested; null when none is on its way. */
+    private var heldEvents: MutableList<String>? = null
     @Volatile private var wanted = false
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val keepWake = Channel<Unit>(Channel.CONFLATED)
@@ -108,7 +113,11 @@ class MachineConn(
     private val keyRetry = MutableStateFlow(0L)
 
     init {
-        scope.launch { for (f in inbox) runCatching(f).onFailure { Log.w(TAG, "Cannot apply an event: ${it.javaClass.simpleName}") } }
+        scope.launch { for (f in inbox) applySafely(f) }
+    }
+
+    private inline fun applySafely(change: () -> Unit) {
+        runCatching(change).onFailure { Log.w(TAG, "Cannot apply an event: ${it.javaClass.simpleName}") }
     }
 
     fun start() {
@@ -338,8 +347,11 @@ class MachineConn(
             if (keepd.available) {
                 keepSeen = true
                 val since = SystemClock.elapsedRealtime()
-                refreshKeep()
-                keepd = KeepdInfo(available = false, version = null, error = closed.receive(), missing = false)
+                val reason = coroutineScope {
+                    val snapshots = launch { followSnapshots(m) }
+                    closed.receive().also { snapshots.cancel() }
+                }
+                keepd = KeepdInfo(available = false, version = null, error = reason, missing = false)
                 Log.i(TAG, "Keep disconnected")
                 setKeepd(keepd)
                 // One that keeps dying right after it starts must not reset the backoff.
@@ -402,7 +414,7 @@ class MachineConn(
         }
 
         override fun onKeepEvent(json: String) {
-            if (!retired) inbox.trySend { applyKeepEvent(json) }
+            if (!retired) inbox.trySend { heldEvents?.add(json) ?: applyKeepEvent(json) }
         }
 
         override fun onKeepClosed(reason: String) {
@@ -483,62 +495,104 @@ class MachineConn(
 
     // --- herdr-keepd ----------------------------------------------------------
 
-    private fun applyKeepEvent(text: String) {
+    private class KeepSnapshot(
+        val localCoreId: String?,
+        val keep: Map<String, JsonObject>,
+        /** core id → the last sequenced change in the snapshot. */
+        val headSeq: Map<String?, Long>,
+        val aliases: Map<String, String?>,
+        val names: Map<String, String>,
+        val peers: List<JsonObject>,
+    )
+
+    private fun applyKeepEvent(text: String, held: Boolean = false) {
         val v = json.parseToJsonElement(text)
         val ev = v["event"].str()
         val data = v["data"]
         val core = data["core_id"].str() ?: v["core_id"].str()
+        val seq = data["seq"].long()
+        val last = keepSeq[core]
+        if (seq != null && last != null && seq <= last) return // The snapshot has it.
         when (ev) {
-            "session.upserted" -> {
-                val sess = data["session"].obj() ?: return scheduleRefresh()
-                if (core == null || core !in _state.value.keep) return scheduleRefresh()
-                val seq = data["seq"].long()
-                if (seq != null) {
-                    val last = keepSeq[core]
-                    if (last != null && seq > last + 1) return scheduleRefresh()
-                    keepSeq[core] = seq
+            "session.upserted", "session.removed" -> {
+                val old = _state.value.keep[core]
+                if (core == null || old == null || (seq != null && seq - 1 != last)) return refreshKeep()
+                val sessions = old["sessions"].obj().orEmpty()
+                val changed = if (ev == "session.removed") {
+                    val id = data["tab_id"].str() ?: return
+                    // Live updates carry no number, so the snapshot may be newer than this one.
+                    if (held && seq == null && id in sessions) return refreshKeep()
+                    sessions - id
+                } else {
+                    val session = data["session"].obj() ?: return refreshKeep()
+                    val id = session["id"].str() ?: return
+                    if (seq == null && (session["revision"].long() ?: 0) < (sessions[id]["revision"].long() ?: 0)) return
+                    sessions + (id to session)
                 }
-                val id = sess["id"].str() ?: return
-                _state.update { s ->
-                    val m = s.keep[core] ?: return@update s
-                    val sessions = (m["sessions"].obj() ?: JsonObject(emptyMap())).toMutableMap()
-                    sessions[id] = sess
-                    s.copy(keep = s.keep + (core to JsonObject(m + ("sessions" to JsonObject(sessions)))))
-                }
-            }
-            "session.removed" -> {
-                val id = data["tab_id"].str() ?: return
-                if (core == null) return scheduleRefresh()
-                _state.update { s ->
-                    val m = s.keep[core] ?: return@update s
-                    val sessions = (m["sessions"].obj() ?: JsonObject(emptyMap())).toMutableMap()
-                    sessions.remove(id)
-                    s.copy(keep = s.keep + (core to JsonObject(m + ("sessions" to JsonObject(sessions)))))
-                }
+                if (seq != null) keepSeq = keepSeq + (core to seq)
+                _state.update { it.copy(keep = it.keep + (core to JsonObject(old + ("sessions" to JsonObject(changed))))) }
             }
             "heartbeat", null -> {}
-            else -> scheduleRefresh()
+            else -> refreshKeep()
         }
     }
 
-    private fun scheduleRefresh() {
-        if (refreshJob?.isActive == true) return
-        refreshJob = scope.launch {
+    /** Ask for a new snapshot. While one is being read, another follows it. */
+    fun refreshKeep() {
+        refresh.trySend(Unit)
+    }
+
+    /** Read a snapshot now and after each [refreshKeep], until cancelled. */
+    private suspend fun followSnapshots(m: Machine): Unit = coroutineScope {
+        val docs = ConcurrentHashMap.newKeySet<String>()
+        inbox.trySend { keepSeq = emptyMap() } // A restarted daemon may count from the start again.
+        while (true) {
+            refresh.tryReceive()
+            inbox.trySend { heldEvents = mutableListOf() }
+            var snapshot: KeepSnapshot? = null
+            try {
+                snapshot = readSnapshot(m)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot read state.snapshot: ${e.javaClass.simpleName}")
+            } finally {
+                val read = snapshot
+                inbox.trySend { install(read) }
+            }
+            for ((core, alias) in snapshot?.aliases.orEmpty()) {
+                if (alias == null || core in _state.value.layouts || !docs.add(core)) continue
+                launch { try { refreshDoc(core, alias) } finally { docs -= core } }
+            }
+            refresh.receive()
             delay(250)
-            refreshKeep()
         }
     }
 
-    suspend fun refreshKeep() {
-        val m = machine ?: return
-        val res = runCatching {
-            json.parseToJsonElement(hold(m).use { m.keepCall("state.snapshot", """{"machine":"all"}""") })
-        }.getOrElse {
-            Log.w(TAG, "Cannot read state.snapshot: ${it.javaClass.simpleName}")
-            return
+    /** Replace the state, then apply what happened while the snapshot was on its way. */
+    private fun install(snapshot: KeepSnapshot?) {
+        val events = heldEvents.orEmpty()
+        heldEvents = null
+        if (snapshot != null) {
+            keepSeq = snapshot.headSeq
+            _state.update {
+                it.copy(
+                    localCoreId = snapshot.localCoreId ?: it.localCoreId,
+                    keep = snapshot.keep,
+                    aliases = snapshot.aliases,
+                    names = snapshot.names,
+                    keepPeers = snapshot.peers,
+                )
+            }
         }
+        for (event in events) applySafely { applyKeepEvent(event, held = true) }
+    }
+
+    private suspend fun readSnapshot(m: Machine): KeepSnapshot {
+        val res = json.parseToJsonElement(hold(m).use { m.keepCall("state.snapshot", """{"machine":"all"}""") })
         val local = res["local_core_id"].str()
         val keep = HashMap<String, JsonObject>()
+        val headSeq = HashMap<String?, Long>()
         val aliases = HashMap<String, String?>()
         val names = HashMap<String, String>()
         val machines = res["machines"]
@@ -550,7 +604,7 @@ class MachineConn(
         for (mo in list) {
             val core = mo["core_id"].str() ?: continue
             keep[core] = mo
-            keepSeq[core] = mo["head_seq"].long() ?: 0
+            headSeq[core] = mo["head_seq"].long() ?: 0
             aliases[core] = if (core == local) null else mo["machine"].str()
         }
         for (p in res["peers"].arr().orEmpty()) {
@@ -560,11 +614,7 @@ class MachineConn(
         }
         // The machine you added is named by you; peers keep their own names.
         if (local != null) names[local] = entry.label
-        val peers = res["peers"].arr().orEmpty().mapNotNull { it.obj() }
-        _state.update { it.copy(localCoreId = local ?: it.localCoreId, keep = keep, aliases = aliases, names = names, keepPeers = peers) }
-        for ((core, alias) in aliases) {
-            if (alias != null && core !in _state.value.layouts) refreshDoc(core, alias)
-        }
+        return KeepSnapshot(local, keep, headSeq, aliases, names, res["peers"].arr().orEmpty().mapNotNull { it.obj() })
     }
 
     suspend fun keep(method: String, params: JsonObject): JsonElement {

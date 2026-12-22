@@ -20,7 +20,7 @@ import io.github.isac322.keep.LocaleSupport
 import io.github.isac322.keep.MainActivity
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.ConnStatus
-import io.github.isac322.keep.data.Session
+import io.github.isac322.keep.data.HubState
 import io.github.isac322.keep.labelRes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,7 +65,7 @@ class WatchService : Service() {
                     strings = LocaleSupport.wrap(this@WatchService, language)
                     channels(strings)
                 }
-                alerts.update(s.sessions, set.alertOnDone, if (fg) vis else null, strings)
+                alerts.update(s, set.alertOnDone, if (fg) vis else null, strings)
                 val needsUnlock = !fg && s.machines.any { it.snap.status == ConnStatus.KeyLocked } &&
                     (android.os.Build.VERSION.SDK_INT < 33 ||
                         ContextCompat.checkSelfPermission(this@WatchService, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -188,25 +188,31 @@ class WatchService : Service() {
 /** Turns session transitions into notifications. */
 class Alerts(private val ctx: Context) {
     private val seen = HashMap<String, Pair<Boolean, Long>>()
-    private var primed = false
+    /**
+     * core id → connection of each machine whose threads were listed before. What a machine
+     * already had when it was first listed is no news; a new thread there is.
+     */
+    private val known = HashMap<String, String>()
 
-    fun update(sessions: List<Session>, alertOnDone: Boolean, visible: String?, strings: Context = ctx) {
+    fun update(state: HubState, alertOnDone: Boolean, visible: String?, strings: Context = ctx) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val allowed = nm.areNotificationsEnabled()
-        for (s in sessions) {
+        // A machine that is removed and added again starts over.
+        known.values.retainAll(state.machines.mapTo(hashSetOf()) { it.entry.id })
+        for (s in state.sessions) {
             val prev = seen[s.key]
             val now = s.needsYou to s.lastTurn
             seen[s.key] = now
-            if (!primed || prev == null || !allowed) continue
+            if (s.coreId !in known || !allowed) continue
             if (s.key == visible) {
                 nm.cancel(s.key.hashCode())
                 continue
             }
-            val becameNeedy = now.first && !prev.first
-            val finished = alertOnDone && !s.working && now.second > prev.second && !s.needsYou &&
+            val becameNeedy = now.first && prev?.first != true
+            val finished = alertOnDone && prev != null && !s.working && now.second > prev.second && !s.needsYou &&
                 s.shelf.ordinal <= 1
             if (!becameNeedy && !finished) {
-                if (!now.first && prev.first) nm.cancel(s.key.hashCode())
+                if (!now.first && prev?.first == true) nm.cancel(s.key.hashCode())
                 continue
             }
             val status = strings.getString(if (becameNeedy) s.attention.labelRes else R.string.st_status_done)
@@ -230,6 +236,6 @@ class Alerts(private val ctx: Context) {
                 .build()
             nm.notify(s.key.hashCode(), n)
         }
-        if (sessions.isNotEmpty()) primed = true
+        for (route in state.cores) known[route.coreId] = route.connId
     }
 }

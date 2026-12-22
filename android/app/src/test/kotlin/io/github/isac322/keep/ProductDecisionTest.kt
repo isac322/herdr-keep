@@ -108,7 +108,7 @@ class ProductDecisionTest(qualifiers: String) : KeepAppTest(qualifiers) {
             openSettings()
             rule.onNode(hasText(text(R.string.st_sidebar)) and hasClickAction()).click()
             rule.onNode(hasText(text(label)) and hasClickAction() and !hasText(text(R.string.st_sidebar))).click()
-            while (!newThread.isDisplayed()) keep.back()
+            repeat(5) { if (!newThread.isDisplayed()) keep.back() }
         }
         choose(R.string.st_created)
         assertFalse("newest first", busyIsFirst())

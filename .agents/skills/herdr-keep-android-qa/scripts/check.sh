@@ -9,6 +9,8 @@ set -eu
 [ $# -eq 0 ] || usage
 
 load_toolchain
+# A target directory shared with another branch could mix up the two native libraries.
+unset CARGO_TARGET_DIR
 cd "$repo/android"
 
 step() { printf '\n==> %s\n' "$*"; "$@"; }
