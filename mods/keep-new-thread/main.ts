@@ -12,6 +12,7 @@ import {
   SCRATCH_PROJECT_KEY,
   machineIcon,
   shortFolder,
+  modifiedPill,
   zedNotice,
   getCachedMachineAgents,
   partitionMachineLauncherAgents,
@@ -97,7 +98,7 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
-/** One-click agent chips in the footer. The row always has this many places, filled or not. */
+/** One-click agent chips in the footer, at most. */
 const QUICK_AGENT_LIMIT = 3;
 /** The key hints under the project list. */
 const HINT_H = 24;
@@ -871,12 +872,10 @@ export default class KeepNewThread extends View {
       v_flex()
         .w_full()
         .h((maxRows - (more ? 1 : 0)) * UI.listRowH)
-        .overflow_hidden()
-        .overflow_y_scrollbar()
         .children(rows),
       scrollId,
       scroll,
-      { trackScroll: true }
+      { trackScroll: true, bar: "fit" }
     );
     if (!more) return list;
     return v_flex()
@@ -1455,7 +1454,6 @@ export default class KeepNewThread extends View {
                   v_flex()
                     .flex_1()
                     .min_h(0)
-                    .overflow_y_scrollbar()
                     .py(UI.menuPadY)
                     .bg(c.popover)
                     .when(noMatches, (el) =>
@@ -1618,7 +1616,7 @@ export default class KeepNewThread extends View {
                     ),
                   "nt-list",
                   this.listScroll,
-                  { trackScroll: true }
+                  { trackScroll: true, bar: "fill" }
                 )
               )
               .child(
@@ -1661,7 +1659,9 @@ export default class KeepNewThread extends View {
                       .h(UI.dlgFootH)
                       .px(UI.inset)
                       .gap(8)
-                      .bg(c.raised)
+                      .bg(c.chrome)
+                      .border_t(1)
+                      .border_color(c.ruleOnPopover)
                       .items_center()
                       .justify_between()
                       .child(
@@ -1710,7 +1710,7 @@ export default class KeepNewThread extends View {
                                   .px(6)
                                   .gap(4)
                                   .items_center()
-                                  .bg(hostActive ? c.selected : c.chrome)
+                                  .bg(hostActive ? c.selected : c.raised)
                                   .hover((sh) => {
                                     if (!hostActive) sh.bg(c.hover);
                                   })
@@ -1818,7 +1818,7 @@ export default class KeepNewThread extends View {
                                       .px(6)
                                       .gap(4)
                                       .items_center()
-                                      .bg(this.showBasePicker ? c.selected : c.chrome)
+                                      .bg(this.showBasePicker ? c.selected : c.raised)
                                       .hover((sh) => {
                                         if (!this.showBasePicker) sh.bg(c.hover);
                                       })
@@ -1943,13 +1943,16 @@ export default class KeepNewThread extends View {
                           .when(!isScratch && Boolean(curGi?.branch), (row) =>
                             row.child(
                               h_flex()
+                                .id("nt-checkout-branch")
                                 .flex_none()
-                                .max_w(180)
+                                .max_w(hasHosts ? 180 : 240)
                                 .min_w(0)
                                 .gap(6)
                                 .items_center()
+                                .tooltip(curGi!.branch)
                                 .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
                                 .child(flexTruncateText(curGi!.branch, { size: UI.fsSub, color: c.muted, flex: false }))
+                                .when(Boolean(curGi!.dirty), (e2) => e2.child(modifiedPill(c, "nt-modified")))
                             )
                           )
                       )
@@ -1966,13 +1969,13 @@ export default class KeepNewThread extends View {
                       .h(UI.dlgFootH)
                       .border_t(1)
                       .border_color(c.ruleOnPopover)
-                      .pl(4)
-                      .gap(8)
+                      .pl(UI.inset)
+                      .gap(4)
                       .items_center()
                       .child(
                         h_flex()
                           .id("nt-quick-agents")
-                          .flex_1()
+                          .flex_initial()
                           .min_w(0)
                           .h_full()
                           .gap(4)
@@ -1983,11 +1986,11 @@ export default class KeepNewThread extends View {
                               const id = def.id;
                               const on = this.agent === id;
                               const key = slotKeyById.get(id);
-                              // Equal-share chips: each grows to QUICK_CHIP_MAX_W, shrinks evenly, and bottoms
-                              // out at icon-only (name truncates to nothing) so all chips stay clickable.
+                              // As wide as the name, up to QUICK_CHIP_MAX_W. A crowded row shrinks the chips down
+                              // to the icon, so all of them stay clickable. One weight: picking moves nothing.
                               return zedTab(
                                 h_flex()
-                                  .flex_1()
+                                  .flex_initial()
                                   .min_w(QUICK_CHIP_MIN_W)
                                   .max_w(QUICK_CHIP_MAX_W)
                                   .h(UI.btnSmH)
@@ -2008,8 +2011,9 @@ export default class KeepNewThread extends View {
                                   .child(
                                     flexTruncateText(def.name, {
                                       size: UI.fsControl,
-                                      weight: on ? "semibold" : "medium",
+                                      weight: "medium",
                                       color: on ? c.fg : c.muted,
+                                      flex: false,
                                     })
                                   ),
                                 {
@@ -2020,12 +2024,6 @@ export default class KeepNewThread extends View {
                                 }
                               );
                             })
-                          )
-                          // Empty places keep the chips' width when a probe finds more agents.
-                          .children(
-                            Array.from({ length: QUICK_AGENT_LIMIT - quickAgents.length }, () =>
-                              div().flex_1().min_w(QUICK_CHIP_MIN_W).max_w(QUICK_CHIP_MAX_W)
-                            )
                           )
                       )
                       // Overflow stays outside the shrinking chip row so it is always in view.
@@ -2052,7 +2050,7 @@ export default class KeepNewThread extends View {
                                 .child(
                                   flexTruncateText(curDef.name, {
                                     size: UI.fsControl,
-                                    weight: "semibold",
+                                    weight: "medium",
                                     color: c.fg,
                                     flex: false,
                                     maxW: 96,
@@ -2080,6 +2078,7 @@ export default class KeepNewThread extends View {
                           }
                         )
                       )
+                      .child(div().flex_1())
                       .child(
                         zedBtn(c, {
                           id: "nt-start",

@@ -57,6 +57,11 @@ import {
   type TrackedPr,
 } from "../../src/keep_core.ts";
 
+/** Space between the machine, the branch and the pull requests. */
+const GROUP_GAP = 16;
+/** The machine button's own side padding. */
+const MACHINE_PAD = 5;
+
 export default class KeepStatusbar extends View {
   _scope!: ViewScope | null;
   _handoffPress!: ReturnType<typeof capturePopupTriggerPress> | null;
@@ -193,7 +198,7 @@ export default class KeepStatusbar extends View {
             typeof bmSess?.settledAt === "number"
               ? formatRelativeAge(bmSess.settledAt, s.timestampFormat, Date.now())
               : "";
-          let suffix = t("banner.settledSuffixIdle");
+          let suffix = "";
           if (bmSess?.residency === "unloaded") {
             suffix = t("banner.settledSuffixUnloaded");
           } else {
@@ -299,7 +304,30 @@ export default class KeepStatusbar extends View {
           onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
         });
       };
-      const separator = () => div().flex_none().text_size(UI.fsMeta).text_color(c.borderStrong).child("·");
+      const prPills = trackedPrs
+        .slice(0, 2)
+        .map((pr: TrackedPr, i: number) =>
+          prPill(
+            `sb-pr-${i}`,
+            pr,
+            pr.number
+              ? `${prRepoName(pr)} #${pr.number} · ${prVisual(c, pr).state}\n${pr.title}`
+              : `${prRepoName(pr)} ${pr.branch} · ${prVisual(c, pr).state}`
+          )
+        );
+      if (trackedPrs.length > 2) {
+        prPills.push(
+          zedPill(c, {
+            id: "sb-pr-more",
+            size: "xs",
+            label: `+${trackedPrs.length - 2}`,
+            tooltip: trackedPrTooltip(c, trackedPrs.slice(2)),
+          })
+        );
+      }
+      if (!trackedPrs.length && info.pr && !info.pr.none) {
+        prPills.push(prPill("sb-pr-branch", info.pr, `PR #${info.pr.number}: ${info.pr.title || ""}`));
+      }
       // With nothing on the right the branch may take most of the bar; its end tells branches apart.
       const branchMaxW = noticeEl || overlayChip || toastEl ? 160 : 420;
 
@@ -308,7 +336,7 @@ export default class KeepStatusbar extends View {
           .id("keep-statusbar-root")
           .size_full()
           // The machine button's own padding completes the inset.
-          .pl(UI.inset - 5)
+          .pl(UI.inset - MACHINE_PAD)
           // The toast's close button is flush with the edge.
           .pr(toastEl ? 0 : UI.inset)
           .bg(c.chrome)
@@ -324,13 +352,12 @@ export default class KeepStatusbar extends View {
               .flex_1()
               .min_w(0)
               .items_center()
-              .gap(8)
               .overflow_hidden()
               .child(
                 zedInteractive(
                   h_flex()
                     .h(UI.btnSmH)
-                    .px(5)
+                    .px(MACHINE_PAD)
                     .gap(5)
                     .flex_none()
                     .items_center()
@@ -354,11 +381,9 @@ export default class KeepStatusbar extends View {
                     )
                     .when(!activeHo, (el) =>
                       // No color of its own: hover and open state set it.
-                      el.child(
-                        div()
-                          .text_size(UI.fsMeta)
-                          .child(`↗ ${t("statusbar.switchMachine")}`)
-                      )
+                      el
+                        .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).child(t("statusbar.switchMachine")))
+                        .child(svg(I("chevron-down")).size(UI.iconXs).flex_none().text_color(c.dim))
                     ),
                   {
                     id: "sb-machine-btn",
@@ -377,9 +402,10 @@ export default class KeepStatusbar extends View {
                 )
               )
               .when(Boolean(info.branch), (el) =>
-                el.child(separator()).child(
+                el.child(
                   h_flex()
                     .id("sb-branch")
+                    .ml(GROUP_GAP - MACHINE_PAD)
                     .flex_initial()
                     .min_w(0)
                     .overflow_hidden()
@@ -397,37 +423,15 @@ export default class KeepStatusbar extends View {
                     .tooltip(info.branch!)
                 )
               )
-              .when(trackedPrs.length > 0, (el) =>
-                el
-                  .child(separator())
-                  .children(
-                    trackedPrs
-                      .slice(0, 2)
-                      .map((pr: TrackedPr, i: number) =>
-                        prPill(
-                          `sb-pr-${i}`,
-                          pr,
-                          pr.number
-                            ? `${prRepoName(pr)} #${pr.number} · ${prVisual(c, pr).state}\n${pr.title}`
-                            : `${prRepoName(pr)} ${pr.branch} · ${prVisual(c, pr).state}`
-                        )
-                      )
-                  )
-              )
-              .when(trackedPrs.length > 2, (el) =>
+              .when(prPills.length > 0, (el) =>
                 el.child(
-                  zedPill(c, {
-                    id: "sb-pr-more",
-                    size: "xs",
-                    label: `+${trackedPrs.length - 2}`,
-                    tooltip: trackedPrTooltip(c, trackedPrs.slice(2)),
-                  })
+                  h_flex()
+                    .flex_none()
+                    .gap(6)
+                    .items_center()
+                    .ml(info.branch ? GROUP_GAP : GROUP_GAP - MACHINE_PAD)
+                    .children(prPills)
                 )
-              )
-              .when(!trackedPrs.length && Boolean(info.pr && !info.pr.none), (el) =>
-                el
-                  .child(separator())
-                  .child(prPill("sb-pr-branch", info.pr, `PR #${info.pr.number}: ${info.pr.title || ""}`))
               )
           )
           .child(

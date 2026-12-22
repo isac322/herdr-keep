@@ -953,15 +953,11 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(findById(getTree(), "sb-top-scroll").node, "scroll_wheel")({ delta: { x: 0, y: -12 } }, timedCx);
         fireUpTo(200);
         tree = getTree();
+        assert.equal(nodeProps(findById(tree, "sb-top-edge-top").node)?.opacity, 1, "Mid-scroll marks the top edge");
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-top").node)?.opacity,
-          1,
-          "Mid-scroll shows top Physical Ledge shadow"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-bottom").node)?.opacity,
-          1,
-          "Mid-scroll shows bottom Physical Ledge shadow"
+          nodeProps(findById(tree, "sb-bottom-shelves").node).border_color,
+          core.C().borderStrong,
+          "The shelves' line marks the rows hidden below"
         );
 
         view.topScroll._mockOffset = { x: 0, y: 380 };
@@ -969,14 +965,14 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(200);
         tree = getTree();
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-top").node)?.opacity,
+          nodeProps(findById(tree, "sb-top-edge-top").node)?.opacity,
           1,
-          "Bottom-of-list keeps top scroll shadow"
+          "The end of the list keeps the top line"
         );
         assert.equal(
-          nodeProps(findById(tree, "sb-top-shadow-bottom").node)?.opacity,
-          0,
-          "Bottom-of-list hides bottom scroll shadow"
+          nodeProps(findById(tree, "sb-bottom-shelves").node).border_color,
+          core.C().border,
+          "The end of the list has the plain divider"
         );
       } finally {
         pending.length = 0;

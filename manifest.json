@@ -40,7 +40,7 @@
     { "name": "keep-files", "manifest": { "place": "none", "link_handlers": [{ "kind": "file", "pattern": "." }] }, "linkHandler": true },
     { "name": "keep-details", "manifest": { "place": "none" } },
     { "name": "keep-snooze", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 240 } } },
-    { "name": "keep-handoff", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 268 } } },
+    { "name": "keep-handoff", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 304 } } },
     { "name": "keep-project-filter", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 240 } } },
     { "name": "keep-new-thread", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
     { "name": "keep-new-project", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },

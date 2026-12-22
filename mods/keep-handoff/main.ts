@@ -45,7 +45,12 @@ import {
   zedDlgHead,
   zedDlgFoot,
   zedPopupFrame,
+  zedScrollRegion,
   bindPopupEscapeKey,
+  copyToClipboard,
+  hostCodeFont,
+  middleTruncate,
+  zedIconBtn,
   normalizeKey,
   createViewScope,
   formatHostLabel,
@@ -78,7 +83,14 @@ interface HarnessRow {
   selected: boolean;
 }
 
-const POPUP_WIDTH = 268;
+const POPUP_WIDTH = 304;
+const PEER_LIST_H = 168;
+
+/** The command that settles a check, run on the target machine. */
+const ISSUE_COMMANDS: Record<string, string> = {
+  linux_linger_disabled: "loginctl enable-linger",
+  gh_auth_missing: "gh auth login",
+};
 /** Notes for a state that says more than "Offline". */
 const STATE_LABEL_KEYS: Record<string, string> = {
   connecting: "settings.machineStateConnecting",
@@ -130,6 +142,7 @@ export default class KeepHandoff extends View {
   gitignoredSelected!: Record<string, boolean>;
   waitForIdle!: boolean;
   starting!: boolean;
+  private copied: string | null = null;
 
   private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
     const live = props();
@@ -491,7 +504,14 @@ export default class KeepHandoff extends View {
   }
 
   /** One problem of the switch: what it means on top, what to do about it below. */
-  private issueRow(c: ThemePalette, blocking: boolean, title: string, hint: string, detail: string | null): Element {
+  private issueRow(
+    c: ThemePalette,
+    blocking: boolean,
+    title: string,
+    hint: string,
+    detail: string | null,
+    command: string | null = null
+  ): Element {
     const color = blocking ? c.error : c.blocked;
     return h_flex()
       .w_full()
@@ -516,6 +536,32 @@ export default class KeepHandoff extends View {
           .min_w(0)
           .child(div().text_size(UI.fsSub).font_medium().text_color(color).child(title))
           .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
+          .when(command != null, (x) =>
+            x.child(
+              h_flex()
+                .w_full()
+                .h(UI.btnSmH)
+                .mt(4)
+                .pl(8)
+                .gap(8)
+                .items_center()
+                .bg(c.raised)
+                .child(flexTruncateText(command, { size: UI.fsSub, color: c.fg, fontFamily: hostCodeFont().family }))
+                .child(
+                  zedIconBtn(c, {
+                    id: `ho-copy-${command!.split(" ")[0]}`,
+                    icon: this.copied === command ? "check" : "copy",
+                    tip: t(this.copied === command ? "common.copied" : "common.copy"),
+                    size: "sm",
+                    onClick: (_e, c2) => {
+                      copyToClipboard(command!, c2);
+                      this.copied = command;
+                      c2.notify();
+                    },
+                  })
+                )
+            )
+          )
       );
   }
 
@@ -540,7 +586,6 @@ export default class KeepHandoff extends View {
       label,
       value = null,
       note,
-      tooltip = null,
       expanded,
       onToggle,
     }: {
@@ -549,7 +594,6 @@ export default class KeepHandoff extends View {
       label: string;
       value?: string | null;
       note: string | null;
-      tooltip?: string | null;
       expanded: boolean;
       onToggle: (cx: Context) => void;
     }
@@ -562,7 +606,6 @@ export default class KeepHandoff extends View {
         .gap(8)
         .items_center()
         .hover((sh) => sh.bg(c.hover))
-        .when(tooltip != null, (el) => el.tooltip(tooltip!))
         .child(icon)
         .child(div().flex_none().text_size(UI.fsSub).font_semibold().text_color(c.muted).child(label))
         .child(
@@ -651,7 +694,8 @@ export default class KeepHandoff extends View {
         };
       });
       const harnessCursor = this.harnessAt ?? harnessRows.findIndex((r) => r.selected);
-      const harnessModeLabel = usesHandoffMd ? t("handoff.modeHandoff") : t("handoff.modeNative");
+      const modeLabel = (native: boolean, agent: string): string | null =>
+        !native ? t("handoff.modeHandoff") : agent === "shell" ? null : t("handoff.modeNative");
 
       // Deduplicate alerts already represented inline (busy strip, offline badge, harness note).
       const dedupedIssues = (pf?.issues || []).filter(
@@ -662,7 +706,8 @@ export default class KeepHandoff extends View {
 
       const toIssueRow = (issue: (typeof dedupedIssues)[number]) => {
         const { title, hint } = handoffIssueText(issue, this.targetMachine || "local");
-        return this.issueRow(c, issue.severity === "block", title, hint, issue.detail);
+        const command = ISSUE_COMMANDS[issue.code] ?? null;
+        return this.issueRow(c, issue.severity === "block", title, hint, command ? null : issue.detail, command);
       };
       const blockRows = blockers.map(toIssueRow);
       if (this.preflightErr) blockRows.unshift(this.issueRow(c, true, this.preflightErr, "", null));
@@ -678,11 +723,11 @@ export default class KeepHandoff extends View {
           ? this.waitForIdle
             ? t("handoff.queueBtn")
             : t("handoff.startBtn")
-          : t("handoff.switchBtn");
+          : t("handoff.switchBtn", { target: middleTruncate(formatHostLabel(this.targetMachine), 20) });
 
       const renderMachineRow = (cand: MachineRow) => {
-        const disabled = cand.isCurrent || !cand.online;
-        const active = !disabled && cand.key === this.targetMachine;
+        const disabled = !cand.isCurrent && !cand.online;
+        const active = !cand.isCurrent && !disabled && cand.key === this.targetMachine;
         return zedMenuRow(c, {
           id: `ho-peer-${cand.key}`,
           label: cand.label,
@@ -692,6 +737,7 @@ export default class KeepHandoff extends View {
           cursor: active && !this.showHarnessMenu,
           current: active,
           disabled,
+          readOnly: cand.isCurrent,
           trailing: cand.isCurrent
             ? t("handoff.currentBadge")
             : cand.online
@@ -707,12 +753,16 @@ export default class KeepHandoff extends View {
 
       const columnH = Number(this.liveProps().columnH) || 0;
       // Between the head and the foot, so both stay in view when the column is short.
-      const bodyRegion = v_flex()
-        .id("handoff-body-scroll")
-        .track_scroll(this.bodyScroll!)
-        .w_full()
-        .overflow_y_scroll()
-        .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2)));
+      const bodyRegion = (content: Element): Element =>
+        zedScrollRegion(
+          v_flex()
+            .w_full()
+            .when(columnH > 0, (el) => el.max_h(Math.max(0, columnH - UI.dlgHeadH - UI.dlgFootH - 2)))
+            .child(content),
+          "handoff-body-scroll",
+          this.bodyScroll,
+          { trackScroll: true, bar: columnH > 0 ? "fit" : undefined }
+        );
       const frame = zedPopupFrame(c, {
         id: "keep-handoff-popup",
         width: POPUP_WIDTH,
@@ -760,26 +810,30 @@ export default class KeepHandoff extends View {
           .bg(c.popover)
           .child(
             zedDlgHead(c, {
-              icon: "arrow-up-right",
-              iconColor: c.accentText,
+              icon: "server",
               title: t("handoff.pickerTitle"),
               onClose: () => closePopupAction(this.liveProps(), "cancel"),
               closeId: "ho-close",
             })
           )
           .child(
-            bodyRegion.child(
+            bodyRegion(
               v_flex()
                 .w_full()
                 .flex_none()
                 .child(
-                  zedMenuList(machines.map(renderMachineRow))
-                    .id("handoff-peer-scroll")
-                    .track_scroll(this.peerScroll!)
-                    .max_h(168)
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(c.ruleOnPopover)
+                  zedScrollRegion(
+                    zedMenuList(machines.map(renderMachineRow))
+                      .max_h(PEER_LIST_H)
+                      .border_t_1()
+                      .border_color(c.ruleOnPopover),
+                    "handoff-peer-scroll",
+                    this.peerScroll,
+                    {
+                      trackScroll: true,
+                      bar: machines.length * UI.listRowH + UI.menuPadY * 2 > PEER_LIST_H ? "fit" : undefined,
+                    }
+                  )
                 )
                 // Empty remote state (current machine stays visible above)
                 .when(remoteMachines.length === 0, (el) =>
@@ -816,7 +870,7 @@ export default class KeepHandoff extends View {
                             icon: renderAgentIcon(agentMeta(effectiveAgent, c), UI.icon, { c }),
                             label: t("handoff.harnessLabel"),
                             value: harnessDisplayName(effectiveAgent),
-                            note: harnessModeLabel,
+                            note: modeLabel(!usesHandoffMd, effectiveAgent),
                             expanded: this.showHarnessMenu,
                             onToggle: (c2) => this.toggleHarnessMenu(!this.showHarnessMenu, c2),
                           })
@@ -830,7 +884,7 @@ export default class KeepHandoff extends View {
                                   isSource && (opt.handoffNative || opt.id === "shell") && !this.cleanHandoff;
                                 return zedMenuRow(c, {
                                   id: isSource ? "ho-harness-opt-source" : `ho-harness-opt-${opt.id}`,
-                                  label: isSource ? `${t("handoff.keepSource")} · ${opt.name}` : opt.name,
+                                  label: opt.name,
                                   icon: renderAgentIcon(agentMeta(opt.id, c), UI.icon, {
                                     c,
                                     opacity: enabled ? 1 : 0.6,
@@ -839,9 +893,7 @@ export default class KeepHandoff extends View {
                                     ? t("handoff.notInstalled")
                                     : !opt.supportsPrompt
                                       ? t("handoff.unsupported")
-                                      : useNative
-                                        ? t("handoff.modeNative")
-                                        : t("handoff.modeHandoff"),
+                                      : modeLabel(useNative, opt.id),
                                   cursor: idx === harnessCursor,
                                   current: row.selected,
                                   disabled: !enabled,
@@ -936,7 +988,6 @@ export default class KeepHandoff extends View {
                           )
                       )
                     )
-                    // Slim Options disclosure (estimated size shown once in toggle header)
                     .child(
                       v_flex()
                         .border_t_1()
@@ -946,8 +997,7 @@ export default class KeepHandoff extends View {
                             id: "ho-opt-toggle",
                             icon: svg(I("sliders")).size(UI.icon).flex_none().text_color(c.muted),
                             label: t("handoff.optionsShort"),
-                            note: pf ? formatSize(pf.estimatedBytes) : null,
-                            tooltip: pf ? t("handoff.estimatedSize") : null,
+                            note: null,
                             expanded: this.showOptions,
                             onToggle: (c2) => {
                               this.showOptions = !this.showOptions;
@@ -995,23 +1045,39 @@ export default class KeepHandoff extends View {
                                 )
                               )
                               .when(Boolean(pf), (x) =>
-                                x.child(
-                                  v_flex()
-                                    .gap(2)
-                                    .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.targetPath")))
-                                    .child(
-                                      flexTruncateText(pf!.targetCwdPreview || "—", {
-                                        size: UI.fsSub,
-                                        color: c.fg,
-                                        flex: false,
-                                      })
-                                    )
-                                    .when(Boolean(pf!.reuseWorktree), (y) =>
-                                      y.child(
-                                        div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.reusesWorktree"))
+                                x
+                                  .child(
+                                    h_flex()
+                                      .w_full()
+                                      .gap(8)
+                                      .items_center()
+                                      .justify_between()
+                                      .text_size(UI.fsSub)
+                                      .child(div().text_color(c.muted).child(t("handoff.estimatedSize")))
+                                      .child(div().flex_none().text_color(c.fg).child(formatSize(pf!.estimatedBytes)))
+                                  )
+                                  .child(
+                                    v_flex()
+                                      .gap(2)
+                                      .child(
+                                        div().text_size(UI.fsSub).text_color(c.muted).child(t("handoff.targetPath"))
                                       )
-                                    )
-                                )
+                                      .child(
+                                        flexTruncateText(pf!.targetCwdPreview || "—", {
+                                          size: UI.fsSub,
+                                          color: c.fg,
+                                          flex: false,
+                                        })
+                                      )
+                                      .when(Boolean(pf!.reuseWorktree), (y) =>
+                                        y.child(
+                                          div()
+                                            .text_size(UI.fsSub)
+                                            .text_color(c.muted)
+                                            .child(t("handoff.reusesWorktree"))
+                                        )
+                                      )
+                                  )
                               )
                               .when(Boolean(pf?.gitignoredCandidates?.length), (x) =>
                                 x.child(

@@ -32,6 +32,16 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
       drv.clickElement(view.render(cx), "side-next-waiting");
       assert.equal(drv.core.getState().ui.projectFilter, null, "A filter that hides the waiting thread is dropped");
       assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+
+      const header = drv.mountView("keep-header");
+      const headerIds = () => drv.collectIds(header.view.render(header.cx));
+      assert.ok(!headerIds().includes("hdr-next-waiting"), "The sidebar already shows the button");
+      drv.resetLayout({ sideHidden: true });
+      drv.host.runs.length = 0;
+      drv.clickElement(header.view.render(header.cx), "hdr-next-waiting");
+      assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
+      drv.resetLayout({ sideHidden: false });
+      header.view.close();
       drv.core.mutateState((d) => {
         d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
       });
@@ -822,7 +832,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               "tb1",
               Date.now()
             );
-            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.shortApprove"));
+            assert.equal(drv.collectTooltips(narrow).get("ra-status-tb1"), core.t("badge.pendingApproval"));
             assert.ok(findById(narrow, "ra-stl-tb1").node);
             assert.ok(!drv.collectText(narrow).includes("long-host-name"));
           }
@@ -852,7 +862,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                pinned ? 73 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 73) : height,
+                pinned && !grouped
+                  ? 73
+                  : ["working", "snoozed", "settled"].includes(section)
+                    ? shelfCompact
+                      ? 42
+                      : 73
+                    : height,
                 `${section} respects independent list and shelf densities`
               );
             }

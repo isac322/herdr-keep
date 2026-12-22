@@ -14,6 +14,7 @@ import {
   buildSnoozePresetOptions,
   snoozeThread,
   wakeThread,
+  formatSnoozeEnd,
   formatTimeLeft,
   getRememberedCustomSnooze,
   setRememberedCustomSnooze,
@@ -209,6 +210,7 @@ export default class KeepSnooze extends View {
       this.enterTaken = false;
       const c = C();
       const rows = this.rows();
+      const until = this.parseCustomMs(this.customText);
       const renderRow = (row: SnoozeRow, idx: number): Element =>
         zedMenuRow(c, {
           id: row.id,
@@ -262,6 +264,15 @@ export default class KeepSnooze extends View {
                   label: t("common.snooze"),
                   placeholderIcon: ACTION_ICON.snooze,
                   inputPadX: UI.inset,
+                  trailing:
+                    until != null
+                      ? div()
+                          .flex_none()
+                          .pr(UI.inset)
+                          .text_size(UI.fsMeta)
+                          .text_color(c.dim)
+                          .child(formatSnoozeEnd(until, Date.now(), getSettings().timestampFormat))
+                      : null,
                 })
               )
               .child(
@@ -271,6 +282,7 @@ export default class KeepSnooze extends View {
                   variant: "primary",
                   flush: true,
                   minW: 46,
+                  disabled: until == null,
                   onClick: (_e, c2) => this.applyCustom(c2),
                 })
               )

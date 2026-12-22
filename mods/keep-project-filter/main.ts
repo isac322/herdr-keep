@@ -169,11 +169,12 @@ export default class KeepProjectFilter extends View {
                 .w_full()
                 // The rows stay direct children, which scroll_to_item counts.
                 .py(UI.menuPadY)
-                .when(pfNeedsScroll, (el) => el.h(pfMaxH).overflow_hidden().overflow_y_scrollbar())
+                .when(pfNeedsScroll, (el) => el.h(pfMaxH))
                 .child(
                   zedMenuRow(c, {
                     id: "pf-all",
                     label: t("filter.allProjects"),
+                    icon: "layers",
                     cursor: this.at === 0,
                     current: !active,
                     onClick: () => selectFilter(null),
@@ -272,9 +273,7 @@ export default class KeepProjectFilter extends View {
                                 },
                               })
                             )
-                        )
-                        // Keeps the buttons in one column: the current row has its check here.
-                        .when(!isSel, (el) => el.child(div().flex_none().w(UI.iconSm).ml(6)));
+                        );
                     // Tab reaches a row before the buttons on it.
                     return zedFocusOrder(i * 2 + 1, () =>
                       zedMenuRow(c, {
@@ -302,7 +301,7 @@ export default class KeepProjectFilter extends View {
                 ),
               "pf-list",
               this.scroll,
-              { trackScroll: true }
+              { trackScroll: true, bar: pfNeedsScroll ? "fit" : undefined }
             )
           ),
       });

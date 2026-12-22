@@ -21,6 +21,7 @@ import {
   ACTION_ICON,
   C,
   UI,
+  codeLineH,
   hostCodeFont,
   hostZoom,
   createViewScope,
@@ -856,7 +857,7 @@ export default class KeepDiff extends View {
       const c = C();
       const cf = hostCodeFont();
       const codeSize = UI.fsSub;
-      const lineH = Math.round(codeSize * 1.55);
+      const lineH = codeLineH(codeSize);
       const mHealth = getMachineHealth(this.machine);
       const panelOut = getPanelAnim() !== "open";
       const filesOpen = !this.collapsed.files;
@@ -1020,7 +1021,6 @@ export default class KeepDiff extends View {
                     .flex_none()
                     .h(filesOpen ? filesBodyH : 0)
                     .opacity(filesOpen ? 1 : 0)
-                    .overflow_y_scrollbar()
                     .gap(0)
                     .transition("height", { duration: 160, easing: "ease-out" })
                     .transition("opacity", { duration: 130, easing: "ease-out" })
@@ -1135,7 +1135,7 @@ export default class KeepDiff extends View {
                     ),
                   "diff-sec-files",
                   this.filesScroll,
-                  { trackScroll: true }
+                  { trackScroll: true, bar: "fit" }
                 )
               )
             )
@@ -1200,7 +1200,7 @@ export default class KeepDiff extends View {
                         .flex_1()
                         .min_h(0)
                         .w_full()
-                        .bg(c.codeBg)
+                        .bg(c.canvas)
                         .overflow_hidden()
                         .on_size_change((sz, c2) => {
                           if (this._closed || !sz || sz.width <= 0) return;

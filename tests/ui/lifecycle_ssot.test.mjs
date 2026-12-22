@@ -202,10 +202,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
       sbArchView._modelCache = null;
       const sbArchTree = sbArchView.render(sbArchCx);
-      const sbArchTip = collectText(findById(sbArchTree, "sb-footer-arch")?.node || {}).join(" ");
+      const sbArchTip = drv.collectTooltips(sbArchTree).get("sb-footer-arch");
       assert.equal(
-        sbArchTip.trim(),
-        "1",
+        sbArchTip,
+        `${core.t("sidebar.archivedThreads")} · 1`,
         `F-26: keep-sidebar archived badge excludes pending deletion tombstone (got: ${sbArchTip})`
       );
       sbArchView.close?.();
@@ -3490,14 +3490,15 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         assert.ok(hdIds.includes("hdr-primary-act"), "27a: #hdr-primary-act remains intact");
         assert.ok(hdIds.includes("hdr-snooze"), "27a: #hdr-snooze remains intact");
 
-        // 27b) keep-dormant: c.chrome strip bg, bell icon (c.blocked), statusWoke/stripWoke, [Resume Session], NO Dismiss/Resume here, transcriptId/transcriptFile
+        // 27b) keep-dormant: one surface with the tab, bell icon (c.blocked), statusWoke/stripWoke, [Resume Session], NO Dismiss/Resume here, transcriptId/transcriptFile
         const dm27 = mountView("keep-dormant", { tabId: "tb1" });
         views27.push(dm27.view);
         const dmTree = dm27.view.render(dm27.cx);
         const dmIds = collectIds(dmTree);
         const dmTxt = collectText(dmTree).join(" ");
         const dmStrip = findById(dmTree, "dormant-status-strip")?.node;
-        assert.equal(nodeProps(dmStrip)?.bg, core.C().chrome, "27b: keep-dormant strip keeps c.chrome bg");
+        assert.equal(nodeProps(dmStrip)?.bg, undefined, "27b: keep-dormant strip shares the surface of its page");
+        assert.equal(nodeProps(dmTree)?.bg, core.C().canvas, "27b: keep-dormant page has the active tab's color");
         let foundBlockedBell = false;
         walkTree(dmStrip, (n) => {
           if (nodeTag(n) === "svg" && String(nodeProps(n)?.src || "").includes("bell")) {
@@ -3517,8 +3518,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           "27b: keep-dormant omits Dismiss button"
         );
         assert.ok(
-          dmIds.includes("dormant-copy-sid") && dmTxt.includes("tx-v3-ab…"),
-          "27b: keep-dormant displays transcriptId copy button & truncated transcriptId"
+          dmIds.includes("dormant-copy-sid") && dmTxt.includes("tx-v3-abc"),
+          "27b: keep-dormant displays transcriptId copy button & the transcriptId"
         );
         clickElement(dmTree, "dormant-copy-sid");
         assert.equal(host.clipboard.at(-1), "tx-v3-abc", "27b: clicking dormant-copy-sid copies full transcriptId");
@@ -3905,8 +3906,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
   });
 
   for (const [agent, mode] of [
-    ["shell", "Native"],
-    ["claude", "Native"],
+    ["shell", "Shell"],
+    ["claude", "Keeps conversation"],
     ["pi", "HANDOFF.md"],
   ]) {
     test(`handoff source mode for ${agent}`, async () => {
@@ -3968,7 +3969,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         handoff.render().click("ho-harness-opt-shell");
         assertMode(toggle, "HANDOFF.md");
         handoff.render().click(toggle);
-        assertMode(source, "Native");
+        assertMode(source, "Keeps conversation");
       }
     });
   }

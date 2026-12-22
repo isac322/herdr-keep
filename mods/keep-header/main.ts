@@ -10,6 +10,8 @@ import {
   activityColor,
   zedVRule,
   renderAgentIcon,
+  agentMeta,
+  renderNextWaitingPill,
   renderProjectIcon,
   getState,
   readStateRev,
@@ -125,6 +127,8 @@ const TAB_ARROW_W = 24;
 const MIN_TITLE_W = 160;
 const MAX_TITLE_W = 360;
 const RENAME_W = 240;
+/** The attention button in its short form, with a count of up to two digits. */
+const WAITING_PILL_W = 54;
 /** The project button with its icon alone. */
 const CRUMB_ICON_W = 28;
 const MIN_TERMINAL_W = 360;
@@ -660,6 +664,8 @@ export default class KeepHeader extends View {
         this._panelFitKey = panelFitKey;
         if (panelOpen && !checking()) this._scope?.after(0, () => this.fitPanel());
       }
+      // The sidebar holds this button; without the sidebar, the header does.
+      const waitingPill = sideHidden ? renderNextWaitingPill(c, { id: "hdr-next-waiting" }) : null;
       const compactXs = this.headerBucket === "xs";
       const compactSm = this.headerBucket === "sm" || compactXs;
       const tight = compactXs && this._hdrW > 0 && this._hdrW < 420;
@@ -719,6 +725,7 @@ export default class KeepHeader extends View {
                   })
                 )
               )
+              .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
               .when(hasBackTarget, (el) =>
                 el.child(
                   zedBtn(c, {
@@ -799,6 +806,7 @@ export default class KeepHeader extends View {
                   })
                 )
               )
+              .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
           )
           .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!));
       }
@@ -838,7 +846,8 @@ export default class KeepHeader extends View {
       const actionsW = isRenamingCur
         ? 0
         : stateBtns * 31 + 13 + (compactXs ? 2 : 3) * 33 + (canAwait ? 41 : 0) + (activeHo ? 185 : 0);
-      let room = hdrW - padL - 12 - 14 - (sideHidden ? 34 : 0) - (w?.buttons ? 101 : 0) - actionsW;
+      const sideW = (sideHidden ? 34 : 0) + (waitingPill ? WAITING_PILL_W : 0);
+      let room = hdrW - padL - 12 - 14 - sideW - (w?.buttons ? 101 : 0) - actionsW;
 
       let primaryBtn: Element | null = null;
       if (s.uxGroupAttention && !compactXs && !isRenamingCur) {
@@ -1345,6 +1354,7 @@ export default class KeepHeader extends View {
                     })
                   )
                 )
+                .when(Boolean(waitingPill), (el) => el.child(waitingPill!))
                 .child(
                   (() => {
                     const onCrumbClick = () => {
@@ -1395,7 +1405,7 @@ export default class KeepHeader extends View {
                         .when(showCrumbName, (el) =>
                           el.child(
                             flexTruncateText(crumbName, {
-                              size: UI.fsBody,
+                              size: UI.fsSub,
                               color: c.muted,
                               flex: false,
                               maxW: crumbMaxW,
@@ -1446,7 +1456,11 @@ export default class KeepHeader extends View {
                                     .items_center()
                                     .border_r_1()
                                     .border_color(c.border)
-                                    .child(svg(I("terminal")).size(UI.iconSm).flex_none().text_color(c.muted))
+                                    .child(
+                                      ch.agent
+                                        ? renderAgentIcon(agentMeta(ch.agent, c), UI.iconSm, { c })
+                                        : renderAgentIcon(info.agent, UI.iconSm, { c, colorOverride: c.muted })
+                                    )
                                     .child(div().w(6).h(6).flex_none().rounded_full().bg(activityColor(c, ch.status)))
                                     .child(
                                       flexTruncateText(ch.name || ch.address, {

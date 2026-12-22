@@ -1541,7 +1541,7 @@ export default class KeepFileViewer extends View {
         .gap(8)
         .items_center()
         .justify_between()
-        .bg(c.surface)
+        .bg(c.canvas)
         .border_b(1)
         .border_color(c.borderSubtle)
         .child(
@@ -1738,7 +1738,7 @@ export default class KeepFileViewer extends View {
             .w_full()
             .px(16)
             .py(12)
-            .bg(c.codeBg)
+            .bg(c.canvas)
             .text_size(UI.fsControl)
             .text_color(c.fg)
             .child(
@@ -1767,7 +1767,7 @@ export default class KeepFileViewer extends View {
           .flex_1()
           .min_h(0)
           .w_full()
-          .bg(c.codeBg)
+          .bg(c.canvas)
           .child(zedEmpty(c, { id: paneId, title: doc.error || t("files.loadingFile") }));
       };
 
@@ -1786,7 +1786,7 @@ export default class KeepFileViewer extends View {
                 .min_w(0)
                 .min_h(0)
                 .h_full()
-                .bg(c.codeBg)
+                .bg(c.canvas)
                 .child(
                   h_flex()
                     .flex_none()
@@ -1805,7 +1805,7 @@ export default class KeepFileViewer extends View {
                 .min_w(0)
                 .min_h(0)
                 .h_full()
-                .bg(c.codeBg)
+                .bg(c.canvas)
                 .border_l(1)
                 .border_color(c.border)
                 .child(
@@ -1884,7 +1884,7 @@ export default class KeepFileViewer extends View {
           .size_full()
           .min_w(0)
           .min_h(0)
-          .bg(c.surface)
+          .bg(c.canvas)
           .overflow_hidden()
           .when(!headerOwnsFileTabs, (el) => el.child(tabBarEl))
           .child(toolbarEl)

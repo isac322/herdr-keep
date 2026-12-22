@@ -11559,7 +11559,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       const pHex2 = core.deriveProjectPlateColors("  #4c8bf5 ", 99, false);
       assert.deepEqual(pDarkA, pDarkB, "Part V: deriveProjectPlateColors memoizes identically across curated index");
       assert.deepEqual(pHex1, pHex2, "Part V: deriveProjectPlateColors memoizes normalized custom hex");
-      assert.ok(pDarkA.plateBg && pDarkA.plateBorder && pDarkA.ink, "Part V: plate colors populated");
+      assert.ok(pDarkA.plateBg && pDarkA.ink, "Part V: plate colors populated");
 
       // Review regression: resolveSessionView statusSince preserves hostStatusSince when primaryAttention comes from child/wake
       const tabStatusSince = { id: "tb-since", space: "sp-since", active: true };

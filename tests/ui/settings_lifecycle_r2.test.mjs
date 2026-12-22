@@ -7,6 +7,7 @@ import {
   createUiDriver,
   findById,
   nodeChildren,
+  nodeHandler,
   nodeProps,
 } from "./driver.mjs";
 
@@ -161,6 +162,31 @@ describe("Settings thread lifecycle (round 2)", () => {
       drv.clickElement(view.render(cx), "set-preset-sidebar-default");
       assert.deepEqual(selected(), { cards: ["default"], custom: false });
       assert.equal(core.getSettings().boringSidebarEnabled, core.DEFAULT_SETTINGS.boringSidebarEnabled);
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("a control does nothing while the rule it depends on is off", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    try {
+      const wc = () => core.getFleetSettings().worktreeCleanup;
+      core.updateFleetSettings({ worktreeCleanup: { ...wc(), mode: "off", worktreeOnDelete: false } });
+      view._lcSel = "worktree";
+      const off = view.render(cx);
+      assert.equal(nodeHandler(findById(off, "set-wc-del").node, "click"), undefined, "switch is off limits");
+      assert.equal(nodeHandler(findById(off, "set-wc-keep-tracked-changes").node, "click"), undefined);
+      drv.clickElement(off, "set-wc-go-cleanup");
+      assert.equal(view._lcSel, "cleanup", "the note leads to the rule that is off");
+      core.updateFleetSettings({ worktreeCleanup: { ...wc(), mode: "custom" } });
+      view._lcSel = "worktree";
+      drv.clickElement(view.render(cx), "set-wc-del");
+      assert.equal(wc().worktreeOnDelete, true);
+      view.tab = "display";
+      core.updateSettings({ boringSidebarEnabled: false });
+      assert.equal(nodeHandler(findById(view.render(cx), "set-boring-ml").node, "click"), undefined);
+      core.updateSettings({ boringSidebarEnabled: true });
+      assert.equal(typeof nodeHandler(findById(view.render(cx), "set-boring-ml").node, "click"), "function");
     } finally {
       view.close?.();
     }

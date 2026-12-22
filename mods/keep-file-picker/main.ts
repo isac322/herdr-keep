@@ -196,9 +196,7 @@ export default class KeepFilePicker extends View {
                               })
                             )
                           )
-                        )
-                        // The check of the open file sits past the close button, so the others keep its place.
-                        .when(!isActive, (el2) => el2.child(div().size(UI.iconSm).flex_none())),
+                        ),
                       onHover: (hovered, c2) => {
                         if (!hovered || this.at === idx) return;
                         this.at = idx;
@@ -207,10 +205,10 @@ export default class KeepFilePicker extends View {
                       onClick: () => selectIdx(idx),
                     });
                   })
-                ).when(needsScroll, (x) => x.h(maxListH).overflow_hidden().overflow_y_scrollbar()),
+                ).when(needsScroll, (x) => x.h(maxListH)),
                 "fp-list",
                 this.scroll,
-                { trackScroll: true }
+                { trackScroll: true, bar: needsScroll ? "fit" : undefined }
               )
             )
           )

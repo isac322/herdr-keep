@@ -216,7 +216,8 @@ export default class KeepDetails extends View {
       "";
 
     const stateRows: Array<() => Element> = [];
-    if (info.badge?.label) {
+    // A sleeping thread has no agent state; the Terminal row says it sleeps.
+    if (info.badge?.label && info.badge.id !== "sleeping") {
       stateRows.push(() => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color }));
       const since = threadStateSince(info);
       if (since) {
@@ -281,7 +282,7 @@ export default class KeepDetails extends View {
     stateRows.push(() =>
       this.kv(
         c,
-        t("details.memory"),
+        t("details.terminal"),
         info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }),
         {
           actions: zedBtn(c, {
@@ -527,9 +528,7 @@ export default class KeepDetails extends View {
           .child(
             zedScrollRegion(
               v_flex()
-                .flex_1()
-                .min_h(0)
-                .overflow_y_scrollbar()
+                .size_full()
                 .gap(0)
                 .child(this.sectionHead(c, "state", t("details.stateMachine")))
                 .child(
@@ -569,7 +568,7 @@ export default class KeepDetails extends View {
                 ),
               "dt-body-scroll",
               this.bodyScroll,
-              { trackScroll: true }
+              { trackScroll: true, bar: "fill" }
             )
           )
       );

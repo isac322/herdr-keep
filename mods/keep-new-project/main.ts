@@ -782,7 +782,7 @@ export default class KeepNewProject extends View {
       const machineNotice = !curHealth.online
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
-      this.rowsSeen = Math.max(this.rowsSeen, items.length);
+      this.rowsSeen = Math.max(this.rowsSeen, items.length, this.discoveredRepos.length);
       const toolbarH = UI.inputH + 17;
       const chromeH = UI.dlgHeadH + toolbarH + UI.dlgFootH + 2 * UI.menuPadY + 2;
 
@@ -920,17 +920,22 @@ export default class KeepNewProject extends View {
                 })
               )
               .child(
-                zedBtn(c, {
-                  id: "np-browse",
-                  label: t("newProject.browse"),
-                  icon: "folder",
-                  minW: 88,
-                  onClick: (_e, c2) => {
-                    const runBrowse = (c3: AsyncContext) => this.browse(c3);
-                    if (this._scope?.spawn) this._scope.spawn(runBrowse);
-                    else c2.spawn(runBrowse);
-                  },
-                })
+                h_flex()
+                  .flex_none()
+                  .h(UI.inputH)
+                  .child(
+                    zedBtn(c, {
+                      id: "np-browse",
+                      label: t("newProject.browse"),
+                      icon: "folder",
+                      flush: true,
+                      onClick: (_e, c2) => {
+                        const runBrowse = (c3: AsyncContext) => this.browse(c3);
+                        if (this._scope?.spawn) this._scope.spawn(runBrowse);
+                        else c2.spawn(runBrowse);
+                      },
+                    })
+                  )
               )
           )
           .when(Boolean(machineNotice), (el) =>
@@ -943,7 +948,6 @@ export default class KeepNewProject extends View {
                 v_flex()
                   .flex_1()
                   .min_h(0)
-                  .overflow_y_scrollbar()
                   .bg(c.popover)
                   .when(items.length > 0, (el) => el.py(UI.menuPadY))
                   .when(this.scanning && items.length === 0, (el) =>
@@ -1064,7 +1068,7 @@ export default class KeepNewProject extends View {
                   ),
                 "np-list",
                 this.listScroll,
-                { trackScroll: true }
+                { trackScroll: true, bar: "fill" }
               );
             })()
           )

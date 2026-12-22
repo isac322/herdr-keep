@@ -109,10 +109,11 @@ export interface ThemePalette {
   raised: Color;
   hover: Color;
   selected: Color;
+  /** The chosen cell of a segmented control: `selected` is too close to the `raised` track. */
+  segSelected: Color;
   active: Color;
   btnBg: Color;
   inputBg: Color;
-  codeBg: Color;
   scrim: Color;
   rimTop: Color;
   floatEdge: Color;

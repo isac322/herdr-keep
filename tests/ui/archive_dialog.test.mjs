@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { assertTreeBridgeParity, createUiDriver } from "./driver.mjs";
+import { assertTreeBridgeParity, createUiDriver, nodeProps } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -48,10 +48,7 @@ async function click(m, id, options) {
   assert.equal(result.ok, true, JSON.stringify(result.error));
 }
 
-/** Clicks Restore or Delete on a row; they show only under the pointer or the cursor. */
 async function clickRowAction(m, action, id) {
-  assert.equal((await m.act({ id: `archive-row-${id}`, action: "hover" })).ok, true);
-  m.render();
   await click(m, `archive-${action}-${id}`);
 }
 
@@ -186,7 +183,7 @@ describe("Archived threads", () => {
     const { drv, m } = await mountArchive();
     await click(m, "archive-select-arch-api");
     assert.match(m.render().text(), /1 selected/);
-    await click(m, "archive-deselect-all");
+    await click(m, "archive-select-arch-api");
     assert.equal(m.render().has("archive-bulk-restore"), false);
 
     await click(m, "archive-select-arch-api");
@@ -211,16 +208,16 @@ describe("Archived threads", () => {
     assert.equal(m.render().has("archive-undo"), false);
   });
 
-  test("select all picks the rows the search shows, deselect all drops every pick", async () => {
+  test("select all picks the rows the search shows, then drops every pick", async () => {
     const { m } = await mountArchive();
-    const enabled = async (id) => (await m.snapshot()).nodes.find((n) => n.id === id)?.enabled;
+    const allChecked = async () => (await m.snapshot()).nodes.find((n) => n.id === "archive-select-all")?.checked;
     m.render();
-    assert.equal(await enabled("archive-deselect-all"), false, "nothing to deselect yet");
+    assert.equal(await allChecked(), false);
     await click(m, "archive-select-all");
     assert.match(m.render().text(), /3 selected.*Restore 3.*Delete 3/);
-    assert.equal(await enabled("archive-select-all"), false, "everything shown is already picked");
+    assert.equal(await allChecked(), true);
 
-    await click(m, "archive-deselect-all");
+    await click(m, "archive-select-all");
     assert.equal(m.render().has("archive-bulk-restore"), false);
     assert.equal((await m.act({ id: "archive-search", action: "type", text: "beta" })).ok, true);
     m.render();
@@ -228,8 +225,12 @@ describe("Archived threads", () => {
     assert.match(m.render().text(), /2 selected/, "only the rows the search shows");
     assert.equal((await m.act({ id: "archive-search", action: "type", text: " ", replace: true })).ok, true);
     m.render();
-    assert.equal(await enabled("archive-select-all"), true, "the hidden row can still be added");
-    await click(m, "archive-deselect-all");
+    assert.equal(await allChecked(), false, "the row the search hid can still be added");
+    await click(m, "archive-select-all");
+    assert.match(m.render().text(), /3 selected/);
+    assert.equal((await m.act({ id: "archive-search", action: "type", text: "beta" })).ok, true);
+    m.render();
+    await click(m, "archive-select-all");
     assert.equal(m.render().has("archive-bulk-restore"), false, "clearing drops picks the search hid");
   });
 
@@ -302,6 +303,98 @@ describe("Archived threads", () => {
     await drv.flushAsync();
     assert.equal(m.render().has("archive-undo"), true);
     m.close();
+  });
+});
+
+describe("delete confirmation", () => {
+  test("says what happens to a worktree that only the deleted threads use", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core } = drv;
+    const session = (id, cwd) =>
+      drv.mkSessionView({ id, title: id, spaceId: `gone-${id}`, snapshot: { agent: "shell", cwd, title: id } });
+    core.mutateState((d) => {
+      d.sessions.wt = session("wt", "/tmp/wt/one/src");
+      d.sessions.main = session("main", "/tmp/repo");
+      const repo = { isGit: true, commonDir: "/tmp/repo/.git" };
+      d.gitCache["local::/tmp/wt/one/src"] = { ...repo, root: "/tmp/wt/one", isWorktree: true };
+      d.gitCache["local::/tmp/repo"] = { ...repo, root: "/tmp/repo", isWorktree: false };
+    });
+    const rule = (worktreeKeepWhen, extra) =>
+      core.updateSettings({
+        worktreeCleanup: {
+          ...core.getSettings().worktreeCleanup,
+          mode: "custom",
+          worktreeOnDelete: true,
+          worktreeKeepWhen,
+        },
+        ...extra,
+      });
+
+    rule("uncommitted-changes");
+    assert.deepEqual(
+      { ...core.worktreeDeleteNote(["wt"]) },
+      {
+        text: "The worktree is removed too, unless it has uncommitted changes.",
+        danger: false,
+      }
+    );
+    assert.equal(core.worktreeDeleteNote(["main"]), null, "a local checkout stays");
+    rule("never");
+    assert.deepEqual(
+      { ...core.worktreeDeleteNote(["wt", "main"]) },
+      {
+        text: "The worktree is removed too, including uncommitted changes.",
+        danger: true,
+      }
+    );
+
+    core.mutateState((d) => {
+      d.sessions.peer = session("peer", "/tmp/wt/one");
+    });
+    assert.equal(core.worktreeDeleteNote(["wt"]), null, "another thread still uses it");
+    assert.equal(core.worktreeDeleteNote(["wt", "peer"])?.danger, true);
+    rule("never", { projectCleanupOverrides: { "local::/tmp/repo": { mode: "off" } } });
+    assert.equal(core.worktreeDeleteNote(["wt", "peer"]), null, "the project's own rule wins");
+  });
+});
+
+describe("pull request list", () => {
+  test("lists pull requests of open threads first and keeps its height across filters", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    drv.core.mutateState((d) => {
+      d.sessions.tb1 = drv.patchSessionView(d.sessions.tb1, {
+        shelf: "active",
+        snapshot: { agent: "shell", branch: "fix/mine" },
+      });
+    });
+    const { view } = drv.mountView("keep-prs");
+    const pr = (number, state, headRefName, day) => ({
+      number,
+      state,
+      headRefName,
+      title: `PR ${number}`,
+      url: `https://example.com/${number}`,
+      updatedAt: `2026-01-0${day}T00:00:00Z`,
+    });
+    const list = [pr(1, "MERGED", "a", 2), pr(2, "OPEN", "b", 3), pr(3, "OPEN", "fix/mine", 1)];
+    for (let n = 4; n < 10; n++) list.push(pr(n, "CLOSED", `x${n}`, 1));
+    assert.deepEqual(
+      Array.from(view.sortPrs(list).slice(0, 3), ({ number }) => number),
+      [3, 2, 1]
+    );
+    view.loading = false;
+    view.prs = list;
+    const height = (filter) => {
+      view.filter = filter;
+      return nodeProps(drv.findById(view.render(drv.makeCx()), "keep-prs-card").node)?.h;
+    };
+    assert.ok(height("OPEN") > 0);
+    assert.equal(height("OPEN"), height("ALL"));
+    view.close();
   });
 });
 

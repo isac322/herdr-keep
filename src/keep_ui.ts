@@ -13,6 +13,7 @@ import {
   v_virtual_list,
   type InputState,
   type EditorState,
+  type ScrollHandle,
 } from "gpui-base";
 import { settings as hostSettings, theme, shared, setShared, checking } from "herdr";
 import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
@@ -577,14 +578,33 @@ export function zedScrollRegion(
     trackScroll?: boolean;
     label?: string | null;
     meta?: Record<string, unknown>;
+    /**
+     * Scrolls `el` vertically with a thumb that stays visible and a solid bottom line while content
+     * remains below. "fill" takes the space left in the parent column, "fit" the height of `el`.
+     * Needs `trackScroll`; `el` sets no overflow of its own.
+     */
+    bar?: "fill" | "fit";
   }
 ): Element {
   let out = el.id(id);
+  const bar = opts?.bar;
+  if (bar) out = out.overflow_y_scroll();
   if (opts?.trackScroll && scrollHandle && typeof (out as any).track_scroll === "function") {
     out = (out as any).track_scroll(scrollHandle);
   }
-  if (opts?.onScrollWheel && typeof (out as any).on_scroll_wheel === "function") {
-    out = (out as any).on_scroll_wheel(opts.onScrollWheel);
+  const more = bar ? takeScrollMore(scrollHandle) : false;
+  const onWheel = opts?.onScrollWheel;
+  if (bar) {
+    out = out.on_scroll_wheel((ev, c2) => {
+      onWheel?.(ev, c2);
+      // The handle still holds the offset from before this event.
+      const next = scrollMoreBelow(scrollHandle, -ev.delta.y / hostZoom());
+      if (next === more) return;
+      _scrollMore.set(scrollHandle, next);
+      c2.notify();
+    });
+  } else if (onWheel && typeof (out as any).on_scroll_wheel === "function") {
+    out = (out as any).on_scroll_wheel(onWheel);
   }
   const onScrollTo =
     opts?.onScrollTo ||
@@ -597,7 +617,31 @@ export function zedScrollRegion(
     meta: opts?.meta,
     onScrollTo,
   } as any);
-  return out;
+  if (!bar) return out;
+  const view = v_flex()
+    .id(`${id}-view`)
+    .relative()
+    .w_full()
+    .on_size_change((_sz, c2) => {
+      if (scrollMoreBelow(scrollHandle) !== more) c2.notify();
+    })
+    .child(out)
+    .child(Scrollbar.vertical(id).mode("always").absolute().inset_0())
+    .when(more, (x) => x.child(div().absolute().bottom(0).left(0).right(0).border_b(1).border_color(C().borderStrong)));
+  return bar === "fill" ? view.flex_1().min_h(0) : view.flex_none();
+}
+
+/** What the next frame should show, when a wheel event moves an area across its end. */
+const _scrollMore = new WeakMap<ScrollHandle, boolean>();
+
+function scrollMoreBelow(handle: ScrollHandle, dy = 0): boolean {
+  return handle.offset().y + dy + handle.viewport_size().height < handle.content_size().height - 1;
+}
+
+function takeScrollMore(handle: ScrollHandle): boolean {
+  const next = _scrollMore.get(handle);
+  _scrollMore.delete(handle);
+  return next ?? scrollMoreBelow(handle);
 }
 
 export function getActiveFrameSnapshot(): FrameSnapshot | null {
@@ -774,6 +818,11 @@ export function hostCodeFont(): { family: string | null; size: number } {
   };
 }
 
+/** Line pitch of monospace text at `size`, the same in every code view: 18px at 12-13px. */
+export function codeLineH(size: number): number {
+  return Math.max(18, Math.round(size * 1.35));
+}
+
 export const UI = {
   // Role-based productive type ramp anchored to rounded host ui_font_size (default 13px):
   // Display 17 / Title 15 / Body & Control 13 / Sub 12 / Meta 11 / Micro 10.
@@ -807,7 +856,6 @@ export const UI = {
   barH: 46,
   /** The bottom row: the status bar and the sidebar footer, which share one line. */
   statusH: 32,
-  panelHeadH: 42,
   /** Left and right inset of the sidebar, panels, menus and dialogs. */
   inset: 12,
   /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill
@@ -828,6 +876,8 @@ export const UI = {
   iconSm: 13,
   /** Glyphs beside 11px meta text. */
   iconXs: 11,
+  /** Line height of pills and meta text, so a Hangul fallback font does not move the digits. */
+  metaLine: "16px" as const,
   switchW: 32,
   switchH: 18,
   /** Space above and below a menu's row list. Heads, input bars and feet stay flush. */
@@ -1835,10 +1885,10 @@ export function C(): ThemePalette {
     raised,
     hover,
     selected,
+    segSelected: mixHex(raised, accent, isDark ? 0.45 : 0.35),
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
     inputBg,
-    codeBg: isDark ? baseBg : mixHex(surface, chrome, 0.45),
     scrim: isDark ? "#020308a8" : withAlpha(fg, 0.29),
     rimTop: isDark ? "#ffffff20" : "#ffffffeb",
     floatEdge: isDark ? "#ffffff1a" : withAlpha(fg, 0.12),
@@ -1859,7 +1909,8 @@ export function C(): ThemePalette {
     accent,
     accentText,
     accentFg,
-    accentSurface: deriveTintedSurface(surface, accent, accentText, isDark ? 0.18 : 0.14),
+    // The hue of `selected`, one step closer to the page.
+    accentSurface: deriveTintedSurface(surface, selected, accentText, 0.75),
     accentBorder: mixHex(surface, accent, isDark ? 0.42 : 0.48),
     solid,
     solidFg,
@@ -2382,7 +2433,7 @@ export function zedVirtualList({
     .relative()
     .size_full()
     .child(listEl as Element)
-    .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0());
+    .child(Scrollbar.vertical(id).mode("always").viewport_from_layout().absolute().inset_0());
   if (scrollX) {
     view = view.child(Scrollbar.horizontal(id).mode("always").viewport_from_layout().absolute().inset_0());
   }
@@ -2470,7 +2521,9 @@ export function zedCodeEditor({
   onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
   meta?: Record<string, unknown>;
 }): Element {
-  let el: any = Editor.new(editorState).text_size(fontSize);
+  let el: any = Editor.new(editorState)
+    .text_size(fontSize)
+    .line_height(`${codeLineH(fontSize)}px`);
   if (fontFamily) el = el.font_family(fontFamily);
   if (flex) el = el.flex_1().min_w(0).w_full();
   if (_qaFrame && id && editorState) {
@@ -2574,7 +2627,7 @@ export const ACTION_ICON = {
   restore: "archive-restore",
   delete: "trash",
   markUnread: "circle-dot",
-  showInFiles: "files",
+  showInFiles: "folder-tree",
   openFolder: "folder-open",
 } as const;
 
@@ -2927,6 +2980,7 @@ export function zedMenuRow(
     cursor = false,
     current = false,
     disabled = false,
+    readOnly = false,
     danger = false,
     tooltip = null,
     role = "row",
@@ -2946,6 +3000,8 @@ export function zedMenuRow(
     cursor?: boolean;
     current?: boolean;
     disabled?: boolean;
+    /** States a fact and takes no press, unlike an option that is off (`disabled`). */
+    readOnly?: boolean;
     danger?: boolean;
     tooltip?: string | null;
     role?: QaNodeRole;
@@ -2957,7 +3013,8 @@ export function zedMenuRow(
     onHover?: ((hovered: boolean, cx: Context) => void) | null;
   }
 ): Element {
-  const fg = disabled ? c.disabled : danger ? c.error : c.fg;
+  const inert = disabled || readOnly;
+  const fg = disabled ? c.disabled : readOnly ? c.muted : danger ? c.error : c.fg;
   let row = h_flex()
     .w_full()
     .min_w(0)
@@ -2966,26 +3023,31 @@ export function zedMenuRow(
     .px(UI.inset)
     .gap(8)
     .items_center()
-    .bg(cursor && !disabled ? c.hover : "#00000000")
+    .bg(cursor && !inert ? c.hover : "#00000000")
     .role("menu_item")
     .aria_selected(current)
     .accessibility_label(label);
-  if (!disabled) row = row.hover((sh) => sh.bg(c.hover));
+  if (!inert) row = row.hover((sh) => sh.bg(c.hover));
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
     const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
     row = row.child(svg(I(icon)).size(UI.icon).flex_none().text_color(color));
   } else if (icon) row = row.child(icon);
   row = row.child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }));
+  const check = current ? svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText) : null;
   if (typeof trailing === "string" || typeof trailing === "number") {
     if (trailing !== "") row = row.child(zedKbd(c, String(trailing), disabled ? c.disabled : c.dim));
-  } else if (trailing) row = row.child(trailing);
-  if (current) row = row.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText));
+    if (check) row = row.child(check);
+  } else {
+    // Row buttons keep the right inset, with or without the check.
+    if (check) row = row.child(check);
+    if (trailing) row = row.child(trailing);
+  }
   return zedInteractive(row, {
     id,
     role,
     label,
-    enabled: !disabled,
+    enabled: !inert,
     selected: current,
     confirmRequired,
     stopProp: true,
@@ -3067,10 +3129,11 @@ export function zedInputField(
   } = {}
 ): Element {
   const isFocused = focused ?? isInputFocused(input, cx);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
-  // A standing field has a 1px border that takes the focus or error color; a quiet field sits in
-  // its surface and only marks focus with a bottom line, whose space it always keeps.
-  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
+  const bg: Color = invalid ? c.errorSurface : !quiet ? c.popover : isFocused ? c.inputBg : "#00000000";
+  // A standing field is a hole with a 1px border that takes the focus or error color, unlike the
+  // `raised` fill of things you press; a quiet field sits in its surface and only marks focus with
+  // a bottom line, whose space it always keeps.
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.borderStrong;
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
@@ -3153,11 +3216,11 @@ export function zedInputBar(
   const isFocused = focused ?? isInputFocused(input, cx);
   const padX = px ?? (flush ? 0 : 8);
   const itemGap = gap ?? (flush ? 0 : 6);
-  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
-  // A standing bar has a 1px border in the focus or error color; a flush bar (it fills a header)
-  // and a quiet one draw a bottom focus line over their edge.
+  // A standing bar looks like a standing field; a flush bar (it fills a header) and a quiet one
+  // draw a bottom focus line over their edge.
   const hasBox = boxed ?? (!flush && !quiet);
-  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
+  const bg: Color = invalid ? c.errorSurface : hasBox ? c.popover : quiet && !isFocused ? "#00000000" : c.inputBg;
+  const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.borderStrong;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
     .when(!flex, (x) => x.flex_none().w_full())
@@ -3349,7 +3412,7 @@ export function zedPill(
   const iconDim = isXs ? UI.iconXs : UI.iconSm;
   const fs = isXs ? UI.fsMeta : UI.fsSub;
 
-  let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(pillBg).items_center().gap(gap);
+  let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(pillBg).items_center().gap(gap).line_height(UI.metaLine);
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
@@ -3633,7 +3696,7 @@ export function renderHostPill(
 }
 
 export function zedKbd(c: ThemePalette, text: string, color: Color = c.dim): Element {
-  return div().flex_none().text_size(UI.fsMeta).text_color(color).child(text);
+  return div().flex_none().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(color).child(text);
 }
 
 /**
@@ -3734,6 +3797,7 @@ export function zedCheckbox(
   {
     id = null,
     checked,
+    mixed = false,
     label = null,
     disabled = false,
     confirmRequired = false,
@@ -3742,6 +3806,8 @@ export function zedCheckbox(
   }: {
     id?: string | null;
     checked: boolean;
+    /** Some of the items it stands for are checked. */
+    mixed?: boolean;
     label?: string | null;
     disabled?: boolean;
     confirmRequired?: boolean;
@@ -3749,6 +3815,7 @@ export function zedCheckbox(
     onToggle?: ((next: boolean, cx: Context) => void) | null;
   }
 ): Element {
+  const filled = checked || mixed;
   let el = div()
     .size(14)
     .flex_none()
@@ -3757,11 +3824,11 @@ export function zedCheckbox(
     .justify_center()
     .rounded(0)
     .border_1()
-    .border_color(disabled ? c.disabled : checked ? c.accent : c.dim)
-    .bg(checked && !disabled ? c.accent : "#00000000");
-  if (checked)
+    .border_color(disabled ? c.disabled : filled ? c.accent : c.dim)
+    .bg(filled && !disabled ? c.accent : "#00000000");
+  if (filled)
     el = el.child(
-      svg(I("check"))
+      svg(I(mixed ? "minimize" : "check"))
         .size(12)
         .flex_none()
         .text_color(disabled ? c.disabled : c.accentFg)
@@ -3905,6 +3972,7 @@ export function zedConfirm(
     idPrefix = "confirm",
     title,
     message,
+    note = null,
     confirmLabel,
     cancelLabel = null,
     destructive = false,
@@ -3918,6 +3986,8 @@ export function zedConfirm(
     title: string;
     /** Text, or a ready element that brings its own padding (a scroll region). */
     message: string | Element;
+    /** A second paragraph: what else the action does. */
+    note?: { text: string; danger?: boolean } | null;
     confirmLabel: string;
     cancelLabel?: string | null;
     destructive?: boolean;
@@ -3945,8 +4015,25 @@ export function zedConfirm(
     )
     .child(
       typeof message === "string"
-        ? div().px(UI.inset).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(message)
+        ? div()
+            .px(UI.inset)
+            .pt(8)
+            .pb(note ? 0 : 16)
+            .text_size(UI.fsBody)
+            .text_color(c.muted)
+            .child(message)
         : message
+    )
+    .when(Boolean(note), (el) =>
+      el.child(
+        div()
+          .px(UI.inset)
+          .pt(8)
+          .pb(16)
+          .text_size(UI.fsBody)
+          .text_color(note!.danger ? c.error : c.muted)
+          .child(note!.text)
+      )
     )
     .child(
       zedDlgFoot(c, {
@@ -4315,7 +4402,7 @@ export function zedSeg<T extends string = string>(
           .px(8)
           .role("button")
           .aria_selected(on)
-          .bg(on ? c.selected : "#00000000")
+          .bg(on ? (enabled ? c.segSelected : c.hover) : "#00000000")
           .flex()
           .items_center()
           .justify_center()

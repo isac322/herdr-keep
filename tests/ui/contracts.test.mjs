@@ -111,7 +111,7 @@ describe("UI structural contracts & SDK architectural lint", () => {
       ["keep-archive", { kind: "dialog", frame: "none", width: 1, height: 1 }],
       ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
       ["keep-snooze", { kind: "popup", frame: "none", width: 240 }],
-      ["keep-handoff", { kind: "popup", frame: "none", width: 268 }],
+      ["keep-handoff", { kind: "popup", frame: "none", width: 304 }],
       ["keep-project-filter", { kind: "popup", frame: "none", width: 240 }],
       ["keep-context-menu", { kind: "popup", frame: "none", width: 240 }],
       ["keep-subtabs", { kind: "popup", frame: "none", width: 1, height: 36 }],

@@ -767,7 +767,13 @@ export default class KeepFiles extends View {
             .when(Boolean(activeFile) && !this._holdActiveRow, (el) => {
               const af = activeFile as { path: string; machine: string | null };
               const afName = basenameOfPath(af.path) || af.path;
-              const afDir = folderCrumb(parentDir(af.path), root);
+              // As Changes shows it: relative to the workspace, which the crumb above names.
+              const afParent = parentDir(af.path);
+              const base = root ? root.replace(/\/+$/, "") : "";
+              const afDir =
+                base && (afParent === base || afParent.startsWith(`${base}/`))
+                  ? afParent.slice(base.length + 1)
+                  : afParent;
               return el.child(
                 h_flex()
                   .id("files-active")
@@ -787,9 +793,7 @@ export default class KeepFiles extends View {
                       .gap(8)
                       .items_center()
                       .child(flexTruncateText(afName, { size: UI.fsControl, color: c.fg, flex: false }))
-                      .child(
-                        flexTruncateText(`${afDir.trail}${afDir.name}`, { size: UI.fsMeta, color: c.dim, flex: true })
-                      )
+                      .child(flexTruncateText(afDir, { size: UI.fsMeta, color: c.dim, flex: true }))
                   )
                   .child(
                     h_flex()
@@ -996,12 +1000,7 @@ export default class KeepFiles extends View {
                                   .flex_none()
                                   .text_color(isSelected ? c.fg : c.muted)
                               )
-                              .child(
-                                flexTruncateText(entry, {
-                                  size: UI.fsControl,
-                                  color: isSelected ? c.fg : c.muted,
-                                })
-                              )
+                              .child(flexTruncateText(entry, { size: UI.fsControl, color: c.fg }))
                               .when(isOpenInStage && !isActiveInStage, (el2) =>
                                 el2.child(div().w(5).h(5).flex_none().rounded_full().bg(c.accentText))
                               );

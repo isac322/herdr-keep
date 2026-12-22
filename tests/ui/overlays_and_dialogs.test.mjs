@@ -160,9 +160,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       const pfTree = pfView.render(pfCx);
       const pfListProps = nodeProps(findById(pfTree, "pf-list").node) || {};
       assert.equal(
-        "overflow_y_scrollbar" in pfListProps,
+        "overflow_y_scroll" in pfListProps,
         false,
-        "Small project filter list omits overflow_y_scrollbar (no empty void)"
+        "Small project filter list does not scroll (no empty void)"
       );
       assert.equal(pfListProps.h, undefined, "Small project filter list lets natural content size apply");
       const manyProjects = Array.from({ length: 15 }, (_, idx) => ({
@@ -177,10 +177,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       });
       const pfBigProps = nodeProps(findById(pfBigView.render(pfBigCx), "pf-list").node) || {};
       assert.equal(pfBigProps.h, 340, "Large project filter list (>340px) caps height at 340");
-      assert.ok(
-        "overflow_y_scrollbar" in pfBigProps,
-        "Large project filter list (>340px) enables overflow_y_scrollbar"
-      );
+      assert.ok("overflow_y_scroll" in pfBigProps, "Large project filter list (>340px) scrolls");
       const initial = core.getState().ui.projectFilter;
       pressKey(pfTree, null, "down");
       const moved = pfView.render(pfCx);
@@ -3221,6 +3218,18 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const grpBuckets = phU2View.projectThreadBuckets(phU2Proj);
         const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
         assert.deepEqual(grpOrderIds, ["attn", "working", "active", "settled"], "Threads group in the sidebar's order");
+        assert.equal(grpBuckets.all.find((r) => r.tabId === "tb-g-working").view.badge?.id, "working");
+        assert.ok(!collectIds(phU2View.render(phU2Cx)).includes("ph-modified"), "A clean checkout has no mark");
+        const setDirty = (dirty) =>
+          core.mutateState((d) => {
+            d.gitCache["local::/Users/tester/app"].dirty = dirty;
+          });
+        setDirty(true);
+        assert.ok(
+          collectText(findById(phU2View.render(phU2Cx), "ph-modified").node).includes(core.t("projectHome.modified")),
+          "Local mode says the checkout has uncommitted changes"
+        );
+        setDirty(false);
         const grpTree = phU2View.render(phU2Cx);
         const thScrollNode = findById(grpTree, "ph-page").node;
         const thRowOrder = [];
@@ -3306,7 +3315,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Worktrees popover matches live working status using cls.cwd path"
         );
 
-        // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport launcher popovers
+        // Explicit height .h(scrollMaxH) for short-viewport launcher popovers
         const prevPinsShort = core.getSettings().pinnedAgentsByMachine;
         const prevSeenShort = core.getSettings().seenInstalledAgentsByMachine;
         core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
@@ -3330,8 +3339,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
         assert.equal(nodeProps(shortAgScroll)?.h, 127, "Short-viewport agent popover scrolls inside the pane");
-        assert.ok("overflow_hidden" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_hidden");
-        assert.ok("overflow_y_scrollbar" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_y_scrollbar");
+        assert.ok("overflow_y_scroll" in (nodeProps(shortAgScroll) || {}), "Agent menu scrolls");
         core.updateSettings({
           pinnedAgentsByMachine: prevPinsShort || {},
           seenInstalledAgentsByMachine: prevSeenShort || {},
@@ -3344,7 +3352,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
         assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
         assert.equal(nodeProps(shortBaseScroll)?.h, 127, "Short-viewport base popover scrolls inside the pane");
-        assert.ok("overflow_hidden" in (nodeProps(shortBaseScroll) || {}), "Base scroll sets overflow_hidden");
+        assert.ok("overflow_y_scroll" in (nodeProps(shortBaseScroll) || {}), "Base picker scrolls");
 
         for (let i = 0; i < 20; i++) {
           const tid = `tb-g-extra-${i}`;

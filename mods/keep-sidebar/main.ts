@@ -9,14 +9,13 @@ import type {
   MouseButtonEvent,
   ScrollWheelEvent,
 } from "gpui-kit";
-import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle, Scrollbar } from "gpui-base";
 import { checking, run, closeOverlay, nextCommand, setShared } from "herdr";
 import {
   ACTION_ICON,
   C,
   I,
   UI,
-  withAlpha,
   lookupSessionView,
   getActiveHandoffForTab,
   renderAgentIcon,
@@ -26,7 +25,6 @@ import {
   isWindowVisible,
   formatLocalMachineScope,
   SCRATCH_PROJECT_KEY,
-  formatDurationCompact,
   getSettings,
   getState,
   readStateRev,
@@ -72,6 +70,8 @@ import {
   dismissWoke,
   awaitChildrenThread,
   estimateTextW,
+  renderThreadStatus,
+  workingLabel,
   toastMessage,
   renderToastStrip,
   activeUrgency,
@@ -159,15 +159,17 @@ import type { UnifiedProject } from "../../src/keep_core.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
-// Upper rows and bottom shelves have independent densities. Pins always use full cards.
+// Upper rows and bottom shelves have independent densities. Pins keep full cards in a compact inbox.
 const COMPACT_ROW_H = 42;
 const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
-const PROJECT_HEAD_H = 36;
+const PROJECT_HEAD_H = UI.sectionHeadH;
 /** Room an empty top list asks for: a title and two small buttons. */
 const EMPTY_LIST_H = 134;
 /** Space above every project but the first. */
-const PROJECT_GAP = 8;
+const PROJECT_GAP = 12;
+/** Inbox rows that come before the rows of the Working shelf when the window is short. */
+const INBOX_NEED_ROWS = 6;
 const CARD_PADDING = 6;
 const CARD_LINE_GAP = 2;
 /** How much wider a semibold title runs than the medium one `estimateTextW` measures. */
@@ -177,11 +179,10 @@ const RAIL_W = 3;
 const ROW_PAD = UI.inset - RAIL_W;
 /** Bar padding beside an icon button, whose own padding completes the inset. */
 const BAR_PAD = UI.inset - (UI.iconBtn - UI.icon) / 2;
-/** By Project rows start under their project's icon, so their titles line up with its name. */
-const GROUP_INDENT = 28;
+/** By Project rows step in from their project's head. */
+const GROUP_INDENT = 12;
 /** What a card's text column gives up of the sidebar's width: both insets, the icon column and its gap. */
 const CARD_TEXT_INSET = 55;
-const GROUP_TEXT_INSET = 76;
 /** Rows this far outside the visible part of a list are drawn, the rest only hold their place. */
 const ROW_OVERSCAN = 400;
 /** When a requested scroll has been laid out. */
@@ -195,7 +196,6 @@ const CARD_NARROW_BELOW = 300;
 const CARD_WIDE_FROM = 400;
 /** A tier is left this far past the width it was entered at, so a drag along a boundary holds still. */
 const CARD_TIER_SLACK = 10;
-const MOON_SLOT_W = 15;
 
 /**
  * Where a list scrolls to show `row`, or null when it stays. A row starts at the
@@ -235,6 +235,21 @@ function rowTitleColor(c: ThemePalette, item: ResolvedSession, marked: boolean, 
   if (recessive) return c.muted;
   const live = item.unread || item.isWorkingNow || resolveSessionAttentionTone(item, { includeUnread: false }) != null;
   return live ? c.fg : c.muted;
+}
+
+/** One line of text with the searched part marked, or null when `text` does not hold it. */
+function matchedText(c: ThemePalette, text: string, q: string, size: number, color: Color): Element | null {
+  const at = q ? text.toLowerCase().indexOf(q) : -1;
+  if (at < 0) return null;
+  const end = at + q.length;
+  return h_flex()
+    .min_w(0)
+    .overflow_hidden()
+    .text_size(size)
+    .text_color(color)
+    .when(at > 0, (el) => el.child(div().flex_none().child(text.slice(0, at))))
+    .child(div().flex_none().font_semibold().text_color(c.accentText).child(text.slice(at, end)))
+    .when(end < text.length, (el) => el.child(div().min_w(0).truncate().child(text.slice(end))));
 }
 
 /** Host icons take no tooltip, so the box around them carries it. */
@@ -470,7 +485,6 @@ export default class KeepSidebar extends View {
   _prevShelfCollapsed!: Record<string, boolean> | null;
   private _prevShelfFolded: Record<string, boolean> = {};
   _prevShelfSnapshots!: Record<string, { rows: ShelfRow[]; contentH: number; allocH: number; scrollY: number }>;
-  _shelfHasUnloaded: Record<string, boolean> = {};
   _closingShelves!: Map<
     string,
     { rows: ShelfRow[]; contentH: number; allocH: number; scrollY: number; cancel: (() => void) | null }
@@ -485,6 +499,13 @@ export default class KeepSidebar extends View {
   private _wrapBelow = 0;
   /** The pointer is over the list or the shelves, so their rows keep their height. */
   private _hoveredLists = new Set<string>();
+  /** The Working shelf shows one row so the inbox keeps its own; null before the first frame. */
+  private _workingCapped: boolean | null = null;
+  /** A change of `_workingCapped` waits until the pointer leaves the lists. */
+  private _capPending = false;
+  /** The search of this frame, and the result the arrow keys are on while the field has focus. */
+  private _query = "";
+  private _cursorTab: string | null = null;
   /** Room under a list whose last reveal had to end on a row boundary past its end. */
   private _revealTail: Record<string, number> = {};
   private _cardTier: CardTier = "medium";
@@ -863,33 +884,17 @@ export default class KeepSidebar extends View {
     return div().id(id).w_full().flex_none().h(h);
   }
 
-  renderScrollEdgeShadow(
-    c: ThemePalette,
-    id: string,
-    direction: "top" | "bottom",
-    visible: boolean,
-    shadowMs: number
-  ): Element {
-    // 2px discrete translucent slices build a soft Physical Ledge without shadow_* clipping artifacts.
-    const alphas =
-      direction === "bottom"
-        ? c.isDark
-          ? [0.03, 0.07, 0.13, 0.21, 0.31, 0.44]
-          : [0.01, 0.025, 0.045, 0.075, 0.115, 0.165]
-        : c.isDark
-          ? [0.34, 0.21, 0.1, 0.03]
-          : [0.12, 0.075, 0.035, 0.01];
-    const baseHex = c.isDark ? "#000000" : c.fg;
-    let wrap = v_flex()
+  /** Marks a list edge that hides more rows. */
+  private scrollEdge(c: ThemePalette, id: string, edge: "top" | "bottom", visible: boolean, ms: number): Element {
+    const line = div()
       .id(id)
       .absolute()
       .left(0)
       .right(0)
-      .gap(0)
+      .border_color(c.borderStrong)
       .opacity(visible ? 1 : 0)
-      .transition("opacity", { duration: checking() ? 0 : shadowMs, easing: "ease-out" });
-    wrap = direction === "bottom" ? wrap.bottom(0) : wrap.top(0);
-    return wrap.children(alphas.map((a) => div().w_full().h(2).flex_none().bg(withAlpha(baseHex, a))));
+      .transition("opacity", { duration: ms, easing: "ease-out" });
+    return edge === "top" ? line.top(0).border_t(1) : line.bottom(0).border_b(1);
   }
 
   cancelMove(tabId: string): void {
@@ -963,7 +968,7 @@ export default class KeepSidebar extends View {
   private sectionHead(
     c: ThemePalette,
     key: string,
-    opts: { label: string; count: number; trailing?: Element; bg: Color; holdsActive?: boolean }
+    opts: { label: string; count: number | string; trailing?: Element; bg: Color; holdsActive?: boolean }
   ): Element {
     return div()
       .id(`sec-head-${key}`)
@@ -987,35 +992,24 @@ export default class KeepSidebar extends View {
       );
   }
 
-  shelfHeader(
-    c: ThemePalette,
-    key: string,
-    label: string,
-    count: number,
-    telemetryText: string,
-    topDivider: boolean
-  ): Element {
+  shelfHeader(c: ThemePalette, key: string, label: string, count: number | string, telemetryText: string): Element {
     return this.sectionHead(c, key, {
       label,
       count,
       trailing: telemetryText ? zedKbd(c, telemetryText) : undefined,
       bg: c.chrome,
-    })
-      .when(topDivider, (el) =>
-        el.child(div().id(`sec-hdr-sep-${key}`).absolute().left(0).right(0).top(0).border_t(1).border_color(c.border))
-      )
-      .child(
-        div()
-          .id(`sec-hdr-rule-${key}`)
-          .absolute()
-          .left(UI.inset)
-          .right(UI.inset)
-          .bottom(0)
-          .border_b(1)
-          .border_color(c.borderSubtle)
-          .opacity(isSectionCollapsed(getState(), key) ? 0 : 1)
-          .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
-      );
+    }).child(
+      div()
+        .id(`sec-hdr-rule-${key}`)
+        .absolute()
+        .left(UI.inset)
+        .right(UI.inset)
+        .bottom(0)
+        .border_b(1)
+        .border_color(c.borderSubtle)
+        .opacity(isSectionCollapsed(getState(), key) ? 0 : 1)
+        .transition("opacity", { duration: checking() ? 0 : 100, easing: "ease-out" })
+    );
   }
 
   isWokeAttention(item: ResolvedSession | null | undefined): boolean {
@@ -1030,9 +1024,22 @@ export default class KeepSidebar extends View {
   ): {
     railColor: Color;
     bg: Color;
+    hoverBg: Color;
     borderTopColor: Color | null;
     borderBottomColor: Color | null;
   } {
+    // While the arrow keys pick a result, the fill is theirs and the open thread keeps its rail alone.
+    const isCursor = this._cursorTab !== null && item.tabId === this._cursorTab;
+    if (isCursor || (this._cursorTab !== null && isSel)) {
+      const line = isCursor ? c.focusBorder : null;
+      return {
+        railColor: isSel ? c.selRail : "#00000000",
+        bg: isCursor ? c.hover : "#00000000",
+        hoverBg: c.hover,
+        borderTopColor: line,
+        borderBottomColor: line,
+      };
+    }
     const highlight = Boolean(s.uxHighlightNeedsYou);
     const style = s.uxSelectionStyle || "rail";
 
@@ -1073,7 +1080,7 @@ export default class KeepSidebar extends View {
       }
     }
 
-    return { railColor, bg, borderTopColor, borderBottomColor };
+    return { railColor, bg, hoverBg: isSel ? c.selected : c.hover, borderTopColor, borderBottomColor };
   }
 
   private get titleLineHeight(): number {
@@ -1122,7 +1129,7 @@ export default class KeepSidebar extends View {
   }
 
   rowHeight(s: KeepSettings, pinned = false): number {
-    if (pinned) return this.cardHeight;
+    if (pinned && !s.boringSidebarEnabled) return this.cardHeight;
     if (s.uxCompactRows) return COMPACT_ROW_H;
     if (s.boringSidebarEnabled) return s.boringSidebarMultilineRows ? PROJECT_ROW_H : SINGLE_PROJECT_ROW_H;
     return this.cardHeight;
@@ -1588,7 +1595,7 @@ export default class KeepSidebar extends View {
     group: { multiHost: boolean } | null = null,
     idPrefix = "th-item-"
   ): Element {
-    if (!item.pinned && (s.uxCompactRows || s.boringSidebarEnabled)) {
+    if (s.boringSidebarEnabled || (s.uxCompactRows && !item.pinned)) {
       return this.slimRow(
         c,
         item,
@@ -1602,7 +1609,7 @@ export default class KeepSidebar extends View {
         idPrefix
       );
     }
-    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, false, idPrefix, null, group !== null);
+    return this.fullCard(c, item, s, activeTabId, inAttn, now, inert, false, idPrefix);
   }
 
   private activeActions(
@@ -1691,9 +1698,7 @@ export default class KeepSidebar extends View {
     recessive: boolean,
     idPrefix: string,
     /** Status and hover actions of a snoozed or settled card, which differ from an active thread's. */
-    dormantSlot: { status: Element | null; actions: Element | null } | null = null,
-    /** Under its project's header the card shows the agent instead of repeating the project. */
-    grouped = false
+    dormantSlot: { status: Element | null; actions: Element | null } | null = null
   ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1726,7 +1731,6 @@ export default class KeepSidebar extends View {
         : this.rowStatus(c, item, now, age, innerId, {
             inAttn,
             inert,
-            isRecessive,
             short: tier === "narrow",
             hideAge: narrowHover,
             iconOnly: narrowHover,
@@ -1761,13 +1765,15 @@ export default class KeepSidebar extends View {
             )
           )
       : null;
-    const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
+    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
     const handedOffTarget = item.settled
       ? lookupSessionView(getState().sessions, item.tabId)?.handoffLineage?.toMachine || null
       : null;
 
+    const textRoom = (this.viewW || 312) - CARD_TEXT_INSET;
+    const titleColor = rowTitleColor(c, item, isSel || isHov || item.tabId === this._cursorTab, isRecessive);
     const title = div()
       .id(innerId(`ra-title-${item.tabId}`))
       .flex_none()
@@ -1779,8 +1785,13 @@ export default class KeepSidebar extends View {
       // The fill and the rail mark the open thread; a heavier title would wrap differently.
       .when(inAttn, (el) => el.font_semibold())
       .when(!inAttn, (el) => el.font_medium())
-      .text_color(rowTitleColor(c, item, isSel || isHov, isRecessive))
-      .child(item.title);
+      .text_color(titleColor)
+      .child(
+        // The marked text is one line, so a title that wraps stays plain.
+        (estimateTextW(item.title, UI.fsBody) <= textRoom
+          ? matchedText(c, item.title, this._query, UI.fsBody, titleColor)
+          : null) ?? item.title
+      );
     const branchPrEl = branchPr
       ? div()
           .id(innerId(`ra-bpr-${item.tabId}`))
@@ -1822,7 +1833,6 @@ export default class KeepSidebar extends View {
           .child(flexTruncateText(subText, { size: UI.fsMeta, color: c.muted, flex: false }))
       : null;
 
-    const textRoom = (this.viewW > 0 ? this.viewW : 312) - (grouped ? GROUP_TEXT_INSET : CARD_TEXT_INSET);
     // A long machine name is cut before it pushes the project or the sub-threads off its line.
     const machineEl =
       item.machine && !item.isScratch
@@ -1853,7 +1863,9 @@ export default class KeepSidebar extends View {
           .child(div().text_color(c.diffDel).child(`−${diffDels}`))
       : null;
     const branchChars = Math.max(8, Math.floor((branchRoom * branch.length) / Math.max(1, estimateTextW(branch))));
-    const metaText = (text: string, color: Color) => flexTruncateText(text, { size: UI.fsMeta, color, flex: false });
+    const metaText = (text: string, color: Color) =>
+      matchedText(c, text, this._query, UI.fsMeta, color) ??
+      flexTruncateText(text, { size: UI.fsMeta, color, flex: false });
     const branchLine = h_flex()
       .flex_1()
       .min_w(0)
@@ -1896,11 +1908,7 @@ export default class KeepSidebar extends View {
         .items_center()
         .children(children.filter((el) => el !== null));
 
-    const iconOpacity = isRecessive ? 0.72 : 1;
-    const agentIcon = withTip(
-      renderAgentIcon(item.agent, grouped ? 16 : 14, { c, opacity: iconOpacity }),
-      item.agent.name
-    );
+    const agentIcon = withTip(renderAgentIcon(item.agent, 14, { c }), item.agent.name);
     const rowEl = zedRailRow(c, {
       id: `${idPrefix}${item.tabId}`,
       railW: RAIL_W,
@@ -1910,7 +1918,7 @@ export default class KeepSidebar extends View {
       col: true,
       railColor,
       bg,
-      hoverBg: isSel ? c.selected : c.hover,
+      hoverBg,
       borderTopColor,
       borderBottomColor,
       onHover: inert
@@ -1947,37 +1955,32 @@ export default class KeepSidebar extends View {
       children: [
         h_flex()
           .w_full()
-          .pl(grouped ? GROUP_INDENT : 0)
           .pr(RAIL_W)
           .items_start()
-          .gap(grouped ? 8 : 9)
+          .gap(9)
           .child(
-            grouped
-              ? // Centered on the 20px first line.
-                div().flex_none().pt(2).child(agentIcon)
-              : v_flex()
-                  .w(22)
-                  .flex_none()
-                  .items_center()
-                  .gap(7)
-                  .child(
-                    withTip(
-                      renderProjectIcon(projectLabel, {
-                        isScratch: item.isScratch,
-                        size: 22,
-                        c,
-                        showFavicons: s.showRepoFavicons !== false,
-                        opacity: iconOpacity,
-                        color: item.projectColor,
-                        faviconPath: item.projectFavicon,
-                        faviconMachine: item.projectFaviconMachine,
-                        icon: item.projectIcon,
-                        seed: item.projectSeed || item.projectKey,
-                      }),
-                      projectLabel
-                    )
-                  )
-                  .child(agentIcon)
+            v_flex()
+              .w(22)
+              .flex_none()
+              .items_center()
+              .gap(7)
+              .child(
+                withTip(
+                  renderProjectIcon(projectLabel, {
+                    isScratch: item.isScratch,
+                    size: 22,
+                    c,
+                    showFavicons: s.showRepoFavicons !== false,
+                    color: item.projectColor,
+                    faviconPath: item.projectFavicon,
+                    faviconMachine: item.projectFaviconMachine,
+                    icon: item.projectIcon,
+                    seed: item.projectSeed || item.projectKey,
+                  }),
+                  projectLabel
+                )
+              )
+              .child(agentIcon)
           )
           .child(
             v_flex()
@@ -1987,7 +1990,7 @@ export default class KeepSidebar extends View {
                 line(metaH + 2, [
                   leading([
                     item.pinned ? svg(I("pin")).size(UI.iconXs).flex_none().text_color(c.muted) : null,
-                    metaText(grouped ? item.agent.name : projectLabel, c.muted),
+                    metaText(projectLabel, c.muted),
                     tier === "narrow" ? null : machineEl,
                   ]),
                   hoverActions,
@@ -2052,37 +2055,38 @@ export default class KeepSidebar extends View {
     opts: {
       inAttn: boolean;
       inert: boolean;
-      isRecessive: boolean;
       /** One-word labels, for one-line rows and narrow cards. */
       short: boolean;
       hideAge: boolean;
       iconOnly: boolean;
-      trailingIcon?: boolean;
     }
   ): Element {
-    const { inAttn, inert, isRecessive, short, hideAge, iconOnly, trailingIcon = false } = opts;
+    const { inAttn, inert, short, hideAge, iconOnly } = opts;
     const badge = item.badge?.id;
-    const status = (icon: string, color: Color, label: string, labelColor = color) => {
-      const iconEl = svg(I(icon))
-        .size(UI.iconXs)
-        .flex_none()
-        .text_color(color)
-        .when(icon === "spinner", (el) => el.spin(900));
-      const labelEl = div().text_size(UI.fsMeta).font_medium().text_color(labelColor).child(label);
-      const el = h_flex().h(20).flex_none().gap(4).items_center();
-      if (iconOnly) {
-        return el
-          .id(innerId(`ra-status-${item.tabId}`))
-          .tooltip(label)
-          .child(iconEl);
-      }
-      return el.children(trailingIcon ? [labelEl, iconEl] : [iconEl, labelEl]);
-    };
+    const statusId = innerId(`ra-status-${item.tabId}`);
+    const status = (icon: string, color: Color, label: string, labelColor = color, tooltip: string | null = null) =>
+      renderThreadStatus(c, {
+        id: statusId,
+        icon,
+        color,
+        label: iconOnly ? null : label,
+        labelColor,
+        tooltip: iconOnly ? label : tooltip,
+      });
     if (badge && Object.hasOwn(ATTENTION_PILL, badge)) {
       const kind = badge as keyof typeof ATTENTION_PILL;
       if (iconOnly) {
         const look = ATTENTION_PILL[kind];
-        return status(look.icon, c[look.tone], t(look.short));
+        return h_flex()
+          .id(statusId)
+          .size(18)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(2)
+          .bg(c[`${look.tone}Surface`])
+          .tooltip(t(look.label))
+          .child(svg(I(look.icon)).size(UI.iconXs).flex_none().text_color(c[look.tone]));
       }
       if (!inert && !hideAge && item.statusSince) this._waitingRows.push(item);
       return attentionPill(c, kind, { short, suffix: hideAge ? null : formatStatusAge(item.statusSince, now) });
@@ -2091,18 +2095,9 @@ export default class KeepSidebar extends View {
       return status("alert-circle", c.blocked, t("sidebar.childWaitingBadge"));
     if (item.children?.failed || item.recentFailedChildren?.length)
       return status("x", c.error, t("sidebar.childFailedBadge"));
-    if (badge === "working")
-      return status(
-        "spinner",
-        isRecessive ? c.dim : c.working,
-        item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : t("badge.shortWork")
-      );
+    if (badge === "working") return status("spinner", c.working, workingLabel(item.workingSince, now));
     if (item.children?.working)
-      return status(
-        "spinner",
-        isRecessive ? c.dim : c.working,
-        t("sidebar.childWorkingBadge", { n: item.children.working })
-      );
+      return status("spinner", c.working, t("sidebar.childWorkingBadge", { n: item.children.working }));
     if (this.isWokeAttention(item) && iconOnly && !inert)
       return zedIconBtn(c, {
         id: innerId(`ra-woke-${item.tabId}`),
@@ -2135,10 +2130,21 @@ export default class KeepSidebar extends View {
         onClick: inert ? null : () => requestSettleThread(item.tabId, true, "manual"),
       });
     }
+    // The shelf says more than the memory state: opening the thread leads to a decision about it.
+    const asleep = item.isUnloaded ? t("badge.sleeping") : null;
+    if (item.snoozedActive)
+      return status(
+        ACTION_ICON.snooze,
+        c.dim,
+        item.snoozedUntil ? formatTimeLeft(item.snoozedUntil - now) : t("shelf.titleSnoozed"),
+        c.dim,
+        asleep
+      );
+    if (item.settled) return status(ACTION_ICON.settle, c.dim, t("shelf.titleSettled"), c.dim, asleep);
     if (badge && badge !== "sleeping")
       return status("check", c.done, age || t("badge.shortDone"), item.unread ? c.done : c.dim);
     if (item.isUnloaded) return status(ACTION_ICON.sleep, c.dim, t("badge.sleeping"));
-    return div().h(20).flex().items_center().text_size(UI.fsMeta).text_color(c.dim).child(age);
+    return div().h(20).flex().items_center().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(age);
   }
 
   slimRow(
@@ -2216,63 +2222,60 @@ export default class KeepSidebar extends View {
                 })
           );
     const keepStatus = !dormant && this.keepsStatusOnHover(item);
-    const renderMoonSlot = () => {
-      const reserveMoon = Boolean(this._shelfHasUnloaded[mode] || item.isUnloaded);
-      return div()
-        .id(innerId(`ra-moon-slot-${item.tabId}`))
+    // The moon leads, so every time ends at the same edge.
+    const shelfTime = (text: string) =>
+      h_flex()
         .flex_none()
-        .h(16)
-        .w(reserveMoon ? MOON_SLOT_W : 0)
-        .overflow_hidden()
-        .flex()
+        .gap(4)
         .items_center()
-        .justify_end()
-        .opacity(item.isUnloaded ? 1 : 0)
-        .transition("width", { duration: checking() ? 0 : 180, easing: "ease-out" })
-        .transition("opacity", { duration: checking() ? 0 : 140, easing: "ease-out" })
-        .child(svg(I("moon")).size(UI.iconXs).flex_none().text_color(c.dim));
-    };
-    const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
+        .when(Boolean(item.isUnloaded), (el) =>
+          el.child(withTip(svg(I(ACTION_ICON.sleep)).size(UI.iconXs).text_color(c.dim), t("badge.sleeping")))
+        )
+        .child(div().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(text));
+    const compact = onShelf || s.uxCompactRows;
+    const hostLine = compact && (onShelf || dormant);
+    const inGroup = mode === "folder";
+    const machine = item.machine || t("common.thisComputer");
+    const showMachine = !hostLine && !isHov && (!inGroup || showHostInFolder) && Boolean(item.machine);
+    const showLocal = !isHov && inGroup && showHostInFolder && !item.machine;
+    // What a one-line row has left beside its whole title. The wait time, the status word and the
+    // sub-thread count give way to the title.
+    const spare = hostLine
+      ? 0
+      : (this.viewW || 312) -
+        UI.inset * 2 -
+        (inGroup ? GROUP_INDENT : 0) -
+        (compact ? 31 : 24) -
+        8 -
+        (item.pinned ? UI.iconXs + 6 : 0) -
+        (showMachine ? (compact ? Math.min(60, estimateTextW(machine)) : estimateTextW(machine) + 10) + 8 : 0) -
+        (showLocal ? UI.iconXs + 8 : 0) -
+        estimateTextW(item.title, UI.fsControl);
+    const attention =
+      item.badge?.id && Object.hasOwn(ATTENTION_PILL, item.badge.id)
+        ? ATTENTION_PILL[item.badge.id as keyof typeof ATTENTION_PILL]
+        : null;
+    const waitAge = attention ? formatStatusAge(item.statusSince, now) : "";
+    const pillW = attention ? estimateTextW(t(attention.short)) * SEMIBOLD_W + UI.iconXs + 13 : 0;
+    const hideAge = isHov || (attention !== null && spare < pillW + (waitAge ? estimateTextW(` · ${waitAge}`) : 0));
+    const iconOnly = isHov
+      ? inGroup || (this.viewW > 0 && this.viewW < 300)
+      : attention !== null && !hostLine && spare < pillW;
     if (isHov && !keepStatus) {
       rightSlot = fullShelf ? null : buildSlimHoverSlot();
-    } else if (!dormant) {
+    } else if (!dormant || !onShelf) {
       rightSlot = this.rowStatus(c, item, now, age, innerId, {
         inAttn: mode === "attn",
         inert,
-        isRecessive: compactShelf || isRecessive,
         short: true,
-        hideAge: isHov || (this.viewW > 0 && this.viewW < 300),
-        iconOnly: tightHover,
-        trailingIcon: compactShelf,
+        hideAge,
+        iconOnly,
       });
       if (isHov && !fullShelf) {
         rightSlot = h_flex().items_center().gap(4).child(buildSlimHoverSlot()).child(rightSlot);
       }
-    } else if (mode === "snoozed" && item.snoozedUntil) {
-      const leftEl = div()
-        .text_size(UI.fsMeta)
-        .text_color(compactShelf ? c.dim : c.blocked)
-        .child(formatTimeLeft(item.snoozedUntil - now));
-      rightSlot = compactShelf
-        ? h_flex().items_center().child(leftEl).child(renderMoonSlot())
-        : item.isUnloaded
-          ? h_flex()
-              .gap(4)
-              .items_center()
-              .child(svg(I("moon")).size(UI.iconXs).flex_none().text_color(c.dim))
-              .child(leftEl)
-          : leftEl;
     } else {
-      const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
-      rightSlot = compactShelf
-        ? h_flex().items_center().child(ageEl).child(renderMoonSlot())
-        : item.isUnloaded
-          ? h_flex()
-              .gap(4)
-              .items_center()
-              .child(svg(I("moon")).size(UI.iconXs).flex_none().text_color(c.dim))
-              .child(ageEl)
-          : ageEl;
+      rightSlot = shelfTime(mode === "snoozed" && item.snoozedUntil ? formatTimeLeft(item.snoozedUntil - now) : age);
     }
     if (!isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed slim-row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -2305,12 +2308,15 @@ export default class KeepSidebar extends View {
     }
     if (multiline && !sub.length) sub.push(item.machineLabel || projectLabel);
 
-    const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-    const compact = onShelf || s.uxCompactRows;
-    const hostLine = compact && (onShelf || dormant);
-    const inGroup = mode === "folder";
-    // Shelf titles are muted already; fading the icons as well washes out the agent badge.
-    const iconOpacity = mode === "settled" && !compact && !isSel && !isHov ? 0.55 : 1;
+    const { railColor, bg, hoverBg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
+    const subText = sub.join(" · ");
+    const statusW = attention
+      ? iconOnly
+        ? 18
+        : pillW + (hideAge || !waitAge ? 0 : estimateTextW(` · ${waitAge}`))
+      : estimateTextW(item.isWorkingNow ? workingLabel(item.workingSince, now) : age) + UI.iconXs + 4;
+    const showSub =
+      !hostLine && !isHov && !multiline && sub.length > 0 && spare - statusW - 8 >= estimateTextW(subText);
     const iconSize = compact ? 22 : 16;
     const leadingIcon =
       compact || !inGroup
@@ -2319,7 +2325,6 @@ export default class KeepSidebar extends View {
             size: iconSize,
             c,
             showFavicons: s.showRepoFavicons !== false,
-            opacity: iconOpacity,
             color: item.projectColor,
             faviconPath: item.projectFavicon,
             faviconMachine: item.projectFaviconMachine,
@@ -2328,12 +2333,19 @@ export default class KeepSidebar extends View {
           })
         : renderAgentIcon(item.agent, 16, { c });
 
+    const titleSize = onShelf ? UI.fsSub : UI.fsControl;
+    const titleColor = rowTitleColor(
+      c,
+      item,
+      isSel || isHov || item.tabId === this._cursorTab,
+      onShelf || dormant || isRecessive
+    );
     const title = flexTruncateText(item.title, {
-      size: onShelf ? UI.fsSub : UI.fsControl,
+      size: titleSize,
       weight: "medium",
-      color: rowTitleColor(c, item, isSel || isHov, onShelf || dormant || isRecessive),
-    });
-    const machine = item.machine || t("common.thisComputer");
+      color: titleColor,
+      childEl: matchedText(c, item.title, this._query, titleSize, titleColor)?.font_medium() ?? null,
+    }).tooltip(showSub || !subText ? item.title : `${item.title}\n${subText}`);
     const cornerDot = (color: Color) => div().absolute().left(-2).top(-2).w(6).h(6).rounded_full().bg(color);
     const attnTone =
       compactShelf || item.isWorkingNow ? null : resolveSessionAttentionTone(item, { includeUnread: false });
@@ -2351,15 +2363,15 @@ export default class KeepSidebar extends View {
           .child(
             div()
               .absolute()
-              // Over the tile's corner only, clear of its symbol.
-              .right(-7)
+              // Over the tile's corner only, clear of its symbol and of the text beside it.
+              .right(-4)
               .bottom(-7)
-              .size(16)
+              .size(14)
               .flex()
               .items_center()
               .justify_center()
               .rounded_full()
-              .bg(isSel ? c.selected : isHov ? c.hover : c.chrome)
+              .bg(isHov ? hoverBg : bg === "#00000000" ? c.chrome : bg)
               .tooltip(item.agent.name)
               .child(renderAgentIcon(item.agent, 12, { c }))
           )
@@ -2378,16 +2390,16 @@ export default class KeepSidebar extends View {
     let projectText = projectLabel;
     if (hostLine) {
       const restText = !dormant
-        ? item.workingSince
-          ? formatDurationCompact(Math.max(0, now - item.workingSince))
-          : t("badge.shortWork")
+        ? workingLabel(item.workingSince, now)
         : mode === "snoozed" && item.snoozedUntil
           ? formatTimeLeft(item.snoozedUntil - now)
-          : age;
+          : onShelf
+            ? age
+            : t("shelf.titleSettled");
       const rightW = isHov
         ? (dormant ? 1 : 3) * UI.iconBtn + 4
         : estimateTextW(restText) +
-          (!dormant ? 16 : this._shelfHasUnloaded[mode] ? MOON_SLOT_W : 0) +
+          (!dormant || !onShelf || item.isUnloaded ? 16 : 0) +
           (settledVis ? estimateTextW(settledVis.label) + 20 : 0);
       const room =
         (this.viewW || 312) -
@@ -2423,7 +2435,7 @@ export default class KeepSidebar extends View {
       gap: 3,
       railColor,
       bg,
-      hoverBg: isSel ? c.selected : c.hover,
+      hoverBg,
       borderTopColor,
       borderBottomColor,
       onHover: inert
@@ -2482,13 +2494,15 @@ export default class KeepSidebar extends View {
                       .child(placeLine)
                   : title
               )
-              .when(!hostLine && !isHov && !multiline && sub.length > 0, (el) =>
-                el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(sub.join(" · ")))
+              .when(showSub, (el) =>
+                el.child(
+                  div().flex_none().text_size(UI.fsMeta).line_height(UI.metaLine).text_color(c.dim).child(subText)
+                )
               )
-              .when(!isHov && inGroup && showHostInFolder && !item.machine, (el) =>
+              .when(showLocal, (el) =>
                 el.child(withTip(svg(I("monitor")).size(UI.iconXs).flex_none().text_color(c.dim), machine))
               )
-              .when(!hostLine && !isHov && (!inGroup || showHostInFolder) && Boolean(item.machine), (el) =>
+              .when(showMachine, (el) =>
                 el.child(
                   compact
                     ? flexTruncateText(machine, { size: UI.fsMeta, color: c.muted, flex: false, maxW: 60 }).tooltip(
@@ -2503,6 +2517,10 @@ export default class KeepSidebar extends View {
               .flex_none()
               .justify_end()
               .items_center()
+              .gap(6)
+              .when(Boolean(item.pinned) && !isHov, (el) =>
+                el.child(withTip(svg(I(ACTION_ICON.pin)).size(UI.iconXs).text_color(c.dim), t("sidebar.pinned")))
+              )
               .when(Boolean(rightSlot), (el) => el.child(rightSlot!))
           ),
         ...(multiline
@@ -2513,7 +2531,7 @@ export default class KeepSidebar extends View {
                 .overflow_hidden()
                 .pl(24 + (inGroup ? GROUP_INDENT : 0))
                 .pr(RAIL_W)
-                .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(sub.join(" · "))),
+                .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(subText)),
             ]
           : []),
       ],
@@ -3066,6 +3084,7 @@ export default class KeepSidebar extends View {
         filterName,
         resolvedFilterKey,
       } = model;
+      this._query = q;
       const searchIndex = this.searchCursor
         ? Math.max(
             0,
@@ -3073,6 +3092,7 @@ export default class KeepSidebar extends View {
           )
         : 0;
       this.searchTarget = searchMatches[searchIndex]?.tabId ?? null;
+      this._cursorTab = q && isInputFocused(this.search, cx) ? this.searchTarget : null;
       const quiet = Boolean(s.uxQuietChrome);
       const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
         (i) => i.isWorkingNow && i.workingSince
@@ -3136,25 +3156,21 @@ export default class KeepSidebar extends View {
       // Every card has the same height: two title lines while a listed title needs them, else one.
       const listCards = !s.uxCompactRows && !s.boringSidebarEnabled;
       this._wrapBelow = 0;
-      const fitTitles = (rows: ResolvedSession[], inset = CARD_TEXT_INSET, weight = 1) => {
+      const fitTitles = (rows: ResolvedSession[], weight = 1) => {
         for (const row of rows) {
-          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * weight + inset;
+          const w = (titleEms.get(row.tabId) || 0) * UI.fsBody * weight + CARD_TEXT_INSET;
           if (w > this._wrapBelow) this._wrapBelow = w;
         }
       };
-      const cardsOf = (rows: ResolvedSession[]) => (listCards ? rows : rows.filter((r) => r.pinned));
+      // By Project draws no cards in the list; a compact inbox only its pins.
+      const cardsOf = (rows: ResolvedSession[]) =>
+        listCards ? rows : s.boringSidebarEnabled ? [] : rows.filter((r) => r.pinned);
       if (q) {
         fitTitles(cardsOf(searchMatches));
       } else {
-        if (!secCollapsed("attn")) fitTitles(cardsOf(attnRows), CARD_TEXT_INSET, SEMIBOLD_W);
-        if (s.boringSidebarEnabled) {
-          for (const pg of projectGroups) {
-            if (!secCollapsed(`proj:${pg.key}`)) fitTitles(cardsOf(pg.rows), GROUP_TEXT_INSET);
-          }
-        } else {
-          fitTitles(pinnedRows);
-          fitTitles(cardsOf(activeRows));
-        }
+        if (!secCollapsed("attn")) fitTitles(cardsOf(attnRows), SEMIBOLD_W);
+        fitTitles(cardsOf(pinnedRows));
+        fitTitles(cardsOf(activeRows));
         if (s.uxCompactShelfRows === false) {
           const shelfCards = (key: string, rows: ResolvedSession[]) =>
             fitTitles(secCollapsed(key) ? rows.filter(isActiveRow) : rows);
@@ -3260,13 +3276,12 @@ export default class KeepSidebar extends View {
               trailing: zedKbd(c, t("sidebar.searchNavigate")),
             })
           );
-          const marked = isInputFocused(this.search, cx) ? this.searchTarget : activeTabId;
           for (const item of searchMatches) {
             listThread(item.tabId, true);
             pushFlow(
               topFlow,
               this.rowHeight(s, item.pinned),
-              () => this.cardRow(c, item, s, marked, false, now),
+              () => this.cardRow(c, item, s, activeTabId, false, now),
               item.tabId
             );
           }
@@ -3351,7 +3366,7 @@ export default class KeepSidebar extends View {
               .w_full()
               .h(PROJECT_HEAD_H)
               .pr(6)
-              .pl(isMarked ? 3 : 6)
+              .pl(isMarked ? 0 : RAIL_W)
               .border_l(isMarked ? RAIL_W : 0)
               .border_color(c.selRail)
               .bg(isMarked ? c.selected : c.chrome)
@@ -3359,35 +3374,11 @@ export default class KeepSidebar extends View {
               .justify_between()
               .gap(4)
               .child(
-                zedDisclosureHeader(
-                  h_flex()
-                    .w(26)
-                    .h_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .hover((sh) => sh.bg(c.hover))
-                    .child(
-                      svg(I(col ? "chevron-right" : "chevron-down"))
-                        .size(UI.iconSm)
-                        .flex_none()
-                        .text_color(c.dim)
-                    ),
-                  {
-                    id: `pg-chevron-${pg.key}`,
-                    label: t("sidebar.toggleGroup", { name: pg.name }),
-                    expanded: !col,
-                    stopProp: true,
-                    onToggle: () => this.toggleSection(pSecKey),
-                  }
-                )
-              )
-              .child(
                 zedInteractive(
                   h_flex()
                     .flex_1()
                     .h_full()
-                    .px(4)
+                    .pl(ROW_PAD)
                     .gap(8)
                     .items_center()
                     .min_w(0)
@@ -3410,9 +3401,9 @@ export default class KeepSidebar extends View {
                     )
                     .child(
                       flexTruncateText(pg.name, {
-                        size: UI.fsControl,
+                        size: UI.fsSub,
                         weight: "semibold",
-                        color: c.fg,
+                        color: isMarked ? c.fg : c.muted,
                       })
                     )
                     .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
@@ -3482,6 +3473,30 @@ export default class KeepSidebar extends View {
                         ),
                     })
                   )
+                  .child(
+                    zedDisclosureHeader(
+                      h_flex()
+                        .w(UI.btnSmH)
+                        .h_full()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(
+                          svg(I(col ? "chevron-right" : "chevron-down"))
+                            .size(UI.iconSm)
+                            .flex_none()
+                            .text_color(c.dim)
+                        ),
+                      {
+                        id: `pg-chevron-${pg.key}`,
+                        label: t("sidebar.toggleGroup", { name: pg.name }),
+                        expanded: !col,
+                        stopProp: true,
+                        onToggle: () => this.toggleSection(pSecKey),
+                      }
+                    )
+                  )
               );
             const entries: FlowEntry[] = [];
             const gap = topFlow.length + topGroups.length > 0 ? PROJECT_GAP : 0;
@@ -3510,7 +3525,7 @@ export default class KeepSidebar extends View {
             if (!col && pg.rows.length === 0) {
               pushFlow(entries, UI.listRowH, () =>
                 div()
-                  .pl(ROW_PAD + RAIL_W + GROUP_INDENT + 24)
+                  .pl(UI.inset + GROUP_INDENT + 24)
                   .pr(UI.inset)
                   .h(UI.listRowH)
                   .flex()
@@ -3597,16 +3612,15 @@ export default class KeepSidebar extends View {
         });
         return { rows, contentH };
       };
-      this._shelfHasUnloaded = {
-        snoozed: snoozedRows.some((item) => Boolean(item.isUnloaded)),
-        settled: shownSettled.some((item) => Boolean(item.isUnloaded)),
-      };
+      // A shut shelf that shows the open thread's row says so.
+      const shelfCount = (rows: ShelfRow[], folded: boolean): number | string =>
+        folded && rows.some((r) => r.drawn) ? t("sidebar.shownOf", { n: 1, total: rows.length }) : rows.length;
       if (q.length === 0) {
         if (!s.boringSidebarEnabled && workingRows.length > 0) {
           const colWork = secCollapsed("working");
           const firstSince = workingRows.find((r) => r.workingSince)?.workingSince || null;
           // Open, the shelf's first row says the same.
-          const workTelemetry = colWork && firstSince ? formatDurationCompact(Math.max(0, now - firstSince)) : "";
+          const workTelemetry = colWork && firstSince ? workingLabel(firstSince, now) : "";
           const { rows, contentH } = layoutShelf(workingRows, () => !colWork);
           bottomShelves.push({
             key: "working",
@@ -3615,9 +3629,8 @@ export default class KeepSidebar extends View {
               c,
               "working",
               t("shelf.titleWorking"),
-              workingRows.length,
-              workTelemetry,
-              bottomShelves.length > 0
+              shelfCount(rows, colWork),
+              workTelemetry
             ),
             folded: colWork,
             collapsed: contentH === 0,
@@ -3636,14 +3649,7 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "snoozed",
             hdrH: UI.sectionHeadH,
-            headerNode: this.shelfHeader(
-              c,
-              "snoozed",
-              t("shelf.titleSnoozed"),
-              snoozedRows.length,
-              nextWake,
-              bottomShelves.length > 0
-            ),
+            headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), shelfCount(rows, colSnz), nextWake),
             folded: colSnz,
             collapsed: contentH === 0,
             rows,
@@ -3703,14 +3709,7 @@ export default class KeepSidebar extends View {
           bottomShelves.push({
             key: "settled",
             hdrH: UI.sectionHeadH,
-            headerNode: this.shelfHeader(
-              c,
-              "settled",
-              t("shelf.titleSettled"),
-              settledRows.length,
-              "",
-              bottomShelves.length > 0
-            ),
+            headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), shelfCount(rows, colSet), ""),
             folded: colSet,
             collapsed: contentH === 0,
             rows,
@@ -3785,6 +3784,22 @@ export default class KeepSidebar extends View {
         }
         const fitSet = new Set(fitting);
         pendingShelves = pendingShelves.filter((sh) => !fitSet.has(sh));
+      }
+      // In a short window the inbox comes first: the Working shelf keeps one row and scrolls.
+      const working = bottomShelves.find((sh) => sh.key === "working" && !sh.folded);
+      const inboxNeedH = Math.min(topContentH, rowH * INBOX_NEED_ROWS);
+      const wantsCap =
+        activeDockRatio === null &&
+        working !== undefined &&
+        working.allocH > shelfRowH &&
+        availH - fixedHeadersH - bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0) < inboxNeedH;
+      const capHeld = this._workingCapped !== null && this._hoveredLists.size > 0;
+      const capChanged = this._workingCapped !== null && !capHeld && wantsCap !== this._workingCapped;
+      if (!capHeld) this._workingCapped = wantsCap;
+      this._capPending = wantsCap !== this._workingCapped;
+      if (this._workingCapped && working && activeDockRatio === null && working.allocH > shelfRowH) {
+        working.allocH = shelfRowH;
+        working.needsScroll = true;
       }
       const botBoxH = fixedHeadersH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
       const hasExpandedShelf = bottomShelves.some((sh) => !sh.folded && sh.contentH > 0);
@@ -4065,7 +4080,7 @@ export default class KeepSidebar extends View {
         this._shelfBatchMs = batchHMs;
         this._shelfBatchUntil = now + SIDEBAR_MOTION.shelfOpenMs + 40;
         this._sashResetAnim = false;
-      } else if (anyCollapsing) {
+      } else if (anyCollapsing || capChanged) {
         batchHMs = SIDEBAR_MOTION.shelfCloseMs;
         this._shelfBatchMs = batchHMs;
         this._shelfBatchUntil = now + SIDEBAR_MOTION.shelfCloseMs + 40;
@@ -4243,7 +4258,8 @@ export default class KeepSidebar extends View {
       const holdRowHeights = (list: string) => (hovered: boolean, c2: Context) => {
         if (hovered) this._hoveredLists.add(list);
         else this._hoveredLists.delete(list);
-        if (this._hoveredLists.size === 0 && this.titleLinesAt(this.viewW) !== this._titleLines) c2.notify();
+        if (this._hoveredLists.size > 0) return;
+        if (this._capPending || this.titleLinesAt(this.viewW) !== this._titleLines) c2.notify();
       };
 
       const onRootKey = (ev: any, c2: any) => {
@@ -4262,6 +4278,8 @@ export default class KeepSidebar extends View {
           focusActiveTerminal();
         }
       };
+      const shelvesShown = q.length === 0 && hasBottomShelves && bottomShelves.length > 0;
+      const scrollThumb = (id: string) => Scrollbar.vertical(id).mode("always").absolute().inset_0();
       const tree = zedInteractive(
         div()
           .size_full()
@@ -4483,7 +4501,6 @@ export default class KeepSidebar extends View {
                 })
               )
           )
-          // Scrollable top thread list with P2-A Physical Ledge scroll-edge shadows
           .child(
             zedInteractive(div().relative().w_full().flex_1().min_h(0).overflow_hidden(), {
               id: "sb-top-region",
@@ -4494,7 +4511,7 @@ export default class KeepSidebar extends View {
             })
               .child(
                 zedScrollRegion(
-                  v_flex().size_full().overflow_hidden().overflow_y_scrollbar().p(0).gap(0).children(buildTopNodes()),
+                  v_flex().size_full().overflow_hidden().overflow_y_scroll().p(0).gap(0).children(buildTopNodes()),
                   "sb-top-scroll",
                   this.topScroll,
                   {
@@ -4503,33 +4520,35 @@ export default class KeepSidebar extends View {
                   }
                 )
               )
+              .when(topContentH > topViewportH, (el) => el.child(scrollThumb("sb-top-scroll")))
+              .child(this.scrollEdge(c, "sb-top-edge-top", "top", Boolean(this._scrollEdgeState.top?.top), shadowMs))
               .child(
-                this.renderScrollEdgeShadow(
+                this.scrollEdge(
                   c,
-                  "sb-top-shadow-top",
-                  "top",
-                  Boolean(this._scrollEdgeState.top?.top),
-                  shadowMs
-                )
-              )
-              .child(
-                this.renderScrollEdgeShadow(
-                  c,
-                  "sb-top-shadow-bottom",
+                  "sb-top-edge-bottom",
                   "bottom",
-                  Boolean(this._scrollEdgeState.top?.bottom),
+                  // The shelves' own top line takes over where there are shelves.
+                  Boolean(this._scrollEdgeState.top?.bottom) && !shelvesShown,
                   shadowMs
                 )
               )
           )
-          .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) => {
+          .when(shelvesShown, (el) => {
             const sashMinH = fixedHeadersH;
             const sashMaxH = Math.max(fixedHeadersH, availH - Math.min(topContentH, 120));
             const curRatio = activeDockRatio ?? botBoxH / Math.max(1, availH);
             const dragPct = Math.round(Math.max(0, Math.min(100, curRatio * 100)));
             return el.child(
               zedInteractive(
-                v_flex().relative().flex_none().w_full().bg(c.chrome).border_t(1).border_color(c.border).pt(1).gap(0),
+                v_flex()
+                  .relative()
+                  .flex_none()
+                  .w_full()
+                  .bg(c.chrome)
+                  .border_t(1)
+                  .border_color(this._scrollEdgeState.top?.bottom ? c.borderStrong : c.border)
+                  .pt(1)
+                  .gap(0),
                 {
                   id: "sb-bottom-shelves",
                   role: "region",
@@ -4539,7 +4558,8 @@ export default class KeepSidebar extends View {
                 }
               )
                 .children(
-                  bottomShelves.map((sh) => {
+                  bottomShelves.map((sh, idx) => {
+                    const above = idx > 0 ? this._scrollEdgeState[bottomShelves[idx - 1].key] : null;
                     const isOpen = !sh.collapsed && sh.allocH > 0;
                     const closingSnap = !isOpen ? this._closingShelves.get(sh.key) || null : null;
                     const edge = this._scrollEdgeState[sh.key] || { top: false, bottom: false };
@@ -4553,7 +4573,20 @@ export default class KeepSidebar extends View {
                       .flex_none()
                       .w_full()
                       .gap(0)
-                      .child(sh.headerNode)
+                      .child(
+                        sh.headerNode.when(idx > 0, (el) =>
+                          el.child(
+                            div()
+                              .id(`sec-hdr-sep-${sh.key}`)
+                              .absolute()
+                              .left(0)
+                              .right(0)
+                              .top(0)
+                              .border_t(1)
+                              .border_color(above?.bottom ? c.borderStrong : c.border)
+                          )
+                        )
+                      )
                       .child(
                         // Always-mounted container so GPUI animates both open (0 -> allocH) and close (allocH -> 0).
                         div()
@@ -4576,7 +4609,7 @@ export default class KeepSidebar extends View {
                                 .transition("height", shelfResize)
                                 .overflow_hidden()
                                 .when(isOpen && sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                                  scEl.overflow_y_scrollbar()
+                                  scEl.overflow_y_scroll()
                                 )
                                 .gap(0)
                                 .child(
@@ -4609,6 +4642,7 @@ export default class KeepSidebar extends View {
                               }
                             )
                           )
+                          .when(isOpen && sh.needsScroll, (el) => el.child(scrollThumb(`sb-shelf-body-${sh.key}`)))
                           .child(
                             div()
                               .id(`sb-shelf-ghosts-${sh.key}`)
@@ -4621,20 +4655,20 @@ export default class KeepSidebar extends View {
                               .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
                           )
                           .child(
-                            this.renderScrollEdgeShadow(
+                            this.scrollEdge(
                               c,
-                              `sb-shelf-shadow-top-${sh.key}`,
+                              `sb-shelf-edge-top-${sh.key}`,
                               "top",
                               isOpen && sh.needsScroll && edge.top,
                               shadowMs
                             )
                           )
                           .child(
-                            this.renderScrollEdgeShadow(
+                            this.scrollEdge(
                               c,
-                              `sb-shelf-shadow-bottom-${sh.key}`,
+                              `sb-shelf-edge-bottom-${sh.key}`,
                               "bottom",
-                              isOpen && sh.needsScroll && edge.bottom,
+                              isOpen && sh.needsScroll && edge.bottom && idx === bottomShelves.length - 1,
                               shadowMs
                             )
                           )
@@ -4750,9 +4784,13 @@ export default class KeepSidebar extends View {
               ];
               const mode = s.boringSidebarEnabled ? "projects" : "inbox";
               const setMode = (value: string) => updateSettings({ boringSidebarEnabled: value === "projects" });
-              // Room for the words: five buttons, three of them with a count, and a cell's 8px padding.
+              // A number marks something to act on; the other totals are in the tooltips.
+              const prsTip = openPrCount > 0 ? t("sidebar.openPrsTip", { n: openPrCount }) : t("sidebar.pullRequests");
+              const withTotal = (label: string, n: number) => (n > 0 ? `${label} · ${n}` : label);
+              // Room for the words beside the buttons, and for a cell's 8px padding.
+              const buttonsW = (UI.iconBtn + 2) * (archivedCount > 0 ? 5 : 4) + (openPrCount > 0 ? 12 : 0) + 12;
               const modeW = modeTabs.reduce((sum, tab) => sum + estimateTextW(tab.label, UI.fsControl) + 16, 0);
-              const wideMode = footerW - BAR_PAD - UI.inset - 200 >= modeW;
+              const wideMode = footerW - BAR_PAD - UI.inset - buttonsW >= modeW;
               return h_flex()
                 .flex_none()
                 .w_full()
@@ -4782,9 +4820,7 @@ export default class KeepSidebar extends View {
                       )
                     )
                     .child(
-                      footerBadgeBtn("sb-footer-prs", "git-pull-request", t("sidebar.pullRequests"), openPrCount, () =>
-                        openPrsDialog({})
-                      )
+                      footerBadgeBtn("sb-footer-prs", "git-pull-request", prsTip, openPrCount, () => openPrsDialog({}))
                     )
                     .child(
                       (() => {
@@ -4839,12 +4875,12 @@ export default class KeepSidebar extends View {
                         const needsAttn = issues.length > 0;
                         const tipText = needsAttn
                           ? `${t("sidebar.machines")} — ${issues.join(", ")}`
-                          : t("sidebar.machines");
+                          : withTotal(t("sidebar.machines"), remoteMachines.length);
                         return footerBadgeBtn(
                           "sb-footer-machines",
                           "server",
                           tipText,
-                          remoteMachines.length,
+                          0,
                           () => openSettingsDialog({ tab: "machines" }),
                           needsAttn
                         );
@@ -4852,8 +4888,12 @@ export default class KeepSidebar extends View {
                     )
                     .when(archivedCount > 0, (el) =>
                       el.child(
-                        footerBadgeBtn("sb-footer-arch", "archive", t("sidebar.archivedThreads"), archivedCount, () =>
-                          run("mod.open", { name: "keep-archive" })
+                        footerBadgeBtn(
+                          "sb-footer-arch",
+                          "archive",
+                          withTotal(t("sidebar.archivedThreads"), archivedCount),
+                          0,
+                          () => run("mod.open", { name: "keep-archive" })
                         )
                       )
                     )

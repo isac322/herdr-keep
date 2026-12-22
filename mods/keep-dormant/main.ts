@@ -2,12 +2,14 @@ import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { checking, focused, nextCommand, props, spaces } from "herdr";
-import type { HandoffTransferView, ViewScope } from "../../src/keep_types.ts";
+import type { HandoffTransferView, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
   UI,
   hostCodeFont,
+  codeLineH,
+  mixHex,
   t,
   createViewScope,
   normalizeKey,
@@ -34,7 +36,6 @@ import {
   normalizeTabId,
   ACTION_ICON,
   hostZoom,
-  middleTruncate,
   getMachineHealth,
   formatHostLabel,
   localHostTooltip,
@@ -44,6 +45,50 @@ import {
   zedInteractive,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
+
+/** Symbols that a code font often lacks: a fallback font would draw them wider than one cell. */
+const FALLBACK_GLYPH = /([\u2190-\u24ff\u25a0-\u2bff])/;
+const DIFF_LINE = /^\s*\d+\s+([+-])(?:\s|$)/;
+
+/** The last lines of a terminal at its pitch, with every symbol held to one cell of the grid. */
+function renderSnapshot(c: ThemePalette, lines: string[]): Element {
+  const cf = hostCodeFont();
+  const size = Math.min(cf.size, UI.fsBody);
+  const lineH = codeLineH(size);
+  const added = mixHex(c.muted, c.diffAdd, 0.7);
+  const removed = mixHex(c.muted, c.diffDel, 0.7);
+  return v_flex()
+    .w_full()
+    .min_w(0)
+    .overflow_hidden()
+    .text_size(size)
+    .line_height(`${lineH}px`)
+    .text_color(c.muted)
+    .when(Boolean(cf.family), (el) => el.font_family(cf.family!))
+    .children(
+      lines.map((line) => {
+        const sign = DIFF_LINE.exec(line)?.[1];
+        const parts = line.split(FALLBACK_GLYPH);
+        const row = h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_none()
+          .h(lineH)
+          .overflow_hidden()
+          .when(Boolean(sign), (el) => el.text_color(sign === "+" ? added : removed));
+        return row.children(
+          parts.flatMap((part, i) => {
+            if (!part) return [];
+            // A space of the code font sets the width; the symbol lies over it.
+            if (i % 2 === 1) {
+              return [div().relative().flex_none().child("\u00a0").child(div().absolute().top(0).left(0).child(part))];
+            }
+            return [i === parts.length - 1 ? div().min_w(0).truncate().child(part) : div().flex_none().child(part)];
+          })
+        );
+      })
+    );
+}
 
 export default class KeepDormant extends View {
   _scope!: ViewScope | null;
@@ -358,9 +403,6 @@ export default class KeepDormant extends View {
       const cf = hostCodeFont();
       const withMonoFont = (el: Element): Element =>
         el.when(Boolean(cf.family), (e2: Element) => e2.font_family(cf.family!));
-      // Room for the path between the machine pill and the session ID.
-      const pathRoom = this._paneW - (narrow ? 130 : 300) - (snap.machine ? 100 : 0);
-      const pathChars = this._paneW > 0 ? Math.max(16, Math.floor(pathRoom / 7)) : 80;
       const triggerResume = (keepShelf = false): void => {
         if (!tabId || isResuming || isFrozen) return;
         if (archived && !backup) {
@@ -410,7 +452,7 @@ export default class KeepDormant extends View {
         const isFailed = activeHandoff.status === "failed";
         const canCancel = !isFailed && stageIdx < 3 && !activeHandoff.commitLocked;
 
-        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg).on_size_change(onPaneSize), {
+        return zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.canvas).on_size_change(onPaneSize), {
           id: "keep-dormant-pane",
           role: "region",
           label: displayTitle,
@@ -424,7 +466,6 @@ export default class KeepDormant extends View {
               .id("dormant-frozen-strip")
               .flex_none()
               .w_full()
-              .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderSubtle)
               .child(
@@ -653,29 +694,25 @@ export default class KeepDormant extends View {
                     )
                   )
               )
-              .when(lines.length > 0, (x) =>
-                x.child(
-                  v_flex()
-                    .w_full()
-                    .gap(3)
-                    .children(
-                      lines.map((line: string) =>
-                        flexTruncateText(line, {
-                          flex: false,
-                          childEl: withMonoFont(div())
-                            .text_size(Math.min(cf.size, UI.fsBody))
-                            .text_color(c.muted)
-                            .truncate()
-                            .child(line),
-                        })
-                      )
-                    )
-                )
-              )
+              .when(lines.length > 0, (x) => x.child(renderSnapshot(c, lines)))
           );
       }
+      const copyIdBtn = snap.transcriptId
+        ? zedBtn(c, {
+            id: "dormant-copy-sid",
+            label: this.copied ? t("common.copied") : t("dormant.copyId"),
+            variant: "ghost",
+            size: "xs",
+            minW: 66,
+            onClick: (_e, cx) => {
+              copyToClipboard(snap.transcriptId, cx);
+              this.copied = true;
+              cx.notify();
+            },
+          })
+        : null;
       return (
-        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.codeBg).on_size_change(onPaneSize), {
+        zedInteractive(v_flex().size_full().min_w(0).overflow_hidden().bg(c.canvas).on_size_change(onPaneSize), {
           id: "keep-dormant-pane",
           role: "region",
           label: displayTitle,
@@ -684,7 +721,7 @@ export default class KeepDormant extends View {
           cursorPointer: false,
           onKeyDown: (ev) => onPaneKey(ev),
         })
-          // 1) Top status strip
+          // The status bar joins the tab above it, on the terminal's own surface.
           .child(
             h_flex()
               .id("dormant-status-strip")
@@ -693,7 +730,8 @@ export default class KeepDormant extends View {
               .min_w(0)
               .h(UI.dlgHeadH)
               .px(UI.inset)
-              .bg(c.chrome)
+              .border_b(1)
+              .border_color(c.borderSubtle)
               .items_center()
               .gap(8)
               .child(
@@ -819,13 +857,11 @@ export default class KeepDormant extends View {
                   )
               )
           )
-          // 2) Full-bleed terminal viewport canvas
           .child(
             v_flex()
               .flex_1()
               .min_h(0)
               .w_full()
-              .bg(c.codeBg)
               .px(UI.inset)
               .py(16)
               .overflow_hidden()
@@ -833,10 +869,13 @@ export default class KeepDormant extends View {
                 el
                   .child(
                     h_flex()
+                      .id("dormant-caption")
                       .items_center()
                       .min_w(0)
+                      .h(UI.btnSmH)
                       .gap(8)
-                      .mb(10)
+                      .mb(8)
+                      .tooltip(cwd)
                       .child(renderAgentIcon(am, 14, { c }))
                       .child(
                         flexTruncateText(`${t("dormant.lastSnapshot")} · ${am.name} · ${unloadedAge}`, {
@@ -845,26 +884,18 @@ export default class KeepDormant extends View {
                           color: c.dim,
                         })
                       )
-                  )
-                  .child(
-                    v_flex()
-                      .w_full()
-                      .min_w(0)
-                      .overflow_hidden()
-                      .gap(3)
-                      .children(
-                        lines.map((line: string) =>
-                          flexTruncateText(line, {
-                            flex: false,
-                            childEl: withMonoFont(div())
-                              .text_size(Math.min(cf.size, UI.fsBody))
-                              .text_color(c.muted)
-                              .truncate()
-                              .child(line),
-                          })
+                      .when(!narrow && Boolean(snap.transcriptId), (x) =>
+                        x.child(
+                          withMonoFont(div())
+                            .flex_none()
+                            .text_size(UI.fsMeta)
+                            .text_color(c.dim)
+                            .child(`${snap.transcriptId.slice(0, 8)}…`)
                         )
                       )
+                      .when(Boolean(copyIdBtn), (x) => x.child(copyIdBtn!))
                   )
+                  .child(renderSnapshot(c, lines))
                   .child(
                     h_flex()
                       .mt(16)
@@ -993,78 +1024,12 @@ export default class KeepDormant extends View {
                                   }
                                 )
                               )
+                              .when(Boolean(copyIdBtn), (x) => x.child(copyIdBtn!))
                           )
                         )
                     )
                     .child(div().text_size(UI.fsSub).text_color(c.dim).child(resumeHint))
                 )
-              )
-          )
-          // 3) Bottom full-width 28px terminal statusline
-          .child(
-            h_flex()
-              .id("dormant-statusline")
-              .flex_none()
-              .w_full()
-              .h(UI.dlgFootH)
-              .px(UI.inset)
-              .bg(c.chrome)
-              .border_t(1)
-              .border_color(c.borderSubtle)
-              .items_center()
-              .justify_between()
-              .gap(10)
-              .child(
-                h_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .items_center()
-                  .gap(8)
-                  .when(Boolean(snap.machine), (e2) =>
-                    e2.child(renderHostPill(c, { machine: snap.machine, health: getMachineHealth(snap.machine) }))
-                  )
-                  .child(svg(I("folder")).size(UI.iconSm).flex_none().text_color(c.dim))
-                  .child(
-                    flexTruncateText(middleTruncate(cwd, pathChars), { size: UI.fsSub, color: c.muted })
-                      .id("dormant-path")
-                      .tooltip(cwd)
-                  )
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .gap(8)
-                  .when(!narrow, (e2) =>
-                    e2.child(
-                      div()
-                        .flex_none()
-                        .text_size(UI.fsMeta)
-                        .text_color(c.dim)
-                        .child(
-                          snap.transcriptId
-                            ? `${am.name} · ${snap.transcriptId.slice(0, 8)}…`
-                            : snap.transcriptFile
-                              ? am.name
-                              : t("dormant.fallbackResume")
-                        )
-                    )
-                  )
-                  .when(Boolean(snap.transcriptId), (e2) =>
-                    e2.child(
-                      zedBtn(c, {
-                        id: "dormant-copy-sid",
-                        label: this.copied ? t("common.copied") : t("dormant.copyId"),
-                        size: "xs",
-                        minW: 66,
-                        onClick: (_e, cx) => {
-                          copyToClipboard(snap.transcriptId, cx);
-                          this.copied = true;
-                          cx.notify();
-                        },
-                      })
-                    )
-                  )
               )
           )
       );

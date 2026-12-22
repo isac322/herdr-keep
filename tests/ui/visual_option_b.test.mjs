@@ -82,6 +82,29 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
       }
     }
   });
+  test("A scroll area marks its bottom edge only while content remains below", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { core, gpuiBaseMock } = drv;
+    const handle = gpuiBaseMock.ScrollHandle.new();
+    handle._mockViewportSize = { width: 100, height: 100 };
+    handle._mockContentSize = { width: 100, height: 300 };
+    const draw = () => core.zedScrollRegion(gpuiBaseMock.v_flex(), "cue", handle, { trackScroll: true, bar: "fill" });
+    const marked = (tree) => nodeChildren(tree).some((n) => nodeProps(n)?.border_color === core.C().borderStrong);
+    assert.ok(marked(draw()), "200px remain below");
+    let notified = 0;
+    const cx = { notify: () => notified++ };
+    const wheel = (tree, y) =>
+      invokeHandler(drv.findById(tree, "cue").node, "scroll_wheel", { delta: { x: 0, y } }, cx);
+    wheel(draw(), -50);
+    assert.equal(notified, 0, "no redraw while the mark stays");
+    handle._mockOffset = { x: 0, y: 150 };
+    wheel(draw(), -50);
+    assert.equal(notified, 1);
+    assert.ok(!marked(draw()), "the end was reached");
+    handle.release();
+  });
+
   test("Sub-agent names share the room that is left", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -166,9 +189,9 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           trailing: [null, false, gpuiKitMock.div().id("optb-trail")],
         });
         assert.equal(nodeProps(barUnfocused).rounded, 0, "zedInputBar uses 0px square corners");
-        assert.equal(nodeProps(barUnfocused).bg, c.inputBg, "unfocused zedInputBar uses tonal c.inputBg");
+        assert.equal(nodeProps(barUnfocused).bg, c.popover, "a standing zedInputBar is not filled like a button");
         assert.ok("border_1" in nodeProps(barUnfocused), "standing zedInputBar draws a 1px border");
-        assert.equal(nodeProps(barUnfocused).border_color, c.border, "unfocused zedInputBar border uses c.border");
+        assert.equal(nodeProps(barUnfocused).border_color, c.borderStrong, "unfocused zedInputBar shows its outline");
         assert.equal("border_b" in nodeProps(barUnfocused), false, "unfocused zedInputBar omits bottom focus border");
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
@@ -229,7 +252,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           focused: core.isInputFocused(silentInput),
         });
         assert.equal(nodeProps(fieldDefault).rounded, 0, "zedInputField uses rounded(0)");
-        assert.equal(nodeProps(fieldDefault).bg, c.inputBg, "zedInputField uses tonal c.inputBg");
+        assert.equal(nodeProps(fieldDefault).bg, c.popover, "a standing zedInputField is not filled like a button");
         assert.ok("border_1" in nodeProps(fieldDefault), "standing zedInputField draws a 1px border");
         assert.equal(
           nodeProps(fieldDefault).border_color,
@@ -237,7 +260,11 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "focused standing zedInputField takes the focus border color"
         );
         const fieldIdle = core.zedInputField(c, silentInput, silentCx, { focused: false });
-        assert.equal(nodeProps(fieldIdle).border_color, c.border, "unfocused standing zedInputField uses c.border");
+        assert.equal(
+          nodeProps(fieldIdle).border_color,
+          c.borderStrong,
+          "unfocused standing zedInputField shows its outline"
+        );
         const fieldQuietFocused = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: true });
         assert.equal(nodeProps(fieldQuietFocused).border_b, 2, "focused quiet zedInputField keeps the 2px bottom line");
         // Z: dialog bars sit on the overlay rung of the size ladder with no fill; the foot is separated

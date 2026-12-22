@@ -26,6 +26,9 @@ import {
   prRepoName,
   prVisual,
   selectThread,
+  agentMeta,
+  lookupSessionView,
+  renderAgentIcon,
   locKey,
   type MachinePrListResult,
   zedBtn,
@@ -35,6 +38,7 @@ import {
   zedDialogFrame,
   zedEmpty,
   zedInertRegion,
+  zedInteractive,
   zedListRow,
   zedParentScope,
   isKeepLayoutActive,
@@ -96,8 +100,6 @@ export default class KeepPullRequests extends View {
   /** Row under the arrow keys; -1 before the first press. */
   private at = -1;
   private hovered: string | null = null;
-  /** Most rows shown since the last load: the dialog grows for a longer filter and never shrinks under the pointer. */
-  private tallest = 0;
 
   private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
     const live = props();
@@ -181,9 +183,8 @@ export default class KeepPullRequests extends View {
           if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
           return null;
         }
-        this.prs = Array.isArray(res) ? res : [];
+        this.prs = this.sortPrs(Array.isArray(res) ? res : []);
         this.at = -1;
-        this.tallest = 0;
         this.prErrors = Array.isArray(res?.errors) ? res.errors : [];
         return null;
       },
@@ -251,6 +252,49 @@ export default class KeepPullRequests extends View {
     return null;
   }
 
+  /** Pull requests of open threads first, then the latest. Settled at load, so no row moves on Settle. */
+  private sortPrs(prs: PullRequestItem[]): PullRequestItem[] {
+    const st = getState();
+    const allSpaces = spaces();
+    const branches = this.indexBranches(st, allSpaces);
+    return prs
+      .map((pr) => ({
+        pr,
+        linked: this.matchThread(pr, st, allSpaces, branches) != null,
+        at: Date.parse(pr.updatedAt),
+      }))
+      .sort((a, b) => Number(b.linked) - Number(a.linked) || (b.at || 0) - (a.at || 0))
+      .map(({ pr }) => pr);
+  }
+
+  /** The thread's agent, as its tab and sidebar row show it; pressing it opens the thread. */
+  private threadBtn(c: ThemePalette, id: string, threadId: string, st: KeepState): Element {
+    const m = lookupSessionView(st.sessions, threadId);
+    const agent = m?.liveAgent || m?.lastKnownAgent || m?.snapshot?.agent;
+    const label = [t("prs.openThread"), m?.title].filter(Boolean).join(" · ");
+    return zedInteractive(
+      h_flex()
+        .size(UI.btnSmH)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .hover((sh) => sh.bg(c.selected))
+        .tooltip(label)
+        .child(renderAgentIcon(agentMeta(agent, c), UI.icon, { c })),
+      {
+        id,
+        role: "button",
+        label,
+        stopProp: true,
+        onClick: (_e, c2) => {
+          if (this.needsKeepLayout(c2)) return;
+          safeCloseOverlay(this.liveProps().overlay);
+          selectThread(threadId);
+        },
+      }
+    );
+  }
+
   /** Thread actions work only in the Keep layout; outside it the dialog says so instead. */
   private needsKeepLayout(cx: Context): boolean {
     if (isKeepLayoutActive()) return false;
@@ -291,7 +335,7 @@ export default class KeepPullRequests extends View {
       numberCounts.set(pr.number, (numberCounts.get(pr.number) || 0) + 1);
       digits = Math.max(digits, String(pr.number).length);
     }
-    const numberW = Math.max(40, digits * 7 + 8);
+    const numberW = Math.max(28, digits * 7 + 8);
     const branches = this.indexBranches(st, allSpaces);
     return shown.map((pr, idx) => {
       const idSuffix = (numberCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
@@ -309,7 +353,9 @@ export default class KeepPullRequests extends View {
           .flex_none()
           .w_full()
           .h(UI.listRowH)
-          .px(UI.inset)
+          .pl(UI.inset)
+          // The icons sit under Refresh and Close in the head.
+          .pr(4)
           .gap(8)
           .items_center()
           .bg(idx === this.at ? c.hover : "#00000000")
@@ -347,14 +393,14 @@ export default class KeepPullRequests extends View {
           )
           .child(
             div()
-              .w(200)
+              .max_w(200)
               .flex_none()
               .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, align: "right", flex: false }))
           )
           .child(
             h_flex()
               .relative()
-              .w(48)
+              .w(32)
               .h_full()
               .flex_none()
               .items_center()
@@ -394,19 +440,7 @@ export default class KeepPullRequests extends View {
               )
           )
           .child(
-            threadId
-              ? zedIconBtn(c, {
-                  id: `pr-thread-${idSuffix}`,
-                  icon: "message-square",
-                  tip: t("prs.openThread"),
-                  size: "sm",
-                  onClick: (_e, c2) => {
-                    if (this.needsKeepLayout(c2)) return;
-                    safeCloseOverlay(this.liveProps().overlay);
-                    selectThread(threadId);
-                  },
-                })
-              : div().size(UI.btnSmH).flex_none()
+            threadId ? this.threadBtn(c, `pr-thread-${idSuffix}`, threadId, st) : div().size(UI.btnSmH).flex_none()
           )
           .child(
             zedIconBtn(c, {
@@ -440,13 +474,13 @@ export default class KeepPullRequests extends View {
       const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
       const failed = this.prErrors.length > 0 && this.prs.length === 0;
       const showErrors = !this.loading && this.prErrors.length > 0;
-      this.tallest = Math.max(this.tallest, shown.length);
       const barH = UI.ctlH + 12 + 1;
       const wantH =
         UI.dlgHeadH +
         barH +
         (showErrors ? ERROR_STRIP_H : 0) +
-        this.tallest * UI.listRowH +
+        // Every loaded row, not the filtered ones, so a filter never moves itself from under the pointer.
+        this.prs.length * UI.listRowH +
         UI.menuPadY * 2 +
         UI.dlgFootH +
         2;
@@ -528,11 +562,10 @@ export default class KeepPullRequests extends View {
                   .flex_1()
                   .min_h(0)
                   .py(UI.menuPadY)
-                  .overflow_y_scrollbar()
                   .children(this.renderRows(c, shown, st, allSpaces)),
                 "prs-list",
                 this.listScroll,
-                { trackScroll: true }
+                { trackScroll: true, bar: "fill" }
               )
             )
           )

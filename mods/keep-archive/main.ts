@@ -35,6 +35,7 @@ import {
   UI,
   unarchiveThread,
   withFrameSnapshot,
+  worktreeDeleteNote,
   zedBtn,
   zedCheckbox,
   zedConfirm,
@@ -44,7 +45,7 @@ import {
   zedEmpty,
   zedFocusOrder,
   zedIconBtn,
-  zedInertRegion,
+  zedInteractive,
   zedListRow,
   zedParentScope,
   zedPill,
@@ -128,7 +129,6 @@ export default class KeepArchive extends View {
   private sort: SortMode = "recent";
   /** Fits the rows there were at opening, so searching and restoring never move the dialog. */
   private openH = 0;
-  private hoveredRow: string | null = null;
   private focusedRow: string | null = null;
   private selected = new Set<string>();
   private confirming: ArchiveRow[] | null = null;
@@ -187,7 +187,6 @@ export default class KeepArchive extends View {
 
   private resetScroll(cx: Context): void {
     this.focusedRow = null;
-    this.hoveredRow = null;
     this.scroll.scroll_to_item(0);
     cx?.notify?.();
   }
@@ -278,7 +277,6 @@ export default class KeepArchive extends View {
   }
 
   private confirmDelete(rows: ArchiveRow[], cx: Context): void {
-    this.hoveredRow = null;
     this.confirming = rows;
     this.focus.focus();
     cx?.notify?.();
@@ -323,7 +321,6 @@ export default class KeepArchive extends View {
   private renderRow(c: ThemePalette, row: ArchiveRow): Element {
     const checked = this.selected.has(row.id);
     const focused = this.focusedRow === row.id;
-    const showActions = checked || focused || this.hoveredRow === row.id;
     const select = t("archive.selectThread", { title: row.title });
     const worktree = row.worktree ? this.worktrees.get(row.worktree.key) : null;
     const age = formatRelativeAge(row.archivedAt);
@@ -344,7 +341,9 @@ export default class KeepArchive extends View {
         .flex_none()
         .w_full()
         .h(UI.listRowH)
-        .px(UI.inset)
+        .pl(UI.inset)
+        // Delete sits under Close in the head.
+        .pr(4)
         .gap(8)
         .items_center()
         .role("row")
@@ -358,12 +357,6 @@ export default class KeepArchive extends View {
         selected: checked,
         focused,
         cursorPointer: false,
-        onHover: (hovered, cx) => {
-          const next = hovered ? row.id : this.hoveredRow === row.id ? null : this.hoveredRow;
-          if (next === this.hoveredRow) return;
-          this.hoveredRow = next;
-          cx?.notify?.();
-        },
       }
     );
     return zedParentScope(id, () =>
@@ -383,23 +376,6 @@ export default class KeepArchive extends View {
           el.child(zedPill(c, { label: t("projectHome.offline"), size: "xs", tone: machineTone(health) }))
         )
         .child(
-          zedInertRegion(!showActions, () =>
-            div()
-              .flex_none()
-              .when(!showActions, (el) => el.invisible())
-              .child(
-                zedIconBtn(c, {
-                  id: `archive-delete-${row.id}`,
-                  icon: ACTION_ICON.delete,
-                  tip: t("archive.deleteThread", { title: row.title }),
-                  size: "sm",
-                  disabled: this.busy,
-                  onClick: (_ev, cx) => this.confirmDelete([row], cx),
-                })
-              )
-          )
-        )
-        .child(
           zedBtn(c, {
             id: `archive-restore-${row.id}`,
             label: t("common.restore"),
@@ -410,62 +386,51 @@ export default class KeepArchive extends View {
             onClick: (_ev, cx) => this.restore([row], cx),
           })
         )
+        .child(
+          zedIconBtn(c, {
+            id: `archive-delete-${row.id}`,
+            icon: ACTION_ICON.delete,
+            tip: t("archive.deleteThread", { title: row.title }),
+            size: "sm",
+            quiet: true,
+            disabled: this.busy,
+            onClick: (_ev, cx) => this.confirmDelete([row], cx),
+          })
+        )
     );
   }
 
-  /** A text action in the footer; a disabled one stays in place, so the row never shifts. */
-  private footerLink(
-    c: ThemePalette,
-    id: string,
-    label: string,
-    enabled: boolean,
-    onClick: (cx: Context) => void
-  ): Element {
-    return zedBtn(c, {
-      id,
-      label,
-      variant: "ghost",
-      size: "xs",
-      flush: true,
-      disabled: !enabled,
-      onClick: (_ev, cx) => {
-        onClick(cx);
-        cx?.notify?.();
-      },
-    });
-  }
-
-  /** Select all / deselect all. "All" means the rows the search shows; clearing drops every pick. */
-  private renderSelectLinks(c: ThemePalette, visible: ArchiveRow[]): Element {
-    const canSelect = !this.busy && visible.some(({ id }) => !this.selected.has(id));
-    const canClear = !this.busy && this.selected.size > 0;
-    return h_flex()
-      .flex_none()
-      .h_full()
-      .child(
-        this.footerLink(c, "archive-select-all", t("archive.selectAll"), canSelect, () => {
-          for (const { id } of visible) this.selected.add(id);
-        })
-      )
-      .child(
-        this.footerLink(c, "archive-deselect-all", t("archive.deselectAll"), canClear, () => this.selected.clear())
-      );
+  /** Picks every row the search shows; with all of them picked, drops every pick. */
+  private renderSelectAll(c: ThemePalette, picked: number, visible: ArchiveRow[]): Element {
+    const all = visible.every(({ id }) => this.selected.has(id));
+    const label = picked ? t("archive.selected", { n: picked }) : t("archive.selectAll");
+    return zedInteractive(
+      h_flex()
+        .flex_none()
+        .h_full()
+        .gap(8)
+        .items_center()
+        .child(zedCheckbox(c, { checked: all, mixed: picked > 0 && !all, disabled: this.busy }))
+        .child(div().text_size(UI.fsSub).text_color(c.muted).child(label)),
+      {
+        id: "archive-select-all",
+        role: "toggle",
+        label,
+        checked: all,
+        enabled: !this.busy,
+        onClick: (_ev, cx) => {
+          if (all) this.selected.clear();
+          else for (const { id } of visible) this.selected.add(id);
+          cx?.notify?.();
+        },
+      }
+    );
   }
 
   private renderFooter(c: ThemePalette, picked: ArchiveRow[], visible: ArchiveRow[]): Element {
     const n = picked.length;
     return zedDlgFoot(c, {
-      leftEl: h_flex()
-        .w_full()
-        .h_full()
-        .min_w(0)
-        .gap(8)
-        .items_center()
-        .when(n > 0, (el) =>
-          el.child(div().flex_none().text_size(UI.fsSub).text_color(c.muted).child(t("archive.selected", { n })))
-        )
-        .when(n === 0, (el) => el.child(flexTruncateText(t("archive.hint"), { size: UI.fsSub, color: c.muted })))
-        .when(n > 0 || visible.length > 0, (el) => el.child(this.renderSelectLinks(c, visible))),
+      leftEl: n > 0 || visible.length > 0 ? this.renderSelectAll(c, n, visible) : null,
       rightEl: n
         ? h_flex()
             .h_full()
@@ -507,6 +472,9 @@ export default class KeepArchive extends View {
       idPrefix: "archive-confirm",
       title,
       message,
+      note: worktreeDeleteNote(
+        rows.filter(({ worktree }) => !worktree || this.worktrees.get(worktree.key) !== false).map(({ id }) => id)
+      ),
       confirmLabel: t("common.delete"),
       destructive: true,
       busy: this.busy,
@@ -607,17 +575,17 @@ export default class KeepArchive extends View {
                 this.sort = mode;
                 this.resetScroll(c2);
               },
-              { h: UI.ctlH }
+              { h: UI.inputH }
             ).tooltip(t("archive.sort"))
           )
       )
       .child(
         items.length
           ? zedScrollRegion(
-              v_flex().flex_1().min_h(0).w_full().overflow_y_scroll().py(UI.menuPadY).children(items),
+              v_flex().flex_1().min_h(0).w_full().py(UI.menuPadY).children(items),
               "archive-list",
               this.scroll,
-              { trackScroll: true, label: t("archive.title") }
+              { trackScroll: true, bar: "fill", label: t("archive.title") }
             )
           : zedEmpty(c, {
               title: rows.length ? t("archive.noMatches", { q }) : t("archive.empty"),

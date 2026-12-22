@@ -272,7 +272,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           genScrollNode1 && nodeProps(genScrollNode1).track_scroll === genHandle,
           "set-body-scroll-display attaches dedicated ScrollHandle"
         );
-        assert.equal("overflow_y_scrollbar" in nodeProps(genScrollNode1), true);
+        assert.equal("overflow_y_scroll" in nodeProps(genScrollNode1), true);
 
         const resetSlotOff = findById(genTree1, "set-ux-attn-reset-slot").node;
         assert.equal(nodeProps(resetSlotOff)?.opacity, 0, "Unmodified row reset-slot renders opacity 0");

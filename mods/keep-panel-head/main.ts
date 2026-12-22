@@ -3,6 +3,7 @@ import { h_flex } from "gpui-base";
 import { layout } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
+  ACTION_ICON,
   C,
   I,
   UI,
@@ -25,7 +26,7 @@ import {
 
 const TABS = [
   { id: "diff", labelKey: "panelHead.changes", icon: "file-diff" },
-  { id: "files", labelKey: "panelHead.files", icon: "files" },
+  { id: "files", labelKey: "panelHead.files", icon: ACTION_ICON.showInFiles },
   { id: "details", labelKey: "panelHead.details", icon: "info" },
 ];
 
@@ -87,7 +88,9 @@ export default class KeepPanelHead extends View {
             .p(0)
             .gap(0)
             .bg(c.chrome)
-            .items_stretch()
+            .items_center()
+            // The close icon stands in one column with the header menu above and refresh below.
+            .pr(UI.inset)
             .child(
               h_flex()
                 .id("ph-tabs")
@@ -142,8 +145,6 @@ export default class KeepPanelHead extends View {
                 id: "ph-close",
                 icon: "x",
                 tip: t("panelHead.closePanel"),
-                flush: true,
-                size: UI.panelHeadH,
                 onClick: (_e, cx) => closeRightPanel(cx),
               })
             )

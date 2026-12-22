@@ -357,7 +357,7 @@
                   "id": "panel-head",
                   "type": "block",
                   "size": {
-                    "px": 42
+                    "px": 32
                   },
                   "content": {
                     "mod": "keep-panel-head"

@@ -9,6 +9,7 @@ import type {
   KeepCx,
   KeepUiState,
   ResolvedMachineAgent,
+  ResolvedSession,
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
@@ -59,12 +60,19 @@ import {
   zedRailRow,
   zedKbd,
   formatRelativeAge,
+  formatStatusAge,
   copyToClipboard,
   showToast,
   getState,
   setUi,
   formatStroke,
   shortFolder,
+  modifiedPill,
+  renderThreadStatus,
+  workingLabel,
+  formatTimeLeft,
+  isWindowVisible,
+  ACTION_ICON,
   activeUrgency,
   attentionPill,
   machineIcon,
@@ -106,6 +114,7 @@ type ThreadBuckets = { all: ThreadRow[]; hasMultiHostThreads: boolean };
 
 type ThreadRow = {
   tabId: string;
+  view: ResolvedSession;
   title: string;
   isUntitled: boolean;
   promotedBranchTitle: boolean;
@@ -130,8 +139,6 @@ type ThreadRow = {
 /** Widest the page column gets: the launcher and the threads below it. */
 const PAGE_W = 720;
 const MASTHEAD_H = 48;
-/** A thread row: title and branch. The height is the same without a branch. */
-const THREAD_ROW_H = 44;
 /** Rows a group shows, and how many each "Show more" adds: an old project can hold hundreds. */
 const GROUP_ROWS = 8;
 /** Last row of a picker with its separator and padding, below the scrolling rows. */
@@ -172,6 +179,7 @@ export default class KeepProjectHome extends View {
   /** Thread under the arrow keys; null while the keyboard is on the launcher. */
   threadCursor!: string | null;
   private _groupLimits!: Record<string, number>;
+  private _tickPending = false;
   baseByBinding!: Record<string, string>;
   branchCache!: Record<
     string,
@@ -689,6 +697,7 @@ export default class KeepProjectHome extends View {
         const attentionTone = resolveSessionAttentionTone(cls, { includeUnread: false }) || "blocked";
         rows.push({
           tabId: tab.id,
+          view: cls,
           title: cls.title || sess?.title || tab.name || t("thread.untitled"),
           isUntitled: Boolean(cls.isUntitled),
           promotedBranchTitle: Boolean(cls.promotedBranchTitle),
@@ -1000,12 +1009,10 @@ export default class KeepProjectHome extends View {
         .child(zedSectionHead(c, { label: t("projectHome.grpMachines"), count: proj.bindings.length }))
         .child(
           zedScrollRegion(
-            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) =>
-              el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar()
-            ),
+            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-machine-scroll",
             this.popScroll,
-            { trackScroll: true }
+            { trackScroll: true, bar: "fit" }
           )
         )
         .child(zedMenuSep(c))
@@ -1123,11 +1130,11 @@ export default class KeepProjectHome extends View {
         .child(
           zedScrollRegion(
             zedMenuList(items).when(items.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) =>
-              el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar()
+              el.h(scrollMaxH)
             ),
             "ph-pop-base-scroll",
             this.popScroll,
-            { trackScroll: true }
+            { trackScroll: true, bar: "fit" }
           )
         )
         .child(zedMenuSep(c))
@@ -1218,19 +1225,77 @@ export default class KeepProjectHome extends View {
         )
         .child(
           zedScrollRegion(
-            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) =>
-              el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar()
-            ),
+            zedMenuList(rows).when(rows.length * UI.listRowH + 2 * UI.menuPadY > scrollMaxH, (el) => el.h(scrollMaxH)),
             "ph-pop-wt-scroll",
             this.popScroll,
-            { trackScroll: true }
+            { trackScroll: true, bar: "fit" }
           )
         ),
     });
   }
 
-  /** Title over branch. The icon sits in the title's line, so both are centered on each other. */
+  /** Redraws once a minute while times are on screen. */
+  private keepTimesCurrent(cx: Context): void {
+    if (this._tickPending || checking()) return;
+    this._tickPending = true;
+    this._scope?.after(
+      60000 - (Date.now() % 60000),
+      () => {
+        this._tickPending = false;
+        if (!this._closed && isWindowVisible()) this._scope?.notify();
+      },
+      cx
+    );
+  }
+
+  /** What the thread is doing and since when, with the sidebar's signals. */
+  private threadStatus(c: ThemePalette, { view, updatedAt }: ThreadRow): Element {
+    const now = Date.now();
+    const age = formatRelativeAge(updatedAt);
+    if (view.snoozedActive && view.snoozedUntil) {
+      return renderThreadStatus(c, {
+        icon: ACTION_ICON.snooze,
+        color: c.dim,
+        label: formatTimeLeft(view.snoozedUntil - now),
+      });
+    }
+    if (!view.settled) {
+      if (!view.isOwnBlocked && view.children?.attention) {
+        return renderThreadStatus(c, { icon: "alert-circle", color: c.blocked, label: t("sidebar.childWaitingBadge") });
+      }
+      if (view.children?.failed || view.recentFailedChildren?.length) {
+        return renderThreadStatus(c, { icon: "x", color: c.error, label: t("sidebar.childFailedBadge") });
+      }
+      if (view.badge?.id === "working") {
+        return renderThreadStatus(c, {
+          icon: "spinner",
+          color: c.working,
+          label: workingLabel(view.workingSince, now),
+        });
+      }
+      if (view.children?.working) {
+        const label = t("sidebar.childWorkingBadge", { n: view.children.working });
+        return renderThreadStatus(c, { icon: "spinner", color: c.working, label });
+      }
+      if (view.badge?.id === "completed") {
+        return renderThreadStatus(c, {
+          icon: "check",
+          color: c.done,
+          label: age,
+          labelColor: view.unread ? c.done : c.dim,
+        });
+      }
+      if (view.isUnloaded) {
+        return renderThreadStatus(c, { icon: ACTION_ICON.sleep, color: c.dim, label: t("badge.sleeping") });
+      }
+    }
+    return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(age);
+  }
+
+  /** Title over branch, close together, with the space between threads around the pair. */
   private renderThreadRow(c: ThemePalette, proj: UnifiedProject, row: ThreadRow, multiMachine: boolean): Element {
+    const titleH = UI.fsControl + 5;
+    const metaH = UI.fsMeta + 3;
     const def = AGENT_DEFS[row.agent] ? agentMeta(row.agent, c) : shellAgentDef(c);
     const dormant = row.settled || row.snoozed;
     const subText = row.promotedBranchTitle ? row.untitledSubLabel : row.branch;
@@ -1238,6 +1303,8 @@ export default class KeepProjectHome extends View {
     let titleLine = h_flex()
       .w_full()
       .min_w(0)
+      .h(titleH)
+      .line_height(`${titleH}px`)
       .gap(8)
       .items_center()
       .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
@@ -1253,25 +1320,18 @@ export default class KeepProjectHome extends View {
         zedPill(c, { label: t("badge.shortWoke"), icon: "bell", tone: "blocked", size: "xs", fontWeight: "semibold" })
       );
     } else if (row.attentionKind) {
-      titleLine = titleLine.child(attentionPill(c, row.attentionKind));
-    } else if (!dormant && row.status === "working") {
-      titleLine = titleLine.child(svg(I("spinner")).size(UI.iconSm).flex_none().text_color(c.working).spin(900));
+      const waited = formatStatusAge(row.view.statusSince);
+      titleLine = titleLine.child(attentionPill(c, row.attentionKind, { suffix: waited }));
+    } else {
+      titleLine = titleLine.child(this.threadStatus(c, row));
     }
-    // A fixed column, so the pills before it end on one edge.
-    titleLine = titleLine.child(
-      div()
-        .min_w(28)
-        .flex_none()
-        .text_right()
-        .text_size(UI.fsMeta)
-        .text_color(c.dim)
-        .child(formatRelativeAge(row.updatedAt))
-    );
-    let lines = v_flex().w_full().min_w(0).gap(2).child(titleLine);
+    let lines = v_flex().w_full().min_w(0).child(titleLine);
     if (subText || multiMachine) {
       let subLine = h_flex()
         .w_full()
         .min_w(0)
+        .h(metaH)
+        .line_height(`${metaH}px`)
         .pl(UI.icon + 8)
         .gap(6)
         .items_center();
@@ -1297,7 +1357,7 @@ export default class KeepProjectHome extends View {
     }
     return zedRailRow(c, {
       id: `ph-th-${row.tabId}`,
-      h: THREAD_ROW_H,
+      h: titleH + metaH + 12,
       px: UI.inset,
       bg: this.threadCursor === row.tabId ? c.hover : "#00000000",
       hoverBg: c.hover,
@@ -1387,18 +1447,13 @@ export default class KeepProjectHome extends View {
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
 
       const currentBranch = binding.currentBranch || cachedInfo?.current || "HEAD";
-      const dirtyDot = (id: string): Element =>
-        div().id(id).size(6).flex_none().rounded_full().bg(c.muted).tooltip(t("projectHome.dirtyFiles"));
-
       const slotBaseEl = (): Element => {
+        // A Local thread runs in the checkout named beside the folder above.
+        if (!isWt) return div().flex_1();
         if (!baseSelectable) {
-          const [icon, text] = !effIsGit
-            ? ["folder", t("projectHome.localFolder")]
-            : !isWt
-              ? ["git-branch", currentBranch]
-              : existingWt
-                ? ["folder-git", t("projectHome.existingWorktreeReadout")]
-                : ["git-branch", t("projectHome.existingBranchReadout")];
+          const [icon, text] = existingWt
+            ? ["folder-git", t("projectHome.existingWorktreeReadout")]
+            : ["git-branch", t("projectHome.existingBranchReadout")];
           return h_flex()
             .id("ph-slot-branch")
             .flex_1()
@@ -1410,8 +1465,7 @@ export default class KeepProjectHome extends View {
             .items_center()
             .tooltip(text)
             .child(svg(I(icon)).size(UI.icon).flex_none().text_color(c.dim))
-            .child(flexTruncateText(text, { size: UI.fsControl, color: isOnline ? c.muted : c.disabled, flex: false }))
-            .when(effIsGit && !isWt && binding.dirty, (el) => el.child(dirtyDot("ph-dirty-dot")));
+            .child(flexTruncateText(text, { size: UI.fsControl, color: isOnline ? c.muted : c.disabled, flex: false }));
         }
 
         const baseTrigger = zedInteractive(
@@ -1656,8 +1710,7 @@ export default class KeepProjectHome extends View {
                       }
                     )
                   )
-                  // Local mode names the checkout in the launcher; Worktree mode has the base there.
-                  .when(isWt, (el) =>
+                  .when(effIsGit, (el) =>
                     el.child(
                       h_flex()
                         .id("ph-checkout-branch")
@@ -1669,7 +1722,7 @@ export default class KeepProjectHome extends View {
                         .tooltip(currentBranch)
                         .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim))
                         .child(flexTruncateText(currentBranch, { size: UI.fsSub, color: c.muted, flex: false }))
-                        .when(binding.dirty, (e2) => e2.child(dirtyDot("ph-checkout-dirty-dot")))
+                        .when(binding.dirty, (e2) => e2.child(modifiedPill(c, "ph-modified")))
                     )
                   )
                   .when(effIsGit && Number(binding.aheadCount) > 0, (el) =>
@@ -2026,6 +2079,7 @@ export default class KeepProjectHome extends View {
           );
         }
       }
+      if (threadOrder.length > 0) this.keepTimesCurrent(cx);
       if (this.threadCursor && !threadOrder.includes(this.threadCursor)) this.threadCursor = null;
       if (threadOrder.length === 0) {
         const hint = !isOnline
@@ -2179,15 +2233,16 @@ export default class KeepProjectHome extends View {
       ).child(
         zedScrollRegion(
           v_flex()
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h(0)
             .px(stackLaunch ? 12 : 20)
             .pb(24)
             .items_center()
-            .overflow_y_scrollbar()
             .children(page),
           "ph-page",
           this.pageScroll,
-          { trackScroll: true }
+          { trackScroll: true, bar: "fill" }
         )
       );
     }, this._scope);

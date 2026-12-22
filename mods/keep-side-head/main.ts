@@ -6,13 +6,7 @@ import {
   UI,
   t,
   getSettings,
-  getState,
-  lookupSessionView,
-  nextWaitingThread,
-  openNextWaitingThread,
-  resolveSessionAttentionTone,
   stepThread,
-  zedPill,
   toggleLeftSidebar,
   getSideAnim,
   isSidebarHidden,
@@ -20,8 +14,8 @@ import {
   buildShortcutMap,
   zedIconBtn,
   createViewScope,
-  estimateTextW,
   frameShared,
+  renderNextWaitingPill,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -50,10 +44,6 @@ export default class KeepSideHead extends View {
       const quiet = Boolean(getSettings().uxQuietChrome);
       const sideOut = getSideAnim() !== "open";
       const padL = titlebarLeftPadding();
-      const { waiting, target } = nextWaitingThread();
-      const waitingTone = target
-        ? resolveSessionAttentionTone(lookupSessionView(getState().sessions, target), { includeUnread: false })
-        : null;
       const shortcut = buildShortcutMap();
       const toggleKey = shortcut("keep-header.toggle_sidebar");
       const prevKey = shortcut("keep-header.prev_thread");
@@ -61,12 +51,10 @@ export default class KeepSideHead extends View {
       const toggleTip = toggleKey ? `${t("sideHead.toggleSidebar")} (${toggleKey})` : t("sideHead.toggleSidebar");
       const prevTip = prevKey ? `${t("sideHead.prevThread")} (${prevKey})` : t("sideHead.prevThread");
       const nextTip = nextKey ? `${t("sideHead.nextThread")} (${nextKey})` : t("sideHead.nextThread");
-      const waitingKey = shortcut("keep-header.next_waiting");
-      const waitingLabel = t("sideHead.nextWaiting", { n: waiting });
-      const waitingTip = waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip");
       // The three buttons, their gaps and the pill's own icon and padding.
       const waitingRoom =
         (Number(frameShared("keep.sideW")) || 312) - padL - UI.inset - (UI.iconBtn * 3 + 14) - (UI.iconSm + 18);
+      const waitingPill = sideOut ? null : renderNextWaitingPill(c, { id: "side-next-waiting", room: waitingRoom });
 
       return h_flex()
         .size_full()
@@ -115,19 +103,7 @@ export default class KeepSideHead extends View {
               })
             )
         )
-        .when(Boolean(target) && !sideOut, (el) =>
-          el.child(div().flex_1()).child(
-            zedPill(c, {
-              id: "side-next-waiting",
-              icon: "arrow-down",
-              label: estimateTextW(waitingLabel, UI.fsSub) * 1.03 <= waitingRoom ? waitingLabel : `${waiting}`,
-              tone: waitingTone ?? "blocked",
-              fontWeight: "semibold",
-              tooltip: waitingTip,
-              onClick: () => openNextWaitingThread(),
-            })
-          )
-        );
+        .when(waitingPill !== null, (el) => el.child(div().flex_1()).child(waitingPill!));
     }, this._scope);
   }
 }

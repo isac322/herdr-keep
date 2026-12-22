@@ -168,6 +168,7 @@ import {
   ATTENTION_PILL,
   machineIcon,
   fairTextWidth,
+  codeLineH,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -334,6 +335,7 @@ export {
   ATTENTION_PILL,
   machineIcon,
   fairTextWidth,
+  codeLineH,
   definePrimitive,
   createAction,
   createToggle,
@@ -874,7 +876,7 @@ export function openHandoffPopup(
     pressState,
     fromShortcut,
     mod: "keep-handoff",
-    width: 268,
+    width: 304,
     side: "above",
     props,
   });
@@ -1578,9 +1580,18 @@ export function renderAgentMenu(
   const list = v_flex()
     .w_full()
     .flex_none()
-    .when(rows.length * UI.listRowH > room, (el) => el.h(room).overflow_hidden().overflow_y_scrollbar())
+    .when(rows.length * UI.listRowH > room, (el) => el.h(room))
     .children(rows);
-  return zedMenuList([zedScrollRegion(list, scrollId, scroll, { trackScroll: true }), zedMenuSep(c), shell]);
+  return zedMenuList([
+    zedScrollRegion(list, scrollId, scroll, { trackScroll: true, bar: "fit" }),
+    zedMenuSep(c),
+    shell,
+  ]);
+}
+
+/** Beside a checkout with uncommitted changes, in both launchers: a Local thread shares them. */
+export function modifiedPill(c: ThemePalette, id: string): Element {
+  return zedPill(c, { id, label: t("projectHome.modified"), size: "xs", tooltip: t("projectHome.dirtyFiles") });
 }
 
 /** A folder with the home directory written as `~`. */
@@ -2284,13 +2295,13 @@ export function resolveVerifiedFaviconPath(
   return resolveVerifiedFaviconInfo(faviconPath, machine)?.path ?? null;
 }
 
-const _plateColorCache = new Map<string, { plateBg: Color; plateBorder: Color; ink: Color }>();
+const _plateColorCache = new Map<string, { plateBg: Color; ink: Color }>();
 
 export function deriveProjectPlateColors(
   colorOverride: Color | null | undefined,
   seedHash: number,
   isDark: boolean
-): { plateBg: Color; plateBorder: Color; ink: Color } {
+): { plateBg: Color; ink: Color } {
   const clean = colorOverride ? String(colorOverride).trim().toLowerCase() : "";
   const curatedIdx = (seedHash >>> 0) % CURATED_PROJECT_HUES.length;
   const cacheKey = `${isDark ? 1 : 0}|${clean}|${curatedIdx}`;
@@ -2301,13 +2312,11 @@ export function deriveProjectPlateColors(
   const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[curatedIdx];
   const res = isDark
     ? {
-        plateBg: oklchToHexSafe(0.27, 0.045, hue),
-        plateBorder: oklchToHexSafe(0.41, 0.065, hue),
+        plateBg: oklchToHexSafe(0.31, 0.055, hue),
         ink: oklchToHexSafe(0.88, 0.11, hue),
       }
     : {
-        plateBg: oklchToHexSafe(0.935, 0.02, hue),
-        plateBorder: oklchToHexSafe(0.82, 0.045, hue),
+        plateBg: oklchToHexSafe(0.895, 0.042, hue),
         ink: oklchToHexSafe(0.39, 0.14, hue),
       };
   if (_plateColorCache.size >= 512) _plateColorCache.clear();
@@ -2366,8 +2375,6 @@ export function renderProjectIcon(
       .flex_none()
       .rounded(r)
       .bg(plate.plateBg)
-      .border_1()
-      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
@@ -2396,10 +2403,6 @@ export function renderProjectIcon(
               ? pal.raised
               : "#181d27"
             : pal.raised;
-      const plateBorder: Color =
-        !pal.isDark && (verifiedFav.plateMode === "dark-plate" || verifiedFav.plateMode === "mid-plate")
-          ? "#2a3244"
-          : pal.floatEdge;
       const pad = size >= 20 ? 2 : 1;
       const innerSz = Math.max(10, size - pad * 2);
       el = div()
@@ -2408,8 +2411,6 @@ export function renderProjectIcon(
         .flex_none()
         .rounded(r)
         .bg(plateBg)
-        .border_1()
-        .border_color(plateBorder)
         .overflow_hidden()
         .flex()
         .items_center()
@@ -2426,8 +2427,6 @@ export function renderProjectIcon(
       .flex_none()
       .rounded(r)
       .bg(plate.plateBg)
-      .border_1()
-      .border_color(plate.plateBorder)
       .flex()
       .items_center()
       .justify_center()
@@ -2446,6 +2445,41 @@ for (const [chars, em] of [
   ["mwMW", 0.85],
 ] as const) {
   for (const chr of chars) NARROW_WIDTHS[chr] = em;
+}
+
+/** A thread's state at the right of its row: icon, then label, wherever threads are listed. */
+export function renderThreadStatus(
+  c: ThemePalette,
+  {
+    id = null,
+    icon,
+    color,
+    label = null,
+    labelColor = color,
+    tooltip = null,
+  }: {
+    /** Required with `tooltip`. */
+    id?: string | null;
+    icon: string;
+    color: Color;
+    label?: string | null;
+    labelColor?: Color;
+    tooltip?: string | null;
+  }
+): Element {
+  let iconEl = svg(I(icon)).size(UI.iconXs).flex_none().text_color(color);
+  if (icon === "spinner") iconEl = iconEl.spin(900);
+  let el = h_flex().h(20).flex_none().gap(4).items_center().child(iconEl);
+  if (id && tooltip) el = el.id(id).tooltip(tooltip);
+  if (!label) return el;
+  return el.child(
+    div().text_size(UI.fsMeta).line_height(UI.metaLine).font_medium().text_color(labelColor).child(label)
+  );
+}
+
+/** How long a thread has been working, as every list says it. */
+export function workingLabel(workingSince: number | null | undefined, now: number): string {
+  return workingSince ? formatDurationCompact(Math.max(0, now - workingSince)) : t("badge.shortWork");
 }
 
 /** Estimated width of one line of text, within about 3% for Latin text; a full em for CJK. The host measures none. */
@@ -9384,6 +9418,14 @@ export interface FormattedSnoozePresetItem {
   minuteKey: number;
 }
 
+/** When a snooze ends, as the presets show it: the time today, the weekday and time otherwise. */
+export function formatSnoozeEnd(until: number, nowMs = Date.now(), fmt = "relative"): string {
+  const target = new Date(until);
+  const time = formatTimeClock(until, fmt);
+  if (target.toDateString() === new Date(nowMs).toDateString()) return time;
+  return t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time });
+}
+
 export function formatSnoozePresetItem(
   preset: SnoozePreset,
   nowMs = Date.now(),
@@ -9396,7 +9438,6 @@ export function formatSnoozePresetItem(
   const dayStartNow = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const dayStartTarget = new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime();
   const dayDiff = Math.round((dayStartTarget - dayStartNow) / 86400000);
-  const timeStr = formatTimeClock(until, fmt);
 
   let label = "";
   if (preset.kind === "after") {
@@ -9424,9 +9465,7 @@ export function formatSnoozePresetItem(
     label = t(`snooze.day${target.getDay()}`);
   }
 
-  const sub =
-    dayDiff === 0 ? timeStr : t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time: timeStr });
-  return { preset, until, label, sub, minuteKey: Math.floor(until / 60000) };
+  return { preset, until, label, sub: formatSnoozeEnd(until, nowMs, fmt), minuteKey: Math.floor(until / 60000) };
 }
 
 export function buildSnoozePresetOptions(
@@ -13403,6 +13442,64 @@ export function resolveCleanupRule(settings: KeepSettings | null | undefined, pr
   return { ...base, ...ov, mode: "custom" };
 }
 
+const WORKTREE_NOTE_KEYS: Record<string, string> = {
+  never: "confirm.worktreeNever",
+  "tracked-changes": "confirm.worktreeTracked",
+  "uncommitted-changes": "confirm.worktreeUncommitted",
+  "any-local-files": "confirm.worktreeAnyFile",
+};
+
+/**
+ * What a delete of these threads does to their Git worktrees, or null when it removes none. It follows
+ * the daemon: the project's rule decides, and a worktree another thread uses stays.
+ */
+export function worktreeDeleteNote(tabIds: string[]): { text: string; danger: boolean } | null {
+  const st = getState();
+  const deleted = new Set(tabIds.flatMap((id) => [id, lookupSessionView(st.sessions, id)?.id || id]));
+  const allSpaces = spaces();
+  const folderOf = (m: SessionView, sp: SpaceInfo | undefined): string => m.snapshot?.cwd || sp?.folder || "";
+  const removed = new Set<string>();
+  let level = Infinity;
+  const levels = Object.keys(WORKTREE_NOTE_KEYS);
+  for (const tabId of tabIds) {
+    const m = lookupSessionView(st.sessions, tabId);
+    const space = allSpaces.find((sp) => sp.id === m?.spaceId || sp.tabs?.some((tb) => tb.id === tabId));
+    if (!m) continue;
+    const machine = m.machine ?? m.snapshot?.machine ?? space?.machine ?? null;
+    const cwd = folderOf(m, space);
+    const git = st.gitCache[locKey(machine, cwd)] ?? (machine == null ? st.gitCache[cwd] : null);
+    if (!git?.isWorktree || !git.root) continue;
+    const settings = getMachineSettings(machine);
+    const mainRoot = git.commonDir?.endsWith("/.git") ? git.commonDir.slice(0, -5) : null;
+    const keys = [cwd, git.root, mainRoot, space?.folder].map((folder) =>
+      folder ? projectOverrideKeyForProject({ folder, machine }) : ""
+    );
+    const rule = resolveCleanupRule(settings, keys.find((key) => settings.projectCleanupOverrides?.[key]) || "");
+    if (rule.mode !== "custom" || !rule.worktreeOnDelete) continue;
+    const root = canonicalComparePath(git.root, machine);
+    const inside = (folder: string | null | undefined): boolean => {
+      const path = canonicalComparePath(folder, machine);
+      return path === root || path.startsWith(`${root}/`);
+    };
+    const shared =
+      allSpaces.some(
+        (sp) => (sp.machine ?? null) === machine && inside(sp.folder) && sp.tabs?.some((tb) => !deleted.has(tb.id))
+      ) ||
+      Object.values(st.sessions).some(
+        (other) =>
+          !deleted.has(other.id) &&
+          (other.machine ?? other.snapshot?.machine ?? null) === machine &&
+          inside(other.snapshot?.cwd)
+      );
+    if (shared) continue;
+    removed.add(locKey(machine, root));
+    const at = levels.indexOf(rule.worktreeKeepWhen || "uncommitted-changes");
+    level = Math.min(level, at < 0 ? 0 : at);
+  }
+  if (!removed.size) return null;
+  return { text: t(WORKTREE_NOTE_KEYS[levels[level]], { n: removed.size }), danger: level === 0 };
+}
+
 export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined): boolean {
   if (!rule || rule.mode !== "custom") return false;
   return Boolean(rule.worktreeOnMerge || rule.worktreeSettledAfterDays != null || rule.worktreeUnchanged);
@@ -14246,6 +14343,7 @@ export async function deleteThread(
     openConfirmDialog({
       title: t("confirm.deleteTitle"),
       message: t("archive.deleteOneMessage", { title }),
+      note: worktreeDeleteNote([tabId]),
       confirmLabel: t("common.delete"),
       destructive: true,
       action: { type: "delete", tabId },
@@ -14401,6 +14499,30 @@ export function openNextWaitingThread(): void {
     if (!order?.all.includes(target)) setUi({ projectFilter: null });
   }
   selectThread(target);
+}
+
+/** The button that opens the next waiting thread, or null when none waits elsewhere. It names what
+ *  it counts if the words fit in `room`. */
+export function renderNextWaitingPill(
+  c: ThemePalette,
+  { id, room = 0 }: { id: string; room?: number }
+): Element | null {
+  const { waiting, target } = nextWaitingThread();
+  if (!target) return null;
+  const label = t("sideHead.nextWaiting", { n: waiting });
+  const key = buildShortcutMap()("keep-header.next_waiting");
+  const tip = t("sideHead.nextWaitingTip");
+  return zedPill(c, {
+    id,
+    icon: "arrow-down",
+    label: estimateTextW(label, UI.fsSub) * 1.03 <= room ? label : `${waiting}`,
+    tone:
+      resolveSessionAttentionTone(lookupSessionView(getState().sessions, target), { includeUnread: false }) ??
+      "blocked",
+    fontWeight: "semibold",
+    tooltip: key ? `${tip} (${key})` : tip,
+    onClick: () => openNextWaitingThread(),
+  });
 }
 
 /** The current thread's top tabs in header order: main terminal, sub-threads, files, split files. */
