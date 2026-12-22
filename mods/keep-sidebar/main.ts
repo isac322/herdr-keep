@@ -148,11 +148,25 @@ const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 const COMPACT_ROW_H = 42;
 const SINGLE_PROJECT_ROW_H = 38;
 const PROJECT_ROW_H = 58;
-const CARD_TITLE_LINES = 2;
 const CARD_PADDING = 8;
-const META_H = 24;
-const ROW_GAP = 4;
+const CARD_LINE_GAP = 2;
+/** Rail, side padding and icon column: what a card's text column gives up of the sidebar's width. */
+const CARD_TEXT_INSET = 58;
+// Full cards keep one order at every width; the width only decides how many lines they take.
+// Widths are for the default 13px UI font and scale with it.
+type CardTier = "narrow" | "medium" | "wide";
+const CARD_NARROW_BELOW = 300;
+const CARD_WIDE_FROM = 400;
+/** A tier is left this far past the width it was entered at, so a drag along a boundary holds still. */
+const CARD_TIER_SLACK = 10;
 const MOON_SLOT_W = 15;
+
+/** Estimated width of one line of metadata: full em for CJK, a little over half for the rest. */
+function metaTextW(text: string): number {
+  let em = 0;
+  for (const chr of text) em += chr >= "\u1100" ? 1 : 0.55;
+  return em * UI.fsMeta;
+}
 
 /** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
 interface SidebarMove extends SidebarMovePlan {
@@ -340,6 +354,8 @@ export default class KeepSidebar extends View {
   _shelfBodyH!: Record<string, number>;
   private previousTopHeight = 0;
   private previousShelfHeight = 0;
+  private previousCardHeight = 0;
+  private _cardTier: CardTier = "medium";
   _shelfBatchMs!: number;
   _shelfBatchUntil!: number;
   _scrollEdgeState!: Record<string, { top: boolean; bottom: boolean }>;
@@ -902,8 +918,35 @@ export default class KeepSidebar extends View {
     return Math.max(19, Math.ceil(UI.fsBody * 1.46));
   }
 
+  private cardTierAt(viewW: number): CardTier {
+    if (!(viewW > 0)) return "medium";
+    const w = (viewW * 13) / UI.fsBody;
+    const narrowBelow = CARD_NARROW_BELOW + (this._cardTier === "narrow" ? CARD_TIER_SLACK : 0);
+    const wideFrom = CARD_WIDE_FROM - (this._cardTier === "wide" ? CARD_TIER_SLACK : 0);
+    return w < narrowBelow ? "narrow" : w >= wideFrom ? "wide" : "medium";
+  }
+
+  private get cardTier(): CardTier {
+    this._cardTier = this.cardTierAt(this.viewW);
+    return this._cardTier;
+  }
+
+  private get cardTitleLines(): number {
+    return this.cardTier === "wide" ? 1 : 2;
+  }
+
+  private get cardMetaH(): number {
+    return Math.max(18, Math.ceil(UI.fsMeta * 1.6));
+  }
+
   private get cardHeight(): number {
-    return CARD_PADDING * 2 + this.titleLineHeight * CARD_TITLE_LINES + ROW_GAP + META_H;
+    const metaLines = this.cardTier === "narrow" ? 3 : 2;
+    return (
+      CARD_PADDING * 2 +
+      (this.cardMetaH * metaLines + 2) +
+      this.titleLineHeight * this.cardTitleLines +
+      CARD_LINE_GAP * 2
+    );
   }
 
   rowHeight(s: KeepSettings, pinned = false): number {
@@ -1517,14 +1560,16 @@ export default class KeepSidebar extends View {
     inert: boolean,
     recessive: boolean,
     idPrefix: string,
-    dormantSlot: Element | null = null
+    /** Status and hover actions of a snoozed or settled card, which differ from an active thread's. */
+    dormantSlot: { status: Element | null; actions: Element | null } | null = null
   ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
     const isRecessive = recessive && !isSel && !isHov;
     const rowH = this.cardHeight;
-    const titleH = this.titleLineHeight * CARD_TITLE_LINES;
-    const compactActions = isHov && this.viewW > 0 && this.viewW < 300;
+    const tier = this.cardTier;
+    const metaH = this.cardMetaH;
+    const titleH = this.titleLineHeight * this.cardTitleLines;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
     // Only show diff totals when the counts describe a single tracked PR.
@@ -1538,10 +1583,15 @@ export default class KeepSidebar extends View {
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
-    const hostBadge = item.machine ? zedPill(c, { label: item.machine, size: "xs" }) : null;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
-    const rightSlot =
-      dormantSlot ?? this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, compactActions, innerId);
+    const status = dormantSlot
+      ? dormantSlot.status
+      : this.rowStatus(c, item, now, age, inAttn, inert, isRecessive, isHov && tier === "narrow", innerId);
+    const hoverActions = !isHov
+      ? null
+      : dormantSlot
+        ? dormantSlot.actions
+        : this.activeActions(c, item, idPrefix, innerId);
     const hasDiff = diffAdds > 0 || diffDels > 0;
     if (!dormantSlot && !isHov && !inert && getQaFrameCollector()) {
       // Register hover-revealed row actions for QA bridge revealHover without altering GPUI unhovered badges.
@@ -1568,7 +1618,6 @@ export default class KeepSidebar extends View {
           )
       : null;
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
-
     const activeHandoff = getActiveHandoffForTab(item.tabId);
     const hasActiveHandoff = Boolean(activeHandoff && !["completed", "cancelled"].includes(activeHandoff.status));
     const handedOffTarget = item.settled
@@ -1579,7 +1628,8 @@ export default class KeepSidebar extends View {
       .id(innerId(`ra-title-${item.tabId}`))
       .flex_none()
       .w_full()
-      .whitespace_normal()
+      .when(tier === "wide", (el) => el.truncate())
+      .when(tier !== "wide", (el) => el.whitespace_normal())
       .line_height(`${this.titleLineHeight}px`)
       .text_size(UI.fsBody)
       .when(isSel || inAttn, (el) => el.font_semibold())
@@ -1588,6 +1638,128 @@ export default class KeepSidebar extends View {
       .child(item.title);
     const font = item.promotedBranchTitle && hostCodeFont().family;
     if (font) title.font_family(font);
+    const branchPrEl =
+      !leadVis && pr
+        ? div()
+            .id(innerId(`ra-bpr-${item.tabId}`))
+            .flex_none()
+            .text_size(UI.fsMeta)
+            // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
+            .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
+            .when(!branchPrOwnershipKnown, (d) =>
+              d
+                .font_medium()
+                .text_color(prVisual(c, pr).color)
+                .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
+            )
+            .child(`#${pr.number}`)
+        : null;
+    const prEl = dormantSlot ? null : (leadPrEl ?? branchPrEl);
+    const prText = leadVis
+      ? `${leadVis.label}${tracked.length > 1 ? ` +${tracked.length - 1}` : ""}`
+      : pr
+        ? `#${pr.number}`
+        : "";
+    let subText = "";
+    let subDot = c.dim;
+    const ch = item.children;
+    if ((ch?.total || 0) > 0) {
+      const subParts = [t("sidebar.subCount", { n: ch.total })];
+      if ((ch.attention || 0) > 0) {
+        subParts.push(t("sidebar.subAttnTag", { n: ch.attention }));
+        subDot = c.blocked;
+      } else if ((ch.working || 0) > 0) {
+        subParts.push(t("sidebar.subWorkingTag", { n: ch.working }));
+        subDot = c.working;
+      } else if ((ch.failed || 0) > 0) {
+        subParts.push(t("sidebar.subFailedTag", { n: ch.failed }));
+        subDot = c.error;
+      }
+      subText = subParts.join(" · ");
+    }
+    const subEl = subText
+      ? h_flex()
+          .min_w(0)
+          .gap(4)
+          .items_center()
+          .child(div().w(5).h(5).rounded_full().flex_none().bg(subDot))
+          .child(flexTruncateText(subText, { size: UI.fsMeta, color: c.muted, flex: false }))
+      : null;
+
+    const textRoom = (this.viewW > 0 ? this.viewW : 312) - CARD_TEXT_INSET;
+    // A long machine name is cut before it pushes the project or the sub-threads off its line.
+    const machineEl =
+      item.machine && !item.isScratch
+        ? zedPill(c, {
+            id: innerId(`ra-host-${item.tabId}`),
+            label: item.machine,
+            size: "xs",
+            maxW: Math.round(textRoom * (tier === "narrow" && !subText ? 0.62 : 0.45)),
+            tooltip: item.machine,
+          })
+        : null;
+
+    // GPUI cannot shorten the middle of a text, so the branch is cut to the room the line leaves it.
+    const branch = item.promotedBranchTitle ? "" : item.branch || "";
+    const beside =
+      tier === "narrow" ? 0 : (subText ? metaTextW(subText) + 15 : 0) + (prEl ? metaTextW(prText) + 20 : 0);
+    const branchRoom = textRoom - beside - 16;
+    const diffText = !dormantSlot && hasDiff ? `+${diffAdds} −${diffDels}` : "";
+    // Line totals only take room the whole branch name leaves over; the PR tooltip always has them.
+    const showDiff =
+      tier !== "narrow" && Boolean(diffText) && metaTextW(branch) + metaTextW(diffText) + 6 <= branchRoom;
+    const diffEl = showDiff
+      ? h_flex()
+          .flex_none()
+          .gap(4)
+          .text_size(UI.fsMeta)
+          .child(div().text_color(c.diffAdd).child(`+${diffAdds}`))
+          .child(div().text_color(c.diffDel).child(`−${diffDels}`))
+      : null;
+    const branchChars = Math.max(8, Math.floor((branchRoom * branch.length) / Math.max(1, metaTextW(branch))));
+    const metaText = (text: string, color: Color) => flexTruncateText(text, { size: UI.fsMeta, color, flex: false });
+    const branchLine = h_flex()
+      .flex_1()
+      .min_w(0)
+      .overflow_hidden()
+      .gap(5)
+      .items_center()
+      .tooltip([projectLabel, item.branch, item.machineLabel].filter(Boolean).join(" · "))
+      .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
+        el.child(metaText(item.untitledSubLabel!, c.dim))
+      )
+      .when(Boolean(branch), (el) =>
+        el
+          .child(
+            svg(I(item.isWorktree ? "folder-git" : "git-branch"))
+              .size(12)
+              .flex_none()
+              .text_color(c.dim)
+          )
+          .child(metaText(middleTruncate(branch, branchChars), c.dim))
+      )
+      .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
+        el
+          .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
+          .child(metaText(item.machineLabel, c.dim))
+      )
+      .when(Boolean(handedOffTarget), (el) => el.child(metaText(`→ @${handedOffTarget}`, c.accentText)));
+    const line = (h: number, children: Array<Element | null>) =>
+      h_flex()
+        .h(h)
+        .flex_none()
+        .gap(6)
+        .items_center()
+        .children(children.filter((el) => el !== null));
+    const leading = (children: Array<Element | null>) =>
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .overflow_hidden()
+        .gap(6)
+        .items_center()
+        .children(children.filter((el) => el !== null));
+
     const rowEl = zedRailRow(c, {
       id: `${idPrefix}${item.tabId}`,
       railW: 3,
@@ -1595,7 +1767,6 @@ export default class KeepSidebar extends View {
       px: 12,
       py: CARD_PADDING,
       col: true,
-      gap: ROW_GAP,
       railColor,
       bg,
       hoverBg: isSel ? c.selected : c.hover,
@@ -1634,142 +1805,59 @@ export default class KeepSidebar extends View {
           },
       children: [
         h_flex()
-          .h(titleH)
-          .flex_none()
+          .w_full()
+          .items_start()
           .gap(9)
           .child(
-            renderProjectIcon(projectLabel, {
-              isScratch: item.isScratch,
-              size: 22,
-              c,
-              showFavicons: s.showRepoFavicons !== false,
-              opacity: isRecessive ? 0.72 : 1,
-              color: item.projectColor,
-              faviconPath: item.projectFavicon,
-              faviconMachine: item.projectFaviconMachine,
-              icon: item.projectIcon,
-              seed: item.projectSeed || item.projectKey,
-            }).tooltip(projectLabel)
+            v_flex()
+              .w(22)
+              .flex_none()
+              .items_center()
+              .gap(7)
+              .child(
+                renderProjectIcon(projectLabel, {
+                  isScratch: item.isScratch,
+                  size: 22,
+                  c,
+                  showFavicons: s.showRepoFavicons !== false,
+                  opacity: isRecessive ? 0.72 : 1,
+                  color: item.projectColor,
+                  faviconPath: item.projectFavicon,
+                  faviconMachine: item.projectFaviconMachine,
+                  icon: item.projectIcon,
+                  seed: item.projectSeed || item.projectKey,
+                }).tooltip(projectLabel)
+              )
+              .child(renderAgentIcon(item.agent, 14, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
           )
           .child(
             v_flex()
               .flex_1()
               .min_w(0)
-              .h(titleH)
-              .justify_center()
-              .tooltip(item.title)
-              .child(div().w_full().flex_none().max_h(titleH).overflow_hidden().child(title))
+              .child(
+                line(metaH + 2, [
+                  leading([
+                    item.pinned ? svg(I("pin")).size(11).flex_none().text_color(c.muted) : null,
+                    metaText(projectLabel, c.muted),
+                    tier === "narrow" ? null : machineEl,
+                  ]),
+                  hoverActions,
+                  status,
+                ])
+              )
+              .child(
+                div()
+                  .w_full()
+                  .flex_none()
+                  .my(CARD_LINE_GAP)
+                  .max_h(titleH)
+                  .overflow_hidden()
+                  .tooltip(item.title)
+                  .child(title)
+              )
+              .child(line(metaH, tier === "narrow" ? [branchLine] : [branchLine, subEl, diffEl, prEl]))
+              .when(tier === "narrow", (el) => el.child(line(metaH, [leading([machineEl, subEl]), diffEl, prEl])))
           ),
-        h_flex()
-          .h(META_H)
-          .flex_none()
-          .pl(compactActions ? 0 : 31)
-          .items_center()
-          .gap(5)
-          .when(item.pinned && !isHov, (el) => el.child(svg(I("pin")).size(11).flex_none().text_color(c.muted)))
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .overflow_hidden()
-              .gap(5)
-              .items_center()
-              .tooltip([projectLabel, item.branch, item.machineLabel].filter(Boolean).join(" · "))
-              .child(flexTruncateText(projectLabel, { size: UI.fsMeta, color: c.muted, flex: false }))
-              .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
-                el.child(flexTruncateText(item.untitledSubLabel!, { size: UI.fsMeta, color: c.dim, flex: false }))
-              )
-              .when(!item.promotedBranchTitle && Boolean(item.branch), (el) =>
-                el
-                  .child(
-                    svg(I(item.isWorktree ? "folder-git" : "git-branch"))
-                      .size(12)
-                      .flex_none()
-                      .text_color(c.dim)
-                  )
-                  .child(
-                    flexTruncateText(middleTruncate(item.branch, 24), {
-                      size: UI.fsMeta,
-                      color: c.dim,
-                      flex: false,
-                    })
-                  )
-              )
-              .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
-                el
-                  .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
-                  .child(flexTruncateText(item.machineLabel, { size: UI.fsMeta, color: c.dim, flex: false }))
-              )
-              .when(Boolean(handedOffTarget), (el) =>
-                el.child(
-                  flexTruncateText(`→ @${handedOffTarget}`, {
-                    size: UI.fsMeta,
-                    color: c.accentText,
-                    flex: false,
-                  })
-                )
-              )
-              .when((item.children?.total || 0) > 0, (el) => {
-                const ch = item.children;
-                const parts = [t("sidebar.subCount", { n: ch.total })];
-                let dotCol = c.dim;
-                if ((ch.attention || 0) > 0) {
-                  parts.push(t("sidebar.subAttnTag", { n: ch.attention }));
-                  dotCol = c.blocked;
-                } else if ((ch.working || 0) > 0) {
-                  parts.push(t("sidebar.subWorkingTag", { n: ch.working }));
-                  dotCol = c.working;
-                } else if ((ch.failed || 0) > 0) {
-                  parts.push(t("sidebar.subFailedTag", { n: ch.failed }));
-                  dotCol = c.error;
-                }
-                return el
-                  .child(div().w(5).h(5).rounded_full().flex_none().bg(dotCol))
-                  .child(flexTruncateText(parts.join(" · "), { size: UI.fsMeta, color: c.muted, flex: false }));
-              })
-          )
-          .when(!isHov && !dormantSlot && Boolean(leadVis || pr), (row) =>
-            row.child(
-              h_flex()
-                .flex_none()
-                .gap(6)
-                .items_center()
-                .when(hasDiff && !item.badge && this.viewW >= 340, (el) =>
-                  el.child(
-                    h_flex()
-                      .gap(4)
-                      .text_size(UI.fsMeta)
-                      .child(div().text_color(c.diffAdd).child(`+${diffAdds}`))
-                      .child(div().text_color(c.diffDel).child(`−${diffDels}`))
-                  )
-                )
-                .children(leadPrEl ? [leadPrEl] : [])
-                .when(!leadVis && Boolean(pr), (el) =>
-                  el.child(
-                    div()
-                      .id(innerId(`ra-bpr-${item.tabId}`))
-                      .text_size(UI.fsMeta)
-                      // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
-                      .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
-                      .when(!branchPrOwnershipKnown, (d) =>
-                        d
-                          .font_medium()
-                          .text_color(prVisual(c, pr).color)
-                          .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
-                      )
-                      .child(`#${pr.number}`)
-                  )
-                )
-            )
-          )
-          .when(Boolean(hostBadge) && !isHov && !item.isScratch, (el) => el.child(hostBadge!))
-          .when(!compactActions || !item.badge, (el) =>
-            el.child(renderAgentIcon(item.agent, 13, { c, opacity: isRecessive ? 0.72 : 1 }).tooltip(item.agent.name))
-          )
-          .when((dormantSlot !== null || !isHov || Boolean(item.badge) || inAttn) && Boolean(rightSlot), (el) =>
-            el.child(rightSlot!)
-          )
-          .when(!dormantSlot && isHov, (el) => el.child(this.activeActions(c, item, idPrefix, innerId))),
       ],
     });
     if (!hasActiveHandoff || !activeHandoff) return rowEl;
@@ -1910,6 +1998,7 @@ export default class KeepSidebar extends View {
   ): Element {
     const recessive = mode === "working";
     const compactShelf = onShelf && s.uxCompactShelfRows !== false;
+    const fullShelf = onShelf && !compactShelf;
     const innerId = (suffix: string) => (idPrefix === "th-item-" ? suffix : `${idPrefix}${suffix}`);
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1997,7 +2086,7 @@ export default class KeepSidebar extends View {
         .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim));
     };
     const tightHover = isHov && this.viewW > 0 && this.viewW < 300;
-    if (isHov && !keepStatus) {
+    if (isHov && !keepStatus && !fullShelf) {
       rightSlot = buildSlimHoverSlot();
     } else if (!dormant) {
       rightSlot = this.rowStatus(
@@ -2048,8 +2137,11 @@ export default class KeepSidebar extends View {
       rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
     }
 
-    if (onShelf && s.uxCompactShelfRows === false) {
-      return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, rightSlot);
+    if (fullShelf) {
+      return this.fullCard(c, item, s, activeTabId, false, now, inert, true, idPrefix, {
+        status: rightSlot,
+        actions: isHov ? buildSlimHoverSlot() : null,
+      });
     }
     const rowH = onShelf ? this.shelfRowHeight(s) : this.rowHeight(s);
     const multiline = rowH === PROJECT_ROW_H;
@@ -2872,9 +2964,14 @@ export default class KeepSidebar extends View {
       const rowH = this.rowHeight(s);
       const shelfRowH = this.shelfRowHeight(s);
       // Density changes replace slot geometry, not the order of the threads.
-      if (this.previousTopHeight !== rowH || this.previousShelfHeight !== shelfRowH) {
+      if (
+        this.previousTopHeight !== rowH ||
+        this.previousShelfHeight !== shelfRowH ||
+        this.previousCardHeight !== this.cardHeight
+      ) {
         this.clearFlips();
         this.previousTopHeight = rowH;
+        this.previousCardHeight = this.cardHeight;
         if (this.previousShelfHeight !== shelfRowH) {
           this.previousShelfHeight = shelfRowH;
           this._shelfBodyH = {};
@@ -3963,7 +4060,11 @@ export default class KeepSidebar extends View {
             if (nextW > 0 && (prevSideW === 0 || Math.abs(nextW - prevSideW) >= 16)) {
               setShared("keep.sideW", nextW);
             }
-            if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
+            if (
+              Math.abs(nextH - (this.viewH || 0)) >= 8 ||
+              Math.abs(nextW - (this.viewW || 0)) >= 8 ||
+              this.cardTierAt(nextW) !== this._cardTier
+            ) {
               this.viewH = nextH;
               this.viewW = nextW;
               c2?.notify?.();
