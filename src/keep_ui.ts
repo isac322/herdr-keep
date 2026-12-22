@@ -845,6 +845,19 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
   };
 }
 
+/** Open dialogs and popups by mod name, so thread navigation keys leave the threads behind them alone. */
+export const OPEN_DIALOGS_KEY = "keep.openDialogs";
+
+function trackOpenDialog(scope: ViewScope, modName: string, overlay: string): void {
+  setShared(OPEN_DIALOGS_KEY, { ...(shared(OPEN_DIALOGS_KEY) as Record<string, string> | null), [modName]: overlay });
+  scope.track(() => {
+    const open = { ...(shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) };
+    if (open[modName] !== overlay) return;
+    delete open[modName];
+    setShared(OPEN_DIALOGS_KEY, open);
+  });
+}
+
 /**
  * Manages timer binding, safe async spawn, closure-token delayed callbacks, and teardown for a view.
  */
@@ -1000,6 +1013,9 @@ export function createViewScope(
     ) {
       startQaSessionLoad(qaSlot);
     }
+  }
+  if (opts?.overlay && opts.modName && opts.modName !== "keep-toast" && !checking()) {
+    trackOpenDialog(scope, opts.modName, opts.overlay);
   }
   return scope;
 }

@@ -283,6 +283,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         "keep-header.rename_thread",
         "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread"
       );
+      // Keys agents rely on must reach the terminal instead of Herdr's own pane and agent commands.
+      for (const key of ["alt-l", "alt-up", "alt-down"]) assert.equal(keysLinux["layout:keep"][key], "terminal");
+      const keysWindows = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.windows.json"), "utf8"));
+      assert.deepEqual(keysWindows, keysLinux, "Windows and Linux share one keymap");
 
       // F-33: typing a branch prefix only edits the name, never the base.
       host.wsMockActive = true;
