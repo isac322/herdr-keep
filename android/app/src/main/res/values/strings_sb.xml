@@ -25,6 +25,7 @@
     <string name="sb_no_matching_threads">No matching threads</string>
     <string name="sb_no_threads">No threads yet</string>
     <string name="sb_no_machine">No machine online</string>
+    <string name="sb_no_keep">No online machine is running Keep</string>
     <string name="sb_attention">NEEDS ATTENTION</string>
     <string name="sb_working">Working</string>
     <string name="sb_snoozed_shelf">Snoozed</string>

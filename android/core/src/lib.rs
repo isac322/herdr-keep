@@ -17,7 +17,7 @@ mod term;
 
 use std::sync::LazyLock;
 
-pub use machine::{AttachRequest, ConnectInfo, Machine, MachineConfig, MachineListener};
+pub use machine::{AttachRequest, ConnectInfo, KeepdInfo, Machine, MachineConfig, MachineListener};
 pub use term::{
     TermFrame, TermKey, TermLine, TermRun, TermTheme, TerminalListener, TerminalSession,
 };

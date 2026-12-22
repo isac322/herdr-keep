@@ -222,6 +222,8 @@ class Alerts(private val ctx: Context) {
                 .setSmallIcon(R.drawable.ic_stat_keep)
                 .setContentTitle(title)
                 .setContentText(listOfNotNull(s.agent, s.machineName).joinToString(" · "))
+                // Android would offer to open a machine name such as 10.0.0.2 as a link.
+                .setAllowSystemGeneratedContextualActions(false)
                 .setAutoCancel(true)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setContentIntent(WatchService.openIntent(ctx, s.key))

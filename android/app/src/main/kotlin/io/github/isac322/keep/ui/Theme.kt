@@ -1,5 +1,6 @@
 package io.github.isac322.keep.ui
 
+import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
@@ -20,6 +21,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.Session
 import io.github.isac322.keep.data.Settings
@@ -246,4 +248,10 @@ fun KeepTheme(settings: Settings, content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = K.scheme, shapes = keepShapes, typography = K.typography) {
         CompositionLocalProvider(LocalContentColor provides K.fg, content = content)
     }
+}
+
+/** Status and navigation bar icons that contrast with the theme. A full-screen dialog has a window of its own. */
+internal fun Window.matchSystemBars(light: Boolean) = WindowCompat.getInsetsController(this, decorView).run {
+    isAppearanceLightStatusBars = light
+    isAppearanceLightNavigationBars = light
 }

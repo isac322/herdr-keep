@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -25,12 +26,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import io.github.isac322.keep.R
 import io.github.isac322.keep.data.arr
 import io.github.isac322.keep.data.get
@@ -81,6 +84,9 @@ internal fun LicenseNotices(onClose: () -> Unit) {
     var open by rememberSaveable { mutableStateOf<Notice?>(null) }
     val back = { if (open == null) onClose() else open = null }
     Dialog(back, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        val light = K.isLight
+        SideEffect { window?.matchSystemBars(light) }
         Column(Modifier.fillMaxSize().background(K.canvas).windowInsetsPadding(WindowInsets.safeDrawing)) {
             val notice = open
             KeepPageHeader(stringResource(notice?.title ?: R.string.st_licenses), back)

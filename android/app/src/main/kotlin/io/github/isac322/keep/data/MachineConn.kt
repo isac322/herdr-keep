@@ -1,8 +1,10 @@
 package io.github.isac322.keep.data
 
+import android.os.SystemClock
 import android.util.Log
 import io.github.isac322.keep.core.ConnectInfo
 import io.github.isac322.keep.core.CoreException
+import io.github.isac322.keep.core.KeepdInfo
 import io.github.isac322.keep.core.Machine
 import io.github.isac322.keep.core.MachineConfig
 import io.github.isac322.keep.core.MachineListener
@@ -10,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -56,6 +60,19 @@ data class ConnSnapshot(
     val keepPeers: List<JsonObject> = emptyList(),
 )
 
+private const val KEEP_RETRY_MAX_MS = 30_000L
+private const val KEEP_IDLE_RETRY_MS = 5 * 60_000L
+
+/**
+ * How long to wait before looking for herdr-keepd again on a connected machine.
+ * One that was [seen] is probably restarting. A machine that never had it is only
+ * checked now and then, in case it gets installed.
+ */
+internal fun keepRetryDelayMs(attempt: Int, seen: Boolean, missing: Boolean): Long {
+    if (missing && !seen) return KEEP_IDLE_RETRY_MS
+    return (1_000L shl attempt.coerceAtMost(10)).coerceAtMost(if (seen && !missing) KEEP_RETRY_MAX_MS else KEEP_IDLE_RETRY_MS)
+}
+
 class MachineConn(
     val entry: MachineEntry,
     private val store: Store,
@@ -75,6 +92,8 @@ class MachineConn(
     private var keepSeq = HashMap<String, Long>()
     @Volatile private var wanted = false
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val keepWake = Channel<Unit>(Channel.CONFLATED)
+    private var keepSeen = false
     private val keyRetry = MutableStateFlow(0L)
 
     init {
@@ -108,7 +127,8 @@ class MachineConn(
     /**
      * After a network change or coming back to the foreground: an online
      * connection must answer quickly or it is dropped and redialed at once;
-     * an offline one skips its backoff.
+     * an offline one skips its backoff. The same goes for herdr-keepd on a live
+     * connection.
      */
     fun verify() {
         val m = machine
@@ -116,6 +136,7 @@ class MachineConn(
             if (_state.value.status != ConnStatus.KeyLocked && _state.value.status != ConnStatus.KeyUnavailable) kick()
             return
         }
+        if ((_state.value.status as? ConnStatus.Online)?.info?.keepd?.available == false) keepWake.trySend(Unit)
         scope.launch { m.ping(4_000u) }
     }
 
@@ -152,6 +173,7 @@ class MachineConn(
         while (wanted) {
             _state.update { it.copy(status = ConnStatus.Connecting) }
             val disconnected = Channel<String>(Channel.CONFLATED)
+            val keepClosed = Channel<String>(Channel.CONFLATED)
             val m = Machine(
                 MachineConfig(
                     host = entry.host,
@@ -160,7 +182,7 @@ class MachineConn(
                     pinnedHostKey = entry.pinnedHostKey,
                     clientVersion = io.github.isac322.keep.BuildConfig.VERSION_NAME,
                 ),
-                Listener(disconnected),
+                Listener(disconnected, keepClosed),
             )
             try {
                 val legacy = withContext(Dispatchers.IO) {
@@ -178,9 +200,12 @@ class MachineConn(
                 _state.update {
                     it.copy(status = ConnStatus.Online(info), usesLegacyKey = usesLegacy, localCoreId = info.coreId)
                 }
-                if (info.keepdAvailable) refreshKeep()
-                refreshDoc(info.coreId, null)
-                disconnected.receive()
+                coroutineScope {
+                    val keep = launch { followKeep(m, info.keepd, keepClosed) }
+                    refreshDoc(info.coreId, null)
+                    disconnected.receive()
+                    keep.cancel()
+                }
                 Log.i(TAG, "Disconnected")
                 machine = null
                 m.disconnect()
@@ -207,10 +232,38 @@ class MachineConn(
                 m.disconnect()
                 _state.update { it.copy(status = ConnStatus.Failed(friendly(e), System.currentTimeMillis() + backoff)) }
                 Log.w(TAG, "Cannot connect: ${e.javaClass.simpleName}")
-                kotlinx.coroutines.withTimeoutOrNull(backoff) { wake.receive() }
+                withTimeoutOrNull(backoff) { wake.receive() }
                 backoff = (backoff * 2).coerceAtMost(30_000L)
             }
         }
+    }
+
+    /** Reopen herdr-keepd whenever it goes away, on the SSH connection the terminals keep using. */
+    private suspend fun followKeep(m: Machine, first: KeepdInfo, closed: Channel<String>) {
+        var keepd = first
+        var attempt = 0
+        while (true) {
+            if (keepd.available) {
+                keepSeen = true
+                val since = SystemClock.elapsedRealtime()
+                refreshKeep()
+                keepd = KeepdInfo(available = false, version = null, error = closed.receive(), missing = false)
+                Log.i(TAG, "Keep disconnected")
+                setKeepd(keepd)
+                // One that keeps dying right after it starts must not reset the backoff.
+                if (SystemClock.elapsedRealtime() - since >= KEEP_RETRY_MAX_MS) attempt = 0
+            }
+            val woken = withTimeoutOrNull(keepRetryDelayMs(attempt++, keepSeen, keepd.missing)) { keepWake.receive() }
+            if (woken != null) attempt = 0
+            keepd = m.reopenKeepd()
+            if (keepd.available) Log.i(TAG, "Keep reconnected")
+            setKeepd(keepd)
+        }
+    }
+
+    private fun setKeepd(keepd: KeepdInfo) = _state.update { s ->
+        val online = s.status as? ConnStatus.Online ?: return@update s
+        s.copy(status = ConnStatus.Online(online.info.copy(keepd = keepd)))
     }
 
     private fun friendly(e: CoreException): String = when (e) {
@@ -223,13 +276,17 @@ class MachineConn(
         else -> e.toString()
     }
 
-    private inner class Listener(val disconnected: Channel<String>) : MachineListener {
+    private inner class Listener(val disconnected: Channel<String>, val keepClosed: Channel<String>) : MachineListener {
         override fun onHcEvent(json: String) {
             inbox.trySend { applyHcEvent(json) }
         }
 
         override fun onKeepEvent(json: String) {
             inbox.trySend { applyKeepEvent(json) }
+        }
+
+        override fun onKeepClosed(reason: String) {
+            keepClosed.trySend(reason)
         }
 
         override fun onDisconnected(reason: String) {

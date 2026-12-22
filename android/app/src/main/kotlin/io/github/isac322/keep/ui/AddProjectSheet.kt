@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -143,7 +144,8 @@ internal fun AddProjectSheet(
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (target == null) {
-                Text(stringResource(R.string.sb_no_machine), color = K.muted, fontSize = 14.sp)
+                val state by hub.state.collectAsState()
+            Text(stringResource(noCoreLabel(state.machines.map { it.snap.status })), color = K.muted, fontSize = 14.sp)
                 return@Column
             }
             Text(stringResource(R.string.flow_project_folder_help), color = K.muted, fontSize = 14.sp)

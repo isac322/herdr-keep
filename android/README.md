@@ -23,12 +23,14 @@ To update, install a newer APK over the old one. Android accepts it only if it i
 
 1. On first launch the app asks you to set up a machine. Later, use **Settings → Machines**.
 2. Tap **Copy install command** and run the command on the machine, as the user the phone will log in as. It adds the phone's public key to `~/.ssh/authorized_keys`. **Show public key** lets you copy or share the key itself.
-3. Enter the host, user and port, then tap **Connect machine** and unlock the key with your fingerprint or screen lock.
+3. Enter the host, user and port, then tap **Connect machine**.
 4. The app shows the machine's host key fingerprint. Compare it with the output of this command on the machine, then tap **Trust and connect**:
 
    ```sh
    ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
    ```
+
+The app asks for your fingerprint or screen lock when the key is locked. An unlock lasts 5 minutes, and unlocking the phone counts too, so this prompt can come before the host key check, after it, or not at all.
 
 On Android 17 or later, allow **Nearby devices** to reach machines on your Wi-Fi. VPN and mobile data connections do not need it. On Android 13 or later, allow notifications to get alerts.
 

@@ -196,11 +196,13 @@ pub async fn exec(
     cmd: &str,
     timeout: Duration,
 ) -> Result<ExecResult, CoreError> {
+    let timed_out = |_| CoreError::other(format!("`{cmd}` timed out"));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut ch = tokio::time::timeout_at(deadline, handle.channel_open_session())
+        .await
+        .map_err(timed_out)?
+        .map_err(CoreError::other)?;
     let run = async {
-        let mut ch = handle
-            .channel_open_session()
-            .await
-            .map_err(CoreError::other)?;
         ch.exec(true, cmd).await.map_err(CoreError::other)?;
         let mut out = ExecResult {
             code: None,
@@ -224,11 +226,15 @@ pub async fn exec(
         }
         Ok(out)
     };
-    tokio::time::timeout(timeout, run)
+    let result = tokio::time::timeout_at(deadline, run)
         .await
-        .map_err(|_| CoreError::Other {
-            detail: format!("`{cmd}` timed out"),
-        })?
+        .map_err(timed_out)
+        .flatten();
+    if result.is_err() {
+        // Dropping a channel leaves it open, and sshd limits how many one connection may have.
+        let _ = ch.close().await;
+    }
+    result
 }
 
 /// Install the device key over the old connection, remove the old key only over a

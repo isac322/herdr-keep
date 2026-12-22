@@ -204,7 +204,7 @@ class Hub(private val store: Store, private val scope: CoroutineScope) {
         val preferred = linkedMapOf<String, Pair<CoreRoute, MachineView>>()
         for (view in views) {
             val snap = view.snap
-            val online = (snap.status as? ConnStatus.Online)?.info?.keepdAvailable == true
+            val online = (snap.status as? ConnStatus.Online)?.info?.keepd?.available == true
             val peers = snap.keepPeers.associateBy { it["core_id"].str() }
             for (coreId in snap.keep.keys) {
                 val direct = coreId == snap.localCoreId

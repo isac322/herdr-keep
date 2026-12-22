@@ -25,6 +25,7 @@
     <string name="sb_no_matching_threads">필터에 맞는 스레드가 없습니다</string>
     <string name="sb_no_threads">아직 스레드가 없습니다</string>
     <string name="sb_no_machine">연결된 머신이 없습니다</string>
+    <string name="sb_no_keep">온라인 머신에서 Keep이 실행되고 있지 않습니다</string>
     <string name="sb_attention">확인 필요</string>
     <string name="sb_working">작업 중</string>
     <string name="sb_snoozed_shelf">다시 알림</string>

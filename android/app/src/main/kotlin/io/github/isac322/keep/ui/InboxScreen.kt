@@ -1,6 +1,7 @@
 package io.github.isac322.keep.ui
 
 import android.content.Context
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -288,7 +289,7 @@ internal fun InboxScreen(
                                 Modifier.padding(start = RailWidthDp.dp, top = 12.dp), tone = Tone.Quiet)
                         }
                         usableCores.isEmpty() -> item("inbox-no-machine") {
-                            InboxEmpty(R.string.sb_no_machine, R.string.sb_machines, onMachines)
+                            InboxEmpty(noCoreLabel(state.machines.map { it.snap.status }), R.string.sb_machines, onMachines)
                         }
                         !byProject && pinned.isEmpty() && active.isEmpty() && working.isEmpty() && snoozed.isEmpty() && settled.isEmpty() ->
                             item("inbox-empty") {
@@ -477,6 +478,17 @@ private fun ProjectFilterOption(name: String, active: Boolean, detail: String? =
         },
         onClick = onClick,
     )
+}
+
+/** Why no machine can list its threads. */
+@StringRes
+internal fun noCoreLabel(machines: List<ConnStatus>): Int {
+    val online = machines.filterIsInstance<ConnStatus.Online>()
+    return when {
+        online.isEmpty() -> R.string.sb_no_machine
+        online.any { it.info.keepd.available } -> R.string.mc_connecting // Its threads are still loading.
+        else -> R.string.sb_no_keep
+    }
 }
 
 @Composable

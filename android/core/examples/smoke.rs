@@ -52,6 +52,9 @@ impl MachineListener for L {
     fn on_keep_event(&self, json: String) {
         println!("keep event: {}", &json[..json.len().min(160)]);
     }
+    fn on_keep_closed(&self, reason: String) {
+        println!("keepd closed: {reason}");
+    }
     fn on_disconnected(&self, reason: String) {
         println!("disconnected: {reason}");
     }
@@ -127,9 +130,9 @@ fn main() {
             "core {} {} keepd={} {:?} {:?}",
             info.core_name,
             info.core_version,
-            info.keepd_available,
-            info.keepd_version,
-            info.keepd_error
+            info.keepd.available,
+            info.keepd.version,
+            info.keepd.error
         );
         let snap = m
             .clone()

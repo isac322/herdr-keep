@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
 import io.github.isac322.keep.R
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,12 +78,7 @@ internal fun ThreadSheet(
             dialog?.setDimAmount(0f)
             dialog?.setWindowAnimations(0)
             dialog?.setSoftInputMode(SOFT_INPUT_ADJUST_RESIZE)
-            if (dialog != null) {
-                WindowCompat.getInsetsController(dialog, dialog.decorView).apply {
-                    isAppearanceLightStatusBars = light
-                    isAppearanceLightNavigationBars = light
-                }
-            }
+            dialog?.matchSystemBars(light)
         }
         Box(Modifier.fillMaxSize()) {
             val opacity by animateFloatAsState(if (entered) 0.28f else 0f,

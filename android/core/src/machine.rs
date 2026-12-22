@@ -32,10 +32,46 @@ pub struct ConnectInfo {
     pub core_name: String,
     pub core_version: String,
     pub hc_features: Vec<String>,
-    pub keepd_available: bool,
-    pub keepd_version: Option<String>,
+    pub keepd: KeepdInfo,
+}
+
+#[derive(uniffi::Record)]
+pub struct KeepdInfo {
+    pub available: bool,
+    pub version: Option<String>,
     /// Why Keep features are off on this machine, if they are.
-    pub keepd_error: Option<String>,
+    pub error: Option<String>,
+    /// No `herdr-keepd` command answered: it is probably not installed.
+    pub missing: bool,
+}
+
+impl From<Result<String, KeepdDown>> for KeepdInfo {
+    fn from(opened: Result<String, KeepdDown>) -> Self {
+        let (version, error, missing) = match opened {
+            Ok(version) => (Some(version), None, false),
+            Err(down) => (None, Some(down.error.to_string()), down.missing),
+        };
+        KeepdInfo {
+            available: version.is_some(),
+            version,
+            error,
+            missing,
+        }
+    }
+}
+
+struct KeepdDown {
+    error: CoreError,
+    missing: bool,
+}
+
+impl From<CoreError> for KeepdDown {
+    fn from(error: CoreError) -> Self {
+        KeepdDown {
+            error,
+            missing: false,
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -57,6 +93,9 @@ pub trait MachineListener: Send + Sync {
     fn on_hc_event(&self, json: String);
     /// herdr-keepd push event (`{"type":"event","event":…,"data":…}`), as JSON.
     fn on_keep_event(&self, json: String);
+    /// herdr-keepd went away; the SSH connection and its terminals live on.
+    /// Call `reopen_keepd` to get it back.
+    fn on_keep_closed(&self, reason: String);
     fn on_disconnected(&self, reason: String);
 }
 
@@ -132,7 +171,7 @@ impl Machine {
         Err(last)
     }
 
-    async fn keepd_socket(ssh: &SshHandle) -> Result<(String, String), CoreError> {
+    async fn keepd_socket(ssh: &SshHandle) -> Result<(String, String), KeepdDown> {
         let mut last = "herdr-keepd is not installed on this machine".to_string();
         for cmd in command_variants("herdr-keepd status --json") {
             let out = ssh::exec(ssh, &cmd, Duration::from_secs(20)).await?;
@@ -145,7 +184,8 @@ impl Machine {
             if v.get("running").and_then(Value::as_bool) != Some(true) {
                 return Err(CoreError::Unavailable {
                     detail: "herdr-keepd is installed but not running".into(),
-                });
+                }
+                .into());
             }
             let sock =
                 v.get("socket")
@@ -160,23 +200,18 @@ impl Machine {
                 .to_owned();
             return Ok((sock.to_owned(), version));
         }
-        Err(CoreError::Unavailable { detail: last })
+        Err(KeepdDown {
+            error: CoreError::Unavailable { detail: last },
+            missing: true,
+        })
     }
 
-    async fn open_keepd(
-        &self,
-        ssh: &SshHandle,
-        down: Arc<AtomicBool>,
-    ) -> Result<(Arc<Keepd>, String), CoreError> {
+    async fn open_keepd(&self, ssh: &SshHandle) -> Result<(Arc<Keepd>, String), KeepdDown> {
         let (sock, version) = Self::keepd_socket(ssh).await?;
         let listener = self.listener.clone();
         let on_event = Arc::new(move |v: Value| listener.on_keep_event(v.to_string()));
         let listener = self.listener.clone();
-        let on_close = Arc::new(move |reason: String| {
-            if !down.swap(true, Ordering::SeqCst) {
-                listener.on_disconnected(format!("herdr-keepd: {reason}"));
-            }
-        });
+        let on_close = Arc::new(move |reason: String| listener.on_keep_closed(reason));
         // Prefer a direct Unix-socket channel; fall back to `nc -U` when the
         // server forbids stream-local forwarding.
         let stream = match ssh.channel_open_direct_streamlocal(sock.clone()).await {
@@ -272,11 +307,10 @@ impl Machine {
             let ssh = Arc::new(ssh);
             self.down.store(false, Ordering::SeqCst);
             let hc = self.open_hc(&ssh, self.down.clone()).await?;
-            let (keepd, keepd_version, keepd_error) =
-                match self.open_keepd(&ssh, self.down.clone()).await {
-                    Ok((k, v)) => (Some(k), Some(v), None),
-                    Err(e) => (None, None, Some(e.to_string())),
-                };
+            let (keepd, opened) = match self.open_keepd(&ssh).await {
+                Ok((k, v)) => (Some(k), Ok(v)),
+                Err(e) => (None, Err(e)),
+            };
             let core = hc.hello.get("core").cloned().unwrap_or(Value::Null);
             let info = ConnectInfo {
                 host_key_fingerprint: fp,
@@ -307,9 +341,7 @@ impl Machine {
                             .collect()
                     })
                     .unwrap_or_default(),
-                keepd_available: keepd.is_some(),
-                keepd_version,
-                keepd_error,
+                keepd: opened.into(),
             };
             *self.conn.lock().await = Some(Conn {
                 ssh,
@@ -318,6 +350,24 @@ impl Machine {
             });
             self.subscribe_events(&hc).await?;
             Ok(info)
+        })
+        .await
+    }
+
+    /// Look for herdr-keepd again over the live SSH connection, without a new
+    /// login and without touching open terminals.
+    pub async fn reopen_keepd(self: Arc<Self>) -> KeepdInfo {
+        on_rt(async move {
+            let opened = async {
+                let (_, _, ssh) = self.current().await?;
+                let (keepd, version) = self.open_keepd(&ssh).await?;
+                match self.conn.lock().await.as_mut() {
+                    Some(conn) if Arc::ptr_eq(&conn.ssh, &ssh) => conn.keepd = Some(keepd),
+                    _ => return Err(CoreError::Closed.into()),
+                }
+                Ok(version)
+            };
+            opened.await.into()
         })
         .await
     }

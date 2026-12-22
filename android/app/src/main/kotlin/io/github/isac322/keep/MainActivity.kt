@@ -105,10 +105,7 @@ class MainActivity : FragmentActivity() {
             KeepTheme(settings) {
                 val light = K.isLight
                 LaunchedEffect(light) {
-                    WindowCompat.getInsetsController(window, window.decorView).apply {
-                        isAppearanceLightStatusBars = light
-                        isAppearanceLightNavigationBars = light
-                    }
+                    window.matchSystemBars(light)
                 }
                 Box(
                     Modifier.fillMaxSize().background(K.chrome)
@@ -210,10 +207,6 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         listSearch++
         expandList(true)
     }
-    fun select(key: String) {
-        selected = key
-        childAddress = null
-    }
 
     fun openSettings(category: SettingsCategory? = null, sessionWidth: Dp? = null) {
         focus.clearFocus(force = true)
@@ -223,27 +216,32 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
         settingsOpen = true
     }
 
-    val req by openRequest.collectAsState()
-    LaunchedEffect(req) {
-        req?.let {
-            select(it)
-            actionKey = null
-            settingsOpen = false
-            openRequest.value = null
-        }
-    }
-    LaunchedEffect(pendingOpen, state.sessions) {
-        val p = pendingOpen ?: return@LaunchedEffect
-        if (state.sessions.any { it.key == p }) {
-            select(p)
-            pendingOpen = null
-        }
-    }
-
     CompositionLocalProvider(LocalKeepMotion provides motion) {
         BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
             val wide = maxWidth >= WideMinDp.dp
             val listOpen = settings.sidebarExpanded
+            fun openThread(key: String, child: String? = null) {
+                selected = key
+                childAddress = child
+                // On a narrow screen the list covers the thread.
+                if (!wide) expandList(false)
+            }
+            val req by openRequest.collectAsState()
+            LaunchedEffect(req) {
+                req?.let {
+                    openThread(it)
+                    actionKey = null
+                    settingsOpen = false
+                    openRequest.value = null
+                }
+            }
+            LaunchedEffect(pendingOpen, state.sessions) {
+                val p = pendingOpen ?: return@LaunchedEffect
+                if (state.sessions.any { it.key == p }) {
+                    openThread(p)
+                    pendingOpen = null
+                }
+            }
             val distance = with(LocalDensity.current) { 30.dp.roundToPx() } *
                 if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
             val route = updateTransition(settingsOpen, label = "Keep route")
@@ -286,7 +284,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         sidebar = { presentation ->
                             InboxScreen(app, state, data, buckets, assets, settings, machineTags, presentation, selected, wide, listSearch,
                                 onExpanded = ::expandList,
-                                onOpen = { select(it.key); if (!wide) expandList(false) },
+                                onOpen = { openThread(it.key) },
                                 onActions = ::openActions, onNewThread = ::newThread,
                                 onMachines = { openSettings(SettingsCategory.Machines) }, onSettings = { openSettings() },
                                 onArchived = { openSettings(SettingsCategory.Archived) })
@@ -332,7 +330,7 @@ private fun KeepRoot(app: KeepApp, settings: Settings, openRequest: MutableState
                         val actionRow = data.live.firstOrNull { it.session.key == actionKey }
                             ?: data.archived.firstOrNull { it.session.key == actionKey }
                         if (actionRow != null) ThreadActionsSheet(app, actionRow, settings, controls, scope, onDismiss = { actionKey = null },
-                            onOpenChild = { target, child -> select(target.key); childAddress = child.address },
+                            onOpenChild = { target, child -> openThread(target.key, child.address) },
                             onAction = dispatch, toast = toast)
                     }
                     val feedbackInset = when {

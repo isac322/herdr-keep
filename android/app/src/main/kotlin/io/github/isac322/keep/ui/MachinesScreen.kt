@@ -332,8 +332,8 @@ private fun MachineCard(
             is ConnStatus.Online -> {
                 val i = st.info
                 Text(
-                    if (i.keepdAvailable) stringResource(R.string.mc_core_and_keepd, i.coreVersion, i.keepdVersion.orEmpty())
-                    else stringResource(R.string.mc_core_without_keepd, i.coreVersion, i.keepdError.orEmpty()),
+                    if (i.keepd.available) stringResource(R.string.mc_core_and_keepd, i.coreVersion, i.keepd.version.orEmpty())
+                    else stringResource(R.string.mc_core_without_keepd, i.coreVersion, i.keepd.error.orEmpty()),
                     color = K.dim,
                     fontSize = 12.sp,
                 )
