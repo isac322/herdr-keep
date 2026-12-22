@@ -1597,6 +1597,13 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 820, height: 46 }, cx);
     assert.equal(findById(view.render(cx), "hdr-tabs-left").node, null, "no arrows when every tab fits");
 
+    resize(1200);
+    for (const name of ["a.ts", "b.ts", "c.ts"]) core.splitFileTab("tb1", `/tmp/alpha/${name}`, null, "row");
+    view.render(cx);
+    assert.equal(view._splitScroll.scrollToCalls.at(-1), 2, "the split file just opened is brought into view");
+    for (const name of ["a.ts", "b.ts", "c.ts"]) core.unsplitFileTab("tb1", `/tmp/alpha/${name}`, null);
+    core.activateFileTab("tb1", "/tmp/alpha/h.ts", null);
+
     resize(700);
     assert.equal(core.getHeaderSubtabsMode(), "overlay", "a narrow header still moves the tabs below it");
     resize(960);

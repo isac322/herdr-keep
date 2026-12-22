@@ -149,6 +149,7 @@ export default class KeepHeader extends View {
   _tabSlotW!: number;
   _lastTabRevealSig!: string;
   _stripTabId!: string;
+  _lastSplitRevealSig!: string;
   _cancelTabRefresh!: (() => void) | null;
   _fileDragCandidate!: {
     path: string;
@@ -207,6 +208,7 @@ export default class KeepHeader extends View {
     this._tabSlotW = 0;
     this._lastTabRevealSig = "";
     this._stripTabId = "";
+    this._lastSplitRevealSig = "";
     this._cancelTabRefresh = null;
     this._fileDragCandidate = null;
     this._fileDragActive = null;
@@ -1090,6 +1092,17 @@ export default class KeepHeader extends View {
           this._tabScroll?.scroll_to_item(Math.max(0, activeStripIdx));
           this.refreshTabStrip();
         }
+      }
+      const activeSplitIdx = splitFileTabs.findIndex(
+        (ft) =>
+          fileStage.mode === "split" &&
+          fileStage.activeSplitPath === ft.path &&
+          (fileStage.activeSplitMachine ?? null) === (ft.machine ?? null)
+      );
+      const splitRevealSig = resolvedPlacement === "header" ? `${tab.id}:${activeSplitIdx}` : "";
+      if (splitRevealSig !== this._lastSplitRevealSig) {
+        this._lastSplitRevealSig = splitRevealSig;
+        if (splitRevealSig && activeSplitIdx >= 0) this._splitScroll?.scroll_to_item(activeSplitIdx);
       }
       const tabStrip = (tabs: Element[]): Element => {
         const widths = stripKeys.map((key) => this._tabWidths[key] || 0);
