@@ -14041,32 +14041,40 @@ export async function deleteThread(
   return true;
 }
 
-const THREAD_ORDER_KEY = "keep.threadOrder";
+const THREAD_ORDER_KEY = "keep.sidebarThreads";
 
-/** keep-sidebar publishes the threads it draws, top to bottom, so thread navigation follows the list on screen. */
-export function publishThreadOrder(tabIds: string[]): void {
-  const prev = shared(THREAD_ORDER_KEY) as string[] | null | undefined;
-  if (Array.isArray(prev) && prev.length === tabIds.length && prev.every((id, i) => id === tabIds[i])) return;
-  setShared(THREAD_ORDER_KEY, tabIds);
+interface ThreadOrder {
+  /** Every thread the sidebar lists, including rows inside collapsed groups and shelves. */
+  all: string[];
+  /** The rows on screen, which number keys count. */
+  shown: string[];
+}
+
+/** keep-sidebar publishes its threads, top to bottom, so thread navigation follows the list on screen. */
+export function publishThreadOrder(order: ThreadOrder): void {
+  const prev = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
+  if (prev && same(prev.all, order.all) && same(prev.shown, order.shown)) return;
+  setShared(THREAD_ORDER_KEY, order);
 }
 
 /**
  * Threads in sidebar order. A hidden sidebar stops publishing, so its last order is kept and
  * threads opened since then go to the end.
  */
-export function navigableThreadIds(): string[] {
+export function navigableThreadIds(list: keyof ThreadOrder = "all"): string[] {
   const st = getState();
   const open = frameSpaces()
     .flatMap((sp) => (sp.tabs || []) as Array<{ id: string }>)
     .map((tab) => tab.id)
     .filter((id) => !isTabPendingDeletion(id));
   const openSet = new Set(open);
-  const published = shared(THREAD_ORDER_KEY) as string[] | null | undefined;
-  const drawn = (Array.isArray(published) ? published : []).filter((id) => openSet.has(id));
-  if (!isSidebarHidden() || st.ui?.projectFilter) return drawn;
-  const known = new Set(drawn);
+  const order = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+  const listed = (order?.[list] || []).filter((id) => openSet.has(id));
+  if (!isSidebarHidden() || st.ui?.projectFilter) return listed;
+  const known = new Set(order?.all);
   return [
-    ...drawn,
+    ...listed,
     ...open.filter((id) => {
       const shelf = lookupSessionView(st.sessions, id)?.shelf || "active";
       return !known.has(id) && (shelf === "active" || shelf === "pinned");
@@ -14188,7 +14196,7 @@ export function runNavigationCommand(cmd: string, cx: KeepCx | null = null): boo
     const index = Number(nth[2]) - 1;
     if (nth[1] === "tab") threadTopTabs()[index]?.open();
     else {
-      const id = navigableThreadIds()[index];
+      const id = navigableThreadIds("shown")[index];
       if (id) selectThread(id);
     }
   }

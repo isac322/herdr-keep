@@ -164,6 +164,61 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.deepEqual(await pressBehind("select_thread_2"), ["tab.select"], "keys work again once it closes");
     header.close?.();
   });
+  test("thread keys reach threads inside collapsed groups and shelves", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, core, resetLayout, mountView } = drv;
+    drv.seedWorkspace();
+    resetLayout();
+    const draw = () => {
+      const { view, cx } = mountView("keep-sidebar");
+      view.render(cx);
+      view.close?.();
+    };
+    const focus = (id) => {
+      host.focused = { space: host.spaces.find((sp) => sp.tabs.some((tab) => tab.id === id)).id, tab: id };
+    };
+    const press = (cmd) => {
+      host.runs.length = 0;
+      core.runNavigationCommand(cmd);
+      return host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
+    };
+    const collapse = (value) =>
+      core.mutateState((d) => {
+        const keys = [
+          "attn",
+          "working",
+          "snoozed",
+          "settled",
+          ...Object.values(d.projects).map((p) => `proj:${p.key}`),
+        ];
+        d.ui.collapsedSections = Object.fromEntries(keys.map((key) => [key, value]));
+      });
+    core.mutateState((d) => {
+      d.sessions.tb2 = drv.patchSessionView(d.sessions.tb2, { shelf: "snoozed", snoozedUntil: Date.now() + 3600000 });
+    });
+    for (const boringSidebarEnabled of [false, true]) {
+      core.updateSettings({ boringSidebarEnabled });
+      collapse(false);
+      draw();
+      const open = core.navigableThreadIds();
+      assert.ok(open.length >= 3 && open.includes("tb2"));
+      assert.deepEqual(core.navigableThreadIds("shown"), open);
+      collapse(true);
+      draw();
+      assert.deepEqual(core.navigableThreadIds(), open, "collapsing keeps every thread and its place");
+      const shown = core.navigableThreadIds("shown");
+      assert.ok(!shown.includes("tb2"));
+      const at = open.indexOf("tb2");
+      focus("tb2");
+      assert.equal(press("next_thread"), open[(at + 1) % open.length], "steps to the neighbor of a collapsed thread");
+      assert.equal(press("prev_thread"), open.at(at - 1));
+      focus(open.at(at - 1));
+      assert.equal(press("next_thread"), "tb2", "steps into a collapsed shelf");
+      assert.equal(press(`select_thread_${shown.length + 1}`), undefined, "number keys count the rows on screen");
+    }
+  });
+
   test("top tab keys step through the main terminal and open files", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
