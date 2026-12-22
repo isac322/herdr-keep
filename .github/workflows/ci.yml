@@ -10,6 +10,123 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect macOS-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - id: filter
+        name: Classify changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          SKIP_EXACT = {
+              "README.md",
+              "RECIPE.md",
+              "AGENTS.md",
+              "CLAUDE.md",
+              "LICENSE",
+              "biome.json",
+              "flake.nix",
+              "flake.lock",
+              ".github/dependabot.yml",
+              ".github/workflows/release.yml",
+          }
+          SKIP_PREFIXES = (
+              "docs/",
+              "assets/",
+              ".agents/",
+              ".claude/",
+          )
+
+
+          def is_skip_only(path: str) -> bool:
+              return path in SKIP_EXACT or path.startswith(SKIP_PREFIXES)
+
+
+          def write_output(run_macos: bool) -> None:
+              val = "true" if run_macos else "false"
+              out_path = os.environ.get("GITHUB_OUTPUT")
+              if out_path:
+                  with open(out_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"run_macos={val}\n")
+
+
+          def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+              return subprocess.run(
+                  ["git", *args],
+                  check=False,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+              )
+
+
+          def changed_files() -> list[str] | None:
+              event = os.environ.get("EVENT_NAME", "")
+              if event == "pull_request":
+                  if git("rev-parse", "--verify", "--quiet", "HEAD^2").returncode != 0:
+                      print("HEAD^2 missing on pull_request; failing safe to run macOS CI.")
+                      return None
+                  diff = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD")
+              elif event == "push":
+                  before = os.environ.get("BEFORE_SHA", "").strip()
+                  head = os.environ.get("HEAD_SHA", "").strip()
+                  if not before or set(before) == {"0"} or not head:
+                      print("Missing or zero base SHA on push; failing safe to run macOS CI.")
+                      return None
+                  if git("cat-file", "-e", f"{before}^{{commit}}").returncode != 0:
+                      fetch = git("fetch", "--no-tags", "--depth=1", "origin", before)
+                      if fetch.returncode != 0:
+                          print(f"Failed to fetch {before}; failing safe to run macOS CI.")
+                          return None
+                  diff = git("diff", "--no-renames", "--name-only", "-z", before, head)
+              else:
+                  print(f"Unexpected event {event!r}; failing safe to run macOS CI.")
+                  return None
+
+              if diff.returncode != 0:
+                  err = diff.stderr.decode("utf-8", errors="replace").strip()
+                  print(f"git diff failed ({err}); failing safe to run macOS CI.")
+                  return None
+
+              files = [entry.decode("utf-8", errors="surrogateescape") for entry in diff.stdout.split(b"\0") if entry]
+              if not files:
+                  print("No changed files detected; failing safe to run macOS CI.")
+                  return None
+              return files
+
+
+          files = changed_files()
+          if files is None:
+              write_output(True)
+              sys.exit(0)
+
+          relevant = [path for path in files if not is_skip_only(path)]
+          if relevant:
+              print("macOS-relevant changes detected (run_macos=true):")
+              for path in relevant:
+                  print(f"  - {path}")
+              write_output(True)
+          else:
+              print("Only non-code/non-macOS-tested files changed (run_macos=false):")
+              for path in files:
+                  print(f"  - {path}")
+              write_output(False)
+          PY
+
   check-linux:
     name: Lint & Test (Linux)
     runs-on: ubuntu-latest
@@ -75,6 +192,8 @@ jobs:
 
   check-macos:
     name: Test (macOS)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'cancelled' && (needs.changes.result != 'success' || needs.changes.outputs.run_macos == 'true') }}
     runs-on: macos-15
     timeout-minutes: 15
     steps:
