@@ -1237,6 +1237,40 @@ export function onInputChange<T extends InputState | null | undefined>(
   return true;
 }
 
+/** The focused input outside dialogs, by the name its mod gave it. */
+export const FOCUSED_FIELD_KEY = "keep.focusedField";
+
+/** Call when releasing a named input: a released input sends no blur event. */
+export function clearFocusedField(field: string): void {
+  if (shared(FOCUSED_FIELD_KEY) === field) setShared(FOCUSED_FIELD_KEY, null);
+}
+
+/** The host moves focus within a few frames of a press; this waits until it is done. */
+const KEYBOARD_RECLAIM_MS = 120;
+
+/**
+ * For a view that covers the terminal. On a press outside the view the host moves focus toward its
+ * selected pane, and with that pane hidden no key binding runs until something else takes focus.
+ * Takes the keyboard back, unless a dialog, a popup or another input has it by then.
+ */
+export function keepKeyboardAfterPress(
+  scope: ViewScope | null,
+  handle: FocusHandle | null,
+  ev: MouseButtonEvent,
+  coversTerminal: () => boolean
+): void {
+  const at = ev?.local_position;
+  const box = ev?.bounds;
+  // Pressed something drawn over the view, such as the host's command palette.
+  if (at && box && at.x >= 0 && at.x < box.width && at.y >= 0 && at.y < box.height) return;
+  scope?.after(KEYBOARD_RECLAIM_MS, () => {
+    if (!coversTerminal() || shared(FOCUSED_FIELD_KEY)) return;
+    if ((shared("keep.activePopup") as { open?: boolean } | null)?.open) return;
+    if (Object.keys((shared(OPEN_DIALOGS_KEY) as Record<string, string> | null) || {}).length > 0) return;
+    handle?.focus();
+  });
+}
+
 /**
  * Tracks live InputState focus via gpui-base focus/blur events since
  * gpui-kit InputState exposes no is_focused()/focused() method.
@@ -1246,11 +1280,14 @@ export function trackInputFocus<T extends InputState | null | undefined>(
   {
     initialFocused = false,
     notify = true,
+    field = null,
     onFocus = null,
     onBlur = null,
   }: {
     initialFocused?: boolean;
     notify?: boolean;
+    /** Name for an input outside dialogs, so `keepKeyboardAfterPress` in another mod leaves it focused. */
+    field?: string | null;
     onFocus?: ((ev: any, cx: Context) => void) | null;
     onBlur?: ((ev: any, cx: Context) => void) | null;
   } = {}
@@ -1263,6 +1300,7 @@ export function trackInputFocus<T extends InputState | null | undefined>(
       try {
         inpAny.on("focus", (ev: any, cx: Context) => {
           _inputFocusState.set(input, true);
+          if (field) setShared(FOCUSED_FIELD_KEY, field);
           onFocus?.(ev, cx);
           if (notify) cx?.notify?.();
         });
@@ -1270,6 +1308,7 @@ export function trackInputFocus<T extends InputState | null | undefined>(
       try {
         inpAny.on("blur", (ev: any, cx: Context) => {
           _inputFocusState.set(input, false);
+          if (field) clearFocusedField(field);
           onBlur?.(ev, cx);
           if (notify) cx?.notify?.();
         });

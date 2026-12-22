@@ -898,6 +898,106 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
       }
     }
   });
+  test("#153: a view covering the terminal keeps the keyboard after a press elsewhere", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    const repo = "/srv/repo";
+    host.spaces[0].folder = repo;
+    host.panes[0].cwd = repo;
+    host.readTextFileImpl = async () => "text\n";
+    host.shared.delete("keep.fileStage");
+    resetLayout({ panelTab: "files" });
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
+    core.openFileInStage("tb1", { path: `${repo}/a.txt`, name: "a.txt", machine: null, switchMode: "file_full" });
+    fv.render(fvCx);
+    await flushAsync();
+
+    const outside = {
+      button: "left",
+      click_count: 1,
+      local_position: { x: 900, y: 10 },
+      bounds: { width: 500, height: 600 },
+    };
+    const pressOutside = async (ev = outside) => {
+      const before = fv.focusHandle.focusCalls;
+      nodeHandler(findById(fv.render(fvCx), "keep-file-viewer-right").node, "mousedown_out")(ev, fvCx);
+      await flushAsync();
+      return fv.focusHandle.focusCalls - before;
+    };
+    assert.equal(await pressOutside(), 1, "full-screen viewer takes the keyboard back");
+    assert.equal(core.getThreadFileStage("tb1").focus, "files", "the open file stays the current top tab");
+    assert.equal(
+      await pressOutside({ ...outside, local_position: { x: 20, y: 20 } }),
+      0,
+      "a press on something drawn over the viewer is left alone"
+    );
+
+    // Real inputs in other mods keep the cursor.
+    const { view: files } = mountView("keep-files");
+    files.filterInput.focus();
+    assert.equal(await pressOutside(), 0, "the Files filter keeps the cursor");
+    files.filterInput.blur();
+    assert.equal(await pressOutside(), 1);
+    files.filterInput.focus();
+    files.close();
+    assert.equal(await pressOutside(), 1, "an input closed while focused does not block the viewer");
+
+    host.shared.set("keep.openDialogs", { "keep-settings": "o1" });
+    assert.equal(await pressOutside(), 0, "an open dialog keeps the keyboard");
+    host.shared.set("keep.openDialogs", {});
+
+    // Renaming returns the keyboard to the viewer, not to the hidden terminal.
+    const { view: hdr, cx: hdrCx } = mountView("keep-header", {});
+    for (const finish of ["commitRename", "cancelRename"]) {
+      hdr.startRename("tb1", hdrCx);
+      assert.equal(await pressOutside(), 0, "the rename field keeps the cursor");
+      const runsAt = host.runs.length;
+      hdr[finish](hdrCx);
+      const cmds = host.runs.slice(runsAt).map((r) => r.cmd);
+      assert.ok(cmds.includes("keep-file-viewer.focus") && !cmds.includes("pane.focus"), `${finish}: ${cmds}`);
+      assert.equal(await pressOutside(), 1);
+    }
+    hdr.close();
+
+    // Beside a visible terminal the press hands the keyboard over as before.
+    core.setFileStageMode("tb1", "split");
+    assert.equal(await pressOutside(), 0);
+    assert.equal(core.getThreadFileStage("tb1").focus, "terminal");
+    fv.close();
+  });
+
+  test("#153: double-clicking a file pins it instead of opening the row that moves under the pointer", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, resetLayout, mountView, core, findById, flushAsync } = drv;
+    drv.seedWorkspace();
+    const repo = "/srv/repo";
+    host.spaces[0].folder = repo;
+    host.panes[0].cwd = repo;
+    host.shared.delete("keep.fileStage");
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) =>
+      method === "fs.files"
+        ? { cwd: repo, entries: ["src/", "a.txt"], total: 2, hasMore: false, partial: false, error: null }
+        : {};
+    resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    const click = () => nodeHandler(findById(view.render(cx), "keep-files-list").node, "item_click")("a.txt", cx);
+    click();
+    assert.equal(findById(view.render(cx), "files-active").node, null, "the list does not move between the clicks");
+    click();
+    assert.equal(core.getThreadFileStage("tb1").files[0].preview, false, "the second click pins the file");
+    await flushAsync();
+    assert.ok(findById(view.render(cx), "files-active").node, "the open-file row follows");
+    view.close();
+  });
+
   test("3-(8b): keep-files drag_paths & keep-file-viewer Find/Escape/legacy EditorState", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

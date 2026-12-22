@@ -43,6 +43,7 @@ import {
   createViewScope,
   normalizeKey,
   trackInputFocus,
+  clearFocusedField,
   onInputChange,
   isInputFocused,
   flexTruncateText,
@@ -380,7 +381,9 @@ export default class KeepSidebar extends View {
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }), {
+      field: "sidebar-search",
+    });
     this.bindSearch(this.search);
   }
 
@@ -395,6 +398,7 @@ export default class KeepSidebar extends View {
     try {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
+        field: "sidebar-search",
       });
       this.bindSearch(next);
     } catch {
@@ -586,6 +590,7 @@ export default class KeepSidebar extends View {
     this._scope?.close();
     this._scope = null;
     this.search?.release();
+    clearFocusedField("sidebar-search");
     this.handle?.release?.();
     this.handle = null;
     this.topScroll?.release();

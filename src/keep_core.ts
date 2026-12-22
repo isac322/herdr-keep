@@ -145,6 +145,7 @@ import {
   hasActiveModTimerEntries,
   bindModTimerContext,
   OPEN_DIALOGS_KEY,
+  FOCUSED_FIELD_KEY,
   createViewScope,
   getQaFrameCollector,
   setQaScopeMeta,
@@ -165,6 +166,8 @@ import {
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
+  keepKeyboardAfterPress,
+  clearFocusedField,
   onInputChange,
   setInputFocusTracked,
   isInputFocused,
@@ -321,6 +324,8 @@ export {
   createStepper,
   AsyncLoader,
   normalizeKey,
+  keepKeyboardAfterPress,
+  clearFocusedField,
   trackInputFocus,
   onInputChange,
   setInputFocusTracked,
@@ -7168,6 +7173,7 @@ export function markKeepHeaderMounted(): void {
   _headerMountedLocal = true;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
   setShared(OPEN_DIALOGS_KEY, {});
+  setShared(FOCUSED_FIELD_KEY, null);
 }
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
