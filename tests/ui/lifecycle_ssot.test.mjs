@@ -4215,6 +4215,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         d.activeHandoffs["tr-28"].stageIdx = 1;
         d.activeHandoffs["tr-28"].commitLocked = false;
       });
+      // keep-header, still open here, owns ScrollHandles of its own.
+      const scrollsOpenBefore = stats.scrollCreated - stats.scrollReleased;
       const dm28 = mountView("keep-dormant", { tabId: "tb1" });
       views29.push(dm28.view);
       const dmTreeFrozen = dm28.view.render(dm28.cx);
@@ -4327,8 +4329,8 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       dmStaleProp.view.close();
       dm28.view.close();
       assert.equal(
-        stats.scrollReleased,
-        stats.scrollCreated,
+        stats.scrollCreated - stats.scrollReleased,
+        scrollsOpenBefore,
         "28c: closing keep-dormant releases log ScrollHandle cleanly"
       );
 

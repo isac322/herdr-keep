@@ -1558,6 +1558,47 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     }
   });
 
+  test("the main tab keeps its place and width while the other header tabs scroll", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { seedWorkspace, mountView, core, findById, clickElement, stats } = drv;
+    seedWorkspace();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS, subtabsPlacement: "auto" });
+    const { view, cx } = mountView("keep-header");
+    const names = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts"];
+    for (const name of names) core.openFileInStage("tb1", { path: `/tmp/alpha/${name}`, name, preview: false });
+    const resize = (width) => {
+      view.render(cx);
+      nodeHandler(findById(view.render(cx), "keep-header-root").node, "size_change")({ width, height: 46 }, cx);
+      view.render(cx);
+    };
+    resize(960);
+    assert.equal(core.getHeaderSubtabsMode(), "header", "many tabs scroll in the header instead of moving below it");
+    const main = findById(view.render(cx), "hdr-thread-title-btn").node;
+    assert.ok("flex_none" in nodeProps(main) && !("flex_initial" in nodeProps(main)), "other tabs cannot squeeze it");
+    const strip = () => findById(view.render(cx), "hdr-tabs-scroll").node;
+    assert.equal(findById(strip(), "hdr-thread-title-btn").node, null, "it is outside the scrolling part");
+    assert.ok(findById(strip(), "hdr-filetab-7").node);
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "the opened file is brought into view");
+
+    // Eight 100px tabs in a 300px slot, scrolled to 250px: tab 2 is cut off on the left, tab 5 on the right.
+    for (const slot of nodeChildren(strip())) nodeHandler(slot, "size_change")({ width: 100, height: 46 }, cx);
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 300, height: 46 }, cx);
+    view._tabScroll._mockOffset = { x: 250, y: 0 };
+    view._tabScroll._mockViewportSize = { width: 300, height: 46 };
+    clickElement(view.render(cx), "hdr-tabs-left");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 2);
+    clickElement(view.render(cx), "hdr-tabs-right");
+    assert.equal(view._tabScroll.scrollToCalls.at(-1), 5);
+    nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 820, height: 46 }, cx);
+    assert.equal(findById(view.render(cx), "hdr-tabs-left").node, null, "no arrows when every tab fits");
+
+    resize(700);
+    assert.equal(core.getHeaderSubtabsMode(), "overlay", "a narrow header still moves the tabs below it");
+    view.close();
+    assert.equal(stats.scrollReleased, stats.scrollCreated);
+  });
+
   test("21: unified 46px header tabs, right-stacked split rail, 3-way subtabsPlacement & keep-statusbar", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
