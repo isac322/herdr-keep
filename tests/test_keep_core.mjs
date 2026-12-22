@@ -8723,7 +8723,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const prevGetForInitErr = host.shared.get.bind(host.shared);
     let initThrew = false;
     host.shared.get = (k) => {
-      if (k === "keep.state" && !initThrew) {
+      if (k === "keep.stateRev" && !initThrew) {
         initThrew = true;
         throw new Error("simulated keep.state init read error");
       }
@@ -8752,7 +8752,39 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const storedRaw = host.shared.get("keep.state");
   assert.ok(Number(storedRaw?._rev) > 0, "keep.state embeds monotonic _rev");
   assert.equal(core.readStateRev(), Number(storedRaw._rev), "readStateRev returns embedded _rev");
-  assert.equal(host.shared.get("keep.stateRev"), undefined, "legacy keep.stateRev key is not written");
+  assert.equal(host.shared.get("keep.stateRev"), storedRaw._rev, "keep.stateRev publishes the same revision");
+  {
+    // Rendering with an unchanged revision must not copy the document again; a new revision must.
+    const prevGet = host.shared.get;
+    let reads = 0;
+    host.shared.get = (k) => {
+      if (k === "keep.state") reads += 1;
+      return prevGet.call(host.shared, k);
+    };
+    const prevRev = storedRaw._rev;
+    try {
+      core.getState();
+      core.readStateRev();
+      assert.equal(reads, 0, "an unchanged keep.stateRev serves the cached state");
+      const sessions = { ...storedRaw.sessions, "tb-q": { ...storedRaw.sessions["tb-q"], title: "Other writer" } };
+      host.shared.set("keep.stateRev", prevRev + 1);
+      host.shared.set("keep.state", { ...storedRaw, sessions, _rev: prevRev + 1 });
+      assert.equal(core.getState().sessions["tb-q"].title, "Other writer", "a new revision is read");
+      // An interrupted commit leaves the key ahead of the document; a header that writes no key leaves it null.
+      for (const key of [prevRev + 9, null]) {
+        host.shared.set("keep.stateRev", key);
+        host.shared.set("keep.state", { ...storedRaw, _rev: prevRev + 2 });
+        assert.equal(core.getState().sessions["tb-q"].title, "Q Thread", `keep.stateRev=${key} reads the document`);
+        host.shared.set("keep.state", { ...storedRaw, sessions, _rev: prevRev + 3 });
+        assert.equal(core.getState().sessions["tb-q"].title, "Other writer", `keep.stateRev=${key} never goes stale`);
+      }
+    } finally {
+      host.shared.get = prevGet;
+      host.shared.set("keep.stateRev", prevRev);
+      host.shared.set("keep.state", storedRaw);
+      core.getState();
+    }
+  }
   assert.equal(host.shared.get("keep.previews"), undefined, "legacy keep.previews shard is not written");
   assert.equal("previewLines" in storedRaw.sessions["tb-q"].snapshot, false, "previewLines stripped from keep.state");
   assert.equal(
@@ -8850,7 +8882,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     d.prCache["local::/tmp/repo::feat/keep-me"] = { root: "/tmp/repo", branch: "feat/keep-me", none: true };
   });
   host.shared.set = origSetCompact;
-  assert.deepEqual(compactWriteKeys, ["keep.state"], "compacted commit writes only single keep.state key");
+  assert.deepEqual(
+    compactWriteKeys,
+    ["keep.stateRev", "keep.state"],
+    "compacted commit writes the revision key, then the single document"
+  );
   const wireCompact = host.shared.get("keep.state");
   assert.ok(
     Array.isArray(wireCompact.sessions["compact-active"]?.trackedPrs),
@@ -9099,6 +9135,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
     stB.sessions["tb-rev"].title = "State B";
     stB._rev = extRev;
+    host.shared.set("keep.stateRev", extRev);
     host.shared.set("keep.state", stB);
     assert.equal(core.getState().sessions["tb-rev"].title, "State B", "reads external mod write State B");
     core.mutateState((d) => {
@@ -9109,6 +9146,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "State A",
       "reverting back to earlier State A writes through when another mod bumped stateRev"
     );
+
+    // A commit stopped between its two writes must not make the retry of the same state look already written.
+    const prevSet = host.shared.set;
+    let stopped = false;
+    host.shared.set = (k, v) => {
+      if (k === "keep.state" && !stopped) {
+        stopped = true;
+        throw new Error("simulated interruption before the document write");
+      }
+      return prevSet.call(host.shared, k, v);
+    };
+    const commitC = () =>
+      core.mutateState((d) => {
+        d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State C" });
+      });
+    try {
+      try {
+        commitC();
+      } catch {}
+      assert.equal(stopped, true, "the first commit stops after writing keep.stateRev");
+      assert.equal(core.getState().sessions["tb-rev"].title, "State A", "the unfinished commit is not served as state");
+      commitC();
+    } finally {
+      host.shared.set = prevSet;
+    }
+    const recovered = host.shared.get("keep.state");
+    assert.equal(recovered.sessions["tb-rev"].title, "State C", "retrying the same state writes the document");
+    assert.equal(host.shared.get("keep.stateRev"), recovered._rev, "the retry leaves both keys on one revision");
   }
 
   // Verify pre-welcome TCP EOF falls back cleanly to WebSocket and scopes unsupported cache to (url, token)
