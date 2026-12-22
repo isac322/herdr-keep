@@ -8057,15 +8057,17 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   }
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
   _nextStateRev = nextRev;
-  _cachedStateRev = nextRev;
-  _cachedDomainState = sanitizeDomainStateShape(lightState);
-  _lastWrittenStateJson = serialized;
-  _lastWrittenStateRev = nextRev;
+  const nextState = sanitizeDomainStateShape(lightState);
   // The key goes first: if the watchdog stops this call between the writes, readers see a revision they do not
   // hold and read the document. The other order could leave them on their old copy. Older keep-header builds write
   // only the document, but clear the key when they start.
   setShared(STATE_REV_KEY, nextRev);
   setShared("keep.state", { ...lightState, _rev: nextRev });
+  // Only a finished commit counts as written; otherwise a retry of the same state would be skipped as a duplicate.
+  _cachedStateRev = nextRev;
+  _cachedDomainState = nextState;
+  _lastWrittenStateJson = serialized;
+  _lastWrittenStateRev = nextRev;
 }
 
 function withStateBatch(fn: () => void, cx: KeepCx | Record<string, any> | null = null): void {

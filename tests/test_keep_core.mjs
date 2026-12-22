@@ -9146,6 +9146,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "State A",
       "reverting back to earlier State A writes through when another mod bumped stateRev"
     );
+
+    // A commit stopped between its two writes must not make the retry of the same state look already written.
+    const prevSet = host.shared.set;
+    let stopped = false;
+    host.shared.set = (k, v) => {
+      if (k === "keep.state" && !stopped) {
+        stopped = true;
+        throw new Error("simulated interruption before the document write");
+      }
+      return prevSet.call(host.shared, k, v);
+    };
+    const commitC = () =>
+      core.mutateState((d) => {
+        d.sessions["tb-rev"] = mkSessionView({ id: "tb-rev", title: "State C" });
+      });
+    try {
+      try {
+        commitC();
+      } catch {}
+      assert.equal(stopped, true, "the first commit stops after writing keep.stateRev");
+      assert.equal(core.getState().sessions["tb-rev"].title, "State A", "the unfinished commit is not served as state");
+      commitC();
+    } finally {
+      host.shared.set = prevSet;
+    }
+    const recovered = host.shared.get("keep.state");
+    assert.equal(recovered.sessions["tb-rev"].title, "State C", "retrying the same state writes the document");
+    assert.equal(host.shared.get("keep.stateRev"), recovered._rev, "the retry leaves both keys on one revision");
   }
 
   // Verify pre-welcome TCP EOF falls back cleanly to WebSocket and scopes unsupported cache to (url, token)
