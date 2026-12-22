@@ -160,13 +160,187 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       pin("pinned");
       const pinned = sidebar.view.render(sidebar.cx);
-      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 92);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 73);
       assert.ok(drv.findById(pinned, "ra-title-tb1").node);
       pin("active");
       assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
     } finally {
       settings.view.close();
       sidebar.view.close();
+    }
+  });
+
+  /** Lists only the idle threads `r0`, `r1`, ... and lays the sidebar out. */
+  const mountList = (drv, count, height) => {
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const now = drv.now();
+    const ids = Array.from({ length: count }, (_, i) => `r${i}`);
+    host.spaces = [
+      {
+        ...host.spaces[0],
+        tabs: ids.map((id, i) => ({ id, index: 10 + i, name: id, named: true, active: false, settled: false })),
+      },
+    ];
+    core.mutateState((d) => {
+      ids.forEach((id, i) => {
+        d.sessions[id] = drv.mkSessionView({
+          id,
+          spaceId: "sp1",
+          title: id,
+          shelf: "active",
+          ownActivity: "idle",
+          lastActivityAt: now - (i + 1) * 3_600_000,
+        });
+      });
+    });
+    const { view, cx } = drv.mountView("keep-sidebar");
+    core.clearToast();
+    const open = (tab) => {
+      host.focused = { space: "sp1", tab, pane: `p-${tab}` };
+      return view.render(cx);
+    };
+    nodeHandler(drv.findById(open("r0"), "keep-sidebar-root").node, "size_change")({ width: 312, height }, cx);
+    view.render(cx);
+    return { view, cx, open };
+  };
+
+  test("Cards reserve a second title line only while a listed title wraps, and never change under the pointer", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, cx } = mountList(drv, 3, 900);
+    try {
+      const cardHeights = () => ["r0", "r1", "r2"].map((id) => view._motionPrev.get(id).h);
+      const rename = (name) => {
+        drv.host.spaces[0].tabs.find((tab) => tab.id === "r1").name = name;
+        return view.render(cx);
+      };
+      const hover = (on) => {
+        let notified = 0;
+        const list = drv.findById(view.render(cx), "sb-top-region").node;
+        nodeHandler(list, "hover")(on, { ...cx, notify: () => notified++ });
+        return notified;
+      };
+      rename("Move Terraform state to the shared bucket");
+      assert.deepEqual(cardHeights(), [73, 73, 73], "A title of 250px fits the 257px line");
+      const tree = rename("Move Terraform state to the shared bucket in us-east-1");
+      assert.deepEqual(cardHeights(), [92, 92, 92], "One wrapping title gives every card the line");
+      await drv.clock.advance(1000);
+      assert.ok("whitespace_normal" in nodeProps(drv.findById(tree, "ra-title-r1").node));
+
+      hover(true);
+      const held = rename("Short");
+      assert.deepEqual(cardHeights(), [92, 92, 92], "Rows keep their height under the pointer");
+      assert.ok(drv.findById(held, "th-item-r1").node);
+      assert.equal(hover(false), 1, "The change follows once the pointer leaves");
+      const settled = view.render(cx);
+      assert.deepEqual(cardHeights(), [73, 73, 73]);
+      assert.ok(view._flips.get("top:r2").from > 0, "Rows below travel to their new place");
+      assert.ok("truncate" in nodeProps(drv.findById(settled, "ra-title-r1").node));
+    } finally {
+      view.close();
+    }
+  });
+
+  test("Revealing the open thread lands on a row boundary and leaves waiting rows on screen", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { core } = drv;
+    const listH = 400;
+    const { view, open } = mountList(drv, 12, listH + core.UI.barH + core.UI.statusH);
+    try {
+      const target = (tree) => {
+        const mark = drv.findById(tree, "sb-reveal-mark").node;
+        return mark ? nodeProps(mark).top : null;
+      };
+      const wait = (ids) =>
+        core.mutateState((d) => {
+          for (const id of ids) {
+            d.sessions[id] = drv.patchSessionView(d.sessions[id], {
+              ownActivity: "pending_approval",
+              effectiveActivity: "pending_approval",
+              isOwnBlocked: true,
+              primaryAttention: { kind: "pending_approval", source: "self", urgencyRank: 5, elevatesInActive: true },
+            });
+          }
+        });
+      assert.equal(view.topScroll.scrollToCalls.length, 0, "The first layout starts at the top");
+
+      // Rows are 73px: r7 ends at 584, so the list must pass 184 and stops at the next row.
+      assert.equal(target(open("r7")), 219);
+      assert.equal(view.topScroll.scrollToCalls.at(-1), 1);
+      view.topScroll._mockOffset = { x: 0, y: 219 };
+      await drv.clock.advance(60);
+      assert.equal(target(open("r5")), null, "A visible row stays put");
+      assert.equal(target(open("r1")), 73, "Upwards the row itself is the first one");
+      view.topScroll._mockOffset = { x: 0, y: 73 };
+      await drv.clock.advance(60);
+      assert.equal(target(open("r11")), 511, "The last row leaves room under the list instead of cutting the first");
+      assert.equal(12 * 73 + view._revealTail.top - listH, 511);
+      await drv.clock.advance(60);
+
+      view.topScroll._mockOffset = { x: 0, y: 0 };
+      wait(["r0"]);
+      open("r1");
+      await drv.clock.advance(60);
+      assert.equal(target(open("r8")), null, "A waiting row on screen wins over a row with no room beside it");
+      await drv.clock.advance(60);
+      wait(["r8"]);
+      open("r2");
+      await drv.clock.advance(60);
+      view.topScroll._mockOffset = { x: 0, y: 365 };
+      assert.notEqual(target(open("r8")), null, "A thread that waits itself is always revealed");
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The open thread keeps its row under a shut shelf", () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    const { view, open } = mountList(drv, 4, 900);
+    try {
+      drv.core.mutateState((d) => {
+        d.ui.collapsedSections = { settled: true };
+        for (const id of ["r1", "r2"]) {
+          d.sessions[id] = drv.patchSessionView(d.sessions[id], { shelf: "settled", settledAt: drv.now() });
+        }
+      });
+      const shelfRows = (tree) =>
+        drv.collectIds(drv.findById(tree, "sb-shelf-body-settled").node).filter((id) => id.startsWith("th-item-"));
+      const bodyH = (tree) => nodeProps(drv.findById(tree, "sb-shelf-body-settled").node).h;
+      const shut = open("r0");
+      assert.deepEqual([shelfRows(shut), bodyH(shut)], [[], 0]);
+      const held = open("r2");
+      assert.deepEqual([shelfRows(held), bodyH(held)], [["th-item-r2"], 42]);
+      assert.equal(drv.findById(held, "sb-dock-sash").node, null, "One held row needs no sash");
+      drv.clickElement(held, "sec-hdr-settled");
+      const opened = open("r2");
+      assert.deepEqual([shelfRows(opened).length, bodyH(opened)], [2, 84]);
+      drv.clickElement(opened, "sec-hdr-settled");
+      assert.deepEqual(shelfRows(open("r2")), ["th-item-r2"]);
+      open("r0");
+      assert.equal(bodyH(open("r0")), 0);
+    } finally {
+      view.close();
+    }
+  });
+
+  test("The status bar shows the undo strip while the sidebar is hidden", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { view, cx } = drv.mountView("keep-statusbar");
+    try {
+      drv.core.showToast("Archived", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+      assert.equal(drv.findById(view.render(cx), "sb-toast-undo").node, null, "The sidebar has it");
+      drv.resetLayout({ sideHidden: true });
+      const tree = view.render(cx);
+      assert.ok(drv.collectText(drv.findById(tree, "sb-toast").node).includes("Archived"));
+      drv.clickElement(tree, "sb-toast-undo");
+      assert.equal(drv.findById(view.render(cx), "sb-toast").node, null);
+    } finally {
+      view.close();
     }
   });
 
@@ -200,8 +374,11 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       const card = (item, over = {}, sec = "active") =>
         view.rowNodeFor(core.C(), item, sec, { ...core.getSettings(), ...over }, "tb1", Date.now());
       const height = (item, over, sec) => nodeProps(drv.findById(card(item, over, sec), "th-item-tx").node).h;
+      // A listed title that wraps gives every card its second title line.
+      host.spaces[0].tabs.find((tab) => tab.id === "tb1").name = base.title;
       const at = (width) => {
         view.viewW = width;
+        view.render(cx);
         return height(base);
       };
 
@@ -576,8 +753,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
       assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
-      assert.equal(activeH, 92);
-      assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
+      assert.equal(activeH, 73);
+      assert.ok(Object.hasOwn(nodeProps(title), "font_medium"), "Selecting a card does not reflow its title");
       // Verify bottom shelf compact row title steps down to fsSub
       const shelfRow = findById(getTree(), "th-item-tb2").node;
       const collectTextSizes = (root) => {
@@ -679,14 +856,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       );
       const tab = host.spaces[0].tabs.find((tab) => tab.id === "tb1");
       const original = tab.name;
-      const slotsBefore = [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]);
       tab.name = "테스트 제목 ".repeat(12);
-      assert.equal(nodeProps(findById(getTree(), "th-item-tb1").node).h, activeH);
-      assert.deepEqual(
-        [...view._motionPrev].map(([id, slot]) => [id, slot.y, slot.h]),
-        slotsBefore,
-        "Renaming never pushes another row down"
-      );
+      assert.ok(nodeProps(findById(getTree(), "th-item-tb1").node).h > activeH, "A title that wraps gets its line");
       tab.name = original;
       view.viewW = 312;
       const prevSpaces = [...host.spaces];
@@ -1613,8 +1784,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         "keep-dormant disables resume click while resumingByTab is active"
       );
       assert.ok(
-        collectText(resumeBtn).join(" ").includes(core.t("common.loading")),
-        "keep-dormant shows loading label while resuming"
+        collectText(resumeBtn).join(" ").includes(core.t("dormant.resumeSession")),
+        "keep-dormant keeps the button's label while resuming"
       );
       dormBusyView.close?.();
 
@@ -1961,11 +2132,13 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           assert.deepEqual(params.patch.projectGitAutoFetchOverrides[alphaKey], expected ?? undefined);
         };
 
-        const tree = render();
-        const ruleText = collectText(findById(tree, "pc-proj-0").node);
+        const closed = render();
+        const cardText = collectText(findById(closed, "set-card-project-rules").node);
         for (const key of ["settings.pcCleanup", "settings.gitAutoFetchTitle", "settings.pcHandoffLabel"]) {
-          assert.ok(ruleText.includes(core.t(key)), "Each exception identifies the setting it overrides");
+          assert.equal(cardText.filter((text) => text === core.t(key)).length, 1, "One header row names each column");
         }
+        for (const id of collectIds(closed).filter((x) => /^pc-proj-\d+-toggle$/.test(x))) clickElement(closed, id);
+        const tree = render();
         assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
         selected(tree, "git-auto-fetch-7");
         const alphaRow = collectIds(tree).find((id) => {
@@ -2003,6 +2176,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         view.targetMachine = peer;
         clickElement(render(), "git-auto-fetch-15");
         assert.deepEqual(latestMutation().params, { machine: peer, patch: { gitAutoFetchMinutes: 15 } });
+        clickElement(render(), "pc-proj-0-toggle");
         clickElement(render(), "pc-fetch-mode-0-off");
         assert.deepEqual(latestMutation().params, {
           machine: peer,

@@ -244,6 +244,8 @@ export default class KeepFileViewer extends View {
   findInput!: InputState | null;
   _syncPlaceholder!: () => void;
 
+  /** Wrap setting the open editors were last given. */
+  _appliedWrap!: boolean;
   _primaryGen!: number;
   _secondaryGen!: number;
   primaryDoc!: LoadedDoc;
@@ -325,6 +327,7 @@ export default class KeepFileViewer extends View {
       },
     ]);
 
+    this._appliedWrap = getFileViewerSoftWrap();
     this._primaryGen = 0;
     this._secondaryGen = 0;
     this.primaryDoc = emptyDoc();
@@ -771,8 +774,15 @@ export default class KeepFileViewer extends View {
   }
 
   toggleSoftWrap(c2: Context): void {
-    const nextWrap = !getFileViewerSoftWrap();
-    setFileViewerSoftWrap(nextWrap);
+    setFileViewerSoftWrap(!getFileViewerSoftWrap());
+    this.applySoftWrap();
+    c2.notify();
+  }
+
+  /** Brings the open editors to the shared wrap setting, which the Changes panel also flips. */
+  applySoftWrap(): void {
+    const nextWrap = getFileViewerSoftWrap();
+    this._appliedWrap = nextWrap;
     for (const [doc, slot] of [
       [this.primaryDoc, "primary"],
       [this.secondaryDoc, "secondary"],
@@ -790,7 +800,6 @@ export default class KeepFileViewer extends View {
         }
       }
     }
-    c2.notify();
   }
 
   openFind(c2?: Context): void {
@@ -836,6 +845,15 @@ export default class KeepFileViewer extends View {
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
       this._syncPlaceholder();
+      if (getFileViewerSoftWrap() !== this._appliedWrap) {
+        this._appliedWrap = getFileViewerSoftWrap();
+        // Editors change outside render.
+        this._scope?.spawn(async (c2, isClosed) => {
+          if (isClosed()) return;
+          this.applySoftWrap();
+          c2.notify();
+        });
+      }
       const mySlot = props()?.slot === "bottom" ? "bottom" : "right";
       const myNodeId = mySlot === "bottom" ? "file-stage-bottom" : "file-stage";
       const c = C();

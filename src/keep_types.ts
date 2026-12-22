@@ -108,7 +108,6 @@ export interface ThemePalette {
   popover: Color;
   raised: Color;
   hover: Color;
-  hdrHover: Color;
   selected: Color;
   active: Color;
   btnBg: Color;
@@ -117,16 +116,18 @@ export interface ThemePalette {
   scrim: Color;
   rimTop: Color;
   floatEdge: Color;
-  shadowBacking: Color;
-  rowAlt: Color;
   border: Color;
   borderSubtle: Color;
   borderStrong: Color;
+  /** Dividers and card outlines drawn on `popover`; `borderSubtle` is for canvas and chrome. */
+  ruleOnPopover: Color;
   focusBorder: Color;
   input: Color;
   fg: Color;
   muted: Color;
   dim: Color;
+  /** Text and icon of a control that cannot be used now. `dim` is metadata. */
+  disabled: Color;
   accent: Color;
   accentText: Color;
   accentFg: Color;
@@ -137,28 +138,23 @@ export interface ThemePalette {
   selRail: Color;
   working: Color;
   workingSurface: Color;
-  workingBorder: Color;
   blocked: Color;
   blockedSurface: Color;
   blockedBorder: Color;
   done: Color;
   doneSurface: Color;
-  doneBorder: Color;
   diffAdd: Color;
   diffDel: Color;
   error: Color;
   errorFg: Color;
   errorSurface: Color;
-  errorBorder: Color;
   violet: Color;
   violetSurface: Color;
   indigo: Color;
   indigoSurface: Color;
   indigoSoft: Color;
-  indigoBorder: Color;
   sleeping: Color;
   sleepingSurface: Color;
-  switchKnob: Color;
   switchKnobOff: Color;
 }
 

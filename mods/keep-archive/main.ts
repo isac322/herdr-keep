@@ -42,6 +42,7 @@ import {
   zedDlgFoot,
   zedDlgHead,
   zedEmpty,
+  zedFocusOrder,
   zedIconBtn,
   zedInertRegion,
   zedListRow,
@@ -329,7 +330,7 @@ export default class KeepArchive extends View {
     const remote = row.machine && row.machine !== "local" ? row.machine : null;
     const health = remote != null ? getMachineHealth(remote) : null;
     const meta = [
-      row.project,
+      this.sort === "project" ? null : row.project,
       remote ? formatHostLabel(remote) : null,
       age ? t(age === t("time.now") ? "archive.ageNow" : "archive.age", { age }) : null,
       worktree != null ? t(worktree ? "archive.worktreePresent" : "archive.worktreeRemoved") : null,
@@ -383,20 +384,9 @@ export default class KeepArchive extends View {
         )
         .child(
           zedInertRegion(!showActions, () =>
-            h_flex()
+            div()
               .flex_none()
-              .items_center()
               .when(!showActions, (el) => el.invisible())
-              .child(
-                zedIconBtn(c, {
-                  id: `archive-restore-${row.id}`,
-                  icon: ACTION_ICON.restore,
-                  tip: t("archive.restoreThread", { title: row.title }),
-                  size: "sm",
-                  disabled: this.busy,
-                  onClick: (_ev, cx) => this.restore([row], cx),
-                })
-              )
               .child(
                 zedIconBtn(c, {
                   id: `archive-delete-${row.id}`,
@@ -408,6 +398,17 @@ export default class KeepArchive extends View {
                 })
               )
           )
+        )
+        .child(
+          zedBtn(c, {
+            id: `archive-restore-${row.id}`,
+            label: t("common.restore"),
+            tooltip: t("archive.restoreThread", { title: row.title }),
+            variant: "ghost",
+            size: "xs",
+            disabled: this.busy,
+            onClick: (_ev, cx) => this.restore([row], cx),
+          })
         )
     );
   }
@@ -537,7 +538,8 @@ export default class KeepArchive extends View {
     let lastGroup: string | null = null;
     const items: Element[] = [];
     for (const row of visible) {
-      const item = this.renderRow(c, row);
+      // Built before the head and the search field, but Tab reaches the rows after them.
+      const item = zedFocusOrder(1, () => this.renderRow(c, row));
       if (byProject && lastGroup !== row.projectKey) {
         lastGroup = row.projectKey;
         // Keep the section heading with its first row for scroll_to_item.
@@ -605,7 +607,7 @@ export default class KeepArchive extends View {
                 this.sort = mode;
                 this.resetScroll(c2);
               },
-              { h: UI.inputH }
+              { h: UI.ctlH }
             ).tooltip(t("archive.sort"))
           )
       )
@@ -622,7 +624,7 @@ export default class KeepArchive extends View {
               hint: rows.length ? null : t("archive.emptyHint"),
             })
       )
-      .child(this.renderFooter(c, picked, visible))
+      .child(zedFocusOrder(2, () => this.renderFooter(c, picked, visible)))
       .when(toast != null, (el) =>
         el.child(
           div()

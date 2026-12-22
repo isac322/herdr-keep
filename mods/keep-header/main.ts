@@ -113,6 +113,8 @@ import {
   getDaemonPeers,
   daemonPeersSignature,
   hostZoom,
+  estimateTextW,
+  fairTextWidth,
 } from "../../src/keep_core.ts";
 import type { ActivePopupState, KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -139,12 +141,15 @@ const PILL_TONE: Record<string, string> = {
   plan_ready: "violet",
 };
 
-/** Rough width of a UI label, to decide what fits before it is laid out. */
+/** Width to reserve for a 12px label: measured one size up, which covers the semibold of an active tab. */
 function labelWidth(text: string): number {
-  let w = 0;
-  for (const ch of text) w += ch.charCodeAt(0) > 0x2e7f ? 13 : 7;
-  return w;
+  return Math.ceil(estimateTextW(text, UI.fsControl));
 }
+
+/** A sub-agent tab without its name: padding, icon, dot, close button and edge. */
+const SUBTAB_CHROME_W = 76;
+const MIN_SUBTAB_TEXT_W = 132;
+const MAX_SUBTAB_TEXT_W = 240;
 
 export default class KeepHeader extends View {
   _closed!: boolean;
@@ -418,56 +423,26 @@ export default class KeepHeader extends View {
 
   winControls(c: ThemePalette, w: ReturnType<typeof hostWindow>): Element | null {
     if (!w?.buttons) return null;
-    const onMin = () => run("window.minimize");
-    const onMax = () => run("window.maximize");
     return h_flex()
       .flex_none()
       .gap(2)
       .items_center()
       .child(zedVRule(c))
       .child(
-        zedInteractive(
-          div()
-            .w(28)
-            .h(28)
-            .rounded(0)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(UI.fsControl)
-            .text_color(c.muted)
-            .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-            .child("−"),
-          {
-            id: "hdr-win-min",
-            role: "button",
-            label: t("header.minimizeWindow"),
-            stopProp: true,
-            onClick: onMin,
-          }
-        )
+        zedIconBtn(c, {
+          id: "hdr-win-min",
+          icon: "minimize",
+          tip: t("header.minimizeWindow"),
+          onClick: () => run("window.minimize"),
+        })
       )
       .child(
-        zedInteractive(
-          div()
-            .w(28)
-            .h(28)
-            .rounded(0)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(UI.fsControl)
-            .text_color(c.muted)
-            .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-            .child(w.maximized ? "❐" : "□"),
-          {
-            id: "hdr-win-max",
-            role: "button",
-            label: w.maximized ? t("header.restoreWindow") : t("header.maximizeWindow"),
-            stopProp: true,
-            onClick: onMax,
-          }
-        )
+        zedIconBtn(c, {
+          id: "hdr-win-max",
+          icon: w.maximized ? "restore-window" : "maximize",
+          tip: w.maximized ? t("header.restoreWindow") : t("header.maximizeWindow"),
+          onClick: () => run("window.maximize"),
+        })
       )
       .child(
         zedIconBtn(c, {
@@ -746,21 +721,16 @@ export default class KeepHeader extends View {
               )
               .when(hasBackTarget, (el) =>
                 el.child(
-                  h_flex()
-                    .flex_initial()
-                    .min_w(0)
-                    .max_w(compactXs ? 140 : compactSm ? 200 : 280)
-                    .overflow_hidden()
-                    .child(
-                      zedBtn(c, {
-                        id: "ph-back-btn",
-                        label: backLabel,
-                        icon: "chevron-left",
-                        variant: "ghost",
-                        size: "xs",
-                        onClick: () => closeProjectHome(),
-                      })
-                    )
+                  zedBtn(c, {
+                    id: "ph-back-btn",
+                    label: backLabel,
+                    tooltip: backLabel,
+                    icon: "chevron-left",
+                    variant: "ghost",
+                    size: "xs",
+                    maxW: compactXs ? 140 : compactSm ? 200 : 280,
+                    onClick: () => closeProjectHome(),
+                  })
                 )
               )
           )
@@ -867,7 +837,7 @@ export default class KeepHeader extends View {
       const stateBtns = (tight ? 1 : 3) + (info.detachedFromTab ? 1 : 0);
       const actionsW = isRenamingCur
         ? 0
-        : stateBtns * 31 + 19 + (compactXs ? 2 : 3) * 33 + (canAwait ? 41 : 0) + (activeHo ? 185 : 0);
+        : stateBtns * 31 + 13 + (compactXs ? 2 : 3) * 33 + (canAwait ? 41 : 0) + (activeHo ? 185 : 0);
       let room = hdrW - padL - 12 - 14 - (sideHidden ? 34 : 0) - (w?.buttons ? 101 : 0) - actionsW;
 
       let primaryBtn: Element | null = null;
@@ -1212,10 +1182,20 @@ export default class KeepHeader extends View {
         badge && PILL_TONE[badge.id] && !isRenamingCur && room - pillW - stripMinW >= MIN_TITLE_W
       );
       if (showPill) room -= pillW;
-      // Tabs beside the main one never change its width, so this cannot flip when they start to scroll.
-      const tabsW =
-        stripKeys.reduce((sum, key) => sum + (this._tabWidths[key] || 170), 0) +
+      // The thread title keeps its own width first; the sub-agent names share what is left. All of it
+      // comes from estimates and file tabs of fixed width, so it cannot flip when the strip scrolls.
+      const fileTabsW =
+        leftFileTabs.reduce((sum, ft) => sum + (this._tabWidths[fileTabKey(ft.path, ft.machine)] || 170), 0) +
         Math.min(splitRailMaxW, splitFileTabs.length * 170);
+      const titleNeedW = Math.min(MAX_TITLE_W, 61 + labelWidth(info.title));
+      const subNameW = subChildren.map((ch) => labelWidth(ch.name || ch.address));
+      const subTextW = fairTextWidth(
+        subNameW,
+        room - titleNeedW - fileTabsW - subChildren.length * SUBTAB_CHROME_W,
+        MIN_SUBTAB_TEXT_W,
+        MAX_SUBTAB_TEXT_W
+      );
+      const tabsW = subNameW.reduce((sum, w) => sum + Math.min(w, subTextW) + SUBTAB_CHROME_W, fileTabsW);
       const titleMaxW = !pinMain
         ? MAX_TITLE_W
         : tight
@@ -1466,14 +1446,14 @@ export default class KeepHeader extends View {
                                     .items_center()
                                     .border_r_1()
                                     .border_color(c.border)
-                                    .child(svg(I("terminal")).w(12).h(12).flex_none().text_color(c.muted))
+                                    .child(svg(I("terminal")).size(UI.iconSm).flex_none().text_color(c.muted))
                                     .child(div().w(6).h(6).flex_none().rounded_full().bg(activityColor(c, ch.status)))
                                     .child(
                                       flexTruncateText(ch.name || ch.address, {
                                         size: UI.fsSub,
                                         weight: active ? "semibold" : "medium",
                                         flex: false,
-                                        maxW: 132,
+                                        maxW: subTextW,
                                       })
                                     )
                                     .child(
@@ -1577,9 +1557,6 @@ export default class KeepHeader extends View {
                           id: "hdr-await-children",
                           icon: "hourglass",
                           tip: info.isAwaitingChildren ? t("sidebar.stopAwaitChildren") : t("sidebar.awaitChildren"),
-                          bg: c.raised,
-                          color: c.working,
-                          hoverBg: c.workingSurface,
                           active: Boolean(info.isAwaitingChildren),
                           activeBg: c.workingSurface,
                           activeColor: c.working,
@@ -1612,8 +1589,7 @@ export default class KeepHeader extends View {
                           .tooltip(t("handoff.frozenBannerTitle", { target: activeHo.targetMachine }))
                           .child(
                             svg(I(isFailed ? "alert-circle" : "spinner"))
-                              .w(12)
-                              .h(12)
+                              .size(UI.iconSm)
                               .flex_none()
                               .text_color(isFailed ? c.error : c.accentText)
                               .when(!isFailed, (x) => x.spin(900))
@@ -1658,10 +1634,7 @@ export default class KeepHeader extends View {
                     .flex_none()
                     .items_center()
                     .gap(3)
-                    .px(3)
-                    .py(2)
                     .rounded(0)
-                    .bg(c.raised)
                     .when(Boolean(primaryBtn), (el) => el.child(div().mr(2).child(primaryBtn!)))
                     .when(!tight, (row) =>
                       row.child(
@@ -1673,7 +1646,6 @@ export default class KeepHeader extends View {
                             "keep-header.toggle_pin"
                           ),
                           active: info.pinned,
-                          activeColor: c.fg,
                           quiet,
                           onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
                         })
@@ -1692,7 +1664,6 @@ export default class KeepHeader extends View {
                                   "keep-header.open_snooze"
                                 ),
                           active: info.snoozedActive,
-                          activeColor: c.blocked,
                           quiet,
                           onMouseDown: (ev) => {
                             this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
@@ -1725,7 +1696,6 @@ export default class KeepHeader extends View {
                             "keep-header.toggle_settle"
                           ),
                           active: info.settled,
-                          activeColor: c.done,
                           quiet,
                           onClick: () => requestSettleThread(tab.id, !info.settled, "manual"),
                         })

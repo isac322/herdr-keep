@@ -14,7 +14,7 @@ Layer 2: src/keep_ui.ts       (Option B GPUI adapters + QA node registration + s
    zedBtn / zedIconBtn / zedSwitch / zedSeg / zedStepper / zedInputBar / zedSearchBar / zedInputField / zedPill
    zedMenuRow / zedMenuList / zedMenuSep / zedSectionHead / zedEmpty / zedCheckbox / zedConfirm / zedVRule
    zedInteractive / zedRailRow / zedTab / zedListRow / zedDisclosureHeader / zedVirtualList
-   zedReorderStrip / zedCodeEditor / zedMarkdownView / zedInlineEdit / zedScrollRegion
+   zedReorderStrip / zedCodeEditor / zedMarkdownView / zedScrollRegion
    zedPopupFrame / zedDialogFrame   +   zedHoverGroup / zedDisclosureBody / zedInertRegion / zedParentScope
         |
 Layer 3: mods/keep-*/main.ts  (bind scope in init, wrap render, import adapters via keep_core.ts)

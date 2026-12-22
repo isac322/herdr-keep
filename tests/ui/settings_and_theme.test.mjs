@@ -109,7 +109,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가…") && ntKo.includes("시작"),
         "keep-new-thread launcher renders Korean"
       );
-      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)…");
+      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색");
       await flushAsync();
       assert.equal(
         sbM.view.search.placeholder,
@@ -211,11 +211,11 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       );
       const npKoTxt = textStr(npM);
       assert.ok(
-        npKoTxt.includes("추가 후 프로젝트 홈 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."),
+        npKoTxt.includes("추가 후 프로젝트 홈 열기") && npKoTxt.includes("머신") && !npKoTxt.includes("newProject."),
         "keep-new-project A2 renders Korean without raw i18n keys"
       );
       const dmKo = textStr(dmM);
-      assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("여기서 재개"), "keep-dormant renders Korean");
+      assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("정리된 채로 재개"), "keep-dormant renders Korean");
       host.props = shM.props;
       assert.ok(
         collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"),
@@ -232,7 +232,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntEn = textStr(ntEnM);
       await flushAsync();
       assert.equal(sbM.view.search.placeholder, "Search");
-      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)…");
+      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects");
       assert.ok(
         ntEn.includes("No project") && ntEn.includes("Add new project…") && ntEn.includes("Start"),
         "keep-new-thread launcher renders English"
@@ -311,9 +311,12 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         assert.equal(nodeProps(findById(stTree2, "set-body-scroll-storage").node)?.track_scroll, stHandle);
 
         // Measure & toggle first per-project cleanup override while open->inherit->custom
-        const pcRevId = collectIds(stTree2).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
+        assert.ok(!collectIds(stTree2).includes("pcmode-0-custom"), "A closed project row builds no controls");
+        clickElement(stTree2, "pc-proj-0-toggle");
+        const stTreeOpen = stAView.render(stACx);
+        const pcRevId = collectIds(stTreeOpen).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
         assert.ok(pcRevId, "Storage tab mounts per-project animatedReveal");
-        nodeHandler(findById(stTree2, `${pcRevId}-inner`).node, "size_change")({ width: 560, height: 270 }, stACx);
+        nodeHandler(findById(stTreeOpen, `${pcRevId}-inner`).node, "size_change")({ width: 560, height: 270 }, stACx);
         const stTree3 = stAView.render(stACx);
         assert.equal(
           nodeProps(findById(stTree3, pcRevId).node)?.h,
@@ -847,6 +850,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           undefined,
           "24 (E1): Run cleanup disabled when all rules are off"
         );
+        clickElement(perfView.render(perfCx), "pc-proj-0-toggle");
         clickElement(perfView.render(perfCx), "pcmode-0-custom");
         clickElement(perfView.render(perfCx), "pc-mrg-0");
         assert.equal(
@@ -1096,8 +1100,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           "24 (Agent-online-reprobe): re-probed online host clears Offline pill"
         );
         assert.ok(
-          reOnlineText.includes("3/5") && reOnlineIds.includes("set-ag-tile-claude"),
-          "24 (Agent-online-reprobe): re-probed online host displays 3/5 pin count and lattice tiles"
+          reOnlineText.includes(core.t("agents.pinnedCount", { count: 3, max: 5 })) &&
+            reOnlineIds.includes("set-ag-tile-claude"),
+          "24 (Agent-online-reprobe): re-probed online host displays the pin count and tiles"
         );
         reView.close?.();
 

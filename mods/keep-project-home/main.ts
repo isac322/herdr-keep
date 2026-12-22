@@ -1,13 +1,21 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, ScrollHandle, Popup } from "gpui-base";
-import { agents, checking, knownAgents, nextCommand, panes, settings as hostSettings, spaces, terminals } from "herdr";
-import type { AgentDef, Color, KeepCx, KeepUiState, ResolvedMachineAgent, ViewScope } from "../../src/keep_types.ts";
+import { agents, checking, knownAgents, nextCommand, panes, spaces, terminals } from "herdr";
+import type {
+  AgentDef,
+  AttentionKind,
+  Color,
+  KeepCx,
+  KeepUiState,
+  ResolvedMachineAgent,
+  ThemePalette,
+  ViewScope,
+} from "../../src/keep_types.ts";
 import {
   C,
   I,
   UI,
-  ACTION_ICON,
   t,
   withFrameSnapshot,
   frameShared as shared,
@@ -55,6 +63,12 @@ import {
   showToast,
   getState,
   setUi,
+  formatStroke,
+  shortFolder,
+  activeUrgency,
+  attentionPill,
+  machineIcon,
+  zedNotice,
   getMachineHealth,
   backfillGitCacheFromBranches,
   findUnifiedProjectByKey,
@@ -86,10 +100,40 @@ import {
   hostZoom,
 } from "../../src/keep_core.ts";
 
-type PopoverKind = "machine" | "agent" | "base" | "worktrees" | "threads" | null;
+type PopoverKind = "machine" | "agent" | "base" | "worktrees" | null;
 
-/** Widest the launch panel gets. */
-const PANEL_W = 640;
+type ThreadBuckets = { all: ThreadRow[]; hasMultiHostThreads: boolean };
+
+type ThreadRow = {
+  tabId: string;
+  title: string;
+  isUntitled: boolean;
+  promotedBranchTitle: boolean;
+  untitledSubLabel: string | null;
+  agent: string;
+  machine: string | null;
+  bindingKey: string;
+  folder: string | null;
+  branch: string | null;
+  settled: boolean;
+  snoozed: boolean;
+  updatedAt: number;
+  /** Order inside its group, highest first. */
+  sortAt: number;
+  urgency: number;
+  attentionKind: AttentionKind | null;
+  attentionReason: string | null;
+  attentionTone: "blocked" | "indigo" | "error" | "violet";
+  status: string;
+};
+
+/** Widest the page column gets: the launcher and the threads below it. */
+const PAGE_W = 720;
+const MASTHEAD_H = 48;
+/** A thread row: title and branch. The height is the same without a branch. */
+const THREAD_ROW_H = 44;
+/** Rows a group shows, and how many each "Show more" adds: an old project can hold hundreds. */
+const GROUP_ROWS = 8;
 /** Last row of a picker with its separator and padding, below the scrolling rows. */
 const POP_FOOT_H = UI.listRowH + 2 * UI.menuPadY + 5;
 
@@ -124,6 +168,10 @@ export default class KeepProjectHome extends View {
   popover!: PopoverKind;
   popIdx!: number;
   threadHostFilter!: string;
+  pageScroll!: ScrollHandle;
+  /** Thread under the arrow keys; null while the keyboard is on the launcher. */
+  threadCursor!: string | null;
+  private _groupLimits!: Record<string, number>;
   baseByBinding!: Record<string, string>;
   branchCache!: Record<
     string,
@@ -166,6 +214,9 @@ export default class KeepProjectHome extends View {
     this.popover = null;
     this.popIdx = -1;
     this.threadHostFilter = "all";
+    this.pageScroll = ScrollHandle.new();
+    this.threadCursor = null;
+    this._groupLimits = {};
     this.baseByBinding = {};
     this.branchCache = {};
 
@@ -221,19 +272,31 @@ export default class KeepProjectHome extends View {
     this.branchInput?.release();
     this.titleInput?.release();
     this.popScroll?.release();
+    this.pageScroll?.release();
   }
 
   private makeInput(placeholderKey: string, value = "", focused = false): InputState {
     const input = trackInputFocus(InputState.new({ placeholder: t(placeholderKey), value }), {
       initialFocused: focused,
     });
-    onInputChange(input, (_e, c2) => c2.notify());
-    input.on("submit", (_e, c2) => this.launch(c2));
+    onInputChange(input, (_e, c2) => {
+      this.threadCursor = null;
+      c2.notify();
+    });
+    input.on("submit", (_e, c2) => this.commit(c2));
     return input;
   }
 
-  shortFolder(folder: string): string {
-    return String(folder || "").replace(/^\/(?:Users|home)\/[^/]+/, "~");
+  /** Enter opens the thread the arrow keys picked, otherwise it starts a new one. */
+  private commit(cx: KeepCx): void {
+    if (this.threadCursor) this.openThread(this.threadCursor, cx);
+    else this.launch(cx);
+  }
+
+  private openThread(tabId: string, cx: KeepCx): void {
+    this.threadCursor = null;
+    selectThread(tabId);
+    cx.notify();
   }
 
   machineLabel(machine: string | null | undefined, allBindings?: UnifiedBinding[]): string {
@@ -555,54 +618,12 @@ export default class KeepProjectHome extends View {
     });
   }
 
-  projectThreadBuckets(proj: UnifiedProject): {
-    all: Array<{
-      tabId: string;
-      title: string;
-      isUntitled: boolean;
-      promotedBranchTitle: boolean;
-      untitledSubLabel: string | null;
-      agent: string;
-      machine: string | null;
-      bindingKey: string;
-      folder: string | null;
-      branch: string | null;
-      settled: boolean;
-      snoozed: boolean;
-      updatedAt: number;
-      urgent: boolean;
-      attentionReason: string | null;
-      attentionTone: "blocked" | "indigo" | "error" | "violet";
-      status: string;
-    }>;
-    attn: number;
-    working: number;
-    active: number;
-    dormant: number;
-    hasMultiHostThreads: boolean;
-  } {
+  projectThreadBuckets(proj: UnifiedProject): ThreadBuckets {
     const st = getState();
     const s = getSettings();
     const grouping = s.sidebarProjectGroupingMode || "repository";
-    const rows: Array<{
-      tabId: string;
-      title: string;
-      isUntitled: boolean;
-      promotedBranchTitle: boolean;
-      untitledSubLabel: string | null;
-      agent: string;
-      machine: string | null;
-      bindingKey: string;
-      folder: string | null;
-      branch: string | null;
-      settled: boolean;
-      snoozed: boolean;
-      updatedAt: number;
-      urgent: boolean;
-      attentionReason: string | null;
-      attentionTone: "blocked" | "indigo" | "error" | "violet";
-      status: string;
-    }> = [];
+    const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
+    const rows: ThreadRow[] = [];
     const seenIds = new Set<string>();
     const allSpaces = spaces();
     const allPanes = panes();
@@ -664,7 +685,7 @@ export default class KeepProjectHome extends View {
         const cls = resolveSessionView(tab, sp, sess, s, st, tabPanes, termMap, agentMap, pal);
         if (cls.archived) continue;
         hostSet.add(owningBKey);
-        const urgent = Boolean(cls.primaryAttention?.elevatesInActive);
+        const urgency = activeUrgency(cls);
         const attentionTone = resolveSessionAttentionTone(cls, { includeUnread: false }) || "blocked";
         rows.push({
           tabId: tab.id,
@@ -680,7 +701,12 @@ export default class KeepProjectHome extends View {
           settled: Boolean(cls.settled),
           snoozed: Boolean(cls.snoozedActive),
           updatedAt: Number(cls.lastActivityAt || cls.updatedAt || sess?.lastActivityAt || sess?.updatedAt || 0),
-          urgent,
+          // The sidebar's shelves: the last settled first, the next to wake first.
+          sortAt: Number(
+            cls.settled ? cls.settledAt || 0 : cls.snoozedActive ? -(cls.snoozedUntil || 0) : cls[sortBy] || 0
+          ),
+          urgency,
+          attentionKind: urgency > 0 ? cls.primaryAttention!.kind : null,
           attentionReason: cls.badge?.label || cls.statusMsg || (cls.isWokeAttention ? t("badge.shortWoke") : null),
           attentionTone,
           status: cls.isWorkingNow ? "working" : cls.effectiveActivity || "idle",
@@ -688,25 +714,9 @@ export default class KeepProjectHome extends View {
       }
     }
 
-    rows.sort((a, b) => Number(b.urgent) - Number(a.urgent) || b.updatedAt - a.updatedAt);
-    let attnCount = 0;
-    let workingCount = 0;
-    let activeCount = 0;
-    let dormantCount = 0;
-    for (const r of rows) {
-      if (r.settled || r.snoozed) dormantCount++;
-      else if (r.urgent) attnCount++;
-      else if (r.status === "working") workingCount++;
-      else activeCount++;
-    }
-    return {
-      all: rows,
-      attn: attnCount,
-      working: workingCount,
-      active: activeCount,
-      dormant: dormantCount,
-      hasMultiHostThreads: hostSet.size > 1,
-    };
+    const dormant = (r: ThreadRow) => Number(r.settled || r.snoozed);
+    rows.sort((a, b) => b.urgency - a.urgency || dormant(a) - dormant(b) || b.sortAt - a.sortAt);
+    return { all: rows, hasMultiHostThreads: hostSet.size > 1 };
   }
 
   buildBaseGroups(
@@ -804,8 +814,7 @@ export default class KeepProjectHome extends View {
     return { groups, flatRows, moreOtherCount, activeVal };
   }
 
-  filteredThreadRows(proj: UnifiedProject, buckets: ReturnType<KeepProjectHome["projectThreadBuckets"]>) {
-    void proj;
+  filteredThreadRows(buckets: ThreadBuckets): ThreadRow[] {
     return this.threadHostFilter === "all" || !buckets.hasMultiHostThreads
       ? buckets.all
       : buckets.all.filter((r) => r.bindingKey === this.threadHostFilter);
@@ -828,39 +837,34 @@ export default class KeepProjectHome extends View {
     c2.notify();
   }
 
-  wrapPopoverContent(kind: Exclude<PopoverKind, null>, opensUp: boolean, card: Element): Element {
-    return zedInteractive(
-      div()
-        .when(opensUp, (el) => el.pb(4))
-        .when(!opensUp, (el) => el.pt(4))
-        .child(card),
-      {
-        id: `ph-pop-wrap-inner-${kind}`,
-        role: "region",
-        label: kind,
-        cursorPointer: false,
-        onMouseDownOut: (_ev, c2) => {
-          if (this.popover !== kind) return;
-          this._closedOutKind = kind;
-          this._closedOutAt = Date.now();
-          this.popover = null;
-          this.popIdx = -1;
-          if (kind === "agent") this.showMoreAgents = false;
-          c2?.notify?.();
-        },
-      }
-    );
+  wrapPopoverContent(kind: Exclude<PopoverKind, null>, card: Element): Element {
+    return zedInteractive(div().pt(4).child(card), {
+      id: `ph-pop-wrap-inner-${kind}`,
+      role: "region",
+      label: kind,
+      cursorPointer: false,
+      onMouseDownOut: (_ev, c2) => {
+        if (this.popover !== kind) return;
+        this._closedOutKind = kind;
+        this._closedOutAt = Date.now();
+        this.popover = null;
+        this.popIdx = -1;
+        if (kind === "agent") this.showMoreAgents = false;
+        c2?.notify?.();
+      },
+    });
   }
 
-  groupThreadRows(rows: ReturnType<KeepProjectHome["projectThreadBuckets"]>["all"]) {
-    type Row = (typeof rows)[number];
-    const attn: Row[] = [];
-    const working: Row[] = [];
-    const active: Row[] = [];
-    const dormant: Row[] = [];
+  groupThreadRows(rows: ThreadRow[]) {
+    const attn: ThreadRow[] = [];
+    const working: ThreadRow[] = [];
+    const active: ThreadRow[] = [];
+    const snoozed: ThreadRow[] = [];
+    const settled: ThreadRow[] = [];
     for (const r of rows) {
-      if (r.settled || r.snoozed) dormant.push(r);
-      else if (r.urgent) attn.push(r);
+      if (r.settled) settled.push(r);
+      else if (r.snoozed) snoozed.push(r);
+      else if (r.urgency > 0) attn.push(r);
       else if (r.status === "working") working.push(r);
       else active.push(r);
     }
@@ -868,14 +872,14 @@ export default class KeepProjectHome extends View {
       { id: "attn" as const, label: t("projectHome.threadsAttn"), rows: attn },
       { id: "working" as const, label: t("badge.working"), rows: working },
       { id: "active" as const, label: t("projectHome.threadsActive"), rows: active },
-      { id: "dormant" as const, label: t("projectHome.threadsDormant"), rows: dormant },
+      { id: "snoozed" as const, label: t("shelf.titleSnoozed"), rows: snoozed },
+      { id: "settled" as const, label: t("shelf.titleSettled"), rows: settled },
     ].filter((g) => g.rows.length > 0);
   }
 
   getPopoverActions(
     proj: UnifiedProject,
     binding: UnifiedBinding,
-    buckets: ReturnType<KeepProjectHome["projectThreadBuckets"]>,
     resolvedBaseDisplay: string
   ): Array<(c2: KeepCx) => void> {
     if (this.popover === "machine") {
@@ -930,16 +934,6 @@ export default class KeepProjectHome extends View {
         c2.notify();
       });
     }
-    if (this.popover === "threads") {
-      const filtered = this.filteredThreadRows(proj, buckets);
-      const rows = this.groupThreadRows(filtered).flatMap((g) => g.rows);
-      return rows.map((row) => (c2: KeepCx) => {
-        this.popover = null;
-        this.popIdx = -1;
-        selectThread(row.tabId);
-        c2.notify();
-      });
-    }
     return [];
   }
 
@@ -966,15 +960,13 @@ export default class KeepProjectHome extends View {
       zedMenuRow(c, {
         id: `ph-m-${bd.bindingKey}`,
         label: formatBindingLabel(bd, proj.bindings),
-        icon: bd.machine ? "server" : "monitor",
+        icon: machineIcon(bd.machine),
         tooltip: bd.folder,
         trailing: h_flex()
           .flex_none()
           .gap(6)
           .items_center()
-          .child(
-            flexTruncateText(this.shortFolder(bd.folder), { size: UI.fsMeta, color: c.dim, flex: false, maxW: 120 })
-          )
+          .child(flexTruncateText(shortFolder(bd.folder), { size: UI.fsMeta, color: c.dim, flex: false, maxW: 120 }))
           .when(!bd.online, (el) =>
             el.child(div().text_size(UI.fsMeta).text_color(c.blocked).child(t("projectHome.offline")))
           )
@@ -1160,7 +1152,7 @@ export default class KeepProjectHome extends View {
   renderWorktreesPopover(
     proj: UnifiedProject,
     binding: UnifiedBinding,
-    buckets: ReturnType<KeepProjectHome["projectThreadBuckets"]>,
+    buckets: ThreadBuckets,
     wEff: number,
     hEff: number
   ): Element {
@@ -1175,7 +1167,7 @@ export default class KeepProjectHome extends View {
       let status: { text: string; color: Color } | null = null;
       if (live?.snoozed) status = { text: t("details.snoozed"), color: c.dim };
       else if (live?.settled) status = { text: t("details.settled"), color: c.dim };
-      else if (live?.urgent) {
+      else if (live?.urgency) {
         status = { text: live.attentionReason || t("projectHome.threadsAttn"), color: c[live.attentionTone] };
       } else if (live?.status === "working") status = { text: t("badge.working"), color: c.working };
       else if (live) status = { text: t("projectHome.threadsActive"), color: c.muted };
@@ -1184,7 +1176,7 @@ export default class KeepProjectHome extends View {
         id: `ph-wt-${wt.branch || idx}`,
         label,
         icon: wt.detached ? "folder-git" : "git-branch",
-        tooltip: `${label} - ${this.shortFolder(wt.path)}`,
+        tooltip: `${label} - ${shortFolder(wt.path)}`,
         trailing: h_flex()
           .flex_none()
           .gap(6)
@@ -1237,208 +1229,81 @@ export default class KeepProjectHome extends View {
     });
   }
 
-  renderThreadsPopover(
-    proj: UnifiedProject,
-    buckets: ReturnType<KeepProjectHome["projectThreadBuckets"]>,
-    wEff: number,
-    hEff: number
-  ): Element {
-    const c = C();
-    const filtered = this.filteredThreadRows(proj, buckets);
-    const scrollMaxH = Math.min(460, Math.max(180, hEff - (buckets.hasMultiHostThreads ? 170 : 135)));
-    let estH = 2 * UI.menuPadY;
-    const scrollMap: number[] = [];
-    const items: Element[] = [];
-    for (const g of this.groupThreadRows(filtered)) {
-      items.push(zedSectionHead(c, { label: g.label, count: g.rows.length, bg: null }));
-      estH += UI.sectionHeadH;
-      for (const row of g.rows) {
-        const rowIdx = scrollMap.length;
-        scrollMap.push(items.length);
-        const def = AGENT_DEFS[row.agent] ? agentMeta(row.agent, c) : shellAgentDef(c);
-        const rowBinding = proj.bindings.find((b) => b.bindingKey === row.bindingKey) || null;
-        const rowHostLabel = rowBinding ? formatBindingLabel(rowBinding, proj.bindings) : formatHostLabel(row.machine);
-        const isDormant = row.settled || row.snoozed;
-        const isUntitledRegular = row.isUntitled && !row.promotedBranchTitle;
-        const subText = row.promotedBranchTitle ? row.untitledSubLabel : row.branch;
-        const hasSubLine = Boolean(subText || buckets.hasMultiHostThreads);
-        estH += hasSubLine ? 54 : 34;
-
-        items.push(
-          zedRailRow(c, {
-            id: `ph-th-${row.tabId}`,
-            bg: this.popIdx === rowIdx ? c.hover : "#00000000",
-            hoverBg: c.hover,
-            px: UI.inset,
-            py: hasSubLine ? 8 : 7,
-            tooltip: subText ? `${row.title} - ${subText}` : row.title,
-            onHover: (hov, c2) => this.hoverRow(rowIdx, hov, c2),
-            onClick: (_e, c2) => {
-              this.popover = null;
-              this.popIdx = -1;
-              selectThread(row.tabId);
-              c2.notify();
-            },
-            child: h_flex()
-              .w_full()
-              .min_w(0)
-              .gap(8)
-              .when(hasSubLine, (el) => el.items_start())
-              .when(!hasSubLine, (el) => el.items_center())
-              .child(
-                h_flex()
-                  .size(18)
-                  .flex_none()
-                  .items_center()
-                  .justify_center()
-                  .when(isDormant, (el) => el.opacity(0.65))
-                  .child(renderAgentIcon(def, UI.icon, { c }))
-              )
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(3)
-                  .child(
-                    h_flex()
-                      .w_full()
-                      .min_w(0)
-                      .items_center()
-                      .justify_between()
-                      .gap(8)
-                      .child(
-                        flexTruncateText(row.title, {
-                          size: UI.fsControl,
-                          weight: isDormant ? "normal" : "medium",
-                          color: isDormant || isUntitledRegular ? c.muted : c.fg,
-                        })
-                      )
-                      .child(
-                        h_flex()
-                          .flex_none()
-                          .items_center()
-                          .gap(6)
-                          .when(!isDormant && row.urgent && Boolean(row.attentionReason), (el) =>
-                            el.child(
-                              zedPill(c, {
-                                label: row.attentionReason!,
-                                tone: row.attentionTone,
-                                size: "xs",
-                                maxW: 124,
-                              })
-                            )
-                          )
-                          .when(!isDormant && !row.urgent && row.status === "working", (el) =>
-                            el.child(svg(I("spinner")).size(UI.iconSm).flex_none().text_color(c.working).spin(900))
-                          )
-                          .when(isDormant, (el) =>
-                            el.child(
-                              svg(I(row.snoozed ? ACTION_ICON.snooze : ACTION_ICON.settle))
-                                .size(UI.iconSm)
-                                .flex_none()
-                                .text_color(c.dim)
-                            )
-                          )
-                          .when(Boolean(row.updatedAt), (el) =>
-                            el.child(
-                              div().text_size(UI.fsMeta).text_color(c.dim).child(formatRelativeAge(row.updatedAt))
-                            )
-                          )
-                      )
-                  )
-                  .when(hasSubLine, (el) =>
-                    el.child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .items_center()
-                        .gap(6)
-                        .when(Boolean(subText), (e2) =>
-                          e2
-                            .when(!row.promotedBranchTitle && Boolean(row.branch), (e3) =>
-                              e3.child(svg(I("git-branch")).size(11).flex_none().text_color(c.dim))
-                            )
-                            .child(flexTruncateText(subText!, { size: UI.fsMeta, color: c.dim }))
-                        )
-                        .when(buckets.hasMultiHostThreads, (e2) =>
-                          e2.child(
-                            zedPill(c, {
-                              label: rowHostLabel,
-                              tone: "neutral",
-                              surface: "raised",
-                              size: "xs",
-                              maxW: 132,
-                            })
-                          )
-                        )
-                    )
-                  )
-              ),
+  /** Title over branch. The icon sits in the title's line, so both are centered on each other. */
+  private renderThreadRow(c: ThemePalette, proj: UnifiedProject, row: ThreadRow, multiMachine: boolean): Element {
+    const def = AGENT_DEFS[row.agent] ? agentMeta(row.agent, c) : shellAgentDef(c);
+    const dormant = row.settled || row.snoozed;
+    const subText = row.promotedBranchTitle ? row.untitledSubLabel : row.branch;
+    const quietTitle = dormant || (row.isUntitled && !row.promotedBranchTitle);
+    let titleLine = h_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .items_center()
+      .child(renderAgentIcon(def, UI.icon, { c, opacity: dormant ? 0.65 : 1 }))
+      .child(
+        flexTruncateText(row.title, {
+          size: UI.fsControl,
+          weight: dormant ? "normal" : "medium",
+          color: quietTitle ? c.muted : c.fg,
+        })
+      );
+    if (row.attentionKind === "woke") {
+      titleLine = titleLine.child(
+        zedPill(c, { label: t("badge.shortWoke"), icon: "bell", tone: "blocked", size: "xs", fontWeight: "semibold" })
+      );
+    } else if (row.attentionKind) {
+      titleLine = titleLine.child(attentionPill(c, row.attentionKind));
+    } else if (!dormant && row.status === "working") {
+      titleLine = titleLine.child(svg(I("spinner")).size(UI.iconSm).flex_none().text_color(c.working).spin(900));
+    }
+    // A fixed column, so the pills before it end on one edge.
+    titleLine = titleLine.child(
+      div()
+        .min_w(28)
+        .flex_none()
+        .text_right()
+        .text_size(UI.fsMeta)
+        .text_color(c.dim)
+        .child(formatRelativeAge(row.updatedAt))
+    );
+    let lines = v_flex().w_full().min_w(0).gap(2).child(titleLine);
+    if (subText || multiMachine) {
+      let subLine = h_flex()
+        .w_full()
+        .min_w(0)
+        .pl(UI.icon + 8)
+        .gap(6)
+        .items_center();
+      if (subText) {
+        if (!row.promotedBranchTitle) {
+          subLine = subLine.child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim));
+        }
+        subLine = subLine.child(flexTruncateText(subText, { size: UI.fsMeta, color: c.dim, flex: false }));
+      }
+      if (multiMachine) {
+        const binding = proj.bindings.find((b) => b.bindingKey === row.bindingKey);
+        subLine = subLine.child(
+          zedPill(c, {
+            label: binding ? formatBindingLabel(binding, proj.bindings) : formatHostLabel(row.machine),
+            tone: "neutral",
+            surface: "raised",
+            size: "xs",
+            maxW: 132,
           })
         );
       }
+      lines = lines.child(subLine);
     }
-    this._popScrollIndexMap = scrollMap;
-    if (items.length === 0) items.push(zedEmpty(c, { title: t("projectHome.emptyThreadsForHost") }));
-
-    const hostFilters = buckets.hasMultiHostThreads
-      ? [
-          { key: "all", label: t("projectHome.allHosts") },
-          ...proj.bindings.map((bd) => ({ key: bd.bindingKey, label: formatBindingLabel(bd, proj.bindings) })),
-        ]
-      : [];
-
-    return zedFloatCard(c, {
-      id: "ph-pop-threads",
-      width: Math.min(436, Math.max(272, wEff - 24)),
-      elevation: "popup",
-      child: v_flex()
-        .w_full()
-        .child(
-          zedSectionHead(c, {
-            label: t("projectHome.grpThreads"),
-            count: filtered.length,
-            trailing: zedKbd(c, "↑↓ · ↵"),
-          })
-        )
-        .when(hostFilters.length > 0, (el) =>
-          el.child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .px(4)
-              .flex_wrap()
-              .border_b(1)
-              .border_color(c.border)
-              .children(
-                hostFilters.map((f) =>
-                  zedTab(h_flex().relative().h(UI.ctlH).px(8).items_center().text_size(UI.fsSub).child(f.label), {
-                    variant: "section",
-                    id: `ph-th-filter-${f.key}`,
-                    label: f.label,
-                    selected: this.threadHostFilter === f.key,
-                    onClick: (_e, c2) => {
-                      this.threadHostFilter = f.key;
-                      this.popIdx = -1;
-                      this.popScroll?.scroll_to_item?.(0);
-                      this.handle?.focus?.();
-                      c2?.notify?.();
-                    },
-                  })
-                )
-              )
-          )
-        )
-        .child(
-          zedScrollRegion(
-            zedMenuList(items).when(estH > scrollMaxH, (el) =>
-              el.h(scrollMaxH).overflow_hidden().overflow_y_scrollbar()
-            ),
-            "ph-pop-threads-scroll",
-            this.popScroll,
-            { qaId: "ph-pop-scroll", trackScroll: true }
-          )
-        ),
+    return zedRailRow(c, {
+      id: `ph-th-${row.tabId}`,
+      h: THREAD_ROW_H,
+      px: UI.inset,
+      bg: this.threadCursor === row.tabId ? c.hover : "#00000000",
+      hoverBg: c.hover,
+      tooltip: subText ? `${row.title} - ${subText}` : row.title,
+      onClick: (_e, c2) => this.openThread(row.tabId, c2),
+      child: lines,
     });
   }
 
@@ -1467,6 +1332,9 @@ export default class KeepProjectHome extends View {
           this.showMoreAgents = false;
           this.agentsProbed = false;
           this.threadHostFilter = "all";
+          this.threadCursor = null;
+          this._groupLimits = {};
+          this.pageScroll.scroll_to_item(0);
           this._fetchError = null;
           this._launchError = null;
         }
@@ -1507,15 +1375,16 @@ export default class KeepProjectHome extends View {
       const narrowHome = wEff < 700;
       // The launcher lives beside the sidebar, so size it from its own pane.
       const stackLaunch = wEff < 520;
-      // Space under the launch row's triggers: the panel is centered above the 32px foot, and a
-      // stacked launch row puts the base trigger 21px lower. 16 leaves the popup's gap and a margin.
-      const popMaxH = Math.floor(hEff / 2) + (stackLaunch ? -10 : 11) - 16;
+      const padTop = hEff < 700 ? 24 : 48;
+      // Space under the launch row's triggers at the top scroll position: masthead, name field and
+      // one or two control rows are above. 16 leaves the popup's gap and a margin.
+      const launchRows = stackLaunch ? 3 : 2;
+      const popMaxH = hEff - (padTop + MASTHEAD_H + 16 + UI.inset + launchRows * UI.inputH + (launchRows - 1) * 8) - 16;
       const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
       const machinePopOpen = isMultiMachine && this.popover === "machine";
       const agentPopOpen = isOnline && this.popover === "agent";
       const basePopOpen = isOnline && baseSelectable && this.popover === "base";
       const wtPopOpen = effIsGit && worktreeList.length > 0 && this.popover === "worktrees";
-      const thPopOpen = buckets.all.length > 0 && this.popover === "threads";
 
       const currentBranch = binding.currentBranch || cachedInfo?.current || "HEAD";
       const dirtyDot = (id: string): Element =>
@@ -1536,12 +1405,12 @@ export default class KeepProjectHome extends View {
             .min_w(0)
             .overflow_hidden()
             .h_full()
-            .px(10)
+            .pl(10)
             .gap(8)
             .items_center()
             .tooltip(text)
             .child(svg(I(icon)).size(UI.icon).flex_none().text_color(c.dim))
-            .child(flexTruncateText(text, { size: UI.fsControl, color: isOnline ? c.muted : c.dim, flex: false }))
+            .child(flexTruncateText(text, { size: UI.fsControl, color: isOnline ? c.muted : c.disabled, flex: false }))
             .when(effIsGit && !isWt && binding.dirty, (el) => el.child(dirtyDot("ph-dirty-dot")));
         }
 
@@ -1564,7 +1433,7 @@ export default class KeepProjectHome extends View {
               flexTruncateText(resolvedBase, {
                 size: UI.fsControl,
                 weight: "medium",
-                color: isOnline ? c.fg : c.dim,
+                color: isOnline ? c.fg : c.disabled,
               })
             )
             .child(
@@ -1588,9 +1457,7 @@ export default class KeepProjectHome extends View {
           .h_full()
           .anchor(narrowHome ? "top_right" : "top_left")
           .when(basePopOpen, (p) =>
-            p.content(
-              this.wrapPopoverContent("base", false, this.renderBasePopover(binding, resolvedBase, wEff, popMaxH))
-            )
+            p.content(this.wrapPopoverContent("base", this.renderBasePopover(binding, resolvedBase, wEff, popMaxH)))
           );
       };
 
@@ -1612,46 +1479,30 @@ export default class KeepProjectHome extends View {
               health.state !== "not_installed" &&
               health.state !== "mismatch"
           );
-          return h_flex()
-            .id("ph-feedback-offline")
-            .w_full()
-            .h(32)
-            .px(UI.inset)
-            .gap(8)
-            .items_center()
-            .justify_between()
-            .bg(c.blockedSurface)
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(8)
-                .items_center()
-                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.blocked))
-                .child(flexTruncateText(offlineNoticeText, { size: UI.fsSub, color: c.blocked }))
-            )
-            .child(
-              zedBtn(c, {
-                id: useSwitchCta ? "ph-offline-switch" : "ph-offline-machines",
-                label: useSwitchCta
-                  ? t("projectHome.switchToHost", { host: formatBindingLabel(onlineFallback!, proj.bindings) })
-                  : t("projectHome.openMachines"),
-                variant: "ghost",
-                size: "xs",
-                onClick: (_e, c2) => {
-                  if (useSwitchCta && onlineFallback) {
-                    setUi({ projectHomeBindingKey: onlineFallback.bindingKey });
-                    if (proj.bindings.length > 1) {
-                      setRememberedProjectMachine(proj.projectId, onlineFallback.bindingKey);
-                    }
-                    this.ensureBranchesLoaded(onlineFallback, c2);
-                    c2.notify();
-                  } else {
-                    openSettingsDialog({ tab: "machines" });
+          return zedNotice(c, {
+            id: "ph-feedback-offline",
+            text: offlineNoticeText,
+            action: zedBtn(c, {
+              id: useSwitchCta ? "ph-offline-switch" : "ph-offline-machines",
+              label: useSwitchCta
+                ? t("projectHome.switchToHost", { host: formatBindingLabel(onlineFallback!, proj.bindings) })
+                : t("projectHome.openMachines"),
+              variant: "ghost",
+              size: "xs",
+              onClick: (_e, c2) => {
+                if (useSwitchCta && onlineFallback) {
+                  setUi({ projectHomeBindingKey: onlineFallback.bindingKey });
+                  if (proj.bindings.length > 1) {
+                    setRememberedProjectMachine(proj.projectId, onlineFallback.bindingKey);
                   }
-                },
-              })
-            );
+                  this.ensureBranchesLoaded(onlineFallback, c2);
+                  c2.notify();
+                } else {
+                  openSettingsDialog({ tab: "machines" });
+                }
+              },
+            }),
+          });
         }
         if (this._fetching) {
           return h_flex()
@@ -1666,49 +1517,72 @@ export default class KeepProjectHome extends View {
         }
         if (this._fetchError || this._launchError) {
           const msg = this._launchError || t("projectHome.fetchFailed", { err: this._fetchError! });
-          return h_flex()
-            .id("ph-feedback-error")
-            .w_full()
-            .h(32)
-            .px(UI.inset)
-            .gap(8)
-            .items_center()
-            .justify_between()
-            .bg(c.errorSurface)
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(8)
-                .items_center()
-                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.error))
-                .child(flexTruncateText(msg, { size: UI.fsSub, color: c.error }))
-            )
-            .child(
-              zedIconBtn(c, {
-                id: "ph-feedback-dismiss",
-                icon: "x",
-                tip: t("common.dismiss"),
-                size: "sm",
-                onClick: (_e, c2) => {
-                  this._fetchError = null;
-                  this._launchError = null;
-                  c2.notify();
-                },
-              })
-            );
+          return zedNotice(c, {
+            id: "ph-feedback-error",
+            tone: "error",
+            text: msg,
+            action: zedIconBtn(c, {
+              id: "ph-feedback-dismiss",
+              icon: "x",
+              tip: t("common.dismiss"),
+              size: "sm",
+              onClick: (_e, c2) => {
+                this._fetchError = null;
+                this._launchError = null;
+                c2.notify();
+              },
+            }),
+          });
         }
         return null;
       };
 
       const notice = feedbackSlot();
 
+      const worktreesTrigger = (): Element => {
+        const label = t("projectHome.worktreesCount", { n: worktreeList.length });
+        const trigger = zedInteractive(
+          h_flex()
+            .gap(4)
+            .items_center()
+            .text_size(UI.fsSub)
+            .text_color(wtPopOpen ? c.fg : c.muted)
+            .hover((sh) => sh.text_color(c.fg))
+            .child(svg(I("folder-git")).size(UI.iconXs).flex_none().text_color(c.dim))
+            .child(label)
+            .child(
+              svg(I(wtPopOpen ? "chevron-up" : "chevron-down"))
+                .size(UI.iconXs)
+                .flex_none()
+                .text_color(c.dim)
+            ),
+          {
+            id: "ph-trigger-worktrees",
+            role: "button",
+            label,
+            onClick: (_e, c2) => this.togglePopover("worktrees", c2),
+          }
+        );
+        return Popup.new("ph-pop-wrap-worktrees", trigger)
+          .flex_none()
+          .anchor("top_left")
+          .when(wtPopOpen, (p) =>
+            p.content(
+              this.wrapPopoverContent(
+                "worktrees",
+                this.renderWorktreesPopover(proj, binding, buckets, wEff, hEff - padTop)
+              )
+            )
+          );
+      };
+
       const masthead = (): Element => {
         const machineLabel = formatBindingLabel(binding, proj.bindings);
         return h_flex()
           .w_full()
           .min_w(0)
-          .h(48)
+          .h(MASTHEAD_H)
+          .px(UI.inset)
           .gap(12)
           .items_center()
           .child(
@@ -1728,6 +1602,7 @@ export default class KeepProjectHome extends View {
             v_flex()
               .flex_1()
               .min_w(0)
+              .gap(2)
               .child(
                 h_flex()
                   .w_full()
@@ -1753,24 +1628,13 @@ export default class KeepProjectHome extends View {
                       }).flex_none()
                     )
                   )
-                  .when(!isMultiMachine, (el) =>
-                    el.child(
-                      zedBtn(c, {
-                        id: "ph-link-machine",
-                        icon: "server",
-                        label: t("projectHome.addMachine"),
-                        tooltip: t("projectHome.addAnotherMachine"),
-                        variant: "ghost",
-                        size: "xs",
-                        onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
-                      })
-                    )
-                  )
               )
               .child(
                 h_flex()
                   .w_full()
                   .min_w(0)
+                  .gap(12)
+                  .items_center()
                   .child(
                     zedInteractive(
                       div()
@@ -1780,7 +1644,7 @@ export default class KeepProjectHome extends View {
                         .text_size(UI.fsSub)
                         .text_color(c.muted)
                         .tooltip(binding.folder)
-                        .child(div().truncate().child(this.shortFolder(binding.folder))),
+                        .child(div().truncate().child(shortFolder(binding.folder))),
                       {
                         id: "ph-copy-path",
                         role: "button",
@@ -1792,7 +1656,45 @@ export default class KeepProjectHome extends View {
                       }
                     )
                   )
+                  // Local mode names the checkout in the launcher; Worktree mode has the base there.
+                  .when(isWt, (el) =>
+                    el.child(
+                      h_flex()
+                        .id("ph-checkout-branch")
+                        .flex_initial()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .gap(4)
+                        .items_center()
+                        .tooltip(currentBranch)
+                        .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.dim))
+                        .child(flexTruncateText(currentBranch, { size: UI.fsSub, color: c.muted, flex: false }))
+                        .when(binding.dirty, (e2) => e2.child(dirtyDot("ph-checkout-dirty-dot")))
+                    )
+                  )
+                  .when(effIsGit && Number(binding.aheadCount) > 0, (el) =>
+                    el.child(
+                      zedPill(c, {
+                        id: "ph-ahead",
+                        label: t("projectHome.aheadCount", { n: binding.aheadCount }),
+                        tone: "neutral",
+                        size: "xs",
+                      }).flex_none()
+                    )
+                  )
+                  .when(effIsGit && worktreeList.length > 0, (el) => el.child(worktreesTrigger()))
               )
+          )
+          .when(!isMultiMachine, (el) =>
+            el.child(
+              zedBtn(c, {
+                id: "ph-link-machine",
+                icon: "server",
+                label: t("projectHome.addMachine"),
+                tooltip: t("projectHome.addAnotherMachine"),
+                onClick: () => openNewProjectDialog({ linkProjectKey: proj.projectId }),
+              })
+            )
           )
           .when(isMultiMachine, (el) => {
             const machineTrigger = zedInteractive(
@@ -1806,7 +1708,7 @@ export default class KeepProjectHome extends View {
                   if (!machinePopOpen) sh.bg(c.hover);
                 })
                 .child(
-                  svg(I(binding.machine ? "server" : "monitor"))
+                  svg(I(machineIcon(binding.machine)))
                     .size(UI.icon)
                     .flex_none()
                     .text_color(c.muted)
@@ -1839,9 +1741,7 @@ export default class KeepProjectHome extends View {
                 .h(UI.ctlH)
                 .anchor("top_right")
                 .when(machinePopOpen, (p) =>
-                  p.content(
-                    this.wrapPopoverContent("machine", false, this.renderMachinePopover(proj, binding, wEff, popMaxH))
-                  )
+                  p.content(this.wrapPopoverContent("machine", this.renderMachinePopover(proj, binding, wEff, popMaxH)))
                 )
             );
           });
@@ -1865,7 +1765,7 @@ export default class KeepProjectHome extends View {
               flexTruncateText(curAgent.name, {
                 size: UI.fsControl,
                 weight: "medium",
-                color: isOnline ? c.fg : c.dim,
+                color: isOnline ? c.fg : c.disabled,
               })
             )
             .child(
@@ -1885,11 +1785,11 @@ export default class KeepProjectHome extends View {
         );
         return Popup.new("ph-pop-wrap-agent", agentTrigger)
           .when(stackLaunch, (el) => el.flex_1().min_w(0))
-          .when(!stackLaunch, (el) => el.flex_none().w(narrowHome ? 124 : 148))
+          .when(!stackLaunch, (el) => el.flex_none().w(144))
           .h_full()
           .anchor("top_left")
           .when(agentPopOpen, (p) =>
-            p.content(this.wrapPopoverContent("agent", false, this.renderAgentPopover(binding, popMaxH)))
+            p.content(this.wrapPopoverContent("agent", this.renderAgentPopover(binding, popMaxH)))
           );
       };
 
@@ -1898,7 +1798,7 @@ export default class KeepProjectHome extends View {
           .id("ph-input-row")
           .relative()
           .w_full()
-          .h(34)
+          .h(UI.inputH)
           .items_center()
           .bg(isOnline ? c.inputBg : "#00000000")
           .child(
@@ -1908,7 +1808,7 @@ export default class KeepProjectHome extends View {
               .flex_none()
               .text_size(UI.fsSub)
               .font_medium()
-              .text_color(isOnline ? c.muted : c.dim)
+              .text_color(isOnline ? c.muted : c.disabled)
               .child(t(isWt ? "projectHome.inputBranchLabel" : "projectHome.inputNameLabel"))
           )
           .child(
@@ -1920,7 +1820,7 @@ export default class KeepProjectHome extends View {
               flex: true,
               hFull: true,
               textSize: UI.fsControl,
-              textColor: isOnline ? c.fg : c.dim,
+              textColor: isOnline ? c.fg : c.disabled,
             })
           )
           .child(
@@ -1951,28 +1851,37 @@ export default class KeepProjectHome extends View {
             el.child(div().absolute().left(0).right(0).bottom(0).border_b(2).border_color(c.focusBorder))
           );
 
+      const modeKey = formatStroke("alt-w");
+      const setMode = (next: "local" | "worktree", c2: KeepCx): void => {
+        setRememberedWorktreeMode(binding.machine, binding.folder, next);
+        this.popover = null;
+        this.popIdx = -1;
+        // A press on the control has already moved focus to the page, so what is typed next needs the field.
+        (next === "worktree" ? this.branchInput : this.titleInput).focus();
+        c2.notify();
+      };
+
       const launchPanel = (): Element =>
         v_flex()
           .id("ph-hero-box")
           .flex_none()
           .w_full()
           .min_w(0)
-          .max_w(PANEL_W)
-          .p(stackLaunch ? 12 : 20)
-          .gap(12)
+          .p(UI.inset)
+          .gap(8)
           .bg(c.chrome)
-          .child(masthead())
+          .child(inputRow())
           .child(
             (stackLaunch ? v_flex() : h_flex())
               .id("ph-launch")
               .w_full()
               .min_w(0)
-              .gap(6)
+              .gap(8)
               .items_stretch()
               .child(
                 h_flex()
-                  .h(36)
-                  .gap(6)
+                  .h(UI.inputH)
+                  .gap(8)
                   .items_stretch()
                   .when(stackLaunch, (row) => row.w_full())
                   .when(!stackLaunch, (row) => row.flex_none())
@@ -1983,16 +1892,19 @@ export default class KeepProjectHome extends View {
                         c,
                         "ph-mode",
                         [
-                          { value: "local", label: t("newThread.modeLocalShort") },
-                          { value: "worktree", label: t("newThread.modeWorktreeShort") },
+                          {
+                            value: "local",
+                            label: t("newThread.modeLocalShort"),
+                            tooltip: t("common.withKey", { name: t("newThread.modeLocalShort"), key: modeKey }),
+                          },
+                          {
+                            value: "worktree",
+                            label: t("newThread.modeWorktreeShort"),
+                            tooltip: t("common.withKey", { name: t("newThread.modeWorktreeShort"), key: modeKey }),
+                          },
                         ],
                         mode,
-                        (next, c2) => {
-                          setRememberedWorktreeMode(binding.machine, binding.folder, next);
-                          this.popover = null;
-                          this.popIdx = -1;
-                          c2.notify();
-                        },
+                        setMode,
                         { flush: true, enabled: isOnline }
                       )
                     )
@@ -2001,8 +1913,8 @@ export default class KeepProjectHome extends View {
               .child(
                 h_flex()
                   .id("ph-launch-target")
-                  .h(36)
-                  .gap(6)
+                  .h(UI.inputH)
+                  .gap(8)
                   .min_w(0)
                   .items_stretch()
                   .when(stackLaunch, (row) => row.w_full())
@@ -2025,129 +1937,121 @@ export default class KeepProjectHome extends View {
                     })
                   )
               )
-          )
-          .child(inputRow());
-
-      const footTrigger = (kind: "worktrees" | "threads", label: string, open: boolean, content: Element[]): Element =>
-        zedInteractive(
-          h_flex()
-            .h(UI.btnSmH)
-            .px(6)
-            .gap(12)
-            .items_center()
-            .bg(open ? c.selected : "#00000000")
-            .hover((sh) => {
-              if (!open) sh.bg(c.hover);
-            })
-            .children(content)
-            .child(
-              svg(I(open ? "chevron-down" : "chevron-up"))
-                .size(UI.iconSm)
-                .flex_none()
-                .text_color(c.dim)
-            ),
-          {
-            id: `ph-trigger-${kind}`,
-            role: "button",
-            label,
-            onClick: (_e, c2) => this.togglePopover(kind, c2),
-          }
-        );
-
-      const footText = (text: string, dot: Color | null = null): Element =>
-        h_flex()
-          .flex_none()
-          .gap(5)
-          .items_center()
-          .when(Boolean(dot), (el) => el.child(div().size(6).flex_none().rounded_full().bg(dot!)))
-          .child(div().text_size(UI.fsSub).text_color(c.muted).child(text));
-
-      const foot = (): Element => {
-        const threadsTotal = t("projectHome.threadsTotal", { n: buckets.all.length });
-        const threadTexts: Element[] = [];
-        if (narrowHome) {
-          threadTexts.push(footText(threadsTotal, buckets.attn > 0 ? c.blocked : null));
-        } else {
-          if (buckets.attn > 0)
-            threadTexts.push(footText(`${t("projectHome.threadsAttn")} ${buckets.attn}`, c.blocked));
-          if (buckets.working > 0) threadTexts.push(footText(`${t("badge.working")} ${buckets.working}`, c.working));
-          if (buckets.active > 0) threadTexts.push(footText(`${t("projectHome.threadsActive")} ${buckets.active}`));
-          if (buckets.dormant > 0) threadTexts.push(footText(`${t("projectHome.threadsDormant")} ${buckets.dormant}`));
-        }
-        const wtLabel = t("projectHome.worktreesCount", { n: worktreeList.length });
-
-        return h_flex()
-          .flex_none()
-          .w_full()
-          .min_w(0)
-          .h(UI.statusH)
-          .px(UI.inset)
-          .gap(12)
-          .items_center()
-          .justify_between()
-          .bg(c.chrome)
-          .border_t(1)
-          .border_color(c.border)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(8)
-              .items_center()
-              .when(effIsGit, (el) =>
-                el.child(
-                  h_flex()
-                    .id("ph-foot-branch")
-                    .flex_initial()
-                    .min_w(0)
-                    .overflow_hidden()
-                    .gap(6)
-                    .items_center()
-                    .tooltip(currentBranch)
-                    .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
-                    .child(flexTruncateText(currentBranch, { size: UI.fsSub, color: c.muted, flex: false }))
-                    .when(binding.dirty, (e2) => e2.child(dirtyDot("ph-foot-dirty-dot")))
-                    .when(Number(binding.aheadCount) > 0, (e2) =>
-                      e2.child(
-                        zedPill(c, {
-                          id: "ph-foot-ahead",
-                          label: t("projectHome.aheadCount", { n: binding.aheadCount }),
-                          tone: "neutral",
-                          size: "xs",
-                        }).flex_none()
-                      )
-                    )
-                )
-              )
-              .when(effIsGit && worktreeList.length > 0, (el) =>
-                el.child(
-                  Popup.new("ph-pop-wrap-worktrees", footTrigger("worktrees", wtLabel, wtPopOpen, [footText(wtLabel)]))
-                    .flex_none()
-                    .anchor("bottom_left")
-                    .when(wtPopOpen, (p) =>
-                      p.content(
-                        this.wrapPopoverContent(
-                          "worktrees",
-                          true,
-                          this.renderWorktreesPopover(proj, binding, buckets, wEff, hEff)
-                        )
-                      )
-                    )
-                )
-              )
-          )
-          .child(
-            buckets.all.length > 0
-              ? Popup.new("ph-pop-wrap-threads", footTrigger("threads", threadsTotal, thPopOpen, threadTexts))
-                  .flex_none()
-                  .anchor("bottom_right")
-                  .when(thPopOpen, (p) =>
-                    p.content(
-                      this.wrapPopoverContent("threads", true, this.renderThreadsPopover(proj, buckets, wEff, hEff))
-                    )
-                  )
-              : zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter")
           );
+
+      // Every part is a direct child of the scroll region, which scrolls to children by index.
+      // The space above the masthead is part of it: scrolling to the first child shows all of it.
+      const page: Element[] = [];
+      const addToPage = (el: Element, gapAbove = 0): void => {
+        page.push(div().flex_none().w_full().max_w(PAGE_W).pt(gapAbove).child(el));
+      };
+      addToPage(masthead(), padTop);
+      addToPage(launchPanel(), 16);
+      // Always reserved, so a notice moves neither the launcher nor the threads.
+      addToPage(
+        h_flex()
+          .w_full()
+          .h(UI.dlgHeadH)
+          .when(Boolean(notice), (el) => el.child(notice!))
+      );
+
+      const multiMachine = buckets.hasMultiHostThreads;
+      if (multiMachine) {
+        const filters = [
+          { key: "all", label: t("projectHome.allHosts") },
+          ...proj.bindings.map((bd) => ({ key: bd.bindingKey, label: formatBindingLabel(bd, proj.bindings) })),
+        ];
+        addToPage(
+          h_flex()
+            .w_full()
+            .px(4)
+            .flex_wrap()
+            .border_b(1)
+            .border_color(c.border)
+            .children(
+              filters.map((f) =>
+                zedTab(h_flex().relative().h(UI.ctlH).px(8).items_center().text_size(UI.fsSub).child(f.label), {
+                  variant: "section",
+                  id: `ph-th-filter-${f.key}`,
+                  label: f.label,
+                  selected: this.threadHostFilter === f.key,
+                  onClick: (_e, c2) => {
+                    this.threadHostFilter = f.key;
+                    this.threadCursor = null;
+                    c2.notify();
+                  },
+                })
+              )
+            )
+        );
+      }
+
+      const threadOrder: string[] = [];
+      const threadPageIndex: number[] = [];
+      for (const g of this.groupThreadRows(this.filteredThreadRows(buckets))) {
+        addToPage(
+          zedSectionHead(c, { id: `ph-th-group-${g.id}`, label: g.label, count: g.rows.length, bg: null }),
+          threadOrder.length > 0 ? 8 : 0
+        );
+        const limit = this._groupLimits[g.id] ?? GROUP_ROWS;
+        for (const row of g.rows.slice(0, limit)) {
+          threadOrder.push(row.tabId);
+          threadPageIndex.push(page.length);
+          addToPage(this.renderThreadRow(c, proj, row, multiMachine));
+        }
+        if (g.rows.length > limit) {
+          const label = t("sidebar.showMore", { n: Math.min(GROUP_ROWS, g.rows.length - limit) });
+          addToPage(
+            zedInteractive(
+              h_flex()
+                .w_full()
+                .h(UI.listRowH)
+                .pl(UI.inset + UI.icon + 8)
+                .pr(UI.inset)
+                .items_center()
+                .text_size(UI.fsSub)
+                .text_color(c.muted)
+                .hover((sh) => sh.bg(c.hover))
+                .child(label),
+              {
+                id: `ph-th-more-${g.id}`,
+                role: "button",
+                label,
+                onClick: (_e, c2) => {
+                  this._groupLimits[g.id] = limit + GROUP_ROWS;
+                  c2.notify();
+                },
+              }
+            )
+          );
+        }
+      }
+      if (this.threadCursor && !threadOrder.includes(this.threadCursor)) this.threadCursor = null;
+      if (threadOrder.length === 0) {
+        const hint = !isOnline
+          ? null
+          : effIsGit
+            ? t("projectHome.emptyThreadsGitHint", { key: modeKey })
+            : t("projectHome.emptyThreadsHint");
+        addToPage(
+          v_flex()
+            .w_full()
+            .h(160)
+            .child(
+              buckets.all.length > 0
+                ? zedEmpty(c, { title: t("projectHome.emptyThreadsForHost") })
+                : zedEmpty(c, { id: "ph-empty", title: t("projectHome.emptyThreads"), hint })
+            )
+        );
+      }
+
+      /** Moves the arrow-key cursor over the threads; above the first one is the launcher. */
+      const moveThreadCursor = (dir: 1 | -1, c2: KeepCx): void => {
+        const at = this.threadCursor ? threadOrder.indexOf(this.threadCursor) : -1;
+        const next = Math.max(-1, Math.min(threadOrder.length - 1, at + dir));
+        this.threadCursor = next < 0 ? null : threadOrder[next];
+        this.pageScroll.scroll_to_item(next < 0 ? 0 : threadPageIndex[next]);
+        c2.notify();
       };
 
       const canEscapeClose = Boolean(
@@ -2187,13 +2091,9 @@ export default class KeepProjectHome extends View {
             const nk = normalizeKey(e);
             const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
 
-            if (nk.alt && !typing && nk.key === "w" && effIsGit && isOnline) {
+            if (nk.alt && !nk.control && !nk.platform && nk.key === "w" && effIsGit && isOnline) {
               c2?.stop_propagation?.();
-              const nextMode = mode === "worktree" ? "local" : "worktree";
-              setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
-              this.popover = null;
-              this.popIdx = -1;
-              c2?.notify?.();
+              setMode(mode === "worktree" ? "local" : "worktree", c2);
               return;
             }
             if (nk.key === "escape") {
@@ -2202,6 +2102,12 @@ export default class KeepProjectHome extends View {
                 this.popover = null;
                 this.popIdx = -1;
                 this.showMoreAgents = false;
+                c2?.notify?.();
+                return;
+              }
+              if (this.threadCursor) {
+                this.threadCursor = null;
+                this.pageScroll.scroll_to_item(0);
                 c2?.notify?.();
                 return;
               }
@@ -2217,7 +2123,7 @@ export default class KeepProjectHome extends View {
               return;
             }
             if (this.popover) {
-              const actions = this.getPopoverActions(proj, binding, buckets, resolvedBase);
+              const actions = this.getPopoverActions(proj, binding, resolvedBase);
               if (nk.key === "down" || nk.key === "arrowdown") {
                 c2?.stop_propagation?.();
                 if (actions.length > 0) {
@@ -2245,10 +2151,18 @@ export default class KeepProjectHome extends View {
                 return;
               }
             }
+            if (!this.popover && nk.unmodified && threadOrder.length > 0) {
+              const down = nk.key === "down" || nk.key === "arrowdown";
+              if (down || nk.key === "up" || nk.key === "arrowup") {
+                c2?.stop_propagation?.();
+                moveThreadCursor(down ? 1 : -1, c2);
+                return;
+              }
+            }
             if (!typing && nk.unmodified && (!this.popover || this.popover === "agent")) {
               if (!this.popover && nk.key === "enter") {
                 c2?.stop_propagation?.();
-                this.launch(c2);
+                this.commit(c2);
                 return;
               }
               if (nk.key >= "1" && nk.key <= String(MAX_PINNED_AGENTS) && isOnline) {
@@ -2263,29 +2177,18 @@ export default class KeepProjectHome extends View {
           },
         }
       ).child(
-        v_flex()
-          .size_full()
-          .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .px(stackLaunch ? 12 : 20)
-              .items_center()
-              .justify_center()
-              .gap(8)
-              .child(launchPanel())
-              // Always reserved, so a notice never moves the panel.
-              .child(
-                h_flex()
-                  .w_full()
-                  .max_w(PANEL_W)
-                  .h(32)
-                  .flex_none()
-                  .when(Boolean(notice), (el) => el.child(notice!))
-              )
-          )
-          .child(foot())
+        zedScrollRegion(
+          v_flex()
+            .size_full()
+            .px(stackLaunch ? 12 : 20)
+            .pb(24)
+            .items_center()
+            .overflow_y_scrollbar()
+            .children(page),
+          "ph-page",
+          this.pageScroll,
+          { trackScroll: true }
+        )
       );
     }, this._scope);
   }

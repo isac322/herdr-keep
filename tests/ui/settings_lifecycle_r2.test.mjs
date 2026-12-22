@@ -24,19 +24,27 @@ function mountLifecycle(opts = {}) {
   return { drv, view, cx, core: drv.core };
 }
 
-const nodeBox = (drv, tree, id) => {
+const nodeBox = (tree, id) => {
   const p = nodeProps(findById(tree, id).node) || {};
-  return { left: p.left, top: p.top, w: p.w };
+  return { left: p.left, top: p.top, w: p.w, h: p.h };
 };
+
+const NODES = ["act", "snz", "any", "set", "slp", "arc", "del", "wt"];
+const EDGES = ["settle", "sleep", "resume", "snztimes", "wake", "snzsleep", "cleanup", "worktree"];
 
 describe("Settings thread lifecycle (round 2)", () => {
   test("graph layout does not depend on setting values", () => {
     const { drv, view, cx, core } = mountLifecycle();
     try {
-      const keys = ["act", "snz", "set", "slp", "arc", "del", "wt"];
-      const boxes = (tree) => Object.fromEntries(keys.map((k) => [k, nodeBox(drv, tree, `set-lc-node-${k}`)]));
+      const boxes = (tree) =>
+        Object.fromEntries(
+          [...NODES.map((k) => `set-lc-node-${k}`), ...EDGES.map((k) => `set-lc-slot-${k}`)].map((id) => [
+            id,
+            nodeBox(tree, id),
+          ])
+        );
       const before = boxes(view.render(cx));
-      for (const k of keys) assert.ok(before[k].w >= 140, `node ${k} has a width`);
+      for (const [id, box] of Object.entries(before)) assert.ok(box.w > 0, `${id} has a width`);
       for (const action of ["worktree_only", "archive_thread", "delete_thread"]) {
         core.updateFleetSettings({
           settledThreadCleanupAction: action,
@@ -46,32 +54,128 @@ describe("Settings thread lifecycle (round 2)", () => {
         });
         assert.deepEqual(boxes(view.render(cx)), before, `nodes keep their place and size for ${action}`);
       }
-      // Icon pinned left, text centred: every node has the same inset on both sides.
-      const node = nodeProps(findById(view.render(cx), "set-lc-node-arc").node);
-      assert.equal(node.px, 34, "node keeps the icon inset on both sides so its text centres");
     } finally {
       view.close?.();
     }
   });
 
-  test("a narrow dialog stacks the cleanup column instead of scrolling the graph sideways", () => {
+  test("at 940px every chip sits on its own line, clear of other lines, nodes and column edges", () => {
+    const { drv, view, cx, core } = mountLifecycle();
+    const overlaps = (a, b) =>
+      a.left < b.left + b.w && b.left < a.left + a.w && a.top < b.top + b.h && b.top < a.top + a.h;
+    try {
+      drv.host.gpuiWindow = { viewport_size: () => ({ width: 1440, height: 900 }) };
+      for (const language of ["en", "ko"]) {
+        core.updateSettings({ language });
+        for (const action of ["archive_thread", "delete_thread", "worktree_only"]) {
+          core.updateFleetSettings({
+            settledThreadCleanupAction: action,
+            worktreeCleanup: {
+              ...core.getFleetSettings().worktreeCleanup,
+              mode: "custom",
+              worktreeSettledAfterDays: 7,
+            },
+          });
+          const tree = view.render(cx);
+          const at = `${language}, ${action}`;
+          const graph = nodeProps(findById(tree, "set-lc-graph").node);
+          assert.ok(graph, `${at}: the graph fits`);
+          const cols = [0, 1, 2].map((i) => nodeBox(tree, `set-lc-col-${i}`));
+          const nodes = NODES.map((k) => [k, nodeBox(tree, `set-lc-node-${k}`)]);
+          // A click strip is its line segment grown by 7px on every side.
+          const segments = collectIds(tree)
+            .filter((id) => id.startsWith("set-lc-hit-"))
+            .map((id) => {
+              const s = nodeBox(tree, id);
+              return {
+                edge: id.split("-")[3],
+                left: s.left + 7,
+                top: s.top + 7,
+                w: s.w - 14,
+                h: s.h - 14,
+              };
+            });
+          assert.ok(
+            segments.some((s) => s.edge === "cleanup" && s.left + s.w === nodeBox(tree, "set-lc-node-arc").left) &&
+              segments.some((s) => s.edge === "cleanup" && s.left + s.w === nodeBox(tree, "set-lc-node-del").left),
+            `${at}: the cleanup line reaches both Archived and Deleted`
+          );
+          for (const edge of EDGES) {
+            const chip = nodeBox(tree, `set-lc-slot-${edge}`);
+            assert.ok(chip.left >= 0 && chip.left + chip.w <= graph.w, `${at}: ${edge} stays inside the graph`);
+            const cx0 = chip.left + chip.w / 2;
+            const cy0 = chip.top + chip.h / 2;
+            assert.ok(
+              segments.some(
+                (s) =>
+                  s.edge === edge &&
+                  (s.h === 0
+                    ? s.top === cy0 && s.left < cx0 && cx0 < s.left + s.w
+                    : s.left === cx0 && s.top < cy0 && cy0 < s.top + s.h)
+              ),
+              `${at}: ${edge} is centered on its own line`
+            );
+            for (const s of segments) {
+              // A line has no thickness here, so the chip is grown by a pixel to count a touch as a hit.
+              const grown = { left: chip.left - 1, top: chip.top - 1, w: chip.w + 2, h: chip.h + 2 };
+              assert.ok(s.edge === edge || !overlaps(grown, s), `${at}: ${edge} is clear of the ${s.edge} line`);
+            }
+            for (const [k, n] of nodes) assert.ok(!overlaps(chip, n), `${at}: ${edge} is clear of node ${k}`);
+            for (const other of EDGES) {
+              assert.ok(
+                other === edge || !overlaps(chip, nodeBox(tree, `set-lc-slot-${other}`)),
+                `${at}: ${edge} is clear of ${other}`
+              );
+            }
+            // The worktree rule runs on its own row under the columns.
+            if (edge === "worktree") continue;
+            for (const col of cols) {
+              const inside = chip.left >= col.left && chip.left + chip.w <= col.left + col.w;
+              const outside = chip.left + chip.w <= col.left || chip.left >= col.left + col.w;
+              assert.ok(inside || outside, `${at}: ${edge} does not cross a column edge`);
+            }
+          }
+        }
+      }
+    } finally {
+      drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
+  test("the default sidebar layout is a choice of its own, and changing a value leaves every card", () => {
+    const { drv, view, cx, core } = mountLifecycle({ tab: "display" });
+    try {
+      const selected = () => {
+        const tree = view.render(cx);
+        const cards = ["default", "inbox", "projects", "compact"].filter((id) =>
+          /icons\/check\b/.test(JSON.stringify(findById(tree, `set-preset-sidebar-${id}`).node))
+        );
+        return { cards, custom: collectIds(tree).includes("set-preset-sidebar-state") };
+      };
+      assert.deepEqual(selected(), { cards: ["default"], custom: false });
+      drv.clickElement(view.render(cx), "set-preset-sidebar-projects");
+      assert.deepEqual(selected(), { cards: ["projects"], custom: false });
+      core.updateSettings({ uxQuietChrome: true });
+      assert.deepEqual(selected(), { cards: [], custom: true });
+      drv.clickElement(view.render(cx), "set-preset-sidebar-default");
+      assert.deepEqual(selected(), { cards: ["default"], custom: false });
+      assert.equal(core.getSettings().boringSidebarEnabled, core.DEFAULT_SETTINGS.boringSidebarEnabled);
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("a dialog too narrow for the graph lists the same rules, and a row opens its settings", () => {
     const { drv, view, cx } = mountLifecycle();
     try {
-      for (const [width, stacked] of [
-        [1440, false],
-        [800, true],
-      ]) {
-        drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 900 }) };
-        const tree = view.render(cx);
-        const graph = nodeProps(findById(tree, "set-lc-graph").node);
-        assert.ok(graph.w <= Math.min(940, (width - 48) * 0.96) - 40, `graph fits a ${width}px window`);
-        for (const key of ["act", "snz", "set", "slp", "arc", "del", "wt"]) {
-          const box = nodeBox(drv, tree, `set-lc-node-${key}`);
-          assert.ok(box.left >= 0 && box.left + box.w <= graph.w, `${key} stays inside the graph`);
-        }
-        const below = nodeBox(drv, tree, "set-lc-node-arc").top > nodeBox(drv, tree, "set-lc-node-slp").top;
-        assert.equal(below, stacked, `cleanup results ${stacked ? "under" : "beside"} the list at ${width}px`);
-      }
+      drv.host.gpuiWindow = { viewport_size: () => ({ width: 800, height: 900 }) };
+      const tree = view.render(cx);
+      const ids = collectIds(tree);
+      assert.ok(ids.includes("set-lc-list") && !ids.includes("set-lc-graph"), "list instead of graph");
+      for (const edge of EDGES) assert.ok(ids.includes(`set-lc-chip-${edge}`), `${edge} is listed`);
+      drv.clickElement(tree, "set-lc-chip-worktree");
+      assert.ok(collectIds(view.render(cx)).includes("set-wc-keep-never"), "the row opens the worktree pane");
     } finally {
       drv.host.gpuiWindow = undefined;
       view.close?.();

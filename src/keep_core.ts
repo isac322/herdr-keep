@@ -163,7 +163,11 @@ import {
   zedReorderStrip,
   zedCodeEditor,
   zedMarkdownView,
-  zedInlineEdit,
+  zedNotice,
+  attentionPill,
+  ATTENTION_PILL,
+  machineIcon,
+  fairTextWidth,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
@@ -193,7 +197,6 @@ import {
   activityColor,
   handoffIssueText,
   ACTION_ICON,
-  zedUnreadDot,
   zedMenuRow,
   zedMenuList,
   zedMenuSep,
@@ -326,7 +329,11 @@ export {
   zedReorderStrip,
   zedCodeEditor,
   zedMarkdownView,
-  zedInlineEdit,
+  zedNotice,
+  attentionPill,
+  ATTENTION_PILL,
+  machineIcon,
+  fairTextWidth,
   definePrimitive,
   createAction,
   createToggle,
@@ -370,7 +377,6 @@ export {
   activityColor,
   handoffIssueText,
   ACTION_ICON,
-  zedUnreadDot,
   zedMenuRow,
   zedMenuList,
   zedMenuSep,
@@ -1577,6 +1583,11 @@ export function renderAgentMenu(
   return zedMenuList([zedScrollRegion(list, scrollId, scroll, { trackScroll: true }), zedMenuSep(c), shell]);
 }
 
+/** A folder with the home directory written as `~`. */
+export function shortFolder(folder: string | null | undefined): string {
+  return String(folder || "").replace(/^\/(?:Users|home)\/[^/]+/, "~");
+}
+
 /**
  * Height of a launch dialog: what its content needs between `min` and `max`, at most 75% of the
  * window, and always inside the window. Read on every render, so a resize refits an open dialog.
@@ -2423,6 +2434,25 @@ export function renderProjectIcon(
       .child(svg(I(sigilSlug)).w(icoSz).h(icoSz).flex_none().text_color(plate.ink));
   }
   return opacity < 1 ? el.opacity(opacity) : el;
+}
+
+/** Em widths of the UI font where they differ from the usual 0.545. */
+const NARROW_WIDTHS: Record<string, number> = {};
+for (const [chars, em] of [
+  ["il.,:;'|!j", 0.25],
+  [" ", 0.27],
+  ["ftrI()[]-/·", 0.36],
+  ["ABCDEFGHJKLNOPQRSTUVXYZ&@%", 0.66],
+  ["mwMW", 0.85],
+] as const) {
+  for (const chr of chars) NARROW_WIDTHS[chr] = em;
+}
+
+/** Estimated width of one line of text, within about 3% for Latin text; a full em for CJK. The host measures none. */
+export function estimateTextW(text: string, size = UI.fsMeta): number {
+  let em = 0;
+  for (const chr of text) em += chr >= "\u1100" ? 1 : (NARROW_WIDTHS[chr] ?? 0.545);
+  return em * size;
 }
 
 export function middleTruncate(str: unknown, maxLen = 24): string {
@@ -4490,6 +4520,18 @@ function toastOutboxFailure(cancelledSnooze: boolean, message: string | null): v
   else if (message) showToast(message);
 }
 
+/** A failed archive names its thread, which is back where it was. */
+function outboxFailureText(entry: OutboxEntry, reason: string): string {
+  return entry.archivedTitle ? t("toast.archiveFailed", { title: entry.archivedTitle, reason }) : reason;
+}
+
+/** Offers Undo once the daemon has archived the thread, unless a later action already took it back. */
+function toastArchived(entry: OutboxEntry): void {
+  const { archivedTitle: title, threadKey } = entry;
+  if (!title || !threadKey || lookupSessionView(getState().sessions, threadKey)?.shelf !== "archived") return;
+  showToast(t("toast.archived", { title }), { type: "unarchive", tabId: threadKey });
+}
+
 function scheduleSettingsExpiry(): void {
   if (!_daemonSyncOwner) return;
   let earliest = Infinity;
@@ -4570,6 +4612,8 @@ interface OutboxEntry {
   settingsCheckUntil?: number;
   /** Project edits keyed by setting, composed onto confirmed settings at send time. */
   projectOverrideDeltas?: ProjectOverrideDeltas;
+  /** Title of a thread the user archived, for the message about the daemon's answer. */
+  archivedTitle?: string;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -4592,6 +4636,7 @@ function enqueueDaemonMutation({
   projectRemove = false,
   dedupeKey = null,
   projectOverrideDeltas,
+  archivedTitle,
 }: {
   method: string;
   params?: Record<string, any>;
@@ -4603,6 +4648,7 @@ function enqueueDaemonMutation({
   projectRemove?: boolean;
   dedupeKey?: string | null;
   projectOverrideDeltas?: ProjectOverrideDeltas;
+  archivedTitle?: string;
 }): OutboxEntry | null {
   if (typeof checking === "function" && checking()) return null;
   if (!method) return null;
@@ -4622,13 +4668,14 @@ function enqueueDaemonMutation({
     projectRemove: Boolean(projectRemove),
     dedupeKey,
     ...(projectOverrideDeltas ? { projectOverrideDeltas } : {}),
+    ...(archivedTitle ? { archivedTitle } : {}),
   };
   next.push(entry);
   if (next.length > OUTBOX_MAX_ENTRIES) {
     const evict = next.findIndex((item) => !item.phase);
     const dropped = next[evict];
     if (dropped === entry) {
-      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(t("toast.notSent"));
+      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(outboxFailureText(entry, t("toast.notSent")));
       return null;
     }
     if (dropped.method.startsWith("settings.")) {
@@ -4637,7 +4684,7 @@ function enqueueDaemonMutation({
       toastOutboxFailure(cancelledSnooze, t("toast.notSent"));
     } else {
       next.splice(evict, 1);
-      if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(t("toast.notSent"));
+      if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(outboxFailureText(dropped, t("toast.notSent")));
     }
   }
   const admitted = next.at(-1) === entry;
@@ -4920,7 +4967,8 @@ function reconcileSentUnknown(
   const queue = readRpcOutbox();
   const flight = readActionFlight();
   if (!queue.length && !flight.length) return;
-  let disagree = false;
+  let disagree: string | null = null;
+  const archived: OutboxEntry[] = [];
   const state = rawDomainState();
   const rest = queue.filter((entry) => {
     if (entry.phase !== "sent-unknown" || outboxMachine(entry) !== machine) return true;
@@ -4931,8 +4979,8 @@ function reconcileSentUnknown(
     if (!SILENT_OUTBOX_METHODS.has(entry.method) && !outboxResultMatches(entry, state, machine)) {
       // A read is not ordered behind a settings mutation. Only matching settings can release Snooze.
       if (entity || entry.method.startsWith("settings.")) return true;
-      disagree = true;
-    }
+      disagree = entry.archivedTitle ? outboxFailureText(entry, t("toast.noReply")) : t("toast.resultUnknown");
+    } else if (entry.archivedTitle) archived.push(entry);
     return false;
   });
   if (rest.length !== queue.length) {
@@ -4960,12 +5008,13 @@ function reconcileSentUnknown(
       );
     if (!session || (session.residency === "unloaded") !== (entry.kind === "unload") || !matchesShelf) {
       if (entity) return true;
-      disagree = true;
+      disagree = t("toast.resultUnknown");
     }
     return false;
   });
   if (active.length !== flight.length) writeActionFlight(active);
-  if (disagree) showToast(t("toast.resultUnknown"));
+  archived.forEach(toastArchived);
+  if (disagree) showToast(disagree);
   if (rest.length !== queue.length) flushDaemonRpcOutbox().catch(() => {});
 }
 
@@ -5050,6 +5099,7 @@ async function dispatchOutboxEntry(
       requestResultSnapshot(outboxMachine(entry) ?? null).catch(() => {});
       return true;
     }
+    toastArchived(entry);
     removeOutboxEntryById(entry.id);
     return true;
   } catch (error) {
@@ -5071,7 +5121,9 @@ async function dispatchOutboxEntry(
       }
       toastOutboxFailure(
         cancelledSnooze,
-        silent ? null : notWritten ? t("toast.notSent") : formatDaemonError(err, outboxMachine(entry))
+        silent
+          ? null
+          : outboxFailureText(entry, notWritten ? t("toast.notSent") : formatDaemonError(err, outboxMachine(entry)))
       );
       if (!silent && !notWritten && _daemonSyncOwner)
         syncSnapshotFromDaemon(token === _outboxFlushToken ? cx : null).catch(() => {});
@@ -8433,6 +8485,55 @@ export function showToast(message: string, undoAction: Record<string, any> | nul
   syncToastTimer(null);
 }
 
+/** What the undo strip says now, or null. */
+export function toastMessage(): string | null {
+  const ui = getUi();
+  return ui.toast?.message ?? (ui.checkingResult ? t("toast.checkingResult") : null);
+}
+
+/** The undo strip's content. The sidebar shows it, and the status bar while the sidebar is hidden. */
+export function renderToastStrip(c: ThemePalette, h: number): Element {
+  const toast = getUi().toast;
+  return h_flex()
+    .w_full()
+    .h_full()
+    .min_w(0)
+    .gap(8)
+    .items_stretch()
+    .justify_between()
+    .child(
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .items_center()
+        .child(flexTruncateText(toastMessage() || "", { size: UI.fsSub, color: c.fg }))
+    )
+    .when(Boolean(toast), (el) =>
+      el.child(
+        h_flex()
+          .flex_none()
+          .h_full()
+          .gap(0)
+          .items_stretch()
+          .when(Boolean(toast?.undoAction), (e2) =>
+            e2.child(
+              zedBtn(c, { id: "sb-toast-undo", label: t("common.undo"), flush: true, onClick: () => handleUndoToast() })
+            )
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "sb-toast-x",
+              icon: "x",
+              tip: t("common.dismiss"),
+              size: h,
+              flush: true,
+              onClick: () => clearToast(),
+            })
+          )
+      )
+    );
+}
+
 export function clearToast(): void {
   if (_cancelToastTimer) {
     _cancelToastTimer();
@@ -9652,9 +9753,11 @@ export function prVisual(
   if (pr.state === "MERGED")
     return { icon: "git-merge", color: c.violet, tone: "violet", label, state: t("pr.stateMerged") };
   if (pr.state === "CLOSED") {
-    return { icon: "git-pull-request", color: c.error, tone: "error", label, state: t("pr.stateClosed") };
+    return { icon: "git-pull-request-closed", color: c.error, tone: "error", label, state: t("pr.stateClosed") };
   }
-  if (pr.isDraft) return { icon: "git-pull-request", color: c.dim, tone: "neutral", label, state: t("pr.stateDraft") };
+  if (pr.isDraft) {
+    return { icon: "git-pull-request-draft", color: c.dim, tone: "neutral", label, state: t("pr.stateDraft") };
+  }
   return { icon: "git-pull-request", color: c.done, tone: "done", label, state: t("pr.stateOpen") };
 }
 
@@ -13213,6 +13316,12 @@ export function isSessionInAttentionGroup(item: ResolvedSession | SessionAttenti
   return resolveElevatedAttentionKind(item) !== null || Boolean(item.unread);
 }
 
+/** Rank of a thread that waits for the user, 0 for any other. Thread lists sort by it first. */
+export function activeUrgency(item: ResolvedSession): number {
+  if (item.settled || item.snoozedActive || !item.primaryAttention?.elevatesInActive) return 0;
+  return item.primaryAttention.urgencyRank;
+}
+
 /**
  * SSOT attention tone resolver aligned with `SessionView.primaryAttention`.
  * Suppressed cleanly on `settled`, `snoozedActive`, and `archived` shelves.
@@ -14085,10 +14194,8 @@ export function archiveThread(tabId: string, skipConfirm = false, { toast = true
       snoozedUntil: null,
       wake: null,
     },
+    ...(toast ? { archivedTitle: threadLabel(tabId, existing) } : {}),
   });
-  if (toast) {
-    showToast(t("toast.archived", { title: threadLabel(tabId, existing) }), { type: "unarchive", tabId: metaKey });
-  }
 }
 
 /** The name a message uses for a thread: its title, the name given to its tab, or "Thread". */
@@ -14683,13 +14790,7 @@ export async function refreshGitInfo(
 }
 
 export function isBlockingBannerKind(kind: string | null | undefined): boolean {
-  return (
-    kind === "unauthorized" ||
-    kind === "incompatible" ||
-    kind === "disconnected" ||
-    kind === "peer_problem" ||
-    kind === "handoff_active"
-  );
+  return kind === "unauthorized" || kind === "incompatible" || kind === "disconnected" || kind === "peer_problem";
 }
 
 export function syncHostChrome(
@@ -15318,32 +15419,42 @@ export function closeLeftSidebar(cx: KeepCx | Record<string, any> | null = null)
   }
 }
 
+/** Set while the sidebar is hidden only because the right panel needed its room. */
+const SIDE_YIELDED_KEY = "keep.sideYielded";
+
+function openLeftSidebar(cx: KeepCx | Record<string, any> | null): void {
+  setShared(SIDE_YIELDED_KEY, false);
+  cancelSideAnimTimer();
+  setShared("keep.sideAnim", "entering");
+  run("layout.show", { id: "sidebar" });
+  if (
+    !scheduleLayoutAnimTimer(
+      cx,
+      32,
+      () => {
+        if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
+      },
+      "side"
+    )
+  ) {
+    setShared("keep.sideAnim", "open");
+  }
+}
+
 export function toggleLeftSidebar(cx: KeepCx | Record<string, any> | null = null): void {
-  const hidden = isSidebarHidden();
-  if (hidden) {
-    const winW = logicalWindowWidth();
-    if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
-      closeRightPanel(cx);
-    }
-    cancelSideAnimTimer();
-    setShared("keep.sideAnim", "entering");
-    run("layout.show", { id: "sidebar" });
-    if (
-      !scheduleLayoutAnimTimer(
-        cx,
-        32,
-        () => {
-          if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
-        },
-        "side"
-      )
-    ) {
-      setShared("keep.sideAnim", "open");
-    }
+  if (!isSidebarHidden()) {
+    setShared(SIDE_YIELDED_KEY, false);
+    closeLeftSidebar(cx);
     return;
   }
-
-  closeLeftSidebar(cx);
+  const winW = logicalWindowWidth();
+  // Closing the panel brings back a sidebar that made room for it.
+  const yielded = shared(SIDE_YIELDED_KEY) === true;
+  if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
+    closeRightPanel(cx);
+    if (yielded) return;
+  }
+  openLeftSidebar(cx);
 }
 
 export function isPanelOpen(panelId = "panel"): boolean {
@@ -15358,6 +15469,7 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
   if (wasClosed || isClosing) {
     const winW = logicalWindowWidth();
     if (winW > 0 && winW < 960 && !isSidebarHidden()) {
+      setShared(SIDE_YIELDED_KEY, true);
       closeLeftSidebar(cx);
     }
   }
@@ -15390,6 +15502,7 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
 
 export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null): void {
   if (!isPanelOpen("panel")) return;
+  if (shared(SIDE_YIELDED_KEY) === true) openLeftSidebar(cx);
   cancelPanelAnimTimer();
   setShared("keep.panelAnim", "closing");
   if (

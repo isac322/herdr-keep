@@ -20,6 +20,8 @@ import {
   buildShortcutMap,
   zedIconBtn,
   createViewScope,
+  estimateTextW,
+  frameShared,
   setQaScopeMeta,
   withFrameSnapshot,
 } from "../../src/keep_core.ts";
@@ -60,6 +62,11 @@ export default class KeepSideHead extends View {
       const prevTip = prevKey ? `${t("sideHead.prevThread")} (${prevKey})` : t("sideHead.prevThread");
       const nextTip = nextKey ? `${t("sideHead.nextThread")} (${nextKey})` : t("sideHead.nextThread");
       const waitingKey = shortcut("keep-header.next_waiting");
+      const waitingLabel = t("sideHead.nextWaiting", { n: waiting });
+      const waitingTip = waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip");
+      // The three buttons, their gaps and the pill's own icon and padding.
+      const waitingRoom =
+        (Number(frameShared("keep.sideW")) || 312) - padL - UI.inset - (UI.iconBtn * 3 + 14) - (UI.iconSm + 18);
 
       return h_flex()
         .size_full()
@@ -113,10 +120,10 @@ export default class KeepSideHead extends View {
             zedPill(c, {
               id: "side-next-waiting",
               icon: "arrow-down",
-              label: t("sideHead.nextWaiting", { n: waiting }),
+              label: estimateTextW(waitingLabel, UI.fsSub) * 1.03 <= waitingRoom ? waitingLabel : `${waiting}`,
               tone: waitingTone ?? "blocked",
               fontWeight: "semibold",
-              tooltip: waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip"),
+              tooltip: waitingTip,
               onClick: () => openNextWaitingThread(),
             })
           )

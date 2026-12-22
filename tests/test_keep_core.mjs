@@ -950,6 +950,9 @@ for (const liveSt of ["working", "blocked", "failed"]) {
   assert.equal(core.prVisual(pal, trackedPrs[0]).icon, "git-merge");
   assert.equal(core.prVisual(pal, { ...trackedPrs[2], isDraft: true }).color, "d");
   assert.equal(core.prVisual(pal, trackedPrs[1]).icon, "arrow-up");
+  const prStates = [{ state: "OPEN" }, { state: "OPEN", isDraft: true }, { state: "MERGED" }, { state: "CLOSED" }];
+  const prIcons = prStates.map((s) => core.prVisual(pal, { number: 1, ...s }).icon);
+  assert.equal(new Set(prIcons).size, 4, "each pull request state has its own icon");
   assert.equal(
     core.trackedPrTooltip(pal, trackedPrs),
     "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
@@ -1764,7 +1767,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.UI.fsMeta, 11);
   assert.equal(core.UI.fsMicro, 10);
   assert.equal(core.UI.barH, 46);
-  assert.equal(core.UI.popupPad, 0);
   assert.equal(core.UI.popupMenuW, 240);
   assert.equal(core.UI.popupSnoozeW, 240);
   assert.equal(core.UI.popupFilterW, 240);
@@ -5042,12 +5044,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.wakeThread("tb1");
     core.markUnread("tb1", true);
     core.archiveThread("tb1", true);
-    assert.deepEqual(
-      { ...core.getState().ui.toast?.undoAction },
-      { type: "unarchive", tabId: "tb1" },
-      "archiveThread offers Undo"
-    );
-    core.clearToast();
+    assert.equal(core.getState().ui.toast, null, "archiveThread waits for the daemon before it offers Undo");
     assert.equal(core.getState().sessions.tb1.unread, false);
 
     // Sleep regression guards: legacy t3-dormant migration & resolveSessionView isUnloaded rules
@@ -5133,8 +5130,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // Compact native popup anchor + shared rpcOutbox + _syncedMachines gate + managed-by-app auto-start
   {
-    assert.equal(core.UI.popupPadTop, 0);
-    assert.equal(core.UI.popupPadBottom, 0);
     assert.deepEqual(
       { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right") },
       { x: 300 + 24 - core.UI.popupMenuW, y: 35 },
@@ -7989,6 +7984,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
         "opening right panel shows panel"
       );
+
+      // Closing the panel brings back a sidebar it hid, once, and not one the user hid.
+      const sidebarShows = () => host.runs.filter((r) => r.cmd === "layout.show" && r.args?.id === "sidebar").length;
+      host.layout.children[0].hidden = true;
+      host.layout.children[1].children[1].hidden = false;
+      host.runs.length = 0;
+      core.closeRightPanel();
+      assert.equal(sidebarShows(), 1, "closing the panel restores the sidebar it hid");
+      core.closeRightPanel();
+      assert.equal(sidebarShows(), 1, "a sidebar hidden otherwise stays hidden");
     } finally {
       host.layout = prevLayoutSave;
       host.shared.delete("keep.hdrW");

@@ -923,6 +923,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         collectIds(prTree).includes("pr-stl-7"),
         "keep-prs matches unsettled live space git branch and renders pr-stl-7"
       );
+      assert.ok(collectIds(prTree).includes("pr-thread-7"), "a linked thread can be opened from its pull request");
       assert.equal(
         collectTooltips(prTree).get("prs-close"),
         "Close",
@@ -1164,15 +1165,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       // Click toggles pin on installed agent, keeps 0-leak grid scroll on 25 agents (> 4 rows)
       clickElement(agTabTree, "set-ag-tile-claude");
       assert.equal(
-        collectText(setView.render(setCx)).join(" ").includes("2/5"),
+        collectText(setView.render(setCx)).includes(core.t("agents.pinnedCount", { count: 2, max: 5 })),
         true,
-        "Unpinning one installed agent drops count from 3/5 to 2/5"
+        "Unpinning one installed agent drops count from 3 to 2"
       );
       clickElement(setView.render(setCx), "set-ag-tile-claude");
       assert.equal(
-        collectText(setView.render(setCx)).join(" ").includes("3/5"),
+        collectText(setView.render(setCx)).includes(core.t("agents.pinnedCount", { count: 3, max: 5 })),
         true,
-        "Re-pinning installed agent restores count to 3/5"
+        "Re-pinning installed agent restores count to 3"
       );
 
       const prevKaSet = host.knownAgents;
@@ -1203,7 +1204,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             "Settings grid wraps > 20 agents (5 rows > 4) in scrollable region"
           );
           assert.ok(
-            collectText(sv25Tree).join(" ").includes("5/5"),
+            collectText(sv25Tree).includes(core.t("agents.pinnedCount", { count: 5, max: 5 })),
             "Auto-pinning caps at 5 pinned agents even when 25 are installed"
           );
           clickElement(sv25Tree, "set-ag-tile-custom-agent-1");
@@ -1781,6 +1782,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       clickElement(view.render(cx), "nt-pr-" + projBefore);
       view.isGit = true;
 
+      // The caret is in a text field here, and the mode has a key of its own.
+      const modeBefore = view.worktreeMode;
+      assert.ok(pressKey(view.render(cx), null, "w", { alt: true })._stopped, "Alt+W is consumed");
+      assert.notEqual(view.worktreeMode, modeBefore, "Alt+W switches Local and Worktree");
+      pressKey(view.render(cx), null, "w", { alt: true });
+      assert.equal(view.worktreeMode, modeBefore, "Alt+W switches back");
+
       // Back to local hides base controls; the mode control never unmounts.
       clickElement(view.render(cx), "nt-mode-local");
       ids = collectIds(view.render(cx));
@@ -2167,6 +2175,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "worktree",
           "(22): ph-mode-worktree saves per-binding worktree mode"
         );
+        assert.ok(phView.branchInput._focused, "Clicking Worktree puts the caret in the branch field");
 
         clickElement(phView.render(phCx), "ph-trigger-base");
         phTree = phView.render(phCx);
@@ -2213,7 +2222,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
 
         // Fixed geometry invariants across online/offline/mode switches
         const rowH = nodeProps(findById(phTree, "ph-input-row")?.node)?.h;
-        assert.equal(rowH, 34, "(22): ph-input-row maintains fixed h=34px");
+        assert.equal(rowH, 32, "(22): ph-input-row keeps the input bar height");
 
         phView.close?.();
         core.closeProjectHome();
@@ -2249,7 +2258,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(acmeRow, "(22): keep-new-thread renders acme project row");
         const rowTexts = collectText(acmeRow).join(" | ");
         const brPos = rowTexts.indexOf("main");
-        const hostPos = Math.max(rowTexts.indexOf("hosts"), rowTexts.indexOf("호스트"));
+        const hostPos = Math.max(rowTexts.indexOf("machines"), rowTexts.indexOf("머신"));
         assert.ok(
           brPos >= 0 && hostPos > brPos,
           `(22): keep-new-thread places git branch before host badge (${rowTexts})`
@@ -2850,8 +2859,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         assert.equal(
           nodeProps(findById(phTree, "ph-input-row")?.node)?.h,
-          34,
-          "needs_login notice preserves ph-input-row h=34"
+          32,
+          "needs_login notice keeps the input bar height"
         );
 
         // Switch back to online local binding, open agent popover and press "2" (Codex) and "Alt+W"
@@ -2911,7 +2920,6 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "ph-pop-wrap-agent",
           "ph-pop-wrap-base",
           "ph-pop-wrap-worktrees",
-          "ph-pop-wrap-threads",
         ]) {
           const wrapNode = findById(baseWrapTree, wrapId).node;
           assert.equal(nodeTag(wrapNode), "Popup", `${wrapId} uses native gpui-base Popup`);
@@ -3079,7 +3087,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           view.close?.();
         }
 
-        // 6. Project Home threads popover shows real agent icons (not terminal >_ fallback) + 3U2 untitled branch promotion
+        // 6. The Project Home thread list shows real agent icons (not terminal >_ fallback) + 3U2 untitled branch promotion
         host.spaces = [
           {
             id: "sp-ph-u2",
@@ -3134,27 +3142,26 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
         const { view: phU2View, cx: phU2Cx } = mountView("keep-project-home", {});
         phU2View.render(phU2Cx);
-        phU2View.popover = "threads";
         const phU2Tree = phU2View.render(phU2Cx);
         const phU2Text = collectText(phU2Tree).join(" | ");
-        assert.ok(phU2Text.includes("Agy Real Session"), "Project Home threads popover displays agy jsonlTitle");
-        assert.ok(phU2Text.includes("feat/oauth-refresh"), "Project Home threads popover promotes meaningful branch");
+        assert.ok(phU2Text.includes("Agy Real Session"), "Project Home displays agy jsonlTitle");
+        assert.ok(phU2Text.includes("feat/oauth-refresh"), "Project Home promotes meaningful branch");
         assert.ok(
           phU2Text.includes("Untitled · Claude Code") || phU2Text.includes("제목 없음 · Claude Code"),
-          "Project Home threads popover shows untitled agent sublabel for promoted branch"
+          "Project Home shows untitled agent sublabel for promoted branch"
         );
         const agyRowNode = findById(phU2Tree, "ph-th-tb-ph-agy");
         const agyRowSerialized = JSON.stringify(agyRowNode);
         assert.ok(
           agyRowSerialized.includes("harness-antigravity.png"),
-          "Project Home threads popover uses cls.agentKind to render Antigravity icon instead of terminal.svg"
+          "Project Home uses cls.agentKind to render Antigravity icon instead of terminal.svg"
         );
         assert.ok(
           !agyRowSerialized.includes("terminal.svg"),
           "Project Home agy row must not fall back to generic terminal.svg"
         );
 
-        // Verify Project Home threads popover grouping order, action alignment, and zero flex_1 children inside v_flex
+        // Verify Project Home thread grouping order, arrow keys, and zero flex_1 children inside v_flex
         host.spaces = [
           {
             id: "sp-ph-grp",
@@ -3213,13 +3220,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         });
         const grpBuckets = phU2View.projectThreadBuckets(phU2Proj);
         const grpOrderIds = [...phU2View.groupThreadRows(grpBuckets.all).map((g) => g.id)];
-        assert.deepEqual(
-          grpOrderIds,
-          ["attn", "working", "active", "dormant"],
-          "Threads popover groups in attn -> working -> active -> dormant order"
-        );
+        assert.deepEqual(grpOrderIds, ["attn", "working", "active", "settled"], "Threads group in the sidebar's order");
         const grpTree = phU2View.render(phU2Cx);
-        const thScrollNode = findById(grpTree, "ph-pop-threads-scroll").node;
+        const thScrollNode = findById(grpTree, "ph-page").node;
         const thRowOrder = [];
         walkTree(thScrollNode, (n) => {
           if (typeof nodeId(n) === "string" && nodeId(n).startsWith("ph-th-tb-g-")) {
@@ -3238,15 +3241,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.deepEqual(
           thRowOrder,
           ["tb-g-attn", "tb-g-working", "tb-g-active", "tb-g-dormant"],
-          "Threads popover renders grouped rows in expected visual order"
+          "Thread rows render in group order"
         );
-        const thActions = phU2View.getPopoverActions(phU2Proj, phU2Proj.bindings[0], grpBuckets, "main");
-        assert.equal(thActions.length, 4, "getPopoverActions returns one action per thread");
         host.runs.length = 0;
-        thActions[1](phU2Cx);
+        for (const key of ["down", "down", "enter"]) {
+          nodeHandler(phU2View.render(phU2Cx), "keydown")({ key }, phU2Cx);
+        }
         assert.ok(
           host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-g-working"),
-          "getPopoverActions[1] selects the second rendered row (working thread)"
+          "Down, Down, Enter opens the second thread instead of starting a new one"
         );
         core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
 
@@ -3303,7 +3306,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Worktrees popover matches live working status using cls.cwd path"
         );
 
-        // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport hero popovers & tall threads popover
+        // Explicit viewport height .h(scrollMaxH) + .overflow_hidden() for short-viewport launcher popovers
         const prevPinsShort = core.getSettings().pinnedAgentsByMachine;
         const prevSeenShort = core.getSettings().seenInstalledAgentsByMachine;
         core.updateSettings({ pinnedAgentsByMachine: {}, seenInstalledAgentsByMachine: {} });
@@ -3321,12 +3324,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         phU2View.agentsProbed = true;
         phU2View._viewW = 1024;
-        phU2View._viewH = 356; // 178px are left under the triggers, less Shell or the fetch row
+        phU2View._viewH = 356; // 168px are left under the triggers, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
-        assert.equal(nodeProps(shortAgScroll)?.h, 132, "Short-viewport agent popover scrolls inside the pane");
+        assert.equal(nodeProps(shortAgScroll)?.h, 127, "Short-viewport agent popover scrolls inside the pane");
         assert.ok("overflow_hidden" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_hidden");
         assert.ok("overflow_y_scrollbar" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_y_scrollbar");
         core.updateSettings({
@@ -3340,10 +3343,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortBaseContent = nodeProps(findById(shortBaseTree, "ph-pop-wrap-base").node)?.content;
         const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
         assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
-        assert.equal(nodeProps(shortBaseScroll)?.h, 132, "Short-viewport base popover scrolls inside the pane");
+        assert.equal(nodeProps(shortBaseScroll)?.h, 127, "Short-viewport base popover scrolls inside the pane");
         assert.ok("overflow_hidden" in (nodeProps(shortBaseScroll) || {}), "Base scroll sets overflow_hidden");
 
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 20; i++) {
           const tid = `tb-g-extra-${i}`;
           host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Extra ${i}`, active: false });
           host.panes.push({ pane: `p-g-extra-${i}`, tab: tid, terminal: `t-g-extra-${i}`, cwd: "/Users/tester/app" });
@@ -3355,21 +3358,15 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
             cwd: "/Users/tester/app",
           });
         }
-        phU2View._viewH = 600;
-        phU2View.popover = "threads";
-        const tallThTree = phU2View.render(phU2Cx);
-        const tallThContent = nodeProps(findById(tallThTree, "ph-pop-wrap-threads").node)?.content;
-        const tallThScroll = findById(tallThContent, "ph-pop-threads-scroll").node;
-        assert.equal(
-          nodeProps(tallThScroll)?.h,
-          460,
-          "Overflowing threads popover sets explicit h(460) when estH > 460"
-        );
-        assert.ok("overflow_hidden" in (nodeProps(tallThScroll) || {}), "Threads scroll sets overflow_hidden");
-        assert.ok(
-          "overflow_y_scrollbar" in (nodeProps(tallThScroll) || {}),
-          "Threads scroll sets overflow_y_scrollbar"
-        );
+        phU2View.popover = null;
+        const extraRows = () =>
+          collectIds(phU2View.render(phU2Cx)).filter((id) => id.startsWith("ph-th-tb-g-extra-")).length;
+        const firstRows = extraRows();
+        assert.ok(firstRows < 20, "A long group starts with its first rows");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-active");
+        assert.ok(extraRows() > firstRows, "Show more adds rows");
+        clickElement(phU2View.render(phU2Cx), "ph-th-more-active");
+        assert.equal(extraRows(), 20, "Show more reaches the last row");
 
         phU2View.close?.();
 
@@ -3489,7 +3486,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         assert.ok(np1cTxt0.includes("acme-api"), "1C row 1 shows differing unified project name acme-api");
         assert.ok(
-          np1cTxt0.includes("다른 폴더에 있음") || np1cTxt0.includes("Other folder on this host"),
+          np1cTxt0.includes(core.t("newProject.onOtherFolderMerged")),
           "1C row 2 shows same-host other-folder grouped provenance"
         );
         // Row 3 ('homelab-clone') has different repoIdentity -> MUST NOT match Tier-3 plain name!

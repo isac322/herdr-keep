@@ -125,6 +125,14 @@ describe("Archived threads", () => {
     assert.match(planText, /Worktree removed/);
   });
 
+  test("Tab reaches the head before the rows", async () => {
+    const { drv, m } = await mountArchive();
+    drv.pressKey(m.render(), null, "tab");
+    m.render();
+    drv.pressKey(m.render(), null, "enter");
+    assert.equal(drv.host.closedOverlays.length, 1, "the first stop is Close, not a row's checkbox");
+  });
+
   test("searches titles and projects, and sorts into project sections", async () => {
     const { m } = await mountArchive();
     assert.equal((await m.act({ id: "archive-search", action: "type", text: "  API " })).ok, true);
@@ -294,6 +302,78 @@ describe("Archived threads", () => {
     await drv.flushAsync();
     assert.equal(m.render().has("archive-undo"), true);
     m.close();
+  });
+});
+
+describe("archive result message", () => {
+  test("says archived only after the daemon confirms, and names a thread it kept", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { host, core } = drv;
+    core.stopDaemonSync({ disconnect: true });
+    host.panes = [];
+    host.terminals = [];
+    const session = (shelf) => drv.mkSessionView({ id: "tb1", title: "Fix login", shelf });
+    const snapshot = { core_id: "local-1", head_seq: 1, sessions: { tb1: session("active") }, projects: {} };
+    let answer;
+    host.wsMockActive = true;
+    host.rpcHandler = (method) => {
+      if (method === "session.archive") return new Promise((ok, fail) => (answer = { ok, fail }));
+      if (method === "state.snapshot") return { local_core_id: "local-1", snapshot, machines: { "local-1": snapshot } };
+      return {};
+    };
+    const { view, cx } = drv.mountView("keep-header");
+    const turn = async () => {
+      for (let i = 0; i < 4; i++) await drv.flushAsync();
+      view.render(cx);
+    };
+    view.render(cx);
+    await turn();
+    const toast = () => core.getState().ui.toast;
+    const shelf = () => core.getState().sessions.tb1?.shelf;
+    const archive = async () => {
+      core.clearToast();
+      answer = null;
+      core.archiveThread("tb1", true);
+      await turn();
+      assert.ok(answer, "the request reached the daemon");
+      assert.equal(toast(), null, "no result is claimed before the reply");
+    };
+
+    await archive();
+    answer.fail(Object.assign(new Error("Busy"), { code: "thread_busy" }));
+    await turn();
+    assert.match(toast().message, /^“Fix login” was not archived\. Can't change it/);
+    assert.equal(toast().undoAction, null);
+    assert.equal(shelf(), "active", "a refused archive leaves the thread in place");
+
+    await archive();
+    answer.fail(Object.assign(new Error("Timed out"), { code: "timeout" }));
+    await turn();
+    assert.equal(toast(), null, "a lost reply is not a result yet");
+    await drv.clock.advance(1600);
+    await turn();
+    assert.equal(toast()?.message, "“Fix login” was not archived. The daemon did not reply.");
+    assert.equal(shelf(), "active", "a lost archive leaves the thread in place");
+
+    await archive();
+    answer.ok({ session: session("archived") });
+    await turn();
+    assert.equal(toast()?.message, "Archived “Fix login”");
+    assert.deepEqual({ ...toast().undoAction }, { type: "unarchive", tabId: "tb1" });
+
+    core.mutateState((d) => {
+      d.sessions.tb1 = session("active");
+    });
+    await archive();
+    answer.fail(Object.assign(new Error("Timed out"), { code: "timeout" }));
+    snapshot.sessions.tb1 = session("archived");
+    await turn();
+    await drv.clock.advance(1600);
+    await turn();
+    assert.equal(toast()?.message, "Archived “Fix login”", "a lost reply is settled by the snapshot");
+    view.close();
   });
 });
 

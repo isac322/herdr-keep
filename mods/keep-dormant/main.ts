@@ -20,6 +20,7 @@ import {
   formatTimeLeft,
   formatTimeClock,
   resumeThread,
+  unarchiveThread,
   deleteThread,
   selectThread,
   resolveHandoffTabKey,
@@ -272,6 +273,7 @@ export default class KeepDormant extends View {
       const shelf = sess ? sess.shelf : tabObj?.settled ? "settled" : "active";
       const settled = shelf === "settled";
       const snoozed = shelf === "snoozed";
+      const archived = shelf === "archived";
       const woke = Boolean(sess?.wake?.origin?.kind === "timer_expired" && shelf === "active");
       const isResuming = Boolean(
         sess?.resuming || (tabId && st.ui?.resumingByTab?.[tabId]) || (normId && st.ui?.resumingByTab?.[normId])
@@ -303,16 +305,20 @@ export default class KeepDormant extends View {
             ? t("dormant.statusSnoozed")
             : woke
               ? t("dormant.statusWoke")
-              : t("dormant.statusSleeping");
+              : archived
+                ? t("dormant.statusArchived")
+                : t("dormant.statusSleeping");
       const stripDetail = backup
         ? t("handoff.backupSub", { machine: backup.toMachine, method: backup.method || "auto" })
         : snoozed
           ? snoozedDetail
-          : settled || woke
+          : settled || woke || archived
             ? null
             : t("dormant.stripSuspended");
       // A settled thread's label already says when.
-      const stripText = [stripDetail, settled && !backup && sess?.settledAt ? null : unloadedAge]
+      const stripAge =
+        archived && sess?.archivedAt ? formatRelativeAge(sess.archivedAt, s.timestampFormat, now) : unloadedAge;
+      const stripText = [stripDetail, settled && !backup && sess?.settledAt ? null : stripAge]
         .filter(Boolean)
         .map((part) => `· ${part}`)
         .join(" ");
@@ -320,7 +326,9 @@ export default class KeepDormant extends View {
         ? t("dormant.promptHintSettled")
         : snoozed
           ? t("dormant.promptHintSnoozed")
-          : t("dormant.promptHint");
+          : archived
+            ? t("dormant.promptHintArchived")
+            : t("dormant.promptHint");
       const narrow = this._paneW > 0 && this._paneW < 520;
       const onPaneSize = (sz: Size, c2: Context) => {
         const w = Math.round((sz?.width || 0) / hostZoom());
@@ -355,9 +363,26 @@ export default class KeepDormant extends View {
       const pathChars = this._paneW > 0 ? Math.max(16, Math.floor(pathRoom / 7)) : 80;
       const triggerResume = (keepShelf = false): void => {
         if (!tabId || isResuming || isFrozen) return;
-        const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed || woke ? { wake: true } : null) : null;
-        resumeThread(tabId, snap, opts);
+        if (archived && !backup) {
+          void unarchiveThread(tabId);
+          return;
+        }
+        const leaveShelf = settled
+          ? { unsettle: true }
+          : archived
+            ? { unarchive: true }
+            : snoozed || woke
+              ? { wake: true }
+              : null;
+        resumeThread(tabId, snap, keepShelf ? null : leaveShelf);
       };
+      const primaryLabel = archived
+        ? t("common.restore")
+        : settled
+          ? t("dormant.unsettleAndResume")
+          : snoozed
+            ? t("dormant.wakeAndResume")
+            : t("dormant.resumeSession");
       const renderSpecRow = (label: string, valueEl: Element): Element =>
         h_flex()
           .w_full()
@@ -407,7 +432,7 @@ export default class KeepDormant extends View {
                   .id("dormant-status-strip")
                   .w_full()
                   .h(UI.dlgHeadH)
-                  .pl(UI.inset)
+                  .px(UI.inset)
                   .items_center()
                   .gap(8)
                   .child(
@@ -419,7 +444,7 @@ export default class KeepDormant extends View {
                       .gap(8)
                       .child(
                         svg(I(isFailed ? "alert-circle" : "spinner"))
-                          .size(13)
+                          .size(UI.iconSm)
                           .flex_none()
                           .text_color(isFailed ? c.error : c.accentText)
                           .when(!isFailed, (x) => x.spin(900))
@@ -471,7 +496,7 @@ export default class KeepDormant extends View {
                   .child(
                     h_flex()
                       .flex_none()
-                      .h_full()
+                      .gap(8)
                       .items_center()
                       .when(logs.length > 0, (x) =>
                         x.child(
@@ -480,7 +505,8 @@ export default class KeepDormant extends View {
                             label: this.showLogDrawer
                               ? t("handoff.logToggleHide")
                               : t("handoff.logToggleShow", { n: logs.length }),
-                            flush: true,
+                            variant: "ghost",
+                            size: "xs",
                             onClick: (_e, cx) => {
                               this.showLogDrawer = !this.showLogDrawer;
                               if (this.showLogDrawer) this._lastLogCount = 0;
@@ -496,7 +522,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.retryBtn"),
                             icon: "rotate-ccw",
                             variant: "primary",
-                            flush: true,
+                            size: "xs",
                             onClick: () => {
                               void handoffRetry(activeHandoff.id);
                             },
@@ -519,7 +545,7 @@ export default class KeepDormant extends View {
                             id: "dormant-handoff-cancel",
                             label: t("handoff.cancelBtn"),
                             variant: "dangerGhost",
-                            flush: true,
+                            size: "xs",
                             onClick: () => {
                               void handoffCancel(activeHandoff.id);
                             },
@@ -666,7 +692,7 @@ export default class KeepDormant extends View {
               .w_full()
               .min_w(0)
               .h(UI.dlgHeadH)
-              .pl(UI.inset)
+              .px(UI.inset)
               .bg(c.chrome)
               .items_center()
               .gap(8)
@@ -678,10 +704,20 @@ export default class KeepDormant extends View {
                   .items_center()
                   .gap(8)
                   .child(
-                    svg(I(snoozed ? ACTION_ICON.snooze : woke ? "bell" : ACTION_ICON.sleep))
-                      .size(13)
+                    svg(
+                      I(
+                        snoozed
+                          ? ACTION_ICON.snooze
+                          : woke
+                            ? "bell"
+                            : archived
+                              ? ACTION_ICON.archive
+                              : ACTION_ICON.sleep
+                      )
+                    )
+                      .size(UI.iconSm)
                       .flex_none()
-                      .text_color(snoozed || woke ? c.blocked : c.dim)
+                      .text_color(woke ? c.blocked : c.dim)
                   )
                   .child(
                     flexTruncateText(statusLabel, { size: UI.fsSub, weight: "semibold", color: c.fg, flex: false })
@@ -693,14 +729,13 @@ export default class KeepDormant extends View {
               .child(
                 h_flex()
                   .flex_none()
-                  .h_full()
+                  .gap(8)
+                  .items_center()
                   // Quiet until hovered: Resume is what this screen is for.
                   .child(
                     zedInteractive(
                       h_flex()
                         .flex_none()
-                        .h_full()
-                        .mr(8)
                         .child(
                           zedBtn(c, {
                             id: "dormant-delete",
@@ -709,7 +744,7 @@ export default class KeepDormant extends View {
                             icon: ACTION_ICON.delete,
                             variant: this._deleteHovered && !isResuming ? "dangerGhost" : "ghost",
                             confirmRequired: true,
-                            flush: true,
+                            size: "xs",
                             disabled: isResuming,
                             onClick: () => {
                               if (tabId) deleteThread(tabId);
@@ -735,9 +770,8 @@ export default class KeepDormant extends View {
                           id: "dormant-resume-primary",
                           label: t("handoff.resumeLocalCopyBtn"),
                           icon: "play",
-                          variant: "default",
-                          flush: true,
-                          disabled: isResuming,
+                          size: "xs",
+                          busy: isResuming,
                           onClick: () => triggerResume(false),
                         })
                       )
@@ -748,7 +782,7 @@ export default class KeepDormant extends View {
                             label: t("handoff.openOnTargetBtn", { target: backup!.toMachine! }),
                             icon: "arrow-up-right",
                             variant: "primary",
-                            flush: true,
+                            size: "xs",
                             onClick: () => {
                               if (backup?.toTabId) {
                                 selectThread(resolveHandoffTabKey(backup.toMachine, backup.toTabId));
@@ -762,9 +796,8 @@ export default class KeepDormant extends View {
                     el.child(
                       zedBtn(c, {
                         id: "dormant-resume-keep",
-                        label: t("dormant.resumeHere"),
-                        variant: "default",
-                        flush: true,
+                        label: settled ? t("dormant.resumeKeepSettled") : t("dormant.resumeKeepSnoozed"),
+                        size: "xs",
                         disabled: isResuming,
                         onClick: () => triggerResume(true),
                       })
@@ -774,17 +807,12 @@ export default class KeepDormant extends View {
                     el.child(
                       zedBtn(c, {
                         id: "dormant-resume-primary",
-                        label: isResuming
-                          ? t("common.loading")
-                          : settled
-                            ? t("dormant.unsettleAndResume")
-                            : snoozed
-                              ? t("dormant.wakeAndResume")
-                              : t("dormant.resumeSession"),
-                        icon: "play",
-                        variant: snoozed ? "warn" : "primary",
-                        flush: true,
-                        disabled: isResuming,
+                        label: this._paneW > 0 && this._paneW < 440 && !archived ? t("common.resume") : primaryLabel,
+                        tooltip: primaryLabel,
+                        icon: archived ? ACTION_ICON.restore : "play",
+                        variant: "primary",
+                        size: "xs",
+                        busy: isResuming,
                         onClick: () => triggerResume(false),
                       })
                     )
@@ -871,7 +899,7 @@ export default class KeepDormant extends View {
                           h_flex()
                             .items_center()
                             .gap(6)
-                            .child(svg(I("moon")).w(13).h(13).flex_none().text_color(c.dim))
+                            .child(svg(I("moon")).size(UI.iconSm).flex_none().text_color(c.dim))
                             .child(
                               div()
                                 .text_size(UI.fsMeta)
@@ -928,7 +956,7 @@ export default class KeepDormant extends View {
                                 .overflow_hidden()
                                 .items_center()
                                 .gap(6)
-                                .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                                .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
                                 .child(flexTruncateText(snap.branch, { size: UI.fsControl, color: c.fg }))
                             )
                           )
@@ -995,7 +1023,7 @@ export default class KeepDormant extends View {
                   .when(Boolean(snap.machine), (e2) =>
                     e2.child(renderHostPill(c, { machine: snap.machine, health: getMachineHealth(snap.machine) }))
                   )
-                  .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
+                  .child(svg(I("folder")).size(UI.iconSm).flex_none().text_color(c.dim))
                   .child(
                     flexTruncateText(middleTruncate(cwd, pathChars), { size: UI.fsSub, color: c.muted })
                       .id("dormant-path")

@@ -45,6 +45,8 @@ import {
   zedPill,
   zedKbd,
   zedDlgFoot,
+  zedNotice,
+  machineIcon,
   zedDialogFrame,
   createViewScope,
   AsyncLoader,
@@ -537,7 +539,7 @@ export default class KeepNewProject extends View {
     } else if (otherHostBindings.length > 0) {
       const firstMachine = otherHostBindings[0].machine ?? null;
       const firstHost = formatHostLabel(firstMachine);
-      const hostIcon = firstMachine ? "server" : "monitor";
+      const hostIcon = machineIcon(firstMachine);
       if (!isGrouped) {
         provenance = { text: t("newProject.onHostSeparate", { host: firstHost }), icon: hostIcon, kind: "separate" };
       } else if (uniqueOtherHosts.length > 1) {
@@ -835,7 +837,6 @@ export default class KeepNewProject extends View {
                     machineOpts.map((m) => {
                       const on = (this.machine ?? null) === m.name;
                       const h = getMachineHealth(m.name);
-                      const icon = m.name ? "server" : "monitor";
                       const mId = `np-m-${m.name || "local"}`;
                       return zedTab(
                         h_flex()
@@ -844,7 +845,7 @@ export default class KeepNewProject extends View {
                           .gap(6)
                           .items_center()
                           .child(
-                            svg(I(icon))
+                            svg(I(machineIcon(m.name)))
                               .size(UI.icon)
                               .flex_none()
                               .text_color(on ? c.accentText : c.muted)
@@ -933,19 +934,7 @@ export default class KeepNewProject extends View {
               )
           )
           .when(Boolean(machineNotice), (el) =>
-            el.child(
-              h_flex()
-                .id("np-offline-fallback")
-                .flex_none()
-                .w_full()
-                .px(UI.inset)
-                .py(6)
-                .gap(8)
-                .bg(c.blockedSurface)
-                .items_center()
-                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.blocked))
-                .child(flexTruncateText(machineNotice!, { size: UI.fsSub, color: c.blocked }))
-            )
+            el.child(zedNotice(c, { id: "np-offline-fallback", text: machineNotice! }))
           )
           .child(
             (() => {
@@ -1030,7 +1019,7 @@ export default class KeepNewProject extends View {
                                 .overflow_hidden()
                                 .gap(4)
                                 .items_center()
-                                .child(svg(I(prov!.icon)).w(11).h(11).flex_none().text_color(provColor))
+                                .child(svg(I(prov!.icon)).size(UI.iconXs).flex_none().text_color(provColor))
                                 .child(flexTruncateText(prov!.text, { size: UI.fsMeta, color: provColor, flex: false }))
                             )
                           )
@@ -1038,7 +1027,7 @@ export default class KeepNewProject extends View {
                             el.child(
                               zedPill(c, {
                                 label: badgeTxt!,
-                                tone: item.kind === "repo" || match.branchBadge !== item.badge ? "done" : "neutral",
+                                icon: item.kind === "repo" || match.branchBadge !== item.badge ? "git-branch" : null,
                                 surface: "raised",
                                 size: "xs",
                                 maxW: 114,
@@ -1081,18 +1070,7 @@ export default class KeepNewProject extends View {
           )
           // Inline validation / clone error banner
           .when(Boolean(this.error), (el) =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .w_full()
-                .px(UI.inset)
-                .py(6)
-                .gap(8)
-                .bg(c.errorSurface)
-                .items_center()
-                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.error))
-                .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
-            )
+            el.child(zedNotice(c, { id: "np-error", tone: "error", text: this.error! }))
           )
           .child(
             zedDlgFoot(c, {

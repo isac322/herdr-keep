@@ -1,12 +1,13 @@
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, spaces } from "herdr";
 import type { SpaceInfo } from "herdr";
-import type { KeepCx, KeepState, ThemePalette, ViewScope } from "../../src/keep_types.ts";
+import type { KeepCx, KeepState, SessionView, ThemePalette, TrackedPr, ViewScope } from "../../src/keep_types.ts";
 import {
   ACTION_ICON,
   C,
+  I,
   UI,
   createViewScope,
   AsyncLoader,
@@ -23,6 +24,8 @@ import {
   formatHostLabel,
   listCursorIndex,
   prRepoName,
+  prVisual,
+  selectThread,
   locKey,
   type MachinePrListResult,
   zedBtn,
@@ -31,6 +34,7 @@ import {
   zedDlgFoot,
   zedDialogFrame,
   zedEmpty,
+  zedInertRegion,
   zedListRow,
   zedParentScope,
   isKeepLayoutActive,
@@ -45,6 +49,9 @@ import {
 } from "../../src/keep_core.ts";
 
 type PrFilter = "OPEN" | "MERGED" | "CLOSED" | "ALL";
+
+/** Unsettled threads and spaces by branch, so each row looks up its own few. */
+type BranchIndex = Map<string, { sessions: SessionView[]; spaces: SpaceInfo[] }>;
 
 const MIN_H = 240;
 const MAX_H = 470;
@@ -88,6 +95,7 @@ export default class KeepPullRequests extends View {
   handle!: FocusHandle;
   /** Row under the arrow keys; -1 before the first press. */
   private at = -1;
+  private hovered: string | null = null;
   /** Most rows shown since the last load: the dialog grows for a longer filter and never shrinks under the pointer. */
   private tallest = 0;
 
@@ -183,9 +191,39 @@ export default class KeepPullRequests extends View {
     );
   }
 
+  private indexBranches(st: KeepState, allSpaces: SpaceInfo[]): BranchIndex {
+    const index: BranchIndex = new Map();
+    const at = (branch: string) => {
+      let entry = index.get(branch);
+      if (!entry) {
+        entry = { sessions: [], spaces: [] };
+        index.set(branch, entry);
+      }
+      return entry;
+    };
+    for (const m of Object.values(st.sessions || {})) {
+      if (m.shelf === "settled" || m.shelf === "archived") continue;
+      const snap = m.snapshot?.branch;
+      if (snap) at(snap).sessions.push(m);
+      if (m.branch && m.branch !== snap) at(m.branch).sessions.push(m);
+    }
+    for (const sp of allSpaces) {
+      const gi = st.gitCache?.[locKey(sp.machine ?? null, sp.folder)] || st.gitCache?.[sp.folder];
+      const branch = gi?.branch || sp.branch;
+      if (branch) at(branch).spaces.push(sp);
+    }
+    return index;
+  }
+
   /** The live thread on this pull request's branch, if one is open. */
-  private matchThread(pr: PullRequestItem, st: KeepState, allSpaces: SpaceInfo[]): string | null {
-    if (!pr.headRefName) return null;
+  private matchThread(
+    pr: PullRequestItem,
+    st: KeepState,
+    allSpaces: SpaceInfo[],
+    branches: BranchIndex
+  ): string | null {
+    const onBranch = pr.headRefName ? branches.get(pr.headRefName) : null;
+    if (!onBranch) return null;
     const prRepoId = typeof pr.repoIdentity === "string" && pr.repoIdentity ? pr.repoIdentity : null;
     const matchesRepo = (m: string | null, dir: string | null | undefined): boolean => {
       if (!prRepoId) return true;
@@ -196,19 +234,13 @@ export default class KeepPullRequests extends View {
       if (pr.repoRoot && dir) return (m ?? null) === (pr.machine ?? null) && dir === pr.repoRoot;
       return true;
     };
-    const bySnap = Object.values(st.sessions || {}).find(
-      (m) =>
-        m.shelf !== "settled" &&
-        m.shelf !== "archived" &&
-        (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName) &&
-        matchesRepo(m.machine ?? m.snapshot?.machine ?? null, m.snapshot?.cwd)
+    const bySnap = onBranch.sessions.find((m) =>
+      matchesRepo(m.machine ?? m.snapshot?.machine ?? null, m.snapshot?.cwd)
     );
     if (bySnap?.id) return bySnap.id;
-    for (const sp of allSpaces) {
+    for (const sp of onBranch.spaces) {
       const m = sp.machine ?? null;
       const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
-      const branch = gi?.branch || sp.branch || null;
-      if (branch !== pr.headRefName) continue;
       if (!matchesRepo(m, gi?.root || sp.folder)) continue;
       const liveTab = (sp.tabs || []).find((tb) => {
         const sObj = st.sessions?.[tb.id];
@@ -217,6 +249,14 @@ export default class KeepPullRequests extends View {
       if (liveTab?.id) return liveTab.id;
     }
     return null;
+  }
+
+  /** Thread actions work only in the Keep layout; outside it the dialog says so instead. */
+  private needsKeepLayout(cx: Context): boolean {
+    if (isKeepLayoutActive()) return false;
+    this._keepLayoutRequired = true;
+    cx?.notify?.();
+    return true;
   }
 
   private renderErrors(c: ThemePalette, failed: boolean): Element {
@@ -243,7 +283,7 @@ export default class KeepPullRequests extends View {
       );
   }
 
-  /** Number, title, repository and branch, age, actions: each column keeps its place on every row. */
+  /** State, number, title, repository and branch, age, actions: each column keeps its place on every row. */
   private renderRows(c: ThemePalette, shown: PullRequestItem[], st: KeepState, allSpaces: SpaceInfo[]): Element[] {
     const numberCounts = new Map<number, number>();
     let digits = 0;
@@ -252,10 +292,13 @@ export default class KeepPullRequests extends View {
       digits = Math.max(digits, String(pr.number).length);
     }
     const numberW = Math.max(40, digits * 7 + 8);
+    const branches = this.indexBranches(st, allSpaces);
     return shown.map((pr, idx) => {
       const idSuffix = (numberCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
       const rowId = `pr-row-${idSuffix}`;
-      const threadId = this.matchThread(pr, st, allSpaces);
+      const vis = prVisual(c, pr as Partial<TrackedPr>);
+      const threadId = this.matchThread(pr, st, allSpaces, branches);
+      const showSettle = threadId != null && (this.hovered === rowId || idx === this.at);
       const repo = prRepoName({ repo: pr.repoIdentity || pr.repoRoot });
       const place = [[repo, pr.machine ? formatHostLabel(pr.machine) : ""].filter(Boolean).join(" "), pr.headRefName]
         .filter(Boolean)
@@ -271,27 +314,30 @@ export default class KeepPullRequests extends View {
           .items_center()
           .bg(idx === this.at ? c.hover : "#00000000")
           .hover((sh) => sh.bg(c.hover))
-          .tooltip([pr.title, place, age ? t("time.updatedAgo", { age }) : ""].filter(Boolean).join("\n")),
+          .tooltip(
+            [`${vis.label} · ${vis.state}`, pr.title, place, age ? t("time.updatedAgo", { age }) : ""]
+              .filter(Boolean)
+              .join("\n")
+          ),
         {
           id: rowId,
           label: pr.title,
           focused: idx === this.at,
           // The open button is the Tab stop of the same action.
           tabStop: false,
+          onHover: (hovered, c2) => {
+            const next = hovered ? rowId : this.hovered === rowId ? null : this.hovered;
+            if (next === this.hovered) return;
+            this.hovered = next;
+            c2?.notify?.();
+          },
           onClick: (_e, c2) => openExternalUrl(pr.url, c2),
         }
       );
       return zedParentScope(rowId, () =>
         row
-          .child(
-            div()
-              .w(numberW)
-              .flex_none()
-              .text_size(UI.fsMeta)
-              .font_semibold()
-              .text_color(pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done)
-              .child(`#${pr.number}`)
-          )
+          .child(svg(I(vis.icon)).size(UI.icon).flex_none().text_color(vis.color))
+          .child(div().w(numberW).flex_none().text_size(UI.fsMeta).font_semibold().text_color(c.muted).child(vis.label))
           .child(
             flexTruncateText(pr.title, {
               size: UI.fsControl,
@@ -305,21 +351,59 @@ export default class KeepPullRequests extends View {
               .flex_none()
               .child(flexTruncateText(place, { size: UI.fsMeta, color: c.dim, align: "right", flex: false }))
           )
-          .child(div().w(48).flex_none().text_size(UI.fsMeta).text_color(c.dim).text_right().child(age))
+          .child(
+            h_flex()
+              .relative()
+              .w(48)
+              .h_full()
+              .flex_none()
+              .items_center()
+              .justify_end()
+              .text_size(UI.fsMeta)
+              .text_color(c.dim)
+              .child(
+                div()
+                  .when(showSettle, (el) => el.invisible())
+                  .child(age)
+              )
+              // Under the pointer or the cursor, Settle takes the place of the age.
+              .when(threadId != null, (el) =>
+                el.child(
+                  zedInertRegion(!showSettle, () =>
+                    h_flex()
+                      .absolute()
+                      .top(0)
+                      .bottom(0)
+                      .right(0)
+                      .items_center()
+                      .when(!showSettle, (x) => x.invisible())
+                      .child(
+                        zedIconBtn(c, {
+                          id: `pr-stl-${idSuffix}`,
+                          icon: ACTION_ICON.settle,
+                          tip: t("sidebar.settleThread"),
+                          size: "sm",
+                          onClick: (_e, c2) => {
+                            if (this.needsKeepLayout(c2)) return;
+                            requestSettleThread(threadId!, true, "pr_dialog");
+                          },
+                        })
+                      )
+                  )
+                )
+              )
+          )
           .child(
             threadId
               ? zedIconBtn(c, {
-                  id: `pr-stl-${idSuffix}`,
-                  icon: ACTION_ICON.settle,
-                  tip: t("common.settle"),
+                  id: `pr-thread-${idSuffix}`,
+                  icon: "message-square",
+                  tip: t("prs.openThread"),
                   size: "sm",
                   onClick: (_e, c2) => {
-                    if (!isKeepLayoutActive()) {
-                      this._keepLayoutRequired = true;
-                      c2?.notify?.();
-                      return;
-                    }
-                    requestSettleThread(threadId, true, "pr_dialog");
+                    if (this.needsKeepLayout(c2)) return;
+                    safeCloseOverlay(this.liveProps().overlay);
+                    selectThread(threadId);
                   },
                 })
               : div().size(UI.btnSmH).flex_none()

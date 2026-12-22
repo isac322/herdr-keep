@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, Size } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, settings as hostSettings } from "herdr";
+import { spaces, panes, focused } from "herdr";
 import {
   C,
   I,
@@ -14,6 +14,8 @@ import {
   zedBtn,
   zedPill,
   flexTruncateText,
+  estimateTextW,
+  fairTextWidth,
   getState,
   isProjectHomeOpen,
   getSessionView,
@@ -437,6 +439,32 @@ export default class KeepSubtabs extends View {
         const total = sessNaturalW + fileZoneNaturalW;
         return this._compactFiles ? total > this._barWidth - 28 : total > this._barWidth - 8;
       };
+      const tabTexts = children.map((child) => {
+        const label = child.name || child.agent || child.address;
+        const context = child.isCrossProject
+          ? child.projectName || t("subtabs.crossProjectTag")
+          : child.isCrossWorktree
+            ? child.branch || t("subtabs.crossWorktreeTag")
+            : child.branch && child.branch !== parentBranch
+              ? child.branch
+              : null;
+        return { label, context: context !== label ? context : null };
+      });
+      // Names share the strip while it is theirs alone; beside open files they stay short. A tab adds
+      // its padding, dot and context to the name, and one hovered tab adds its two buttons.
+      const nameMaxW =
+        showRightFileZone || this._availSlotWidth <= 0
+          ? 138
+          : fairTextWidth(
+              // One size up, which covers the semibold of the active tab.
+              tabTexts.map(({ label }) => estimateTextW(label, UI.fsControl)),
+              tabTexts.reduce(
+                (room, { context }) => room - 36 - (context ? 20 + Math.min(96, estimateTextW(context)) : 0),
+                this._availSlotWidth - 44
+              ),
+              138,
+              240
+            );
       const compactFiles = shouldCompactFiles();
       this._compactFiles = compactFiles;
 
@@ -529,7 +557,7 @@ export default class KeepSubtabs extends View {
                           .text_color(c.fg)
                           .child(`${activeFileEntry.name}${extra}`)
                       )
-                      .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim)),
+                      .child(svg(I("chevron-down")).size(UI.iconXs).flex_none().text_color(c.dim)),
                     {
                       id: "st-compact-file-picker",
                       role: "button",
@@ -807,17 +835,7 @@ export default class KeepSubtabs extends View {
                 }
               ).children(
                 children.map((child, idx) => {
-                  const isCrossProj = Boolean(child.isCrossProject);
-                  const isCrossWt = Boolean(child.isCrossWorktree);
-                  const rawCtx = isCrossProj
-                    ? child.projectName || t("subtabs.crossProjectTag")
-                    : isCrossWt
-                      ? child.branch || t("subtabs.crossWorktreeTag")
-                      : child.branch && child.branch !== parentBranch
-                        ? child.branch
-                        : null;
-                  const label = child.name || child.agent || child.address;
-                  const contextText = rawCtx && rawCtx !== label ? rawCtx : null;
+                  const { label, context: contextText } = tabTexts[idx];
                   const active = shownAddr === child.address;
                   const hovered = this._hoveredChildAddr === child.address;
                   const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
@@ -878,7 +896,7 @@ export default class KeepSubtabs extends View {
                                     size: UI.fsSub,
                                     weight: active ? "semibold" : "medium",
                                     flex: false,
-                                    maxW: 138,
+                                    maxW: nameMaxW,
                                   })
                                 )
                                 .when(Boolean(contextText), (el) =>
@@ -889,8 +907,7 @@ export default class KeepSubtabs extends View {
                                       .flex_none()
                                       .child(
                                         svg(I("git-branch"))
-                                          .w(11)
-                                          .h(11)
+                                          .size(UI.iconXs)
                                           .flex_none()
                                           .text_color(active ? c.muted : c.dim)
                                       )

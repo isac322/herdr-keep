@@ -99,6 +99,27 @@ describe("Banner, details & AgentInfo.since timing", () => {
           dmSnzTxt.includes(core.t("dormant.promptHintSnoozed")),
           "Dormant snoozed footer shows wake & resume shortcut hint"
         );
+        core.mutateState((d) => {
+          d.sessions.tb4 = mkSessionView({
+            ...d.sessions.tb4,
+            shelf: "archived",
+            snoozedUntil: null,
+            settledAt: Date.now() - 7200000,
+            archivedAt: Date.now() - 7200000,
+          });
+        });
+        const dmArcTree = dmSnzView.render(dmSnzCx);
+        const dmArcTxt = collectText(findById(dmArcTree, "dormant-status-strip").node).join(" ");
+        assert.ok(dmArcTxt.includes(core.t("dormant.statusArchived")), "An archived thread says so");
+        assert.ok(dmArcTxt.includes(core.t("common.restore")), "Its main action is Restore");
+        assert.ok(!collectIds(dmArcTree).includes("dormant-resume-keep"), "It offers no resume that stays archived");
+        clickElement(dmArcTree, "dormant-resume-primary");
+        assert.ok(
+          host.shared
+            .get("keep.rpcOutbox")
+            .some((m) => m.method === "session.archive" && m.params.tab_id === "tb4" && m.params.archived === false),
+          "Restore takes the thread out of the archive"
+        );
         dmSnzView.close?.();
       } finally {
         host.panes = savedPanes5;

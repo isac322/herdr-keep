@@ -5,6 +5,7 @@ import { focused, spaces, panes, terminals, agents, layout, checking, setShared 
 import { FILE_LINK_REQUEST_KEY, panelRequest } from "../../src/keep_links.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
+  ACTION_ICON,
   C,
   UI,
   getState,
@@ -38,6 +39,7 @@ import {
   zedBtn,
   zedIconBtn,
   zedEmpty,
+  zedNotice,
   zedSectionHead,
   flexTruncateText,
   createViewScope,
@@ -132,17 +134,12 @@ export default class KeepDetails extends View {
     c: ThemePalette,
     k: string,
     v: string,
-    {
-      valColor = null,
-      actions = null,
-      alt = false,
-    }: { valColor?: Color | null; actions?: Element | null; alt?: boolean } = {}
+    { valColor = null, actions = null }: { valColor?: Color | null; actions?: Element | null } = {}
   ): Element {
     return h_flex()
       .w_full()
       .h(UI.listRowH)
       .px(UI.inset)
-      .bg(alt ? c.rowAlt : "#00000000")
       .items_center()
       .child(
         div()
@@ -218,81 +215,75 @@ export default class KeepDetails extends View {
       termObj?.labels?.["t3.session_id"] ||
       "";
 
-    const stateRows: Array<(alt: boolean) => Element> = [];
+    const stateRows: Array<() => Element> = [];
     if (info.badge?.label) {
-      stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
+      stateRows.push(() => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color }));
       const since = threadStateSince(info);
       if (since) {
         if (!this.collapsed.state) this._shownSince = since;
-        stateRows.push((alt) =>
+        stateRows.push(() =>
           this.kv(
             c,
             t("details.since"),
             t("details.sinceValue", {
               time: formatTimeClock(since, s.timestampFormat),
               age: formatRelativeAge(since, "relative", now),
-            }),
-            { alt }
+            })
           )
         );
       }
     }
     if (info.settled) {
-      stateRows.push((alt) =>
+      stateRows.push(() =>
         this.kv(
           c,
           t("details.settled"),
-          t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) }),
-          { alt }
+          t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) })
         )
       );
       if (info.session?.settledReason) {
         const reasonKey = `details.reason.${info.session.settledReason}`;
         const reasonText = t(reasonKey) === reasonKey ? info.session.settledReason : t(reasonKey);
-        stateRows.push((alt) => this.kv(c, t("details.settledReason"), reasonText, { alt }));
+        stateRows.push(() => this.kv(c, t("details.settledReason"), reasonText));
       }
     }
     if (info.snoozedActive) {
-      stateRows.push((alt) =>
+      stateRows.push(() =>
         this.kv(
           c,
           t("details.snoozed"),
           t("details.snoozedUntil", { time: formatTimeClock(info.snoozedUntil, s.timestampFormat) }),
           {
             valColor: c.blocked,
-            alt,
           }
         )
       );
     }
     if (info.session?.wake?.origin?.kind === "timer_expired") {
-      stateRows.push((alt) =>
+      stateRows.push(() =>
         this.kv(c, t("details.woke"), t("details.wokeTimerExpired"), {
           valColor: c.blocked,
-          alt,
         })
       );
     }
     if (info.pinned) {
-      stateRows.push((alt) =>
+      stateRows.push(() =>
         this.kv(
           c,
           t("details.pinned"),
-          t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) }),
-          { alt }
+          t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) })
         )
       );
     }
     const effHealth = getMachineHealth(effMachine);
     const knownOffline = Boolean(effMachine && effHealth.known && !effHealth.online);
     const livePaneCount = tabPanes.filter((p) => p.terminal).length || tabPanes.length;
-    stateRows.push((alt) =>
+    stateRows.push(() =>
       this.kv(
         c,
         t("details.memory"),
         info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }),
         {
-          alt,
           actions: zedBtn(c, {
             id: "dt-mem",
             label: info.isUnloaded ? t("common.resume") : t("common.unload"),
@@ -309,18 +300,16 @@ export default class KeepDetails extends View {
       )
     );
 
-    const wsRows: Array<(alt: boolean) => Element> = [];
-    wsRows.push((alt) =>
+    const wsRows: Array<() => Element> = [];
+    wsRows.push(() =>
       this.kv(c, t("details.machine"), formatHostLabel(effMachine), {
         valColor: knownOffline ? c[machineTone(effHealth)] : null,
-        alt,
       })
     );
-    wsRows.push((alt) => this.kv(c, t("details.agent"), effAgentName, { alt }));
+    wsRows.push(() => this.kv(c, t("details.agent"), effAgentName));
     if (sid) {
-      wsRows.push((alt) =>
+      wsRows.push(() =>
         this.kv(c, t("details.sessionId"), middleTruncate(sid, 18), {
-          alt,
           actions: zedIconBtn(c, {
             id: "dt-copy-sid",
             icon: "copy",
@@ -341,7 +330,7 @@ export default class KeepDetails extends View {
         .child(
           zedIconBtn(c, {
             id: "dt-browse-files",
-            icon: "files",
+            icon: ACTION_ICON.showInFiles,
             tip: t("details.browseFiles"),
             size: "sm",
             disabled: knownOffline,
@@ -352,8 +341,8 @@ export default class KeepDetails extends View {
           el.child(
             zedIconBtn(c, {
               id: "dt-open-ws",
-              icon: "folder-open",
-              tip: t("details.openFolder"),
+              icon: ACTION_ICON.openFolder,
+              tip: t("ctx.openInFinder"),
               size: "sm",
               onClick: () => openLocalFolder(effCwd, effMachine ?? null),
             })
@@ -371,16 +360,15 @@ export default class KeepDetails extends View {
             },
           })
         );
-      wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions, alt }));
+      wsRows.push(() => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions }));
       const projKey = projectStorageKey(effMachine, effCwd);
       const uProj = findUnifiedProjectByKey(projKey, st, spaces());
       if (uProj && !uProj.isScratch) {
         const activeBinding = uProj.bindings.find(
           (b) => (b.machine ?? null) === (effMachine ?? null) && b.folder === effCwd
         );
-        wsRows.push((alt) =>
+        wsRows.push(() =>
           this.kv(c, t("common.project"), uProj.name, {
-            alt,
             actions: zedBtn(c, {
               id: "dt-open-ph",
               label: t("common.open"),
@@ -394,9 +382,8 @@ export default class KeepDetails extends View {
       }
     }
     if (effBranch) {
-      wsRows.push((alt) =>
+      wsRows.push(() =>
         this.kv(c, t("details.branch"), middleTruncate(effBranch, 22), {
-          alt,
           actions: h_flex()
             .items_center()
             .gap(2)
@@ -425,8 +412,8 @@ export default class KeepDetails extends View {
       );
     }
     if (gitInfo?.isGit) {
-      wsRows.push((alt) =>
-        this.kv(c, t("details.gitWorktree"), gitInfo.isWorktree ? t("details.wtLinked") : t("details.wtMain"), { alt })
+      wsRows.push(() =>
+        this.kv(c, t("details.gitWorktree"), gitInfo.isWorktree ? t("details.wtLinked") : t("details.wtMain"))
       );
     }
     const trackedPrs = sortTrackedPrs(info.trackedPrs);
@@ -436,9 +423,8 @@ export default class KeepDetails extends View {
       const value = pr.number
         ? `${prRepoName(pr)} #${pr.number} · ${vis.state}`
         : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`;
-      wsRows.push((alt) =>
+      wsRows.push(() =>
         this.kv(c, i === 0 ? t("details.sessionPrs") : "", value, {
-          alt,
           valColor: vis.color,
           actions: url
             ? zedIconBtn(c, {
@@ -456,13 +442,12 @@ export default class KeepDetails extends View {
       // Without a tracked list (a daemon that predates it) ownership is unknown: keep the plain PR row.
       const known = Array.isArray(info.trackedPrs);
       const vis = prVisual(c, info.pr);
-      wsRows.push((alt) =>
+      wsRows.push(() =>
         this.kv(
           c,
           known ? t("details.branchPr") : t("details.pullRequest"),
           known ? `#${info.pr.number} · ${vis.state} (${t("details.notOwned")})` : `#${info.pr.number} · ${vis.state}`,
           {
-            alt,
             valColor: known ? c.dim : vis.color,
             actions: info.pr.url
               ? zedIconBtn(c, {
@@ -480,8 +465,8 @@ export default class KeepDetails extends View {
 
     const stateOpen = !this.collapsed.state;
     const wsOpen = !this.collapsed.workspace;
-    const renderedState = zedDisclosureBody(stateOpen, () => stateRows.map((fn, idx) => fn(idx % 2 === 1)));
-    const renderedWs = zedDisclosureBody(wsOpen, () => wsRows.map((fn, idx) => fn(idx % 2 === 1)));
+    const renderedState = zedDisclosureBody(stateOpen, () => stateRows.map((fn) => fn()));
+    const renderedWs = zedDisclosureBody(wsOpen, () => wsRows.map((fn) => fn()));
 
     return div()
       .size_full()
@@ -527,26 +512,16 @@ export default class KeepDetails extends View {
           )
           .when(knownOffline, (el) =>
             el.child(
-              h_flex()
-                .id("dt-offline-notice")
-                .flex_none()
-                .w_full()
-                .min_w(0)
-                .px(UI.inset)
-                .py(6)
-                .gap(8)
-                .bg(c.blockedSurface)
-                .items_center()
-                .justify_between()
-                .child(flexTruncateText(t("details.offlineNote"), { size: UI.fsSub, color: c.blocked }))
-                .child(
-                  zedBtn(c, {
-                    id: "dt-open-machines",
-                    label: t("projectHome.openMachines"),
-                    size: "xs",
-                    onClick: () => openSettingsDialog({ tab: "machines" }),
-                  })
-                )
+              zedNotice(c, {
+                id: "dt-offline-notice",
+                text: t("details.offlineNote"),
+                action: zedBtn(c, {
+                  id: "dt-open-machines",
+                  label: t("projectHome.openMachines"),
+                  size: "xs",
+                  onClick: () => openSettingsDialog({ tab: "machines" }),
+                }),
+              })
             )
           )
           .child(

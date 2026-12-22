@@ -26,7 +26,6 @@ import {
   createOverlay,
   createVirtualList,
   createReorder,
-  createInlineEdit,
   createCodeEditor,
   createStepper,
   definePrimitive,
@@ -757,6 +756,7 @@ export function frameTheme(): Record<string, any> | null {
 
 export function I(name: string): string {
   const s = String(name || "");
+  if (s.includes("/")) return s;
   return /\.[a-z0-9]+$/i.test(s) ? `mods/keep-sidebar/icons/${s}` : `mods/keep-sidebar/icons/${s}.svg`;
 }
 
@@ -810,11 +810,11 @@ export const UI = {
   panelHeadH: 42,
   /** Left and right inset of the sidebar, panels, menus and dialogs. */
   inset: 12,
-  /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill them. */
+  /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill
+   *  heads, feet and toasts; notices and the dormant bar inset 24px buttons. */
   dlgHeadH: 32,
   dlgFootH: 32,
   sectionHeadH: 28,
-  rowH: 30,
   /** Controls inside rows: segments, steppers, inline inputs. */
   ctlH: 28,
   /** A standalone input bar (search fields over lists). */
@@ -826,13 +826,12 @@ export const UI = {
   iconBtn: 28,
   icon: 14,
   iconSm: 13,
+  /** Glyphs beside 11px meta text. */
+  iconXs: 11,
   switchW: 32,
   switchH: 18,
   /** Space above and below a menu's row list. Heads, input bars and feet stay flush. */
   menuPadY: 4,
-  popupPad: 0,
-  popupPadTop: 0,
-  popupPadBottom: 0,
   popupMenuW: 240,
   popupSnoozeW: 240,
   popupFilterW: 240,
@@ -1760,6 +1759,8 @@ export function C(): ThemePalette {
     tTok.foreground || "",
     tTok.muted || "",
     tTok.dim || "",
+    tTok.disabled || "",
+    tTok.rule_on_popover || "",
     tTok.accent || "",
     tTok.accent_text || "",
     tTok.accent_foreground || "",
@@ -1796,6 +1797,8 @@ export function C(): ThemePalette {
   const fg = resolveColor(tTok.foreground, surface, isDark ? "#f3f4f6" : "#111827");
   const muted = resolveColor(tTok.muted, surface, isDark ? "#b6bdc9" : "#3f4957");
   const dim = resolveColor(tTok.dim, surface, isDark ? "#9aa3b2" : "#525965");
+  // About 3:1 on popover and chrome: readable, but clearly apart from `dim` and `muted`.
+  const disabled = resolveColor(tTok.disabled, popover, mixHex(popover, dim, isDark ? 0.58 : 0.7));
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
   const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
@@ -1831,7 +1834,6 @@ export function C(): ThemePalette {
     popover,
     raised,
     hover,
-    hdrHover: mixHex(chrome, hover, isDark ? 0.5 : 0.45),
     selected,
     active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
     btnBg: raised,
@@ -1840,16 +1842,20 @@ export function C(): ThemePalette {
     scrim: isDark ? "#020308a8" : withAlpha(fg, 0.29),
     rimTop: isDark ? "#ffffff20" : "#ffffffeb",
     floatEdge: isDark ? "#ffffff1a" : withAlpha(fg, 0.12),
-    shadowBacking: isDark ? "#00000048" : withAlpha(fg, 0.08),
-    rowAlt: withAlpha(fg, 0.025),
     border: rawBorder,
     borderSubtle: mixHex(surface, borderOpaque, 0.55),
     borderStrong: mixHex(borderOpaque, fg, isDark ? 0.18 : 0.16),
+    ruleOnPopover: resolveColor(
+      tTok.rule_on_popover,
+      popover,
+      isDark ? mixHex(popover, fg, 0.08) : mixHex(popover, borderOpaque, 0.75)
+    ),
     focusBorder: ring,
     input: inputBg,
     fg,
     muted,
     dim,
+    disabled,
     accent,
     accentText,
     accentFg,
@@ -1860,28 +1866,23 @@ export function C(): ThemePalette {
     selRail: ring,
     working,
     workingSurface: deriveTintedSurface(surface, working, working, isDark ? 0.16 : 0.14),
-    workingBorder: mixHex(surface, working, isDark ? 0.4 : 0.46),
     blocked,
     blockedSurface: deriveTintedSurface(surface, blocked, blocked, isDark ? 0.16 : 0.16),
     blockedBorder: mixHex(surface, blocked, isDark ? 0.4 : 0.48),
     done,
     doneSurface: deriveTintedSurface(surface, done, done, isDark ? 0.16 : 0.14),
-    doneBorder: mixHex(surface, done, isDark ? 0.4 : 0.46),
     diffAdd: done,
     diffDel: error,
     error,
     errorFg,
     errorSurface: deriveTintedSurface(surface, error, error, isDark ? 0.18 : 0.13),
-    errorBorder: mixHex(surface, error, isDark ? 0.42 : 0.45),
     violet,
     violetSurface: deriveTintedSurface(surface, violet, violet, isDark ? 0.18 : 0.13),
     indigo,
     indigoSurface: deriveTintedSurface(surface, indigo, indigo, isDark ? 0.18 : 0.13),
     indigoSoft: deriveTintedSurface(surface, indigo, indigo, isDark ? 0.1 : 0.08),
-    indigoBorder: mixHex(surface, indigo, isDark ? 0.4 : 0.45),
     sleeping: dim,
     sleepingSurface: mixHex(surface, chrome, 0.65),
-    switchKnob: isDark ? fg : "#ffffff",
     switchKnobOff: muted,
   };
 
@@ -1894,6 +1895,19 @@ export function C(): ThemePalette {
 // ---------------------------------------------------------------------------
 // Truncation & Flex Layout Primitives
 // ---------------------------------------------------------------------------
+
+/** The width limit that lets labels of `wants` share `room`: short ones stay whole, long ones get
+ *  equal shares, and nothing goes below `min` or above `max`. */
+export function fairTextWidth(wants: number[], room: number, min: number, max: number): number {
+  const sorted = wants.map((w) => Math.min(w, max)).sort((a, b) => a - b);
+  let left = room;
+  for (let i = 0; i < sorted.length; i++) {
+    const share = left / (sorted.length - i);
+    if (sorted[i] > share) return Math.max(min, Math.floor(share));
+    left -= sorted[i];
+  }
+  return max;
+}
 
 export function flexTruncateText(
   text: unknown,
@@ -2312,7 +2326,8 @@ export function zedVirtualList({
 }: {
   id: string;
   itemCount: number;
-  rowHeight: number;
+  /** One height for every row, or one per row. */
+  rowHeight: number | number[];
   keyFn: (index: number) => string;
   renderRange: (range: { start: number; end: number }) => Element[];
   items: Array<{ key: string; id?: string; label?: string }>;
@@ -2320,7 +2335,7 @@ export function zedVirtualList({
   selectedKey?: string | null;
   scrollHandle?: any;
   scrollbar?: boolean;
-  /** Rows wider than the view: the scrollbar covers both axes. */
+  /** Rows wider than the view: adds a horizontal scrollbar that stays visible. */
   scrollX?: boolean;
   opacity?: number;
   allow?: UiAllowFn<any>;
@@ -2363,11 +2378,15 @@ export function zedVirtualList({
     );
   }
   if (!scrollbar) return listEl as Element;
-  return div()
+  let view = div()
     .relative()
     .size_full()
     .child(listEl as Element)
-    .child((scrollX ? Scrollbar.new(id) : Scrollbar.vertical(id)).viewport_from_layout().absolute().inset_0());
+    .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0());
+  if (scrollX) {
+    view = view.child(Scrollbar.horizontal(id).mode("always").viewport_from_layout().absolute().inset_0());
+  }
+  return view;
 }
 
 export function zedReorderStrip(
@@ -2529,67 +2548,15 @@ export function zedMarkdownView({
   return el;
 }
 
-export function zedInlineEdit(
-  el: Element,
-  spec: {
-    id: string;
-    label?: string | null;
-    value: string;
-    editing: boolean;
-    enabled?: boolean;
-    stopProp?: boolean;
-    allow?: UiAllowFn<any>;
-    meta?: Record<string, unknown>;
-    onBegin: (cx: Context) => void;
-    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
-    onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
-    onSetValue: (next: string, opts: { replace: boolean }, cx: Context) => void;
-    onCommit: (cx: Context) => void;
-    onCancel: (cx: Context) => void;
-  }
-): Element {
-  let out = el.id(spec.id);
-  const enabled = spec.enabled !== false;
-  const prim = mountPrimitive(spec.id, createInlineEdit, {
-    label: spec.label ?? spec.value,
-    value: spec.value,
-    editing: spec.editing,
-    enabled,
-    allow: spec.allow,
-    meta: spec.meta,
-    onBegin: (m: UiActionMeta) => spec.onBegin((m.cx ?? {}) as Context),
-    onSetValue: (next: string, opts: { replace: boolean }, m: UiActionMeta) =>
-      spec.onSetValue(next, opts, (m.cx ?? {}) as Context),
-    onCommit: (m: UiActionMeta) => spec.onCommit((m.cx ?? {}) as Context),
-    onCancel: (m: UiActionMeta) => spec.onCancel((m.cx ?? {}) as Context),
-  });
-  if (enabled) {
-    out = out.cursor_pointer();
-    if (spec.stopProp) out = out.on_mouse_down("left", (_ev, cx) => cx?.stop_propagation?.());
-    out = out.on_click((ev, cx) => {
-      if (spec.stopProp) cx?.stop_propagation?.();
-      if ((ev as any)?.click_count >= 2) prim.invoke("begin_edit", {}, { ev, cx, source: "user" });
-      else spec.onClick?.(ev, cx);
-    });
-    if (spec.onRightClick) {
-      out = out.on_mouse_down("right", (ev, cx) => {
-        cx?.stop_propagation?.();
-        spec.onRightClick?.(ev, cx);
-      });
-    }
-  }
-  return out;
-}
-
 /** Box and glyph per icon button size. "row" is for the actions on a sidebar row. */
 const ICON_BTN_SIZES = {
   md: { box: UI.iconBtn, icon: UI.icon },
   row: { box: UI.iconBtn, icon: 16 },
   sm: { box: UI.btnSmH, icon: UI.iconSm },
-  xs: { box: 18, icon: 11 },
+  xs: { box: 18, icon: UI.iconXs },
 } as const;
 
-/** One icon per action and state, the same on every surface. Unread is `zedUnreadDot`. */
+/** One icon per action and state, the same on every surface. */
 export const ACTION_ICON = {
   settle: "circle-check",
   unsettle: "rotate-ccw",
@@ -2606,21 +2573,10 @@ export const ACTION_ICON = {
   archive: "archive",
   restore: "archive-restore",
   delete: "trash",
+  markUnread: "circle-dot",
+  showInFiles: "files",
+  openFolder: "folder-open",
 } as const;
-
-/** The filled unread dot, in a box as wide as the icon it stands beside or replaces. */
-export function zedUnreadDot(
-  c: ThemePalette,
-  { box = UI.icon, size = 6 }: { box?: number; size?: number } = {}
-): Element {
-  return div()
-    .size(box)
-    .flex_none()
-    .flex()
-    .items_center()
-    .justify_center()
-    .child(div().size(size).flex_none().rounded_full().bg(c.accentText));
-}
 
 export function zedIconBtn(
   c: ThemePalette,
@@ -2683,7 +2639,7 @@ export function zedIconBtn(
   });
   const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
   const glyph = iconSize ?? (typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon);
-  const fg = disabled ? c.dim : active ? activeColor || c.fg : color || c.muted;
+  const fg = disabled ? c.disabled : active ? activeColor || c.fg : color || c.muted;
   const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
   const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
   let el = div()
@@ -2691,7 +2647,7 @@ export function zedIconBtn(
     .rounded(0)
     .bg(idleBg)
     .when(active && Boolean(activeUnderline), (x) => x.child(edgeLine("bottom", activeUnderline!)))
-    .opacity(disabled ? 0.42 : quiet && !active ? 0.72 : 1)
+    .opacity(quiet && !active && !disabled ? 0.72 : 1)
     .flex()
     .items_center()
     .justify_center()
@@ -2729,6 +2685,7 @@ export function zedBtn(
     size = "sm",
     flush = false,
     minW = null,
+    maxW = null,
     onClick,
     onMouseDown = null,
     tooltip = null,
@@ -2745,6 +2702,8 @@ export function zedBtn(
     size?: "sm" | "xs" | string;
     flush?: boolean;
     minW?: number | null;
+    /** For a label of any length: the button shrinks and ends its label in an ellipsis. */
+    maxW?: number | null;
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     tooltip?: string | null;
@@ -2786,7 +2745,7 @@ export function zedBtn(
 
   if (disabled && !busy) {
     bg = "#00000000";
-    fg = c.dim;
+    fg = c.disabled;
   }
 
   const prim = mountPrimitive(id, createAction, {
@@ -2808,6 +2767,7 @@ export function zedBtn(
   if (id) el = el.id(id);
   el = flush ? el.h_full() : el.h(h);
   if (minW != null) el = el.min_w(minW);
+  if (maxW != null) el = el.flex_initial().min_w(0).max_w(maxW);
   if (tooltip) el = el.tooltip(tooltip);
 
   if (!inactive) {
@@ -2827,7 +2787,7 @@ export function zedBtn(
   const glyph = busy ? "spinner" : icon;
   if (glyph) {
     const dim = size === "xs" ? UI.iconSm : UI.icon;
-    const glyphEl = svg(I(glyph)).w(dim).h(dim).text_color(fg);
+    const glyphEl = svg(I(glyph)).w(dim).h(dim).flex_none().text_color(fg);
     el = el.child(busy ? glyphEl.spin(900) : glyphEl);
   }
   if (label != null && label !== "") {
@@ -2836,6 +2796,7 @@ export function zedBtn(
       .text_color(fg)
       .child(label);
     lbl = variant === "primary" || variant === "danger" ? lbl.font_semibold() : lbl.font_medium();
+    if (maxW != null) lbl = lbl.min_w(0).truncate();
     el = el.child(lbl);
   }
   if (kbd && !busy) {
@@ -2996,7 +2957,7 @@ export function zedMenuRow(
     onHover?: ((hovered: boolean, cx: Context) => void) | null;
   }
 ): Element {
-  const fg = disabled ? c.dim : danger ? c.error : c.fg;
+  const fg = disabled ? c.disabled : danger ? c.error : c.fg;
   let row = h_flex()
     .w_full()
     .min_w(0)
@@ -3012,12 +2973,12 @@ export function zedMenuRow(
   if (!disabled) row = row.hover((sh) => sh.bg(c.hover));
   if (tooltip) row = row.tooltip(tooltip);
   if (typeof icon === "string") {
-    const color = disabled ? c.dim : iconColor || (danger ? c.error : c.muted);
+    const color = disabled ? c.disabled : iconColor || (danger ? c.error : c.muted);
     row = row.child(svg(I(icon)).size(UI.icon).flex_none().text_color(color));
   } else if (icon) row = row.child(icon);
   row = row.child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }));
   if (typeof trailing === "string" || typeof trailing === "number") {
-    if (trailing !== "") row = row.child(zedKbd(c, String(trailing)));
+    if (trailing !== "") row = row.child(zedKbd(c, String(trailing), disabled ? c.disabled : c.dim));
   } else if (trailing) row = row.child(trailing);
   if (current) row = row.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText));
   return zedInteractive(row, {
@@ -3046,7 +3007,7 @@ export function zedMenuList(rows: Array<Element | null | undefined | false>): El
 }
 
 export function zedMenuSep(c: ThemePalette): Element {
-  return div().w_full().flex_none().my(2).border_t(1).border_color(c.border);
+  return div().w_full().flex_none().my(2).border_t(1).border_color(c.ruleOnPopover);
 }
 
 /** Vertical divider between groups in a bar. */
@@ -3343,6 +3304,7 @@ export function zedPill(
     dot = false,
     pulseDot = false,
     icon = null,
+    iconColor = null,
     spin = false,
     onClick = null,
     disabled = false,
@@ -3359,6 +3321,8 @@ export function zedPill(
     dot?: boolean;
     pulseDot?: boolean;
     icon?: string | null;
+    /** Defaults to the tone's text color. */
+    iconColor?: Color | null;
     spin?: boolean;
     onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
     disabled?: boolean;
@@ -3382,7 +3346,7 @@ export function zedPill(
   const h = isXs ? 18 : 22;
   const px = isXs ? 5 : 7;
   const gap = isXs ? 3 : 4;
-  const iconDim = isXs ? 11 : 12;
+  const iconDim = isXs ? UI.iconXs : UI.iconSm;
   const fs = isXs ? UI.fsMeta : UI.fsSub;
 
   let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(pillBg).items_center().gap(gap);
@@ -3415,7 +3379,11 @@ export function zedPill(
     el = el.child(dotEl);
   }
   if (icon) {
-    let iconEl = svg(I(icon)).w(iconDim).h(iconDim).flex_none().text_color(toneStyle.fg);
+    let iconEl = svg(I(icon))
+      .w(iconDim)
+      .h(iconDim)
+      .flex_none()
+      .text_color(iconColor || toneStyle.fg);
     if (spin) iconEl = iconEl.spin(900);
     el = el.child(iconEl);
   }
@@ -3424,6 +3392,84 @@ export function zedPill(
   }
   const textEl = div().text_size(fs).text_color(toneStyle.fg).child(label);
   return el.child(fontWeight === "semibold" ? textEl.font_semibold() : textEl.font_medium());
+}
+
+export type AttentionKind = "pending_approval" | "awaiting_input" | "failed" | "plan_ready";
+
+/** Icon, tone and text keys of each state that waits for the user. */
+export const ATTENTION_PILL: Record<
+  AttentionKind,
+  { icon: string; tone: "blocked" | "indigo" | "error" | "violet"; label: string; short: string }
+> = {
+  pending_approval: {
+    icon: ACTION_ICON.needsApproval,
+    tone: "blocked",
+    label: "badge.pendingApproval",
+    short: "badge.shortApprove",
+  },
+  awaiting_input: {
+    icon: ACTION_ICON.needsInput,
+    tone: "indigo",
+    label: "badge.awaitingInput",
+    short: "badge.shortInput",
+  },
+  failed: { icon: "x", tone: "error", label: "badge.failed", short: "badge.shortFail" },
+  plan_ready: { icon: ACTION_ICON.planReady, tone: "violet", label: "badge.planReady", short: "badge.shortPlan" },
+};
+
+/** The pill of a thread that waits for the user, the same wherever threads are listed. */
+export function attentionPill(
+  c: ThemePalette,
+  kind: AttentionKind,
+  {
+    id = null,
+    short = false,
+    suffix = null,
+    maxW = null,
+  }: {
+    id?: string | null;
+    short?: boolean;
+    /** How long it has waited, after a middle dot. */
+    suffix?: string | null;
+    maxW?: number | null;
+  } = {}
+): Element {
+  const def = ATTENTION_PILL[kind];
+  const label = t(short ? def.short : def.label);
+  return zedPill(c, {
+    id,
+    label: suffix ? `${label} · ${suffix}` : label,
+    icon: def.icon,
+    tone: def.tone,
+    size: "xs",
+    fontWeight: "semibold",
+    maxW,
+  });
+}
+
+/** One line over a view that says what is wrong, with at most one xs button to fix it. */
+export function zedNotice(
+  c: ThemePalette,
+  {
+    id = null,
+    tone = "blocked",
+    text,
+    action = null,
+  }: { id?: string | null; tone?: "blocked" | "error"; text: string; action?: Element | null }
+): Element {
+  let el = h_flex()
+    .flex_none()
+    .w_full()
+    .min_w(0)
+    .h(UI.dlgHeadH)
+    .px(UI.inset)
+    .gap(8)
+    .items_center()
+    .bg(tone === "error" ? c.errorSurface : c.blockedSurface)
+    .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c[tone]))
+    .child(flexTruncateText(text, { size: UI.fsSub, weight: "medium", color: c[tone] }));
+  if (id) el = el.id(id).tooltip(text);
+  return action ? el.child(action) : el;
 }
 
 function folderLeaf(folder: string | null | undefined): string {
@@ -3483,6 +3529,10 @@ export function machineTone(
     default:
       return "blocked";
   }
+}
+
+export function machineIcon(machine: string | null | undefined): "monitor" | "server" {
+  return !machine || machine === "local" ? "monitor" : "server";
 }
 
 /** Color of an agent's own state, for the dot of a thread or sub-agent tab. */
@@ -3565,7 +3615,7 @@ export function renderHostPill(
     tooltip?: string | null;
   } = {}
 ): Element {
-  const isLocal = !machine || machine === "local";
+  const icon = machineIcon(machine);
   const text = label || formatHostLabel(machine ?? null);
   const up = health ? health.online !== false : online;
   return zedPill(c, {
@@ -3576,19 +3626,19 @@ export function renderHostPill(
     size,
     maxW,
     dot: !up,
-    icon: up && isLocal && showLocalIcon ? "monitor" : null,
+    icon: up && icon === "monitor" && showLocalIcon ? icon : null,
     onClick,
     tooltip: tooltip ?? localHostTooltip(machine),
   });
 }
 
-export function zedKbd(c: ThemePalette, text: string): Element {
-  return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
+export function zedKbd(c: ThemePalette, text: string, color: Color = c.dim): Element {
+  return div().flex_none().text_size(UI.fsMeta).text_color(color).child(text);
 }
 
 /**
- * Head of a list section: label left, count and actions right. With `onToggle` the whole head folds
- * the section and a chevron leads the label; wrap the rows in `zedDisclosureBody`.
+ * Head of a list section: label and its count left, actions right. With `onToggle` the whole head
+ * folds the section and a chevron leads the label; wrap the rows in `zedDisclosureBody`.
  */
 export function zedSectionHead(
   c: ThemePalette,
@@ -3629,10 +3679,16 @@ export function zedSectionHead(
           .text_color(c.dim)
       );
   }
-  el = el.child(flexTruncateText(label, { size: UI.fsSub, color: c.muted, weight: "semibold" }));
+  let title = h_flex()
+    .flex_1()
+    .min_w(0)
+    .gap(6)
+    .items_center()
+    .child(flexTruncateText(label, { size: UI.fsSub, color: c.muted, weight: "semibold", flex: false }));
   if (count != null && count !== "") {
-    el = el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(String(count)));
+    title = title.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(String(count)));
   }
+  el = el.child(title);
   if (trailing) el = el.child(trailing);
   if (!folds) return id ? el.id(id) : el;
   return zedDisclosureHeader(el, {
@@ -3701,14 +3757,14 @@ export function zedCheckbox(
     .justify_center()
     .rounded(0)
     .border_1()
-    .border_color(checked && !disabled ? c.accent : c.dim)
+    .border_color(disabled ? c.disabled : checked ? c.accent : c.dim)
     .bg(checked && !disabled ? c.accent : "#00000000");
   if (checked)
     el = el.child(
       svg(I("check"))
         .size(12)
         .flex_none()
-        .text_color(disabled ? c.dim : c.accentFg)
+        .text_color(disabled ? c.disabled : c.accentFg)
     );
   if (id) el = el.id(id);
   if (!onToggle || !id) return el;
@@ -3768,7 +3824,7 @@ export function zedDlgHead(
         .flex_1()
         .min_w(0)
         .overflow_hidden()
-        .gap(7)
+        .gap(8)
         .items_center()
         .when(Boolean(icon), (el) =>
           el.child(
@@ -3824,7 +3880,7 @@ export function zedDlgFoot(
     .pl(12)
     .pr(0)
     .border_t(1)
-    .border_color(c.border)
+    .border_color(c.ruleOnPopover)
     .items_stretch()
     .justify_between()
     .gap(8)
@@ -3939,7 +3995,8 @@ export function zedConfirm(
 }
 
 /**
- * Multi-layer unclipped elevation shadow card: NEVER places overflow_hidden on the same div as shadow_*.
+ * A raised card. A dialog has layered shadows, NEVER on the same div as overflow_hidden. A popup has
+ * a solid edge instead: the host sizes its surface to the card, so a shadow would be cut off there.
  */
 export function zedFloatCard(
   c: ThemePalette,
@@ -3973,14 +4030,14 @@ export function zedFloatCard(
     .bg(bg || c.popover)
     .rounded(radius)
     .overflow_hidden()
-    .child(child)
-    .child(div().absolute().top(0).left(0).right(0).border_t(1).border_color(c.rimTop));
+    .child(child);
   inner = fill(inner);
 
   let layer1 = div().relative().rounded(radius);
   if (elevation === "popup") {
-    layer1 = layer1.shadow_md().border_1().border_color(c.floatEdge).child(inner);
+    layer1 = layer1.border_1().border_color(c.borderStrong).child(inner);
   } else {
+    inner = inner.child(div().absolute().top(0).left(0).right(0).border_t(1).border_color(c.rimTop));
     const layer3 = fill(div().rounded(radius).shadow_lg().border_1().border_color(c.floatEdge)).child(inner);
     const layer2 = fill(div().rounded(radius).shadow_xl()).child(layer3);
     layer1 = layer1.shadow_2xl().child(layer2);
@@ -4263,7 +4320,7 @@ export function zedSeg<T extends string = string>(
           .items_center()
           .justify_center()
           .text_size(UI.fsControl)
-          .text_color(enabled ? (on ? c.fg : c.muted) : c.dim);
+          .text_color(enabled ? (on ? c.fg : c.muted) : c.disabled);
         if (enabled) {
           cell = cell
             .cursor_pointer()
@@ -4358,7 +4415,7 @@ export function zedStepper(
     .items_center()
     .justify_center()
     .text_size(UI.fsBody)
-    .text_color(enabled ? c.muted : c.dim);
+    .text_color(enabled ? c.muted : c.disabled);
   minusBtn = enabled
     ? minusBtn
         .cursor_pointer()
@@ -4374,7 +4431,7 @@ export function zedStepper(
     .items_center()
     .justify_center()
     .text_size(UI.fsBody)
-    .text_color(enabled ? c.muted : c.dim);
+    .text_color(enabled ? c.muted : c.disabled);
   plusBtn = enabled
     ? plusBtn
         .cursor_pointer()
@@ -4406,7 +4463,7 @@ export function zedStepper(
         .w(valueW)
         .text_size(UI.fsControl)
         .font_medium()
-        .text_color(enabled ? c.fg : c.dim)
+        .text_color(enabled ? c.fg : c.disabled)
         .flex()
         .items_center()
         .justify_center()

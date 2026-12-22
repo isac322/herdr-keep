@@ -793,6 +793,7 @@ export function createUiDriver(opts = {}) {
     Scrollbar: {
       new: (id) => new MockElement("Scrollbar", { id }),
       vertical: (id) => new MockElement("Scrollbar", { id }),
+      horizontal: (id) => new MockElement("Scrollbar", { id }),
     },
     Popup: {
       new: (id, trigger) => {

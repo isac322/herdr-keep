@@ -8,7 +8,11 @@ import {
   I,
   UI,
   AGENT_DEFS,
+  MAX_PINNED_AGENTS,
   SCRATCH_PROJECT_KEY,
+  machineIcon,
+  shortFolder,
+  zedNotice,
   getCachedMachineAgents,
   partitionMachineLauncherAgents,
   resolveMachineAgentCatalog,
@@ -93,8 +97,10 @@ import type {
   ViewScope,
 } from "../../src/keep_types.ts";
 
-/** One-click agent chips in the footer; Ctrl+1..3 everywhere, plus ⌘1..3 on macOS. */
+/** One-click agent chips in the footer. The row always has this many places, filled or not. */
 const QUICK_AGENT_LIMIT = 3;
+/** The key hints under the project list. */
+const HINT_H = 24;
 /** Chip floor = 8px padding + 14px icon + 8px padding: the icon never clips. */
 const QUICK_CHIP_MIN_W = 30;
 const QUICK_CHIP_MAX_W = 132;
@@ -227,7 +233,7 @@ export default class KeepNewThread extends View {
           const cmd = await nextCommand().catch(() => null);
           if (!cmd || isClosed()) break;
           const pick = /^quick_agent_([1-9])$/.exec(cmd);
-          const def = pick && this.getQuickAgents(this.getLauncherAgentBuckets())[Number(pick[1]) - 1];
+          const def = pick && this.getAgentSlots(this.getLauncherAgentBuckets())[Number(pick[1]) - 1];
           if (def) this.pickAgent(String(def.id), c2);
         }
       });
@@ -726,35 +732,41 @@ export default class KeepNewThread extends View {
   }
 
   /**
-   * Footer chips: the last launched agent first, then Claude and Codex, then the
-   * machine's pinned agents. Before the first probe, fall back to the static catalog so
-   * the row never renders empty; every other agent stays reachable via "All agents".
+   * Agents by shortcut number: the pinned ones in the order Settings shows. Before the first probe
+   * the static catalog stands in, so the footer never renders empty.
    */
-  getQuickAgents({ pinned, installed } = this.getLauncherAgentBuckets()): AgentDef[] {
-    const useCatalog = installed.length === 0 && !this.agentsProbed;
-    const recent = String(getRememberedLastAgent() || "").trim();
-    const out: AgentDef[] = [];
-    const seen = new Set<string>();
-    for (const id of [recent, "claude", "codex", ...pinned.map((e) => e.id)]) {
-      if (out.length >= QUICK_AGENT_LIMIT) break;
-      if (!id || id === "shell" || seen.has(id)) continue;
-      seen.add(id);
-      const def = useCatalog ? AGENT_DEFS[id] || null : installed.find((e) => e.id === id) || null;
-      if (def) out.push(def);
-    }
-    return out;
+  getAgentSlots({ pinned, installed } = this.getLauncherAgentBuckets()): AgentDef[] {
+    if (installed.length === 0 && !this.agentsProbed) return [AGENT_DEFS.claude, AGENT_DEFS.codex];
+    return pinned;
+  }
+
+  /** Footer chips: the first agents of the picker, in its order. */
+  getQuickAgents(buckets = this.getLauncherAgentBuckets()): AgentDef[] {
+    return [...this.getAgentSlots(buckets), ...buckets.more].slice(0, QUICK_AGENT_LIMIT);
   }
 
   /**
-   * Index of the quick chip a key press targets, else -1. Exactly one of Ctrl (any platform) or
-   * ⌘ (macOS) plus a bare digit 1..3; every other chord, including IME/editing Ctrl keys, falls through.
+   * Index of the agent slot a key press targets, else -1. Exactly one of Ctrl (any platform) or
+   * ⌘ (macOS) plus a bare digit; every other chord, including IME/editing Ctrl keys, falls through.
    */
-  private quickAgentIndex(nk: NormalizedKey): number {
+  private agentSlotIndex(nk: NormalizedKey): number {
     const cmd = isMacPlatform() && nk.platform;
     if (cmd === nk.control || nk.alt || nk.shift || (nk.platform && !cmd)) return -1;
     if (!/^[1-9]$/.test(nk.key)) return -1;
     const n = Number(nk.key);
-    return n <= QUICK_AGENT_LIMIT ? n - 1 : -1;
+    return n <= MAX_PINNED_AGENTS ? n - 1 : -1;
+  }
+
+  /** Worktree mode moves the caret to the branch name, Local mode back to the search. */
+  private setMode(mode: "local" | "worktree", cx: Context): void {
+    this.closeOtherPopups();
+    this.worktreeMode = mode;
+    if (this.folder) setRememberedWorktreeMode(this.machine, this.folder, mode);
+    const worktree = mode === "worktree";
+    setInputFocusTracked(this.branchInput, worktree);
+    setInputFocusTracked(this.searchInput, !worktree);
+    (worktree ? this.branchInput : this.searchInput).focus();
+    cx.notify();
   }
 
   /**
@@ -1294,14 +1306,16 @@ export default class KeepNewThread extends View {
       // Content need (every project row plus "Add project") is frozen per opening so filtering never
       // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
       // window, never past its edge, so a resize with the launcher open refits it.
-      this.launchNeed ||= UI.dlgHeadH + 1 + 2 * UI.dlgFootH + 2 * UI.menuPadY + 2 + (filtered.length + 1) * UI.listRowH;
+      this.launchNeed ||=
+        UI.dlgHeadH + 1 + HINT_H + 2 * UI.dlgFootH + 2 * UI.menuPadY + 2 + (filtered.length + 1) * UI.listRowH;
       this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, LAUNCH_MAX_H);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
+      const agentSlots = this.getAgentSlots(agentBuckets);
       const quickAgents = this.getQuickAgents(agentBuckets);
-      const quickKbdById = new Map(quickAgents.map((a, i) => [String(a.id), formatStroke(`secondary-${i + 1}`)]));
-      const agentInQuick = quickKbdById.has(this.agent);
+      const slotKeyById = new Map(agentSlots.map((a, i) => [a.id, formatStroke(`secondary-${i + 1}`)]));
+      const agentInQuick = quickAgents.some((a) => a.id === this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
       const shellFallback = shellAgentDef(c);
       const curDef =
@@ -1321,7 +1335,7 @@ export default class KeepNewThread extends View {
       );
       const hostActive = this.hostPickerActive(hasHosts);
       const baseActive = this.basePickerActive(worktreeVisible);
-      const worktreeDisabledReason = isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal");
+      const worktreeDisabledReason = t(isScratch ? "newThread.scratchHint" : "newThread.notGitHint");
       const targetPath = !isScratch ? this.folder || selectedItem?.folder || selectedItem?.root || "" : "";
       const curGi =
         !isScratch && targetPath
@@ -1339,10 +1353,15 @@ export default class KeepNewThread extends View {
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
-          const quickIdx = this.quickAgentIndex(nk);
-          if (quickIdx >= 0 && quickAgents[quickIdx]) {
+          const slotIdx = this.agentSlotIndex(nk);
+          if (slotIdx >= 0 && agentSlots[slotIdx]) {
             c2.stop_propagation();
-            this.pickAgent(String(quickAgents[quickIdx].id), c2);
+            this.pickAgent(agentSlots[slotIdx].id, c2);
+            return;
+          }
+          if (nk.key === "w" && nk.alt && !nk.control && !nk.platform && worktreeAllowed) {
+            c2.stop_propagation();
+            this.setMode(activeWorktreeMode === "worktree" ? "local" : "worktree", c2);
             return;
           }
           if (this.showAgents && nk.unmodified) {
@@ -1430,7 +1449,7 @@ export default class KeepNewThread extends View {
                     })
                   )
               )
-              .child(div().w_full().flex_none().border_b(1).border_color(c.border))
+              .child(div().w_full().flex_none().border_b(1).border_color(c.ruleOnPopover))
               .child(
                 zedScrollRegion(
                   v_flex()
@@ -1603,6 +1622,32 @@ export default class KeepNewThread extends View {
                 )
               )
               .child(
+                h_flex()
+                  .id("nt-key-hints")
+                  .flex_none()
+                  .w_full()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .h(HINT_H)
+                  .px(UI.inset)
+                  .gap(12)
+                  .items_center()
+                  .children(
+                    [
+                      ["↑↓", t("common.project")],
+                      [formatStroke("tab"), t("newThread.agentHint")],
+                      ...(worktreeAllowed ? [[formatStroke("alt-w"), t("newThread.modeHint")]] : []),
+                    ].map(([key, label]) =>
+                      h_flex()
+                        .flex_none()
+                        .gap(4)
+                        .items_center()
+                        .child(zedKbd(c, key, c.muted))
+                        .child(zedKbd(c, label))
+                    )
+                  )
+              )
+              .child(
                 v_flex()
                   .flex_none()
                   .w_full()
@@ -1633,23 +1678,7 @@ export default class KeepNewThread extends View {
                                 { value: "worktree", label: t("newThread.modeWorktreeShort") },
                               ],
                               activeWorktreeMode,
-                              (mode, c2) => {
-                                this.worktreeMode = mode;
-                                if (!isScratch && this.folder) {
-                                  setRememberedWorktreeMode(this.machine, this.folder, mode);
-                                }
-                                if (mode === "worktree") {
-                                  setInputFocusTracked(this.branchInput, true);
-                                  setInputFocusTracked(this.searchInput, false);
-                                  this.branchInput.focus();
-                                } else {
-                                  this.dismissBasePicker();
-                                  setInputFocusTracked(this.searchInput, true);
-                                  setInputFocusTracked(this.branchInput, false);
-                                  this.searchInput.focus();
-                                }
-                                c2.notify();
-                              },
+                              (mode, c2) => this.setMode(mode, c2),
                               { enabled: worktreeAllowed, h: UI.btnSmH }
                             )
                           )
@@ -1686,9 +1715,8 @@ export default class KeepNewThread extends View {
                                     if (!hostActive) sh.bg(c.hover);
                                   })
                                   .child(
-                                    svg(I(this.machine ? "server" : "monitor"))
-                                      .w(12)
-                                      .h(12)
+                                    svg(I(machineIcon(this.machine)))
+                                      .size(UI.iconSm)
                                       .flex_none()
                                       .text_color(c.muted)
                                   )
@@ -1701,8 +1729,7 @@ export default class KeepNewThread extends View {
                                   )
                                   .child(
                                     svg(I(hostActive ? "chevron-up" : "chevron-down"))
-                                      .w(10)
-                                      .h(10)
+                                      .size(UI.iconXs)
                                       .flex_none()
                                       .text_color(c.dim)
                                   ),
@@ -1809,8 +1836,7 @@ export default class KeepNewThread extends View {
                                       )
                                       .child(
                                         svg(I(this.showBasePicker ? "chevron-up" : "chevron-down"))
-                                          .w(10)
-                                          .h(10)
+                                          .size(UI.iconXs)
                                           .flex_none()
                                           .text_color(c.dim)
                                       ),
@@ -1900,46 +1926,38 @@ export default class KeepNewThread extends View {
                               .gap(6)
                               .items_center()
                               .child(
-                                svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder"))
-                                  .w(12)
-                                  .h(12)
+                                svg(I(isScratch ? "terminal" : "folder"))
+                                  .size(UI.iconSm)
                                   .flex_none()
                                   .text_color(c.dim)
                               )
                               .child(
                                 flexTruncateText(
-                                  isScratch ? t("newThread.badgeScratch") : targetPath || selectedItem?.name || "",
+                                  isScratch
+                                    ? t("newThread.badgeScratch")
+                                    : shortFolder(targetPath) || selectedItem?.name || "",
                                   { size: UI.fsSub, color: c.muted }
                                 )
                               )
                           )
-                          .when(!isScratch, (row) =>
+                          .when(!isScratch && Boolean(curGi?.branch), (row) =>
                             row.child(
-                              flexTruncateText(curGi?.branch || t("newThread.modeLocal"), {
-                                size: UI.fsSub,
-                                color: c.muted,
-                                flex: false,
-                                maxW: 160,
-                              })
+                              h_flex()
+                                .flex_none()
+                                .max_w(180)
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .child(svg(I("git-branch")).size(UI.iconSm).flex_none().text_color(c.dim))
+                                .child(flexTruncateText(curGi!.branch, { size: UI.fsSub, color: c.muted, flex: false }))
                             )
                           )
                       )
                   )
                   .when(Boolean(this.error), (el) =>
-                    el.child(
-                      h_flex()
-                        .flex_none()
-                        .w_full()
-                        .px(UI.inset)
-                        .py(6)
-                        .gap(8)
-                        .bg(c.errorSurface)
-                        .items_center()
-                        .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.error))
-                        .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error!))
-                    )
+                    el.child(zedNotice(c, { id: "nt-error", tone: "error", text: this.error! }))
                   )
-                  // Footer: one-click agent chips (⌘/Ctrl+1..3), "All agents" picker, primary Start.
+                  // Footer: one-click agent chips, "All agents" picker, primary Start.
                   .child(
                     h_flex()
                       .id("nt-footer")
@@ -1947,7 +1965,7 @@ export default class KeepNewThread extends View {
                       .w_full()
                       .h(UI.dlgFootH)
                       .border_t(1)
-                      .border_color(c.border)
+                      .border_color(c.ruleOnPopover)
                       .pl(4)
                       .gap(8)
                       .items_center()
@@ -1962,8 +1980,9 @@ export default class KeepNewThread extends View {
                           .overflow_hidden()
                           .children(
                             quickAgents.map((def) => {
-                              const id = String(def.id);
+                              const id = def.id;
                               const on = this.agent === id;
+                              const key = slotKeyById.get(id);
                               // Equal-share chips: each grows to QUICK_CHIP_MAX_W, shrinks evenly, and bottoms
                               // out at icon-only (name truncates to nothing) so all chips stay clickable.
                               return zedTab(
@@ -1980,7 +1999,7 @@ export default class KeepNewThread extends View {
                                   .hover((sh) => {
                                     if (!on) sh.bg(c.hover);
                                   })
-                                  .tooltip(t("newThread.quickAgentTip", { name: def.name, key: quickKbdById.get(id) }))
+                                  .tooltip(key ? t("common.withKey", { name: def.name, key }) : def.name)
                                   .child(
                                     div()
                                       .flex_none()
@@ -2001,6 +2020,12 @@ export default class KeepNewThread extends View {
                                 }
                               );
                             })
+                          )
+                          // Empty places keep the chips' width when a probe finds more agents.
+                          .children(
+                            Array.from({ length: QUICK_AGENT_LIMIT - quickAgents.length }, () =>
+                              div().flex_1().min_w(QUICK_CHIP_MIN_W).max_w(QUICK_CHIP_MAX_W)
+                            )
                           )
                       )
                       // Overflow stays outside the shrinking chip row so it is always in view.
@@ -2039,8 +2064,7 @@ export default class KeepNewThread extends View {
                             )
                             .child(
                               svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
-                                .w(10)
-                                .h(10)
+                                .size(UI.iconXs)
                                 .flex_none()
                                 .text_color(c.dim)
                             ),
@@ -2114,7 +2138,7 @@ export default class KeepNewThread extends View {
                         showMore: this.showMoreAgents,
                         current: this.agent,
                         cursor: this.agentCursor,
-                        shortcut: (id) => quickKbdById.get(id) || null,
+                        shortcut: (id) => slotKeyById.get(id) || null,
                         scrollId: "nt-agent-pop-scroll",
                         scroll: this.agentPopScroll,
                         maxH: Math.min(300, bodyH - UI.dlgFootH - 16),

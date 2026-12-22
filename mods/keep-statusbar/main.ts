@@ -46,6 +46,10 @@ import {
   hostZoom,
   frameShared as shared,
   zedInteractive,
+  machineIcon,
+  isSidebarHidden,
+  toastMessage,
+  renderToastStrip,
   zedIconBtn,
   zedBtn,
   zedPill,
@@ -77,16 +81,35 @@ export default class KeepStatusbar extends View {
       const allSpaces = spaces();
       const allPanes = panes();
 
-      if (isProjectHomeOpen(st)) {
-        setQaScopeMeta(this._scope, { visible: false });
-        return h_flex().id("keep-statusbar-root").size_full().bg(c.chrome).border_t_1().border_color(c.border);
-      }
+      // With the sidebar hidden its undo strip has no place, so this bar shows it.
+      const toastEl =
+        isSidebarHidden() && toastMessage() !== null
+          ? h_flex()
+              .id("sb-toast")
+              .flex_none()
+              .h_full()
+              .max_w(420)
+              .pl(UI.inset)
+              .bg(c.popover)
+              .child(renderToastStrip(c, UI.statusH))
+          : null;
+      const homeOpen = isProjectHomeOpen(st);
+      const emptyBar = () => {
+        setQaScopeMeta(this._scope, { visible: toastEl !== null });
+        const bar = h_flex().id("keep-statusbar-root").size_full().justify_end();
+        // Project home has nothing to say here, so its page runs on to the window's edge.
+        if (homeOpen && !toastEl) return bar.bg(c.canvas);
+        return bar
+          .bg(c.chrome)
+          .border_t_1()
+          .border_color(c.border)
+          .when(toastEl !== null, (el) => el.child(toastEl!));
+      };
+
+      if (homeOpen) return emptyBar();
 
       const { space: sp, tab } = resolveFocusedTab(f, allSpaces);
-      if (!sp || !tab) {
-        setQaScopeMeta(this._scope, { visible: false });
-        return h_flex().id("keep-statusbar-root").size_full().bg(c.chrome).border_t_1().border_color(c.border);
-      }
+      if (!sp || !tab) return emptyBar();
       setQaScopeMeta(this._scope, { visible: true });
 
       const termMap = new Map((terminals() || []).map((tm) => [tm.address, tm]));
@@ -199,7 +222,7 @@ export default class KeepStatusbar extends View {
             .items_center()
             .bg(nBg)
             .rounded(0)
-            .child(svg(I(nIcon)).w(11).h(11).flex_none().text_color(nFg))
+            .child(svg(I(nIcon)).size(UI.iconXs).flex_none().text_color(nFg))
             .child(
               flexTruncateText(nText, {
                 size: UI.fsMeta,
@@ -266,31 +289,19 @@ export default class KeepStatusbar extends View {
       const prPill = (id: string, pr: Partial<TrackedPr>, tooltip: string) => {
         const vis = prVisual(c, pr);
         const url = pr.url;
-        return zedInteractive(
-          h_flex()
-            .h(18)
-            .px(5)
-            .gap(4)
-            .flex_none()
-            .items_center()
-            .rounded(2)
-            .bg(c.raised)
-            .tooltip(tooltip)
-            .when(Boolean(url), (el) => el.hover((sh) => sh.bg(c.hover)))
-            .child(svg(I(vis.icon)).size(11).flex_none().text_color(vis.color))
-            .child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).child(vis.label)),
-          {
-            id,
-            role: "pill",
-            label: vis.label,
-            cursorPointer: Boolean(url),
-            onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
-          }
-        );
+        return zedPill(c, {
+          id,
+          size: "xs",
+          label: vis.label,
+          icon: vis.icon,
+          iconColor: vis.color,
+          tooltip,
+          onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
+        });
       };
       const separator = () => div().flex_none().text_size(UI.fsMeta).text_color(c.borderStrong).child("·");
       // With nothing on the right the branch may take most of the bar; its end tells branches apart.
-      const branchMaxW = noticeEl || overlayChip ? 160 : 420;
+      const branchMaxW = noticeEl || overlayChip || toastEl ? 160 : 420;
 
       return (
         h_flex()
@@ -298,7 +309,8 @@ export default class KeepStatusbar extends View {
           .size_full()
           // The machine button's own padding completes the inset.
           .pl(UI.inset - 5)
-          .pr(UI.inset)
+          // The toast's close button is flush with the edge.
+          .pr(toastEl ? 0 : UI.inset)
           .bg(c.chrome)
           .border_t_1()
           .border_color(c.border)
@@ -325,7 +337,12 @@ export default class KeepStatusbar extends View {
                     .text_color(switchOpen ? c.accentText : c.muted)
                     .hover((sh) => sh.bg(c.hover).text_color(c.accentText))
                     .tooltip(t("statusbar.switchMachineTip", { host: hostTip || hostName }))
-                    .child(svg(I("server")).w(11).h(11).flex_none().text_color(c.muted))
+                    .child(
+                      svg(I(machineIcon(sp.machine)))
+                        .size(UI.iconXs)
+                        .flex_none()
+                        .text_color(c.muted)
+                    )
                     .child(
                       flexTruncateText(hostName, {
                         size: UI.fsMeta,
@@ -368,7 +385,7 @@ export default class KeepStatusbar extends View {
                     .overflow_hidden()
                     .gap(4)
                     .items_center()
-                    .child(svg(I("git-branch")).w(11).h(11).flex_none().text_color(c.muted))
+                    .child(svg(I("git-branch")).size(UI.iconXs).flex_none().text_color(c.muted))
                     .child(
                       flexTruncateText(middleTruncate(info.branch!, Math.floor(branchMaxW / (UI.fsMeta * 0.55))), {
                         size: UI.fsMeta,
@@ -417,10 +434,13 @@ export default class KeepStatusbar extends View {
             h_flex()
               .id("sb-right")
               .flex_none()
+              .h_full()
               .items_center()
               .gap(8)
               .when(Boolean(overlayChip), (el) => el.child(overlayChip!))
-              .when(Boolean(noticeEl), (el) => el.child(noticeEl!))
+              // A toast is gone in seconds and holds the only Undo, so it stands in for the notice.
+              .when(Boolean(noticeEl) && !toastEl, (el) => el.child(noticeEl!))
+              .when(toastEl !== null, (el) => el.child(toastEl!))
           )
       );
     }, this._scope);

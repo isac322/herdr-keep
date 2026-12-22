@@ -11,8 +11,8 @@ import {
   t,
   flexTruncateText,
   zedPill,
+  zedIconBtn,
   createViewScope,
-  zedInteractive,
   zedListRow,
   zedHoverGroup,
   getQaFrameCollector,
@@ -77,34 +77,13 @@ export default class KeepPane extends View {
   paneBtn(
     c: ThemePalette,
     id: string,
-    iconPath: string,
+    icon: string,
     command: string,
     args: Record<string, unknown>,
     label: string,
     confirmRequired = false
   ): Element {
-    return zedInteractive(
-      div()
-        .w(24)
-        .h(24)
-        .rounded(0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(c.dim)
-        .hover((s) => s.bg(c.hover).text_color(c.fg))
-        .tooltip(label)
-        .child(svg(iconPath).w(13).h(13)),
-      {
-        id,
-        role: "button",
-        label,
-        requiresHover: true,
-        confirmRequired,
-        stopProp: true,
-        onClick: () => run(command, args),
-      }
-    );
+    return zedIconBtn(c, { id, icon, tip: label, size: "sm", confirmRequired, onClick: () => run(command, args) });
   }
 
   render(_cx: Context): Element {
@@ -150,7 +129,7 @@ export default class KeepPane extends View {
                 { pane },
                 p.zoomed ? t("pane.unzoom") : t("pane.zoom")
               ),
-              this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }, t("pane.close"), true),
+              this.paneBtn(c, `ph-x-${pane}`, "x", "pane.close", { pane }, t("pane.close"), true),
             ])
           : null;
 
@@ -167,7 +146,7 @@ export default class KeepPane extends View {
           .child(flexTruncateText(name, { size: UI.fsSub, weight: "medium", color: c.fg, flex: false, maxW: 260 }))
           .child(flexTruncateText(formatFolder(p.cwd), { size: UI.fsSub, color: c.dim }))
           .when(st === "working", (el) =>
-            el.child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+            el.child(svg(I("spinner")).size(UI.iconSm).flex_none().text_color(c.working).spin(900))
           )
           .when(st === "blocked", (el) =>
             el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: t("sidebar.needsAttention"), tone: "blocked" }))

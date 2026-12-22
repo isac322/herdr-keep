@@ -1262,7 +1262,9 @@ describe("UI SDK primitives & QA bridge", () => {
       m.view.cwd = loc.cwd;
       m.view.machine = loc.on ?? null;
       m.view.statusLines = ["M  src/keep_ui.ts"];
-      m.view.lines = [{ kind: "+", text: "+added line" }];
+      m.view.files = [
+        { path: "", code: "M", adds: 1, dels: 0, maxNo: 1, lines: [{ kind: "+", no: 1, text: "added line" }] },
+      ];
       m.view.loadedLocKey = m.view.diffLocKey(loc.cwd, loc.on);
       const snap = await assertSnap(m, "keep-diff", 2, false);
       assert.ok(snap.nodes.some((n) => n.id === "keep-diff-patch"));

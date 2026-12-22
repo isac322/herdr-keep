@@ -18,6 +18,7 @@ import {
 } from "herdr";
 import type { FolderWatch } from "herdr";
 import {
+  ACTION_ICON,
   C,
   I,
   UI,
@@ -42,6 +43,7 @@ import {
   zedIconBtn,
   zedBtn,
   zedEmpty,
+  zedNotice,
   zedSearchBar,
   createPlaceholderSync,
   trackInputFocus,
@@ -775,10 +777,9 @@ export default class KeepFiles extends View {
                   .h(UI.listRowH)
                   .px(UI.inset)
                   .gap(8)
-                  .bg(c.raised)
                   .items_center()
                   .tooltip(af.path)
-                  .child(svg(I("files")).size(UI.icon).flex_none().text_color(c.accentText))
+                  .child(svg(I("file")).size(UI.icon).flex_none().text_color(c.accentText))
                   .child(
                     h_flex()
                       .flex_1()
@@ -797,7 +798,7 @@ export default class KeepFiles extends View {
                       .child(
                         zedIconBtn(c, {
                           id: "files-reveal-active",
-                          icon: "folder-open",
+                          icon: ACTION_ICON.showInFiles,
                           tip: t("files.revealActive"),
                           size: "sm",
                           onClick: (_e, c2) => {
@@ -839,59 +840,36 @@ export default class KeepFiles extends View {
             )
             .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
               el.child(
-                h_flex()
-                  .id("files-offline-notice")
-                  .flex_none()
-                  .w_full()
-                  .min_w(0)
-                  .px(UI.inset)
-                  .py(6)
-                  .gap(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .justify_between()
-                  .child(
-                    flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
-                      size: UI.fsSub,
-                      color: c.blocked,
-                    })
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "files-open-machines",
-                      label: t("projectHome.openMachines"),
-                      size: "xs",
-                      onClick: () => openSettingsDialog({ tab: "machines" }),
-                    })
-                  )
+                zedNotice(c, {
+                  id: "files-offline-notice",
+                  text: t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }),
+                  action: zedBtn(c, {
+                    id: "files-open-machines",
+                    label: t("projectHome.openMachines"),
+                    size: "xs",
+                    onClick: () => openSettingsDialog({ tab: "machines" }),
+                  }),
+                })
               )
             )
             .when(Boolean(this.loadError), (el) =>
               el.child(
-                h_flex()
-                  .flex_none()
-                  .w_full()
-                  .min_w(0)
-                  .px(UI.inset)
-                  .py(6)
-                  .gap(8)
-                  .bg(c.errorSurface)
-                  .items_center()
-                  .justify_between()
-                  .child(flexTruncateText(this.loadError, { size: UI.fsSub, color: c.error }))
-                  .child(
-                    zedBtn(c, {
-                      id: "files-retry",
-                      label: t("common.refresh"),
-                      size: "xs",
-                      onClick: (_e, _c2) =>
-                        this._scope?.spawn(async (c3) => {
-                          await (this.entries.length > 0 && this.hasMore
-                            ? this.loadMore(c3)
-                            : this.loadFiles(this.cwd, c3));
-                        }),
-                    })
-                  )
+                zedNotice(c, {
+                  id: "files-error",
+                  tone: "error",
+                  text: this.loadError || "",
+                  action: zedBtn(c, {
+                    id: "files-retry",
+                    label: t("common.refresh"),
+                    size: "xs",
+                    onClick: (_e, _c2) =>
+                      this._scope?.spawn(async (c3) => {
+                        await (this.entries.length > 0 && this.hasMore
+                          ? this.loadMore(c3)
+                          : this.loadFiles(this.cwd, c3));
+                      }),
+                  }),
+                })
               )
             )
             .child(
@@ -955,8 +933,7 @@ export default class KeepFiles extends View {
                         scrollbar: true,
                         onSelect: (v, c2) => onItemClick(String(v ?? ""), c2),
                         renderRange: (range) =>
-                          displayEntries.slice(range.start, range.end).map((entry, offset) => {
-                            const idx = range.start + offset;
+                          displayEntries.slice(range.start, range.end).map((entry) => {
                             if (entry === "__LOAD_MORE__") {
                               return h_flex()
                                 .w_full()
@@ -996,7 +973,7 @@ export default class KeepFiles extends View {
                               .px(UI.inset)
                               .gap(8)
                               .items_center()
-                              .bg(isSelected ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .bg(isSelected ? c.selected : "#00000000")
                               .cursor_pointer()
                               .when(!isDir, (el2) => el2.tooltip(t("files.openInStage")))
                               .hover((sh) => sh.bg(isSelected ? c.selected : c.hover))
@@ -1014,10 +991,10 @@ export default class KeepFiles extends View {
                                   .transition("opacity", { duration: 150, easing: "ease-out" })
                               )
                               .child(
-                                svg(I(isDir ? "folder" : "files"))
+                                svg(I(isDir ? "folder" : "file"))
                                   .size(UI.icon)
                                   .flex_none()
-                                  .text_color(isDir ? c.accentText : isSelected ? c.fg : c.muted)
+                                  .text_color(isSelected ? c.fg : c.muted)
                               )
                               .child(
                                 flexTruncateText(entry, {

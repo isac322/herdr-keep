@@ -25,6 +25,7 @@ import {
   handoffIssueText,
   listCursorIndex,
   localHostTooltip,
+  machineIcon,
   machineTone,
   handoffPreflight,
   handoffStart,
@@ -40,7 +41,7 @@ import {
   zedEmpty,
   zedMenuList,
   zedMenuRow,
-  zedSectionHead,
+  zedDisclosureHeader,
   zedDlgHead,
   zedDlgFoot,
   zedPopupFrame,
@@ -105,15 +106,6 @@ function harnessDisplayName(agentId: string): string {
   const cat = AGENT_CATALOG.find((a) => a.id === agentId);
   if (cat?.name) return cat.name;
   return agentMeta(agentId).name || agentId;
-}
-
-function harnessShortName(agentId: string): string {
-  if (agentId === "shell") return "Shell";
-  const cat = AGENT_CATALOG.find((a) => a.id === agentId);
-  if (cat?.id === "omp") return "omp";
-  if (cat?.id === "agy") return "agy";
-  if (cat?.id === "claude") return "Claude";
-  return cat?.name || agentId;
 }
 
 export default class KeepHandoff extends View {
@@ -509,6 +501,7 @@ export default class KeepHandoff extends View {
       .when(Boolean(detail), (x) => x.tooltip(detail!))
       .child(
         div()
+          .w(UI.icon)
           .flex_none()
           .pt(2)
           .child(
@@ -524,6 +517,74 @@ export default class KeepHandoff extends View {
           .child(div().text_size(UI.fsSub).font_medium().text_color(color).child(title))
           .when(Boolean(hint), (x) => x.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint)))
       );
+  }
+
+  private issueBlock(c: ThemePalette, rows: Element[]): Element {
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .px(UI.inset)
+      .py(8)
+      .gap(8)
+      .border_t_1()
+      .border_color(c.ruleOnPopover)
+      .children(rows);
+  }
+
+  /** A folding row under the machines; its icon and label share their columns. */
+  private settingRow(
+    c: ThemePalette,
+    {
+      id,
+      icon,
+      label,
+      value = null,
+      note,
+      tooltip = null,
+      expanded,
+      onToggle,
+    }: {
+      id: string;
+      icon: Element;
+      label: string;
+      value?: string | null;
+      note: string | null;
+      tooltip?: string | null;
+      expanded: boolean;
+      onToggle: (cx: Context) => void;
+    }
+  ): Element {
+    return zedDisclosureHeader(
+      h_flex()
+        .w_full()
+        .h(UI.listRowH)
+        .px(UI.inset)
+        .gap(8)
+        .items_center()
+        .hover((sh) => sh.bg(c.hover))
+        .when(tooltip != null, (el) => el.tooltip(tooltip!))
+        .child(icon)
+        .child(div().flex_none().text_size(UI.fsSub).font_semibold().text_color(c.muted).child(label))
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(6)
+            .items_center()
+            .justify_end()
+            .when(value != null, (el) =>
+              el.child(flexTruncateText(value, { size: UI.fsSub, weight: "medium", color: c.fg, flex: false }))
+            )
+            .when(note != null, (el) => el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(note!)))
+            .child(
+              svg(I(expanded ? "chevron-up" : "chevron-down"))
+                .size(UI.iconSm)
+                .flex_none()
+                .text_color(c.dim)
+            )
+        ),
+      { id, label: value ? `${label}: ${value}` : label, expanded, stopProp: true, onToggle }
+    );
   }
 
   render(cx: Context): Element {
@@ -590,10 +651,6 @@ export default class KeepHandoff extends View {
         };
       });
       const harnessCursor = this.harnessAt ?? harnessRows.findIndex((r) => r.selected);
-      const harnessValueText =
-        !isExplicitCross && !isFallback
-          ? t("handoff.keepSourceWithAgent", { agent: harnessShortName(effectiveAgent) })
-          : harnessDisplayName(effectiveAgent);
       const harnessModeLabel = usesHandoffMd ? t("handoff.modeHandoff") : t("handoff.modeNative");
 
       // Deduplicate alerts already represented inline (busy strip, offline badge, harness note).
@@ -603,6 +660,13 @@ export default class KeepHandoff extends View {
       const blockers = dedupedIssues.filter((iss) => iss.severity === "block");
       const warnings = dedupedIssues.filter((iss) => iss.severity !== "block");
 
+      const toIssueRow = (issue: (typeof dedupedIssues)[number]) => {
+        const { title, hint } = handoffIssueText(issue, this.targetMachine || "local");
+        return this.issueRow(c, issue.severity === "block", title, hint, issue.detail);
+      };
+      const blockRows = blockers.map(toIssueRow);
+      if (this.preflightErr) blockRows.unshift(this.issueRow(c, true, this.preflightErr, "", null));
+      const warnRows = warnings.map(toIssueRow);
       const canStart =
         Boolean(id && selectedCand?.online && !this.starting && !this.preflightLoading && !this.preflightErr) &&
         (!pf || pf.canMove);
@@ -623,7 +687,7 @@ export default class KeepHandoff extends View {
           id: `ho-peer-${cand.key}`,
           label: cand.label,
           tooltip: localHostTooltip(cand.key),
-          icon: cand.key === "local" ? "monitor" : "server",
+          icon: machineIcon(cand.key),
           // Up and Down change the target itself, so the cursor is always on the checked machine.
           cursor: active && !this.showHarnessMenu,
           current: active,
@@ -715,14 +779,14 @@ export default class KeepHandoff extends View {
                     .max_h(168)
                     .overflow_y_scroll()
                     .border_t_1()
-                    .border_color(c.borderSubtle)
+                    .border_color(c.ruleOnPopover)
                 )
                 // Empty remote state (current machine stays visible above)
                 .when(remoteMachines.length === 0, (el) =>
                   el.child(
                     v_flex()
                       .border_t_1()
-                      .border_color(c.borderSubtle)
+                      .border_color(c.ruleOnPopover)
                       .child(
                         zedEmpty(c, {
                           title: t("handoff.noPeersTitle"),
@@ -745,60 +809,17 @@ export default class KeepHandoff extends View {
                     .child(
                       v_flex()
                         .border_t_1()
-                        .border_color(c.borderSubtle)
+                        .border_color(c.ruleOnPopover)
                         .child(
-                          zedInteractive(
-                            h_flex()
-                              .w_full()
-                              .h(UI.listRowH)
-                              .px(UI.inset)
-                              .gap(8)
-                              .items_center()
-                              .justify_between()
-                              .hover((sh) => sh.bg(c.hover))
-                              .child(
-                                div()
-                                  .flex_none()
-                                  .text_size(UI.fsSub)
-                                  .font_semibold()
-                                  .text_color(c.muted)
-                                  .child(t("handoff.harnessLabel"))
-                              )
-                              .child(
-                                h_flex()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .gap(5)
-                                  .items_center()
-                                  .justify_end()
-                                  .child(renderAgentIcon(agentMeta(effectiveAgent, c), UI.icon, { c }))
-                                  .child(
-                                    flexTruncateText(harnessValueText, {
-                                      size: UI.fsSub,
-                                      weight: "medium",
-                                      color: c.fg,
-                                      flex: false,
-                                      maxW: 112,
-                                    })
-                                  )
-                                  .child(
-                                    div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(harnessModeLabel)
-                                  )
-                                  .child(
-                                    svg(I(this.showHarnessMenu ? "chevron-up" : "chevron-down"))
-                                      .size(UI.iconSm)
-                                      .flex_none()
-                                      .text_color(c.dim)
-                                  )
-                              ),
-                            {
-                              id: "ho-harness-toggle",
-                              role: "button",
-                              label: `${t("handoff.harnessLabel")}: ${harnessValueText}`,
-                              stopProp: true,
-                              onClick: (_e, c2) => this.toggleHarnessMenu(!this.showHarnessMenu, c2),
-                            }
-                          )
+                          this.settingRow(c, {
+                            id: "ho-harness-toggle",
+                            icon: renderAgentIcon(agentMeta(effectiveAgent, c), UI.icon, { c }),
+                            label: t("handoff.harnessLabel"),
+                            value: harnessDisplayName(effectiveAgent),
+                            note: harnessModeLabel,
+                            expanded: this.showHarnessMenu,
+                            onToggle: (c2) => this.toggleHarnessMenu(!this.showHarnessMenu, c2),
+                          })
                         )
                         .when(this.showHarnessMenu, (hEl) =>
                           hEl.child(
@@ -829,7 +850,7 @@ export default class KeepHandoff extends View {
                               })
                             )
                               .border_t_1()
-                              .border_color(c.borderSubtle)
+                              .border_color(c.ruleOnPopover)
                           )
                         )
                         .when(isFallback || isExplicitCross, (hNote) =>
@@ -841,11 +862,11 @@ export default class KeepHandoff extends View {
                               .py(6)
                               .gap(8)
                               .items_start()
-                              .bg(c.accentSurface)
                               .border_t_1()
-                              .border_color(c.borderSubtle)
+                              .border_color(c.ruleOnPopover)
                               .child(
                                 div()
+                                  .w(UI.icon)
                                   .flex_none()
                                   .pt(2)
                                   .child(svg(I("info")).size(UI.iconSm).text_color(c.accentText))
@@ -855,17 +876,12 @@ export default class KeepHandoff extends View {
                                   .flex_1()
                                   .min_w(0)
                                   .text_size(UI.fsSub)
-                                  .text_color(c.accentText)
+                                  .text_color(c.muted)
                                   .child(
-                                    isFallback
-                                      ? t("handoff.fallbackNote", {
-                                          src: harnessShortName(srcAgent),
-                                          dst: harnessDisplayName(effectiveAgent),
-                                        })
-                                      : t("handoff.crossNote", {
-                                          src: harnessShortName(srcAgent),
-                                          dst: harnessShortName(effectiveAgent),
-                                        })
+                                    t(isFallback ? "handoff.fallbackNote" : "handoff.crossNote", {
+                                      src: harnessDisplayName(srcAgent),
+                                      dst: harnessDisplayName(effectiveAgent),
+                                    })
                                   )
                               )
                           )
@@ -881,14 +897,19 @@ export default class KeepHandoff extends View {
                           .gap(8)
                           .items_center()
                           .justify_between()
-                          .bg(c.workingSurface)
                           .border_t_1()
-                          .border_color(c.borderSubtle)
+                          .border_color(c.ruleOnPopover)
                           .child(
                             h_flex()
-                              .gap(6)
+                              .gap(8)
                               .items_center()
-                              .child(div().flex_none().size(6).rounded_full().bg(c.working))
+                              .child(
+                                h_flex()
+                                  .w(UI.icon)
+                                  .flex_none()
+                                  .justify_center()
+                                  .child(div().flex_none().size(6).rounded_full().bg(c.working))
+                              )
                               .child(
                                 div()
                                   .text_size(UI.fsSub)
@@ -919,15 +940,15 @@ export default class KeepHandoff extends View {
                     .child(
                       v_flex()
                         .border_t_1()
-                        .border_color(c.borderSubtle)
+                        .border_color(c.ruleOnPopover)
                         .child(
-                          zedSectionHead(c, {
+                          this.settingRow(c, {
                             id: "ho-opt-toggle",
+                            icon: svg(I("sliders")).size(UI.icon).flex_none().text_color(c.muted),
                             label: t("handoff.optionsShort"),
-                            count: pf ? formatSize(pf.estimatedBytes) : null,
+                            note: pf ? formatSize(pf.estimatedBytes) : null,
                             tooltip: pf ? t("handoff.estimatedSize") : null,
                             expanded: this.showOptions,
-                            bg: null,
                             onToggle: (c2) => {
                               this.showOptions = !this.showOptions;
                               c2.notify();
@@ -937,7 +958,8 @@ export default class KeepHandoff extends View {
                         .when(this.showOptions, (el3) =>
                           el3.child(
                             v_flex()
-                              .px(UI.inset)
+                              .pl(UI.inset + UI.icon + 8)
+                              .pr(UI.inset)
                               .py(8)
                               .gap(8)
                               .child(
@@ -1040,29 +1062,9 @@ export default class KeepHandoff extends View {
                           )
                         )
                     )
-                    // Deduplicated real blockers / warnings / errors
-                    .when(Boolean(this.preflightErr || blockers.length > 0 || warnings.length > 0), (el4) =>
-                      el4.child(
-                        v_flex()
-                          .w_full()
-                          .min_w(0)
-                          .px(UI.inset)
-                          .py(8)
-                          .gap(8)
-                          .border_t_1()
-                          .border_color(c.borderSubtle)
-                          .bg(this.preflightErr || blockers.length > 0 ? c.errorSurface : c.blockedSurface)
-                          .when(Boolean(this.preflightErr), (x) =>
-                            x.child(this.issueRow(c, true, this.preflightErr!, "", null))
-                          )
-                          .children(
-                            [...blockers, ...warnings].map((issue) => {
-                              const { title, hint } = handoffIssueText(issue, this.targetMachine || "local");
-                              return this.issueRow(c, issue.severity === "block", title, hint, issue.detail);
-                            })
-                          )
-                      )
-                    )
+                    // Only what stops the switch is filled; a warning keeps to the popup's own surface.
+                    .when(blockRows.length > 0, (x) => x.child(this.issueBlock(c, blockRows).bg(c.errorSurface)))
+                    .when(warnRows.length > 0, (x) => x.child(this.issueBlock(c, warnRows)))
                 )
             )
           )

@@ -3653,7 +3653,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           `27e: keep-statusbar uses SessionView effectiveActivity instead of idle pane mask (got: ${sb27Text})`
         );
 
-        // keep-sidebar slimRow (mode="folder") renders c.indigo dot on effectiveActivity="awaiting_input"
+        // keep-sidebar slimRow (mode="folder") renders the indigo pill on effectiveActivity="awaiting_input"
         core.mutateState((d) => {
           d.sessions.tb1 = mkSessionView({
             ...d.sessions.tb1,
@@ -3676,14 +3676,14 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           new Map(),
           new Map()
         );
-        const slimDots = [];
+        const slimPills = [];
         (function walk(node) {
           if (!node || typeof node !== "object") return;
-          if ((nodeProps(node)?.bg ?? node?.props?.bg) === core.C().indigo) slimDots.push(node);
+          if ((nodeProps(node)?.bg ?? node?.props?.bg) === core.C().indigoSurface) slimPills.push(node);
           const chList = nodeChildren(node).length ? nodeChildren(node) : node?.children;
           if (Array.isArray(chList)) chList.forEach(walk);
         })(sb27Slim.view.slimRow(core.C(), slimResolved, core.getSettings(), "tb1", "folder", Date.now(), false));
-        assert.ok(slimDots.length > 0, "27f: slimRow awaiting_input dot uses c.indigo");
+        assert.ok(slimPills.length > 0, "27f: slimRow awaiting_input pill uses the indigo tone");
 
         console.log(
           "PASS (27): 4-Surface Session SSOT UI/UX contract (keep-header, keep-dormant, keep-details, keep-context-menu)"
@@ -4451,10 +4451,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         collectIds(st28.view.renderSystemTab(core.C())).includes("set-card-handoff"),
         "28e: keep-settings System renders set-card-handoff"
       );
+      const storage28 = () => st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx);
+      clickElement(storage28(), "pc-proj-0-toggle");
       assert.ok(
-        collectIds(st28.view.renderStorageTab(core.C(), core.getSettings(), st28.cx)).includes(
-          "pc-handoff-mode-0-inherit"
-        ),
+        collectIds(storage28()).includes("pc-handoff-mode-0-inherit"),
         "28e: keep-settings Storage Project Rules renders per-project handoff override"
       );
 

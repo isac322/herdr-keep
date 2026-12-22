@@ -127,7 +127,10 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         fireUpTo(2000);
         pending.length = 0;
 
-        // A collapsed destination is still a real target at its shelf header.
+        // A collapsed destination is still a real target at its shelf header. The open
+        // thread would keep a row there, so another one is open.
+        host.focused = { space: "sp1", tab: "tb2", pane: "p2" };
+        getTree();
         core.settleThread("tb1", "manual");
         assert.deepEqual(
           [...(host.shared.get("keep.userShelfMoves")?.tb1?.secs || [])],
@@ -159,7 +162,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const returningRow = nodeProps(findById(tree, returnId).node);
         const returnTop = returningRow.top;
         assert.equal(descending.h, 42, "Default bottom rows use Compact");
-        assert.equal(returningRow.h, 92, "The return flight grows to the upper card height");
+        assert.equal(returningRow.h, 73, "The return flight grows to the upper card height");
         assert.deepEqual(returningRow.transitions.find(([key]) => key === "height")[1], travel);
         core.settleThread("tb1", "manual");
         tree = getTree();
@@ -263,7 +266,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         });
         // Fit exactly two full cards so deleting the third removes the scrollbar.
         core.updateSettings({ uxCompactShelfRows: false });
-        view.viewH = 330;
+        view.viewH = 273;
         view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
         try {
           getTree();
@@ -380,13 +383,13 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       ]) {
         core.updateSettings({ uxCompactRows: top, uxCompactShelfRows: bottom });
         const tree = view.render(cx);
-        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 92);
+        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 73);
         for (const [id, sec] of [
           ["tb2", "working"],
           ["tb3", "settled"],
           ["tb4", "snoozed"],
         ]) {
-          const expected = bottom ? 42 : 92;
+          const expected = bottom ? 42 : 73;
           assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
           assert.equal(view._motionPrev.get(id).h, expected);
           assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
@@ -425,9 +428,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       });
       const tree = view.render(cx);
       const pinned = view._motionPrev.get("tb1");
-      assert.equal(pinned.h, 92);
-      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 92);
-      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 92);
+      assert.equal(pinned.h, 73);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 73);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 73);
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
       });
@@ -436,7 +439,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
       const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
       assert.ok(flight);
-      assert.equal(nodeProps(findById(start, flight).node).h, 92);
+      assert.equal(nodeProps(findById(start, flight).node).h, 73);
     } finally {
       view.close();
     }

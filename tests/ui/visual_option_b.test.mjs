@@ -41,25 +41,20 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
 
       const assertUnclippedShadows = (tree, label, expectedElevation = "dialog") => {
         let shadow2xlCount = 0;
-        let shadowMdCount = 0;
+        let shadowCount = 0;
         walkTree(tree, (n) => {
           const p = nodeProps(n) || {};
           const hasShadow =
             "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p || "shadow_md" in p || "shadow_sm" in p;
           if ("shadow_2xl" in p) shadow2xlCount++;
-          if ("shadow_md" in p) shadowMdCount++;
+          if (hasShadow) shadowCount++;
           assert.ok(
             !(hasShadow && "overflow_hidden" in p),
             `${label}: shadow_* must never share a div with overflow_hidden`
           );
         });
         if (expectedElevation === "popup") {
-          assert.equal(
-            shadow2xlCount,
-            0,
-            `${label}: compact native popup should not render oversized 3-tier shadow_2xl`
-          );
-          assert.equal(shadowMdCount, 1, `${label}: popup shares the shadow_md elevation of zedFloatCard`);
+          assert.equal(shadowCount, 0, `${label}: the host cuts a popup's shadow at its surface, so it has none`);
           let rootId = null;
           walkTree(tree, (n) => {
             if (!rootId && typeof nodeId(n) === "string") {
@@ -87,6 +82,15 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
       }
     }
   });
+  test("Sub-agent names share the room that is left", () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { fairTextWidth } = drv.core;
+    assert.equal(fairTextWidth([100, 200, 300], 700, 132, 240), 240, "names that fit stay whole, up to the limit");
+    assert.equal(fairTextWidth([100, 230, 230], 460, 132, 240), 180, "a short name leaves its room to the long ones");
+    assert.equal(fairTextWidth([230, 230, 230], 300, 132, 240), 132, "a full strip scrolls instead of shrinking on");
+  });
+
   test("21: Option B 0px structure, 2px zedPill, input focus border & keep-pane", async () => {
     const drv = createUiDriver();
     activeDrv = drv;

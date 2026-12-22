@@ -14,6 +14,8 @@ import {
   zedInputField,
   zedSearchBar,
   zedEmpty,
+  zedNotice,
+  machineIcon,
   formatHostLabel,
   zedDlgFoot,
   zedVirtualList,
@@ -731,7 +733,7 @@ export class FolderBrowserController {
                 .items_center()
                 .gap(6)
                 .child(
-                  svg(I(this.machine ? "server" : "monitor"))
+                  svg(I(machineIcon(this.machine)))
                     .size(UI.iconSm)
                     .flex_none()
                     .text_color(c.dim)
@@ -743,46 +745,39 @@ export class FolderBrowserController {
         // Error banner sits above virtual-list flex container so retry buttons are never overlapped by Scrollbar
         .when(!this.loading && Boolean(this.error), (el) =>
           el.child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .px(12)
-              .py(10)
-              .gap(8)
-              .bg(c.errorSurface)
-              .items_center()
-              .justify_between()
-              .child(flexTruncateText(this.error || "", { size: UI.fsControl, color: c.error }))
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .gap(6)
-                  .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
-                    e2.child(
-                      zedBtn(c, {
-                        id: "fb-err-back",
-                        label: t("browser.back"),
-                        icon: "chevron-left",
-                        size: "xs",
-                        onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
-                      })
-                    )
-                  )
-                  .child(
+            zedNotice(c, {
+              id: "fb-error",
+              tone: "error",
+              text: this.error || "",
+              action: h_flex()
+                .flex_none()
+                .items_center()
+                .gap(4)
+                .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
+                  e2.child(
                     zedBtn(c, {
-                      id: "fb-retry",
-                      label: t("common.refresh"),
-                      icon: "refresh-cw",
+                      id: "fb-err-back",
+                      label: t("browser.back"),
+                      icon: "chevron-left",
                       size: "xs",
-                      onClick: (_e, c2) =>
-                        c2.spawn(async (c3) => {
-                          if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
-                          else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
-                        }),
+                      onClick: (_e, c2) => this._triggerNavigate(this.prevCwd, c2),
                     })
                   )
-              )
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "fb-retry",
+                    label: t("common.refresh"),
+                    icon: "refresh-cw",
+                    size: "xs",
+                    onClick: (_e, c2) =>
+                      c2.spawn(async (c3) => {
+                        if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
+                        else await this.navigate(this.cwd, c3, { resetFilter: false, forceRefresh: true });
+                      }),
+                  })
+                ),
+            })
           )
         )
         // Virtualized dynamic directory list
@@ -795,12 +790,9 @@ export class FolderBrowserController {
             .bg(c.popover)
             .when(this.showLoading && this.dirs.length === 0, (el) =>
               el.child(
-                div()
-                  .px(12)
-                  .py(10)
-                  .text_size(UI.fsControl)
-                  .text_color(c.dim)
-                  .child(t("browser.loadingOn", { host: hostLabel }))
+                v_flex()
+                  .size_full()
+                  .child(zedEmpty(c, { title: t("browser.loadingOn", { host: hostLabel }) }))
               )
             )
             .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
@@ -864,8 +856,7 @@ export class FolderBrowserController {
                             .items_center()
                             .child(
                               svg(I("folder"))
-                                .w(14)
-                                .h(14)
+                                .size(UI.icon)
                                 .flex_none()
                                 .text_color(d.isGit ? c.accentText : c.muted)
                             )
@@ -879,7 +870,7 @@ export class FolderBrowserController {
                             .when(Boolean(d.isGit), (e2) =>
                               e2.child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("browser.gitPill")))
                             )
-                            .child(svg(I("chevron-right")).w(13).h(13).text_color(c.dim))
+                            .child(svg(I("chevron-right")).size(UI.iconSm).text_color(c.dim))
                         );
                     }),
                 })

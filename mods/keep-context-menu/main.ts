@@ -70,7 +70,6 @@ import {
   zedMenuSep,
   zedPopupFrame,
   zedSeg,
-  zedUnreadDot,
   bindPopupEscapeKey,
   t,
   zedInteractive,
@@ -91,7 +90,7 @@ type MenuActionItem = {
   id: string;
   label: string;
   shortLabel?: string;
-  icon: string | ((c: ThemePalette) => Element);
+  icon: string;
   shortcut?: string;
   danger?: boolean;
   keepOpen?: boolean;
@@ -399,7 +398,7 @@ export default class KeepContextMenu extends View {
       {
         id: "unread",
         label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
-        icon: (c) => zedUnreadDot(c),
+        icon: ACTION_ICON.markUnread,
         run: () => markUnread(tabId, !isUnread),
       },
       {
@@ -466,7 +465,7 @@ export default class KeepContextMenu extends View {
       id: triage ? `cm-grid-${item.id}` : `cm-${item.id}-${idx}`,
       role: triage ? "button" : "row",
       label: (triage && item.shortLabel) || item.label,
-      icon: typeof item.icon === "function" ? item.icon(c) : item.icon,
+      icon: item.icon,
       trailing: item.shortcut,
       cursor: actIdx === this.at,
       disabled: item.disabled,
@@ -552,7 +551,7 @@ export default class KeepContextMenu extends View {
             {
               id: "proj-open",
               label: t("ctx.openInFinder"),
-              icon: "folder-open",
+              icon: ACTION_ICON.openFolder,
               run: () => openLocalFolder(targetFolder, targetMachine),
             },
           ]
@@ -588,7 +587,7 @@ export default class KeepContextMenu extends View {
               label: t("ctx.removeBinding", {
                 host: formatBindingLabel(activeBinding!, uProj!.bindings),
               }),
-              icon: "trash",
+              icon: ACTION_ICON.delete,
               danger: true,
               run: () => {
                 this._renameCancelled = true;
@@ -598,7 +597,7 @@ export default class KeepContextMenu extends View {
             {
               id: "proj-remove-all",
               label: t("ctx.removeAllBindings", { n: uProj!.bindings.length }),
-              icon: "trash",
+              icon: ACTION_ICON.delete,
               danger: true,
               run: () => {
                 this._renameCancelled = true;
@@ -610,7 +609,7 @@ export default class KeepContextMenu extends View {
             {
               id: "proj-remove",
               label: t("sidebar.removeProj"),
-              icon: "trash",
+              icon: ACTION_ICON.delete,
               danger: true,
               run: () => {
                 this._renameCancelled = true;
@@ -709,7 +708,7 @@ export default class KeepContextMenu extends View {
             .py(8)
             .gap(6)
             .border_t(1)
-            .border_color(c.border)
+            .border_color(c.ruleOnPopover)
             .child(groupLabel(c, t("ctx.projectColor")))
             .child(
               h_flex()
@@ -769,7 +768,7 @@ export default class KeepContextMenu extends View {
             .py(8)
             .gap(6)
             .border_t(1)
-            .border_color(c.border)
+            .border_color(c.ruleOnPopover)
             .child(
               h_flex()
                 .w_full()
@@ -841,8 +840,8 @@ export default class KeepContextMenu extends View {
               .py(8)
               .gap(6)
               .border_t(1)
-              .border_color(c.border)
-              .child(groupLabel(c, t("settings.pcSection")))
+              .border_color(c.ruleOnPopover)
+              .child(groupLabel(c, t("settings.pcCleanup")))
               .child(
                 h_flex().child(
                   zedSeg(
@@ -867,7 +866,7 @@ export default class KeepContextMenu extends View {
               .py(8)
               .gap(6)
               .border_t(1)
-              .border_color(c.border)
+              .border_color(c.ruleOnPopover)
               .child(groupLabel(c, t("ctx.renameProjectLabel")))
               .child(
                 zedInputBar(c, {
@@ -888,7 +887,7 @@ export default class KeepContextMenu extends View {
               )
           )
         )
-        .child(div().w_full().flex_none().border_t(1).border_color(c.border))
+        .child(div().w_full().flex_none().border_t(1).border_color(c.ruleOnPopover))
         .child(
           zedMenuList(
             actions.map((item, idx) =>
@@ -949,7 +948,7 @@ export default class KeepContextMenu extends View {
                 .py(8)
                 .gap(6)
                 .border_b(1)
-                .border_color(c.border)
+                .border_color(c.ruleOnPopover)
                 .child(groupLabel(c, t("header.renameThread")))
                 .child(
                   zedInputBar(c, {

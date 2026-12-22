@@ -221,7 +221,7 @@ export default class KeepFilePicker extends View {
                 .w_full()
                 .h(UI.dlgFootH)
                 .border_t(1)
-                .border_color(c.borderSubtle)
+                .border_color(c.ruleOnPopover)
                 .items_stretch()
                 .justify_end()
                 .child(
