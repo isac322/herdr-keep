@@ -115,6 +115,17 @@ function compileModuleScript(filePath) {
   return cached;
 }
 
+const BUNDLED_ICON_DIR = "mods/keep-sidebar/icons/";
+const bundledIcons = new Set(fs.readdirSync(path.join(REPO_ROOT, "src", "icons")));
+
+/** GPUI draws nothing for a missing asset, so a wrong icon name would otherwise pass unnoticed. */
+function assertBundledIcon(src) {
+  if (typeof src === "string" && src.startsWith(BUNDLED_ICON_DIR)) {
+    assert.ok(bundledIcons.has(src.slice(BUNDLED_ICON_DIR.length)), `Icon ${src} is missing from src/icons`);
+  }
+  return src;
+}
+
 const unwrapTree = (x) => (x && typeof x === "object" && "tree" in x ? x.tree : x);
 
 export function walkTree(node, fn, parent = null) {
@@ -764,8 +775,8 @@ export function createUiDriver(opts = {}) {
   const gpuiKitMock = {
     View: MockView,
     div: () => new MockElement("div"),
-    svg: (p) => new MockElement("svg", { src: p }),
-    image: (p) => new MockElement("image", { src: p }),
+    svg: (p) => new MockElement("svg", { src: assertBundledIcon(p) }),
+    image: (p) => new MockElement("image", { src: assertBundledIcon(p) }),
   };
 
   const gpuiBaseMock = {
