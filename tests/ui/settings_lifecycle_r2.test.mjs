@@ -48,7 +48,43 @@ describe("Settings thread lifecycle (round 2)", () => {
       }
       // Icon pinned left, text centred: every node has the same inset on both sides.
       const node = nodeProps(findById(view.render(cx), "set-lc-node-arc").node);
-      assert.equal(node.px, 44, "node keeps the icon inset on both sides so its text centres");
+      assert.equal(node.px, 34, "node keeps the icon inset on both sides so its text centres");
+    } finally {
+      view.close?.();
+    }
+  });
+
+  test("a narrow dialog stacks the cleanup column instead of scrolling the graph sideways", () => {
+    const { drv, view, cx } = mountLifecycle();
+    try {
+      for (const [width, stacked] of [
+        [1440, false],
+        [800, true],
+      ]) {
+        drv.host.gpuiWindow = { viewport_size: () => ({ width, height: 900 }) };
+        const tree = view.render(cx);
+        const graph = nodeProps(findById(tree, "set-lc-graph").node);
+        assert.ok(graph.w <= Math.min(940, (width - 48) * 0.96) - 40, `graph fits a ${width}px window`);
+        for (const key of ["act", "snz", "set", "slp", "arc", "del", "wt"]) {
+          const box = nodeBox(drv, tree, `set-lc-node-${key}`);
+          assert.ok(box.left >= 0 && box.left + box.w <= graph.w, `${key} stays inside the graph`);
+        }
+        const below = nodeBox(drv, tree, "set-lc-node-arc").top > nodeBox(drv, tree, "set-lc-node-slp").top;
+        assert.equal(below, stacked, `cleanup results ${stacked ? "under" : "beside"} the list at ${width}px`);
+      }
+    } finally {
+      drv.host.gpuiWindow = undefined;
+      view.close?.();
+    }
+  });
+
+  test("the tab opens on the first rule, and picking its chip keeps the pane open", () => {
+    const { drv, view, cx } = mountLifecycle();
+    try {
+      const tree = view.render(cx);
+      assert.ok(collectIds(tree).includes("set-as-days-row"));
+      drv.clickElement(tree, "set-lc-chip-settle");
+      assert.ok(collectIds(view.render(cx)).includes("set-as-days-row"));
     } finally {
       view.close?.();
     }

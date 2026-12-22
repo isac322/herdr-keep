@@ -41,7 +41,9 @@ import {
   isWindowVisible,
   zedIconBtn,
   zedBtn,
-  zedInputBar,
+  zedEmpty,
+  zedSearchBar,
+  createPlaceholderSync,
   trackInputFocus,
   clearFocusedField,
   normalizeKey,
@@ -151,6 +153,7 @@ export default class KeepFiles extends View {
   _navGen!: number;
   _lastLinkId!: string | null;
   filterInput!: InputState | null;
+  _syncPlaceholder!: () => void;
   filterQuery!: string;
   _lastClickEntry!: string | null;
   _lastClickAt!: number;
@@ -198,13 +201,27 @@ export default class KeepFiles extends View {
     this.revealName = null;
     this.listScroll = VListScroll ? VListScroll.new() : null;
 
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder") }), {
+    this.filterInput = this.makeFilterInput("");
+    this._syncPlaceholder = createPlaceholderSync(this._scope, [
+      {
+        get: () => this.filterInput,
+        make: (value) => this.makeFilterInput(value),
+        set: (next) => {
+          this.filterInput = next;
+        },
+      },
+    ]);
+  }
+
+  makeFilterInput(value: string): InputState {
+    const input = trackInputFocus(InputState.new({ placeholder: t("files.filterPlaceholder"), value }), {
       field: "files-filter",
     });
-    onInputChange(this.filterInput, (_e, c2) => {
+    onInputChange(input, (_e, c2) => {
       this.filterQuery = this.filterInput?.value() || "";
       c2.notify();
     });
+    return input;
   }
 
   close(): void {
@@ -539,6 +556,7 @@ export default class KeepFiles extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this._syncPlaceholder();
       const lTree = layout() as { root?: unknown } | null;
       const panelActive =
         findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
@@ -637,7 +655,7 @@ export default class KeepFiles extends View {
                 .relative()
                 .flex_none()
                 .h(40)
-                .px(12)
+                .px(UI.inset)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
@@ -655,7 +673,7 @@ export default class KeepFiles extends View {
                         renderHostPill(c, {
                           id: "files-host-pill",
                           machine: this.machine,
-                          online: getMachineHealth(this.machine).online,
+                          health: getMachineHealth(this.machine),
                           showLocalIcon: true,
                         })
                       )
@@ -690,8 +708,6 @@ export default class KeepFiles extends View {
                           id: "files-up",
                           icon: "arrow-up",
                           tip: t("files.parentFolder"),
-                          size: 28,
-                          iconSize: 14,
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.loadFiles(parentDir(this.cwd), c3);
@@ -707,8 +723,6 @@ export default class KeepFiles extends View {
                           id: "files-root",
                           icon: "home",
                           tip: t("files.workspaceRoot"),
-                          size: 28,
-                          iconSize: 14,
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.loadFiles(root, c3, on);
@@ -723,8 +737,6 @@ export default class KeepFiles extends View {
                         id: "files-refresh",
                         icon: "refresh-cw",
                         tip: t("common.refresh"),
-                        size: 28,
-                        iconSize: 14,
                         onClick: (_e, c2) => {
                           c2.spawn(async (c3) => {
                             await this.loadFiles(this.cwd, c3);
@@ -760,13 +772,13 @@ export default class KeepFiles extends View {
                   .flex_none()
                   .w_full()
                   .min_w(0)
-                  .h(32)
-                  .px(12)
+                  .h(UI.listRowH)
+                  .px(UI.inset)
                   .gap(8)
                   .bg(c.raised)
                   .items_center()
                   .tooltip(af.path)
-                  .child(svg(I("files")).w(14).h(14).flex_none().text_color(c.accentText))
+                  .child(svg(I("files")).size(UI.icon).flex_none().text_color(c.accentText))
                   .child(
                     h_flex()
                       .flex_1()
@@ -787,8 +799,7 @@ export default class KeepFiles extends View {
                           id: "files-reveal-active",
                           icon: "folder-open",
                           tip: t("files.revealActive"),
-                          size: 24,
-                          iconSize: 13,
+                          size: "sm",
                           onClick: (_e, c2) => {
                             c2.spawn(async (c3) => {
                               await this.revealPath(af.path, af.machine, c3);
@@ -802,8 +813,7 @@ export default class KeepFiles extends View {
                           id: "files-view-diff",
                           icon: "file-diff",
                           tip: t("files.viewDiff"),
-                          size: 24,
-                          iconSize: 13,
+                          size: "sm",
                           onClick: (_e, c2) => this.showDiffFor(af.path, af.machine, c2),
                         })
                       )
@@ -811,42 +821,21 @@ export default class KeepFiles extends View {
               );
             })
             .child(
-              div()
-                .flex_none()
-                .px(10)
-                .pb(6)
-                .child(
-                  zedInputBar(c, {
-                    id: "files-filter-bar",
-                    input: this.filterInput!,
-                    cx,
-                    h: 28,
-                    px: 8,
-                    textSize: UI.fsSub,
-                    quiet: true,
-                    hoverBg: c.hover,
-                    focused: isInputFocused(this.filterInput!, cx),
-                    onKeyDown: (ev, c2) => {
-                      const key = normalizeKey(ev);
-                      if (this.filterQuery && key.unmodified && key.key === "escape") {
-                        c2.stop_propagation();
-                        this.clearFilter(c2);
-                      }
-                    },
-                    placeholderIcon: "search",
-                    trailing: this.filterQuery
-                      ? zedIconBtn(c, {
-                          id: "files-filter-clear",
-                          icon: "x",
-                          tip: t("browser.clearFilterTip"),
-                          size: 24,
-                          iconSize: 12,
-                          quiet: true,
-                          onClick: (_e, c2) => this.clearFilter(c2),
-                        })
-                      : null,
-                  })
-                )
+              zedSearchBar(c, {
+                id: "files-filter-bar",
+                input: this.filterInput!,
+                cx,
+                label: t("files.filterPlaceholder"),
+                focused: isInputFocused(this.filterInput!, cx),
+                onClear: (c2) => this.clearFilter(c2),
+                onKeyDown: (ev, c2) => {
+                  const key = normalizeKey(ev);
+                  if (this.filterQuery && key.unmodified && key.key === "escape") {
+                    c2.stop_propagation();
+                    this.clearFilter(c2);
+                  }
+                },
+              })
             )
             .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
               el.child(
@@ -854,15 +843,16 @@ export default class KeepFiles extends View {
                   .id("files-offline-notice")
                   .flex_none()
                   .w_full()
-                  .px(14)
-                  .py(10)
+                  .min_w(0)
+                  .px(UI.inset)
+                  .py(6)
                   .gap(8)
                   .bg(c.blockedSurface)
                   .items_center()
                   .justify_between()
                   .child(
                     flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
-                      size: UI.fsControl,
+                      size: UI.fsSub,
                       color: c.blocked,
                     })
                   )
@@ -881,13 +871,14 @@ export default class KeepFiles extends View {
                 h_flex()
                   .flex_none()
                   .w_full()
-                  .px(14)
-                  .py(10)
+                  .min_w(0)
+                  .px(UI.inset)
+                  .py(6)
                   .gap(8)
                   .bg(c.errorSurface)
                   .items_center()
                   .justify_between()
-                  .child(flexTruncateText(this.loadError, { size: UI.fsControl, color: c.error }))
+                  .child(flexTruncateText(this.loadError, { size: UI.fsSub, color: c.error }))
                   .child(
                     zedBtn(c, {
                       id: "files-retry",
@@ -904,7 +895,7 @@ export default class KeepFiles extends View {
               )
             )
             .child(
-              div()
+              v_flex()
                 .id("files-list-wrap")
                 .relative()
                 .flex_1()
@@ -917,19 +908,16 @@ export default class KeepFiles extends View {
                 )
                 .when(!this.loadError && displayEntries.length === 0, (el) =>
                   el.child(
-                    div()
-                      .p(16)
-                      .text_size(UI.fsControl)
-                      .text_color(c.dim)
-                      .child(
-                        this.loading
-                          ? t("files.loadingFiles")
-                          : !this.cwd
-                            ? t("files.noWorkspace")
-                            : q && this.entries.length
-                              ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
-                              : t("files.emptyFolder")
-                      )
+                    zedEmpty(c, {
+                      id: "files-empty",
+                      title: this.loading
+                        ? t("files.loadingFiles")
+                        : !this.cwd
+                          ? t("files.noWorkspace")
+                          : q && this.entries.length
+                            ? t(this.hasMore ? "files.noLoadedMatches" : "files.noMatches")
+                            : t("files.emptyFolder"),
+                    })
                   )
                 )
                 .when(displayEntries.length > 0, (el) =>
@@ -959,7 +947,7 @@ export default class KeepFiles extends View {
                       return zedVirtualList({
                         id: "keep-files-list",
                         itemCount: displayEntries.length,
-                        rowHeight: 36,
+                        rowHeight: UI.listRowH,
                         keyFn: (i) => displayEntries[i] || String(i),
                         items: displayEntries.map((e) => ({ key: e, id: e, label: e })),
                         selectedKey: this.revealName,
@@ -972,8 +960,8 @@ export default class KeepFiles extends View {
                             if (entry === "__LOAD_MORE__") {
                               return h_flex()
                                 .w_full()
-                                .h(36)
-                                .px(14)
+                                .h(UI.listRowH)
+                                .px(UI.inset)
                                 .bg(c.raised)
                                 .items_center()
                                 .justify_center()
@@ -1002,10 +990,11 @@ export default class KeepFiles extends View {
                               .when(dragSafe, (el2) =>
                                 el2.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
+                              .relative()
                               .w_full()
-                              .h(36)
-                              .pr(12)
-                              .gap(9)
+                              .h(UI.listRowH)
+                              .px(UI.inset)
+                              .gap(8)
                               .items_center()
                               .bg(isSelected ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                               .cursor_pointer()
@@ -1015,18 +1004,18 @@ export default class KeepFiles extends View {
                                 // The rail stays mounted and fades, so moving the selection never pops.
                                 div()
                                   .id(`${rowId}-rail`)
+                                  .absolute()
+                                  .left(0)
+                                  .top(0)
                                   .w(3)
                                   .h_full()
-                                  .flex_none()
-                                  .mr(2)
                                   .bg(isSelected ? c.selRail : c.borderStrong)
                                   .opacity(isSelected || isOpenInStage ? 1 : 0)
                                   .transition("opacity", { duration: 150, easing: "ease-out" })
                               )
                               .child(
                                 svg(I(isDir ? "folder" : "files"))
-                                  .w(15)
-                                  .h(15)
+                                  .size(UI.icon)
                                   .flex_none()
                                   .text_color(isDir ? c.accentText : isSelected ? c.fg : c.muted)
                               )
@@ -1049,8 +1038,8 @@ export default class KeepFiles extends View {
               el.child(
                 h_flex()
                   .flex_none()
-                  .h(36)
-                  .px(14)
+                  .h(UI.listRowH)
+                  .px(UI.inset)
                   .bg(c.raised)
                   .items_center()
                   .justify_between()

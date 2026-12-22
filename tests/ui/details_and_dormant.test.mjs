@@ -96,7 +96,7 @@ describe("Banner, details & AgentInfo.since timing", () => {
           "Dormant snoozed bar renders Snoozed status label"
         );
         assert.ok(
-          dmSnzTxt.includes(core.t("dormant.footerHintSnoozed")),
+          dmSnzTxt.includes(core.t("dormant.promptHintSnoozed")),
           "Dormant snoozed footer shows wake & resume shortcut hint"
         );
         dmSnzView.close?.();
@@ -270,8 +270,10 @@ describe("Banner, details & AgentInfo.since timing", () => {
         // Only waiting rows: one tick at the next whole minute of the wait age.
         block(blockedSince, { othersIdle: true });
         const rowText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
-        assert.ok(rowText.includes(core.t("badge.shortApprove")), `blocked row shows Approve: ${rowText}`);
-        assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
+        assert.ok(
+          rowText.includes(`${core.t("badge.pendingApproval")} · 5m`),
+          `blocked row shows what it needs and how long it has waited: ${rowText}`
+        );
         assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
         assert.ok(sb.view._workTickAt - Date.now() > 30_000, "a wait age alone ticks at the minute, not every second");
         // A row that starts working must not wait behind a later tick: the next one lands by its next whole minute.
@@ -308,8 +310,10 @@ describe("Banner, details & AgentInfo.since timing", () => {
         // herdr-app 0.1.17/0.1.18 send no since: the badge, details and header fall back to undated.
         block(undefined);
         const legacyText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
-        assert.ok(legacyText.includes(core.t("badge.shortApprove")), "legacy host still shows the badge");
-        assert.ok(!legacyText.includes("5m"), `legacy host shows no wait age: ${legacyText}`);
+        assert.ok(
+          legacyText.includes(core.t("badge.pendingApproval")),
+          `legacy host shows the badge without a wait age: ${legacyText}`
+        );
         assert.ok(!collectText(dt.view.render(dt.cx)).includes(sinceRow), "legacy host omits the Since row");
         assert.equal(dt.view._cancelSinceTick, null, "no Since row, no details tick");
         assert.equal(

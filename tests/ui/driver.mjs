@@ -404,6 +404,7 @@ export function createUiDriver(opts = {}) {
     helloOverride: null,
     rpcHandler: async () => ({}),
     _activeWsPush: null,
+    modelSync: true, // false measures a frame alone, without the model sync before it
     pushWsEvent(ev) {
       this._activeWsPush?.(ev);
     },
@@ -789,7 +790,10 @@ export function createUiDriver(opts = {}) {
     TextView: { markdown: (id, markdown) => new MockElement("TextView", { id, markdown }) },
     ScrollHandle: MockScrollHandle,
     VirtualListScrollHandle: MockScrollHandle,
-    Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
+    Scrollbar: {
+      new: (id) => new MockElement("Scrollbar", { id }),
+      vertical: (id) => new MockElement("Scrollbar", { id }),
+    },
     Popup: {
       new: (id, trigger) => {
         const el = new MockElement("Popup", { id });
@@ -1230,6 +1234,8 @@ export function createUiDriver(opts = {}) {
     if (typeof view.render === "function") {
       const origRender = view.render.bind(view);
       view.render = (...args) => {
+        // herdr-app runs keep-sidebar's 0 ms model sync between two frames; tests look at the settled one.
+        if (host.modelSync) view.syncModel?.();
         const prevInRender = inRender;
         inRender = true;
         try {

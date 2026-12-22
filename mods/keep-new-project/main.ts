@@ -21,7 +21,6 @@ import {
   getRememberedBrowsePath,
   getMachineSettings,
   hasMachineOverride,
-  isMacPlatform,
   renderProjectIcon,
   refreshMachinesList,
   getMachineOptions,
@@ -38,7 +37,11 @@ import {
   registerProject,
   zedIconBtn,
   zedBtn,
-  zedInputBar,
+  zedSearchBar,
+  zedCheckbox,
+  zedEmpty,
+  machineTone,
+  launchDialogHeight,
   zedPill,
   zedKbd,
   zedDlgFoot,
@@ -63,6 +66,10 @@ import {
   type UnifiedProject,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
+
+/** Card height bounds; between them the card fits the longest list it has shown. */
+const CARD_MIN_H = 320;
+const CARD_MAX_H = 480;
 
 type NewProjectItem =
   | {
@@ -118,6 +125,8 @@ export default class KeepNewProject extends View {
   browser!: FolderBrowserController;
   queryInput!: InputState;
   listScroll!: ScrollHandle | null;
+  /** Longest list so far: filtering or changing machine never shrinks the card. */
+  private rowsSeen = 0;
   handle!: FocusHandle;
 
   private liveProps(fallback?: Record<string, unknown> | null): Record<string, any> {
@@ -314,6 +323,15 @@ export default class KeepNewProject extends View {
     if (!checking()) {
       this._scope?.spawn(async (c2) => this.loadHostData(c2));
     }
+  }
+
+  private clearQuery(cx: Context): void {
+    this.query = "";
+    this.error = null;
+    this.selectedIdx = 0;
+    this.queryInput.set_value("");
+    this.queryInput.focus();
+    cx.notify();
   }
 
   async finishAdd({
@@ -762,18 +780,15 @@ export default class KeepNewProject extends View {
       const machineNotice = !curHealth.online
         ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
         : this.fallbackNotice;
-      const pickLabel =
-        !this.machine && isMacPlatform()
-          ? t("newProject.finderBtn")
-          : this.machine
-            ? t("newProject.browseRemoteBtn")
-            : t("newProject.browse");
+      this.rowsSeen = Math.max(this.rowsSeen, items.length);
+      const toolbarH = UI.inputH + 17;
+      const chromeH = UI.dlgHeadH + toolbarH + UI.dlgFootH + 2 * UI.menuPadY + 2;
 
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
         width: 520,
         captureEscape: Boolean(this.query),
-        height: 400,
+        height: launchDialogHeight(chromeH + this.rowsSeen * UI.listRowH, CARD_MIN_H, CARD_MAX_H),
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -781,12 +796,7 @@ export default class KeepNewProject extends View {
           if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
             if (this.query.length > 0) {
-              this.query = "";
-              this.error = null;
-              this.selectedIdx = 0;
-              this.queryInput.set_value("");
-              this.queryInput.focus();
-              c2.notify();
+              this.clearQuery(c2);
             } else {
               safeCloseOverlay(this.liveProps().overlay);
             }
@@ -825,39 +835,26 @@ export default class KeepNewProject extends View {
                     machineOpts.map((m) => {
                       const on = (this.machine ?? null) === m.name;
                       const h = getMachineHealth(m.name);
-                      const dotColor = h.online
-                        ? c.done
-                        : h.state === "not_installed" || h.state === "mismatch"
-                          ? c.error
-                          : c.blocked;
                       const icon = m.name ? "server" : "monitor";
                       const mId = `np-m-${m.name || "local"}`;
                       return zedTab(
                         h_flex()
                           .h_full()
-                          .px(10)
+                          .px(UI.inset)
                           .gap(6)
                           .items_center()
-                          .border_b(on ? 2 : 0)
-                          .border_color(c.accent)
-                          .hover((sh) => {
-                            if (!on) sh.bg(c.hover);
-                          })
                           .child(
                             svg(I(icon))
-                              .w(13)
-                              .h(13)
+                              .size(UI.icon)
+                              .flex_none()
                               .text_color(on ? c.accentText : c.muted)
                           )
-                          .child(
-                            div()
-                              .text_size(UI.fsControl)
-                              .font_medium()
-                              .text_color(on ? c.fg : c.muted)
-                              .child(formatHostLabel(m.name))
-                          )
-                          .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(dotColor))),
+                          .child(div().text_size(UI.fsControl).font_medium().child(formatHostLabel(m.name)))
+                          .when(Boolean(m.name), (el) =>
+                            el.child(div().size(6).flex_none().rounded_full().bg(c[machineTone(h)]))
+                          ),
                         {
+                          variant: "section",
                           id: mId,
                           label: formatHostLabel(m.name),
                           selected: on,
@@ -874,7 +871,7 @@ export default class KeepNewProject extends View {
                         .gap(4)
                         .items_center()
                         .hover((sh) => sh.bg(c.hover))
-                        .child(svg(I("plus")).w(12).h(12).text_color(c.muted))
+                        .child(svg(I("plus")).size(UI.iconSm).flex_none().text_color(c.muted))
                         .child(
                           div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(t("newProject.hostShort"))
                         ),
@@ -905,43 +902,26 @@ export default class KeepNewProject extends View {
           .child(
             h_flex()
               .flex_none()
-              .p(8)
-              .gap(6)
+              .px(UI.inset)
+              .py(8)
+              .gap(8)
               .items_center()
               .bg(c.chrome)
               .border_b(1)
               .border_color(c.borderSubtle)
               .child(
-                zedInputBar(c, {
+                zedSearchBar(c, {
                   id: "np-query-bar",
                   input: this.queryInput,
                   cx,
                   flex: true,
-                  placeholderIcon: "search",
-                  trailing:
-                    this.query.length > 0
-                      ? zedIconBtn(c, {
-                          id: "np-query-clear",
-                          icon: "x",
-                          tip: t("browser.clearFilterTip"),
-                          size: UI.btnSmH,
-                          iconSize: 12,
-                          onClick: (_e, c2) => {
-                            this.query = "";
-                            this.error = null;
-                            this.selectedIdx = 0;
-                            this.queryInput.set_value("");
-                            this.queryInput.focus();
-                            c2.notify();
-                          },
-                        })
-                      : null,
+                  onClear: (c2) => this.clearQuery(c2),
                 })
               )
               .child(
                 zedBtn(c, {
                   id: "np-browse",
-                  label: pickLabel,
+                  label: t("newProject.browse"),
                   icon: "folder",
                   minW: 88,
                   onClick: (_e, c2) => {
@@ -958,13 +938,13 @@ export default class KeepNewProject extends View {
                 .id("np-offline-fallback")
                 .flex_none()
                 .w_full()
-                .px(11)
-                .py(5)
-                .gap(6)
+                .px(UI.inset)
+                .py(6)
+                .gap(8)
                 .bg(c.blockedSurface)
                 .items_center()
-                .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-                .child(flexTruncateText(machineNotice!, { size: UI.fsMeta, color: c.blocked }))
+                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.blocked))
+                .child(flexTruncateText(machineNotice!, { size: UI.fsSub, color: c.blocked }))
             )
           )
           .child(
@@ -975,31 +955,17 @@ export default class KeepNewProject extends View {
                   .flex_1()
                   .min_h(0)
                   .overflow_y_scrollbar()
-                  .p(0)
-                  .gap(0)
                   .bg(c.popover)
+                  .when(items.length > 0, (el) => el.py(UI.menuPadY))
                   .when(this.scanning && items.length === 0, (el) =>
-                    el.child(
-                      div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning"))
-                    )
+                    el.child(zedEmpty(c, { title: t("newProject.scanning") }))
                   )
                   .when(!this.scanning && !this.error && items.length === 0, (el) =>
                     el.child(
-                      v_flex()
-                        .w_full()
-                        .px(16)
-                        .py(24)
-                        .gap(6)
-                        .items_center()
-                        .text_center()
-                        .child(
-                          div()
-                            .text_size(UI.fsControl)
-                            .font_semibold()
-                            .text_color(c.fg)
-                            .child(t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"))
-                        )
-                        .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("newProject.addHint")))
+                      zedEmpty(c, {
+                        title: t(this.query.trim() ? "newProject.noMatches" : "newProject.noRepos"),
+                        hint: t("newProject.addHint"),
+                      })
                     )
                   )
                   .children(
@@ -1016,8 +982,8 @@ export default class KeepNewProject extends View {
                           .w_full()
                           .flex_none()
                           .h(UI.listRowH)
-                          .px(8)
-                          .gap(6)
+                          .px(UI.inset)
+                          .gap(8)
                           .items_center()
                           .bg(on ? c.selected : "#00000000")
                           .hover((sh) => {
@@ -1026,14 +992,12 @@ export default class KeepNewProject extends View {
                           .child(
                             item.icon
                               ? div()
-                                  .w(16)
-                                  .h(16)
-                                  .bg(c.raised)
+                                  .size(16)
                                   .flex_none()
                                   .flex()
                                   .items_center()
                                   .justify_center()
-                                  .child(svg(I(item.icon)).w(11).h(11).text_color(c.accentText))
+                                  .child(svg(I(item.icon)).size(UI.icon).text_color(c.accentText))
                               : renderProjectIcon(item.name, {
                                   size: 16,
                                   c,
@@ -1121,12 +1085,12 @@ export default class KeepNewProject extends View {
               h_flex()
                 .flex_none()
                 .w_full()
-                .px(11)
+                .px(UI.inset)
                 .py(6)
-                .gap(6)
+                .gap(8)
                 .bg(c.errorSurface)
                 .items_center()
-                .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
+                .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.error))
                 .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
             )
           )
@@ -1135,23 +1099,9 @@ export default class KeepNewProject extends View {
               leftEl: zedInteractive(
                 h_flex()
                   .h_full()
-                  .gap(6)
+                  .gap(8)
                   .items_center()
-                  .hover((sh) => sh.bg(c.hover))
-                  .child(
-                    div()
-                      .w(14)
-                      .h(14)
-                      .rounded(0)
-                      .flex_none()
-                      .border_1()
-                      .border_color(this.openTabNow ? c.accent : c.borderStrong)
-                      .bg(this.openTabNow ? c.accent : "#00000000")
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accentFg)))
-                  )
+                  .child(zedCheckbox(c, { checked: this.openTabNow }))
                   .child(
                     div()
                       .text_size(UI.fsControl)
@@ -1176,16 +1126,16 @@ export default class KeepNewProject extends View {
                 id: "np-submit",
                 label: selectedAlreadyBound
                   ? t("projectHome.openTip")
-                  : this._submitting
+                  : this._submitting && activeItem?.kind === "clone"
                     ? t("newProject.cloning")
-                    : selectedWillMerge
-                      ? t("newProject.ctaLinkAdd")
-                      : `+ ${t("newProject.addBtn")}`,
-                kbd: noMatches || this._submitting ? null : "↵",
+                    : t(selectedWillMerge ? "newProject.ctaLinkAdd" : "newProject.addBtn"),
+                icon: selectedAlreadyBound ? null : "plus",
+                kbd: noMatches ? null : "↵",
                 variant: "primary",
                 flush: true,
                 minW: 64,
-                disabled: noMatches || this._submitting,
+                busy: this._submitting,
+                disabled: noMatches,
                 onClick: (_e, c2) => this.triggerSubmit(c2),
               }),
             })

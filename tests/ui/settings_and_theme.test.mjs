@@ -10,6 +10,32 @@ afterEach(() => {
 });
 
 describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetch", () => {
+  test("Storage draws a project with the same generated icon as the sidebar", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { folder } = drv.host.spaces[0];
+    drv.core.mutateState((d) => {
+      for (const [key, git] of Object.entries(d.gitCache)) {
+        if (key.endsWith(folder)) d.gitCache[key] = { ...git, repoIdentity: "github.com/acme/orders" };
+      }
+    });
+    const sigils = (node) => new Set(JSON.stringify(node).match(/sigil-\d+/g));
+    const sidebar = drv.mountView("keep-sidebar");
+    const settings = drv.mountView("keep-settings", { tab: "storage" });
+    try {
+      await drv.flushAsync();
+      const row = drv.findById(settings.view.render(settings.cx), "pc-proj-0").node;
+      assert.ok(drv.collectText(row).includes(folder), "the first row is the seeded project");
+      const [shown] = sigils(row);
+      assert.ok(shown, "the project has a generated icon");
+      assert.ok(sigils(sidebar.view.render(sidebar.cx)).has(shown), "the sidebar draws the same symbol");
+    } finally {
+      settings.view.close?.();
+      sidebar.view.close?.();
+    }
+  });
+
   test("3-(11): live multi-mod i18n ko <-> en <-> system switching", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -35,6 +61,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
 
       const setM = mountView("keep-settings");
       const sbM = mountView("keep-sidebar");
+      sbM.view.viewW = 420; // wide enough for the footer's mode names
       const hdM = mountView("keep-header");
       const shM = mountView("keep-side-head");
       const phM = mountView("keep-panel-head");
@@ -79,10 +106,10 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntKoM = mountView("keep-new-thread", { isScratch: true });
       const ntKo = textStr(ntKoM);
       assert.ok(
-        ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가...") && ntKo.includes("시작"),
+        ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가…") && ntKo.includes("시작"),
         "keep-new-thread launcher renders Korean"
       );
-      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)...");
+      assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)…");
       await flushAsync();
       assert.equal(
         sbM.view.search.placeholder,
@@ -98,7 +125,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       resetLayout({ panelTab: "details" });
       const dtKoTxt = textStr(dtM);
       assert.ok(
-        dtKoTxt.includes("스레드 상태") &&
+        dtKoTxt.includes("에이전트 및 작업 공간") &&
           !dtKoTxt.includes("상태 머신") &&
           !dtKoTxt.includes("상단 헤더에서 바로 제어"),
         "keep-details renders clean Korean without jargon or hint"
@@ -110,7 +137,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       host.rpcHandler = async (method) =>
         method === "fs.diff" ? { cwd: "/tmp/alpha", repoRoot: null, statusLines: [], diffLines: [] } : {};
       try {
-        assert.ok(textStr(dfM).includes("Diff 불러오는 중..."), "keep-diff renders Korean loading on Frame 0");
+        assert.ok(textStr(dfM).includes("Diff 불러오는 중…"), "keep-diff renders Korean loading on Frame 0");
         await flushAsync();
         assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
       } finally {
@@ -162,7 +189,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
 
       const snKo = textStr(snM);
-      assert.ok(snKo.includes("다시 알림 옵션 편집...") && snKo.includes("설정"), "keep-snooze renders Korean");
+      assert.ok(snKo.includes("다시 알림 옵션 편집…") && snKo.includes("설정"), "keep-snooze renders Korean");
       assert.ok(
         textStr(pfM).includes("프로젝트 필터") && textStr(pfM).includes("모든 프로젝트"),
         "keep-project-filter renders Korean"
@@ -205,9 +232,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
       const ntEn = textStr(ntEnM);
       await flushAsync();
       assert.equal(sbM.view.search.placeholder, "Search");
-      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)...");
+      assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)…");
       assert.ok(
-        ntEn.includes("No project") && ntEn.includes("Add new project...") && ntEn.includes("Start"),
+        ntEn.includes("No project") && ntEn.includes("Add new project…") && ntEn.includes("Start"),
         "keep-new-thread launcher renders English"
       );
       assert.ok(textStr(sbM).includes("Inbox"), "keep-sidebar renders cleanly after English InputState sync");
@@ -554,7 +581,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-jump-ov-snoozePresets"),
           "24 (R3-1): All scope shows jump pill on snoozeCard"
         );
-        clickElement(b1SnzView.render(b1SnzCx), "set-scope-local");
+        clickElement(b1SnzView.render(b1SnzCx), "set-scope-__local__");
         clickElement(b1SnzView.render(b1SnzCx), "set-scope-only-ov");
         assert.ok(
           collectIds(b1SnzView.render(b1SnzCx)).includes("set-lc-snooze-times"),
@@ -614,7 +641,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
           settleDaysBefore,
           "undo restores preset values that were not edited afterwards"
         );
-        clickElement(lcFixView.render(lcFixCx), "set-scope-local");
+        clickElement(lcFixView.render(lcFixCx), "set-scope-__local__");
         clickElement(lcFixView.render(lcFixCx), "set-scope-only-ov");
         lcFixView._lcSel = "snztimes";
         assert.equal(
@@ -675,7 +702,9 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         const t2A = b2View.render(b2Cx);
         const ids2A = collectIds(t2A);
         assert.ok(
-          ids2A.includes("set-scope-all") && ids2A.includes("set-scope-local") && ids2A.includes("set-scope-gpu-box"),
+          ids2A.includes("set-scope-__all__") &&
+            ids2A.includes("set-scope-__local__") &&
+            ids2A.includes("set-scope-gpu-box"),
           "24: 2-host shows inline All | Local | @gpu-box scope chips"
         );
         clickElement(t2A, "set-mem-grace-plus");
@@ -685,7 +714,7 @@ describe("Settings Bento, Scope B, i18n, debounced edits & FolderBrowser prefetc
         clickElement(b2View.render(b2Cx), "set-mem-grace-plus");
         assert.equal(core.hasScopeOverride("gpu-box", "unloadGraceSeconds"), true);
 
-        clickElement(b2View.render(b2Cx), "set-scope-all");
+        clickElement(b2View.render(b2Cx), "set-scope-__all__");
         const allJumpTree = b2View.render(b2Cx);
         assert.ok(
           collectIds(allJumpTree).includes("set-jump-ov-unloadGraceSeconds"),

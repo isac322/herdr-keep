@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, nodeTag } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, nodeTag, nodeTooltip } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -54,7 +54,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       const { view: sbView, cx: sbCx } = mountView("keep-statusbar");
       const sbTxt = collectText(sbView.render(sbCx)).join(" ");
       assert.ok(
-        sbTxt.includes("Pending Approval"),
+        sbTxt.includes(core.t("badge.pendingApproval")),
         `F-10: Settled statusbar notice renders live status suffix (got: ${sbTxt})`
       );
       sbView.close?.();
@@ -612,13 +612,13 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           let txt = question.read();
           assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
           assert.ok(
-            txt.includes("Has a question") && txt.includes("alpha"),
+            txt.includes("Needs input") && txt.includes("alpha"),
             `question toast shows status and project: ${txt}`
           );
           assert.ok(!txt.includes("needs you"), "question toast drops the program-name title");
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "working" } : tm));
           assert.ok(
-            question.read().includes("Has a question"),
+            question.read().includes("Needs input"),
             "a settled alert keeps its status after the agent moves on"
           );
           question.view.close?.();
@@ -628,7 +628,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           const early = toastText(alert("term1", "error", "Claude Code needs you"));
           assert.ok(early.read().includes("Needs approval"), "an unconfirmed blocked alert reads as approval");
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
-          assert.ok(early.read().includes("Has a question"), "the toast picks up the question once the record arrives");
+          assert.ok(early.read().includes("Needs input"), "the toast picks up the question once the record arrives");
           early.view.close?.();
 
           host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "error" } : tm));
@@ -639,7 +639,10 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           host.terminals = savedTerms;
           const done = toastText(alert("term1", "info", "Claude Code finished"));
           txt = done.read();
-          assert.ok(txt.includes("Done") && txt.includes("Active Thread"), `finished alert names the session: ${txt}`);
+          assert.ok(
+            txt.includes("Completed") && txt.includes("Active Thread"),
+            `finished alert names the session: ${txt}`
+          );
           done.view.close?.();
 
           const unknown = toastText(alert("term-gone", "error", "Claude Code needs you"));
@@ -678,10 +681,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             ...savedTerms,
             { address: "child-1", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
           ];
-          assert.ok(
-            sub.read().includes("Sub-agent has a question"),
-            "a sub-agent toast picks up the reported question"
-          );
+          assert.ok(sub.read().includes("Sub-agent needs input"), "a sub-agent toast picks up the reported question");
           host.terminals = savedTerms;
           sub.view.close?.();
 
@@ -1000,7 +1000,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
           host.terminals = savedTermsForChild;
           assert.equal(host.notifications.length, 2, "a different blocked child is news");
           assert.ok(
-            host.notifications[1].body.startsWith("Sub-agent has a question · "),
+            host.notifications[1].body.startsWith("Sub-agent needs input · "),
             `child question notice: ${host.notifications[1].body}`
           );
           assert.equal(host.notifications[1].keep.status, "input");
@@ -1220,7 +1220,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
               "worker-codex · Parent Alpha",
               "QA-01: notification title names sub-agent and parent"
             );
-            assert.equal(localNote.body, "Sub-agent has a question · alpha");
+            assert.equal(localNote.body, "Sub-agent needs input · alpha");
             assert.equal(localNote.keep.childName, "worker-codex");
             assert.equal(localNote.keep.childAgent, "codex");
 
@@ -1233,7 +1233,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
               `QA-01 text: ${localTxt}`
             );
             assert.ok(
-              localTxt.includes("Sub-agent has a question") && localTxt.includes("alpha"),
+              localTxt.includes("Sub-agent needs input") && localTxt.includes("alpha"),
               `QA-01 body: ${localTxt}`
             );
             assert.ok(
@@ -1322,7 +1322,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             assert.equal(host.notifications.length, 2);
             const peerNote = host.notifications[1];
             assert.equal(peerNote.title, "peer-worker · Peer Parent");
-            assert.equal(peerNote.body, "Sub-agent has a question · alpha · peer");
+            assert.equal(peerNote.body, "Sub-agent needs input · alpha · peer");
             const peerQa = mountView("keep-toast", { overlay: "ov-qa02", ...JSON.parse(JSON.stringify(peerNote)) });
             const peerTree = peerQa.view.render(peerQa.cx);
             assert.ok(collectIconSrcs(peerTree).some((s) => s.includes("harness-codex")));
@@ -1434,7 +1434,7 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
             assert.ok(
               upgradedTxt.includes("oh-my-pi") &&
                 upgradedTxt.includes("Parent Alpha") &&
-                upgradedTxt.includes("Sub-agent has a question"),
+                upgradedTxt.includes("Sub-agent needs input"),
               `QA-05 upgraded toast: ${upgradedTxt}`
             );
             assert.ok(collectIconSrcs(upgradedTree).some((s) => s.includes("harness-omp.png")));
@@ -3347,6 +3347,54 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
       }
     }
   });
+  test("1E-d: a dialog whose init was interrupted does not leave later ones on a dead connection", async () => {
+    const drv = createUiDriver();
+    activeDrv = drv;
+    const { host, makeCx, uiMod, core, flushAsync } = drv;
+    drv.seedWorkspace();
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient();
+    let connections = 0;
+    host.helloOverride = (msg) => {
+      connections++;
+      return {
+        type: "welcome",
+        id: msg.id,
+        ok: true,
+        negotiated_schema: msg.client?.schema_version ?? 3,
+        server_schema_range: { min: 3, max: 3 },
+        server_version: "0.7.1",
+        local_core_id: "local-1",
+        session: "default",
+      };
+    };
+    host.rpcHandler = async () => ({ lines: ["ok"], capturedAt: 1 });
+    host.wsMockActive = true;
+    const open = (overlay) =>
+      uiMod.createViewScope({ _closed: false }, makeCx(), { modName: "keep-new-thread", overlay });
+    const request = async () => assert.deepEqual([...(await core.fetchSessionPreview("tb1")).lines], ["ok"]);
+
+    // The host stops this one inside init and never calls close().
+    const interrupted = open("ov-interrupted");
+    try {
+      const second = open("ov-second");
+      await request();
+      assert.equal(connections, 1);
+      second.close();
+      await flushAsync();
+      // The host drops a closed dialog's socket reads, so the next dialog needs its own connection.
+      const third = open("ov-third");
+      await request();
+      assert.equal(connections, 2, "the next dialog opens a new connection");
+      third.close();
+      await flushAsync();
+    } finally {
+      interrupted.close();
+      await core.releaseTransientRpcClient();
+      host.wsMockActive = false;
+      host.helloOverride = null;
+    }
+  });
   test("27: 4-Surface Session SSOT v3 UI/UX contract (header, dormant, details, context-menu, banner, sidebar)", async () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -3408,11 +3456,11 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         const hd27 = mountView("keep-header");
         views27.push(hd27.view);
         const hdTreeDormantWoke = hd27.view.render(hd27.cx);
-        const dormantPillTxt = collectText(findById(hdTreeDormantWoke, "hdr-status-pill")?.node).join(" ");
-        assert.equal(
-          dormantPillTxt,
-          core.t("badge.sleeping"),
-          "27a: keep-header shows process Sleeping pill (never Woke) when unloaded+woke"
+        const threadTabTip = (tree) => nodeTooltip(findById(tree, "hdr-thread-title-btn").node);
+        assert.equal(findById(hdTreeDormantWoke, "hdr-status-pill").node, null, "27a: Sleeping needs no pill");
+        assert.ok(
+          threadTabTip(hdTreeDormantWoke).startsWith(core.t("badge.sleeping")),
+          "27a: the thread tab's tooltip names Sleeping (never Woke) when unloaded+woke"
         );
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, { residency: "live" });
@@ -3425,10 +3473,11 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, { ownActivity: "working", isWorkingEffective: true });
         });
-        assert.equal(
-          collectText(findById(hd27.view.render(hd27.cx), "hdr-status-pill")?.node).join(" "),
-          core.t("badge.working"),
-          "27a: keep-header shows Working pill (ignoring wake) while working"
+        const hdTreeWorking = hd27.view.render(hd27.cx);
+        assert.equal(findById(hdTreeWorking, "hdr-status-pill").node, null, "27a: Working needs no pill");
+        assert.ok(
+          threadTabTip(hdTreeWorking).startsWith(core.t("badge.working")),
+          "27a: the thread tab's tooltip names Working (ignoring wake) while working"
         );
         core.mutateState((d) => {
           d.sessions.tb1 = patchSessionView(d.sessions.tb1, {
@@ -3457,7 +3506,6 @@ describe("Session SSOT v3, Toasts, Focus Retention, Lifecycle Delegation & Await
         });
         assert.ok(foundBlockedBell, "27b: keep-dormant strip renders bell icon with c.blocked");
         assert.ok(dmTxt.includes(core.t("dormant.statusWoke")), "27b: keep-dormant renders dormant.statusWoke");
-        assert.ok(dmTxt.includes(core.t("dormant.stripWoke")), "27b: keep-dormant renders dormant.stripWoke");
         const dmPrimaryTxt = collectText(findById(dmTree, "dormant-resume-primary")?.node).join(" ");
         assert.ok(
           dmPrimaryTxt.includes(core.t("dormant.resumeSession")),

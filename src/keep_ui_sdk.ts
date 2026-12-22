@@ -122,7 +122,8 @@ export function definePrimitive<
           component: spec.name,
           ...desc,
           actions: spec.actions(props, state),
-          primitive: instance,
+          // `this`, not a closure over `instance`: a cycle per control per frame makes the GC pause inside renders.
+          primitive: this,
         };
       },
     };

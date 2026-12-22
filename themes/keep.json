@@ -26,13 +26,13 @@
     "chrome": "#0e1016",
     "surface": "#08090b",
     "popover": "#141821",
-    "raised": "#1a202d",
-    "hover": "#212838",
-    "selected": "#24314a",
+    "raised": "#1f2634",
+    "hover": "#252d3c",
+    "selected": "#223355",
     "border": "#1c212c",
-    "input": "#1a202d",
+    "input": "#1f2634",
     "foreground": "#f3f4f6",
-    "muted": "#9ca3af",
+    "muted": "#b6bdc9",
     "dim": "#9aa3b2",
     "accent": "#2563eb",
     "accent_text": "#60a5fa",
@@ -44,6 +44,6 @@
     "blocked": "#f59e0b",
     "done": "#34d399",
     "idle": "#9aa3b2",
-    "unknown": "#9ca3af"
+    "unknown": "#b6bdc9"
   }
 }

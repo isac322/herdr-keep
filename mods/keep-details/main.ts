@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, checking, setShared } from "herdr";
@@ -6,7 +6,6 @@ import { FILE_LINK_REQUEST_KEY, panelRequest } from "../../src/keep_links.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
-  I,
   UI,
   getState,
   getSettings,
@@ -34,12 +33,14 @@ import {
   openExternalUrl,
   openLocalFolder,
   showToast,
+  openSettingsDialog,
+  machineTone,
   zedBtn,
   zedIconBtn,
-  zedPill,
+  zedEmpty,
+  zedSectionHead,
   flexTruncateText,
   createViewScope,
-  zedDisclosureHeader,
   zedDisclosureBody,
   zedScrollRegion,
   setQaScopeMeta,
@@ -52,6 +53,9 @@ import {
   measureHeight,
   measuredHeight,
 } from "../../src/keep_core.ts";
+
+/** Width of the label column; every value starts right after it. */
+const LABEL_W = 104;
 
 export default class KeepDetails extends View {
   _scope!: ViewScope | null;
@@ -112,37 +116,16 @@ export default class KeepDetails extends View {
       ) ?? null;
   }
 
-  sectionHead(c: ThemePalette, key: "state" | "workspace", label: string, _borderTop: boolean): Element {
-    const col = Boolean(this.collapsed[key]);
-    const headId = `dt-hdr-${key}`;
-    return zedDisclosureHeader(
-      h_flex()
-        .flex_none()
-        .w_full()
-        .h(32)
-        .px(12)
-        .bg(c.raised)
-        .items_center()
-        .justify_between()
-        .hover((sh) => sh.bg(c.hover))
-        .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
-        .child(
-          svg(I(col ? "chevron-right" : "chevron-down"))
-            .w(13)
-            .h(13)
-            .flex_none()
-            .text_color(c.dim)
-        ),
-      {
-        id: headId,
-        label,
-        expanded: !col,
-        onToggle: (c2) => {
-          this.collapsed[key] = !this.collapsed[key];
-          c2?.notify?.();
-        },
-      }
-    );
+  sectionHead(c: ThemePalette, key: "state" | "workspace", label: string): Element {
+    return zedSectionHead(c, {
+      id: `dt-hdr-${key}`,
+      label,
+      expanded: !this.collapsed[key],
+      onToggle: (c2) => {
+        this.collapsed[key] = !this.collapsed[key];
+        c2?.notify?.();
+      },
+    });
   }
 
   kv(
@@ -157,24 +140,20 @@ export default class KeepDetails extends View {
   ): Element {
     return h_flex()
       .w_full()
-      .h(UI.rowH)
-      .px(12)
+      .h(UI.listRowH)
+      .px(UI.inset)
       .bg(alt ? c.rowAlt : "#00000000")
       .items_center()
-      .justify_between()
-      .gap(12)
-      .child(div().text_size(UI.fsSub).text_color(c.dim).flex_none().child(k))
       .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .justify_end()
-          .items_center()
-          .gap(6)
-          .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg, align: "right", flex: false }))
-          .when(Boolean(actions), (el) =>
-            actions ? el.child(h_flex().flex_none().items_center().gap(4).child(actions)) : el
-          )
+        div()
+          .w(LABEL_W)
+          .flex_none()
+          .pr(8)
+          .child(flexTruncateText(k, { size: UI.fsSub, color: c.dim, flex: false }))
+      )
+      .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg }))
+      .when(Boolean(actions), (el) =>
+        actions ? el.child(h_flex().flex_none().pl(8).items_center().child(actions)) : el
       );
   }
 
@@ -214,13 +193,9 @@ export default class KeepDetails extends View {
 
     if (!sp || !tab) {
       return v_flex()
-        .id("dt-empty")
         .size_full()
         .bg(c.chrome)
-        .p(16)
-        .gap(8)
-        .child(svg(I("info")).w(16).h(16).flex_none().text_color(c.dim))
-        .child(div().text_size(UI.fsControl).text_color(c.dim).child(t("details.empty")));
+        .child(zedEmpty(c, { id: "dt-empty", title: t("details.empty") }));
     }
     const tabPanes = panes().filter((p) => p.tab === tab.id);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
@@ -317,7 +292,6 @@ export default class KeepDetails extends View {
         t("details.memory"),
         info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }),
         {
-          valColor: info.isUnloaded ? c.done : c.working,
           alt,
           actions: zedBtn(c, {
             id: "dt-mem",
@@ -338,9 +312,8 @@ export default class KeepDetails extends View {
     const wsRows: Array<(alt: boolean) => Element> = [];
     wsRows.push((alt) =>
       this.kv(c, t("details.machine"), formatHostLabel(effMachine), {
-        valColor: knownOffline ? c.blocked : effMachine ? c.accentText : c.fg,
+        valColor: knownOffline ? c[machineTone(effHealth)] : null,
         alt,
-        actions: knownOffline ? zedPill(c, { label: t("details.offlineNote"), size: "xs", tone: "blocked" }) : null,
       })
     );
     wsRows.push((alt) => this.kv(c, t("details.agent"), effAgentName, { alt }));
@@ -352,8 +325,7 @@ export default class KeepDetails extends View {
             id: "dt-copy-sid",
             icon: "copy",
             tip: t("dormant.copyId"),
-            size: 26,
-            iconSize: 14,
+            size: "sm",
             onClick: (_e, cx) => {
               copyToClipboard(sid, cx);
               showToast(t("common.copied"));
@@ -371,8 +343,7 @@ export default class KeepDetails extends View {
             id: "dt-browse-files",
             icon: "files",
             tip: t("details.browseFiles"),
-            size: 26,
-            iconSize: 14,
+            size: "sm",
             disabled: knownOffline,
             onClick: (_e, cx) => this.browseFiles(tab.id, effCwd, effMachine ?? null, cx),
           })
@@ -383,8 +354,7 @@ export default class KeepDetails extends View {
               id: "dt-open-ws",
               icon: "folder-open",
               tip: t("details.openFolder"),
-              size: 26,
-              iconSize: 14,
+              size: "sm",
               onClick: () => openLocalFolder(effCwd, effMachine ?? null),
             })
           )
@@ -394,8 +364,7 @@ export default class KeepDetails extends View {
             id: "dt-copy-ws",
             icon: "copy",
             tip: t("ctx.copyPath"),
-            size: 26,
-            iconSize: 14,
+            size: "sm",
             onClick: (_e, cx) => {
               copyToClipboard(effCwd, cx);
               showToast(t("toast.pathCopied"));
@@ -410,11 +379,12 @@ export default class KeepDetails extends View {
           (b) => (b.machine ?? null) === (effMachine ?? null) && b.folder === effCwd
         );
         wsRows.push((alt) =>
-          this.kv(c, t("details.projectHome"), uProj.name, {
+          this.kv(c, t("common.project"), uProj.name, {
             alt,
             actions: zedBtn(c, {
               id: "dt-open-ph",
-              label: t("details.projectHome"),
+              label: t("common.open"),
+              tooltip: t("projectHome.openTip"),
               icon: "home",
               size: "xs",
               onClick: () => openProjectHome(uProj.projectId, { bindingKey: activeBinding?.bindingKey }),
@@ -435,8 +405,7 @@ export default class KeepDetails extends View {
                 id: "dt-view-changes",
                 icon: "file-diff",
                 tip: t("details.viewChanges"),
-                size: 26,
-                iconSize: 14,
+                size: "sm",
                 onClick: (_e, cx) => openRightPanel("diff", cx),
               })
             )
@@ -445,8 +414,7 @@ export default class KeepDetails extends View {
                 id: "dt-copy-br",
                 icon: "copy",
                 tip: t("details.copyBranch"),
-                size: 26,
-                iconSize: 14,
+                size: "sm",
                 onClick: (_e, cx) => {
                   copyToClipboard(effBranch, cx);
                   showToast(t("common.copied"));
@@ -477,8 +445,7 @@ export default class KeepDetails extends View {
                 id: `dt-open-pr-${i}`,
                 icon: "external-link",
                 tip: t("details.openPr"),
-                size: 26,
-                iconSize: 14,
+                size: "sm",
                 onClick: (_e, cx) => openExternalUrl(url, cx),
               })
             : null,
@@ -502,8 +469,7 @@ export default class KeepDetails extends View {
                   id: "dt-open-pr",
                   icon: "external-link",
                   tip: t("details.openPr"),
-                  size: 26,
-                  iconSize: 14,
+                  size: "sm",
                   onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
                 })
               : null,
@@ -539,7 +505,7 @@ export default class KeepDetails extends View {
               .flex_none()
               .min_w(0)
               .h(40)
-              .px(12)
+              .px(UI.inset)
               .gap(8)
               .bg(c.chrome)
               .items_center()
@@ -547,7 +513,7 @@ export default class KeepDetails extends View {
                 renderHostPill(c, {
                   id: "dt-host-pill",
                   machine: effMachine,
-                  online: effHealth.online,
+                  health: effHealth,
                   showLocalIcon: true,
                 })
               )
@@ -559,6 +525,30 @@ export default class KeepDetails extends View {
                 })
               )
           )
+          .when(knownOffline, (el) =>
+            el.child(
+              h_flex()
+                .id("dt-offline-notice")
+                .flex_none()
+                .w_full()
+                .min_w(0)
+                .px(UI.inset)
+                .py(6)
+                .gap(8)
+                .bg(c.blockedSurface)
+                .items_center()
+                .justify_between()
+                .child(flexTruncateText(t("details.offlineNote"), { size: UI.fsSub, color: c.blocked }))
+                .child(
+                  zedBtn(c, {
+                    id: "dt-open-machines",
+                    label: t("projectHome.openMachines"),
+                    size: "xs",
+                    onClick: () => openSettingsDialog({ tab: "machines" }),
+                  })
+                )
+            )
+          )
           .child(
             zedScrollRegion(
               v_flex()
@@ -566,13 +556,13 @@ export default class KeepDetails extends View {
                 .min_h(0)
                 .overflow_y_scrollbar()
                 .gap(0)
-                .child(this.sectionHead(c, "state", t("details.stateMachine"), false))
+                .child(this.sectionHead(c, "state", t("details.stateMachine")))
                 .child(
                   v_flex()
                     .id("dt-sec-state")
                     .w_full()
                     .flex_none()
-                    .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.rowH) : 0)
+                    .h(stateOpen ? measuredHeight(this._sectionH, "state", renderedState.length * UI.listRowH) : 0)
                     .opacity(stateOpen ? 1 : 0)
                     .overflow_hidden()
                     .gap(0)
@@ -584,13 +574,13 @@ export default class KeepDetails extends View {
                       ).children(renderedState)
                     )
                 )
-                .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"), stateOpen))
+                .child(this.sectionHead(c, "workspace", t("details.agentWorkspace")))
                 .child(
                   v_flex()
                     .id("dt-sec-ws")
                     .w_full()
                     .flex_none()
-                    .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.rowH) : 0)
+                    .h(wsOpen ? measuredHeight(this._sectionH, "workspace", renderedWs.length * UI.listRowH) : 0)
                     .opacity(wsOpen ? 1 : 0)
                     .overflow_hidden()
                     .gap(0)

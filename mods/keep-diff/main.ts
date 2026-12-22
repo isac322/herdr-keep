@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import {
@@ -17,9 +17,9 @@ import {
 import type { FolderWatch, PaneInfo } from "herdr";
 import {
   C,
-  I,
   UI,
   hostCodeFont,
+  hostZoom,
   createViewScope,
   AsyncLoader,
   flexTruncateText,
@@ -45,7 +45,8 @@ import {
   zedBtn,
   zedIconBtn,
   t,
-  zedDisclosureHeader,
+  zedEmpty,
+  zedSectionHead,
   zedDisclosureBody,
   zedScrollRegion,
   zedVirtualList,
@@ -68,6 +69,26 @@ interface DiffLineItem {
   kind: string;
   text: string;
 }
+
+/** One drawn row of the patch. */
+interface PatchRow {
+  key: string;
+  label: string;
+  /** "d" file row, "h" file header detail (mode, rename, binary), otherwise the diff line's kind. */
+  kind: string;
+  /** Status letter of a file row. */
+  code: string;
+}
+
+interface Patch {
+  src: DiffLineItem[];
+  rows: PatchRow[];
+  /** Length of the longest row, in code-font cells. */
+  cells: number;
+}
+
+/** Characters in the hidden sample that measures one cell of the code font. */
+const CELL_SAMPLE = "0".repeat(40);
 
 /** One `git status --short` row, resolved to an absolute path. */
 interface ChangedFile {
@@ -132,6 +153,42 @@ function diffHeaderPath(text: string): string | null {
   return idx >= 0 ? rest.slice(idx + 3) : null;
 }
 
+/** The patch as it is drawn: one row per file in place of git's `diff`, `index`, `---` and `+++` lines. */
+function buildPatch(src: DiffLineItem[]): Patch {
+  const rows: PatchRow[] = [];
+  let cells = 0;
+  // Set between a file's `diff` line and its first hunk. Past it, `--- x` is a removed `-- x`.
+  let file: PatchRow | null = null;
+  for (const line of src) {
+    let label = line.text;
+    let kind = line.kind;
+    if (kind === "d") {
+      label = diffHeaderPath(label) ?? label;
+    } else if (kind === "@") {
+      file = null;
+    } else if (kind === " ") {
+      if (file) {
+        if (/^(index |--- |\+\+\+ )/.test(label)) continue;
+        if (label.startsWith("new file mode ")) file.code = "A";
+        else if (label.startsWith("deleted file mode ")) file.code = "D";
+        else if (label.startsWith("rename to ")) file.code = "R";
+        kind = "h";
+      } else if (label[0] === "+" || label[0] === "-") {
+        kind = label[0];
+      }
+    }
+    if (label.includes("\t")) label = label.replace(/\t/g, "    ");
+    const row = { key: String(rows.length), label, kind, code: "M" };
+    if (kind === "d") file = row;
+    rows.push(row);
+    // CJK glyphs take two cells; only a row that could be the longest is worth scanning for them.
+    if (label.length * 2 > cells) {
+      cells = Math.max(cells, label.length + (label.match(/[\u1100-\uffff]/g)?.length ?? 0));
+    }
+  }
+  return { src, rows, cells };
+}
+
 function statusColor(c: ThemePalette, code: string): Color {
   if (code.includes("D")) return c.error;
   if (code.includes("A") || code === "??") return c.done;
@@ -170,6 +227,10 @@ export default class KeepDiff extends View {
   /** Per-file slices of `lines`, rebuilt when a load replaces them. */
   _fileLines!: Map<string, DiffLineItem[]> | null;
   _fileLinesOf!: DiffLineItem[] | null;
+  /** The drawn patch, rebuilt when its source lines change. */
+  _patch!: Patch | null;
+  /** Width of one code-font cell in authored px; 0 until the first layout. */
+  _cellW!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx, { modName: "keep-diff" });
@@ -197,6 +258,8 @@ export default class KeepDiff extends View {
     this._lastFocusReqId = null;
     this._fileLines = null;
     this._fileLinesOf = null;
+    this._patch = null;
+    this._cellW = 0;
   }
 
   close(): void {
@@ -451,45 +514,25 @@ export default class KeepDiff extends View {
     this.resumePendingReload();
   }
 
-  sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
-    const col = Boolean(this.collapsed[key]);
-    return zedDisclosureHeader(
-      h_flex()
-        .flex_none()
-        .w_full()
-        .h(32)
-        .px(12)
-        .bg(c.raised)
-        .items_center()
-        .justify_between()
-        .hover((sh) => sh.bg(c.hover))
-        .child(
-          h_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(6)
-            .items_center()
-            .child(
-              svg(I(col ? "chevron-right" : "chevron-down"))
-                .w(13)
-                .h(13)
-                .flex_none()
-                .text_color(c.dim)
-            )
-            .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
-        )
-        .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(countText)),
-      {
-        id: `diff-hdr-${key}`,
-        label,
-        expanded: !col,
-        meta: { expanded: !col },
-        onToggle: (c2) => {
-          this.collapsed[key] = !this.collapsed[key];
-          c2?.notify?.();
-        },
-      }
-    );
+  sectionHead(c: ThemePalette, key: "files" | "diff", label: string, count: string | number): Element {
+    return zedSectionHead(c, {
+      id: `diff-hdr-${key}`,
+      label,
+      count,
+      expanded: !this.collapsed[key],
+      onToggle: (c2) => {
+        this.collapsed[key] = !this.collapsed[key];
+        c2?.notify?.();
+      },
+    });
+  }
+
+  /** Rows of `src` as drawn, kept between renders of the same lines. */
+  patchOf(src: DiffLineItem[]): Patch {
+    if (this._patch && this._patch.src === src) return this._patch;
+    const patch = buildPatch(src);
+    this._patch = patch;
+    return patch;
   }
 
   render(cx: Context): Element {
@@ -556,7 +599,10 @@ export default class KeepDiff extends View {
       const mHealth = getMachineHealth(this.machine);
       const panelOut = getPanelAnim() !== "open";
       const filesOpen = !this.collapsed.files;
-      const filesBodyH = Math.min(200, measuredHeight(this._filesBodyH, "files", this.statusLines.length * 28 + 8));
+      const filesBodyH = Math.min(
+        200,
+        measuredHeight(this._filesBodyH, "files", this.statusLines.length * UI.listRowH)
+      );
       const diffOpen = !this.collapsed.diff;
       const listCwd = this.cwd;
       const changed = listCwd
@@ -570,6 +616,9 @@ export default class KeepDiff extends View {
           ? focusPath.slice(this.repoRoot.replace(/\/+$/, "").length + 1)
           : focusPath || "");
       const shownLines = focusPath ? this.fileLines(focusPath) : this.lines;
+      const patch = this.patchOf(shownLines);
+      const cellW = this._cellW || cf.size * 0.6;
+      const patchW = Math.ceil(patch.cells * cellW) + UI.inset * 2 + UI.icon + 8;
       const busy = Boolean(this._loader.loading);
       const hasTarget = Boolean(targetLocKey);
       const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
@@ -607,7 +656,7 @@ export default class KeepDiff extends View {
                 .flex_none()
                 .min_w(0)
                 .h(40)
-                .px(12)
+                .px(UI.inset)
                 .bg(c.chrome)
                 .items_center()
                 .justify_between()
@@ -625,7 +674,7 @@ export default class KeepDiff extends View {
                         renderHostPill(c, {
                           id: "diff-host-pill",
                           machine: this.machine,
-                          online: mHealth.online,
+                          health: mHealth,
                           showLocalIcon: true,
                         })
                       )
@@ -645,8 +694,6 @@ export default class KeepDiff extends View {
                     tip: this.machine
                       ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
                       : t("diff.refreshTip"),
-                    size: 28,
-                    iconSize: 14,
                     onClick: () => {
                       this._scope?.spawn((c3) => this.refresh(c3));
                     },
@@ -672,10 +719,11 @@ export default class KeepDiff extends View {
               el.child(
                 h_flex()
                   .id("diff-offline-notice")
+                  .flex_none()
                   .w_full()
                   .min_w(0)
-                  .px(14)
-                  .py(8)
+                  .px(UI.inset)
+                  .py(6)
                   .gap(8)
                   .bg(c.blockedSurface)
                   .items_center()
@@ -699,10 +747,11 @@ export default class KeepDiff extends View {
             .when(showError, (el) =>
               el.child(
                 h_flex()
+                  .flex_none()
                   .w_full()
                   .min_w(0)
-                  .px(14)
-                  .py(8)
+                  .px(UI.inset)
+                  .py(6)
                   .gap(8)
                   .bg(c.errorSurface)
                   .items_center()
@@ -721,24 +770,23 @@ export default class KeepDiff extends View {
             .when(showTruncated, (el) =>
               el.child(
                 div()
+                  .flex_none()
                   .w_full()
                   .min_w(0)
-                  .px(14)
+                  .px(UI.inset)
                   .py(6)
                   .bg(c.blockedSurface)
-                  .text_size(UI.fsMeta)
+                  .text_size(UI.fsSub)
                   .text_color(c.blocked)
                   .child(t("diff.truncatedNotice"))
               )
             )
-            .when(showLoading, (el) =>
-              el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.loading")))
-            )
+            .when(showLoading, (el) => el.child(zedEmpty(c, { id: "diff-loading", title: t("diff.loading") })))
             .when(showClean, (el) =>
-              el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
+              el.child(zedEmpty(c, { id: "diff-clean", title: t("diff.clean"), hint: t("diff.cleanHint") }))
             )
             .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
-              el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
+              el.child(this.sectionHead(c, "files", t("diff.changedFiles"), this.statusLines.length)).child(
                 zedScrollRegion(
                   v_flex()
                     .w_full()
@@ -752,7 +800,7 @@ export default class KeepDiff extends View {
                     .when(filesOpen, (e2) =>
                       zedDisclosureBody(filesOpen, () =>
                         e2.child(
-                          measureHeight(v_flex().w_full().flex_none().py(4).gap(0), this._filesBodyH, "files", () =>
+                          measureHeight(v_flex().w_full().flex_none().gap(0), this._filesBodyH, "files", () =>
                             Boolean(this._closed)
                           ).children(
                             changed.map((f, idx) => {
@@ -762,9 +810,10 @@ export default class KeepDiff extends View {
                               const row = zedListRow(
                                 h_flex()
                                   .id(rowId)
+                                  .relative()
                                   .w_full()
-                                  .h(28)
-                                  .pr(8)
+                                  .h(UI.listRowH)
+                                  .px(UI.inset)
                                   .gap(8)
                                   .bg(on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                                   .hover((sh) => sh.bg(on ? c.selected : c.hover))
@@ -776,17 +825,20 @@ export default class KeepDiff extends View {
                                   .child(
                                     div()
                                       .id(`${rowId}-rail`)
+                                      .absolute()
+                                      .left(0)
+                                      .top(0)
                                       .w(3)
                                       .h_full()
-                                      .flex_none()
                                       .bg(c.selRail)
                                       .opacity(on ? 1 : 0)
                                       .transition("opacity", { duration: 150, easing: "ease-out" })
                                   )
                                   .child(
                                     div()
-                                      .w(20)
+                                      .w(UI.icon)
                                       .flex_none()
+                                      .whitespace_nowrap()
                                       .text_size(UI.fsMeta)
                                       .font_medium()
                                       .text_color(statusColor(c, f.code))
@@ -794,7 +846,7 @@ export default class KeepDiff extends View {
                                   )
                                   .child(
                                     flexTruncateText(f.rel, {
-                                      size: UI.fsSub,
+                                      size: UI.fsControl,
                                       color: on ? c.fg : f.deleted ? c.dim : c.muted,
                                     })
                                   ),
@@ -820,8 +872,7 @@ export default class KeepDiff extends View {
                                           id: `${rowId}-open`,
                                           icon: "arrow-up-right",
                                           tip: t("files.openInStage"),
-                                          size: 22,
-                                          iconSize: 13,
+                                          size: "sm",
                                           quiet: true,
                                           onClick: (_e, c2) => this.openChangedFile(f, c2),
                                         })
@@ -832,8 +883,7 @@ export default class KeepDiff extends View {
                                         id: `${rowId}-reveal`,
                                         icon: "folder-open",
                                         tip: t("diff.showInFiles"),
-                                        size: 22,
-                                        iconSize: 13,
+                                        size: "sm",
                                         quiet: true,
                                         onClick: (_e, c2) => this.showInFiles(f, c2),
                                       })
@@ -858,7 +908,7 @@ export default class KeepDiff extends View {
                     c,
                     "diff",
                     focusPath ? basenameOfPath(focusPath) || focusRel : t("diff.unifiedDiff"),
-                    t("diff.linesCount", { n: shownLines.length })
+                    t("diff.linesCount", { n: patch.rows.length })
                   )
                 )
                 .when(diffOpen && Boolean(focusPath), (e2) =>
@@ -868,8 +918,8 @@ export default class KeepDiff extends View {
                       .flex_none()
                       .w_full()
                       .min_w(0)
-                      .h(32)
-                      .px(12)
+                      .h(UI.listRowH)
+                      .px(UI.inset)
                       .gap(8)
                       .bg(c.chrome)
                       .items_center()
@@ -882,22 +932,15 @@ export default class KeepDiff extends View {
                           onClick: (_e, c2) => this.setFocus(null, c2),
                         })
                       )
-                      .child(flexTruncateText(focusRel, { size: UI.fsMeta, color: c.dim }))
+                      .child(flexTruncateText(focusRel, { size: UI.fsSub, color: c.muted }))
                   )
                 )
-                .when(diffOpen && Boolean(focusPath) && shownLines.length === 0, (e2) =>
+                .when(diffOpen && Boolean(focusPath) && patch.rows.length === 0, (e2) =>
                   e2.child(
-                    div()
-                      .id("diff-focus-empty")
-                      .min_w(0)
-                      .px(16)
-                      .py(16)
-                      .text_size(UI.fsControl)
-                      .text_color(c.dim)
-                      .child(t("diff.noFileDiff"))
+                    zedEmpty(c, { id: "diff-focus-empty", title: t("diff.noFileDiff"), hint: t("diff.noFileDiffHint") })
                   )
                 )
-                .when(diffOpen && shownLines.length > 0, (e2) =>
+                .when(diffOpen && patch.rows.length > 0, (e2) =>
                   e2.child(
                     div()
                       .relative()
@@ -905,38 +948,84 @@ export default class KeepDiff extends View {
                       .min_h(0)
                       .w_full()
                       .bg(c.codeBg)
+                      .overflow_hidden()
+                      .child(
+                        div()
+                          .id("diff-cell-sample")
+                          .absolute()
+                          .left(0)
+                          .top(0)
+                          .opacity(0)
+                          .whitespace_nowrap()
+                          .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
+                          .text_size(cf.size)
+                          .on_size_change((sz, c2) => {
+                            if (this._closed || !sz || sz.width <= 0) return;
+                            const w = sz.width / hostZoom() / CELL_SAMPLE.length;
+                            if (Math.abs(w - this._cellW) < 0.01) return;
+                            this._cellW = w;
+                            c2?.notify?.();
+                          })
+                          .child(CELL_SAMPLE)
+                      )
                       .child(
                         zedVirtualList({
                           // Each file keeps its own scroll spot, and All changes returns to where it was.
                           id: focusPath ? `keep-diff-patch:${focusPath}` : "keep-diff-patch",
-                          itemCount: shownLines.length,
+                          itemCount: patch.rows.length,
                           rowHeight: lineH,
-                          keyFn: (i) => String(i),
-                          items: shownLines.map((l, i) => ({ key: String(i), label: l.text })),
+                          keyFn: (i) => patch.rows[i]?.key ?? String(i),
+                          items: patch.rows,
                           scrollbar: true,
+                          scrollX: true,
                           renderRange: (range) =>
-                            shownLines.slice(range.start, range.end).map((item) => {
+                            patch.rows.slice(range.start, range.end).map((item) => {
+                              // Every row is as wide as the longest one, so the tints reach its end.
+                              const row = h_flex()
+                                .flex_none()
+                                .w(patchW)
+                                .min_w_full()
+                                .h(lineH)
+                                .px(UI.inset)
+                                .items_center()
+                                .whitespace_nowrap();
+                              if (item.kind === "d") {
+                                return row
+                                  .gap(8)
+                                  .bg(c.raised)
+                                  .child(
+                                    div()
+                                      .w(UI.icon)
+                                      .flex_none()
+                                      .text_size(UI.fsMeta)
+                                      .font_medium()
+                                      .text_color(statusColor(c, item.code))
+                                      .child(item.code)
+                                  )
+                                  .child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(UI.fsControl)
+                                      .font_medium()
+                                      .text_color(c.fg)
+                                      .child(item.label)
+                                  );
+                              }
                               let fg = c.muted;
                               if (item.kind === "+") fg = c.done;
                               else if (item.kind === "-") fg = c.error;
                               else if (item.kind === "@") fg = c.working;
-                              else if (item.kind === "d") fg = c.fg;
-                              return h_flex()
-                                .w_full()
-                                .h(lineH)
-                                .px(14)
-                                .items_center()
-                                .min_w(0)
-                                .overflow_hidden()
+                              else if (item.kind === "h") fg = c.dim;
+                              return row
+                                .when(item.kind === "+", (el) => el.bg(c.doneSurface))
+                                .when(item.kind === "-", (el) => el.bg(c.errorSurface))
                                 .child(
-                                  flexTruncateText(item.text, {
-                                    childEl: div()
-                                      .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
-                                      .text_size(cf.size)
-                                      .text_color(fg)
-                                      .truncate()
-                                      .child(item.text),
-                                  })
+                                  div()
+                                    .flex_none()
+                                    .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
+                                    .text_size(cf.size)
+                                    .text_color(fg)
+                                    .child(item.label)
                                 );
                             }),
                         })

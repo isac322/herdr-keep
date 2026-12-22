@@ -40,15 +40,22 @@ import {
   expandMachinePath,
   openNewProjectDialog,
   locKey,
-  hostZoom,
+  shellAgentDef,
+  agentMenuKeys,
+  renderAgentMenu,
+  launchDialogHeight,
+  listCursorIndex,
   measureHeight,
   measuredHeight,
   isMacPlatform,
   formatStroke,
   zedIconBtn,
   zedBtn,
-  zedInputBar,
+  zedSearchBar,
   zedInputField,
+  zedMenuRow,
+  zedMenuList,
+  zedEmpty,
   zedPill,
   zedKbd,
   zedFloatCard,
@@ -78,7 +85,6 @@ import {
 } from "../../src/keep_core.ts";
 import type {
   AgentDef,
-  Color,
   KeepCx,
   NormalizedKey,
   ProjectMeta,
@@ -93,7 +99,7 @@ const QUICK_AGENT_LIMIT = 3;
 const QUICK_CHIP_MIN_W = 30;
 const QUICK_CHIP_MAX_W = 132;
 /** Launch card height bounds; the card sizes to the project count once per opening. */
-const LAUNCH_MIN_H = 400;
+const LAUNCH_MIN_H = 320;
 const LAUNCH_MAX_H = 640;
 /** Band pickers never show fewer rows than this before scrolling, nor more than the max. */
 const PICK_MIN_ROWS = 3;
@@ -109,16 +115,6 @@ type HostOption = {
   selected: boolean;
   pick: (cx: KeepCx) => void;
 };
-
-/** Next cursor index for a list navigation key, or null when `key` does not navigate. */
-function navIndex(key: string, cur: number, len: number): number | null {
-  if (key === "home") return 0;
-  if (key === "end") return len - 1;
-  const dir = key === "down" || key === "arrowdown" ? 1 : key === "up" || key === "arrowup" ? -1 : 0;
-  if (!dir) return null;
-  if (cur < 0 || cur >= len) return dir > 0 ? 0 : len - 1;
-  return (cur + dir + len) % len;
-}
 
 type NewThreadTargetItem = ProjectMeta & {
   key: string;
@@ -802,7 +798,7 @@ export default class KeepNewThread extends View {
    */
   private pickRows(): number {
     const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
-    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgFootH - UI.listRowH - 16;
+    const room = bodyH - UI.dlgHeadH - 2 * UI.dlgFootH - UI.inputH - 16;
     return Math.max(PICK_MIN_ROWS, Math.min(PICK_MAX_ROWS, Math.floor(room / UI.listRowH)));
   }
 
@@ -835,7 +831,7 @@ export default class KeepNewThread extends View {
       return true;
     }
     if (key === "tab") return true;
-    const next = p.count > 0 ? navIndex(key, p.cursor, p.count) : null;
+    const next = listCursorIndex(key, p.cursor, p.count);
     if (next == null) return key === "down" || key === "arrowdown" || key === "up" || key === "arrowup";
     p.move(next);
     p.scroll?.scroll_to_item(next);
@@ -856,7 +852,7 @@ export default class KeepNewThread extends View {
     }: { maxRows: number; scrollId: string; scroll: ScrollHandle | null; empty: string; more?: boolean }
   ): Element {
     if (rows.length === 0) {
-      return div().px(8).h(UI.listRowH).flex().items_center().text_size(UI.fsMeta).text_color(c.dim).child(empty);
+      return h_flex().px(UI.inset).h(UI.listRowH).items_center().text_size(UI.fsSub).text_color(c.muted).child(empty);
     }
     if (rows.length <= maxRows) return v_flex().w_full().children(rows);
     const list = zedScrollRegion(
@@ -877,66 +873,12 @@ export default class KeepNewThread extends View {
       .child(
         h_flex()
           .h(UI.listRowH)
-          .px(8)
+          .px(UI.inset)
           .items_center()
-          .text_size(UI.fsMeta)
+          .text_size(UI.fsSub)
           .text_color(c.muted)
           .child(t("newThread.narrowBranches", { n: BRANCH_RESULTS }))
       );
-  }
-
-  /** One picker row: highlighted cursor, check on the current value, optional trailing note. */
-  private pickRow(
-    c: ThemePalette,
-    {
-      id,
-      label,
-      hot,
-      selected,
-      color = null,
-      note = null,
-      onClick,
-    }: {
-      id: string;
-      label: string;
-      hot: boolean;
-      selected: boolean;
-      color?: Color | null;
-      note?: string | null;
-      onClick: (ev: any, cx: Context) => void;
-    }
-  ): Element {
-    return zedListRow(
-      h_flex()
-        .w_full()
-        .flex_none()
-        .h(UI.listRowH)
-        .px(8)
-        .gap(6)
-        .bg(hot ? c.selected : "#00000000")
-        .items_center()
-        .justify_between()
-        .hover((sh) => {
-          if (!hot) sh.bg(c.hover);
-        })
-        .child(
-          flexTruncateText(label, {
-            size: UI.fsControl,
-            weight: selected ? "medium" : null,
-            color: color || (hot || selected ? c.fg : c.muted),
-          })
-        )
-        .when(Boolean(note), (e3) =>
-          e3.child(div().flex_none().text_size(UI.fsMeta).text_color(c.blocked).child(note!))
-        )
-        .when(selected, (e3) => e3.child(svg(I("check")).w(12).h(12).flex_none().text_color(c.accentText))),
-      { id, label, selected, onClick }
-    );
-  }
-
-  /** Filter header shared by the host and base pickers. */
-  private pickFilter(c: ThemePalette, cx: Context, input: InputState, id: string): Element {
-    return zedInputBar(c, { id, input, cx, h: UI.listRowH, flush: true, placeholderIcon: "search" });
   }
 
   private currentItem(): NewThreadTargetItem | null {
@@ -1193,12 +1135,7 @@ export default class KeepNewThread extends View {
 
   private agentKey(key: string, shift: boolean, cx: Context): void {
     const { pinned, more } = this.getLauncherAgentBuckets();
-    const rows = pinned.map((a) => a.id);
-    if (more.length) {
-      rows.push("more");
-      if (this.showMoreAgents) rows.push(...more.map((a) => a.id));
-    }
-    rows.push("shell");
+    const rows = agentMenuKeys({ pinned, more }, this.showMoreAgents);
     const current = Math.max(0, rows.indexOf(this.agentCursor));
     if (key === "escape") {
       this.closeAgents(cx);
@@ -1357,18 +1294,8 @@ export default class KeepNewThread extends View {
       // Content need (every project row plus "Add project") is frozen per opening so filtering never
       // moves Start. The window cap is re-read each frame: at least LAUNCH_MIN_H, at most 75% of the
       // window, never past its edge, so a resize with the launcher open refits it.
-      this.launchNeed ||= UI.dlgHeadH + 1 + 2 * UI.dlgFootH + 8 + (filtered.length + 1) * UI.btnSmH;
-      {
-        // Window viewport in window pixels (same source as keep-settings' settingsViewport).
-        const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
-        const winH = Number(host.window?.viewport_size?.()?.height || 0) / hostZoom();
-        const need = this.launchNeed;
-        const h =
-          winH > 0
-            ? Math.min(Math.max(LAUNCH_MIN_H, Math.min(need, winH * 0.75)), winH - 48)
-            : Math.min(LAUNCH_MAX_H, Math.max(LAUNCH_MIN_H, need));
-        this.launchHeight = Math.max(200, Math.floor(h));
-      }
+      this.launchNeed ||= UI.dlgHeadH + 1 + 2 * UI.dlgFootH + 2 * UI.menuPadY + 2 + (filtered.length + 1) * UI.listRowH;
+      this.launchHeight = launchDialogHeight(this.launchNeed, LAUNCH_MIN_H, LAUNCH_MAX_H);
       const noMatches = filtered.length === 0;
       const machineOpts = getMachineOptions();
       const agentBuckets = this.getLauncherAgentBuckets();
@@ -1376,13 +1303,7 @@ export default class KeepNewThread extends View {
       const quickKbdById = new Map(quickAgents.map((a, i) => [String(a.id), formatStroke(`secondary-${i + 1}`)]));
       const agentInQuick = quickKbdById.has(this.agent);
       const selectedAgentEntry = agentBuckets.installed.find((e) => e.id === this.agent) || null;
-      const shellFallback = {
-        id: "shell",
-        name: t("newThread.shell"),
-        icon: I("terminal"),
-        tint: true,
-        color: c.muted,
-      };
+      const shellFallback = shellAgentDef(c);
       const curDef =
         this.agent === "shell"
           ? shellFallback
@@ -1412,6 +1333,8 @@ export default class KeepNewThread extends View {
         width: 520,
         captureEscape: Boolean(this.query || this.showAgents || baseActive || hostActive),
         height: this.launchHeight,
+        // Tab cycles the agent here instead of moving between controls.
+        claimTab: true,
         onClose: () => safeCloseOverlay(this.liveProps().overlay),
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
@@ -1487,29 +1410,12 @@ export default class KeepNewThread extends View {
                   .flex_none()
                   .items_stretch()
                   .child(
-                    zedInputBar(c, {
+                    zedSearchBar(c, {
                       id: "nt-search-bar",
                       input: this.searchInput,
                       cx,
-                      h: UI.dlgHeadH,
                       flex: true,
-                      flush: true,
-                      textSize: UI.fsBody,
-                      inputPadX: 10,
-                      placeholderIcon: "search",
-                      placeholderIconSize: UI.icon,
-                      trailing:
-                        this.query.length > 0
-                          ? zedIconBtn(c, {
-                              id: "nt-search-clear",
-                              icon: "x",
-                              tip: t("browser.clearFilterTip"),
-                              flush: true,
-                              size: UI.dlgHeadH,
-                              iconSize: 12,
-                              onClick: (_e, c2) => this.clearSearch(c2),
-                            })
-                          : null,
+                      onClear: (c2) => this.clearSearch(c2),
                     })
                   )
                   .child(
@@ -1531,16 +1437,10 @@ export default class KeepNewThread extends View {
                     .flex_1()
                     .min_h(0)
                     .overflow_y_scrollbar()
+                    .py(UI.menuPadY)
                     .bg(c.popover)
-                    .when(filtered.length === 0, (el) =>
-                      el.child(
-                        div()
-                          .px(12)
-                          .py(14)
-                          .text_size(UI.fsControl)
-                          .text_color(c.dim)
-                          .child(t("newThread.noMatches", { q: this.query }))
-                      )
+                    .when(noMatches, (el) =>
+                      el.child(zedEmpty(c, { title: t("newThread.noMatches", { q: this.query }) }))
                     )
                     .children(
                       filtered.map((item) => {
@@ -1581,8 +1481,8 @@ export default class KeepNewThread extends View {
                           h_flex()
                             .w_full()
                             .flex_none()
-                            .h(UI.btnSmH)
-                            .px(8)
+                            .h(UI.listRowH)
+                            .px(UI.inset)
                             .bg(on ? c.selected : "#00000000")
                             .items_center()
                             .justify_between()
@@ -1673,12 +1573,12 @@ export default class KeepNewThread extends View {
                         h_flex()
                           .w_full()
                           .flex_none()
-                          .h(UI.btnSmH)
-                          .px(8)
+                          .h(UI.listRowH)
+                          .px(UI.inset)
                           .items_center()
                           .gap(8)
                           .hover((sh) => sh.bg(c.hover))
-                          .child(svg(I("plus")).w(14).h(14).text_color(c.dim))
+                          .child(svg(I("plus")).size(UI.icon).flex_none().text_color(c.muted))
                           .child(
                             div()
                               .text_size(UI.fsControl)
@@ -1714,7 +1614,7 @@ export default class KeepNewThread extends View {
                       .flex_none()
                       .w_full()
                       .h(UI.dlgFootH)
-                      .px(8)
+                      .px(UI.inset)
                       .gap(8)
                       .bg(c.raised)
                       .items_center()
@@ -1794,7 +1694,7 @@ export default class KeepNewThread extends View {
                                   )
                                   .child(
                                     flexTruncateText(hostLabel, {
-                                      size: UI.fsMeta,
+                                      size: UI.fsSub,
                                       weight: "medium",
                                       color: hostOnline ? c.fg : c.blocked,
                                     })
@@ -1823,13 +1723,18 @@ export default class KeepNewThread extends View {
                               const opts = this.getHostOptions(selectedItem);
                               const cursor = Math.min(this.hostCursor, opts.length - 1);
                               const rows = opts.map((o, i) =>
-                                this.pickRow(c, {
+                                zedMenuRow(c, {
                                   id: o.id,
                                   label: o.label,
-                                  hot: i === cursor,
-                                  selected: o.selected,
-                                  color: o.online ? null : c.dim,
-                                  note: o.online ? null : t("projectHome.offline"),
+                                  cursor: i === cursor,
+                                  current: o.selected,
+                                  trailing: o.online
+                                    ? null
+                                    : div()
+                                        .flex_none()
+                                        .text_size(UI.fsMeta)
+                                        .text_color(c.blocked)
+                                        .child(t("projectHome.offline")),
                                   onClick: (_ev, c3) => this.pickHost(i, c3),
                                 })
                               );
@@ -1852,19 +1757,16 @@ export default class KeepNewThread extends View {
                                       elevation: "popup",
                                       child: v_flex()
                                         .w_full()
-                                        .child(this.pickFilter(c, cx, this.hostInput, "nt-machine-filter"))
+                                        .child(zedSearchBar(c, { id: "nt-machine-filter", input: this.hostInput, cx }))
                                         .child(
-                                          v_flex()
-                                            .w_full()
-                                            .py(4)
-                                            .child(
-                                              this.pickListBody(c, rows, {
-                                                maxRows: this.pickRows(),
-                                                scrollId: "nt-machine-pop-scroll",
-                                                scroll: this.hostPopScroll,
-                                                empty: t("newThread.hostNoMatches"),
-                                              })
-                                            )
+                                          zedMenuList([
+                                            this.pickListBody(c, rows, {
+                                              maxRows: this.pickRows(),
+                                              scrollId: "nt-machine-pop-scroll",
+                                              scroll: this.hostPopScroll,
+                                              empty: t("newThread.hostNoMatches"),
+                                            }),
+                                          ])
                                         ),
                                     })
                                   )
@@ -1894,11 +1796,11 @@ export default class KeepNewThread extends View {
                                         if (!this.showBasePicker) sh.bg(c.hover);
                                       })
                                       .child(
-                                        div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom"))
+                                        div().text_size(UI.fsSub).text_color(c.muted).child(t("newThread.baseFrom"))
                                       )
                                       .child(
                                         flexTruncateText(baseLabel, {
-                                          size: UI.fsMeta,
+                                          size: UI.fsSub,
                                           weight: "medium",
                                           color: c.fg,
                                           flex: false,
@@ -1929,11 +1831,11 @@ export default class KeepNewThread extends View {
                                   const activeVal = this.activeBaseValue();
                                   const cursor = Math.min(this.baseCursor, Math.max(0, opts.length - 1));
                                   const rows = opts.slice(0, BRANCH_RESULTS).map((optR, rIdx) =>
-                                    this.pickRow(c, {
+                                    zedMenuRow(c, {
                                       id: `nt-br-${optR.id}`,
                                       label: optR.label,
-                                      hot: rIdx === cursor,
-                                      selected: activeVal === optR.value || activeVal === optR.label,
+                                      cursor: rIdx === cursor,
+                                      current: activeVal === optR.value || activeVal === optR.label,
                                       onClick: (_ev, c2) => this.pickBase(rIdx, c2),
                                     })
                                   );
@@ -1955,20 +1857,17 @@ export default class KeepNewThread extends View {
                                           elevation: "popup",
                                           child: v_flex()
                                             .w_full()
-                                            .child(this.pickFilter(c, cx, this.baseInput, "nt-base-filter"))
+                                            .child(zedSearchBar(c, { id: "nt-base-filter", input: this.baseInput, cx }))
                                             .child(
-                                              v_flex()
-                                                .w_full()
-                                                .py(4)
-                                                .child(
-                                                  this.pickListBody(c, rows, {
-                                                    maxRows: this.pickRows(),
-                                                    scrollId: "nt-base-pop-scroll",
-                                                    scroll: this.basePopScroll,
-                                                    empty: t("newThread.baseNoMatches"),
-                                                    more: opts.length > BRANCH_RESULTS,
-                                                  })
-                                                )
+                                              zedMenuList([
+                                                this.pickListBody(c, rows, {
+                                                  maxRows: this.pickRows(),
+                                                  scrollId: "nt-base-pop-scroll",
+                                                  scroll: this.basePopScroll,
+                                                  empty: t("newThread.baseNoMatches"),
+                                                  more: opts.length > BRANCH_RESULTS,
+                                                }),
+                                              ])
                                             ),
                                         })
                                       )
@@ -2010,17 +1909,17 @@ export default class KeepNewThread extends View {
                               .child(
                                 flexTruncateText(
                                   isScratch ? t("newThread.badgeScratch") : targetPath || selectedItem?.name || "",
-                                  { size: UI.fsMeta, color: c.dim }
+                                  { size: UI.fsSub, color: c.muted }
                                 )
                               )
                           )
                           .when(!isScratch, (row) =>
                             row.child(
                               flexTruncateText(curGi?.branch || t("newThread.modeLocal"), {
-                                size: UI.fsMeta,
-                                color: c.dim,
+                                size: UI.fsSub,
+                                color: c.muted,
                                 flex: false,
-                                maxW: 120,
+                                maxW: 160,
                               })
                             )
                           )
@@ -2031,12 +1930,12 @@ export default class KeepNewThread extends View {
                       h_flex()
                         .flex_none()
                         .w_full()
-                        .px(11)
+                        .px(UI.inset)
                         .py(6)
-                        .gap(6)
+                        .gap(8)
                         .bg(c.errorSurface)
                         .items_center()
-                        .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
+                        .child(svg(I("alert-circle")).size(UI.icon).flex_none().text_color(c.error))
                         .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error!))
                     )
                   )
@@ -2160,13 +2059,16 @@ export default class KeepNewThread extends View {
                       .child(
                         zedBtn(c, {
                           id: "nt-start",
-                          label: t("newThread.start"),
+                          label: !this._submitting
+                            ? t("newThread.start")
+                            : t(worktreeVisible ? "newThread.creatingWorktree" : "newThread.starting"),
+                          busy: this._submitting,
                           icon: "play",
                           kbd: "↵",
                           variant: "primary",
                           flush: true,
                           minW: 88,
-                          disabled: noMatches || this._submitting || !getMachineHealth(this.machine).online,
+                          disabled: noMatches || !getMachineHealth(this.machine).online,
                           onClick: (_e, c2) => {
                             // Start uses the committed machine and base, never the highlighted menu row.
                             this.closeOtherPopups();
@@ -2179,122 +2081,7 @@ export default class KeepNewThread extends View {
           )
           // Floating Agent Menu Popover (zero shift on parent layout, installed-only)
           .when(this.showAgents, (el) => {
-            const { pinned: pinnedAgents, more: moreAgents } = agentBuckets;
-            const shellDef = {
-              id: "shell",
-              name: t("newThread.shell"),
-              icon: I("terminal"),
-              tint: true,
-              color: c.muted,
-            };
-            const renderAgentOption = (def: Record<string, any>, idx: number, kbdHint = "") => {
-              const k = String(def.id);
-              const on = this.agent === k;
-              const focused = this.agentCursor === k;
-              return zedListRow(
-                h_flex()
-                  .w_full()
-                  .h(28)
-                  .px(9)
-                  .gap(7)
-                  .items_center()
-                  .justify_between()
-                  .border_l(3)
-                  .border_color(focused ? c.accent : "#00000000")
-                  .bg(focused ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
-                  .hover((sh) => {
-                    if (!focused) sh.bg(c.hover);
-                  })
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(6)
-                      .items_center()
-                      .child(renderAgentIcon(def, 14, { c }))
-                      .child(
-                        flexTruncateText(def.name, {
-                          size: UI.fsControl,
-                          weight: "medium",
-                          color: on ? c.fg : c.muted,
-                        })
-                      )
-                  )
-                  .when(on, (e2) => e2.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)))
-                  .when(!on && Boolean(kbdHint), (e2) =>
-                    e2.child(div().text_size(UI.fsMeta).text_color(c.dim).child(kbdHint))
-                  ),
-                {
-                  id: `nt-ag-${k}`,
-                  label: def.name,
-                  selected: on,
-                  onClick: (_e, c2) => this.closeAgents(c2, k),
-                }
-              );
-            };
-            const listRows: Element[] = [
-              ...pinnedAgents.map((ag, idx) => renderAgentOption(ag, idx, quickKbdById.get(ag.id) || "")),
-              ...(moreAgents.length > 0
-                ? [
-                    zedInteractive(
-                      h_flex()
-                        .w_full()
-                        .h(UI.listRowH)
-                        .px(9)
-                        .bg(this.agentCursor === "more" ? c.selected : c.chrome)
-                        .border_t(1)
-                        .border_color(c.borderSubtle)
-                        .items_center()
-                        .justify_between()
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .font_medium()
-                            .text_color(c.muted)
-                            .child(t("agents.moreCount", { count: moreAgents.length }))
-                        )
-                        .child(
-                          svg(I(this.showMoreAgents ? "chevron-up" : "chevron-down"))
-                            .w(11)
-                            .h(11)
-                            .flex_none()
-                            .text_color(c.dim)
-                        ),
-                      {
-                        id: "nt-ag-more-toggle",
-                        role: "button",
-                        label: t("agents.moreCount", { count: moreAgents.length }),
-                        meta: { expanded: this.showMoreAgents },
-                        onClick: (_e, c2) => {
-                          this.agentCursor = "more";
-                          this.showMoreAgents = !this.showMoreAgents;
-                          c2.notify();
-                        },
-                      }
-                    ),
-                    ...(this.showMoreAgents
-                      ? moreAgents.map((ag, idx) => renderAgentOption(ag, idx, quickKbdById.get(ag.id) || ""))
-                      : []),
-                  ]
-                : []),
-            ];
-            const estRowCount =
-              pinnedAgents.length + (moreAgents.length > 0 ? 1 + (this.showMoreAgents ? moreAgents.length : 0) : 0);
-            const menuHeight = Math.min(
-              260,
-              measuredHeight(this.sizes, "body", this.launchHeight) - UI.dlgFootH - UI.listRowH - 24
-            );
-            const listBody =
-              estRowCount * UI.listRowH > menuHeight
-                ? zedScrollRegion(
-                    v_flex().w_full().h(menuHeight).overflow_hidden().overflow_y_scrollbar().children(listRows),
-                    "nt-agent-pop-scroll",
-                    this.agentPopScroll,
-                    { trackScroll: true }
-                  )
-                : v_flex().w_full().gap(0).children(listRows);
-
+            const bodyH = measuredHeight(this.sizes, "body", this.launchHeight);
             return el
               .child(
                 zedInteractive(div().absolute().top(0).left(0).size_full(), {
@@ -2320,17 +2107,24 @@ export default class KeepNewThread extends View {
                       radius: 0,
                       bg: c.popover,
                       elevation: "popup",
-                      child: v_flex()
-                        .w_full()
-                        .py(3)
-                        .gap(0)
-                        .child(listBody)
-                        .child(
-                          div()
-                            .w_full()
-                            .when(listRows.length > 0, (el2) => el2.border_t(1).border_color(c.borderSubtle))
-                            .child(renderAgentOption(shellDef, 0))
-                        ),
+                      child: renderAgentMenu(c, {
+                        idPrefix: "nt-ag",
+                        pinned: agentBuckets.pinned,
+                        more: agentBuckets.more,
+                        showMore: this.showMoreAgents,
+                        current: this.agent,
+                        cursor: this.agentCursor,
+                        shortcut: (id) => quickKbdById.get(id) || null,
+                        scrollId: "nt-agent-pop-scroll",
+                        scroll: this.agentPopScroll,
+                        maxH: Math.min(300, bodyH - UI.dlgFootH - 16),
+                        onPick: (id, c2) => this.closeAgents(c2, id),
+                        onToggleMore: (c2) => {
+                          this.agentCursor = "more";
+                          this.showMoreAgents = !this.showMoreAgents;
+                          c2.notify();
+                        },
+                      }),
                     })
                   )
               );

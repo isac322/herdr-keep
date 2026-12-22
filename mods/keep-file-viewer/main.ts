@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import type { AsyncContext, Color, Context, Element, FocusHandle, Size } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle, Size } from "gpui-kit";
 import { v_flex, h_flex, EditorState, InputState, ScrollHandle } from "gpui-base";
 import {
   checking,
@@ -8,10 +8,8 @@ import {
   props,
   readTextFile,
   setShared,
-  settings as hostSettings,
   shared,
   spaces,
-  theme,
   watchFolder,
   layout,
   home,
@@ -26,8 +24,13 @@ import {
   hostCodeFont,
   createViewScope,
   flexTruncateText,
+  zedBtn,
   zedIconBtn,
-  zedInputBar,
+  zedEmpty,
+  zedSearchBar,
+  zedVRule,
+  createPlaceholderSync,
+  editorSyntaxColors,
   normalizeKey,
   onInputChange,
   trackInputFocus,
@@ -83,8 +86,6 @@ import {
   splitLinkParentAndName,
 } from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
-
-const TRANSPARENT: Color = "#00000000";
 
 const LANG: Record<string, string> = {
   ts: "js",
@@ -241,6 +242,7 @@ export default class KeepFileViewer extends View {
   scroll!: ScrollHandle | null;
   focusHandle!: FocusHandle | null;
   findInput!: InputState | null;
+  _syncPlaceholder!: () => void;
 
   _primaryGen!: number;
   _secondaryGen!: number;
@@ -312,20 +314,16 @@ export default class KeepFileViewer extends View {
     });
     this.scroll = ScrollHandle.new();
     this.focusHandle = cx.focus_handle();
-    this.findInput = trackInputFocus(InputState.new({ placeholder: t("files.findPlaceholder") }));
-    onInputChange(this.findInput, (_e, c2) => {
-      const nextQ = this.findInput?.value() || "";
-      if (nextQ !== this.findQuery) {
-        this.findQuery = nextQ;
-        this.findIdx = 0;
-        this.revealCurrentFindMatch();
-      }
-      c2.notify();
-    });
-    this.findInput.on("submit", (ev: any, c2) => {
-      const shift = Boolean(ev?.modifiers?.shift);
-      this.stepFind(shift ? -1 : 1, c2);
-    });
+    this.findInput = this.makeFindInput("");
+    this._syncPlaceholder = createPlaceholderSync(this._scope, [
+      {
+        get: () => this.findInput,
+        make: (value) => this.makeFindInput(value),
+        set: (next) => {
+          this.findInput = next;
+        },
+      },
+    ]);
 
     this._primaryGen = 0;
     this._secondaryGen = 0;
@@ -386,6 +384,21 @@ export default class KeepFileViewer extends View {
         }
       });
     }
+  }
+
+  makeFindInput(value: string): InputState {
+    const input = trackInputFocus(InputState.new({ placeholder: t("files.findPlaceholder"), value }));
+    onInputChange(input, (_e, c2) => {
+      const nextQ = this.findInput?.value() || "";
+      if (nextQ !== this.findQuery) {
+        this.findQuery = nextQ;
+        this.findIdx = 0;
+        this.revealCurrentFindMatch();
+      }
+      c2.notify();
+    });
+    input.on("submit", (ev, c2) => this.stepFind(ev.shift ? -1 : 1, c2));
+    return input;
   }
 
   cancelViewerFocusTimer(): void {
@@ -469,22 +482,13 @@ export default class KeepFileViewer extends View {
   }
 
   buildEditorState(spec: EditorSpec): EditorState {
-    const th = theme() || {};
     const es = EditorState.new({
       language: spec.language,
       readonly: true,
       value: spec.value,
       soft_wrap: getFileViewerSoftWrap(),
       ...(spec.fontFamily ? { font_family: spec.fontFamily } : {}),
-      syntax: {
-        keyword: th.ansi5,
-        string: th.ansi2,
-        comment: th.dim,
-        function: th.ansi4,
-        type: th.ansi3,
-        number: th.ansi1,
-        constant: th.ansi6,
-      },
+      syntax: editorSyntaxColors(),
     });
     if (typeof es.set_tab_size === "function") es.set_tab_size(spec.indent.size, spec.indent.hardTabs);
     return es;
@@ -831,6 +835,7 @@ export default class KeepFileViewer extends View {
 
   render(cx: Context): Element {
     return withFrameSnapshot(() => {
+      this._syncPlaceholder();
       const mySlot = props()?.slot === "bottom" ? "bottom" : "right";
       const myNodeId = mySlot === "bottom" ? "file-stage-bottom" : "file-stage";
       const c = C();
@@ -1116,7 +1121,7 @@ export default class KeepFileViewer extends View {
         .flex_none()
         .w_full()
         .h(34)
-        .px(8)
+        .px(UI.inset)
         .gap(4)
         .items_center()
         .bg(c.chrome)
@@ -1131,31 +1136,17 @@ export default class KeepFileViewer extends View {
         })
         .when(isFull, (el) => {
           return el.child(
-            zedInteractive(
-              h_flex()
-                .h(24)
-                .px(8)
-                .mr(4)
-                .gap(5)
-                .flex_none()
-                .items_center()
-                .bg(c.raised)
-                .border_r(1)
-                .border_color(c.borderStrong)
-                .tooltip(t("files.backToTerminal"))
-                .hover((sh) => sh.bg(c.hover))
-                .child(svg(I("chevron-left")).w(12).h(12).flex_none().text_color(c.fg))
-                .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(mainActiveBackLabel)),
-              {
-                id: "fv-back-to-term",
-                role: "button",
-                label: mainActiveBackLabel,
-                onClick: (_ev, c2) => {
-                  this.returnTerminalFocus(tabId, { backToTerminal: true });
-                  c2?.notify?.();
-                },
-              }
-            )
+            zedBtn(c, {
+              id: "fv-back-to-term",
+              icon: "chevron-left",
+              label: mainActiveBackLabel,
+              tooltip: t("files.backToTerminal"),
+              size: "xs",
+              onClick: (_ev, c2) => {
+                this.returnTerminalFocus(tabId, { backToTerminal: true });
+                c2?.notify?.();
+              },
+            })
           );
         })
         .child(
@@ -1273,22 +1264,17 @@ export default class KeepFileViewer extends View {
 
                     return zedTab(
                       h_flex()
+                        .relative()
                         .h_full()
                         .flex_none()
-                        .pl(9)
-                        .pr(6)
+                        .pl(8)
+                        .pr(4)
                         .gap(6)
                         .items_center()
-                        .bg(isAct ? c.raised : c.chrome)
                         .when(draggingSelf, (el) => el.opacity(0.5))
-                        .border_b(2)
-                        .border_color(isAct ? (focusIsFiles ? c.accent : c.borderStrong) : TRANSPARENT)
                         .when(dragLeft, (el) => el.border_l(2).border_color(c.accent))
                         .when(dragRight, (el) => el.border_r(2).border_color(c.accent))
                         .tooltip(ft.path)
-                        .hover((sh) => {
-                          if (!isAct) sh.bg(c.hover);
-                        })
                         .on_size_change((sz: Size) => {
                           if (!sz || sz.width <= 0) return;
                           const zoom = hostZoom();
@@ -1297,20 +1283,15 @@ export default class KeepFileViewer extends View {
                             this._tabWidths[k] = wLog;
                           }
                         })
-                        .child(div().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
+                        .child(div().text_size(UI.fsMeta).font_semibold().text_color(ec).child(ext))
                         .child(
                           flexTruncateText(ft.name, {
-                            size: UI.fsMeta,
-                            weight: isAct ? "semibold" : "medium",
-                            color: isAct ? c.fg : c.muted,
                             flex: false,
-                            maxW: 150,
+                            maxW: 160,
                             childEl: div()
                               .when(ft.preview, (el) => el.italic())
-                              .text_size(UI.fsMeta)
-                              .when(isAct, (el) => el.font_semibold())
-                              .when(!isAct, (el) => el.font_medium())
-                              .text_color(isAct ? c.fg : c.muted)
+                              .text_size(UI.fsSub)
+                              .font_medium()
                               .truncate()
                               .child(ft.name),
                           })
@@ -1320,9 +1301,7 @@ export default class KeepFileViewer extends View {
                             id: `fv-tab-close-${mySlot}-${idx}`,
                             icon: "x",
                             tip: t("common.close"),
-                            size: 18,
-                            iconSize: 11,
-                            quiet: true,
+                            size: "sm",
                             onMouseDown: (_e, c2) => c2.stop_propagation(),
                             onClick: (_e, c2) => {
                               c2.stop_propagation();
@@ -1336,6 +1315,7 @@ export default class KeepFileViewer extends View {
                         id: `fv-tab-${mySlot}-${idx}`,
                         label: ft.name,
                         selected: isAct,
+                        variant: "document",
                         onMouseDownLeft: (ev, c2) => {
                           this._dragCandidate = { key: k, startX: ev.position.x, startY: ev.position.y };
                           if (ev.click_count >= 2 && ft.preview) {
@@ -1375,50 +1355,38 @@ export default class KeepFileViewer extends View {
                   .h_full()
                   .items_center()
                   .gap(2)
-                  .child(div().h(16).mx(2).border_l(1).border_color(c.border))
+                  .child(zedVRule(c, { mx: 2 }))
                   .child(
-                    zedInteractive(
-                      h_flex()
-                        .h(20)
-                        .px(6)
-                        .items_center()
-                        .bg(c.raised)
-                        .tooltip(t("files.openFilesSwitch"))
-                        .hover((sh) => sh.bg(c.hover))
-                        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.fg).child(`+${ov.estHidden}`)),
-                      {
-                        id: `fv-ov-count-${mySlot}`,
-                        role: "button",
-                        label: `+${ov.estHidden}`,
-                        stopProp: true,
-                        onMouseDownLeft: (ev) => {
-                          this._ovPickerPress = capturePopupTriggerPress(`fv-ov-count-${mySlot}`, ev);
-                        },
-                        onClick: (_ev, c2) => {
-                          const press = this._ovPickerPress || { bounds: null, suppressOpen: false };
-                          this._ovPickerPress = null;
-                          if (press.suppressOpen) return;
-                          toggleAnchoredPopup({
-                            triggerId: `fv-ov-count-${mySlot}`,
-                            pressState: press,
-                            mod: "keep-file-picker",
-                            props: { tabId, mode: "stage" },
-                            width: 280,
-                            align: "right",
-                          });
-                          c2.notify();
-                        },
-                      }
-                    )
+                    zedBtn(c, {
+                      id: `fv-ov-count-${mySlot}`,
+                      label: `+${ov.estHidden}`,
+                      tooltip: t("files.openFilesSwitch"),
+                      size: "xs",
+                      onMouseDown: (ev) => {
+                        this._ovPickerPress = capturePopupTriggerPress(`fv-ov-count-${mySlot}`, ev);
+                      },
+                      onClick: (_ev, c2) => {
+                        const press = this._ovPickerPress || { bounds: null, suppressOpen: false };
+                        this._ovPickerPress = null;
+                        if (press.suppressOpen) return;
+                        toggleAnchoredPopup({
+                          triggerId: `fv-ov-count-${mySlot}`,
+                          pressState: press,
+                          mod: "keep-file-picker",
+                          props: { tabId, mode: "stage" },
+                          width: 280,
+                          align: "right",
+                        });
+                        c2.notify();
+                      },
+                    })
                   )
                   .child(
                     zedIconBtn(c, {
                       id: `fv-ov-left-${mySlot}`,
                       icon: "chevron-left",
                       tip: t("subtabs.scrollLeftTip"),
-                      size: 20,
-                      iconSize: 12,
-                      quiet: !ov.canScrollLeft,
+                      size: "sm",
                       disabled: !ov.canScrollLeft,
                       onClick: (_ev, c2) => stepScroll(-1, c2),
                     })
@@ -1428,9 +1396,7 @@ export default class KeepFileViewer extends View {
                       id: `fv-ov-right-${mySlot}`,
                       icon: "chevron-right",
                       tip: t("subtabs.scrollRightTip"),
-                      size: 20,
-                      iconSize: 12,
-                      quiet: !ov.canScrollRight,
+                      size: "sm",
                       disabled: !ov.canScrollRight,
                       onClick: (_ev, c2) => stepScroll(1, c2),
                     })
@@ -1442,8 +1408,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-add-tab-${mySlot}`,
                 icon: "plus",
                 tip: t("files.addFileTab"),
-                size: 22,
-                iconSize: 12,
+                size: "sm",
                 onClick: (_ev, c2) => this.toggleBrowseFilesPanel(tabId, c2),
               })
             )
@@ -1452,6 +1417,7 @@ export default class KeepFileViewer extends View {
           h_flex()
             .id(`fv-view-ctrls-${mySlot}`)
             .flex_none()
+            .h_full()
             .gap(2)
             .items_center()
             .child(
@@ -1459,39 +1425,27 @@ export default class KeepFileViewer extends View {
                 const splitAct = fileStage.mode === "split";
                 return zedTab(
                   h_flex()
-                    .h(24)
+                    .relative()
+                    .h_full()
                     .px(compactViewBtns ? 6 : 8)
                     .gap(4)
                     .flex_none()
                     .items_center()
-                    .bg(splitAct ? c.selected : TRANSPARENT)
-                    .border_b(2)
-                    .border_color(splitAct ? c.accent : TRANSPARENT)
-                    .hover((sh) => {
-                      if (!splitAct) sh.bg(c.hover);
-                    })
                     .tooltip(t("files.splitView"))
                     .child(
                       svg(I(isColSplit ? "panel-bottom" : "panel-right"))
-                        .w(12)
-                        .h(12)
+                        .size(UI.iconSm)
                         .flex_none()
-                        .text_color(splitAct ? c.accentText : c.muted)
+                        .text_color(splitAct ? c.fg : c.muted)
                     )
                     .when(!compactViewBtns, (el) =>
-                      el.child(
-                        div()
-                          .text_size(UI.fsSub)
-                          .when(splitAct, (lbl) => lbl.font_semibold())
-                          .when(!splitAct, (lbl) => lbl.font_medium())
-                          .text_color(splitAct ? c.fg : c.muted)
-                          .child(t("files.splitView"))
-                      )
+                      el.child(div().text_size(UI.fsSub).font_medium().child(t("files.splitView")))
                     ),
                   {
                     id: `fv-mode-split-${mySlot}`,
                     label: t("files.splitView"),
                     selected: splitAct,
+                    variant: "section",
                     stopProp: true,
                     onClick: (_ev, c2) => {
                       setFileStageMode(tabId, "split");
@@ -1504,39 +1458,27 @@ export default class KeepFileViewer extends View {
             .child(
               zedTab(
                 h_flex()
-                  .h(24)
+                  .relative()
+                  .h_full()
                   .px(compactViewBtns ? 6 : 8)
                   .gap(4)
                   .flex_none()
                   .items_center()
-                  .bg(isFull ? c.selected : TRANSPARENT)
-                  .border_b(2)
-                  .border_color(isFull ? c.accent : TRANSPARENT)
-                  .hover((sh) => {
-                    if (!isFull) sh.bg(c.hover);
-                  })
                   .tooltip(t("files.fullView"))
                   .child(
                     svg(I("arrow-up-right"))
-                      .w(12)
-                      .h(12)
+                      .size(UI.iconSm)
                       .flex_none()
-                      .text_color(isFull ? c.accentText : c.muted)
+                      .text_color(isFull ? c.fg : c.muted)
                   )
                   .when(!compactViewBtns, (el) =>
-                    el.child(
-                      div()
-                        .text_size(UI.fsSub)
-                        .when(isFull, (lbl) => lbl.font_semibold())
-                        .when(!isFull, (lbl) => lbl.font_medium())
-                        .text_color(isFull ? c.fg : c.muted)
-                        .child(t("files.fullView"))
-                    )
+                    el.child(div().text_size(UI.fsSub).font_medium().child(t("files.fullView")))
                   ),
                 {
                   id: `fv-mode-full-${mySlot}`,
                   label: t("files.fullView"),
                   selected: isFull,
+                  variant: "section",
                   stopProp: true,
                   onClick: (_ev, c2) => {
                     setFileStageMode(tabId, "file_full");
@@ -1546,15 +1488,13 @@ export default class KeepFileViewer extends View {
                 }
               )
             )
-            .child(div().h(14).mx(2).border_l(1).border_color(c.borderSubtle))
+            .child(zedVRule(c, { mx: 2 }))
             .child(
               zedIconBtn(c, {
                 id: `fv-minimize-${mySlot}`,
                 icon: "x",
                 tip: t("files.closePreview"),
-                size: 22,
-                iconSize: 12,
-                quiet: true,
+                size: "sm",
                 onClick: (_ev, c2) => {
                   this.returnTerminalFocus(tabId, { backToTerminal: true });
                   c2.notify();
@@ -1579,7 +1519,7 @@ export default class KeepFileViewer extends View {
         .flex_none()
         .w_full()
         .h(32)
-        .px(10)
+        .px(UI.inset)
         .gap(8)
         .items_center()
         .justify_between()
@@ -1597,7 +1537,7 @@ export default class KeepFileViewer extends View {
                 renderHostPill(c, {
                   id: `fv-host-pill-${mySlot}`,
                   machine: activeTab.machine,
-                  online: getMachineHealth(activeTab.machine).online,
+                  health: getMachineHealth(activeTab.machine),
                   showLocalIcon: true,
                 })
               )
@@ -1608,16 +1548,10 @@ export default class KeepFileViewer extends View {
                 .min_w(0)
                 .tooltip(`${activeTab.path}${activeMetaPlace}`)
                 .child(
-                  flexTruncateText(`${relDisplayPath}${activeMetaPlace}`, {
-                    childEl: div()
-                      .when(Boolean(cf.family), (el) => el.font_family(cf.family!))
-                      .text_size(UI.fsSub)
-                      .text_color(this.primaryDoc.truncated ? c.blocked : c.muted)
-                      .truncate()
-                      .child(
-                        `${relDisplayPath}${activeMetaPlace}${this.primaryDoc.truncated ? ` (${t("files.truncatedSuffix")})` : ""}`
-                      ),
-                  })
+                  flexTruncateText(
+                    `${relDisplayPath}${activeMetaPlace}${this.primaryDoc.truncated ? ` (${t("files.truncatedSuffix")})` : ""}`,
+                    { size: UI.fsSub, color: this.primaryDoc.truncated ? c.blocked : c.muted }
+                  )
                 )
             )
         )
@@ -1632,8 +1566,7 @@ export default class KeepFileViewer extends View {
                 icon: "search",
                 tip: `${t("files.findInFile")} (⌘/Ctrl+F)`,
                 active: this.findOpen,
-                size: 24,
-                iconSize: 13,
+                size: "sm",
                 onClick: (_ev, c2) => {
                   if (this.findOpen) this.closeFind(c2);
                   else this.openFind(c2);
@@ -1647,8 +1580,7 @@ export default class KeepFileViewer extends View {
                   icon: "eye",
                   tip: t("files.renderMarkdown"),
                   active: this.primaryDoc.markdownRendered,
-                  size: 24,
-                  iconSize: 13,
+                  size: "sm",
                   onClick: (_ev, c2) => {
                     this.primaryDoc = {
                       ...this.primaryDoc,
@@ -1669,8 +1601,7 @@ export default class KeepFileViewer extends View {
                     icon: "wrap-text",
                     tip: t("files.softWrap"),
                     active: getFileViewerSoftWrap(),
-                    size: 24,
-                    iconSize: 13,
+                    size: "sm",
                     onClick: (_ev, c2) => this.toggleSoftWrap(c2),
                   })
                 )
@@ -1681,8 +1612,7 @@ export default class KeepFileViewer extends View {
                 icon: "columns-2",
                 tip: t("files.compareSplit"),
                 active: fileStage.splitCompare,
-                size: 24,
-                iconSize: 13,
+                size: "sm",
                 onClick: (_ev, c2) => {
                   toggleFileSplitCompare(tabId);
                   c2.notify();
@@ -1696,8 +1626,7 @@ export default class KeepFileViewer extends View {
                   icon: isColSplit ? "panel-right" : "panel-bottom",
                   tip: isColSplit ? t("files.splitRight") : t("files.splitBottom"),
                   active: isColSplit,
-                  size: 24,
-                  iconSize: 13,
+                  size: "sm",
                   onClick: (_ev, c2) => {
                     setFileSplitAxis(tabId, isColSplit ? "row" : "col");
                     c2.notify();
@@ -1713,25 +1642,21 @@ export default class KeepFileViewer extends View {
             .id(`fv-find-bar-${mySlot}`)
             .flex_none()
             .w_full()
-            .h(34)
-            .px(10)
-            .gap(6)
+            .h(UI.inputH)
+            .pr(UI.inset)
+            .gap(4)
             .items_center()
             .bg(c.chrome)
             .border_b(1)
             .border_color(c.borderSubtle)
             .child(
-              zedInputBar(c, {
+              zedSearchBar(c, {
                 id: `fv-find-input-bar-${mySlot}`,
                 input: this.findInput!,
                 cx,
-                h: 24,
-                px: 8,
+                label: t("files.findInFile"),
                 flex: true,
-                textSize: UI.fsMeta,
                 focused: isInputFocused(this.findInput!, cx),
-                placeholderIcon: "search",
-                placeholderIconSize: 12,
                 onKeyDown: (ev, c2) => {
                   const nk = normalizeKey(ev);
                   if (nk.key === "escape" && nk.unmodified) {
@@ -1744,6 +1669,7 @@ export default class KeepFileViewer extends View {
             .child(
               div()
                 .flex_none()
+                .px(4)
                 .text_size(UI.fsMeta)
                 .text_color(findMatches.length > 0 ? c.muted : c.dim)
                 .child(
@@ -1759,8 +1685,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-prev-${mySlot}`,
                 icon: "chevron-up",
                 tip: t("files.findPrev"),
-                size: 22,
-                iconSize: 12,
+                size: "sm",
                 disabled: findMatches.length === 0,
                 onClick: (_ev, c2) => this.stepFind(-1, c2),
               })
@@ -1770,8 +1695,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-next-${mySlot}`,
                 icon: "chevron-down",
                 tip: t("files.findNext"),
-                size: 22,
-                iconSize: 12,
+                size: "sm",
                 disabled: findMatches.length === 0,
                 onClick: (_ev, c2) => this.stepFind(1, c2),
               })
@@ -1781,8 +1705,7 @@ export default class KeepFileViewer extends View {
                 id: `fv-find-close-${mySlot}`,
                 icon: "x",
                 tip: t("common.close"),
-                size: 22,
-                iconSize: 12,
+                size: "sm",
                 onClick: (_ev, c2) => this.closeFind(c2),
               })
             )
@@ -1822,16 +1745,12 @@ export default class KeepFileViewer extends View {
             flex: true,
           });
         }
-        return div()
-          .id(paneId)
+        return v_flex()
           .flex_1()
           .min_h(0)
           .w_full()
-          .p(16)
           .bg(c.codeBg)
-          .text_size(UI.fsSub)
-          .text_color(doc.error ? c.error : c.dim)
-          .child(doc.error || t("files.loadingFile"));
+          .child(zedEmpty(c, { id: paneId, title: doc.error || t("files.loadingFile") }));
       };
 
       const primaryMdActive = this.primaryDoc.previewMarkdown && this.primaryDoc.markdownRendered;
@@ -1853,11 +1772,11 @@ export default class KeepFileViewer extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .h(26)
-                    .px(10)
+                    .h(UI.sectionHeadH)
+                    .px(UI.inset)
                     .bg(c.chrome)
                     .items_center()
-                    .child(flexTruncateText(activeTab.name, { size: UI.fsMeta, weight: "medium", color: c.fg }))
+                    .child(flexTruncateText(activeTab.name, { size: UI.fsSub, weight: "medium", color: c.fg }))
                 )
                 .child(renderDocBody(this.primaryDoc, this.editorState, `fv-body-primary-${mySlot}`, primaryMdActive))
             )
@@ -1874,8 +1793,9 @@ export default class KeepFileViewer extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .h(26)
-                    .px(10)
+                    .h(UI.sectionHeadH)
+                    .pl(6)
+                    .pr(UI.inset)
                     .gap(6)
                     .bg(c.chrome)
                     .items_center()
@@ -1885,20 +1805,20 @@ export default class KeepFileViewer extends View {
                         h_flex()
                           .flex_1()
                           .min_w(0)
-                          .h(22)
+                          .h(UI.btnSmH)
                           .px(6)
-                          .gap(5)
+                          .gap(6)
                           .items_center()
                           .hover((sh) => sh.bg(c.hover))
                           .tooltip(t("files.comparePickSecond"))
                           .child(
                             flexTruncateText(secTab?.name || t("files.comparePickSecond"), {
-                              size: UI.fsMeta,
+                              size: UI.fsSub,
                               weight: "medium",
-                              color: c.muted,
+                              color: c.fg,
                             })
                           )
-                          .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim)),
+                          .child(svg(I("chevron-down")).size(UI.iconSm).flex_none().text_color(c.dim)),
                         {
                           id: `fv-sec-picker-trigger-${mySlot}`,
                           role: "button",
@@ -1928,9 +1848,7 @@ export default class KeepFileViewer extends View {
                         id: `fv-compare-close-${mySlot}`,
                         icon: "x",
                         tip: t("common.close"),
-                        size: 20,
-                        iconSize: 11,
-                        quiet: true,
+                        size: "sm",
                         onClick: (_ev, c2) => {
                           toggleFileSplitCompare(tabId);
                           c2.notify();
@@ -2030,7 +1948,8 @@ export default class KeepFileViewer extends View {
               if (this.findOpen) {
                 this.closeFind(c2);
               } else {
-                this.returnTerminalFocus(tabId);
+                // A full-page file covers the terminal, so leaving the file has to uncover it.
+                this.returnTerminalFocus(tabId, { backToTerminal: isFull });
                 c2?.notify?.();
               }
             }

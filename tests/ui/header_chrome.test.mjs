@@ -28,7 +28,9 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
           });
         }
       });
+      drv.core.setUi({ projectFilter: "local::/tmp/elsewhere" });
       drv.clickElement(view.render(cx), "side-next-waiting");
+      assert.equal(drv.core.getState().ui.projectFilter, null, "A filter that hides the waiting thread is dropped");
       assert.ok(drv.host.runs.some((r) => r.cmd === "tab.select" && r.args.id === "tb4"));
       drv.core.mutateState((d) => {
         d.sessions.tb4 = drv.patchSessionView(d.sessions.tb4, { primaryAttention: null });
@@ -764,8 +766,8 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
         );
         assert.equal(compactWithChild.isWorkingNow, true);
         for (const [compact, grouped, multiline, height, shelfCompact] of [
-          [false, false, false, 96, true],
-          [false, false, false, 96, false],
+          [false, false, false, 92, true],
+          [false, false, false, 92, false],
           [true, false, false, 42, true],
           [true, false, false, 42, false],
           [false, true, true, 58, true],
@@ -779,6 +781,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             boringSidebarEnabled: grouped,
             boringSidebarMultilineRows: multiline,
           };
+          const approval = core.t(compact || grouped ? "badge.shortApprove" : "badge.pendingApproval");
           const waitRow = sbView.rowNodeFor(
             core.C(),
             { ...compactWithChild, badge: { id: "pending_approval" } },
@@ -788,7 +791,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             Date.now()
           );
           assert.ok(
-            drv.collectText(waitRow).includes(core.t("badge.shortApprove")),
+            drv.collectText(waitRow).some((v) => v.startsWith(approval)),
             "Approval remains visible in every layout"
           );
           sbView.hoveredRow = "tb1";
@@ -802,7 +805,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
             "tb1",
             Date.now()
           );
-          assert.ok(drv.collectText(hovering).includes(core.t("badge.shortApprove")));
+          assert.ok(drv.collectText(hovering).some((v) => v.startsWith(approval)));
           for (const action of ["pin", "snz", "await", "stl"]) assert.ok(findById(hovering, `ra-${action}-tb1`).node);
           if (compact || grouped) {
             sbView.viewW = 220;
@@ -849,7 +852,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
               );
               assert.equal(
                 nodeProps(findById(row, "th-item-tb1").node).h,
-                pinned ? 96 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 96) : height,
+                pinned ? 92 : ["working", "snoozed", "settled"].includes(section) ? (shelfCompact ? 42 : 92) : height,
                 `${section} respects independent list and shelf densities`
               );
             }
@@ -1636,7 +1639,7 @@ describe("Header, side/panel head, subtabs & cascade settle", () => {
     assert.ok(findById(strip(), "hdr-filetab-7").node);
     assert.equal(view._tabScroll.scrollToCalls.at(-1), 7, "the opened file is brought into view");
 
-    // Eight 100px tabs, 256px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
+    // Eight 100px tabs, 252px visible between the arrows, scrolled to 250px: tabs 2 and 5 are cut off.
     for (const slot of nodeChildren(strip())) nodeHandler(slot, "size_change")({ width: 100, height: 46 }, cx);
     nodeHandler(findById(view.render(cx), "hdr-tabs-slot").node, "size_change")({ width: 300, height: 46 }, cx);
     view._tabScroll._mockOffset = { x: 250, y: 0 };

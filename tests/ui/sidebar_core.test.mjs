@@ -51,6 +51,68 @@ describe("Sidebar core interactions & sort/regression guards", () => {
     }
   });
 
+  test("A long list draws the rows near the viewport, and render leaves the row model alone", async () => {
+    const drv = createUiDriver({ virtualClock: true });
+    activeDrv = drv;
+    drv.seedWorkspace();
+    const { core, host } = drv;
+    const ids = Array.from({ length: 40 }, (_, i) => `far-${i}`);
+    const now = drv.now();
+    for (const [i, id] of ids.entries()) {
+      host.spaces[0].tabs.push({ id, index: 10 + i, name: id, named: true, active: false, settled: false });
+    }
+    core.mutateState((d) => {
+      ids.forEach((id, i) => {
+        d.sessions[id] = drv.mkSessionView({
+          id,
+          spaceId: "sp1",
+          title: id,
+          shelf: "active",
+          ownActivity: "idle",
+          lastActivityAt: now - (i + 1) * 3_600_000,
+        });
+      });
+    });
+    const { view, cx } = drv.mountView("keep-sidebar");
+    try {
+      nodeHandler(drv.findById(view.render(cx), "keep-sidebar-root").node, "size_change")(
+        { width: 312, height: 600 },
+        cx
+      );
+      const top = drv.collectIds(view.render(cx));
+      assert.ok(top.includes("th-item-far-0"));
+      assert.ok(!top.includes("th-item-far-39"), "A row far below is not drawn");
+      assert.ok(top.includes("sb-pos-far-39"), "It still holds its place");
+      // The first layout asks for the open thread's row, whose place stays drawn until that scroll lands.
+      await drv.clock.advance(60);
+
+      view.topScroll._mockOffset = { x: 0, y: 3000 };
+      let notified = 0;
+      const wheelCx = { ...cx, notify: () => notified++ };
+      nodeHandler(drv.findById(view.render(cx), "sb-top-scroll").node, "scroll_wheel")(
+        { delta: { x: 0, y: -400 } },
+        wheelCx
+      );
+      assert.ok(notified > 0, "Scrolling towards undrawn rows asks for a redraw");
+      const scrolled = drv.collectIds(view.render(cx));
+      assert.ok(scrolled.includes("th-item-far-34"));
+      assert.ok(!scrolled.includes("th-item-far-0"));
+
+      host.modelSync = false;
+      const model = view._modelCache;
+      core.mutateState((d) => {
+        d.sessions["far-34"] = drv.patchSessionView(d.sessions["far-34"], { shelf: "archived", archivedAt: now });
+      });
+      view.render(cx);
+      assert.equal(view._modelCache, model, "A render draws the last model");
+      assert.equal(view.syncModel(), true);
+      assert.ok(!drv.collectIds(view.render(cx)).includes("sb-pos-far-34"));
+      assert.equal(view.syncModel(), false, "An unchanged workspace keeps its model");
+    } finally {
+      view.close();
+    }
+  });
+
   test("An empty workspace offers project setup and a scratch thread, not an empty search", () => {
     const drv = createUiDriver();
     activeDrv = drv;
@@ -98,7 +160,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         });
       pin("pinned");
       const pinned = sidebar.view.render(sidebar.cx);
-      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 96);
+      assert.equal(nodeProps(drv.findById(pinned, "th-item-tb1").node).h, 92);
       assert.ok(drv.findById(pinned, "ra-title-tb1").node);
       pin("active");
       assert.equal(nodeProps(drv.findById(sidebar.view.render(sidebar.cx), "th-item-tb1").node).h, 42);
@@ -144,10 +206,10 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       };
 
       // Boundaries hold for 10px past the width a tier was entered at.
-      assert.equal(at(0), 96, "An unmeasured sidebar uses the default layout");
-      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [96, 96, 114, 114, 114, 96]);
-      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [96, 77, 77, 77, 96, 96]);
-      assert.deepEqual([248, 440, 248].map(at), [114, 77, 114], "A jump skips the layout between");
+      assert.equal(at(0), 92, "An unmeasured sidebar uses the default layout");
+      assert.deepEqual([312, 300, 299, 305, 309, 310].map(at), [92, 92, 110, 110, 110, 92]);
+      assert.deepEqual([399, 400, 395, 390, 389, 395].map(at), [92, 73, 73, 73, 92, 92]);
+      assert.deepEqual([248, 440, 248].map(at), [110, 73, 110], "A jump skips the layout between");
 
       // A drag reports every pixel; the switch lands on the boundary, not on the next 8px redraw.
       const drag = (width) => {
@@ -167,12 +229,12 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         return out;
       };
       assert.deepEqual(switches(280, 420), [
-        [310, 96],
-        [400, 77],
+        [310, 92],
+        [400, 73],
       ]);
       assert.deepEqual(switches(420, 280), [
-        [389, 96],
-        [299, 114],
+        [389, 92],
+        [299, 110],
       ]);
 
       const variants = [
@@ -183,9 +245,9 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         { ...base, branch: null, machine: null, isScratch: true, trackedPrs: null, pr: { number: 7, state: "OPEN" } },
       ];
       for (const [width, expected] of [
-        [248, 114],
-        [312, 96],
-        [440, 77],
+        [248, 110],
+        [312, 92],
+        [440, 73],
       ]) {
         at(width);
         for (const item of variants) assert.equal(height(item), expected, `One height for every card at ${width}px`);
@@ -243,7 +305,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
 
       // The boundary widths follow the UI font.
       host.settings = { ...host.settings, ui_font_size: 18 };
-      assert.deepEqual([400, 440, 554, 540, 538].map(at), [154, 128, 101, 101, 128]);
+      assert.deepEqual([400, 440, 554, 540, 538].map(at), [150, 124, 97, 97, 124]);
     } finally {
       view.close();
     }
@@ -514,7 +576,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       assert.equal(nodeProps(title).text_size, core.UI.fsBody, "Full-card title matches the body role");
       assert.ok(nodeProps(title).text_size > core.UI.fsMeta, "The session title is larger than the metadata");
       assert.equal(nodeProps(title).line_height, "19px", "GPUI treats numeric line heights as font multipliers");
-      assert.equal(activeH, 96);
+      assert.equal(activeH, 92);
       assert.ok(Object.hasOwn(nodeProps(title), "font_semibold"), "Selected card title uses semibold weight");
       // Verify bottom shelf compact row title steps down to fsSub
       const shelfRow = findById(getTree(), "th-item-tb2").node;
@@ -603,8 +665,8 @@ describe("Sidebar core interactions & sort/regression guards", () => {
             `${sec} card actions share the project line, not the title's`
           );
           assert.ok(
-            collectIds(nodeChildren(firstLine).at(-1)).includes(actionId),
-            `${sec} card at ${width}px ends its first line with the actions`
+            collectIds(nodeChildren(firstLine).at(needsAnswer ? -2 : -1)).includes(actionId),
+            `${sec} card at ${width}px ends its first line with the actions, or the status that stays`
           );
         }
       }
@@ -658,7 +720,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
 
       // Grouping mode toggle via footer chip (Inbox <-> By Project) -> pg-hdr-* & pg-new-* & pg-rm-*
       const alphaKey = core.getAllProjects().find((p) => p.name === "alpha").key;
-      clickElement(getTree(), "sb-footer-mode");
+      clickElement(getTree(), "sb-footer-mode-projects");
       assert.equal(core.getSettings().boringSidebarEnabled, true, "sb-footer-mode switches to By Project mode");
       const prePgOv = host.overlays.length;
       clickElement(getTree(), `pg-new-${alphaKey}`);
@@ -675,14 +737,14 @@ describe("Sidebar core interactions & sort/regression guards", () => {
       clickElement(getTree(), `pg-hdr-${alphaKey}`); // project header opens Project Home
       assert.equal(core.isProjectHomeOpen(), true, "pg-hdr opens Project Home in By Project mode");
       core.closeProjectHome();
-      clickElement(getTree(), "sb-footer-mode");
+      clickElement(getTree(), "sb-footer-mode-inbox");
       assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
 
       // Search typing + Escape chain: (1) closes open popup if any -> (2) clears search -> (3) focuses terminal pane
       view.search.set_value("Active");
       view.search.emit("change", {}, cx);
       let sTree = getTree();
-      assert.ok(collectIds(sTree).includes("sb-search-clear"));
+      assert.ok(collectIds(sTree).includes("sb-search-wrap-clear"));
       view.search.emit("submit", {}, cx);
       assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
       pressKey(sTree, "sb-search-wrap", "escape"); // closes open pg-menu popup first
@@ -887,7 +949,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
         const expTotalH =
           2 +
-          32 * 3 +
+          core.UI.sectionHeadH * 3 +
           (nodeProps(expWorkBody)?.h || 0) +
           (nodeProps(expSnzBody)?.h || 0) +
           (nodeProps(expSetBody)?.h || 0);
@@ -967,7 +1029,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
         const fullSetBody = findById(fullTopTree, "sb-shelf-body-settled").node;
         const fullBotTotal =
           2 +
-          32 * 3 +
+          core.UI.sectionHeadH * 3 +
           (nodeProps(fullWorkBody)?.h || 0) +
           (nodeProps(fullSnzBody)?.h || 0) +
           (nodeProps(fullSetBody)?.h || 0);
@@ -1211,7 +1273,7 @@ describe("Sidebar core interactions & sort/regression guards", () => {
           dmIds.includes("dormant-resume-keep"),
         "keep-dormant settled status strip renders all 3 actions"
       );
-      assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
+      assert.ok(dmTxt.includes(core.t("dormant.promptHintSettled")), "keep-dormant renders shortcut resume hint");
       clickElement(dmTree, "dormant-resume-primary");
       await flushAsync();
       await flushAsync();

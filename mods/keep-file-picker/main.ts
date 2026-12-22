@@ -7,9 +7,13 @@ import {
   UI,
   t,
   createViewScope,
-  flexTruncateText,
+  listCursorIndex,
+  zedEmpty,
+  zedMenuList,
+  zedMenuRow,
+  zedParentScope,
   zedPopupFrame,
-  zedRailRow,
+  zedSectionHead,
   zedIconBtn,
   zedBtn,
   bindPopupEscapeKey,
@@ -107,8 +111,8 @@ export default class KeepFilePicker extends View {
         closePopupAction(this.liveProps(), "action");
       };
 
-      const listH = Math.min(260, Math.max(60, files.length * 30 + 6));
-      const needsScroll = files.length * 30 + 6 > 260;
+      const maxListH = 260;
+      const needsScroll = files.length * UI.listRowH + UI.menuPadY * 2 > maxListH;
 
       return zedPopupFrame(c, {
         id: "keep-file-picker-popup",
@@ -121,105 +125,68 @@ export default class KeepFilePicker extends View {
             closePopupAction(this.liveProps(), "escape");
             return;
           }
-          if (files.length === 0) return;
-          if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
-            this.at = (this.at + 1) % files.length;
-            this.scroll?.scroll_to_item?.(this.at);
+          if (!nk.unmodified) return;
+          const next = listCursorIndex(nk.key, this.at, files.length);
+          if (next !== null) {
+            this.at = next;
+            this.scroll?.scroll_to_item?.(next);
             c2.notify();
-          } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
-            this.at = (this.at - 1 + files.length) % files.length;
-            this.scroll?.scroll_to_item?.(this.at);
-            c2.notify();
-          } else if (nk.key === "enter" && nk.unmodified) {
-            selectIdx(this.at);
-          }
+          } else if (nk.key === "enter") selectIdx(this.at);
         },
         child: v_flex()
           .w_full()
           .bg(c.popover)
           .child(
-            h_flex()
-              .flex_none()
-              .w_full()
-              .h(26)
-              .px(9)
-              .bg(c.chrome)
-              .items_center()
-              .justify_between()
-              .gap(6)
-              .child(
-                flexTruncateText(mode === "secondary" ? t("files.pickerCompareTitle") : t("files.pickerTitle"), {
-                  size: UI.fsMeta,
-                  weight: "semibold",
-                  color: c.dim,
-                })
-              )
-              .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(`${files.length}`))
+            zedSectionHead(c, {
+              label: mode === "secondary" ? t("files.pickerCompareTitle") : t("files.pickerTitle"),
+              count: files.length,
+            })
           )
           .when(files.length === 0, (el) =>
-            el.child(div().p(12).text_size(UI.fsSub).text_color(c.dim).child(t("files.pickerEmpty")))
+            el.child(
+              v_flex()
+                .h(96)
+                .child(zedEmpty(c, { title: t("files.pickerEmpty") }))
+            )
           )
           .when(files.length > 0, (el) =>
             el.child(
               zedScrollRegion(
-                v_flex()
-                  .w_full()
-                  .when(needsScroll, (x) => x.h(listH).overflow_hidden().overflow_y_scrollbar())
-                  .py(3)
-                  .children(
-                    files.map((ft, idx) => {
-                      const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
-                      const ext = fileExtensionOf(ft.name);
-                      const ec = fileExtensionColor(c, ext);
-                      const key = fileTabKey(ft.path, ft.machine);
-                      return zedRailRow(c, {
-                        id: `fp-row-${idx}-${key}`,
-                        h: 30,
-                        px: 9,
-                        railColor: isActive ? c.selRail : "#00000000",
-                        bg: isActive ? c.selected : this.at === idx ? c.hover : "#00000000",
-                        hoverBg: isActive ? c.selected : c.hover,
-                        onClick: () => selectIdx(idx),
-                        child: h_flex()
-                          .w_full()
-                          .items_center()
-                          .justify_between()
-                          .gap(6)
-                          .child(
-                            h_flex()
-                              .flex_1()
-                              .min_w(0)
-                              .gap(6)
-                              .items_center()
-                              .child(div().flex_none().text_size(UI.fsMicro).font_semibold().text_color(ec).child(ext))
-                              .child(
-                                flexTruncateText(ft.name, {
-                                  size: UI.fsSub,
-                                  weight: isActive ? "semibold" : "medium",
-                                  color: isActive ? c.fg : c.muted,
-                                  childEl: div()
-                                    .when(ft.preview, (el2) => el2.italic())
-                                    .text_size(UI.fsSub)
-                                    .when(isActive, (el2) => el2.font_semibold())
-                                    .when(!isActive, (el2) => el2.font_medium())
-                                    .text_color(isActive ? c.fg : c.muted)
-                                    .truncate()
-                                    .child(ft.name),
-                                })
-                              )
-                          )
-                          .when(mode !== "secondary", (el2) =>
-                            el2.child(
+                zedMenuList(
+                  files.map((ft, idx) => {
+                    const isActive = ft.path === currentPath && (ft.machine ?? null) === (currentMachine ?? null);
+                    const ext = fileExtensionOf(ft.name);
+                    const rowId = `fp-row-${idx}-${fileTabKey(ft.path, ft.machine)}`;
+                    return zedMenuRow(c, {
+                      id: rowId,
+                      label: ft.name,
+                      tooltip: ft.path,
+                      cursor: this.at === idx,
+                      current: isActive,
+                      icon: div()
+                        .w(28)
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_size(UI.fsMeta)
+                        .font_semibold()
+                        .text_color(fileExtensionColor(c, ext))
+                        .child(ext),
+                      trailing: h_flex()
+                        .flex_none()
+                        .gap(8)
+                        .items_center()
+                        .when(Boolean(ft.preview), (el2) =>
+                          el2.child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("common.preview")))
+                        )
+                        .when(mode !== "secondary", (el2) =>
+                          el2.child(
+                            zedParentScope(rowId, () =>
                               zedIconBtn(c, {
                                 id: `fp-close-${idx}`,
                                 icon: "x",
                                 tip: t("common.close"),
-                                size: 18,
-                                iconSize: 11,
-                                quiet: true,
-                                onMouseDown: (_ev, c2) => c2.stop_propagation(),
+                                size: "xs",
                                 onClick: (_ev, c2) => {
-                                  c2.stop_propagation();
                                   const remaining = closeFileTab(tabId, ft.path, ft.machine).files.length;
                                   if (remaining === 0) {
                                     focusActiveTerminalPane(tabId);
@@ -228,10 +195,19 @@ export default class KeepFilePicker extends View {
                                 },
                               })
                             )
-                          ),
-                      });
-                    })
-                  ),
+                          )
+                        )
+                        // The check of the open file sits past the close button, so the others keep its place.
+                        .when(!isActive, (el2) => el2.child(div().size(UI.iconSm).flex_none())),
+                      onHover: (hovered, c2) => {
+                        if (!hovered || this.at === idx) return;
+                        this.at = idx;
+                        c2.notify();
+                      },
+                      onClick: () => selectIdx(idx),
+                    });
+                  })
+                ).when(needsScroll, (x) => x.h(maxListH).overflow_hidden().overflow_y_scrollbar()),
                 "fp-list",
                 this.scroll,
                 { trackScroll: true }
@@ -243,18 +219,16 @@ export default class KeepFilePicker extends View {
               h_flex()
                 .flex_none()
                 .w_full()
-                .h(30)
-                .px(8)
-                .bg(c.chrome)
+                .h(UI.dlgFootH)
                 .border_t(1)
                 .border_color(c.borderSubtle)
-                .items_center()
+                .items_stretch()
                 .justify_end()
                 .child(
                   zedBtn(c, {
                     id: "fp-close-all",
                     label: t("files.pickerCloseAll"),
-                    size: "xs",
+                    flush: true,
                     variant: "ghost",
                     onClick: () => {
                       if (tabId) {

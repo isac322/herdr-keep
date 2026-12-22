@@ -3,6 +3,7 @@ import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { checking, props, panes, terminals, spaces } from "herdr";
 import {
+  ACTION_ICON,
   C,
   I,
   UI,
@@ -44,6 +45,8 @@ import {
   openProjectHome,
   formatBindingLabel,
   formatHostLabel,
+  listCursorIndex,
+  machineTone,
   zedPill,
   renderProjectIcon,
   PROJECT_QUICK_SWATCHES,
@@ -58,16 +61,19 @@ import {
   closePopupAction,
   safeCloseOverlay,
   toggleAnchoredPopup,
-  zedRailRow,
   zedIconBtn,
   zedBtn,
   zedInputBar,
   zedKbd,
+  zedMenuList,
+  zedMenuRow,
+  zedMenuSep,
   zedPopupFrame,
+  zedSeg,
+  zedUnreadDot,
   bindPopupEscapeKey,
   t,
   zedInteractive,
-  zedTab,
   withFrameSnapshot,
   createViewScope,
   normalizeKey,
@@ -85,7 +91,7 @@ type MenuActionItem = {
   id: string;
   label: string;
   shortLabel?: string;
-  icon: string;
+  icon: string | ((c: ThemePalette) => Element);
   shortcut?: string;
   danger?: boolean;
   keepOpen?: boolean;
@@ -97,8 +103,9 @@ type MenuActionItem = {
 
 type MenuItem = { sep: true } | MenuActionItem;
 
-function menuSeparator(c: ThemePalette): Element {
-  return div().w_full().flex_none().my(2).border_t(1).border_color(c.border);
+/** The caption of a group of controls inside the project menu. */
+function groupLabel(c: ThemePalette, text: string): Element {
+  return div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(text);
 }
 
 export default class KeepContextMenu extends View {
@@ -228,6 +235,16 @@ export default class KeepContextMenu extends View {
     return true;
   }
 
+  /** Moves the cursor for an arrow, Home or End over the rows that can be used. False for other keys. */
+  private moveCursor(key: string, items: MenuActionItem[], cx: Context): boolean {
+    const usable = items.flatMap((item, idx) => (item.disabled ? [] : [idx]));
+    const next = listCursorIndex(key, usable.indexOf(this.at), usable.length);
+    if (next === null) return false;
+    this.at = usable[next];
+    cx.notify();
+    return true;
+  }
+
   invokeItem(item: MenuActionItem | undefined, cx: KeepCx | null | undefined) {
     if (!item || this._busy || item.disabled) return;
     const popupProps = this.liveProps();
@@ -317,16 +334,16 @@ export default class KeepContextMenu extends View {
         id: "pin",
         label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
         shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
-        icon: isPinned ? "pin-off" : "pin",
+        icon: isPinned ? ACTION_ICON.unpin : ACTION_ICON.pin,
         shortcut: shortcut("keep-header.toggle_pin"),
         directAsync: !isPinned && autoResumes,
         run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
       },
       {
         id: "snooze",
-        label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}...`,
+        label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}…`,
         shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
-        icon: isSnoozed ? "bell" : "alarm-clock",
+        icon: isSnoozed ? "bell" : ACTION_ICON.snooze,
         shortcut: shortcut("keep-header.open_snooze"),
         opensPopup: !isSnoozed,
         directAsync: isSnoozed && autoResumes,
@@ -344,7 +361,7 @@ export default class KeepContextMenu extends View {
         id: "settle",
         label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
         shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
-        icon: isSettled ? "rotate-ccw" : "moon",
+        icon: isSettled ? ACTION_ICON.unsettle : ACTION_ICON.settle,
         shortcut: shortcut("keep-header.toggle_settle"),
         directAsync: isSettled && autoResumes,
         run: () => requestSettleThread(tabId, !isSettled, "manual"),
@@ -353,7 +370,7 @@ export default class KeepContextMenu extends View {
         id: "mem",
         label: memBusyLabel ?? (isUnloaded ? t("ctx.memResume") : t("ctx.memUnload")),
         shortLabel: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
-        icon: isUnloaded ? "play" : "cpu",
+        icon: isUnloaded ? ACTION_ICON.resume : ACTION_ICON.sleep,
         disabled: memBusyLabel != null,
         directAsync: true,
         run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
@@ -382,13 +399,13 @@ export default class KeepContextMenu extends View {
       {
         id: "unread",
         label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
-        icon: "circle-check",
+        icon: (c) => zedUnreadDot(c),
         run: () => markUnread(tabId, !isUnread),
       },
       {
         id: "rename",
         label: t("ctx.renameThread"),
-        icon: "edit",
+        icon: ACTION_ICON.rename,
         shortcut: shortcut("keep-header.rename_thread", "F2"),
         keepOpen: true,
         run: (c2) => this.startThreadRename(c2),
@@ -429,14 +446,14 @@ export default class KeepContextMenu extends View {
       {
         id: "archive",
         label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
-        icon: isArchived ? "archive-restore" : "archive",
+        icon: isArchived ? ACTION_ICON.restore : ACTION_ICON.archive,
         directAsync: isArchived && autoResumes,
         run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
       },
       {
         id: "delete",
         label: t("ctx.deleteThread"),
-        icon: "trash",
+        icon: ACTION_ICON.delete,
         danger: true,
         directAsync: !s.confirmThreadDelete,
         run: () => deleteThread(tabId),
@@ -445,70 +462,22 @@ export default class KeepContextMenu extends View {
   }
 
   renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number, triage = false): Element {
-    const sel = !item.disabled && actIdx === this.at;
-    const fg = item.disabled ? c.dim : item.danger ? c.error : sel ? c.fg : c.muted;
-    const bg = sel ? c.selected : "#00000000";
-    const hoverBg = item.disabled ? undefined : sel ? c.selected : c.hover;
-    const label = (triage && item.shortLabel) || item.label;
-    const onHover = (hovered: boolean, cx: Context) => {
-      if (!item.disabled && hovered && this.at !== actIdx) {
+    return zedMenuRow(c, {
+      id: triage ? `cm-grid-${item.id}` : `cm-${item.id}-${idx}`,
+      role: triage ? "button" : "row",
+      label: (triage && item.shortLabel) || item.label,
+      icon: typeof item.icon === "function" ? item.icon(c) : item.icon,
+      trailing: item.shortcut,
+      cursor: actIdx === this.at,
+      disabled: item.disabled,
+      danger: item.danger,
+      confirmRequired: Boolean(item.danger),
+      onHover: (hovered, cx) => {
+        if (item.disabled || !hovered || this.at === actIdx) return;
         this.at = actIdx;
         cx.notify();
-      }
-    };
-    const onClick = (_e: unknown, cx: Context) => {
-      if (!item.disabled) this.invokeItem(item, cx);
-    };
-    const child = h_flex()
-      .w_full()
-      .items_center()
-      .justify_between()
-      .gap(8)
-      .child(
-        h_flex()
-          .flex_1()
-          .gap(8)
-          .items_center()
-          .min_w(0)
-          .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(fg))
-          .child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }))
-      )
-      .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!)));
-
-    if (triage) {
-      return zedInteractive(
-        h_flex()
-          .w_full()
-          .h(UI.listRowH)
-          .px(8)
-          .bg(bg)
-          .items_center()
-          .when(Boolean(hoverBg), (el) => el.hover((style) => style.bg(hoverBg!)))
-          .child(child),
-        {
-          id: `cm-grid-${item.id}`,
-          role: "button",
-          label,
-          enabled: !item.disabled,
-          selected: sel,
-          confirmRequired: Boolean(item.danger),
-          cursorPointer: !item.disabled,
-          onHover,
-          onClick,
-        }
-      );
-    }
-
-    return zedRailRow(c, {
-      id: `cm-${item.id}-${idx}`,
-      h: UI.listRowH,
-      px: 8,
-      confirmRequired: Boolean(item.danger),
-      bg,
-      hoverBg,
-      onHover,
-      onClick,
-      child,
+      },
+      onClick: (_ev, cx) => this.invokeItem(item, cx),
     });
   }
 
@@ -569,7 +538,7 @@ export default class KeepContextMenu extends View {
       {
         id: "proj-new",
         label: t("sidebar.newThread"),
-        icon: "plus",
+        icon: ACTION_ICON.newThread,
         run: () =>
           openNewThreadDialog({
             projectKey: uProj?.projectId || p.projectKey,
@@ -606,7 +575,7 @@ export default class KeepContextMenu extends View {
             {
               id: "proj-cleanup-settings",
               label: t("ctx.projectCleanup"),
-              icon: "trash",
+              icon: "hard-drive",
               run: () => openSettingsDialog({ tab: "storage", machine: targetMachine }),
             },
           ]
@@ -666,14 +635,8 @@ export default class KeepContextMenu extends View {
           this._renameCancelled = true;
           return closePopupAction(p, "escape");
         }
-        if (anyInputFocused([this.renameInput], c2)) return;
-        if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
-          this.at = (this.at + 1) % actionable.length;
-          c2.notify();
-        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
-          this.at = (this.at - 1 + actionable.length) % actionable.length;
-          c2.notify();
-        } else if (nk.key === "enter" && nk.unmodified) {
+        if (!nk.unmodified || anyInputFocused([this.renameInput], c2)) return;
+        if (!this.moveCursor(nk.key, actionable, c2) && nk.key === "enter") {
           this.invokeItem(actionable[this.at], c2);
         }
       },
@@ -682,8 +645,8 @@ export default class KeepContextMenu extends View {
         .bg(c.popover)
         .child(
           h_flex()
-            .h(UI.listRowH)
-            .px(8)
+            .h(UI.dlgHeadH)
+            .px(UI.inset)
             .items_center()
             .justify_between()
             .gap(8)
@@ -695,7 +658,7 @@ export default class KeepContextMenu extends View {
                 .items_center()
                 .child(
                   renderProjectIcon(curName, {
-                    size: 14,
+                    size: UI.icon,
                     c,
                     showFavicons: getSettings().showRepoFavicons !== false,
                     color: curColor,
@@ -708,11 +671,7 @@ export default class KeepContextMenu extends View {
                 .child(flexTruncateText(curName, { size: UI.fsControl, weight: "semibold", color: c.fg }))
                 .when(!isMultiBinding && Boolean(targetMachine), (el) =>
                   el.child(
-                    div()
-                      .text_size(UI.fsMeta)
-                      .text_color(c.accentText)
-                      .flex_none()
-                      .child(formatHostLabel(targetMachine))
+                    div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(formatHostLabel(targetMachine))
                   )
                 )
             )
@@ -721,12 +680,9 @@ export default class KeepContextMenu extends View {
         .when(Boolean(isMultiBinding && uProj), (el) =>
           el.child(
             h_flex()
-              .px(9)
-              .py(5)
+              .px(UI.inset)
+              .pb(8)
               .gap(4)
-              .bg(c.chrome)
-              .border_t(1)
-              .border_color(c.floatEdge)
               .flex_wrap()
               .children(
                 uProj!.bindings.map((bd) => {
@@ -734,7 +690,7 @@ export default class KeepContextMenu extends View {
                   return zedPill(c, {
                     id: `cm-proj-bind-${bd.bindingKey}`,
                     label: formatBindingLabel(bd, uProj!.bindings),
-                    tone: sel ? "accent" : !bd.online ? "error" : "neutral",
+                    tone: sel ? "accent" : !bd.online ? machineTone("offline") : "neutral",
                     surface: sel ? "tinted" : "raised",
                     size: "xs",
                     dot: !bd.online,
@@ -749,11 +705,12 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .px(9)
-            .py(7)
+            .px(UI.inset)
+            .py(8)
             .gap(6)
-            .bg(c.raised)
-            .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.projectColor")))
+            .border_t(1)
+            .border_color(c.border)
+            .child(groupLabel(c, t("ctx.projectColor")))
             .child(
               h_flex()
                 .w_full()
@@ -808,18 +765,17 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .px(9)
-            .py(7)
+            .px(UI.inset)
+            .py(8)
             .gap(6)
-            .bg(c.raised)
             .border_t(1)
-            .border_color(c.floatEdge)
+            .border_color(c.border)
             .child(
               h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.projectIcon")))
+                .child(groupLabel(c, t("ctx.projectIcon")))
                 .child(
                   zedBtn(c, {
                     id: "cm-proj-icon-auto",
@@ -847,7 +803,7 @@ export default class KeepContextMenu extends View {
                           .flex_1()
                           .h(UI.ctlH)
                           .rounded(0)
-                          .bg(sel ? c.selected : c.chrome)
+                          .bg(sel ? c.selected : c.raised)
                           .border_1()
                           .border_color(sel ? c.accent : "#00000000")
                           .flex()
@@ -858,8 +814,7 @@ export default class KeepContextMenu extends View {
                           })
                           .child(
                             svg(I(slug))
-                              .w(13)
-                              .h(13)
+                              .size(UI.icon)
                               .text_color(sel ? c.accentText : c.muted)
                           ),
                         {
@@ -882,63 +837,38 @@ export default class KeepContextMenu extends View {
         .when(Boolean(ovKey), (el) =>
           el.child(
             v_flex()
-              .px(9)
-              .py(6)
-              .gap(5)
-              .bg(c.raised)
-              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("settings.pcSection")))
+              .px(UI.inset)
+              .py(8)
+              .gap(6)
+              .border_t(1)
+              .border_color(c.border)
+              .child(groupLabel(c, t("settings.pcSection")))
               .child(
-                h_flex()
-                  .w_full()
-                  .gap(0)
-                  .bg(c.chrome)
-                  .children(
+                h_flex().child(
+                  zedSeg(
+                    c,
+                    "cm-proj-cl",
                     [
-                      { id: "inherit", label: t("settings.pcInherit") },
-                      { id: "off", label: t("settings.pcOff") },
-                      { id: "custom", label: t("settings.pcCustom") },
-                    ].map((opt) => {
-                      const active = curOvMode === opt.id;
-                      return zedTab(
-                        div()
-                          .flex_1()
-                          .h(UI.ctlH)
-                          .px(6)
-                          .flex()
-                          .items_center()
-                          .justify_center()
-                          .bg(active ? c.selected : "#00000000")
-                          .hover((sh) => {
-                            if (!active) sh.bg(c.hover).text_color(c.fg);
-                          })
-                          .child(
-                            div()
-                              .text_size(UI.fsMeta)
-                              .text_color(active ? c.fg : c.muted)
-                              .when(active, (l) => l.font_semibold())
-                              .when(!active, (l) => l.font_medium())
-                              .child(opt.label)
-                          ),
-                        {
-                          id: `cm-proj-cl-${opt.id}`,
-                          label: opt.label,
-                          selected: active,
-                          onClick: (_e, c2) => setProjCleanupMode(opt.id, c2),
-                        }
-                      );
-                    })
+                      { value: "inherit", label: t("settings.pcInherit") },
+                      { value: "off", label: t("settings.pcOff") },
+                      { value: "custom", label: t("settings.pcCustom") },
+                    ],
+                    curOvMode,
+                    setProjCleanupMode
                   )
+                )
               )
           )
         )
         .when(Boolean(this.renameInput), (el) =>
           el.child(
             v_flex()
-              .px(9)
-              .py(7)
-              .gap(5)
-              .bg(c.popover)
-              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.renameProjectLabel")))
+              .px(UI.inset)
+              .py(8)
+              .gap(6)
+              .border_t(1)
+              .border_color(c.border)
+              .child(groupLabel(c, t("ctx.renameProjectLabel")))
               .child(
                 zedInputBar(c, {
                   id: "cm-proj-rename-bar",
@@ -951,18 +881,19 @@ export default class KeepContextMenu extends View {
                     icon: "check",
                     tip: t("common.confirm"),
                     flush: true,
-                    bg: c.raised,
                     size: UI.dlgHeadH,
-                    iconSize: 13,
                     onClick: (_e, c2) => this.commitProjectRename(c2, true),
                   }),
                 })
               )
           )
         )
-        .children(
-          actions.map((item, idx) =>
-            item.sep ? menuSeparator(c) : this.renderMenuRow(c, item, idx, actionable.indexOf(item))
+        .child(div().w_full().flex_none().border_t(1).border_color(c.border))
+        .child(
+          zedMenuList(
+            actions.map((item, idx) =>
+              item.sep ? zedMenuSep(c) : this.renderMenuRow(c, item, idx, actionable.indexOf(item))
+            )
           )
         ),
     });
@@ -1003,20 +934,8 @@ export default class KeepContextMenu extends View {
             if (anyInputFocused([this.renameInput], c2)) return;
           }
           if (nk.key === "escape" && nk.unmodified) return closePopupAction(this.liveProps(), "escape");
-          const down = nk.key === "down" || nk.key === "arrowdown";
-          const up = nk.key === "up" || nk.key === "arrowup";
-          if ((down || up) && nk.unmodified) {
-            const n = actionable.length;
-            const step = down ? 1 : -1;
-            for (let i = 1; i <= n; i++) {
-              const idx = (this.at + i * step + n) % n;
-              if (!actionable[idx]?.disabled) {
-                this.at = idx;
-                break;
-              }
-            }
-            c2.notify();
-          } else if (nk.key === "enter" && nk.unmodified) {
+          if (!nk.unmodified) return;
+          if (!this.moveCursor(nk.key, actionable, c2) && nk.key === "enter") {
             this.invokeItem(actionable[this.at], c2);
           }
         },
@@ -1026,11 +945,12 @@ export default class KeepContextMenu extends View {
           .when(this._threadRenameActive && Boolean(this.renameInput), (el) =>
             el.child(
               v_flex()
-                .px(9)
-                .py(7)
-                .gap(5)
-                .bg(c.raised)
-                .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("header.renameThread")))
+                .px(UI.inset)
+                .py(8)
+                .gap(6)
+                .border_b(1)
+                .border_color(c.border)
+                .child(groupLabel(c, t("header.renameThread")))
                 .child(
                   zedInputBar(c, {
                     id: "cm-thread-rename-bar",
@@ -1043,26 +963,26 @@ export default class KeepContextMenu extends View {
                       icon: "check",
                       tip: t("common.confirm"),
                       flush: true,
-                      bg: c.raised,
                       size: UI.dlgHeadH,
-                      iconSize: 13,
                       onClick: (_e, c2) => this.commitThreadRename(c2),
                     }),
                   })
                 )
             )
           )
-          .children(
-            items.map((item, idx) => {
-              if (item.sep) return menuSeparator(c);
-              return this.renderMenuRow(
-                c,
-                item,
-                compactTriageLabels ? idx - TRIAGE_IDS.size : idx,
-                actionable.indexOf(item),
-                Boolean(compactTriageLabels && TRIAGE_IDS.has(item.id))
-              );
-            })
+          .child(
+            zedMenuList(
+              items.map((item, idx) => {
+                if (item.sep) return zedMenuSep(c);
+                return this.renderMenuRow(
+                  c,
+                  item,
+                  compactTriageLabels ? idx - TRIAGE_IDS.size : idx,
+                  actionable.indexOf(item),
+                  Boolean(compactTriageLabels && TRIAGE_IDS.has(item.id))
+                );
+              })
+            )
           ),
       })
         .opacity(this.opening ? 0.6 : 1)

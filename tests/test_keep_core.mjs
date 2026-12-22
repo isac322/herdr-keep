@@ -1713,7 +1713,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     fullscreen: true,
     active: true,
   };
-  assert.equal(core.titlebarLeftPadding(), 8);
+  assert.equal(core.titlebarLeftPadding(), 5);
 
   host.keys = [
     { section: "layout:keep", keys: "alt-shift-n", action: "mod.open:keep-new-thread" },
@@ -1729,7 +1729,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
   assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "Alt+Shift+N");
   assert.equal(core.formatShortcut("keep-header.toggle_sidebar"), "Alt+Shift+B");
-  assert.equal(core.titlebarLeftPadding(), 8);
+  assert.equal(core.titlebarLeftPadding(), 5);
   assert.equal(core.primaryEnterHint(), "Ctrl+↵");
 
   // D3b: window().visible (herdr-app 0.1.18+): only an explicit false pauses work
@@ -2986,7 +2986,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     for (const [label, prepareErr, describeErr, expectError] of [
       ["an unsent connector reset", rpcErr("connect_failed", true), null, "Not sent"],
       ["an EOF before welcome", rpcErr("disconnected", true), null, "Not sent"],
-      ["a written preparation lost with the socket", rpcErr("disconnected", false), null, "Result unknown — check"],
+      [
+        "a written preparation lost with the socket",
+        rpcErr("disconnected", false),
+        null,
+        "No reply. The change may still have gone through.",
+      ],
       ["an unreachable target", rpcErr("target_offline", true), null, null],
       ["an unreachable daemon", rpcErr("connect_failed", true), rpcErr("connect_failed", true), null],
       ["a probe that timed out", rpcErr("disconnected", true), rpcErr("timeout", true), "Not sent"],
@@ -5003,7 +5008,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(recAfter.unread, false);
     assert.equal(recAfter.seenTurn, 1);
 
-    // settleThread / snoozeThread / archiveThread emit no toast and clear unread
+    // settleThread / snoozeThread emit no toast; archiveThread offers Undo; all clear unread
     resetHost({
       tab: mkTab({ active: false }),
       agentStatus: "blocked",
@@ -5037,7 +5042,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.wakeThread("tb1");
     core.markUnread("tb1", true);
     core.archiveThread("tb1", true);
-    assert.equal(core.getState().ui.toast, null, "archiveThread emits no toast");
+    assert.deepEqual(
+      { ...core.getState().ui.toast?.undoAction },
+      { type: "unarchive", tabId: "tb1" },
+      "archiveThread offers Undo"
+    );
+    core.clearToast();
     assert.equal(core.getState().sessions.tb1.unread, false);
 
     // Sleep regression guards: legacy t3-dormant migration & resolveSessionView isUnloaded rules
@@ -6841,7 +6851,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await nextTurn();
       assert.equal(coreOutbox.getState().ui.checkingResult, false);
       assert.equal(coreOutbox.getState().sessions[laneA].shelf, settled ? "settled" : "active");
-      assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
+      assert.equal(
+        coreOutbox.getState().ui.toast?.message ?? null,
+        settled ? null : "No reply. The change may still have gone through."
+      );
       assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
     }
 

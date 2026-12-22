@@ -1,11 +1,9 @@
-import { View, div } from "gpui-kit";
+import { View } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
 import { props } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
-  UI,
   t,
   createViewScope,
   normalizeKey,
@@ -18,9 +16,7 @@ import {
   getScopeSettings,
   updateScopeSettings,
   DEFAULT_WORKTREE_CLEANUP,
-  zedBtn,
-  zedDlgHead,
-  zedDlgFoot,
+  zedConfirm,
   zedDialogFrame,
   safeCloseOverlay,
   withFrameSnapshot,
@@ -156,78 +152,22 @@ export default class KeepConfirm extends View {
         onKeyDown: (ev, c2) => {
           const nk = normalizeKey(ev);
           if (nk.key === "escape" && nk.unmodified && !this._submitting) safeCloseOverlay(this.liveProps().overlay);
-          else if (nk.key === "enter" && nk.unmodified) triggerConfirm(c2);
+          // A held Enter that opened this dialog must not also answer it.
+          else if (nk.key === "enter" && nk.unmodified && !ev.is_held) triggerConfirm(c2);
         },
-        child: v_flex()
-          .w_full()
-          .bg(c.popover)
-          .overflow_hidden()
-          .child(
-            zedDlgHead(c, {
-              icon: p.destructive ? "alert-triangle" : "info",
-              iconColor: p.destructive ? c.error : c.muted,
-              title: p.title || t("confirm.defaultTitle"),
-              onClose: () => {
-                if (!this._submitting) safeCloseOverlay(this.liveProps().overlay);
-              },
-              closeId: "confirm-close",
-            })
-          )
-          .child(
-            div()
-              .px(12)
-              .pt(8)
-              .pb(16)
-              .text_size(UI.fsBody)
-              .text_color(c.muted)
-              .child(p.message || t("confirm.defaultMsg"))
-          )
-          .child(
-            zedDlgFoot(c, {
-              rightEl: h_flex()
-                .h_full()
-                .p(0)
-                .gap(0)
-                .items_center()
-                .child(
-                  zedBtn(c, {
-                    id: "confirm-cancel",
-                    label: p.cancelLabel || t("common.cancel"),
-                    variant: "ghost",
-                    flush: true,
-                    minW: 64,
-                    disabled: this._submitting,
-                    onClick: () => safeCloseOverlay(this.liveProps().overlay),
-                  })
-                )
-                .when(hasSecondary, (el) =>
-                  el.child(
-                    zedBtn(c, {
-                      id: "confirm-secondary",
-                      label: p.secondaryLabel,
-                      variant: p.secondaryVariant || "default",
-                      flush: true,
-                      minW: 64,
-                      disabled: this._submitting,
-                      onClick: (_e, c2) => triggerSecondary(c2),
-                    })
-                  )
-                )
-                .child(
-                  zedBtn(c, {
-                    id: "confirm-ok",
-                    label: p.confirmLabel || t("common.confirm"),
-                    kbd: this._submitting ? null : "↵",
-                    variant: p.destructive ? "danger" : "primary",
-                    flush: true,
-                    minW: 64,
-                    disabled: this._submitting,
-                    confirmRequired: Boolean(p.destructive),
-                    onClick: (_e, c2) => triggerConfirm(c2),
-                  })
-                ),
-            })
-          ),
+        child: zedConfirm(c, {
+          title: p.title || t("confirm.defaultTitle"),
+          message: p.message || t("confirm.defaultMsg"),
+          confirmLabel: p.confirmLabel || t("common.confirm"),
+          cancelLabel: p.cancelLabel,
+          destructive: Boolean(p.destructive),
+          busy: this._submitting,
+          secondary: hasSecondary
+            ? { label: p.secondaryLabel, variant: p.secondaryVariant, onClick: triggerSecondary }
+            : null,
+          onConfirm: triggerConfirm,
+          onCancel: () => safeCloseOverlay(this.liveProps().overlay),
+        }),
       });
     }, this._scope);
   }

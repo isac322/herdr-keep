@@ -3,12 +3,16 @@ import { h_flex } from "gpui-base";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
+  UI,
   t,
   getSettings,
+  getState,
+  lookupSessionView,
   nextWaitingThread,
-  selectThread,
+  openNextWaitingThread,
+  resolveSessionAttentionTone,
   stepThread,
-  zedBtn,
+  zedPill,
   toggleLeftSidebar,
   getSideAnim,
   isSidebarHidden,
@@ -45,6 +49,9 @@ export default class KeepSideHead extends View {
       const sideOut = getSideAnim() !== "open";
       const padL = titlebarLeftPadding();
       const { waiting, target } = nextWaitingThread();
+      const waitingTone = target
+        ? resolveSessionAttentionTone(lookupSessionView(getState().sessions, target), { includeUnread: false })
+        : null;
       const shortcut = buildShortcutMap();
       const toggleKey = shortcut("keep-header.toggle_sidebar");
       const prevKey = shortcut("keep-header.prev_thread");
@@ -57,7 +64,7 @@ export default class KeepSideHead extends View {
       return h_flex()
         .size_full()
         .pl(padL)
-        .pr(8)
+        .pr(UI.inset)
         .items_center()
         .justify_start()
         .bg(c.chrome)
@@ -103,14 +110,14 @@ export default class KeepSideHead extends View {
         )
         .when(Boolean(target) && !sideOut, (el) =>
           el.child(div().flex_1()).child(
-            zedBtn(c, {
+            zedPill(c, {
               id: "side-next-waiting",
               icon: "arrow-down",
               label: t("sideHead.nextWaiting", { n: waiting }),
+              tone: waitingTone ?? "blocked",
+              fontWeight: "semibold",
               tooltip: waitingKey ? `${t("sideHead.nextWaitingTip")} (${waitingKey})` : t("sideHead.nextWaitingTip"),
-              size: "xs",
-              variant: "ghost",
-              onClick: () => selectThread(target!),
+              onClick: () => openNextWaitingThread(),
             })
           )
         );

@@ -11,7 +11,8 @@ Layer 1: src/keep_ui_sdk.ts   (13 headless primitives via definePrimitive: state
    createCodeEditor | createStepper
         |
 Layer 2: src/keep_ui.ts       (Option B GPUI adapters + QA node registration + single invoke path)
-   zedBtn / zedIconBtn / zedSwitch / zedSeg / zedStepper / zedInputBar / zedInputField / zedPill
+   zedBtn / zedIconBtn / zedSwitch / zedSeg / zedStepper / zedInputBar / zedSearchBar / zedInputField / zedPill
+   zedMenuRow / zedMenuList / zedMenuSep / zedSectionHead / zedEmpty / zedCheckbox / zedConfirm / zedVRule
    zedInteractive / zedRailRow / zedTab / zedListRow / zedDisclosureHeader / zedVirtualList
    zedReorderStrip / zedCodeEditor / zedMarkdownView / zedInlineEdit / zedScrollRegion
    zedPopupFrame / zedDialogFrame   +   zedHoverGroup / zedDisclosureBody / zedInertRegion / zedParentScope

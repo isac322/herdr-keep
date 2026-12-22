@@ -2,8 +2,9 @@
 // Authoritative copy: src/keep_core.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg, image } from "gpui-kit";
-import type { Color, Element, FocusHandle } from "gpui-kit";
+import type { Color, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
+import type { ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
 import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.ts";
 import {
@@ -187,8 +188,26 @@ import {
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
+  localHostTooltip,
+  machineTone,
+  activityColor,
+  handoffIssueText,
+  ACTION_ICON,
+  zedUnreadDot,
+  zedMenuRow,
+  zedMenuList,
+  zedMenuSep,
+  zedVRule,
+  zedSearchBar,
+  zedSectionHead,
+  zedEmpty,
+  zedCheckbox,
+  zedConfirm,
+  zedFocusOrder,
+  listCursorIndex,
+  createPlaceholderSync,
+  editorSyntaxColors,
   zedKbd,
-  zedColHead,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -346,8 +365,26 @@ export {
   formatBindingLabel,
   formatBindingCountLabel,
   renderHostPill,
+  localHostTooltip,
+  machineTone,
+  activityColor,
+  handoffIssueText,
+  ACTION_ICON,
+  zedUnreadDot,
+  zedMenuRow,
+  zedMenuList,
+  zedMenuSep,
+  zedVRule,
+  zedSearchBar,
+  zedSectionHead,
+  zedEmpty,
+  zedCheckbox,
+  zedConfirm,
+  zedFocusOrder,
+  listCursorIndex,
+  createPlaceholderSync,
+  editorSyntaxColors,
   zedKbd,
-  zedColHead,
   zedDlgHead,
   zedDlgFoot,
   zedFloatCard,
@@ -514,11 +551,13 @@ export function titlebarLeftPadding(): number {
   const w = hostWindow() as Record<string, any> | null;
   const root = layout() as Record<string, any> | null;
   const lights = root?.traffic_lights || root?.root?.traffic_lights;
+  // The first icon button's own padding completes the sidebar's inset.
+  const bare = UI.inset - (UI.iconBtn - UI.icon) / 2;
   if (w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && Array.isArray(lights)) {
     // Round up: the padding is a lower bound that must clear the buttons once zoomed back.
-    return Math.max(8, Math.ceil((lights[0] + 64) / hostZoom()));
+    return Math.max(bare, Math.ceil((lights[0] + 64) / hostZoom()));
   }
-  return 8;
+  return bare;
 }
 
 export function formatStroke(stroke: unknown, mac = isMacPlatform()): string {
@@ -796,6 +835,18 @@ export function openSettingsDialog(props: Record<string, any> = {}): string {
 export function openPrsDialog(props: Record<string, any> = {}): string {
   return openOverlay({
     mod: "keep-prs",
+    kind: "dialog",
+    frame: "none",
+    width: 1,
+    height: 1,
+    props,
+  });
+}
+
+/** Opens the archive, filtered by `props.query` when given. */
+export function openArchiveDialog(props: Record<string, any> = {}): string {
+  return openOverlay({
+    mod: "keep-archive",
     kind: "dialog",
     frame: "none",
     width: 1,
@@ -1427,6 +1478,115 @@ export function partitionMachineLauncherAgents(entries: readonly ResolvedMachine
   const pinIds = new Set(pinned.map((e) => e.id));
   const more = installed.filter((e) => !pinIds.has(e.id));
   return { pinned, more, installed };
+}
+
+/** The "no agent" choice of the launchers. */
+export function shellAgentDef(c: ThemePalette): AgentDef {
+  return { id: "shell", name: t("newThread.shell"), icon: I("terminal"), tint: true, color: c.muted };
+}
+
+/** Rows of `renderAgentMenu` in keyboard order; "more" is the row that unfolds unpinned agents. */
+export function agentMenuKeys(
+  { pinned, more }: { pinned: readonly AgentDef[]; more: readonly AgentDef[] },
+  showMore: boolean
+): string[] {
+  const keys = pinned.map((a) => a.id);
+  if (more.length > 0) keys.push("more");
+  if (showMore) keys.push(...more.map((a) => a.id));
+  keys.push("shell");
+  return keys;
+}
+
+/**
+ * Agent picker of New thread and Project home. Rows have the id `<idPrefix>-<agent>`. Agents scroll
+ * once the menu would be taller than `maxH`; Shell stays in view below them.
+ */
+export function renderAgentMenu(
+  c: ThemePalette,
+  {
+    idPrefix,
+    pinned,
+    more,
+    showMore,
+    current,
+    cursor,
+    shortcut,
+    scrollId,
+    scroll,
+    maxH,
+    onPick,
+    onToggleMore,
+    onHover = null,
+  }: {
+    idPrefix: string;
+    pinned: readonly AgentDef[];
+    more: readonly AgentDef[];
+    showMore: boolean;
+    current: string;
+    /** Key under the arrow keys, see `agentMenuKeys`. */
+    cursor: string | null;
+    shortcut: (id: string) => string | null;
+    scrollId: string;
+    scroll: ScrollHandle | null;
+    maxH: number;
+    onPick: (id: string, cx: Context) => void;
+    onToggleMore: (cx: Context) => void;
+    onHover?: ((key: string, hovered: boolean, cx: Context) => void) | null;
+  }
+): Element {
+  const hover = (key: string) => (onHover ? (hov: boolean, cx: Context) => onHover(key, hov, cx) : null);
+  const row = (a: AgentDef): Element =>
+    zedMenuRow(c, {
+      id: `${idPrefix}-${a.id}`,
+      label: a.name,
+      icon: renderAgentIcon(a, UI.icon, { c }),
+      trailing: shortcut(a.id),
+      cursor: cursor === a.id,
+      current: current === a.id,
+      onClick: (_e, cx) => onPick(a.id, cx),
+      onHover: hover(a.id),
+    });
+  const rows = pinned.map(row);
+  if (more.length > 0) {
+    rows.push(
+      zedMenuRow(c, {
+        id: `${idPrefix}-more-toggle`,
+        role: "button",
+        label: t("agents.moreCount", { count: more.length }),
+        icon: "more-horizontal",
+        trailing: svg(I(showMore ? "chevron-up" : "chevron-down"))
+          .size(UI.iconSm)
+          .flex_none()
+          .text_color(c.dim),
+        cursor: cursor === "more",
+        meta: { expanded: showMore },
+        onClick: (_e, cx) => onToggleMore(cx),
+        onHover: hover("more"),
+      })
+    );
+    if (showMore) rows.push(...more.map(row));
+  }
+  const shell = row(shellAgentDef(c));
+  if (rows.length === 0) return zedMenuList([shell]);
+  const room = Math.max(UI.listRowH * 2, maxH - 2 * UI.menuPadY - UI.listRowH - 5);
+  const list = v_flex()
+    .w_full()
+    .flex_none()
+    .when(rows.length * UI.listRowH > room, (el) => el.h(room).overflow_hidden().overflow_y_scrollbar())
+    .children(rows);
+  return zedMenuList([zedScrollRegion(list, scrollId, scroll, { trackScroll: true }), zedMenuSep(c), shell]);
+}
+
+/**
+ * Height of a launch dialog: what its content needs between `min` and `max`, at most 75% of the
+ * window, and always inside the window. Read on every render, so a resize refits an open dialog.
+ */
+export function launchDialogHeight(need: number, min: number, max: number): number {
+  const host = globalThis as { window?: { viewport_size?: () => { width: number; height: number } } };
+  const winH = Number(host.window?.viewport_size?.()?.height || 0) / hostZoom();
+  const wanted = Math.min(max, need);
+  const h = winH > 0 ? Math.min(Math.max(min, Math.min(wanted, winH * 0.75)), winH - 48) : Math.max(min, wanted);
+  return Math.max(200, Math.floor(h));
 }
 
 export const SCRATCH_PROJECT_KEY = "__no_project__";
@@ -2130,13 +2290,13 @@ export function deriveProjectPlateColors(
   const hue = knownHue ?? approxHue ?? CURATED_PROJECT_HUES[curatedIdx];
   const res = isDark
     ? {
-        plateBg: oklchToHexSafe(0.27, 0.085, hue),
-        plateBorder: oklchToHexSafe(0.41, 0.115, hue),
+        plateBg: oklchToHexSafe(0.27, 0.045, hue),
+        plateBorder: oklchToHexSafe(0.41, 0.065, hue),
         ink: oklchToHexSafe(0.88, 0.11, hue),
       }
     : {
-        plateBg: oklchToHexSafe(0.935, 0.035, hue),
-        plateBorder: oklchToHexSafe(0.82, 0.075, hue),
+        plateBg: oklchToHexSafe(0.935, 0.02, hue),
+        plateBorder: oklchToHexSafe(0.82, 0.045, hue),
         ink: oklchToHexSafe(0.39, 0.14, hue),
       };
   if (_plateColorCache.size >= 512) _plateColorCache.clear();
@@ -5520,6 +5680,17 @@ function waitForActiveRpcDispatches(timeoutMs = 1500): Promise<boolean> {
   });
 }
 
+/**
+ * Continues on a new timer turn. The host stops a turn after 500 ms, counting every promise job
+ * queued in it, so work after a reply needs a turn of its own.
+ */
+function nextTimerTurn(): Promise<void> {
+  if (!hasLiveTimerProvider()) return Promise.resolve();
+  return new Promise((resolve) => {
+    scheduleSafeTimer(0, resolve, { onCancel: resolve });
+  });
+}
+
 function forceResetTransientRpcState(): void {
   if (_daemonSyncOwner) return;
   clearTransientIdleTimer();
@@ -7103,35 +7274,18 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       ) {
         markKeepDocWrite({ machine: ev.data?.machine ?? null });
       }
-      const now = Date.now();
-      if (now < _liveCoalesceWindowUntil && hasLiveTimerProvider()) {
-        _livePendingEvents.push(ev);
-        _livePendingCx = cx;
-        if (!_liveCoalesceCancel) {
-          const delayMs = Math.max(1, _liveCoalesceWindowUntil - now);
-          _liveCoalesceCancel = scheduleSafeTimer(delayMs, flushLiveCoalesceQueue);
-        }
-        return;
-      }
-      if (_livePendingEvents.length > 0) {
-        _livePendingEvents.push(ev);
-        _livePendingCx = cx;
-        if (_liveCoalesceCancel) {
-          _liveCoalesceCancel();
-          _liveCoalesceCancel = null;
-        }
+      // Every event waits for a timer: applying one commits the whole state, and a burst applied in
+      // the socket's own turn can exceed the host's 500 ms limit.
+      _livePendingEvents.push(ev);
+      _livePendingCx = cx;
+      if (!hasLiveTimerProvider()) {
+        _liveCoalesceCancel?.();
         flushLiveCoalesceQueue();
-        return;
+      } else if (!_liveCoalesceCancel) {
+        const delayMs = Math.max(1, _liveCoalesceWindowUntil - Date.now());
+        _liveCoalesceCancel = scheduleSafeTimer(delayMs, flushLiveCoalesceQueue);
       }
-      if (recoverInterruptedStateBatch(cx)) return;
-      const seqStatus = checkLiveSeqGap(ev);
-      if (seqStatus === "skip") return;
-      if (seqStatus === "gap") {
-        triggerLiveGapResync(cx);
-        return;
-      }
-      _liveCoalesceWindowUntil = now + LIVE_COALESCE_WINDOW_MS;
-      applySingleLiveBurstEvent(ev, cx);
+      return;
     } else if (ev.event === "peer.status" && ev.data) {
       const peers = [...getDaemonPeers()];
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
@@ -13885,7 +14039,7 @@ export function markUnread(tabId: string, unread = true): void {
   });
 }
 
-export function archiveThread(tabId: string, skipConfirm = false): void {
+export function archiveThread(tabId: string, skipConfirm = false, { toast = true }: { toast?: boolean } = {}): void {
   const s = getSettings();
   const liveWorking = panes().some((p) => p.tab === tabId && (p.status === "working" || p.status === "blocked"));
   if (liveWorking) {
@@ -13932,6 +14086,19 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
       wake: null,
     },
   });
+  if (toast) {
+    showToast(t("toast.archived", { title: threadLabel(tabId, existing) }), { type: "unarchive", tabId: metaKey });
+  }
+}
+
+/** The name a message uses for a thread: its title, the name given to its tab, or "Thread". */
+function threadLabel(tabId: string, session: SessionView | null | undefined): string {
+  if (session?.title) return session.title;
+  for (const sp of spaces()) {
+    const tab = sp.tabs?.find((tb) => tb.id === tabId);
+    if (tab) return tab.named && tab.name ? tab.name : t("common.thread");
+  }
+  return t("common.thread");
 }
 
 export function unarchiveThread(
@@ -13968,9 +14135,10 @@ export async function deleteThread(
 ): Promise<boolean> {
   const s = getSettings();
   if (s.confirmThreadDelete && !skipConfirm) {
+    const title = threadLabel(tabId, lookupSessionView(getState().sessions, tabId));
     openConfirmDialog({
       title: t("confirm.deleteTitle"),
-      message: t("confirm.deleteMsg"),
+      message: t("archive.deleteOneMessage", { title }),
       confirmLabel: t("common.delete"),
       destructive: true,
       action: { type: "delete", tabId },
@@ -14091,7 +14259,7 @@ export function stepThread(delta: 1 | -1): void {
   if (ids[next] !== current || isProjectHomeOpen(getState())) selectThread(ids[next]);
 }
 
-/** Threads that need an answer, and the next one after the current thread. */
+/** Threads that need an answer in every project, whatever the sidebar shows, and the next one after the current thread. */
 export function nextWaitingThread(): { waiting: number; target: string | null } {
   const state = getState();
   const current = frameFocused()?.tab;
@@ -14101,22 +14269,31 @@ export function nextWaitingThread(): { waiting: number; target: string | null } 
   let pastCurrent = !current;
   // Only tasks requiring attention belong here. Unread completions
   // remain in the inbox and must not interrupt the next action.
-  if (!state.ui.projectFilter && !state.ui.searchQuery) {
-    for (const space of frameSpaces()) {
-      for (const tab of space.tabs || []) {
-        const session = lookupSessionView(state.sessions, tab.id);
-        if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
-          waiting++;
-          if (tab.id !== current) {
-            first ??= tab.id;
-            if (pastCurrent) next ??= tab.id;
-          }
+  for (const space of frameSpaces()) {
+    for (const tab of space.tabs || []) {
+      const session = lookupSessionView(state.sessions, tab.id);
+      if (session?.shelf !== "archived" && session?.primaryAttention?.elevatesInActive) {
+        waiting++;
+        if (tab.id !== current) {
+          first ??= tab.id;
+          if (pastCurrent) next ??= tab.id;
         }
-        if (tab.id === current) pastCurrent = true;
       }
+      if (tab.id === current) pastCurrent = true;
     }
   }
   return { waiting, target: next ?? first };
+}
+
+/** Opens the next thread that needs an answer, dropping a project filter that hides it. */
+export function openNextWaitingThread(): void {
+  const { target } = nextWaitingThread();
+  if (!target) return;
+  if (getState().ui.projectFilter) {
+    const order = shared(THREAD_ORDER_KEY) as ThreadOrder | null | undefined;
+    if (!order?.all.includes(target)) setUi({ projectFilter: null });
+  }
+  selectThread(target);
 }
 
 /** The current thread's top tabs in header order: main terminal, sub-threads, files, split files. */
@@ -14171,10 +14348,7 @@ const NAVIGATION_COMMANDS: Record<string, (cx: KeepCx | null) => void> = {
   prev_thread: () => stepThread(-1),
   next_tab: () => stepTopTab(1),
   prev_tab: () => stepTopTab(-1),
-  next_waiting: () => {
-    const { target } = nextWaitingThread();
-    if (target) selectThread(target);
-  },
+  next_waiting: () => openNextWaitingThread(),
   search_threads: (cx) => {
     if (isSidebarHidden()) toggleLeftSidebar(cx);
     run("keep-sidebar.focus_search");
@@ -15384,6 +15558,7 @@ export async function createNewThread({
         ),
       sendGuard ? { shouldSend: sendGuard } : {}
     )) as Record<string, any> | null;
+    await nextTimerTurn();
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
     }

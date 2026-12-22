@@ -8,6 +8,7 @@ import {
   C,
   I,
   UI,
+  t,
   flexTruncateText,
   zedPill,
   createViewScope,
@@ -79,7 +80,8 @@ export default class KeepPane extends View {
     iconPath: string,
     command: string,
     args: Record<string, unknown>,
-    opts: { label?: string; confirmRequired?: boolean } = {}
+    label: string,
+    confirmRequired = false
   ): Element {
     return zedInteractive(
       div()
@@ -91,13 +93,14 @@ export default class KeepPane extends View {
         .justify_center()
         .text_color(c.dim)
         .hover((s) => s.bg(c.hover).text_color(c.fg))
+        .tooltip(label)
         .child(svg(iconPath).w(13).h(13)),
       {
         id,
         role: "button",
-        label: opts.label || command,
+        label,
         requiresHover: true,
-        confirmRequired: Boolean(opts.confirmRequired),
+        confirmRequired,
         stopProp: true,
         onClick: () => run(command, args),
       }
@@ -129,7 +132,7 @@ export default class KeepPane extends View {
                 "mods/pane/split-right.svg",
                 "pane.split",
                 { direction: "right", pane },
-                { label: "Split right" }
+                t("pane.splitRight")
               ),
               this.paneBtn(
                 c,
@@ -137,7 +140,7 @@ export default class KeepPane extends View {
                 "mods/pane/split-down.svg",
                 "pane.split",
                 { direction: "down", pane },
-                { label: "Split down" }
+                t("pane.splitDown")
               ),
               this.paneBtn(
                 c,
@@ -145,23 +148,16 @@ export default class KeepPane extends View {
                 `mods/pane/${p.zoomed ? "unzoom" : "zoom"}.svg`,
                 "pane.zoom",
                 { pane },
-                { label: p.zoomed ? "Unzoom pane" : "Zoom pane" }
+                p.zoomed ? t("pane.unzoom") : t("pane.zoom")
               ),
-              this.paneBtn(
-                c,
-                `ph-x-${pane}`,
-                I("x"),
-                "pane.close",
-                { pane },
-                { label: "Close pane", confirmRequired: true }
-              ),
+              this.paneBtn(c, `ph-x-${pane}`, I("x"), "pane.close", { pane }, t("pane.close"), true),
             ])
           : null;
 
       return zedListRow(
         h_flex()
           .size_full()
-          .px(10)
+          .px(UI.inset)
           .gap(8)
           .items_center()
           .bg(c.chrome)
@@ -174,7 +170,7 @@ export default class KeepPane extends View {
             el.child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
           )
           .when(st === "blocked", (el) =>
-            el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: "Needs you", tone: "blocked" }))
+            el.child(zedPill(c, { id: `pane-blocked-${pane}`, label: t("sidebar.needsAttention"), tone: "blocked" }))
           )
           .when(st === "done", (el) => el.child(div().size(6).flex_none().rounded_full().bg(c.done)))
           .when(this.hovered && Boolean(hoverBtns), (el) => el.children(hoverBtns!)),

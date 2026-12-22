@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "bun:test";
-import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps } from "./driver.mjs";
+import { createUiDriver, nodeChildren, nodeHandler, nodeId, nodeProps, walkTree } from "./driver.mjs";
 
 let activeDrv = null;
 afterEach(() => {
@@ -159,7 +159,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         const returningRow = nodeProps(findById(tree, returnId).node);
         const returnTop = returningRow.top;
         assert.equal(descending.h, 42, "Default bottom rows use Compact");
-        assert.equal(returningRow.h, 96, "The return flight grows to the upper card height");
+        assert.equal(returningRow.h, 92, "The return flight grows to the upper card height");
         assert.deepEqual(returningRow.transitions.find(([key]) => key === "height")[1], travel);
         core.settleThread("tb1", "manual");
         tree = getTree();
@@ -380,13 +380,13 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       ]) {
         core.updateSettings({ uxCompactRows: top, uxCompactShelfRows: bottom });
         const tree = view.render(cx);
-        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 96);
+        assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, top ? 42 : 92);
         for (const [id, sec] of [
           ["tb2", "working"],
           ["tb3", "settled"],
           ["tb4", "snoozed"],
         ]) {
-          const expected = bottom ? 42 : 96;
+          const expected = bottom ? 42 : 92;
           assert.equal(nodeProps(findById(tree, `th-item-${id}`).node).h, expected);
           assert.equal(view._motionPrev.get(id).h, expected);
           assert.equal(nodeProps(findById(tree, `sb-shelf-body-${sec}`).node).h, expected);
@@ -425,9 +425,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       });
       const tree = view.render(cx);
       const pinned = view._motionPrev.get("tb1");
-      assert.equal(pinned.h, 96);
-      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 96);
-      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 96);
+      assert.equal(pinned.h, 92);
+      assert.equal(nodeProps(findById(tree, "th-item-tb1").node).h, 92);
+      assert.ok(view._motionPrev.get("tb2").y >= pinned.y + 92);
       core.mutateState((d) => {
         d.sessions.tb1 = patchSessionView(d.sessions.tb1, { shelf: "settled", settledAt: Date.now(), pinnedAt: null });
       });
@@ -436,14 +436,14 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
       assert.equal(nodeProps(findById(start, "th-item-tb1").node).h, 42);
       const flight = drv.collectIds(start).find((id) => id.startsWith("sb-fly-tb1-"));
       assert.ok(flight);
-      assert.equal(nodeProps(findById(start, flight).node).h, 96);
+      assert.equal(nodeProps(findById(start, flight).node).h, 92);
     } finally {
       view.close();
     }
   });
 
   for (const destination of ["working", "settled", "snoozed"]) {
-    test(`Departing to ${destination} releases the last follower on the same frame`, () => {
+    test(`Departing to ${destination} releases the last follower on the same frame`, async () => {
       const drv = createUiDriver({ virtualClock: true });
       activeDrv = drv;
       drv.seedWorkspace();
@@ -498,9 +498,9 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         assert.ok(offset > 0);
         assert.equal(position(start), offset);
         assert.equal(starts, 1, "One frame starts both the flight and the follower");
-        drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
+        await drv.clock.advance(core.SIDEBAR_MOTION.armMs - 1);
         assert.equal(position(view.render(cx)), offset, "A second render before lift retains the old position");
-        drv.clock.advance(1);
+        await drv.clock.advance(1);
         const lifted = view.render(cx);
         assert.equal(position(lifted), 0);
         assert.equal(origin.h, offset);
@@ -809,23 +809,21 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
         nodeHandler(sbRoot, "size_change")({ width: 312, height: 600 }, timedCx);
         let tree = getTree();
 
-        // 1. Original 32px header + inset 1px horizontal rule + Dual-SVG chevrons (0 vertical lines)
+        // 1. Shared section head + inset 1px horizontal rule
+        const chevron = () => {
+          let src = null;
+          walkTree(findById(getTree(), "sec-hdr-working").node, (n) => {
+            src ??= nodeProps(n).src ?? null;
+          });
+          return src;
+        };
         const hdrWork = findById(tree, "sec-hdr-working").node;
-        assert.equal(nodeProps(hdrWork)?.h, 32, "1안 preserves exact 32px shelfHeader height");
+        assert.equal(nodeProps(hdrWork)?.h, core.UI.sectionHeadH, "Shelf heads use the shared section head");
+        assert.match(chevron(), /chevron-down/, "An open shelf points down");
         assert.equal(
           nodeProps(findById(tree, "sec-hdr-rule-working").node)?.opacity,
           1,
           "Open header shows 12px inset 1px horizontal rule"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sec-chev-d-working").node)?.opacity,
-          1,
-          "Open shelf shows downward SVG chevron at opacity 1"
-        );
-        assert.equal(
-          nodeProps(findById(tree, "sec-chev-r-working").node)?.opacity,
-          0,
-          "Open shelf hides right SVG chevron at opacity 0"
         );
 
         // 2. Recessive working row uses c.muted + restores to c.fg on hover or selection
@@ -861,6 +859,7 @@ describe("Sidebar row motion physics, dock sash, shadows & _moveTimers", () => {
           0,
           "Collapsed header hides inset horizontal rule"
         );
+        assert.match(chevron(), /chevron-right/, "A folded shelf points right");
         const closedWorkBody = findById(tree, "sb-shelf-body-working").node;
         assert.equal(nodeProps(closedWorkBody)?.h, 0, "Collapsing sets sb-shelf-body-working target h=0");
         assert.equal(

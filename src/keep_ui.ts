@@ -73,6 +73,33 @@ interface QaScopeSlot {
 
 let _frameSnap: FrameSnapshot | null = null;
 let _qaFrame: QaFrameCollector | null = null;
+
+/** One enabled control or input that Tab reaches inside a dialog or popup frame. */
+interface FocusStop {
+  id: string;
+  activate: ((cx: Context) => void) | null;
+  input: InputState | null;
+  order: number;
+}
+
+/**
+ * Keyboard order of one dialog or popup. The frame keeps the real keyboard focus, so Escape and the
+ * mod's own keys always work and a button needs no `FocusHandle` to create or release; `focusedId`
+ * names the control that shows the outline and takes Enter and Space.
+ */
+interface FocusRing {
+  stops: FocusStop[];
+  pending: Map<string, FocusStop>;
+  focusedId: string | null;
+  at: number;
+  /** Above 0 inside inert regions, collapsed bodies and virtual rows, which Tab skips. */
+  muted: number;
+  /** Set by `zedFocusOrder` for the controls built inside it. */
+  order: number;
+}
+
+const _focusRings = new WeakMap<ViewScope, FocusRing>();
+let _ring: FocusRing | null = null;
 let _qaPokeSeq = 0;
 const _qaSlots = new Map<ViewScope, QaScopeSlot>();
 
@@ -274,10 +301,160 @@ function mountPrimitive<
   opts: P
 ): UiPrimitiveInstance<S, A> {
   const prim = factory(id || "", opts);
+  const ring = _ring;
   if (_qaFrame && id) {
-    _qaFrame.register(prim.toQaNode());
+    const node = prim.toQaNode();
+    if (ring?.focusedId === id) node.focused = true;
+    _qaFrame.register(node);
+  }
+  if (ring) {
+    // The outline marks keyboard focus only: a pointer action (it carries the host event) clears it.
+    const invoke = prim.invoke;
+    prim.invoke = (action, payload, meta) => {
+      if (meta?.ev && action !== "hover" && action !== "key") ring.focusedId = null;
+      return invoke(action, payload, meta);
+    };
   }
   return prim;
+}
+
+/** Adds a control to the frame's Tab order. True when the keyboard is on it. */
+function focusStop(id: string | null | undefined, activate: FocusStop["activate"], input: InputState | null = null) {
+  if (!_ring || _ring.muted > 0) return false;
+  const key = id || (input ? `input:${_ring.pending.size}` : "");
+  if (!key) return false;
+  _ring.pending.set(key, { id: key, activate, input, order: _ring.order });
+  return !input && _ring.focusedId === key;
+}
+
+/**
+ * Registers an enabled control as a Tab stop and draws its 2px focus outline over it, so nothing
+ * moves. `color` must stand out from the control's own fill; `outside` draws around the control.
+ */
+function withFocusStop(
+  el: Element,
+  id: string | null | undefined,
+  activate: (cx: Context) => void,
+  { color = null, outside = false, round = false }: { color?: Color | null; outside?: boolean; round?: boolean } = {}
+): Element {
+  if (!focusStop(id, activate)) return el;
+  let ringEl = div()
+    .absolute()
+    .border_2()
+    .border_color(color || C().focusBorder);
+  ringEl = outside ? ringEl.top(-3).left(-3).right(-3).bottom(-3) : ringEl.inset_0();
+  return el.aria_active_descendant().child(round ? ringEl.rounded_full() : ringEl);
+}
+
+function commitFocusRing(): FocusRing | null {
+  const ring = _ring;
+  if (!ring) return null;
+  ring.stops = [...ring.pending.values()].sort((a, b) => a.order - b.order);
+  if (ring.focusedId !== null && !ring.pending.has(ring.focusedId)) ring.focusedId = null;
+  return ring;
+}
+
+function moveRingFocus(ring: FocusRing, dir: 1 | -1, handle: FocusHandle | null, cx: Context): void {
+  const { stops } = ring;
+  const n = stops.length;
+  if (n === 0) {
+    handle?.focus?.();
+    return;
+  }
+  let from = stops.findIndex((s) => s.input && isInputFocused(s.input));
+  if (from < 0) from = stops.findIndex((s) => s.id === ring.focusedId);
+  // A control that disappeared hands its place to the one that moved into it.
+  const to = from >= 0 ? (from + dir + n) % n : dir > 0 ? Math.min(ring.at, n - 1) : (ring.at - 1 + n) % n;
+  const prev = stops[from]?.input;
+  const next = stops[to];
+  ring.at = to;
+  ring.focusedId = next.id;
+  // The host reports blur and focus a moment later; the next render must already see the move.
+  if (prev && prev !== next.input && _inputFocusState.has(prev)) setInputFocusTracked(prev, false);
+  if (next.input) {
+    next.input.focus();
+    if (_inputFocusState.has(next.input)) setInputFocusTracked(next.input, true);
+  } else if (handle) handle.focus();
+  else prev?.blur?.();
+  cx?.notify?.();
+}
+
+const RING_LEAVE_KEYS = /^(arrow)?(up|down|left|right)$|^(home|end|pageup|pagedown)$/;
+
+/** Handles Tab, and Enter or Space on a focused control. False leaves the key to the mod. */
+function handleRingKey(
+  ring: FocusRing,
+  ev: KeyEvent,
+  cx: Context,
+  handle: FocusHandle | null,
+  claimTab: boolean
+): boolean {
+  const nk = normalizeKey(ev);
+  if (nk.key === "tab" && !nk.hasModifier) {
+    if (claimTab) return false;
+    cx?.stop_propagation?.();
+    moveRingFocus(ring, nk.shift ? -1 : 1, handle, cx);
+    return true;
+  }
+  if (ring.focusedId === null || nk.hasModifier) return false;
+  const cur = ring.stops.find((s) => s.id === ring.focusedId);
+  if (!cur?.activate) return false;
+  if (ring.stops.some((s) => s.input && isInputFocused(s.input))) {
+    ring.focusedId = null;
+    return false;
+  }
+  if (nk.key === "enter" || nk.key === "space" || nk.key === " ") {
+    cx?.stop_propagation?.();
+    if (!ev?.is_held) {
+      cur.activate(cx);
+      cx?.notify?.();
+    }
+    return true;
+  }
+  // The mod's own list cursor takes over, so Enter must mean its row again.
+  if (RING_LEAVE_KEYS.test(nk.key)) {
+    ring.focusedId = null;
+    cx?.notify?.();
+  }
+  return false;
+}
+
+type FrameKeyHandler = ((ev: KeyEvent, cx: Context) => void) | null;
+
+function frameKeyHandler(
+  ring: FocusRing | null,
+  handle: FocusHandle | null,
+  claimTab: boolean,
+  onKeyDown: FrameKeyHandler
+): FrameKeyHandler {
+  if (!ring) return onKeyDown;
+  return (ev, cx) => {
+    if (!handleRingKey(ring, ev, cx, handle, claimTab)) onKeyDown?.(ev, cx);
+  };
+}
+
+/**
+ * The host binds Tab at the window root, which would move the keyboard out of the frame before
+ * `on_key_down` sees it. These bindings sit deeper, so they win.
+ */
+function bindFrameFocusKeys(cx: KeepCx | Record<string, any> | null | undefined): void {
+  const context = "KeepPopup || KeepFocus";
+  try {
+    (cx as Record<string, any> | null | undefined)?.bind_keys?.([
+      { keystroke: "tab", action: "keep_focus_next", context },
+      { keystroke: "shift-tab", action: "keep_focus_prev", context },
+    ]);
+  } catch {}
+}
+
+function withFrameFocusKeys(el: Element, onKey: FrameKeyHandler, hasPopupContext: boolean): Element {
+  if (!onKey) return el;
+  const press = (shift: boolean) => (_ev: unknown, cx: Context) => {
+    cx.stop_propagation();
+    onKey({ key: "tab", keystroke: shift ? "shift-tab" : "tab", modifiers: { shift } } as unknown as KeyEvent, cx);
+  };
+  const out = hasPopupContext ? el : el.key_context("KeepFocus");
+  return out.on_action("keep_focus_next", press(false)).on_action("keep_focus_prev", press(true));
 }
 
 const createScrollRegionPrimitive = definePrimitive({
@@ -316,11 +493,39 @@ export function setQaScopeMeta(scope: ViewScope | null | undefined, patch: Parti
   slot.session?.setMeta(patch);
 }
 
-export function zedInertRegion<T>(inert: boolean, fn: () => T): T {
-  if (!_qaFrame) return fn();
-  _qaFrame.pushInert(inert);
+/** Runs `fn` with its controls left out of the Tab order. */
+function withoutFocusStops<T>(skip: boolean, fn: () => T): T {
+  const ring = _ring;
+  if (!ring || !skip) return fn();
+  ring.muted++;
   try {
     return fn();
+  } finally {
+    ring.muted--;
+  }
+}
+
+/**
+ * Tab follows the order in which controls are built. Where a render builds a part before the one
+ * above it, wrap that part: lower `order` comes first, the default is 0.
+ */
+export function zedFocusOrder<T>(order: number, fn: () => T): T {
+  const ring = _ring;
+  if (!ring) return fn();
+  const prev = ring.order;
+  ring.order = order;
+  try {
+    return fn();
+  } finally {
+    ring.order = prev;
+  }
+}
+
+export function zedInertRegion<T>(inert: boolean, fn: () => T): T {
+  if (!_qaFrame) return withoutFocusStops(inert, fn);
+  _qaFrame.pushInert(inert);
+  try {
+    return withoutFocusStops(inert, fn);
   } finally {
     _qaFrame.popInert();
   }
@@ -350,12 +555,12 @@ export function zedHoverGroup<T>(parentId: string | null | undefined, fn: () => 
 }
 
 export function zedDisclosureBody<T>(expanded: boolean, fn: () => T, parentId?: string | null): T {
-  if (!_qaFrame) return fn();
+  if (!_qaFrame) return withoutFocusStops(!expanded, fn);
   const hasParent = Boolean(parentId && typeof _qaFrame.pushParent === "function");
   if (hasParent) _qaFrame.pushParent!(parentId!);
   _qaFrame.pushCollapsed(!expanded);
   try {
-    return fn();
+    return withoutFocusStops(!expanded, fn);
   } finally {
     _qaFrame.popCollapsed();
     if (hasParent) _qaFrame.popParent?.();
@@ -407,9 +612,25 @@ export function getActiveFrameSnapshot(): FrameSnapshot | null {
 export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
   if (!scope && _frameSnap !== null) return fn();
   // Scoped root renders always begin a fresh frame so a prior QuickJS watchdog
-  // `interrupted` abort (which skips JS `finally`) cannot poison `_frameSnap` or `_qaFrame`.
+  // `interrupted` abort (which skips JS `finally`) cannot poison `_frameSnap`, `_qaFrame`, the
+  // pinned locale or the focus ring.
   _qaFrame = null;
   _frameSnap = null;
+  _pinnedLocale = null;
+  _ring = scope ? (_focusRings.get(scope) ?? null) : null;
+  if (_ring) {
+    const ring = _ring;
+    ring.pending = new Map();
+    ring.muted = 0;
+    ring.order = 0;
+    // The user pressed into an input: the keyboard left the outlined control.
+    if (
+      ring.focusedId !== null &&
+      ring.stops.some((s) => s.input && s.id !== ring.focusedId && isInputFocused(s.input))
+    ) {
+      ring.focusedId = null;
+    }
+  }
   const nextSnap: FrameSnapshot = {
     shared: new Map<string, unknown>(),
     hasHostSettings: false,
@@ -443,6 +664,7 @@ export function withFrameSnapshot<T>(fn: () => T, scope?: ViewScope | null): T {
   } finally {
     _qaFrame = null;
     _frameSnap = null;
+    _ring = null;
     if (activeSession) {
       try {
         const elapsedMs = Math.max(0, qaNowMs() - t0);
@@ -586,10 +808,12 @@ export const UI = {
   /** The bottom row: the status bar and the sidebar footer, which share one line. */
   statusH: 32,
   panelHeadH: 42,
+  /** Left and right inset of the sidebar, panels, menus and dialogs. */
+  inset: 12,
   /** Overlay bars: dialog head and foot, toast, undo strip, banner, dormant bar. Flush actions fill them. */
   dlgHeadH: 32,
   dlgFootH: 32,
-  colHeadH: 26,
+  sectionHeadH: 28,
   rowH: 30,
   /** Controls inside rows: segments, steppers, inline inputs. */
   ctlH: 28,
@@ -604,6 +828,8 @@ export const UI = {
   iconSm: 13,
   switchW: 32,
   switchH: 18,
+  /** Space above and below a menu's row list. Heads, input bars and feet stay flush. */
+  menuPadY: 4,
   popupPad: 0,
   popupPadTop: 0,
   popupPadBottom: 0,
@@ -657,6 +883,7 @@ export function t(key: string, vars: Record<string, unknown> | null = null): str
 // ---------------------------------------------------------------------------
 
 interface ModTimerEntry {
+  owner: string | null;
   disposed: boolean;
   provider: TimerProvider | null;
 }
@@ -771,12 +998,25 @@ export function hasActiveModTimerEntries(): boolean {
 
 /**
  * Binds a GPUI mod view context so KeepClient timers work without global setTimeout.
+ * `owner` names a view that has one copy at a time: an entry it left behind is dropped. The host
+ * never closes a view whose `init` it interrupted, and that entry would skip the mount hooks.
  */
-export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | undefined): () => void {
+export function bindModTimerContext(
+  cx: KeepCx | Record<string, any> | null | undefined,
+  owner: string | null = null
+): () => void {
   if ((typeof checking === "function" && checking()) || !cx) {
     return () => {};
   }
+  if (owner) {
+    for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
+      if (_modTimerEntries[i].owner !== owner) continue;
+      _modTimerEntries[i].disposed = true;
+      _modTimerEntries.splice(i, 1);
+    }
+  }
   const entry: ModTimerEntry = {
+    owner,
     disposed: false,
     provider: null,
   };
@@ -871,7 +1111,9 @@ export function createViewScope(
   }
   const cleanups = new Set<() => void>();
   const tasks = new Set<{ cancel?: () => void }>();
-  const unbindTimers = bindModTimerContext(cx);
+  // Toasts stack, so a second one is not a leftover.
+  const single = Boolean(opts?.overlay) && opts?.modName !== "keep-toast";
+  const unbindTimers = bindModTimerContext(cx, (single && opts?.modName) || null);
   let closed = false;
   let gen = 0;
   const cxAny = cx as Record<string, any> | null | undefined;
@@ -1016,6 +1258,11 @@ export function createViewScope(
   }
   if (opts?.overlay && opts.modName && opts.modName !== "keep-toast" && !checking()) {
     trackOpenDialog(scope, opts.modName, opts.overlay);
+  }
+  // An "overlay" key marks a dialog or popup view, whose frame owns Tab.
+  if (opts && "overlay" in opts && opts.modName !== "keep-toast" && !(typeof checking === "function" && checking())) {
+    _focusRings.set(scope, { stops: [], pending: new Map(), focusedId: null, at: 0, muted: 0, order: 0 });
+    bindFrameFocusKeys(cx);
   }
   return scope;
 }
@@ -1339,6 +1586,47 @@ export function isInputFocused(input: InputState | null | undefined, cx: KeepCx 
   return false;
 }
 
+/** An input whose placeholder must follow the display language. */
+export interface LocalizedInput {
+  get: () => InputState | null | undefined;
+  /** Builds the replacement with a freshly translated placeholder, listeners included. */
+  make: (value: string, focused: boolean) => InputState;
+  set: (next: InputState) => void;
+}
+
+/**
+ * The host fixes a placeholder when the input is created, so a language change needs a new input.
+ * Call once in `init` after creating the inputs, then call the returned function on every render:
+ * it swaps the inputs outside render, keeps text and focus, and releases the old ones.
+ */
+export function createPlaceholderSync(scope: ViewScope | null | undefined, inputs: LocalizedInput[]): () => void {
+  let locale = getActiveLocale();
+  let pending = false;
+  return () => {
+    if (pending || !scope || scope.closed || getActiveLocale() === locale) return;
+    if (typeof checking === "function" && checking()) return;
+    pending = true;
+    const task = scope.spawn(async (cx, isClosed) => {
+      await cx.sleep(0);
+      pending = false;
+      if (isClosed()) return;
+      // Set first: a `make` that throws must not retry on every render.
+      locale = getActiveLocale();
+      for (const field of inputs) {
+        const old = field.get();
+        if (!old) continue;
+        const focused = isInputFocused(old);
+        const next = field.make(old.value(), focused);
+        field.set(next);
+        if (focused) next.focus();
+        old.release();
+      }
+      cx.notify();
+    });
+    if (!task) pending = false;
+  };
+}
+
 export function anyInputFocused(inputs: Array<InputState | null | undefined>, cx: KeepCx | null = null): boolean {
   if (!Array.isArray(inputs)) return false;
   for (const inp of inputs) {
@@ -1495,9 +1783,9 @@ export function C(): ThemePalette {
   const canvas = resolveColor(tTok.canvas, baseBg, baseBg);
   const chrome = resolveColor(tTok.chrome, surface, isDark ? "#0e1016" : "#f2f4f8");
   const popover = resolveColor(tTok.popover, surface, isDark ? "#141821" : "#ffffff");
-  const raised = resolveColor(tTok.raised, surface, isDark ? "#1a202d" : "#e6eaf1");
-  const hover = resolveColor(tTok.hover, surface, isDark ? "#212838" : "#dde3ed");
-  const selected = resolveColor(tTok.selected, surface, isDark ? "#24314a" : "#d5e2f7");
+  const raised = resolveColor(tTok.raised, surface, isDark ? "#1f2634" : "#e6eaf1");
+  const hover = resolveColor(tTok.hover, surface, isDark ? "#252d3c" : "#dde3ed");
+  const selected = resolveColor(tTok.selected, surface, isDark ? "#223355" : "#d5e2f7");
   const rawBorder: Color =
     typeof tTok.border === "string" && tTok.border.startsWith("#")
       ? (tTok.border as Color)
@@ -1506,7 +1794,7 @@ export function C(): ThemePalette {
         : "#dde2ec";
   const borderOpaque = compositeHex(rawBorder, surface, isDark ? "#1c212c" : "#dde2ec");
   const fg = resolveColor(tTok.foreground, surface, isDark ? "#f3f4f6" : "#111827");
-  const muted = resolveColor(tTok.muted, surface, isDark ? "#9ca3af" : "#4b5563");
+  const muted = resolveColor(tTok.muted, surface, isDark ? "#b6bdc9" : "#3f4957");
   const dim = resolveColor(tTok.dim, surface, isDark ? "#9aa3b2" : "#525965");
 
   const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
@@ -1780,6 +2068,10 @@ export interface ZedInteractiveSpec {
   requiresHover?: boolean;
   confirmRequired?: boolean;
   stopProp?: boolean;
+  /** False keeps a clickable surface that is not a control of its own out of the Tab order. */
+  tabStop?: boolean;
+  /** Focus outline color for a control on a strong fill. Default `c.focusBorder`. */
+  focusColor?: Color | null;
   meta?: Record<string, unknown>;
   allow?: UiAllowFn<any>;
   onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
@@ -1908,12 +2200,41 @@ export function zedInteractive(el: Element, spec: ZedInteractiveSpec): Element {
       prim.invoke("key", { key: String((ev as any)?.key ?? "") }, { ev, cx, source: "user" });
     });
   }
+  if (enabled && spec.onClick && spec.visible !== false && !spec.requiresHover && spec.tabStop !== false) {
+    out = withFocusStop(out, spec.id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }), {
+      color: spec.focusColor,
+    });
+  }
   return out;
 }
 
-export function zedTab(el: Element, spec: Omit<ZedInteractiveSpec, "role"> & { selected?: boolean }): Element {
-  let themed = el.role("tab").aria_selected(Boolean(spec.selected));
+/** A 2px line over one edge of its parent: it marks focus or selection without moving the content. */
+function edgeLine(edge: "top" | "bottom", color: Color): Element {
+  const line = div().absolute().left_0().right_0().border_color(color);
+  return edge === "top" ? line.top_0().border_t(2) : line.bottom_0().border_b(2);
+}
+
+/**
+ * One tab. `variant` draws the selected look: "document" (2px top line, canvas fill) for threads,
+ * files and sub-agents, "section" (2px bottom line, no fill) for the parts of one view. Children
+ * that set no text color of their own follow the tab's.
+ */
+export function zedTab(
+  el: Element,
+  { variant = null, ...spec }: Omit<ZedInteractiveSpec, "role"> & { variant?: "document" | "section" | null }
+): Element {
+  const on = Boolean(spec.selected);
+  let themed = el.role("tab").aria_selected(on);
   if (spec.label) themed = themed.accessibility_label(spec.label);
+  if (variant) {
+    const c = C();
+    themed = themed.text_color(on ? c.fg : c.muted);
+    if (variant === "document") themed = themed.bg(on ? c.canvas : "#00000000");
+    if (on) themed = themed.child(edgeLine(variant === "document" ? "top" : "bottom", c.accent));
+    else if (spec.enabled !== false) {
+      themed = themed.hover((sh) => (variant === "document" ? sh.bg(c.hover).text_color(c.fg) : sh.text_color(c.fg)));
+    }
+  }
   return zedInteractive(themed, { ...spec, role: "tab", cursorPointer: spec.cursorPointer ?? true });
 }
 
@@ -1966,6 +2287,7 @@ export function zedDisclosureHeader(
       if (spec.stopProp) cx?.stop_propagation?.();
       prim.invoke("toggle", {}, { ev, cx, source: "user" });
     });
+    out = withFocusStop(out, spec.id, (cx) => void prim.invoke("toggle", {}, { cx, source: "user" }));
   }
   return out;
 }
@@ -1981,6 +2303,7 @@ export function zedVirtualList({
   selectedKey = null,
   scrollHandle = null,
   scrollbar = false,
+  scrollX = false,
   opacity = 1,
   allow,
   meta,
@@ -1997,6 +2320,8 @@ export function zedVirtualList({
   selectedKey?: string | null;
   scrollHandle?: any;
   scrollbar?: boolean;
+  /** Rows wider than the view: the scrollbar covers both axes. */
+  scrollX?: boolean;
   opacity?: number;
   allow?: UiAllowFn<any>;
   meta?: Record<string, unknown>;
@@ -2025,7 +2350,11 @@ export function zedVirtualList({
           }
         : null,
   });
-  let listEl: any = v_virtual_list(id, itemCount, rowHeight, keyFn, renderRange).size_full();
+  // Rows scroll in and out of the tree, so they move with the arrow keys instead of Tab.
+  const rows = _ring
+    ? (range: { start: number; end: number }) => withoutFocusStops(true, () => renderRange(range))
+    : renderRange;
+  let listEl: any = v_virtual_list(id, itemCount, rowHeight, keyFn, rows).size_full();
   if (opacity !== 1) listEl = listEl.opacity(opacity);
   if (scrollHandle && typeof listEl.track_scroll === "function") listEl = listEl.track_scroll(scrollHandle);
   if (onSelect) {
@@ -2038,7 +2367,7 @@ export function zedVirtualList({
     .relative()
     .size_full()
     .child(listEl as Element)
-    .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0());
+    .child((scrollX ? Scrollbar.new(id) : Scrollbar.vertical(id)).viewport_from_layout().absolute().inset_0());
 }
 
 export function zedReorderStrip(
@@ -2252,6 +2581,47 @@ export function zedInlineEdit(
   return out;
 }
 
+/** Box and glyph per icon button size. "row" is for the actions on a sidebar row. */
+const ICON_BTN_SIZES = {
+  md: { box: UI.iconBtn, icon: UI.icon },
+  row: { box: UI.iconBtn, icon: 16 },
+  sm: { box: UI.btnSmH, icon: UI.iconSm },
+  xs: { box: 18, icon: 11 },
+} as const;
+
+/** One icon per action and state, the same on every surface. Unread is `zedUnreadDot`. */
+export const ACTION_ICON = {
+  settle: "circle-check",
+  unsettle: "rotate-ccw",
+  sleep: "moon",
+  resume: "play",
+  snooze: "alarm-clock",
+  rename: "pencil",
+  newThread: "edit",
+  needsInput: "message-question",
+  needsApproval: "alert-circle",
+  planReady: "sparkles",
+  pin: "pin",
+  unpin: "pin-off",
+  archive: "archive",
+  restore: "archive-restore",
+  delete: "trash",
+} as const;
+
+/** The filled unread dot, in a box as wide as the icon it stands beside or replaces. */
+export function zedUnreadDot(
+  c: ThemePalette,
+  { box = UI.icon, size = 6 }: { box?: number; size?: number } = {}
+): Element {
+  return div()
+    .size(box)
+    .flex_none()
+    .flex()
+    .items_center()
+    .justify_center()
+    .child(div().size(size).flex_none().rounded_full().bg(c.accentText));
+}
+
 export function zedIconBtn(
   c: ThemePalette,
   {
@@ -2269,8 +2639,8 @@ export function zedIconBtn(
     onClick,
     onMouseDown = null,
     activeColor = null,
-    size = UI.iconBtn,
-    iconSize = UI.icon,
+    size = "md",
+    iconSize,
     quiet = false,
     disabled = false,
     confirmRequired = false,
@@ -2290,7 +2660,8 @@ export function zedIconBtn(
     onClick?: (ev: ClickEvent, cx: Context) => void;
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     activeColor?: Color | null;
-    size?: number;
+    /** A number is only for buttons that fill a bar (`flush`). */
+    size?: keyof typeof ICON_BTN_SIZES | number;
     iconSize?: number;
     quiet?: boolean;
     disabled?: boolean;
@@ -2310,14 +2681,16 @@ export function zedIconBtn(
       ? (m: UiActionMeta) => onMouseDown((m.ev ?? {}) as MouseButtonEvent, (m.cx ?? {}) as Context)
       : null,
   });
+  const box = typeof size === "number" ? size : ICON_BTN_SIZES[size].box;
+  const glyph = iconSize ?? (typeof size === "number" ? UI.icon : ICON_BTN_SIZES[size].icon);
   const fg = disabled ? c.dim : active ? activeColor || c.fg : color || c.muted;
   const idleBg: Color = active ? activeBg || bg || c.selected : bg || (bordered ? c.btnBg : "#00000000");
-  const hovBg: Color = active ? activeBg || c.selected : hoverBg || c.hover;
+  const hovBg: Color = active ? activeBg || c.active : hoverBg || c.hover;
   let el = div()
     .flex_none()
     .rounded(0)
     .bg(idleBg)
-    .when(active && Boolean(activeUnderline), (x) => x.border_b(2).border_color(activeUnderline!))
+    .when(active && Boolean(activeUnderline), (x) => x.child(edgeLine("bottom", activeUnderline!)))
     .opacity(disabled ? 0.42 : quiet && !active ? 0.72 : 1)
     .flex()
     .items_center()
@@ -2337,11 +2710,12 @@ export function zedIconBtn(
           if (onClick) prim.invoke("click", {}, { ev, cx, source: "user" });
         })
     )
-    .child(svg(I(icon)).w(iconSize).h(iconSize).text_color(fg));
+    .child(svg(I(icon)).w(glyph).h(glyph).text_color(fg));
   if (id) el = el.id(id);
-  el = flush ? el.w(size || 38).h_full() : el.w(size).h(size);
+  el = flush ? el.w(box || 38).h_full() : el.w(box).h(box);
   if (tip) el = el.tooltip(tip);
-  return el;
+  if (disabled || !onClick) return el;
+  return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
 }
 
 export function zedBtn(
@@ -2359,6 +2733,7 @@ export function zedBtn(
     onMouseDown = null,
     tooltip = null,
     disabled = false,
+    busy = false,
     confirmRequired,
     allow,
   }: {
@@ -2374,10 +2749,13 @@ export function zedBtn(
     onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
     tooltip?: string | null;
     disabled?: boolean;
+    /** Its action is running: not clickable, but it keeps its look and shows a spinner. */
+    busy?: boolean;
     confirmRequired?: boolean;
     allow?: UiAllowFn<any>;
   }
 ): Element {
+  const inactive = disabled || busy;
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
   const px = flush ? 12 : size === "xs" ? 8 : 10;
   let bg: Color = c.raised;
@@ -2395,26 +2773,26 @@ export function zedBtn(
   } else if (variant === "dangerGhost") {
     bg = c.errorSurface;
     fg = c.error;
-    hovBg = c.errorSurface;
+    hovBg = mixHex(c.errorSurface, c.error, 0.06);
   } else if (variant === "warn") {
     bg = c.blockedSurface;
     fg = c.blocked;
-    hovBg = c.blockedSurface;
+    hovBg = mixHex(c.blockedSurface, c.blocked, 0.06);
   } else if (variant === "ghost") {
     bg = "#00000000";
     fg = c.muted;
     hovBg = c.hover;
   }
 
-  if (disabled) {
-    bg = c.raised;
+  if (disabled && !busy) {
+    bg = "#00000000";
     fg = c.dim;
   }
 
   const prim = mountPrimitive(id, createAction, {
     role: "button",
     label: label || tooltip || icon || id || "",
-    enabled: !disabled,
+    enabled: !inactive,
     confirmRequired: Boolean(confirmRequired ?? (variant === "danger" || variant === "dangerGhost")),
     allow,
     onClick: onClick ? (m: UiActionMeta) => onClick((m.ev ?? {}) as ClickEvent, (m.cx ?? {}) as Context) : null,
@@ -2432,7 +2810,7 @@ export function zedBtn(
   if (minW != null) el = el.min_w(minW);
   if (tooltip) el = el.tooltip(tooltip);
 
-  if (!disabled) {
+  if (!inactive) {
     el = el
       .cursor_pointer()
       .hover((sh) => (variant === "primary" || variant === "danger" ? sh.opacity(0.9) : sh.bg(hovBg)))
@@ -2444,17 +2822,14 @@ export function zedBtn(
         cx?.stop_propagation?.();
         if (onClick) prim.invoke("click", {}, { ev, cx, source: "user" });
       });
-  } else {
-    el = el.opacity(0.55);
   }
 
-  if (icon)
-    el = el.child(
-      svg(I(icon))
-        .w(size === "xs" ? UI.iconSm : UI.icon)
-        .h(size === "xs" ? UI.iconSm : UI.icon)
-        .text_color(fg)
-    );
+  const glyph = busy ? "spinner" : icon;
+  if (glyph) {
+    const dim = size === "xs" ? UI.iconSm : UI.icon;
+    const glyphEl = svg(I(glyph)).w(dim).h(dim).text_color(fg);
+    el = el.child(busy ? glyphEl.spin(900) : glyphEl);
+  }
   if (label != null && label !== "") {
     let lbl = div()
       .text_size(size === "xs" ? UI.fsSub : UI.fsControl)
@@ -2463,10 +2838,13 @@ export function zedBtn(
     lbl = variant === "primary" || variant === "danger" ? lbl.font_semibold() : lbl.font_medium();
     el = el.child(lbl);
   }
-  if (kbd) {
-    el = el.child(div().text_size(UI.fsMeta).opacity(0.72).text_color(fg).child(kbd));
+  if (kbd && !busy) {
+    el = el.child(div().text_size(UI.fsMeta).text_color(fg).child(kbd));
   }
-  return el;
+  if (inactive || !onClick) return el;
+  return withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }), {
+    color: variant === "primary" ? c.solidFg : variant === "danger" ? c.errorFg : null,
+  });
 }
 
 export function zedRailRow(
@@ -2567,7 +2945,124 @@ export function zedRailRow(
   }
 
   if (railW > 0) row = row.child(div().w(railW).flex_none().self_stretch().bg(railColor));
-  return row.child(content);
+
+  row = row.child(content);
+  if (!onClick || !id || !prim) return row;
+  return withFocusStop(row, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
+}
+
+/**
+ * One row of a menu or picker. `cursor` is where the arrow keys are (hover fill), `current` is the
+ * value in use (check on the right). `icon` is an icon name or a ready element of 14px.
+ */
+export function zedMenuRow(
+  c: ThemePalette,
+  {
+    id,
+    label,
+    icon = null,
+    iconColor = null,
+    trailing = null,
+    cursor = false,
+    current = false,
+    disabled = false,
+    danger = false,
+    tooltip = null,
+    role = "row",
+    confirmRequired = false,
+    meta,
+    allow,
+    onClick = null,
+    onRightClick = null,
+    onHover = null,
+  }: {
+    id: string;
+    label: string;
+    icon?: string | Element | null;
+    iconColor?: Color | null;
+    /** Shortcut, count or note at 11px, or a ready element. */
+    trailing?: string | number | Element | null;
+    cursor?: boolean;
+    current?: boolean;
+    disabled?: boolean;
+    danger?: boolean;
+    tooltip?: string | null;
+    role?: QaNodeRole;
+    confirmRequired?: boolean;
+    meta?: Record<string, unknown>;
+    allow?: UiAllowFn<any>;
+    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+    onHover?: ((hovered: boolean, cx: Context) => void) | null;
+  }
+): Element {
+  const fg = disabled ? c.dim : danger ? c.error : c.fg;
+  let row = h_flex()
+    .w_full()
+    .min_w(0)
+    .flex_none()
+    .h(UI.listRowH)
+    .px(UI.inset)
+    .gap(8)
+    .items_center()
+    .bg(cursor && !disabled ? c.hover : "#00000000")
+    .role("menu_item")
+    .aria_selected(current)
+    .accessibility_label(label);
+  if (!disabled) row = row.hover((sh) => sh.bg(c.hover));
+  if (tooltip) row = row.tooltip(tooltip);
+  if (typeof icon === "string") {
+    const color = disabled ? c.dim : iconColor || (danger ? c.error : c.muted);
+    row = row.child(svg(I(icon)).size(UI.icon).flex_none().text_color(color));
+  } else if (icon) row = row.child(icon);
+  row = row.child(flexTruncateText(label, { size: UI.fsControl, weight: "medium", color: fg }));
+  if (typeof trailing === "string" || typeof trailing === "number") {
+    if (trailing !== "") row = row.child(zedKbd(c, String(trailing)));
+  } else if (trailing) row = row.child(trailing);
+  if (current) row = row.child(svg(I("check")).size(UI.iconSm).flex_none().text_color(c.accentText));
+  return zedInteractive(row, {
+    id,
+    role,
+    label,
+    enabled: !disabled,
+    selected: current,
+    confirmRequired,
+    stopProp: true,
+    meta,
+    allow,
+    onClick,
+    onRightClick,
+    onHover,
+  });
+}
+
+/** The row list of a menu, with its space above and below. Scrolling is the caller's. */
+export function zedMenuList(rows: Array<Element | null | undefined | false>): Element {
+  return v_flex()
+    .w_full()
+    .flex_none()
+    .py(UI.menuPadY)
+    .children(rows.filter((r): r is Element => Boolean(r)));
+}
+
+export function zedMenuSep(c: ThemePalette): Element {
+  return div().w_full().flex_none().my(2).border_t(1).border_color(c.border);
+}
+
+/** Vertical divider between groups in a bar. */
+export function zedVRule(c: ThemePalette, { mx = 4 }: { mx?: number } = {}): Element {
+  return div().h(16).flex_none().mx(mx).border_l(1).border_color(c.border);
+}
+
+/** Next index for Up, Down, Home and End in a list that wraps, or null for any other key. */
+export function listCursorIndex(key: string, current: number, count: number): number | null {
+  if (count <= 0) return null;
+  if (key === "home") return 0;
+  if (key === "end") return count - 1;
+  const dir = key === "down" || key === "arrowdown" ? 1 : key === "up" || key === "arrowup" ? -1 : 0;
+  if (!dir) return null;
+  if (current < 0 || current >= count) return dir > 0 ? 0 : count - 1;
+  return (current + dir + count) % count;
 }
 
 export function zedInputField(
@@ -2613,14 +3108,14 @@ export function zedInputField(
   const isFocused = focused ?? isInputFocused(input, cx);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
   // A standing field has a 1px border that takes the focus or error color; a quiet field sits in
-  // its surface and only marks focus with a bottom line.
+  // its surface and only marks focus with a bottom line, whose space it always keeps.
   const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let el = Input.new(input)
     .rounded(0)
     .bg(bg)
     .when(!noFocusBorder && !quiet, (x) => x.border_1().border_color(edge))
-    .when(!noFocusBorder && quiet && (invalid || isFocused), (x) =>
-      x.border_b(2).border_color(invalid ? c.error : c.focusBorder)
+    .when(!noFocusBorder && quiet, (x) =>
+      x.border_b(2).border_color(invalid ? c.error : isFocused ? c.focusBorder : "#00000000")
     )
     .text_size(textSize)
     .text_color(textColor || c.fg);
@@ -2632,6 +3127,7 @@ export function zedInputField(
   else if (h != null) el = el.h(h);
   if (px != null) el = el.px(px);
   if (id) registerTextFieldPrimitive(id, input, { cx, label, placeholder, focused: isFocused, enabled });
+  if (enabled) focusStop(id, null, input);
   return el;
 }
 
@@ -2647,6 +3143,7 @@ export function zedInputBar(
     flush = false,
     px = null,
     gap = null,
+    boxed = null,
     flex = false,
     minW = null,
     maxW = null,
@@ -2657,7 +3154,7 @@ export function zedInputBar(
     focused = null,
     leading = null,
     placeholderIcon = null,
-    placeholderIconSize = 13,
+    placeholderIconSize = UI.icon,
     trailing = null,
     inputPadX = null,
     inputPadR = null,
@@ -2672,6 +3169,8 @@ export function zedInputBar(
     flush?: boolean;
     px?: number | null;
     gap?: number | null;
+    /** A 1px border that takes the focus color, instead of the bottom focus line. */
+    boxed?: boolean | null;
     flex?: boolean;
     minW?: number | null;
     maxW?: number | null;
@@ -2681,7 +3180,7 @@ export function zedInputBar(
     invalid?: boolean;
     focused?: boolean | null;
     leading?: Element | null;
-    /** An icon that belongs to the placeholder: it shows while the field is empty. */
+    /** The field's own icon, before the text. Pressing it focuses the field. */
     placeholderIcon?: string | null;
     placeholderIconSize?: number;
     trailing?: Element | Array<Element | null | undefined | false> | null;
@@ -2695,8 +3194,8 @@ export function zedInputBar(
   const itemGap = gap ?? (flush ? 0 : 6);
   const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
   // A standing bar has a 1px border in the focus or error color; a flush bar (it fills a header)
-  // and a quiet one keep the bottom focus line.
-  const boxed = !flush && !quiet;
+  // and a quiet one draw a bottom focus line over their edge.
+  const hasBox = boxed ?? (!flush && !quiet);
   const edge: Color = invalid ? c.error : isFocused ? c.focusBorder : c.border;
   let wrap = h_flex()
     .when(flex, (x) => x.flex_1().min_w(0))
@@ -2706,8 +3205,7 @@ export function zedInputBar(
     .px(padX)
     .gap(itemGap)
     .bg(bg)
-    .when(boxed, (x) => x.border_1().border_color(edge))
-    .when(!boxed && (invalid || isFocused), (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .when(hasBox, (x) => x.border_1().border_color(edge))
     .when(Boolean(hoverBg && !isFocused && !invalid), (x) => x.hover((sh) => sh.bg(hoverBg!)))
     .items_center();
   if (id) wrap = wrap.id(id);
@@ -2724,21 +3222,22 @@ export function zedInputBar(
         : onKeyDown(ev, c2)
     );
   }
-  const lead =
-    placeholderIcon && !input.value()
-      ? h_flex()
-          .flex_none()
-          .h_full()
-          .items_center()
-          .cursor_text()
-          .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
-          .on_mouse_down("left", (_e, c2) => {
-            // A focusable ancestor would take the focus back as the press bubbles.
-            c2.stop_propagation();
-            input.focus();
-          })
-          .child(svg(I(placeholderIcon)).size(placeholderIconSize).flex_none().text_color(c.dim))
-      : leading;
+  if (input) focusStop(id, null, input);
+
+  const lead = placeholderIcon
+    ? h_flex()
+        .flex_none()
+        .h_full()
+        .items_center()
+        .cursor_text()
+        .when(flush, (x) => x.pl(inputPadX ?? 8).pr(6))
+        .on_mouse_down("left", (_e, c2) => {
+          // A focusable ancestor would take the focus back as the press bubbles.
+          c2.stop_propagation();
+          input.focus();
+        })
+        .child(svg(I(placeholderIcon)).size(placeholderIconSize).flex_none().text_color(c.dim))
+    : leading;
   if (lead) wrap = wrap.child(lead);
 
   let inpEl = Input.new(input).flex_1().min_w(0).text_size(textSize).text_color(c.fg);
@@ -2751,7 +3250,84 @@ export function zedInputBar(
   for (const item of trailList) {
     if (item) wrap = wrap.child(item);
   }
+  if (!hasBox && (invalid || isFocused)) wrap = wrap.child(edgeLine("bottom", invalid ? c.error : c.focusBorder));
   return wrap;
+}
+
+/**
+ * The search or filter field of a list: "bar" (32px) over dialogs, menus and the sidebar, "compact"
+ * (24px) inside a toolbar. `onClear` adds a clear button while there is text.
+ */
+export function zedSearchBar(
+  c: ThemePalette,
+  {
+    id,
+    input,
+    cx = null,
+    size = "bar",
+    label = null,
+    placeholder = null,
+    icon = "search",
+    flex = false,
+    minW = null,
+    maxW = null,
+    invalid = false,
+    focused = null,
+    trailing = null,
+    onClear = null,
+    onKeyDown = null,
+  }: {
+    id: string;
+    input: InputState;
+    cx?: KeepCx | Context | null;
+    size?: "bar" | "compact";
+    label?: string | null;
+    placeholder?: string | null;
+    icon?: string;
+    flex?: boolean;
+    minW?: number | null;
+    maxW?: number | null;
+    invalid?: boolean;
+    focused?: boolean | null;
+    trailing?: Element | Array<Element | null | undefined | false> | null;
+    onClear?: ((cx: Context) => void) | null;
+    onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+  }
+): Element {
+  const compact = size === "compact";
+  const clear = onClear && input.value() ? onClear : null;
+  // Built after the field so that Tab reaches the field first.
+  const bar = zedInputBar(c, {
+    id,
+    input,
+    cx,
+    label,
+    placeholder,
+    h: compact ? UI.btnSmH : UI.inputH,
+    px: UI.inset,
+    gap: 8,
+    boxed: false,
+    flex,
+    minW,
+    maxW,
+    textSize: compact ? UI.fsSub : UI.fsControl,
+    invalid,
+    focused,
+    placeholderIcon: icon,
+    placeholderIconSize: compact ? UI.iconSm : UI.icon,
+    trailing,
+    onKeyDown,
+  });
+  if (!clear) return bar;
+  return bar.child(
+    zedIconBtn(c, {
+      id: `${id}-clear`,
+      icon: "x",
+      size: "xs",
+      tip: t("common.clearSearch"),
+      onClick: (_ev, c2) => clear(c2),
+    })
+  );
 }
 
 export function zedPill(
@@ -2830,6 +3406,7 @@ export function zedPill(
           cx?.stop_propagation?.();
           prim.invoke("click", {}, { ev, cx, source: "user" });
         });
+      el = withFocusStop(el, id, (cx) => void prim.invoke("click", {}, { cx, source: "user" }));
     }
   }
   if (dot) {
@@ -2876,6 +3453,68 @@ export function formatHostLabel(
   return atPrefix ? `@${raw}` : raw;
 }
 
+/** The hostname behind "This computer", for tooltips. Null for another machine or an unknown name. */
+export function localHostTooltip(machine?: string | null): string | null {
+  const raw = typeof machine === "string" ? machine.trim() : "";
+  if (raw && raw !== "local") return null;
+  return (frameShared("keep.localHostLabel") as string | null) || null;
+}
+
+/**
+ * Tone of a machine's connection, as a `zedPill` tone and a `ThemePalette` key. Takes
+ * `getMachineHealth()` or a bare state string.
+ */
+export function machineTone(
+  health: { state?: string | null; online?: boolean } | string | null | undefined
+): "done" | "working" | "blocked" | "error" {
+  const state = typeof health === "string" ? health : (health?.state ?? (health?.online ? "connected" : "offline"));
+  switch (state) {
+    case "connected":
+    case "online":
+      return "done";
+    case "connecting":
+    case "starting":
+    case "reconnecting":
+      return "working";
+    case "not_installed":
+    case "mismatch":
+    case "incompatible":
+      return "error";
+    default:
+      return "blocked";
+  }
+}
+
+/** Color of an agent's own state, for the dot of a thread or sub-agent tab. */
+export function activityColor(c: ThemePalette, status: string | null | undefined): Color {
+  switch (status) {
+    case "pending_approval":
+      return c.blocked;
+    case "awaiting_input":
+      return c.indigo;
+    case "working":
+      return c.working;
+    case "failed":
+      return c.error;
+    case "completed":
+      return c.done;
+    default:
+      return c.dim;
+  }
+}
+
+/** Text for a machine switch check, by its code. An unknown code keeps the server's English text. */
+export function handoffIssueText(
+  issue: { code: string; title: string; detail?: string | null },
+  targetMachine: string
+): { title: string; hint: string } {
+  const key = `handoff.issue.${issue.code}`;
+  const target = formatHostLabel(targetMachine);
+  const title = t(key, { target });
+  if (title === key) return { title: issue.title, hint: issue.detail || "" };
+  return { title, hint: t(`${key}.hint`, { target }) };
+}
+
 /** Format a binding label, adding the checkout folder leaf when multiple bindings share one host. */
 export function formatBindingLabel(
   binding: { machine?: string | null; folder?: string | null } | null | undefined,
@@ -2906,6 +3545,7 @@ export function renderHostPill(
     machine = null,
     label = null,
     online = true,
+    health = null,
     size = "xs",
     maxW = 128,
     showLocalIcon = false,
@@ -2916,6 +3556,8 @@ export function renderHostPill(
     machine?: string | null;
     label?: string | null;
     online?: boolean;
+    /** Result of `getMachineHealth()`; picks the tone of a machine that is not online. */
+    health?: { state?: string | null; online?: boolean } | null;
     size?: "sm" | "xs";
     maxW?: number | null;
     showLocalIcon?: boolean;
@@ -2925,17 +3567,18 @@ export function renderHostPill(
 ): Element {
   const isLocal = !machine || machine === "local";
   const text = label || formatHostLabel(machine ?? null);
+  const up = health ? health.online !== false : online;
   return zedPill(c, {
     id,
     label: text,
-    tone: online ? "neutral" : "error",
-    surface: online ? "raised" : "tinted",
+    tone: up ? "neutral" : machineTone(health ?? "offline"),
+    surface: up ? "raised" : "tinted",
     size,
     maxW,
-    dot: !online,
-    icon: online && isLocal && showLocalIcon ? "monitor" : null,
+    dot: !up,
+    icon: up && isLocal && showLocalIcon ? "monitor" : null,
     onClick,
-    tooltip,
+    tooltip: tooltip ?? localHostTooltip(machine),
   });
 }
 
@@ -2943,38 +3586,151 @@ export function zedKbd(c: ThemePalette, text: string): Element {
   return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
 }
 
-export function zedColHead(
+/**
+ * Head of a list section: label left, count and actions right. With `onToggle` the whole head folds
+ * the section and a chevron leads the label; wrap the rows in `zedDisclosureBody`.
+ */
+export function zedSectionHead(
   c: ThemePalette,
-  leftLabel: string,
-  rightEl: Element | string | number | null = null,
-  borderTop = false
-): Element {
-  let el = h_flex()
-    .flex_none()
-    .w_full()
-    .min_w(0)
-    .h(UI.colHeadH)
-    .px(12)
-    .bg(c.chrome)
-    .when(borderTop, (x) => x.mt(4))
-    .items_center()
-    .justify_between()
-    .gap(8)
-    .child(
-      flexTruncateText(String(leftLabel || "").toUpperCase(), {
-        size: UI.fsMeta,
-        color: c.dim,
-        fontWeight: "semibold",
-      })
-    );
-  if (rightEl != null) {
-    el = el.child(
-      typeof rightEl === "string" || typeof rightEl === "number"
-        ? div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(String(rightEl))
-        : rightEl
-    );
+  {
+    id = null,
+    label,
+    count = null,
+    trailing = null,
+    expanded = true,
+    onToggle = null,
+    bg = c.raised,
+    tooltip = null,
+    meta,
+  }: {
+    /** Required with `onToggle`. */
+    id?: string | null;
+    label: string;
+    count?: string | number | null;
+    trailing?: Element | null;
+    expanded?: boolean;
+    onToggle?: ((cx: Context) => void) | null;
+    bg?: Color | null;
+    tooltip?: string | null;
+    meta?: Record<string, unknown>;
   }
+): Element {
+  const folds = Boolean(onToggle && id);
+  let el = h_flex().flex_none().w_full().min_w(0).h(UI.sectionHeadH).px(UI.inset).gap(6).items_center();
+  if (bg) el = el.bg(bg);
+  if (tooltip && id) el = el.tooltip(tooltip);
+  if (folds) {
+    el = el
+      .hover((sh) => sh.bg(c.hover))
+      .child(
+        svg(I(expanded ? "chevron-down" : "chevron-right"))
+          .size(UI.iconSm)
+          .flex_none()
+          .text_color(c.dim)
+      );
+  }
+  el = el.child(flexTruncateText(label, { size: UI.fsSub, color: c.muted, weight: "semibold" }));
+  if (count != null && count !== "") {
+    el = el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(String(count)));
+  }
+  if (trailing) el = el.child(trailing);
+  if (!folds) return id ? el.id(id) : el;
+  return zedDisclosureHeader(el, {
+    id: id!,
+    label,
+    expanded,
+    meta: { expanded, ...meta },
+    onToggle: onToggle!,
+  });
+}
+
+/** What a list shows when it has no rows: centered in the space left, title, hint, one action. */
+export function zedEmpty(
+  c: ThemePalette,
+  {
+    id = null,
+    title,
+    hint = null,
+    action = null,
+  }: { id?: string | null; title: string; hint?: string | null; action?: Element | null }
+): Element {
+  let el = v_flex()
+    .flex_1()
+    .w_full()
+    .min_h(0)
+    .p(24)
+    .gap(4)
+    .items_center()
+    .justify_center()
+    .text_center()
+    .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(title));
+  if (id) el = el.id(id);
+  if (hint) el = el.child(div().text_size(UI.fsSub).text_color(c.muted).child(hint));
+  if (action) el = el.child(div().flex_none().pt(8).child(action));
   return el;
+}
+
+/**
+ * A 14px checkbox. Without `onToggle` it only draws the state, for a row that takes the click.
+ */
+export function zedCheckbox(
+  c: ThemePalette,
+  {
+    id = null,
+    checked,
+    label = null,
+    disabled = false,
+    confirmRequired = false,
+    allow,
+    onToggle = null,
+  }: {
+    id?: string | null;
+    checked: boolean;
+    label?: string | null;
+    disabled?: boolean;
+    confirmRequired?: boolean;
+    allow?: UiAllowFn<any>;
+    onToggle?: ((next: boolean, cx: Context) => void) | null;
+  }
+): Element {
+  let el = div()
+    .size(14)
+    .flex_none()
+    .flex()
+    .items_center()
+    .justify_center()
+    .rounded(0)
+    .border_1()
+    .border_color(checked && !disabled ? c.accent : c.dim)
+    .bg(checked && !disabled ? c.accent : "#00000000");
+  if (checked)
+    el = el.child(
+      svg(I("check"))
+        .size(12)
+        .flex_none()
+        .text_color(disabled ? c.dim : c.accentFg)
+    );
+  if (id) el = el.id(id);
+  if (!onToggle || !id) return el;
+  const prim = mountPrimitive(id, createToggle, {
+    label,
+    checked,
+    enabled: !disabled,
+    confirmRequired,
+    allow,
+    onToggle: (next: boolean, m: UiActionMeta) => onToggle(next, (m.cx ?? {}) as Context),
+  });
+  el = el.role("check_box").aria_selected(checked);
+  if (label) el = el.accessibility_label(label).tooltip(label);
+  if (disabled) return el;
+  el = el
+    .cursor_pointer()
+    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+    .on_click((ev, cx) => {
+      cx?.stop_propagation?.();
+      prim.invoke("toggle", {}, { ev, cx, source: "user" });
+    });
+  return withFocusStop(el, id, (cx) => void prim.invoke("toggle", {}, { cx, source: "user" }), { outside: true });
 }
 
 export function zedDlgHead(
@@ -3084,6 +3840,105 @@ export function zedDlgFoot(
 }
 
 /**
+ * Body of a confirmation: head, message, Cancel and the action. Goes inside `zedDialogFrame`, whose
+ * `onKeyDown` maps plain Enter to `onConfirm`; with a button focused by Tab, Enter presses that one.
+ */
+export function zedConfirm(
+  c: ThemePalette,
+  {
+    idPrefix = "confirm",
+    title,
+    message,
+    confirmLabel,
+    cancelLabel = null,
+    destructive = false,
+    busy = false,
+    secondary = null,
+    onConfirm,
+    onCancel,
+  }: {
+    /** Ids are `<prefix>-close`, `-cancel`, `-secondary` and `-ok`. */
+    idPrefix?: string;
+    title: string;
+    /** Text, or a ready element that brings its own padding (a scroll region). */
+    message: string | Element;
+    confirmLabel: string;
+    cancelLabel?: string | null;
+    destructive?: boolean;
+    busy?: boolean;
+    secondary?: { label: string; variant?: string; onClick: (cx: Context) => void } | null;
+    onConfirm: (cx: Context) => void;
+    onCancel: (cx: Context) => void;
+  }
+): Element {
+  const cancel = (_ev: ClickEvent, cx: Context): void => {
+    if (!busy) onCancel(cx);
+  };
+  return v_flex()
+    .w_full()
+    .bg(c.popover)
+    .overflow_hidden()
+    .child(
+      zedDlgHead(c, {
+        icon: destructive ? "alert-triangle" : "info",
+        iconColor: destructive ? c.error : c.muted,
+        title,
+        onClose: cancel,
+        closeId: `${idPrefix}-close`,
+      })
+    )
+    .child(
+      typeof message === "string"
+        ? div().px(UI.inset).pt(8).pb(16).text_size(UI.fsBody).text_color(c.muted).child(message)
+        : message
+    )
+    .child(
+      zedDlgFoot(c, {
+        rightEl: h_flex()
+          .h_full()
+          .items_center()
+          .child(
+            zedBtn(c, {
+              id: `${idPrefix}-cancel`,
+              label: cancelLabel || t("common.cancel"),
+              variant: "ghost",
+              flush: true,
+              minW: 64,
+              disabled: busy,
+              onClick: cancel,
+            })
+          )
+          .when(Boolean(secondary), (el) =>
+            el.child(
+              zedBtn(c, {
+                id: `${idPrefix}-secondary`,
+                label: secondary!.label,
+                variant: secondary!.variant || "default",
+                flush: true,
+                minW: 64,
+                disabled: busy,
+                onClick: (_ev, cx) => secondary!.onClick(cx),
+              })
+            )
+          )
+          .child(
+            zedBtn(c, {
+              id: `${idPrefix}-ok`,
+              label: confirmLabel,
+              kbd: busy ? null : "↵",
+              variant: destructive ? "danger" : "primary",
+              flush: true,
+              minW: 64,
+              disabled: busy,
+              confirmRequired: destructive,
+              onClick: (_ev, cx) => onConfirm(cx),
+            })
+          ),
+      })
+    );
+}
+
+/**
  * Multi-layer unclipped elevation shadow card: NEVER places overflow_hidden on the same div as shadow_*.
  */
 export function zedFloatCard(
@@ -3150,8 +4005,9 @@ export function zedDialogFrame(
     modal = false,
     onClose = null,
     focusHandle = null,
-    onKeyDown = null,
+    onKeyDown: onModKeyDown = null,
     captureEscape = false,
+    claimTab = false,
     allow,
     child,
   }: {
@@ -3164,10 +4020,13 @@ export function zedDialogFrame(
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
     captureEscape?: boolean;
+    /** Tab and Shift+Tab go to `onKeyDown` instead of moving between the dialog's controls. */
+    claimTab?: boolean;
     allow?: UiAllowFn<any>;
     child: Element;
   }
 ): Element {
+  const onKeyDown = frameKeyHandler(commitFocusRing(), focusHandle, claimTab, onModKeyDown);
   const wrapPrim = id
     ? mountPrimitive(`${id}-wrap`, createOverlay, {
         modal: Boolean(modal),
@@ -3186,7 +4045,7 @@ export function zedDialogFrame(
       ? zedParentScope(`${id}-wrap`, () =>
           mountPrimitive(`${id}-scrim`, createAction, {
             role: "button",
-            label: "Dismiss dialog scrim",
+            label: t("common.dismissDialog"),
             allow,
             onClick: (m: UiActionMeta) =>
               wrapPrim ? wrapPrim.invoke("dismiss", {}, m) : onClose((m.cx ?? {}) as Context),
@@ -3194,7 +4053,7 @@ export function zedDialogFrame(
         )
       : null;
   return (
-    div()
+    withFrameFocusKeys(div(), onKeyDown, captureEscape && Boolean(onKeyDown))
       .id(`${id}-wrap`)
       .relative()
       .size_full()
@@ -3247,8 +4106,9 @@ export function zedPopupFrame(
     id = "popup-frame",
     width = null,
     focusHandle = null,
-    onKeyDown = null,
+    onKeyDown: onModKeyDown = null,
     onEscape = null,
+    claimTab = false,
     allow,
     child,
   }: {
@@ -3257,10 +4117,13 @@ export function zedPopupFrame(
     focusHandle?: FocusHandle | null;
     onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
     onEscape?: ((cx: Context) => void) | null;
+    /** Tab and Shift+Tab go to `onKeyDown` instead of moving between the popup's controls. */
+    claimTab?: boolean;
     allow?: UiAllowFn<any>;
     child: Element;
   }
 ): Element {
+  const onKeyDown = frameKeyHandler(commitFocusRing(), focusHandle, claimTab, onModKeyDown);
   const prim = id
     ? mountPrimitive(id, createOverlay, {
         modal: false,
@@ -3274,9 +4137,9 @@ export function zedPopupFrame(
           : null,
       })
     : null;
-  let el = v_flex().id(id).relative().rounded(0).bg(c.popover).border_1().border_color(c.floatEdge).overflow_hidden();
-  el = width != null ? el.w(width) : el.w_full();
-  return el
+  // Presses must reach the frame, which takes the keyboard back, so the card does not stop them.
+  const card = zedFloatCard(c, { id, width, elevation: "popup", stopProp: false, child });
+  return withFrameFocusKeys(card, onKeyDown, Boolean(onEscape))
     .when(Boolean(onEscape), (x) =>
       x.key_context("KeepPopup").on_action("keep_popup_escape", (ev, c2) => {
         if (prim) prim.invoke("dismiss", {}, { ev, cx: c2, source: "user" });
@@ -3290,9 +4153,7 @@ export function zedPopupFrame(
           prim.invoke("key", { key: String((ev as any)?.key ?? ""), raw: true }, { ev, cx: c2, source: "user" });
         else onKeyDown!(ev, c2);
       })
-    )
-    .child(child)
-    .child(div().absolute().top(0).left(0).right(0).border_t(1).border_color(c.rimTop));
+    );
 }
 
 export function zedSwitch(
@@ -3323,7 +4184,7 @@ export function zedSwitch(
     .rounded_full()
     .role("switch")
     .aria_selected(checked)
-    .bg(checked ? c.accent : c.raised);
+    .bg(checked ? c.accent : c.borderStrong);
   if (disabled) {
     el = el.opacity(0.45);
   } else {
@@ -3332,7 +4193,7 @@ export function zedSwitch(
       .hover((sh) => sh.opacity(0.9))
       .on_click((ev, cx) => prim.invoke("toggle", {}, { ev, cx, source: "user" }));
   }
-  return el.child(
+  el = el.child(
     div()
       .id(`${id}-knob`)
       .relative()
@@ -3344,12 +4205,17 @@ export function zedSwitch(
       .bg(checked ? c.accentFg : c.switchKnobOff)
       .spring("left", { response: 180, damping: 0.88 })
   );
+  if (disabled) return el;
+  return withFocusStop(el, id, (cx) => void prim.invoke("toggle", {}, { cx, source: "user" }), {
+    outside: true,
+    round: true,
+  });
 }
 
 export function zedSeg<T extends string = string>(
   c: ThemePalette,
   idPrefix: string,
-  options: Array<{ value: T; label: string }>,
+  options: Array<{ value: T; label: string; dot?: Color | null; tooltip?: string | null }>,
   value: T,
   onSelect: (value: T, cx: Context) => void,
   {
@@ -3405,11 +4271,13 @@ export function zedSeg<T extends string = string>(
               if (!on) sh.bg(c.hover).text_color(c.fg);
             })
             .on_click((ev, c2) => cellPrim.invoke("click", {}, { ev, cx: c2, source: "user" }));
-        } else {
-          cell = cell.opacity(0.45);
         }
+        if (opt.tooltip) cell = cell.tooltip(opt.tooltip);
+        if (opt.dot) cell = cell.gap(5).child(div().size(6).flex_none().rounded_full().bg(opt.dot));
         cell = cell.child(opt.label);
-        return on ? cell.font_semibold() : cell.font_medium();
+        cell = on ? cell.font_semibold() : cell.font_medium();
+        if (!enabled || !idPrefix) return cell;
+        return withFocusStop(cell, cellId, (c2) => void cellPrim.invoke("click", {}, { cx: c2, source: "user" }));
       })
     )
   );
@@ -3496,7 +4364,7 @@ export function zedStepper(
         .cursor_pointer()
         .hover((sh) => sh.bg(c.hover).text_color(c.fg))
         .on_click((ev, cx) => minusPrim.invoke("click", {}, { ev, cx, source: "user" }))
-    : minusBtn.opacity(0.45);
+    : minusBtn;
 
   let plusBtn = div()
     .id(`${idPrefix}-plus`)
@@ -3512,7 +4380,19 @@ export function zedStepper(
         .cursor_pointer()
         .hover((sh) => sh.bg(c.hover).text_color(c.fg))
         .on_click((ev, cx) => plusPrim.invoke("click", {}, { ev, cx, source: "user" }))
-    : plusBtn.opacity(0.45);
+    : plusBtn;
+  if (enabled && idPrefix) {
+    minusBtn = withFocusStop(
+      minusBtn,
+      `${idPrefix}-minus`,
+      (cx) => void minusPrim.invoke("click", {}, { cx, source: "user" })
+    );
+    plusBtn = withFocusStop(
+      plusBtn,
+      `${idPrefix}-plus`,
+      (cx) => void plusPrim.invoke("click", {}, { cx, source: "user" })
+    );
+  }
 
   return h_flex()
     .flex_none()
@@ -3526,7 +4406,7 @@ export function zedStepper(
         .w(valueW)
         .text_size(UI.fsControl)
         .font_medium()
-        .text_color(c.fg)
+        .text_color(enabled ? c.fg : c.dim)
         .flex()
         .items_center()
         .justify_center()
@@ -3568,7 +4448,6 @@ export const SIDEBAR_MOTION = {
   shelfCloseMs: 200,
   shelfContentFadeInMs: 220,
   shelfContentFadeOutMs: 130,
-  shelfChevMs: 150,
   shelfShadowMs: 160,
   userMoveWindowMs: 4000,
   maxMovesPerFrame: 8,
@@ -3719,6 +4598,31 @@ export function planSidebarMotion(
  * - enter: 0 start, 1 row fading in and taking clicks
  * - tint / exit: 0 start, 1 animating
  */
+/**
+ * Syntax colors for `EditorState.new`, from the theme's terminal palette. The host's own defaults
+ * are for dark surfaces, so every kind it knows gets a color here.
+ */
+export function editorSyntaxColors(): Record<string, string> {
+  const th = (frameTheme() || {}) as Record<string, string | undefined>;
+  const map: Record<string, string | undefined> = {
+    keyword: th.ansi5,
+    string: th.ansi2,
+    "string.escape": th.ansi6,
+    comment: th.dim,
+    function: th.ansi4,
+    type: th.ansi3,
+    number: th.ansi1,
+    boolean: th.ansi6,
+    constant: th.ansi6,
+    variable: th.foreground,
+    operator: th.muted,
+    punctuation: th.muted,
+  };
+  const out: Record<string, string> = {};
+  for (const [kind, color] of Object.entries(map)) if (color) out[kind] = color;
+  return out;
+}
+
 export function fileExtensionColor(c: ThemePalette, ext: string): Color {
   if (ext === "ts" || ext === "tsx" || ext === "mts" || ext === "cts" || ext === "js" || ext === "jsx") {
     return c.accentText;

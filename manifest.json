@@ -26,7 +26,7 @@
           { "title": "Keep: Settings", "command": "mod.open", "args": { "name": "keep-settings" }, "group": "Keep", "words": "설정 keep preferences options config" },
           { "title": "Keep: Pull requests", "command": "mod.open", "args": { "name": "keep-prs" }, "group": "Keep", "words": "Pull Request keep pr github review" },
           { "title": "Keep: Archived threads", "command": "mod.open", "args": { "name": "keep-archive" }, "group": "Keep", "words": "보관함 보관된 스레드 복원 keep archive archived threads restore" },
-          { "title": "Keep: Switch session to another machine", "command": "mod.open", "args": { "name": "keep-handoff" }, "group": "Keep", "words": "다른 머신으로 세션 이관 머신 이동 전환 keep handoff move switch" }
+          { "title": "Keep: Switch machine", "command": "mod.open", "args": { "name": "keep-handoff" }, "group": "Keep", "words": "머신 전환 다른 머신으로 세션 이관 머신 이동 keep handoff move switch" }
         ]
       }
     },

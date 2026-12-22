@@ -1524,6 +1524,7 @@ describe("UI SDK primitives & QA bridge", () => {
       drvOff.host.focused = drv.host.focused;
       const sbOffM = drvOff.mount("keep-sidebar");
       sbOffM.render();
+      drvOff.host.modelSync = false;
       let getCallsOff = 0;
       let setCallsOff = 0;
       const origGet = drvOff.host.shared.get.bind(drvOff.host.shared);
@@ -1555,7 +1556,10 @@ describe("UI SDK primitives & QA bridge", () => {
     const rowMatches = await sbOnM.query({ role: "row" });
     const elapsedMs = performance.now() - t0;
     assert.equal(largeSnap.mod, "keep-sidebar");
-    assert.ok(rowMatches.matches.length >= 20, `27b (120-thread ON): rows=${rowMatches.matches.length}`);
+    assert.ok(
+      rowMatches.matches.length >= 8 && rowMatches.matches.length < 60,
+      `27b (120-thread ON): only rows near the viewport are drawn, rows=${rowMatches.matches.length}`
+    );
     assert.ok(elapsedMs < 1500, `27b (120-thread ON): snapshot+query took ${elapsedMs.toFixed(1)}ms < 1500ms`);
   });
 

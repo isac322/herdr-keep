@@ -24,7 +24,7 @@ import {
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
-const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" } as const;
+const DOT = { error: "error", warning: "blocked", success: "done", info: "accent" } as const;
 type ToastLevel = keyof typeof DOT;
 type DotColorKey = (typeof DOT)[ToastLevel];
 const SESSION_STATUSES: Record<string, true> = {
@@ -350,7 +350,7 @@ export default class KeepToast extends View {
                 .child(
                   zedBtn(c, {
                     id: "toast-login-copy",
-                    label: this.copied ? "Copied" : "Copy",
+                    label: this.copied ? t("common.copied") : t("common.copy"),
                     size: "xs",
                     variant: "default",
                     onClick: (_e, cx) => {

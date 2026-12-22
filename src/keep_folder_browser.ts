@@ -12,7 +12,9 @@ import {
   zedIconBtn,
   zedBtn,
   zedInputField,
-  zedInputBar,
+  zedSearchBar,
+  zedEmpty,
+  formatHostLabel,
   zedDlgFoot,
   zedVirtualList,
   AsyncLoader,
@@ -576,7 +578,7 @@ export class FolderBrowserController {
     },
     cx: KeepCx
   ): Element {
-    const loadingHostLabel = this.machine || t("browser.localShort");
+    const hostLabel = formatHostLabel(this.machine);
     const totalTxt = this.partial ? `${this.total}+` : String(this.total);
     const rightCount =
       this.showLoading || this.loadingMore
@@ -697,46 +699,28 @@ export class FolderBrowserController {
             )
         )
         .child(
-          h_flex()
-            .flex_none()
-            .p(8)
-            .bg(c.chrome)
-            .border_b(1)
-            .border_color(c.borderSubtle)
-            .child(
-              zedInputBar(c, {
-                id: "fb-filter-wrap",
-                input: this.filterInput,
-                cx,
-                placeholderIcon: "search",
-                trailing: this.filterQuery
-                  ? zedIconBtn(c, {
-                      id: "fb-filter-clear",
-                      icon: "x",
-                      tip: t("browser.clearFilterTip"),
-                      size: UI.btnSmH,
-                      iconSize: 12,
-                      onClick: (_e, c2) => this.clearFilter(c2),
-                    })
-                  : null,
-                onKeyDown: (ev, c2) => {
-                  const nk = normalizeKey(ev);
-                  if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
-                    c2.stop_propagation();
-                    this.clearFilter(c2);
-                  }
-                },
-              })
-            )
+          zedSearchBar(c, {
+            id: "fb-filter-wrap",
+            input: this.filterInput,
+            cx,
+            onClear: (c2) => this.clearFilter(c2),
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
+                c2.stop_propagation();
+                this.clearFilter(c2);
+              }
+            },
+          })
         )
         .child(
           h_flex()
             .id("fb-host-header")
             .flex_none()
             .w_full()
-            .h(DIR_ROW_H)
-            .px(8)
-            .bg(c.chrome)
+            .h(UI.sectionHeadH)
+            .px(UI.inset)
+            .bg(c.raised)
             .items_center()
             .justify_between()
             .gap(8)
@@ -745,20 +729,14 @@ export class FolderBrowserController {
                 .flex_1()
                 .min_w(0)
                 .items_center()
-                .gap(5)
+                .gap(6)
                 .child(
-                  div()
+                  svg(I(this.machine ? "server" : "monitor"))
+                    .size(UI.iconSm)
                     .flex_none()
-                    .text_size(UI.fsMeta)
-                    .child(this.machine ? "🌐" : "💻")
+                    .text_color(c.dim)
                 )
-                .child(
-                  flexTruncateText(this.machine ? this.machine : t("browser.localShort"), {
-                    size: UI.fsMeta,
-                    weight: "semibold",
-                    color: c.dim,
-                  })
-                )
+                .child(flexTruncateText(hostLabel, { size: UI.fsSub, weight: "semibold", color: c.muted }))
             )
             .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
         )
@@ -822,17 +800,20 @@ export class FolderBrowserController {
                   .py(10)
                   .text_size(UI.fsControl)
                   .text_color(c.dim)
-                  .child(t("browser.loadingOn", { host: loadingHostLabel }))
+                  .child(t("browser.loadingOn", { host: hostLabel }))
               )
             )
             .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
               el.child(
-                div()
-                  .px(12)
-                  .py(10)
-                  .text_size(UI.fsControl)
-                  .text_color(c.dim)
-                  .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
+                v_flex()
+                  .size_full()
+                  .child(
+                    zedEmpty(c, {
+                      title: this.filterQuery
+                        ? t("browser.emptyFilter", { q: this.filterQuery })
+                        : t("browser.emptyDir"),
+                    })
+                  )
               )
             )
             .when(showList, (el) => {
@@ -859,8 +840,7 @@ export class FolderBrowserController {
                         return h_flex()
                           .w_full()
                           .h(DIR_ROW_H)
-                          .px(8)
-                          .bg(c.chrome)
+                          .px(UI.inset)
                           .items_center()
                           .justify_center()
                           .cursor_pointer()
@@ -870,7 +850,7 @@ export class FolderBrowserController {
                       return h_flex()
                         .w_full()
                         .h(DIR_ROW_H)
-                        .px(8)
+                        .px(UI.inset)
                         .items_center()
                         .justify_between()
                         .gap(8)

@@ -48,6 +48,13 @@ async function click(m, id, options) {
   assert.equal(result.ok, true, JSON.stringify(result.error));
 }
 
+/** Clicks Restore or Delete on a row; they show only under the pointer or the cursor. */
+async function clickRowAction(m, action, id) {
+  assert.equal((await m.act({ id: `archive-row-${id}`, action: "hover" })).ok, true);
+  m.render();
+  await click(m, `archive-${action}-${id}`);
+}
+
 describe("Archived threads", () => {
   test("lists archived threads newest first and opens from the sidebar and palette", async () => {
     const { drv, m } = await mountArchive({ withPendingDelete: true });
@@ -89,14 +96,14 @@ describe("Archived threads", () => {
     const frame = m.render();
     const remote = drv.collectText(frame.find("archive-row-gpu-box/arch-remote")).join(" ");
     assert.match(remote, / · @gpu-box · Archived 1d ago/);
-    assert.match(remote, /\boffline\b/);
+    assert.match(remote, /\bOffline\b/);
     const local = drv.collectText(frame.find("archive-row-arch-api")).join(" ");
-    assert.doesNotMatch(local, /@gpu-box|\boffline\b/);
+    assert.doesNotMatch(local, /@gpu-box|\bOffline\b/);
 
     drv.host.shared.set("keep.daemonPeers", [{ name: "gpu-box", core_id: "core-gpu", state: "connected" }]);
     const connected = drv.collectText(m.render().find("archive-row-gpu-box/arch-remote")).join(" ");
     assert.match(connected, /@gpu-box/);
-    assert.doesNotMatch(connected, /\boffline\b/);
+    assert.doesNotMatch(connected, /\bOffline\b/);
   });
 
   test("only shows worktree status when the worktree path and its existence are known", async () => {
@@ -152,7 +159,7 @@ describe("Archived threads", () => {
 
   test("restores one thread and undo re-archives it without asking for confirmation", async () => {
     const { drv, m } = await mountArchive();
-    await click(m, "archive-restore-arch-api");
+    await clickRowAction(m, "restore", "arch-api");
     await drv.flushAsync();
     const restored = m.render();
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "active");
@@ -237,23 +244,24 @@ describe("Archived threads", () => {
       const owner = drv.host.shared.get("keep.headerOwnerAlive");
       drv.host.shared.delete("keep.headerOwnerAlive");
       try {
-        await click(m, "archive-confirm-delete", { allowConfirm: true });
+        await click(m, "archive-confirm-ok", { allowConfirm: true });
         await drv.flushAsync();
       } finally {
         drv.host.shared.set("keep.headerOwnerAlive", owner);
       }
     };
-    await click(m, "archive-delete-arch-api");
+    await clickRowAction(m, "delete", "arch-api");
     assert.match(m.render().text(), /“API notes” and its terminal session will be permanently deleted/);
     assert.equal(drv.core.getState().sessions["arch-api"].shelf, "archived");
     assert.deepEqual(deleted, []);
-    await click(m, "archive-cancel-delete");
+    await click(m, "archive-confirm-cancel");
     assert.equal(m.render().has("archive-row-arch-api"), true);
     assert.deepEqual(deleted, []);
 
-    await click(m, "archive-delete-arch-api");
     m.render();
-    const blocked = await m.act({ id: "archive-confirm-delete", action: "click" });
+    await clickRowAction(m, "delete", "arch-api");
+    m.render();
+    const blocked = await m.act({ id: "archive-confirm-ok", action: "click" });
     assert.equal(blocked.error?.code, "CONFIRM_REQUIRED");
     await confirmDelete();
     assert.deepEqual(deleted, ["arch-api"]);
@@ -282,7 +290,7 @@ describe("Archived threads", () => {
       d.sessions.tb1 = drv.mkSessionView({ id: "tb1", title: "New archive", archivedAt: drv.now() });
     });
     m.render();
-    await click(m, "archive-restore-tb1");
+    await clickRowAction(m, "restore", "tb1");
     await drv.flushAsync();
     assert.equal(m.render().has("archive-undo"), true);
     m.close();

@@ -59,11 +59,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
             0,
             `${label}: compact native popup should not render oversized 3-tier shadow_2xl`
           );
-          assert.equal(
-            shadowMdCount,
-            0,
-            `${label}: frameless square popup omits drop shadow (uses 1px floatEdge + rimTop)`
-          );
+          assert.equal(shadowMdCount, 1, `${label}: popup shares the shadow_md elevation of zedFloatCard`);
           let rootId = null;
           walkTree(tree, (n) => {
             if (!rootId && typeof nodeId(n) === "string") {
@@ -173,7 +169,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
         assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
 
-        // A search icon belongs to the placeholder: in the box while it is empty, gone with text.
+        // The search icon stays while typing, so the text never jumps sideways.
         const searchBar = () =>
           core.zedInputBar(c, { id: "optb-search", input: barInput, cx: barCx, placeholderIcon: "search" });
         const [emptyIcon, ...emptyRest] = nodeChildren(searchBar());
@@ -187,7 +183,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(focusCalls, 1, "pressing the search icon focuses the input");
         assert.equal(stopped, 1, "the press does not reach an ancestor that would take the focus");
         barInput.set_value("x");
-        assert.equal(nodeChildren(searchBar()).length, 1, "a search bar with text holds only the input");
+        assert.equal(nodeChildren(searchBar()).length, 2, "a search bar with text keeps its icon");
         barInput.set_value("");
 
         let notifyCount = 0;
@@ -262,7 +258,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.ok(core.UI.dlgHeadH > core.UI.ctlH, "overlay bars stay taller than the controls inside them");
         const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
         assert.equal(nodeProps(fieldQuiet).bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
-        assert.equal("border_b" in nodeProps(fieldQuiet), false, "quiet unfocused zedInputField omits border_b");
+        assert.equal(nodeProps(fieldQuiet).border_b, 2, "quiet zedInputField reserves the focus line's space");
+        assert.equal(nodeProps(fieldQuiet).border_color, "#00000000", "the reserved line is invisible without focus");
         silentInput.release();
 
         // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all popup mods)
@@ -405,11 +402,7 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         assert.equal(nodeProps(wokePill)?.rounded, 2, "Option B: woke badge uses zedPill rounded(2)");
         const attnSettleBtn = findById(sbOptBTree, "ra-attn-stl-tb2")?.node;
         assert.ok(attnSettleBtn, "Needs Attention renders ra-attn-stl-tb2");
-        assert.equal(
-          nodeProps(attnSettleBtn)?.rounded,
-          undefined,
-          "Option B: Needs Attention Settle action button stays 0px square"
-        );
+        assert.equal(nodeProps(attnSettleBtn)?.rounded, 2, "Option B: Needs Attention Settle action is a zedPill");
         sbOptBView.close?.();
 
         // 5c. Working / urgent threads with preserved TimerExpired wake mask woke pill & blocked highlight (1A)
@@ -465,8 +458,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "working thread with wake does not paint blockedSurface highlight"
         );
         assert.ok(
-          collectText(findById(sbPriorityTree, "th-item-tb2")?.node).includes("Approve"),
-          "pending_approval thread with wake renders Approve badge"
+          collectText(findById(sbPriorityTree, "th-item-tb2")?.node).some((v) => v.startsWith("Needs approval")),
+          "pending_approval thread with wake renders the approval badge"
         );
         sbPriorityView.close?.();
 
@@ -491,8 +484,8 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
           "failed thread with wake shows Fail instead of woke pill"
         );
         assert.ok(
-          collectText(findById(sbFailTree, "th-item-tb2")?.node).includes("Fail"),
-          "failed thread with wake renders Fail badge"
+          collectText(findById(sbFailTree, "th-item-tb2")?.node).some((v) => v.startsWith("Failed")),
+          "failed thread with wake renders Failed badge"
         );
         sbFailView.close?.();
         host.focused = savedFocused5c;
@@ -515,7 +508,10 @@ describe("Option B Carbon-style corners, shadows & By-Project normal flow", () =
         const { view: cmThView, cx: cmThCx } = mountView("keep-context-menu", { tabId: "t1" });
         cmThView.startThreadRename(cmThCx);
         const renameBar = findById(cmThView.render(cmThCx), "cm-thread-rename-bar")?.node;
-        assert.equal(nodeProps(renameBar)?.border_b, 2, "Option B: cm-thread-rename-bar uses 2px bottom focus border");
+        assert.ok(
+          nodeChildren(renameBar).some((n) => nodeProps(n)?.border_b === 2 && "absolute" in nodeProps(n)),
+          "Option B: cm-thread-rename-bar draws its 2px focus line as an overlay"
+        );
         assert.equal(
           "border_1" in (nodeProps(renameBar) || {}),
           false,

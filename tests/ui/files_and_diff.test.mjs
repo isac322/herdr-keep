@@ -756,7 +756,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         view.filterInput.emit("change", {}, cx);
         tree = view.render(cx);
         assert.equal(nodeProps(findById(tree, "keep-files-list").node).count, 1, "filter narrows virtual list");
-        clickElement(tree, "files-filter-clear");
+        clickElement(tree, "files-filter-bar-clear");
         assert.equal(view.filterQuery, "", "clear resets file filter");
         view.filterInput.set_value("zzznomatch");
         view.filterInput.emit("change", {}, cx);
@@ -1168,6 +1168,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
         ]);
         assert.equal(core.getThreadFileStage("tb1").focus, "terminal");
+        assert.equal(core.getThreadFileStage("tb1").mode, "terminal_full", "Escape uncovers the terminal");
         host.focused = savedFocused;
 
         // Markdown opens as source until user toggles preview
@@ -1674,6 +1675,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
         const fvRoot = findById(renderRight(), "keep-file-viewer-right").node;
         nodeHandler(fvRoot, "keydown")({ key: "escape", keystroke: "escape", modifiers: {} }, fvRightM.cx);
         assert.equal(core.getThreadFileStage("tb1").focus, "terminal", "Escape returns focus to terminal pane");
+        assert.equal(core.getThreadFileStage("tb1").mode, "split", "Escape keeps a split open");
 
         // 2) Drag reorder file tabs in viewer
         core.reorderFileTabs("tb1", core.fileTabKey("/w/beta.ts", null), core.fileTabKey("/w/alpha.ts", null), false);
@@ -2192,13 +2194,19 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
           statusLines: [" M src/app.js", "R  old.ts -> src/my file.ts", " D gone.ts", "?? todo.md", "?? notes/"],
           diffLines: [
             { kind: "d", text: "diff --git a/src/app.js b/src/app.js" },
+            { kind: " ", text: "index 1111111..2222222 100644" },
+            { kind: " ", text: "--- a/src/app.js" },
+            { kind: " ", text: "+++ b/src/app.js" },
             { kind: "@", text: "@@ -1 +1 @@" },
             { kind: "-", text: "-APP_OLD" },
             { kind: "+", text: "+APP_NEW" },
             { kind: "d", text: "diff --git a/old.ts b/src/my file.ts" },
             { kind: "+", text: "+RENAMED_LINE" },
             { kind: "d", text: "diff --git a/gone.ts b/gone.ts" },
+            { kind: " ", text: "deleted file mode 100644" },
+            { kind: "@", text: "@@ -1,2 +0,0 @@" },
             { kind: "-", text: "-GONE_LINE" },
+            { kind: " ", text: "--- REMOVED_COMMENT" },
           ],
           truncated: false,
         };
@@ -2227,7 +2235,12 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     assert.ok(dIds.includes("diff-file-/tmp/alpha/src/app.js-open"), "a modified file can open in the main view");
     assert.ok(!dIds.includes("diff-file-/tmp/alpha/gone.ts-open"), "a deleted file offers no Open");
     assert.ok(!dIds.includes("diff-file-/tmp/alpha/notes-open"), "an untracked folder offers no Open");
-    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 8, "All changes shows every diff line");
+    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 11, "only index, --- and +++ are hidden");
+    const patchTxt = collectText(findById(dTree, "keep-diff-patch").node);
+    assert.ok(!patchTxt.some((s) => s.startsWith("index ") || s === "--- a/src/app.js" || s === "+++ b/src/app.js"));
+    assert.ok(patchTxt.includes("src/my file.ts"), "a file row names the file");
+    assert.ok(patchTxt.includes("deleted file mode 100644"), "mode lines stay");
+    assert.ok(patchTxt.includes("--- REMOVED_COMMENT"), "a removed line that starts with -- is not a header");
 
     clickElement(dTree, "diff-file-/tmp/alpha/src/app.js");
     dTree = dm.view.render(dm.cx);
@@ -2280,7 +2293,7 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     clickElement(dTree, "diff-all-changes");
     dTree = dm.view.render(dm.cx);
     assert.equal(dm.view.focusPath, null, "All changes clears the focus");
-    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 8);
+    assert.equal(nodeProps(findById(dTree, "keep-diff-patch").node).count, 11);
 
     // Clicking the focused row again also returns to all changes.
     clickElement(dTree, "diff-file-/tmp/alpha/src/app.js");
@@ -2400,24 +2413,15 @@ describe("Files, Diff, Terminal Links, File Viewer & Window Visibility", () => {
     assert.equal(core.getUi().toast?.message, core.t("files.revealMissing", { name: "gone.ts" }));
     core.clearToast();
 
-    // --- Narrow panel: headers keep their actions; the tab bar goes icon-only and its bar still slides ---
+    // --- Narrow panel: headers keep their actions; the tab bar goes icon-only ---
     const ph = mountView("keep-panel-head");
     let phTree = ph.view.render(ph.cx);
     nodeHandler(phTree, "size_change")({ width: 220, height: 42 }, ph.cx);
-    nodeHandler(findById(phTree, "ph-tabs").node, "size_change")({ width: 180, height: 42 }, ph.cx);
     phTree = ph.view.render(ph.cx);
     assert.equal(ph.view.compact, true);
-    const ind = nodeProps(findById(phTree, "ph-indicator").node);
-    assert.equal(ind.w, 60, "the indicator spans one tab");
-    // Show in Files left the Files tab (index 1) selected.
-    assert.equal(ind.left, 60, "the indicator sits under the selected tab");
-    assert.ok(
-      ind.transitions?.some((t) => t[0] === "left"),
-      "the indicator slides between tabs"
-    );
-    assert.equal(nodeProps(findById(phTree, "ph-tab-files").node).border_b, 0, "no second underline once it slides");
+    assert.ok(!collectText(phTree).includes(core.t("panelHead.files")), "a narrow tab bar shows icons only");
     clickElement(phTree, "ph-tab-diff");
-    assert.equal(nodeProps(findById(ph.view.render(ph.cx), "ph-indicator").node).left, 0);
+    assert.equal(lastSelect(), "diff", "an icon-only tab still switches");
     resetLayout({ panelTab: "files" });
     fTree = fm.view.render(fm.cx);
     for (const id of ["files-refresh", "files-up"]) {

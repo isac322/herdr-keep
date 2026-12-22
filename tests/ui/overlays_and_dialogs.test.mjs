@@ -371,8 +371,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: mode buttons remain mounted in Scratch mode"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
-          0.45,
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.text_color,
+          core.C().dim,
           "Scratch mode dims the disabled Worktree segment in place"
         );
         assert.equal(
@@ -387,9 +387,9 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         ntView.searchInput.emit("change", {}, ntCx);
         ntTree = ntView.render(ntCx);
         assert.equal(ntView.isScratch, true, "Filtering to Scratch selects it automatically");
-        assert.ok(collectIds(ntTree).includes("nt-search-clear"));
-        clickElement(ntTree, "nt-search-clear");
-        assert.equal(ntView.query, "", "nt-search-clear resets query");
+        assert.ok(collectIds(ntTree).includes("nt-search-bar-clear"));
+        clickElement(ntTree, "nt-search-bar-clear");
+        assert.equal(ntView.query, "", "nt-search-bar-clear resets query");
 
         const ovBeforeEmptySubmit = host.closedOverlays.length;
         ntView.searchInput.set_value("no-such-project-xyz");
@@ -400,8 +400,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "Zero-Shift: empty search keeps mode controls mounted"
         );
         assert.equal(
-          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.opacity,
-          0.45,
+          nodeProps(findById(ntTree, "nt-mode-worktree")?.node)?.text_color,
+          core.C().dim,
           "Empty search dims the disabled Worktree segment in place"
         );
         assert.equal(
@@ -659,8 +659,8 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         npView.queryInput.emit("change", {}, npCx);
         a2Tree = npView.render(npCx);
         assert.equal(npView.getItems().length, 1);
-        assert.ok(collectIds(a2Tree).includes("np-query-clear"));
-        clickElement(a2Tree, "np-query-clear");
+        assert.ok(collectIds(a2Tree).includes("np-query-bar-clear"));
+        clickElement(a2Tree, "np-query-bar-clear");
         assert.equal(npView.query, "");
 
         // Open-after-add defaults to true and remembers local toggle
@@ -1126,8 +1126,13 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       );
       assert.equal(setView.agentsLoaded, true, "keep-settings marks agentsLoaded after async env.probe_agents RPC");
 
+      // Installed agents show at once; the rest unfold under their own head.
+      assert.ok(collectIds(agTabTree).includes("set-ag-tile-claude"), "installed agents are listed first");
+      assert.ok(!collectIds(agTabTree).includes("set-ag-tile-goose"), "agents that are not installed start folded");
+      clickElement(agTabTree, "set-ag-missing-toggle");
+
       // 4-tab Bento topbar + Proposal B machine scope bar & override/reset
-      const setIds = collectIds(agTabTree);
+      const setIds = collectIds(setView.render(setCx));
       for (const expectedId of [
         "claude",
         "codex",
@@ -1154,7 +1159,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       }
       assert.ok(
         !setIds.includes("set-ag-grid-scroll"),
-        "System CLI Agents renders 20 built-in agents as static 5x4 lattice without scroll wrapper"
+        "System CLI Agents renders the built-in agents without a nested scroll region"
       );
       // Click toggles pin on installed agent, keeps 0-leak grid scroll on 25 agents (> 4 rows)
       clickElement(agTabTree, "set-ag-tile-claude");
@@ -1280,7 +1285,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "keep-banner renders reconnect button on incompatible schema"
         );
         assert.ok(
-          collectText(incompTree).join(" ").includes("Local (test-air)"),
+          collectText(incompTree).join(" ").includes("This computer (test-air)"),
           "keep-banner names local host on incompatible schema"
         );
 
@@ -1296,11 +1301,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
           "keep-banner renders reconnect button when daemon is offline"
         );
         assert.ok(
-          collectText(offlineTree).join(" ").includes("Local (test-air)"),
+          collectText(offlineTree).join(" ").includes("This computer (test-air)"),
           "keep-banner names local host when local daemon is offline"
         );
 
         // Settings (machines tab) must reflect local disconnected state cleanly (never hardcoded Online)
+        host.machines = [{ name: null, status: "connected" }];
         const { view: setOffView, cx: setOffCx } = mountView("keep-settings", { tab: "machines" });
         const setOffText = collectText(setOffView.render(setOffCx)).join(" ");
         assert.ok(
@@ -1433,7 +1439,10 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const { view: setMissView, cx: setMissCx } = mountView("keep-settings", { tab: "machines" });
         const setMissTree = setMissView.render(setMissCx);
         const setMissText = collectText(setMissTree).join(" ");
-        assert.ok(setMissText.includes("keepd not installed"), "keep-settings renders keepd not installed status pill");
+        assert.ok(
+          setMissText.includes(core.t("settings.machineStateNotInstalled")),
+          "keep-settings renders not installed status pill"
+        );
         assert.ok(
           setMissText.includes("Install herdr-keepd (--daemon-only) on vps1"),
           "keep-settings renders not_installed hint"
@@ -1499,7 +1508,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
       clickElement(setView.render(setCx), "set-scope-reset");
       assert.equal(core.hasMachineOverride("devbox"), false, "set-scope-reset clears per-machine overrides");
       assert.equal(setView.worktreeDirInput.value(), "");
-      clickElement(setView.render(setCx), "set-scope-local");
+      clickElement(setView.render(setCx), "set-scope-__local__");
       host.machines = [{ name: null, status: "connected" }];
 
       clickElement(setView.render(setCx), "set-nav-display");
@@ -2151,6 +2160,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         assert.ok(!collectIds(launchTarget).includes("ph-trigger-agent"));
         assert.ok("w_full" in nodeProps(launchTarget), "Start and branch share a dedicated full-width row");
         phView._viewW = 820;
+        assert.ok(!collectIds(phTree).includes("ph-trigger-base"), "Local mode has no base branch to pick");
         clickElement(phTree, "ph-mode-worktree");
         assert.equal(
           core.getRememberedWorktreeMode(null, "/Users/tester/acme"),
@@ -3311,16 +3321,12 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         );
         phU2View.agentsProbed = true;
         phU2View._viewW = 1024;
-        phU2View._viewH = 356; // triggers flipHeroPopUp (< 440): availH = 178 + 12 = 190 -> scrollMaxH = 174
+        phU2View._viewH = 356; // 178px are left under the triggers, less Shell or the fetch row
         phU2View.popover = "agent";
         const shortAgTree = phU2View.render(phU2Cx);
         const shortAgContent = nodeProps(findById(shortAgTree, "ph-pop-wrap-agent").node)?.content;
         const shortAgScroll = findById(shortAgContent, "ph-pop-agent-scroll").node;
-        assert.equal(
-          nodeProps(shortAgScroll)?.h,
-          174,
-          "Short-viewport agent popover sets explicit h(174) when estH > 174"
-        );
+        assert.equal(nodeProps(shortAgScroll)?.h, 132, "Short-viewport agent popover scrolls inside the pane");
         assert.ok("overflow_hidden" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_hidden");
         assert.ok("overflow_y_scrollbar" in (nodeProps(shortAgScroll) || {}), "Agent scroll sets overflow_y_scrollbar");
         core.updateSettings({
@@ -3334,11 +3340,7 @@ describe("Popups, Core Dialogs, Project Home & Command Palette Guards", () => {
         const shortBaseContent = nodeProps(findById(shortBaseTree, "ph-pop-wrap-base").node)?.content;
         const shortBaseScroll = findById(shortBaseContent, "ph-pop-base-scroll").node;
         assert.ok(shortBaseScroll, "Worktree mode short-viewport renders ph-pop-base-scroll");
-        assert.equal(
-          nodeProps(shortBaseScroll)?.h,
-          142,
-          "Short-viewport base popover sets explicit h(142) when estH > 142"
-        );
+        assert.equal(nodeProps(shortBaseScroll)?.h, 132, "Short-viewport base popover scrolls inside the pane");
         assert.ok("overflow_hidden" in (nodeProps(shortBaseScroll) || {}), "Base scroll sets overflow_hidden");
 
         for (let i = 0; i < 10; i++) {
